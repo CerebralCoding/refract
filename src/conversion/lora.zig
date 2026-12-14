@@ -4,6 +4,7 @@ const photon = @import("../photon/mod.zig");
 const metal = @import("../metal/mod.zig");
 const reference = @import("../reference/mod.zig");
 const teacher = @import("teacher.zig");
+const qwen38_config = @import("../qwen38/config.zig");
 const wsp = @import("wsp.zig");
 const metal_distill = @import("metal_distill.zig");
 
@@ -13,6 +14,7 @@ const PhotonConfig = photon.PhotonConfig;
 const PhotonWeights = photon.PhotonWeights;
 const TeacherConfig = teacher.TeacherConfig;
 const TeacherWeights = teacher.TeacherWeights;
+const Qwen38Config = qwen38_config.Qwen38Config;
 const DeterministicRng = reference.DeterministicRng;
 const Device = metal.Device;
 const Buffer = metal.Buffer;
@@ -20,6 +22,7 @@ const BufferSlice = metal.BufferSlice;
 const ComputeEncoder = metal.ComputeEncoder;
 const PhotonKernelLib = metal.PhotonKernelLib;
 const TrainKernelLib = metal.TrainKernelLib;
+const GdnKernelLib = metal.GdnKernelLib;
 const TrainPrecision = metal_distill.TrainPrecision;
 
 pub const LoraError = error{
@@ -563,6 +566,537 @@ pub fn generateOfflineTopKCacheStreaming(
     }
 }
 
+fn streamReadTensorIntoBf16(
+    allocator: std.mem.Allocator,
+    stream: *const wsp.StreamingSafetensors,
+    name: []const u8,
+    dst_bf16: []u16,
+) !void {
+    const loc = stream.findTensor(name) orelse return error.TensorNotFound;
+    if (dst_bf16.len != loc.num_elements) return error.ShapeMismatch;
+    if (dst_bf16.len == 0) return;
+
+    const file = stream.shard_files[loc.shard_idx];
+    if (loc.dtype == .bf16) {
+        const dst_bytes = std.mem.sliceAsBytes(dst_bf16);
+        const chunk_max: usize = 64 * 1024 * 1024;
+        var done: usize = 0;
+        while (done < dst_bytes.len) {
+            const take: usize = @min(chunk_max, dst_bytes.len - done);
+            const n = try file.readPositionalAll(stream.io, dst_bytes[done .. done + take], loc.file_offset + @as(u64, @intCast(done)));
+            if (n != take) return error.Unexpected;
+            done += take;
+        }
+        return;
+    }
+
+    const chunk_elems: usize = 2 * 1024 * 1024;
+    const f32_buf = try allocator.alloc(f32, @min(dst_bf16.len, chunk_elems));
+    defer allocator.free(f32_buf);
+    var done: usize = 0;
+    while (done < dst_bf16.len) {
+        const take: usize = @min(chunk_elems, dst_bf16.len - done);
+        try stream.readTensorSliceAsF32(name, done, f32_buf[0..take]);
+        for (f32_buf[0..take], dst_bf16[done .. done + take]) |fv, *bv| {
+            bv.* = f32ToBf16(fv);
+        }
+        done += take;
+    }
+}
+
+fn streamReadTensorIntoF32Buf(
+    stream: *const wsp.StreamingSafetensors,
+    name: []const u8,
+    dst_buf: *Buffer,
+    expected_elems: usize,
+    fold_plus_one: bool,
+) !void {
+    const bytes = (try dst_buf.asBytesMut())[0 .. expected_elems * @sizeOf(f32)];
+    const ptr: [*]f32 = @ptrCast(@alignCast(bytes.ptr));
+    const slice = ptr[0..expected_elems];
+    try stream.readTensorAsF32(name, slice);
+    if (fold_plus_one) {
+        for (slice) |*v| v.* += 1.0;
+    }
+}
+
+fn streamReadLinearIntoGpuBuf(
+    allocator: std.mem.Allocator,
+    stream: *const wsp.StreamingSafetensors,
+    name: []const u8,
+    dst_buf: *Buffer,
+    expected_elems: usize,
+    use_bf16: bool,
+) !void {
+    if (use_bf16) {
+        const bytes = (try dst_buf.asBytesMut())[0 .. expected_elems * @sizeOf(u16)];
+        const ptr: [*]u16 = @ptrCast(@alignCast(bytes.ptr));
+        try streamReadTensorIntoBf16(allocator, stream, name, ptr[0..expected_elems]);
+    } else {
+        try streamReadTensorIntoF32Buf(stream, name, dst_buf, expected_elems, false);
+    }
+}
+
+fn encodeLinearFwd(
+    enc: *ComputeEncoder,
+    train_kernels: *const TrainKernelLib,
+    x_f32: BufferSlice,
+    x_bf16: BufferSlice,
+    w_buf: BufferSlice,
+    out_f32: BufferSlice,
+    rows: usize,
+    out_dim: usize,
+    in_dim: usize,
+    use_bf16: bool,
+    cast_x: bool,
+) core.MetalError!void {
+    if (use_bf16) {
+        if (cast_x) {
+            try train_kernels.encodeCastF32ToBf16(enc, x_f32, x_bf16, rows * in_dim);
+            enc.memoryBarrier();
+        }
+        try train_kernels.encodeMatmulBf16Nax(enc, x_bf16, w_buf, null, out_f32, rows, out_dim, in_dim);
+    } else {
+        try train_kernels.encodeMatmul(enc, x_f32, w_buf, null, out_f32, rows, out_dim, in_dim);
+    }
+}
+
+/// Generates an `RFTK` v1 offline teacher top-K cache on Metal GPU for any HF `qwen3_5` / `qwen3_5_text`
+/// hybrid GDN + gated partial-RoPE checkpoint (`config.json` with optional nested `text_config` + sharded
+/// BF16 safetensors) by streaming **1 layer at a time** (`< 4 GiB` peak GPU UMA even at 27B!).
+pub fn generateOfflineTopKCacheQwen38Streaming(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *Device,
+    train_kernels: *const TrainKernelLib,
+    photon_kernels: *const PhotonKernelLib,
+    gdn_kernels_opt: ?*const GdnKernelLib,
+    hf_dir: []const u8,
+    windows: []const []const u32,
+    top_k: usize,
+    temperature: f32,
+    precision: TrainPrecision,
+    out_path: []const u8,
+    log_writer: ?*Io.Writer,
+) !void {
+    if (windows.len == 0 or windows[0].len < 2) return error.EmptyCorpus;
+    if (top_k == 0 or top_k > 64) return error.CacheShapeMismatch;
+    const t0 = nowNs();
+
+    var local_gdn: ?GdnKernelLib = null;
+    defer if (local_gdn) |*g| g.deinit();
+    const gdn_kernels: *const GdnKernelLib = if (gdn_kernels_opt) |gk| gk else blk: {
+        local_gdn = try GdnKernelLib.init(device);
+        break :blk &local_gdn.?;
+    };
+
+    const cfg_bytes = blk: {
+        var dir = try Io.Dir.cwd().openDir(io, hf_dir, .{});
+        defer dir.close(io);
+        break :blk try dir.readFileAlloc(io, "config.json", allocator, .unlimited);
+    };
+    defer allocator.free(cfg_bytes);
+    var qcfg = try Qwen38Config.parseJson(allocator, cfg_bytes);
+    defer qcfg.deinit();
+
+    var stream = try wsp.StreamingSafetensors.openDirPath(allocator, io, hf_dir);
+    defer stream.deinit();
+
+    const prefix: []const u8 = if (stream.findTensor("model.language_model.embed_tokens.weight") != null)
+        "model.language_model."
+    else
+        "model.";
+
+    const d = qcfg.hidden_size;
+    const d_ff = qcfg.intermediate_size;
+    const v = qcfg.vocab_size;
+    const n_heads = qcfg.num_attention_heads;
+    const n_kv_heads = qcfg.num_key_value_heads;
+    const head_dim = qcfg.head_dim;
+    const rotary_dim = qcfg.rotaryDim();
+    const q_dim = qcfg.qDim();
+    const q_proj_out = qcfg.qProjOutDim();
+    const kv_dim = qcfg.kvDim();
+    const hk = qcfg.linear_num_key_heads;
+    const hv = qcfg.linear_num_value_heads;
+    const dk = qcfg.linear_key_head_dim;
+    const dv = qcfg.linear_value_head_dim;
+    const ck = qcfg.linear_conv_kernel_dim;
+    const val_dim = qcfg.valueDim();
+    const conv_dim = qcfg.convDim();
+
+    const seq_len = windows[0].len;
+    const t_per_win = seq_len - 1;
+    const hdr = OfflineTopKHeader{
+        .vocab_size = @intCast(v),
+        .num_windows = @intCast(windows.len),
+        .seq_len = @intCast(seq_len),
+        .top_k = @intCast(top_k),
+        .temperature = temperature,
+    };
+
+    if (std.fs.path.dirname(out_path)) |parent| {
+        if (parent.len > 0) try Io.Dir.cwd().createDirPath(io, parent);
+    }
+    var out_file = try Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+    defer out_file.close(io);
+
+    var file_off: u64 = 0;
+    const hdr_bytes = hdr.encode();
+    try writeAllToFile(out_file, io, &file_off, &hdr_bytes);
+
+    var name_buf: [256]u8 = undefined;
+    const emb_name = try allocator.dupe(u8, std.fmt.bufPrint(&name_buf, "{s}embed_tokens.weight", .{prefix}) catch return error.InvalidHeader);
+    defer allocator.free(emb_name);
+    const norm_name = try allocator.dupe(u8, std.fmt.bufPrint(&name_buf, "{s}norm.weight", .{prefix}) catch return error.InvalidHeader);
+    defer allocator.free(norm_name);
+    const lm_name_pref = std.fmt.bufPrint(&name_buf, "{s}lm_head.weight", .{prefix}) catch return error.InvalidHeader;
+    const lm_name = try allocator.dupe(u8, if (stream.findTensor("lm_head.weight") != null)
+        "lm_head.weight"
+    else if (stream.findTensor(lm_name_pref) != null)
+        lm_name_pref
+    else
+        emb_name);
+    defer allocator.free(lm_name);
+
+    const use_bf16 = (precision == .bf16_nax and train_kernels.hasBf16Nax());
+    const elem_bytes: usize = if (use_bf16) @sizeOf(u16) else @sizeOf(f32);
+
+    // Load final_norm (+1 folded) onto GPU once.
+    var fn_buf = try device.allocBuffer(@max(d * @sizeOf(f32), 256), .shared);
+    defer fn_buf.deinit();
+    try streamReadTensorIntoF32Buf(&stream, norm_name, &fn_buf, d, true);
+
+    // Reusable single-layer GPU weight buffers (max of GDN & Full-Attn; < 1 GiB even at 27B!).
+    var lw_attn_norm = try device.allocBuffer(@max(d * @sizeOf(f32), 256), .shared);
+    defer lw_attn_norm.deinit();
+    var lw_ffn_norm = try device.allocBuffer(@max(d * @sizeOf(f32), 256), .shared);
+    defer lw_ffn_norm.deinit();
+    var lw_gate = try device.allocBuffer(@max(d_ff * d * elem_bytes, 256), .shared);
+    defer lw_gate.deinit();
+    var lw_up = try device.allocBuffer(@max(d_ff * d * elem_bytes, 256), .shared);
+    defer lw_up.deinit();
+    var lw_down = try device.allocBuffer(@max(d * d_ff * elem_bytes, 256), .shared);
+    defer lw_down.deinit();
+
+    // Shared projection slots reused across GDN (`qkv, z, b, a, out`) and Full-Attn (`q, k, v, o`).
+    var lw_p0 = try device.allocBuffer(@max(@max(conv_dim, q_proj_out) * d * elem_bytes, 256), .shared);
+    defer lw_p0.deinit();
+    var lw_p1 = try device.allocBuffer(@max(@max(val_dim, kv_dim) * d * elem_bytes, 256), .shared);
+    defer lw_p1.deinit();
+    var lw_p2 = try device.allocBuffer(@max(@max(hv, kv_dim) * d * elem_bytes, 256), .shared);
+    defer lw_p2.deinit();
+    var lw_p3 = try device.allocBuffer(@max(hv * d * elem_bytes, 256), .shared);
+    defer lw_p3.deinit();
+    var lw_out = try device.allocBuffer(@max(d * @max(val_dim, q_dim) * elem_bytes, 256), .shared);
+    defer lw_out.deinit();
+
+    // Small 1D / conv buffers
+    var lw_conv1d = try device.allocBuffer(@max(conv_dim * ck * @sizeOf(f32), 256), .shared);
+    defer lw_conv1d.deinit();
+    var lw_a_log = try device.allocBuffer(@max(hv * @sizeOf(f32), 256), .shared);
+    defer lw_a_log.deinit();
+    var lw_dt_bias = try device.allocBuffer(@max(hv * @sizeOf(f32), 256), .shared);
+    defer lw_dt_bias.deinit();
+    var lw_gdn_norm = try device.allocBuffer(@max(dv * @sizeOf(f32), 256), .shared);
+    defer lw_gdn_norm.deinit();
+    var lw_q_norm = try device.allocBuffer(@max(head_dim * @sizeOf(f32), 256), .shared);
+    defer lw_q_norm.deinit();
+    var lw_k_norm = try device.allocBuffer(@max(head_dim * @sizeOf(f32), 256), .shared);
+    defer lw_k_norm.deinit();
+
+    // Stream lm_head once in BF16 (2.54 GiB at 27B) so peak GPU stays < 4 GiB!
+    var lm_buf = try device.allocBuffer(@max(v * d * elem_bytes, 256), .shared);
+    defer lm_buf.deinit();
+    try streamReadLinearIntoGpuBuf(allocator, &stream, lm_name, &lm_buf, v * d, use_bf16);
+
+    const target_act_bytes: usize = 256 * 1024 * 1024;
+    const bytes_per_win = seq_len * d * @sizeOf(f32);
+    const mega_chunk: usize = @max(@as(usize, 1), @min(windows.len, target_act_bytes / @max(bytes_per_win, 1)));
+    const micro_batch: usize = @min(mega_chunk, 8);
+    const max_mb_rows = micro_batch * seq_len;
+    const logit_chunk_wins: usize = @max(@as(usize, 1), @min(mega_chunk, (128 * 1024 * 1024) / @max(seq_len * v * @sizeOf(f32), 1)));
+
+    const h_mega = try allocator.alloc(f32, mega_chunk * seq_len * d);
+    defer allocator.free(h_mega);
+
+    // Reusable micro-batch activation buffers on GPU
+    const max_head_rows = @max(max_mb_rows, logit_chunk_wins * seq_len);
+    var h_gpu = try device.allocBuffer(@max(max_head_rows * d * @sizeOf(f32), 256), .shared);
+    defer h_gpu.deinit();
+    var normed_gpu = try device.allocBuffer(@max(max_head_rows * d * @sizeOf(f32), 256), .shared);
+    defer normed_gpu.deinit();
+    var inv_rms_gpu = try device.allocBuffer(@max(max_head_rows * @sizeOf(f32), 256), .shared);
+    defer inv_rms_gpu.deinit();
+    var sub_out_gpu = try device.allocBuffer(@max(max_mb_rows * d * @sizeOf(f32), 256), .shared);
+    defer sub_out_gpu.deinit();
+    const max_act_bf16_elems = @max(max_head_rows * d, max_mb_rows * @max(d_ff, @max(val_dim, q_dim)));
+    var act_bf16_gpu = try device.allocBuffer(@max(max_act_bf16_elems * @sizeOf(u16), 256), .shared);
+    defer act_bf16_gpu.deinit();
+
+    // Shared attention / GDN activation scratch
+    var buf_qkv_raw = try device.allocBuffer(@max(max_mb_rows * @max(conv_dim, q_proj_out) * @sizeOf(f32), 256), .shared);
+    defer buf_qkv_raw.deinit();
+    var buf_qkv_conv = try device.allocBuffer(@max(max_mb_rows * @max(conv_dim, q_dim) * @sizeOf(f32), 256), .shared);
+    defer buf_qkv_conv.deinit();
+    var buf_z_or_gate = try device.allocBuffer(@max(max_mb_rows * @max(val_dim, q_dim) * @sizeOf(f32), 256), .shared);
+    defer buf_z_or_gate.deinit();
+    var buf_k_or_a = try device.allocBuffer(@max(max_mb_rows * @max(kv_dim, hv) * @sizeOf(f32), 256), .shared);
+    defer buf_k_or_a.deinit();
+    var buf_v_or_b = try device.allocBuffer(@max(max_mb_rows * @max(kv_dim, hv) * @sizeOf(f32), 256), .shared);
+    defer buf_v_or_b.deinit();
+    var buf_ctx_or_gdn = try device.allocBuffer(@max(max_mb_rows * @max(val_dim, q_dim) * @sizeOf(f32), 256), .shared);
+    defer buf_ctx_or_gdn.deinit();
+    var buf_conv_state = try device.allocBuffer(@max(conv_dim * ck * @sizeOf(f32), 256), .shared);
+    defer buf_conv_state.deinit();
+    var buf_ssm_state = try device.allocBuffer(@max(hv * dk * dv * @sizeOf(f32), 256), .shared);
+    defer buf_ssm_state.deinit();
+    var buf_ffn_gate = try device.allocBuffer(@max(max_mb_rows * d_ff * @sizeOf(f32), 256), .shared);
+    defer buf_ffn_gate.deinit();
+    var buf_ffn_up = try device.allocBuffer(@max(max_mb_rows * d_ff * @sizeOf(f32), 256), .shared);
+    defer buf_ffn_up.deinit();
+    var buf_ffn_hid = try device.allocBuffer(@max(max_mb_rows * d_ff * @sizeOf(f32), 256), .shared);
+    defer buf_ffn_hid.deinit();
+
+    var logits_gpu = try device.allocBuffer(@max(logit_chunk_wins * seq_len * v * @sizeOf(f32), 256), .shared);
+    defer logits_gpu.deinit();
+    var ids_gpu = try device.allocBuffer(@max(logit_chunk_wins * t_per_win * top_k * @sizeOf(u32), 256), .shared);
+    defer ids_gpu.deinit();
+    var probs_gpu = try device.allocBuffer(@max(logit_chunk_wins * t_per_win * top_k * @sizeOf(f32), 256), .shared);
+    defer probs_gpu.deinit();
+
+    const packed_chunk = try allocator.alloc(u8, logit_chunk_wins * hdr.windowBytes());
+    defer allocator.free(packed_chunk);
+
+    // Compact unique-token embedding cache for zero-5GiB-host-FP32 embedding lookups.
+    var tok_row_cache = std.AutoHashMap(u32, usize).init(allocator);
+    defer tok_row_cache.deinit();
+    var cached_emb_rows: std.ArrayList(f32) = .empty;
+    defer cached_emb_rows.deinit(allocator);
+    const tmp_emb_row = try allocator.alloc(f32, d);
+    defer allocator.free(tmp_emb_row);
+
+    if (log_writer) |lw| {
+        try lw.print(
+            "[Offline Top-K Cache Qwen3.8] Streaming {d}L hybrid teacher ({d} GDN + {d} Full) over {d} windows x {d} tok (top-{d}, T={d:.2}, mega_chunk={d}) -> {s}\n",
+            .{ qcfg.num_hidden_layers, qcfg.numLinearLayers(), qcfg.numFullLayers(), windows.len, seq_len, top_k, temperature, mega_chunk, out_path },
+        );
+        try lw.flush();
+    }
+
+    const inv_tau: f32 = 1.0 / temperature;
+    const use_wy_prefill = (dk == 128 and dv == 128);
+    var w_start: usize = 0;
+    while (w_start < windows.len) {
+        const w_end: usize = @min(w_start + mega_chunk, windows.len);
+        const cur_wins = w_end - w_start;
+
+        // Embed mega-chunk by reading only unique token rows from safetensors!
+        for (0..cur_wins) |wi| {
+            const win = windows[w_start + wi];
+            for (win, 0..) |tok, ti| {
+                if (tok >= v) return error.TokenIdOutOfRange;
+                const dst = h_mega[(wi * seq_len + ti) * d ..][0..d];
+                if (tok_row_cache.get(tok)) |row_idx| {
+                    @memcpy(dst, cached_emb_rows.items[row_idx * d ..][0..d]);
+                } else {
+                    try stream.readTensorSliceAsF32(emb_name, @as(usize, tok) * d, tmp_emb_row);
+                    const new_idx = cached_emb_rows.items.len / d;
+                    try cached_emb_rows.appendSlice(allocator, tmp_emb_row);
+                    try tok_row_cache.put(tok, new_idx);
+                    @memcpy(dst, tmp_emb_row);
+                }
+            }
+        }
+
+        // Stream all layers 0..N-1 ONE AT A TIME over this mega-chunk!
+        for (0..qcfg.num_hidden_layers) |li| {
+            const is_gdn = (qcfg.layer_types[li] == .linear_attention);
+
+            try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.input_layernorm.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_attn_norm, d, true);
+            try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.post_attention_layernorm.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_ffn_norm, d, true);
+            try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.mlp.gate_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_gate, d_ff * d, use_bf16);
+            try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.mlp.up_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_up, d_ff * d, use_bf16);
+            try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.mlp.down_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_down, d * d_ff, use_bf16);
+
+            if (is_gdn) {
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.in_proj_qkv.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_p0, conv_dim * d, use_bf16);
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.in_proj_z.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_p1, val_dim * d, use_bf16);
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.in_proj_a.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_p2, hv * d, use_bf16);
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.in_proj_b.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_p3, hv * d, use_bf16);
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.out_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_out, d * val_dim, use_bf16);
+                try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.conv1d.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_conv1d, conv_dim * ck, false);
+                try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.A_log", .{ prefix, li }) catch return error.InvalidHeader, &lw_a_log, hv, false);
+                try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.dt_bias", .{ prefix, li }) catch return error.InvalidHeader, &lw_dt_bias, hv, false);
+                try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.linear_attn.norm.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_gdn_norm, dv, false);
+            } else {
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.q_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_p0, q_proj_out * d, use_bf16);
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.k_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_p1, kv_dim * d, use_bf16);
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.v_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_p2, kv_dim * d, use_bf16);
+                try streamReadLinearIntoGpuBuf(allocator, &stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.o_proj.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_out, d * q_dim, use_bf16);
+                try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.q_norm.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_q_norm, head_dim, true);
+                try streamReadTensorIntoF32Buf(&stream, std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.k_norm.weight", .{ prefix, li }) catch return error.InvalidHeader, &lw_k_norm, head_dim, true);
+            }
+
+            var mb_off: usize = 0;
+            while (mb_off < cur_wins) {
+                const mb_end: usize = @min(mb_off + micro_batch, cur_wins);
+                const mb = mb_end - mb_off;
+                const rows = mb * seq_len;
+                const h_mb = h_mega[mb_off * seq_len * d .. mb_end * seq_len * d];
+
+                {
+                    const bytes = (try h_gpu.asBytesMut())[0 .. rows * d * @sizeOf(f32)];
+                    const ptr: [*]f32 = @ptrCast(@alignCast(bytes.ptr));
+                    @memcpy(ptr[0 .. rows * d], h_mb);
+                }
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+
+                try train_kernels.encodeRmsNormFwdTrain(&enc, BufferSlice.whole(&h_gpu), BufferSlice.whole(&lw_attn_norm), BufferSlice.whole(&normed_gpu), BufferSlice.whole(&inv_rms_gpu), rows, d, qcfg.rms_norm_eps);
+                enc.memoryBarrier();
+
+                if (is_gdn) {
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_p0), BufferSlice.whole(&buf_qkv_raw), rows, conv_dim, d, use_bf16, true);
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_p1), BufferSlice.whole(&buf_z_or_gate), rows, val_dim, d, use_bf16, false);
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_p2), BufferSlice.whole(&buf_k_or_a), rows, hv, d, use_bf16, false);
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_p3), BufferSlice.whole(&buf_v_or_b), rows, hv, d, use_bf16, false);
+                    enc.memoryBarrier();
+
+                    for (0..mb) |bi| {
+                        try train_kernels.encodeZero(&enc, BufferSlice.whole(&buf_conv_state), conv_dim * ck);
+                        try train_kernels.encodeZero(&enc, BufferSlice.whole(&buf_ssm_state), hv * dk * dv);
+                        enc.memoryBarrier();
+
+                        const qkv_in_b = BufferSlice.at(&buf_qkv_raw, @intCast(bi * seq_len * conv_dim * @sizeOf(f32)));
+                        const qkv_conv_b = BufferSlice.at(&buf_qkv_conv, @intCast(bi * seq_len * conv_dim * @sizeOf(f32)));
+                        const z_b = BufferSlice.at(&buf_z_or_gate, @intCast(bi * seq_len * val_dim * @sizeOf(f32)));
+                        const a_b = BufferSlice.at(&buf_k_or_a, @intCast(bi * seq_len * hv * @sizeOf(f32)));
+                        const b_b = BufferSlice.at(&buf_v_or_b, @intCast(bi * seq_len * hv * @sizeOf(f32)));
+                        const out_b = BufferSlice.at(&buf_ctx_or_gdn, @intCast(bi * seq_len * val_dim * @sizeOf(f32)));
+
+                        try gdn_kernels.encodeGdnConvPrefill(&enc, qkv_in_b, BufferSlice.whole(&lw_conv1d), BufferSlice.whole(&buf_conv_state), qkv_conv_b, seq_len, conv_dim, ck);
+                        enc.memoryBarrier();
+                        try gdn_kernels.encodeGdnPrefill(&enc, qkv_conv_b, z_b, a_b, b_b, BufferSlice.whole(&lw_a_log), BufferSlice.whole(&lw_dt_bias), BufferSlice.whole(&lw_gdn_norm), BufferSlice.whole(&buf_ssm_state), out_b, seq_len, hk, hv, dk, dv, qcfg.rms_norm_eps, use_wy_prefill);
+                        enc.memoryBarrier();
+                    }
+
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&buf_ctx_or_gdn), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_out), BufferSlice.whole(&sub_out_gpu), rows, d, val_dim, use_bf16, true);
+                    enc.memoryBarrier();
+                } else {
+                    const q_dst = if (qcfg.attn_output_gate) BufferSlice.whole(&buf_qkv_raw) else BufferSlice.whole(&buf_qkv_conv);
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_p0), q_dst, rows, q_proj_out, d, use_bf16, true);
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_p1), BufferSlice.whole(&buf_k_or_a), rows, kv_dim, d, use_bf16, false);
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_p2), BufferSlice.whole(&buf_v_or_b), rows, kv_dim, d, use_bf16, false);
+                    enc.memoryBarrier();
+
+                    if (qcfg.attn_output_gate) {
+                        try train_kernels.encodeSplitQGate(&enc, BufferSlice.whole(&buf_qkv_raw), BufferSlice.whole(&buf_qkv_conv), BufferSlice.whole(&buf_z_or_gate), rows, n_heads, head_dim);
+                        enc.memoryBarrier();
+                    }
+
+                    try photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&buf_qkv_conv), BufferSlice.whole(&lw_q_norm), BufferSlice.whole(&buf_qkv_conv), rows * n_heads, head_dim, qcfg.rms_norm_eps);
+                    try photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&buf_k_or_a), BufferSlice.whole(&lw_k_norm), BufferSlice.whole(&buf_k_or_a), rows * n_kv_heads, head_dim, qcfg.rms_norm_eps);
+                    enc.memoryBarrier();
+
+                    if (rotary_dim < head_dim) {
+                        try train_kernels.encodeBatchedPartialRope(&enc, BufferSlice.whole(&buf_qkv_conv), mb, seq_len, n_heads, head_dim, rotary_dim, 0, qcfg.rope_theta, true);
+                        try train_kernels.encodeBatchedPartialRope(&enc, BufferSlice.whole(&buf_k_or_a), mb, seq_len, n_kv_heads, head_dim, rotary_dim, 0, qcfg.rope_theta, true);
+                    } else {
+                        try train_kernels.encodeBatchedRope(&enc, BufferSlice.whole(&buf_qkv_conv), mb, seq_len, n_heads, head_dim, 0, qcfg.rope_theta, true);
+                        try train_kernels.encodeBatchedRope(&enc, BufferSlice.whole(&buf_k_or_a), mb, seq_len, n_kv_heads, head_dim, 0, qcfg.rope_theta, true);
+                    }
+                    enc.memoryBarrier();
+
+                    try train_kernels.encodeBatchedCausalAttnFwd(&enc, BufferSlice.whole(&buf_qkv_conv), BufferSlice.whole(&buf_k_or_a), BufferSlice.whole(&buf_v_or_b), BufferSlice.whole(&buf_ctx_or_gdn), null, mb, seq_len, n_heads, n_kv_heads, head_dim);
+                    enc.memoryBarrier();
+
+                    if (qcfg.attn_output_gate) {
+                        try gdn_kernels.encodeAttnOutputGate(&enc, BufferSlice.whole(&buf_ctx_or_gdn), BufferSlice.whole(&buf_z_or_gate), rows * q_dim);
+                        enc.memoryBarrier();
+                    }
+
+                    try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&buf_ctx_or_gdn), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_out), BufferSlice.whole(&sub_out_gpu), rows, d, q_dim, use_bf16, true);
+                    enc.memoryBarrier();
+                }
+
+                // Residual + SwiGLU FFN
+                try train_kernels.encodeResidualAddSave(&enc, BufferSlice.whole(&h_gpu), BufferSlice.whole(&sub_out_gpu), null, rows * d);
+                enc.memoryBarrier();
+                try train_kernels.encodeRmsNormFwdTrain(&enc, BufferSlice.whole(&h_gpu), BufferSlice.whole(&lw_ffn_norm), BufferSlice.whole(&normed_gpu), BufferSlice.whole(&inv_rms_gpu), rows, d, qcfg.rms_norm_eps);
+                enc.memoryBarrier();
+                try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_gate), BufferSlice.whole(&buf_ffn_gate), rows, d_ff, d, use_bf16, true);
+                try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_up), BufferSlice.whole(&buf_ffn_up), rows, d_ff, d, use_bf16, false);
+                enc.memoryBarrier();
+                try photon_kernels.encodeSiluMul(&enc, BufferSlice.whole(&buf_ffn_gate), BufferSlice.whole(&buf_ffn_up), BufferSlice.whole(&buf_ffn_hid), rows * d_ff);
+                enc.memoryBarrier();
+                try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&buf_ffn_hid), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lw_down), BufferSlice.whole(&sub_out_gpu), rows, d, d_ff, use_bf16, true);
+                enc.memoryBarrier();
+                try train_kernels.encodeResidualAddSave(&enc, BufferSlice.whole(&h_gpu), BufferSlice.whole(&sub_out_gpu), null, rows * d);
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, null, "offline_topk_qwen38_layer");
+
+                const out_bytes = (try h_gpu.asBytesConst())[0 .. rows * d * @sizeOf(f32)];
+                const out_ptr: [*]const f32 = @ptrCast(@alignCast(out_bytes.ptr));
+                @memcpy(h_mb, out_ptr[0 .. rows * d]);
+
+                mb_off = mb_end;
+            }
+        }
+
+        // Run final_norm + lm_head + GPU Top-K extraction in logit chunks and write to disk.
+        var lc_off: usize = 0;
+        while (lc_off < cur_wins) {
+            const lc_end: usize = @min(lc_off + logit_chunk_wins, cur_wins);
+            const lc = lc_end - lc_off;
+            const rows = lc * seq_len;
+
+            {
+                const bytes = (try h_gpu.asBytesMut())[0 .. rows * d * @sizeOf(f32)];
+                const ptr: [*]f32 = @ptrCast(@alignCast(bytes.ptr));
+                @memcpy(ptr[0 .. rows * d], h_mega[lc_off * seq_len * d .. lc_end * seq_len * d]);
+            }
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try train_kernels.encodeRmsNormFwdTrain(&enc, BufferSlice.whole(&h_gpu), BufferSlice.whole(&fn_buf), BufferSlice.whole(&normed_gpu), BufferSlice.whole(&inv_rms_gpu), rows, d, qcfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try encodeLinearFwd(&enc, train_kernels, BufferSlice.whole(&normed_gpu), BufferSlice.whole(&act_bf16_gpu), BufferSlice.whole(&lm_buf), BufferSlice.whole(&logits_gpu), rows, v, d, use_bf16, true);
+            enc.memoryBarrier();
+            try train_kernels.encodeTopKExtract(&enc, BufferSlice.whole(&logits_gpu), BufferSlice.whole(&ids_gpu), BufferSlice.whole(&probs_gpu), lc, seq_len, v, top_k, true, true, inv_tau);
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, null, "offline_topk_qwen38_head");
+
+            const out_rows = lc * t_per_win;
+            const id_bytes = (try ids_gpu.asBytesConst())[0 .. out_rows * top_k * @sizeOf(u32)];
+            const id_ptr: [*]const u32 = @ptrCast(@alignCast(id_bytes.ptr));
+            const pr_bytes = (try probs_gpu.asBytesConst())[0 .. out_rows * top_k * @sizeOf(f32)];
+            const pr_ptr: [*]const f32 = @ptrCast(@alignCast(pr_bytes.ptr));
+
+            const chunk_out_bytes = lc * hdr.windowBytes();
+            packTopKRowsToBytes(id_ptr[0 .. out_rows * top_k], pr_ptr[0 .. out_rows * top_k], out_rows, top_k, packed_chunk[0..chunk_out_bytes]);
+            try writeAllToFile(out_file, io, &file_off, packed_chunk[0..chunk_out_bytes]);
+
+            lc_off = lc_end;
+        }
+        w_start = w_end;
+    }
+
+    if (log_writer) |lw| {
+        const wall_s = @as(f64, @floatFromInt(nowNs() - t0)) * 1e-9;
+        try lw.print(
+            "[Offline Top-K Cache Qwen3.8] Wrote {d} bytes ({d:.1} MiB) in {d:.2}s | peak_gpu={d:.2} GiB\n",
+            .{ file_off, @as(f64, @floatFromInt(file_off)) / (1024.0 * 1024.0), wall_s, @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0 * 1024.0) },
+        );
+        try lw.flush();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Frozen-Backbone Rank-R LoRA (FP32 Adapters + Exact Weight Folding)
 // ---------------------------------------------------------------------------
@@ -602,10 +1136,17 @@ pub const LoRAProjViews = struct {
 };
 
 pub const LoRALayerViews = struct {
-    w_q: LoRAProjViews,
-    w_k: LoRAProjViews,
-    w_v: LoRAProjViews,
-    w_o: LoRAProjViews,
+    layer_kind: photon.weights.LayerKind = .full_attention,
+    // Full-attention adapters (valid when layer_kind == .full_attention; undefined for .linear_attention)
+    w_q: LoRAProjViews = undefined,
+    w_k: LoRAProjViews = undefined,
+    w_v: LoRAProjViews = undefined,
+    w_o: LoRAProjViews = undefined,
+    // GDN adapters (populated when layer_kind == .linear_attention)
+    in_proj_qkv: ?LoRAProjViews = null,
+    in_proj_z: ?LoRAProjViews = null,
+    out_proj: ?LoRAProjViews = null,
+    // Shared SwiGLU FFN adapters
     w_gate: LoRAProjViews,
     w_up: LoRAProjViews,
     w_down: LoRAProjViews,
@@ -711,26 +1252,67 @@ pub const MetalLoRAState = struct {
 
     levels: []LoRALevelViews,
 
-    fn calcStackProjBytes(cfg: *const PhotonConfig, rank: usize, n_layers: usize) usize {
+    fn layerIsGdn(cfg: *const PhotonConfig, gdn_mask: u64, li: usize) bool {
+        if (!cfg.has_gdn_layers or li >= 64) return false;
+        return (gdn_mask & (@as(u64, 1) << @intCast(li))) != 0;
+    }
+
+    fn calcStackProjBytes(cfg: *const PhotonConfig, rank: usize, n_layers: usize, gdn_mask: u64) struct { bytes: usize, params: u64 } {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+
         var cursor: usize = 0;
-        for (0..n_layers) |_| {
-            inline for (.{
-                .{ d, q_dim },
-                .{ d, kv_dim },
-                .{ d, kv_dim },
-                .{ q_dim, d },
-                .{ d, cfg.d_ff },
-                .{ d, cfg.d_ff },
-                .{ cfg.d_ff, d },
-            }) |dims| {
-                LoraArena.sizeFloats(&cursor, rank * dims[0]); // A
-                LoraArena.sizeFloats(&cursor, dims[1] * rank); // B
+        var params: u64 = 0;
+        for (0..n_layers) |li| {
+            if (layerIsGdn(cfg, gdn_mask, li)) {
+                inline for (.{
+                    .{ d, conv_dim },
+                    .{ d, val_dim },
+                    .{ val_dim, d },
+                    .{ d, cfg.d_ff },
+                    .{ d, cfg.d_ff },
+                    .{ cfg.d_ff, d },
+                }) |dims| {
+                    LoraArena.sizeFloats(&cursor, rank * dims[0]);
+                    LoraArena.sizeFloats(&cursor, dims[1] * rank);
+                    params += @as(u64, @intCast(rank)) * @as(u64, @intCast(dims[0] + dims[1]));
+                }
+            } else {
+                inline for (.{
+                    .{ d, q_proj_out },
+                    .{ d, kv_dim },
+                    .{ d, kv_dim },
+                    .{ q_dim, d },
+                    .{ d, cfg.d_ff },
+                    .{ d, cfg.d_ff },
+                    .{ cfg.d_ff, d },
+                }) |dims| {
+                    LoraArena.sizeFloats(&cursor, rank * dims[0]);
+                    LoraArena.sizeFloats(&cursor, dims[1] * rank);
+                    params += @as(u64, @intCast(rank)) * @as(u64, @intCast(dims[0] + dims[1]));
+                }
             }
         }
-        return cursor;
+        return .{ .bytes = cursor, .params = params };
+    }
+
+    pub fn estimateGpuBytes(cfg: PhotonConfig, lora_cfg: LoRAConfig) struct { total_bytes: u64, total_params: u64 } {
+        if (!lora_cfg.isEnabled()) return .{ .total_bytes = 0, .total_params = 0 };
+        const rank: usize = @intCast(lora_cfg.rank);
+        var per_arena_bytes: usize = 0;
+        var total_params: u64 = 0;
+        for (0..cfg.num_levels) |lvl| {
+            const eb = calcStackProjBytes(&cfg, rank, cfg.encLayersAt(lvl), cfg.enc_gdn_mask[lvl]);
+            const db = calcStackProjBytes(&cfg, rank, cfg.decLayersAt(lvl), cfg.dec_gdn_mask[lvl]);
+            per_arena_bytes += eb.bytes + db.bytes;
+            total_params += eb.params + db.params;
+        }
+        const aligned: u64 = @intCast(@max(LoraArena.align256(per_arena_bytes), 4096));
+        return .{ .total_bytes = aligned * 4, .total_params = total_params };
     }
 
     fn allocProj(
@@ -763,6 +1345,46 @@ pub const MetalLoRAState = struct {
         return p;
     }
 
+    fn allocLayerViews(
+        cfg: *const PhotonConfig,
+        is_gdn: bool,
+        w_ar: *LoraArena,
+        g_ar: *LoraArena,
+        m_ar: *LoraArena,
+        v_ar: *LoraArena,
+        rank: usize,
+        rng: *DeterministicRng,
+    ) LoRALayerViews {
+        const d = cfg.d_model;
+        if (is_gdn) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            return .{
+                .layer_kind = .linear_attention,
+                .in_proj_qkv = allocProj(w_ar, g_ar, m_ar, v_ar, d, conv_dim, rank, rng),
+                .in_proj_z = allocProj(w_ar, g_ar, m_ar, v_ar, d, val_dim, rank, rng),
+                .out_proj = allocProj(w_ar, g_ar, m_ar, v_ar, val_dim, d, rank, rng),
+                .w_gate = allocProj(w_ar, g_ar, m_ar, v_ar, d, cfg.d_ff, rank, rng),
+                .w_up = allocProj(w_ar, g_ar, m_ar, v_ar, d, cfg.d_ff, rank, rng),
+                .w_down = allocProj(w_ar, g_ar, m_ar, v_ar, cfg.d_ff, d, rank, rng),
+            };
+        } else {
+            const q_dim = cfg.n_heads * cfg.head_dim;
+            const q_proj_out = cfg.qProjOutDim();
+            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            return .{
+                .layer_kind = .full_attention,
+                .w_q = allocProj(w_ar, g_ar, m_ar, v_ar, d, q_proj_out, rank, rng),
+                .w_k = allocProj(w_ar, g_ar, m_ar, v_ar, d, kv_dim, rank, rng),
+                .w_v = allocProj(w_ar, g_ar, m_ar, v_ar, d, kv_dim, rank, rng),
+                .w_o = allocProj(w_ar, g_ar, m_ar, v_ar, q_dim, d, rank, rng),
+                .w_gate = allocProj(w_ar, g_ar, m_ar, v_ar, d, cfg.d_ff, rank, rng),
+                .w_up = allocProj(w_ar, g_ar, m_ar, v_ar, d, cfg.d_ff, rank, rng),
+                .w_down = allocProj(w_ar, g_ar, m_ar, v_ar, cfg.d_ff, d, rank, rng),
+            };
+        }
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         device: *Device,
@@ -771,25 +1393,16 @@ pub const MetalLoRAState = struct {
     ) (LoraError || core.MetalError || std.mem.Allocator.Error)!MetalLoRAState {
         if (lora_cfg.rank == 0) return error.InvalidLoRARank;
         const rank = lora_cfg.rank;
-        const d = cfg.d_model;
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
         var total_bytes: usize = 0;
         var total_params: u64 = 0;
-        const params_per_layer: u64 = @intCast(
-            rank * (d + q_dim) +
-                2 * rank * (d + kv_dim) +
-                rank * (q_dim + d) +
-                2 * rank * (d + cfg.d_ff) +
-                rank * (cfg.d_ff + d),
-        );
         for (0..cfg.num_levels) |lvl| {
             const ne = cfg.encLayersAt(lvl);
             const nd = cfg.decLayersAt(lvl);
-            total_bytes += calcStackProjBytes(&cfg, rank, ne);
-            total_bytes += calcStackProjBytes(&cfg, rank, nd);
-            total_params += (@as(u64, ne) + @as(u64, nd)) * params_per_layer;
+            const enc_sz = calcStackProjBytes(&cfg, rank, ne, cfg.enc_gdn_mask[lvl]);
+            const dec_sz = calcStackProjBytes(&cfg, rank, nd, cfg.dec_gdn_mask[lvl]);
+            total_bytes += enc_sz.bytes + dec_sz.bytes;
+            total_params += enc_sz.params + dec_sz.params;
         }
 
         var w_arena = try LoraArena.initCapacity(allocator, device, total_bytes + 4096);
@@ -817,29 +1430,13 @@ pub const MetalLoRAState = struct {
             const nd = cfg.decLayersAt(lvl);
             const enc_l = try allocator.alloc(LoRALayerViews, ne);
             errdefer allocator.free(enc_l);
-            for (enc_l) |*l| {
-                l.* = .{
-                    .w_q = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, q_dim, rank, &rng),
-                    .w_k = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, kv_dim, rank, &rng),
-                    .w_v = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, kv_dim, rank, &rng),
-                    .w_o = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, q_dim, d, rank, &rng),
-                    .w_gate = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, cfg.d_ff, rank, &rng),
-                    .w_up = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, cfg.d_ff, rank, &rng),
-                    .w_down = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, cfg.d_ff, d, rank, &rng),
-                };
+            for (enc_l, 0..) |*l, li| {
+                l.* = allocLayerViews(&cfg, cfg.encLayerIsGdn(lvl, li), &w_arena, &g_arena, &m_arena, &v_arena, rank, &rng);
             }
             const dec_l = try allocator.alloc(LoRALayerViews, nd);
             errdefer allocator.free(dec_l);
-            for (dec_l) |*l| {
-                l.* = .{
-                    .w_q = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, q_dim, rank, &rng),
-                    .w_k = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, kv_dim, rank, &rng),
-                    .w_v = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, kv_dim, rank, &rng),
-                    .w_o = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, q_dim, d, rank, &rng),
-                    .w_gate = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, cfg.d_ff, rank, &rng),
-                    .w_up = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, d, cfg.d_ff, rank, &rng),
-                    .w_down = allocProj(&w_arena, &g_arena, &m_arena, &v_arena, cfg.d_ff, d, rank, &rng),
-                };
+            for (dec_l, 0..) |*l, li| {
+                l.* = allocLayerViews(&cfg, cfg.decLayerIsGdn(lvl, li), &w_arena, &g_arena, &m_arena, &v_arena, rank, &rng);
             }
             levels[lvl] = .{
                 .encoder = .{ .layers = enc_l },
@@ -914,9 +1511,14 @@ pub const MetalLoRAState = struct {
     pub fn ensureScratch(self: *MetalLoRAState, max_rows: usize) (core.MetalError || std.mem.Allocator.Error)!void {
         if (max_rows <= self.scratch_rows_cap and self.scratch_arena.buf != null) return;
         const r = self.lora_cfg.rank;
-        const q_dim = self.cfg.n_heads * self.cfg.head_dim;
+        const q_proj_out = self.cfg.qProjOutDim();
         const kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
-        const max_out = @max(self.cfg.d_model, @max(self.cfg.d_ff, @max(q_dim, kv_dim)));
+        const gdn_conv = if (self.cfg.has_gdn_layers) self.cfg.gdnConvDim() else 0;
+        const gdn_val = if (self.cfg.has_gdn_layers) self.cfg.gdnValueDim() else 0;
+        const max_out = @max(
+            self.cfg.d_model,
+            @max(self.cfg.d_ff, @max(q_proj_out, @max(kv_dim, @max(gdn_conv, gdn_val)))),
+        );
         var bytes: usize = 0;
         LoraArena.sizeFloats(&bytes, max_rows * r); // h_tmp
         LoraArena.sizeFloats(&bytes, max_rows * r); // h_scaled
@@ -991,19 +1593,50 @@ pub const MetalLoRAState = struct {
         }
     }
 
+    fn accumProjGradNormSq(p: *const LoRAProjViews, sum: *f64) void {
+        for (p.da.data) |g| sum.* += @as(f64, @floatCast(g)) * @as(f64, @floatCast(g));
+        for (p.db.data) |g| sum.* += @as(f64, @floatCast(g)) * @as(f64, @floatCast(g));
+    }
+
     pub fn gradNormSq(self: *const MetalLoRAState) f64 {
         var sum: f64 = 0.0;
         for (self.levels) |*lv| {
             for ([_]LoRAStackViews{ lv.encoder, lv.decoder }) |st| {
                 for (st.layers) |*l| {
-                    inline for (.{ l.w_q, l.w_k, l.w_v, l.w_o, l.w_gate, l.w_up, l.w_down }) |p| {
-                        for (p.da.data) |g| sum += @as(f64, @floatCast(g)) * @as(f64, @floatCast(g));
-                        for (p.db.data) |g| sum += @as(f64, @floatCast(g)) * @as(f64, @floatCast(g));
+                    if (l.layer_kind == .linear_attention) {
+                        accumProjGradNormSq(&l.in_proj_qkv.?, &sum);
+                        accumProjGradNormSq(&l.in_proj_z.?, &sum);
+                        accumProjGradNormSq(&l.out_proj.?, &sum);
+                    } else {
+                        accumProjGradNormSq(&l.w_q, &sum);
+                        accumProjGradNormSq(&l.w_k, &sum);
+                        accumProjGradNormSq(&l.w_v, &sum);
+                        accumProjGradNormSq(&l.w_o, &sum);
                     }
+                    accumProjGradNormSq(&l.w_gate, &sum);
+                    accumProjGradNormSq(&l.w_up, &sum);
+                    accumProjGradNormSq(&l.w_down, &sum);
                 }
             }
         }
         return sum;
+    }
+
+    fn encodeProjAdamW(
+        enc: *ComputeEncoder,
+        train_kernels: *const TrainKernelLib,
+        p: *const LoRAProjViews,
+        eff_lr: f32,
+        beta1: f32,
+        beta2: f32,
+        inv_bc1: f32,
+        inv_bc2: f32,
+        eps: f32,
+        weight_decay: f32,
+        clip_scale: f32,
+    ) core.MetalError!void {
+        try train_kernels.encodeAdamWStep(enc, p.a.slice, p.da.slice, p.ma.slice, p.va.slice, p.a.data.len, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale, true);
+        try train_kernels.encodeAdamWStep(enc, p.b.slice, p.db.slice, p.mb.slice, p.vb.slice, p.b.data.len, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale, true);
     }
 
     /// Runs GPU decoupled AdamW update on all LoRA `(A, B)` parameters and zeroes LoRA gradients.
@@ -1027,10 +1660,19 @@ pub const MetalLoRAState = struct {
         for (self.levels) |*lv| {
             for ([_]LoRAStackViews{ lv.encoder, lv.decoder }) |st| {
                 for (st.layers) |*l| {
-                    inline for (.{ l.w_q, l.w_k, l.w_v, l.w_o, l.w_gate, l.w_up, l.w_down }) |p| {
-                        try train_kernels.encodeAdamWStep(&enc, p.a.slice, p.da.slice, p.ma.slice, p.va.slice, p.a.data.len, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale, true);
-                        try train_kernels.encodeAdamWStep(&enc, p.b.slice, p.db.slice, p.mb.slice, p.vb.slice, p.b.data.len, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale, true);
+                    if (l.layer_kind == .linear_attention) {
+                        try encodeProjAdamW(&enc, train_kernels, &l.in_proj_qkv.?, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                        try encodeProjAdamW(&enc, train_kernels, &l.in_proj_z.?, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                        try encodeProjAdamW(&enc, train_kernels, &l.out_proj.?, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                    } else {
+                        try encodeProjAdamW(&enc, train_kernels, &l.w_q, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                        try encodeProjAdamW(&enc, train_kernels, &l.w_k, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                        try encodeProjAdamW(&enc, train_kernels, &l.w_v, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                        try encodeProjAdamW(&enc, train_kernels, &l.w_o, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
                     }
+                    try encodeProjAdamW(&enc, train_kernels, &l.w_gate, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                    try encodeProjAdamW(&enc, train_kernels, &l.w_up, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
+                    try encodeProjAdamW(&enc, train_kernels, &l.w_down, eff_lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay, clip_scale);
                 }
             }
         }
@@ -1038,17 +1680,26 @@ pub const MetalLoRAState = struct {
         _ = try TrainKernelLib.submitAndProfile(&cmd, null, "lora_adamw_step");
     }
 
-    fn foldProj(dst: *HostTensor, proj: *const LoRAProjViews, rank: usize, scale: f32) core.Error!void {
-        const w = try dst.asSliceMut(f32);
-        const out_dim = proj.out_dim;
+    /// Folds rows `[row_start .. row_start + row_count)` of a LoRA update `W += scale * (B @ A)`
+    /// into a contiguous FP32 row chunk `w_rows` (`len == row_count * proj.in_dim`).
+    pub fn foldProjRowsIntoSlice(
+        w_rows: []f32,
+        row_start: usize,
+        row_count: usize,
+        proj: *const LoRAProjViews,
+        rank: usize,
+        scale: f32,
+    ) void {
         const in_dim = proj.in_dim;
-        std.debug.assert(w.len == out_dim * in_dim);
+        std.debug.assert(row_start + row_count <= proj.out_dim);
+        std.debug.assert(w_rows.len == row_count * in_dim);
         const a = proj.a.data;
         const b = proj.b.data;
         const sc: f64 = @floatCast(scale);
 
-        for (0..out_dim) |o| {
-            const w_row = w[o * in_dim ..][0..in_dim];
+        for (0..row_count) |ri| {
+            const o = row_start + ri;
+            const w_row = w_rows[ri * in_dim ..][0..in_dim];
             const b_row = b[o * rank ..][0..rank];
             for (0..rank) |k| {
                 const sb: f32 = @floatCast(sc * @as(f64, @floatCast(b_row[k])));
@@ -1070,28 +1721,42 @@ pub const MetalLoRAState = struct {
         }
     }
 
+    /// Folds an entire LoRA update `W += scale * (B @ A)` into an FP32 matrix slice `[out_dim, in_dim]`.
+    pub fn foldProjIntoSlice(w: []f32, proj: *const LoRAProjViews, rank: usize, scale: f32) void {
+        foldProjRowsIntoSlice(w, 0, proj.out_dim, proj, rank, scale);
+    }
+
+    fn foldProj(dst: *HostTensor, proj: *const LoRAProjViews, rank: usize, scale: f32) core.Error!void {
+        const w = try dst.asSliceMut(f32);
+        foldProjIntoSlice(w, proj, rank, scale);
+    }
+
     /// Folds all LoRA updates `W += (alpha / r) * (B @ A)` cleanly back into `PhotonWeights`
     /// so exported `RFRT v1` checkpoints have ZERO runtime or schema overhead!
     pub fn foldIntoPhotonWeights(self: *const MetalLoRAState, weights: *PhotonWeights) core.Error!void {
         const rank = self.lora_cfg.rank;
         for (self.levels, weights.levels) |*llv, *wlv| {
-            for (llv.encoder.layers, wlv.encoder.layers) |*ll, *wl| {
-                try foldProj(&wl.w_q, &ll.w_q, rank, self.scale);
-                try foldProj(&wl.w_k, &ll.w_k, rank, self.scale);
-                try foldProj(&wl.w_v, &ll.w_v, rank, self.scale);
-                try foldProj(&wl.w_o, &ll.w_o, rank, self.scale);
-                try foldProj(&wl.w_gate, &ll.w_gate, rank, self.scale);
-                try foldProj(&wl.w_up, &ll.w_up, rank, self.scale);
-                try foldProj(&wl.w_down, &ll.w_down, rank, self.scale);
-            }
-            for (llv.decoder.layers, wlv.decoder.layers) |*ll, *wl| {
-                try foldProj(&wl.w_q, &ll.w_q, rank, self.scale);
-                try foldProj(&wl.w_k, &ll.w_k, rank, self.scale);
-                try foldProj(&wl.w_v, &ll.w_v, rank, self.scale);
-                try foldProj(&wl.w_o, &ll.w_o, rank, self.scale);
-                try foldProj(&wl.w_gate, &ll.w_gate, rank, self.scale);
-                try foldProj(&wl.w_up, &ll.w_up, rank, self.scale);
-                try foldProj(&wl.w_down, &ll.w_down, rank, self.scale);
+            const stack_pairs = .{
+                .{ llv.encoder.layers, wlv.encoder.layers },
+                .{ llv.decoder.layers, wlv.decoder.layers },
+            };
+            inline for (stack_pairs) |sp| {
+                for (sp[0], sp[1]) |*ll, *wl| {
+                    if (ll.layer_kind == .linear_attention) {
+                        const gdn = &wl.gdn.?;
+                        try foldProj(&gdn.in_proj_qkv, &ll.in_proj_qkv.?, rank, self.scale);
+                        try foldProj(&gdn.in_proj_z, &ll.in_proj_z.?, rank, self.scale);
+                        try foldProj(&gdn.out_proj, &ll.out_proj.?, rank, self.scale);
+                    } else {
+                        try foldProj(&wl.w_q, &ll.w_q, rank, self.scale);
+                        try foldProj(&wl.w_k, &ll.w_k, rank, self.scale);
+                        try foldProj(&wl.w_v, &ll.w_v, rank, self.scale);
+                        try foldProj(&wl.w_o, &ll.w_o, rank, self.scale);
+                    }
+                    try foldProj(&wl.w_gate, &ll.w_gate, rank, self.scale);
+                    try foldProj(&wl.w_up, &ll.w_up, rank, self.scale);
+                    try foldProj(&wl.w_down, &ll.w_down, rank, self.scale);
+                }
             }
         }
     }

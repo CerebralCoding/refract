@@ -29,10 +29,64 @@ pub const StackConfig = struct {
     has_qk_norm: bool = false,
     nope_mask: u64 = 0,
     rope_stride: f32 = 1.0,
+    has_attn_output_gate: bool = false,
+    rotary_dim: usize = 0,
+    has_gdn_layers: bool = false,
+    gdn_mask: u64 = 0,
+    linear_num_key_heads: usize = 0,
+    linear_num_value_heads: usize = 0,
+    linear_key_head_dim: usize = 128,
+    linear_value_head_dim: usize = 128,
+    linear_conv_kernel_dim: usize = 4,
 
     pub fn layerUsesRope(self: StackConfig, li: usize) bool {
         if (li >= 64) return true;
         return (self.nope_mask & (@as(u64, 1) << @intCast(li))) == 0;
+    }
+
+    pub fn layerIsGdn(self: StackConfig, li: usize) bool {
+        if (!self.has_gdn_layers or li >= 64) return false;
+        return (self.gdn_mask & (@as(u64, 1) << @intCast(li))) != 0;
+    }
+
+    pub fn effectiveRotaryDim(self: StackConfig) usize {
+        return if (self.rotary_dim == 0) self.head_dim else self.rotary_dim;
+    }
+
+    pub fn usesPartialRope(self: StackConfig) bool {
+        return self.effectiveRotaryDim() < self.head_dim;
+    }
+
+    pub fn qProjOutDim(self: StackConfig) usize {
+        const q_dim = self.n_heads * self.head_dim;
+        return if (self.has_attn_output_gate) 2 * q_dim else q_dim;
+    }
+
+    pub fn gdnKeyDim(self: StackConfig) usize {
+        return self.linear_num_key_heads * self.linear_key_head_dim;
+    }
+
+    pub fn gdnValueDim(self: StackConfig) usize {
+        return self.linear_num_value_heads * self.linear_value_head_dim;
+    }
+
+    pub fn gdnConvDim(self: StackConfig) usize {
+        return 2 * self.gdnKeyDim() + self.gdnValueDim();
+    }
+
+    pub fn hasAnyGdnLayer(self: StackConfig) bool {
+        if (!self.has_gdn_layers or self.gdn_mask == 0) return false;
+        for (0..self.n_layers) |li| {
+            if (self.layerIsGdn(li)) return true;
+        }
+        return false;
+    }
+
+    pub fn hasAnyFullAttnLayer(self: StackConfig) bool {
+        for (0..self.n_layers) |li| {
+            if (!self.layerIsGdn(li)) return true;
+        }
+        return false;
     }
 
     pub fn fromPhoton(cfg: *const PhotonConfig) StackConfig {
@@ -47,6 +101,14 @@ pub const StackConfig = struct {
             .norm_eps = cfg.norm_eps,
             .has_qkv_bias = cfg.has_qkv_bias,
             .has_qk_norm = cfg.has_qk_norm,
+            .has_attn_output_gate = cfg.has_attn_output_gate,
+            .rotary_dim = cfg.rotaryDim(),
+            .has_gdn_layers = cfg.has_gdn_layers,
+            .linear_num_key_heads = cfg.linear_num_key_heads,
+            .linear_num_value_heads = cfg.linear_num_value_heads,
+            .linear_key_head_dim = cfg.linear_key_head_dim,
+            .linear_value_head_dim = cfg.linear_value_head_dim,
+            .linear_conv_kernel_dim = cfg.linear_conv_kernel_dim,
         };
     }
 
@@ -64,6 +126,15 @@ pub const StackConfig = struct {
             .has_qk_norm = cfg.has_qk_norm,
             .nope_mask = cfg.enc_nope_mask[lvl],
             .rope_stride = cfg.encRopeStrideAt(lvl),
+            .has_attn_output_gate = cfg.has_attn_output_gate,
+            .rotary_dim = cfg.rotaryDim(),
+            .has_gdn_layers = cfg.has_gdn_layers,
+            .gdn_mask = cfg.enc_gdn_mask[lvl],
+            .linear_num_key_heads = cfg.linear_num_key_heads,
+            .linear_num_value_heads = cfg.linear_num_value_heads,
+            .linear_key_head_dim = cfg.linear_key_head_dim,
+            .linear_value_head_dim = cfg.linear_value_head_dim,
+            .linear_conv_kernel_dim = cfg.linear_conv_kernel_dim,
         };
     }
 
@@ -81,6 +152,15 @@ pub const StackConfig = struct {
             .has_qk_norm = cfg.has_qk_norm,
             .nope_mask = cfg.dec_nope_mask[lvl],
             .rope_stride = 1.0,
+            .has_attn_output_gate = cfg.has_attn_output_gate,
+            .rotary_dim = cfg.rotaryDim(),
+            .has_gdn_layers = cfg.has_gdn_layers,
+            .gdn_mask = cfg.dec_gdn_mask[lvl],
+            .linear_num_key_heads = cfg.linear_num_key_heads,
+            .linear_num_value_heads = cfg.linear_num_value_heads,
+            .linear_key_head_dim = cfg.linear_key_head_dim,
+            .linear_value_head_dim = cfg.linear_value_head_dim,
+            .linear_conv_kernel_dim = cfg.linear_conv_kernel_dim,
         };
     }
 };

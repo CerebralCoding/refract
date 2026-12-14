@@ -10,6 +10,7 @@ const teacher = @import("teacher.zig");
 const conv_init = @import("init.zig");
 const calibrate = @import("calibrate.zig");
 const lora = @import("lora.zig");
+const wsp = @import("wsp.zig");
 
 const MetalError = core.MetalError;
 const Device = metal.Device;
@@ -34,7 +35,9 @@ const StepLossMetrics = calibrate.StepLossMetrics;
 const HiddenAlignLossConfig = calibrate.HiddenAlignLossConfig;
 const HiddenAlignMetrics = calibrate.HiddenAlignMetrics;
 
-pub const Error = calibrate.Error || MetalError || lora.LoraError || std.Io.File.ReadPositionalError || error{
+pub const Error = calibrate.Error || MetalError || lora.LoraError || wsp.WspError ||
+    std.Io.Dir.OpenError || std.Io.File.OpenError || std.Io.File.ReadPositionalError ||
+    std.Io.Dir.ReadFileAllocError || std.Io.Dir.CreateDirPathError || error{
     EmptyBatch,
     MismatchedSequenceLength,
     UnsupportedBatchMask,
@@ -265,7 +268,28 @@ const SharedArena = struct {
 // Dense Teacher Metal GPU Forward Runner (All 30/32 Layers + LM Head in 1 CB)
 // ---------------------------------------------------------------------------
 
+const MetalGdnLayerViews = struct {
+    in_proj_qkv: SharedView, // [conv_dim, D]
+    in_proj_z: SharedView, // [val_dim, D]
+    in_proj_b: SharedView, // [hv, D]
+    in_proj_a: SharedView, // [hv, D]
+    conv1d_weight: SharedView, // [conv_dim, ck]
+    a_log: SharedView, // [hv]
+    dt_bias: SharedView, // [hv]
+    norm_weight: SharedView, // [dv]
+    out_proj: SharedView, // [D, val_dim]
+};
+
+const MetalGdnLayerBf16Views = struct {
+    in_proj_qkv: SharedU16View,
+    in_proj_z: SharedU16View,
+    in_proj_b: SharedU16View,
+    in_proj_a: SharedU16View,
+    out_proj: SharedU16View,
+};
+
 const MetalLayerViews = struct {
+    layer_kind: photon.weights.LayerKind = .full_attention,
     attn_norm: SharedView,
     w_q: SharedView,
     w_k: SharedView,
@@ -276,6 +300,7 @@ const MetalLayerViews = struct {
     v_bias: ?SharedView = null,
     q_norm: ?SharedView = null,
     k_norm: ?SharedView = null,
+    gdn: ?MetalGdnLayerViews = null,
     ffn_norm: SharedView,
     w_gate: SharedView,
     w_up: SharedView,
@@ -283,10 +308,12 @@ const MetalLayerViews = struct {
 };
 
 const MetalLayerBf16Views = struct {
+    layer_kind: photon.weights.LayerKind = .full_attention,
     w_q: SharedU16View,
     w_k: SharedU16View,
     w_v: SharedU16View,
     w_o: SharedU16View,
+    gdn: ?MetalGdnLayerBf16Views = null,
     w_gate: SharedU16View,
     w_up: SharedU16View,
     w_down: SharedU16View,
@@ -1535,6 +1562,7 @@ const MetalModelViews = struct {
 };
 
 const MetalModelBf16Views = struct {
+    dec_embed: ?SharedU16View = null,
     lm_head: SharedU16View,
     levels: []MetalLevelBf16Views,
 };
@@ -1582,19 +1610,29 @@ const MetalParamArena = struct {
         return calcMaskedBytes(cfg, null, false);
     }
 
+    fn layerIsGdn(cfg: *const PhotonConfig, stack_idx: usize, lvl: usize, li: usize) bool {
+        return if (stack_idx == 0) cfg.encLayerIsGdn(lvl, li) else cfg.decLayerIsGdn(lvl, li);
+    }
+
     fn calcMaskedBytes(cfg: *const PhotonConfig, mask_opt: ?*const TrainableMask, only_trainable: bool) usize {
         var cursor: usize = 0;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const d = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
+        const conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const hv = cfg.linear_num_value_heads;
+        const dv = cfg.linear_value_head_dim;
+        const ck = cfg.linear_conv_kernel_dim;
 
         SharedArena.sizeFloats(&cursor, 1); // shared 1-float sentinel for omitted frozen views
 
         if (!only_trainable or mask_opt == null or mask_opt.?.enc_embed) {
             SharedArena.sizeFloats(&cursor, cfg.vocab_size * cfg.d_0_enc);
         }
-        if (!only_trainable or mask_opt == null or mask_opt.?.dec_embed) {
+        if (mask_opt == null or mask_opt.?.dec_embed) {
             SharedArena.sizeFloats(&cursor, cfg.vocab_size * d_0_dec);
         }
         const lm_head_alloc = if (only_trainable)
@@ -1645,23 +1683,40 @@ const MetalParamArena = struct {
                         (if (stack_idx == 0) m.isEncLayerTrainable(lvl, li) else m.isDecLayerTrainable(lvl, li))
                     else
                         true;
-                    if (!only_trainable or lay_train) SharedArena.sizeFloats(&cursor, d); // attn_norm
-                    if (lay_train) {
-                        SharedArena.sizeFloats(&cursor, q_dim * d);
-                        SharedArena.sizeFloats(&cursor, kv_dim * d);
-                        SharedArena.sizeFloats(&cursor, kv_dim * d);
-                        SharedArena.sizeFloats(&cursor, d * q_dim);
+                    const alloc_1d = (!only_trainable or lay_train);
+                    if (alloc_1d) SharedArena.sizeFloats(&cursor, d); // attn_norm
+                    if (layerIsGdn(cfg, stack_idx, lvl, li)) {
+                        if (lay_train) {
+                            SharedArena.sizeFloats(&cursor, conv_dim * d); // in_proj_qkv
+                            SharedArena.sizeFloats(&cursor, val_dim * d); // in_proj_z
+                            SharedArena.sizeFloats(&cursor, hv * d); // in_proj_b
+                            SharedArena.sizeFloats(&cursor, hv * d); // in_proj_a
+                            SharedArena.sizeFloats(&cursor, d * val_dim); // out_proj
+                        }
+                        if (alloc_1d) {
+                            SharedArena.sizeFloats(&cursor, conv_dim * ck); // conv1d_weight
+                            SharedArena.sizeFloats(&cursor, hv); // a_log
+                            SharedArena.sizeFloats(&cursor, hv); // dt_bias
+                            SharedArena.sizeFloats(&cursor, dv); // norm_weight
+                        }
+                    } else {
+                        if (lay_train) {
+                            SharedArena.sizeFloats(&cursor, q_proj_out * d);
+                            SharedArena.sizeFloats(&cursor, kv_dim * d);
+                            SharedArena.sizeFloats(&cursor, kv_dim * d);
+                            SharedArena.sizeFloats(&cursor, d * q_dim);
+                        }
+                        if (cfg.has_qkv_bias and alloc_1d) {
+                            SharedArena.sizeFloats(&cursor, q_proj_out);
+                            SharedArena.sizeFloats(&cursor, kv_dim);
+                            SharedArena.sizeFloats(&cursor, kv_dim);
+                        }
+                        if (cfg.has_qk_norm and alloc_1d) {
+                            SharedArena.sizeFloats(&cursor, cfg.head_dim);
+                            SharedArena.sizeFloats(&cursor, cfg.head_dim);
+                        }
                     }
-                    if (cfg.has_qkv_bias and (!only_trainable or lay_train)) {
-                        SharedArena.sizeFloats(&cursor, q_dim);
-                        SharedArena.sizeFloats(&cursor, kv_dim);
-                        SharedArena.sizeFloats(&cursor, kv_dim);
-                    }
-                    if (cfg.has_qk_norm and (!only_trainable or lay_train)) {
-                        SharedArena.sizeFloats(&cursor, cfg.head_dim);
-                        SharedArena.sizeFloats(&cursor, cfg.head_dim);
-                    }
-                    if (!only_trainable or lay_train) SharedArena.sizeFloats(&cursor, d); // ffn_norm
+                    if (alloc_1d) SharedArena.sizeFloats(&cursor, d); // ffn_norm
                     if (lay_train) {
                         SharedArena.sizeFloats(&cursor, cfg.d_ff * d);
                         SharedArena.sizeFloats(&cursor, cfg.d_ff * d);
@@ -1683,6 +1738,76 @@ const MetalParamArena = struct {
         return cursor;
     }
 
+    fn allocLayerViewsMasked(
+        cfg: *const PhotonConfig,
+        arena: *SharedArena,
+        sentinel: SharedView,
+        is_gdn: bool,
+        lay_train: bool,
+        only_trainable: bool,
+    ) MetalLayerViews {
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const d = cfg.d_model;
+        const alloc_1d = (!only_trainable or lay_train);
+
+        if (is_gdn) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hv = cfg.linear_num_value_heads;
+            const dv = cfg.linear_value_head_dim;
+            const ck = cfg.linear_conv_kernel_dim;
+            return .{
+                .layer_kind = .linear_attention,
+                .attn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+                .w_q = sentinel,
+                .w_k = sentinel,
+                .w_v = sentinel,
+                .w_o = sentinel,
+                .q_bias = null,
+                .k_bias = null,
+                .v_bias = null,
+                .q_norm = null,
+                .k_norm = null,
+                .gdn = .{
+                    .in_proj_qkv = if (lay_train) arena.allocFloats(conv_dim * d) else sentinel,
+                    .in_proj_z = if (lay_train) arena.allocFloats(val_dim * d) else sentinel,
+                    .in_proj_b = if (lay_train) arena.allocFloats(hv * d) else sentinel,
+                    .in_proj_a = if (lay_train) arena.allocFloats(hv * d) else sentinel,
+                    .conv1d_weight = if (alloc_1d) arena.allocFloats(conv_dim * ck) else sentinel,
+                    .a_log = if (alloc_1d) arena.allocFloats(hv) else sentinel,
+                    .dt_bias = if (alloc_1d) arena.allocFloats(hv) else sentinel,
+                    .norm_weight = if (alloc_1d) arena.allocFloats(dv) else sentinel,
+                    .out_proj = if (lay_train) arena.allocFloats(d * val_dim) else sentinel,
+                },
+                .ffn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+                .w_gate = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+                .w_up = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+                .w_down = if (lay_train) arena.allocFloats(d * cfg.d_ff) else sentinel,
+            };
+        }
+
+        return .{
+            .layer_kind = .full_attention,
+            .attn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+            .w_q = if (lay_train) arena.allocFloats(q_proj_out * d) else sentinel,
+            .w_k = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
+            .w_v = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
+            .w_o = if (lay_train) arena.allocFloats(d * q_dim) else sentinel,
+            .q_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(q_proj_out) else sentinel) else null,
+            .k_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
+            .v_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
+            .q_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
+            .k_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
+            .gdn = null,
+            .ffn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+            .w_gate = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+            .w_up = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+            .w_down = if (lay_train) arena.allocFloats(d * cfg.d_ff) else sentinel,
+        };
+    }
+
     fn allocViewsMasked(
         allocator: std.mem.Allocator,
         cfg: *const PhotonConfig,
@@ -1690,8 +1815,6 @@ const MetalParamArena = struct {
         mask_opt: ?*const TrainableMask,
         only_trainable: bool,
     ) std.mem.Allocator.Error!MetalModelViews {
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const d = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
 
@@ -1702,7 +1825,7 @@ const MetalParamArena = struct {
             arena.allocFloats(cfg.vocab_size * cfg.d_0_enc)
         else
             sentinel;
-        const dec_embed = if (!only_trainable or mask_opt == null or mask_opt.?.dec_embed)
+        const dec_embed = if (mask_opt == null or mask_opt.?.dec_embed)
             arena.allocFloats(cfg.vocab_size * d_0_dec)
         else
             sentinel;
@@ -1754,23 +1877,7 @@ const MetalParamArena = struct {
             errdefer allocator.free(enc_layers);
             for (enc_layers, 0..) |*l, li| {
                 const lay_train = (mask_opt == null or mask_opt.?.isEncLayerTrainable(lvl, li));
-                const alloc_1d = (!only_trainable or lay_train);
-                l.* = .{
-                    .attn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
-                    .w_q = if (lay_train) arena.allocFloats(q_dim * d) else sentinel,
-                    .w_k = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
-                    .w_v = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
-                    .w_o = if (lay_train) arena.allocFloats(d * q_dim) else sentinel,
-                    .q_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(q_dim) else sentinel) else null,
-                    .k_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
-                    .v_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
-                    .q_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
-                    .k_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
-                    .ffn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
-                    .w_gate = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
-                    .w_up = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
-                    .w_down = if (lay_train) arena.allocFloats(d * cfg.d_ff) else sentinel,
-                };
+                l.* = allocLayerViewsMasked(cfg, arena, sentinel, cfg.encLayerIsGdn(lvl, li), lay_train, only_trainable);
             }
             const enc_final_norm = if (!only_trainable or mask_opt == null or mask_opt.?.enc_final_norm[lvl])
                 arena.allocFloats(d)
@@ -1788,23 +1895,7 @@ const MetalParamArena = struct {
             errdefer allocator.free(dec_layers);
             for (dec_layers, 0..) |*l, li| {
                 const lay_train = (mask_opt == null or mask_opt.?.isDecLayerTrainable(lvl, li));
-                const alloc_1d = (!only_trainable or lay_train);
-                l.* = .{
-                    .attn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
-                    .w_q = if (lay_train) arena.allocFloats(q_dim * d) else sentinel,
-                    .w_k = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
-                    .w_v = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
-                    .w_o = if (lay_train) arena.allocFloats(d * q_dim) else sentinel,
-                    .q_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(q_dim) else sentinel) else null,
-                    .k_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
-                    .v_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
-                    .q_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
-                    .k_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
-                    .ffn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
-                    .w_gate = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
-                    .w_up = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
-                    .w_down = if (lay_train) arena.allocFloats(d * cfg.d_ff) else sentinel,
-                };
+                l.* = allocLayerViewsMasked(cfg, arena, sentinel, cfg.decLayerIsGdn(lvl, li), lay_train, only_trainable);
             }
             const dec_final_norm = if (!only_trainable or mask_opt == null or mask_opt.?.dec_final_norm[lvl])
                 arena.allocFloats(d)
@@ -1840,13 +1931,21 @@ const MetalParamArena = struct {
         allocator.free(mv.levels);
     }
 
-    fn calcTotalBf16Bytes(cfg: *const PhotonConfig) usize {
+    fn calcTotalBf16Bytes(cfg: *const PhotonConfig, include_dec_embed: bool) usize {
         var cursor: usize = 0;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const d = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
+        const conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const hv = cfg.linear_num_value_heads;
 
+        SharedArena.sizeU16s(&cursor, 1); // sentinel
+        if (include_dec_embed) {
+            SharedArena.sizeU16s(&cursor, cfg.vocab_size * d_0_dec); // frozen dec_embed
+        }
         SharedArena.sizeU16s(&cursor, cfg.vocab_size * d_0_dec); // lm_head
 
         for (0..cfg.num_levels) |lvl| {
@@ -1856,11 +1955,19 @@ const MetalParamArena = struct {
             }
             for (0..2) |stack_idx| {
                 const n_l = if (stack_idx == 0) cfg.encLayersAt(lvl) else cfg.decLayersAt(lvl);
-                for (0..n_l) |_| {
-                    SharedArena.sizeU16s(&cursor, q_dim * d);
-                    SharedArena.sizeU16s(&cursor, kv_dim * d);
-                    SharedArena.sizeU16s(&cursor, kv_dim * d);
-                    SharedArena.sizeU16s(&cursor, d * q_dim);
+                for (0..n_l) |li| {
+                    if (layerIsGdn(cfg, stack_idx, lvl, li)) {
+                        SharedArena.sizeU16s(&cursor, conv_dim * d);
+                        SharedArena.sizeU16s(&cursor, val_dim * d);
+                        SharedArena.sizeU16s(&cursor, hv * d);
+                        SharedArena.sizeU16s(&cursor, hv * d);
+                        SharedArena.sizeU16s(&cursor, d * val_dim);
+                    } else {
+                        SharedArena.sizeU16s(&cursor, q_proj_out * d);
+                        SharedArena.sizeU16s(&cursor, kv_dim * d);
+                        SharedArena.sizeU16s(&cursor, kv_dim * d);
+                        SharedArena.sizeU16s(&cursor, d * q_dim);
+                    }
                     SharedArena.sizeU16s(&cursor, cfg.d_ff * d);
                     SharedArena.sizeU16s(&cursor, cfg.d_ff * d);
                     SharedArena.sizeU16s(&cursor, d * cfg.d_ff);
@@ -1872,16 +1979,59 @@ const MetalParamArena = struct {
         return cursor;
     }
 
+    fn allocBf16LayerViews(cfg: *const PhotonConfig, arena: *SharedArena, sentinel: SharedU16View, is_gdn: bool) MetalLayerBf16Views {
+        const d = cfg.d_model;
+        if (is_gdn) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hv = cfg.linear_num_value_heads;
+            return .{
+                .layer_kind = .linear_attention,
+                .w_q = sentinel,
+                .w_k = sentinel,
+                .w_v = sentinel,
+                .w_o = sentinel,
+                .gdn = .{
+                    .in_proj_qkv = arena.allocU16s(conv_dim * d),
+                    .in_proj_z = arena.allocU16s(val_dim * d),
+                    .in_proj_b = arena.allocU16s(hv * d),
+                    .in_proj_a = arena.allocU16s(hv * d),
+                    .out_proj = arena.allocU16s(d * val_dim),
+                },
+                .w_gate = arena.allocU16s(cfg.d_ff * d),
+                .w_up = arena.allocU16s(cfg.d_ff * d),
+                .w_down = arena.allocU16s(d * cfg.d_ff),
+            };
+        }
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        return .{
+            .layer_kind = .full_attention,
+            .w_q = arena.allocU16s(q_proj_out * d),
+            .w_k = arena.allocU16s(kv_dim * d),
+            .w_v = arena.allocU16s(kv_dim * d),
+            .w_o = arena.allocU16s(d * q_dim),
+            .gdn = null,
+            .w_gate = arena.allocU16s(cfg.d_ff * d),
+            .w_up = arena.allocU16s(cfg.d_ff * d),
+            .w_down = arena.allocU16s(d * cfg.d_ff),
+        };
+    }
+
     fn allocBf16Views(
         allocator: std.mem.Allocator,
         cfg: *const PhotonConfig,
         arena: *SharedArena,
+        include_dec_embed: bool,
     ) std.mem.Allocator.Error!MetalModelBf16Views {
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const d = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
 
+        const sentinel = arena.allocU16s(1);
+        sentinel.data[0] = 0;
+
+        const dec_embed: ?SharedU16View = if (include_dec_embed) arena.allocU16s(cfg.vocab_size * d_0_dec) else null;
         const lm_head = arena.allocU16s(cfg.vocab_size * d_0_dec);
         const levels = try allocator.alloc(MetalLevelBf16Views, cfg.num_levels);
         var init_lvls: usize = 0;
@@ -1902,16 +2052,8 @@ const MetalParamArena = struct {
 
             const enc_layers = try allocator.alloc(MetalLayerBf16Views, cfg.encLayersAt(lvl));
             errdefer allocator.free(enc_layers);
-            for (enc_layers) |*l| {
-                l.* = .{
-                    .w_q = arena.allocU16s(q_dim * d),
-                    .w_k = arena.allocU16s(kv_dim * d),
-                    .w_v = arena.allocU16s(kv_dim * d),
-                    .w_o = arena.allocU16s(d * q_dim),
-                    .w_gate = arena.allocU16s(cfg.d_ff * d),
-                    .w_up = arena.allocU16s(cfg.d_ff * d),
-                    .w_down = arena.allocU16s(d * cfg.d_ff),
-                };
+            for (enc_layers, 0..) |*l, li| {
+                l.* = allocBf16LayerViews(cfg, arena, sentinel, cfg.encLayerIsGdn(lvl, li));
             }
 
             const conv_out = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
@@ -1919,16 +2061,8 @@ const MetalParamArena = struct {
 
             const dec_layers = try allocator.alloc(MetalLayerBf16Views, cfg.decLayersAt(lvl));
             errdefer allocator.free(dec_layers);
-            for (dec_layers) |*l| {
-                l.* = .{
-                    .w_q = arena.allocU16s(q_dim * d),
-                    .w_k = arena.allocU16s(kv_dim * d),
-                    .w_v = arena.allocU16s(kv_dim * d),
-                    .w_o = arena.allocU16s(d * q_dim),
-                    .w_gate = arena.allocU16s(cfg.d_ff * d),
-                    .w_up = arena.allocU16s(cfg.d_ff * d),
-                    .w_down = arena.allocU16s(d * cfg.d_ff),
-                };
+            for (dec_layers, 0..) |*l, li| {
+                l.* = allocBf16LayerViews(cfg, arena, sentinel, cfg.decLayerIsGdn(lvl, li));
             }
 
             levels[lvl] = .{
@@ -1941,6 +2075,7 @@ const MetalParamArena = struct {
         }
 
         return .{
+            .dec_embed = dec_embed,
             .lm_head = lm_head,
             .levels = levels,
         };
@@ -1967,6 +2102,7 @@ const MetalParamArena = struct {
     ) Error!MetalParamArena {
         const full_bytes = calcTotalBytes(&cfg);
         const omit_frozen_f32_2d = enable_bf16 and (trainable_mask != null);
+        const bf16_dec_embed = omit_frozen_f32_2d and !trainable_mask.?.dec_embed;
         const param_bytes = calcMaskedBytes(&cfg, if (omit_frozen_f32_2d) trainable_mask else null, false);
         const grad_bytes = calcMaskedBytes(&cfg, trainable_mask, true);
 
@@ -1982,7 +2118,7 @@ const MetalParamArena = struct {
         var bf16_arena = SharedArena.init(allocator);
         errdefer bf16_arena.deinit();
         if (enable_bf16) {
-            try bf16_arena.ensureCapacity(device, calcTotalBf16Bytes(&cfg));
+            try bf16_arena.ensureCapacity(device, calcTotalBf16Bytes(&cfg, bf16_dec_embed));
         }
 
         var w = try allocViewsMasked(allocator, &cfg, &param_arena, if (omit_frozen_f32_2d) trainable_mask else null, false);
@@ -1990,7 +2126,7 @@ const MetalParamArena = struct {
         var g = try allocViewsMasked(allocator, &cfg, &grad_arena, trainable_mask, true);
         errdefer freeViews(allocator, &g);
         var w_bf16: ?MetalModelBf16Views = if (enable_bf16)
-            try allocBf16Views(allocator, &cfg, &bf16_arena)
+            try allocBf16Views(allocator, &cfg, &bf16_arena, bf16_dec_embed)
         else
             null;
         errdefer if (w_bf16) |*b| freeBf16Views(allocator, b);
@@ -2008,6 +2144,26 @@ const MetalParamArena = struct {
             .g = g,
             .w_bf16 = w_bf16,
         };
+    }
+
+    pub fn embedLookupDec(self: *const MetalParamArena, tokens: []const u32, out: []f32) photon.Error!void {
+        const vocab_size = self.config.vocab_size;
+        const d_0_dec = self.config.d0Dec();
+        if (self.w.dec_embed.data.len == vocab_size * d_0_dec) {
+            try photon.ops.embedLookup(tokens, self.w.dec_embed.data, vocab_size, d_0_dec, out);
+            return;
+        }
+        const bf_tbl = self.w_bf16.?.dec_embed.?.data;
+        std.debug.assert(bf_tbl.len == vocab_size * d_0_dec);
+        std.debug.assert(out.len == tokens.len * d_0_dec);
+        for (tokens, 0..) |tok, ti| {
+            if (tok >= vocab_size) return error.TokenIdOutOfRange;
+            const src = bf_tbl[@as(usize, tok) * d_0_dec ..][0..d_0_dec];
+            const dst = out[ti * d_0_dec ..][0..d_0_dec];
+            for (src, dst) |b16, *fv| {
+                fv.* = @bitCast(@as(u32, b16) << 16);
+            }
+        }
     }
 
     pub fn memoryStats(self: *const MetalParamArena) ParamArenaMemoryStats {
@@ -2089,6 +2245,10 @@ const MetalParamArena = struct {
         var staging = SharedArena.init(self.allocator);
         defer staging.deinit();
 
+        if (wb.dec_embed) |dec_bf16| {
+            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &weights.dec_embed, dec_bf16);
+        }
+
         if (self.w.lm_head.data.len == wb.lm_head.data.len) {
             var cmd = try device.beginCommandBuffer();
             defer cmd.deinit();
@@ -2158,24 +2318,45 @@ const MetalParamArena = struct {
             };
             inline for (stack_pairs) |sp| {
                 for (sp[0], sp[1], sp[2]) |*lay, *blay, *slay| {
-                    if (lay.w_q.data.len == blay.w_q.data.len) {
+                    const has_f32 = (lay.w_gate.data.len == blay.w_gate.data.len);
+                    if (has_f32) {
                         var cmd = try device.beginCommandBuffer();
                         defer cmd.deinit();
                         var enc = try cmd.beginComputeEncoderConcurrent();
-                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
-                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
-                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
-                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                        if (lay.layer_kind == .linear_attention) {
+                            const gl = &lay.gdn.?;
+                            const gbl = &blay.gdn.?;
+                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_qkv.slice, gbl.in_proj_qkv.slice, gl.in_proj_qkv.data.len);
+                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_z.slice, gbl.in_proj_z.slice, gl.in_proj_z.data.len);
+                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_b.slice, gbl.in_proj_b.slice, gl.in_proj_b.data.len);
+                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_a.slice, gbl.in_proj_a.slice, gl.in_proj_a.data.len);
+                            try train_kernels.encodeCastF32ToBf16(&enc, gl.out_proj.slice, gbl.out_proj.slice, gl.out_proj.data.len);
+                        } else {
+                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                        }
                         try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
                         try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
                         try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
                         enc.end();
                         _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
                     } else {
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_q, blay.w_q);
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_k, blay.w_k);
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_v, blay.w_v);
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_o, blay.w_o);
+                        if (lay.layer_kind == .linear_attention) {
+                            const sg = &slay.gdn.?;
+                            const gbl = &blay.gdn.?;
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_qkv, gbl.in_proj_qkv);
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_z, gbl.in_proj_z);
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_b, gbl.in_proj_b);
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_a, gbl.in_proj_a);
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.out_proj, gbl.out_proj);
+                        } else {
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_q, blay.w_q);
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_k, blay.w_k);
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_v, blay.w_v);
+                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_o, blay.w_o);
+                        }
                         try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_gate, blay.w_gate);
                         try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_up, blay.w_up);
                         try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_down, blay.w_down);
@@ -2207,11 +2388,21 @@ const MetalParamArena = struct {
                 .linear => |wc| if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
             }
             for (wl.encoder.layers, bl.encoder.layers) |*lay, *blay| {
-                if (lay.w_q.data.len != blay.w_q.data.len) continue;
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                if (lay.w_gate.data.len != blay.w_gate.data.len) continue;
+                if (lay.layer_kind == .linear_attention) {
+                    const gl = &lay.gdn.?;
+                    const gbl = &blay.gdn.?;
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_qkv.slice, gbl.in_proj_qkv.slice, gl.in_proj_qkv.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_z.slice, gbl.in_proj_z.slice, gl.in_proj_z.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_b.slice, gbl.in_proj_b.slice, gl.in_proj_b.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_a.slice, gbl.in_proj_a.slice, gl.in_proj_a.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.out_proj.slice, gbl.out_proj.slice, gl.out_proj.data.len);
+                } else {
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                }
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
@@ -2220,11 +2411,21 @@ const MetalParamArena = struct {
                 try train_kernels.encodeCastF32ToBf16(&enc, wl.converter.weight.slice, bl.converter_weight.slice, wl.converter.weight.data.len);
             }
             for (wl.decoder.layers, bl.decoder.layers) |*lay, *blay| {
-                if (lay.w_q.data.len != blay.w_q.data.len) continue;
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                if (lay.w_gate.data.len != blay.w_gate.data.len) continue;
+                if (lay.layer_kind == .linear_attention) {
+                    const gl = &lay.gdn.?;
+                    const gbl = &blay.gdn.?;
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_qkv.slice, gbl.in_proj_qkv.slice, gl.in_proj_qkv.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_z.slice, gbl.in_proj_z.slice, gl.in_proj_z.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_b.slice, gbl.in_proj_b.slice, gl.in_proj_b.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_a.slice, gbl.in_proj_a.slice, gl.in_proj_a.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, gl.out_proj.slice, gbl.out_proj.slice, gl.out_proj.data.len);
+                } else {
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                }
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
@@ -2271,15 +2472,29 @@ const MetalParamArena = struct {
             }
             for (dst_l.encoder.layers, src_l.encoder.layers) |dl, *sl| {
                 copyIfAllocated(dl.attn_norm, try sl.attn_norm.asSliceConst(f32));
-                copyIfAllocated(dl.w_q, try sl.w_q.asSliceConst(f32));
-                copyIfAllocated(dl.w_k, try sl.w_k.asSliceConst(f32));
-                copyIfAllocated(dl.w_v, try sl.w_v.asSliceConst(f32));
-                copyIfAllocated(dl.w_o, try sl.w_o.asSliceConst(f32));
-                if (dl.q_bias) |v| copyIfAllocated(v, try sl.q_bias.?.asSliceConst(f32));
-                if (dl.k_bias) |v| copyIfAllocated(v, try sl.k_bias.?.asSliceConst(f32));
-                if (dl.v_bias) |v| copyIfAllocated(v, try sl.v_bias.?.asSliceConst(f32));
-                if (dl.q_norm) |v| copyIfAllocated(v, try sl.q_norm.?.asSliceConst(f32));
-                if (dl.k_norm) |v| copyIfAllocated(v, try sl.k_norm.?.asSliceConst(f32));
+                if (dl.layer_kind == .linear_attention) {
+                    const dg = &dl.gdn.?;
+                    const sg = &sl.gdn.?;
+                    copyIfAllocated(dg.in_proj_qkv, try sg.in_proj_qkv.asSliceConst(f32));
+                    copyIfAllocated(dg.in_proj_z, try sg.in_proj_z.asSliceConst(f32));
+                    copyIfAllocated(dg.in_proj_b, try sg.in_proj_b.asSliceConst(f32));
+                    copyIfAllocated(dg.in_proj_a, try sg.in_proj_a.asSliceConst(f32));
+                    copyIfAllocated(dg.conv1d_weight, try sg.conv1d_weight.asSliceConst(f32));
+                    copyIfAllocated(dg.a_log, try sg.a_log.asSliceConst(f32));
+                    copyIfAllocated(dg.dt_bias, try sg.dt_bias.asSliceConst(f32));
+                    copyIfAllocated(dg.norm_weight, try sg.norm_weight.asSliceConst(f32));
+                    copyIfAllocated(dg.out_proj, try sg.out_proj.asSliceConst(f32));
+                } else {
+                    copyIfAllocated(dl.w_q, try sl.w_q.asSliceConst(f32));
+                    copyIfAllocated(dl.w_k, try sl.w_k.asSliceConst(f32));
+                    copyIfAllocated(dl.w_v, try sl.w_v.asSliceConst(f32));
+                    copyIfAllocated(dl.w_o, try sl.w_o.asSliceConst(f32));
+                    if (dl.q_bias) |v| copyIfAllocated(v, try sl.q_bias.?.asSliceConst(f32));
+                    if (dl.k_bias) |v| copyIfAllocated(v, try sl.k_bias.?.asSliceConst(f32));
+                    if (dl.v_bias) |v| copyIfAllocated(v, try sl.v_bias.?.asSliceConst(f32));
+                    if (dl.q_norm) |v| copyIfAllocated(v, try sl.q_norm.?.asSliceConst(f32));
+                    if (dl.k_norm) |v| copyIfAllocated(v, try sl.k_norm.?.asSliceConst(f32));
+                }
                 copyIfAllocated(dl.ffn_norm, try sl.ffn_norm.asSliceConst(f32));
                 copyIfAllocated(dl.w_gate, try sl.w_gate.asSliceConst(f32));
                 copyIfAllocated(dl.w_up, try sl.w_up.asSliceConst(f32));
@@ -2290,15 +2505,29 @@ const MetalParamArena = struct {
             copyIfAllocated(dst_l.converter.bias, try src_l.converter.bias.asSliceConst(f32));
             for (dst_l.decoder.layers, src_l.decoder.layers) |dl, *sl| {
                 copyIfAllocated(dl.attn_norm, try sl.attn_norm.asSliceConst(f32));
-                copyIfAllocated(dl.w_q, try sl.w_q.asSliceConst(f32));
-                copyIfAllocated(dl.w_k, try sl.w_k.asSliceConst(f32));
-                copyIfAllocated(dl.w_v, try sl.w_v.asSliceConst(f32));
-                copyIfAllocated(dl.w_o, try sl.w_o.asSliceConst(f32));
-                if (dl.q_bias) |v| copyIfAllocated(v, try sl.q_bias.?.asSliceConst(f32));
-                if (dl.k_bias) |v| copyIfAllocated(v, try sl.k_bias.?.asSliceConst(f32));
-                if (dl.v_bias) |v| copyIfAllocated(v, try sl.v_bias.?.asSliceConst(f32));
-                if (dl.q_norm) |v| copyIfAllocated(v, try sl.q_norm.?.asSliceConst(f32));
-                if (dl.k_norm) |v| copyIfAllocated(v, try sl.k_norm.?.asSliceConst(f32));
+                if (dl.layer_kind == .linear_attention) {
+                    const dg = &dl.gdn.?;
+                    const sg = &sl.gdn.?;
+                    copyIfAllocated(dg.in_proj_qkv, try sg.in_proj_qkv.asSliceConst(f32));
+                    copyIfAllocated(dg.in_proj_z, try sg.in_proj_z.asSliceConst(f32));
+                    copyIfAllocated(dg.in_proj_b, try sg.in_proj_b.asSliceConst(f32));
+                    copyIfAllocated(dg.in_proj_a, try sg.in_proj_a.asSliceConst(f32));
+                    copyIfAllocated(dg.conv1d_weight, try sg.conv1d_weight.asSliceConst(f32));
+                    copyIfAllocated(dg.a_log, try sg.a_log.asSliceConst(f32));
+                    copyIfAllocated(dg.dt_bias, try sg.dt_bias.asSliceConst(f32));
+                    copyIfAllocated(dg.norm_weight, try sg.norm_weight.asSliceConst(f32));
+                    copyIfAllocated(dg.out_proj, try sg.out_proj.asSliceConst(f32));
+                } else {
+                    copyIfAllocated(dl.w_q, try sl.w_q.asSliceConst(f32));
+                    copyIfAllocated(dl.w_k, try sl.w_k.asSliceConst(f32));
+                    copyIfAllocated(dl.w_v, try sl.w_v.asSliceConst(f32));
+                    copyIfAllocated(dl.w_o, try sl.w_o.asSliceConst(f32));
+                    if (dl.q_bias) |v| copyIfAllocated(v, try sl.q_bias.?.asSliceConst(f32));
+                    if (dl.k_bias) |v| copyIfAllocated(v, try sl.k_bias.?.asSliceConst(f32));
+                    if (dl.v_bias) |v| copyIfAllocated(v, try sl.v_bias.?.asSliceConst(f32));
+                    if (dl.q_norm) |v| copyIfAllocated(v, try sl.q_norm.?.asSliceConst(f32));
+                    if (dl.k_norm) |v| copyIfAllocated(v, try sl.k_norm.?.asSliceConst(f32));
+                }
                 copyIfAllocated(dl.ffn_norm, try sl.ffn_norm.asSliceConst(f32));
                 copyIfAllocated(dl.w_gate, try sl.w_gate.asSliceConst(f32));
                 copyIfAllocated(dl.w_up, try sl.w_up.asSliceConst(f32));
@@ -2341,15 +2570,29 @@ const MetalParamArena = struct {
             }
             for (src_l.encoder.layers, dst_l.encoder.layers) |sl, *dl| {
                 downloadIfAllocated(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
-                downloadIfAllocated(try dl.w_q.asSliceMut(f32), sl.w_q);
-                downloadIfAllocated(try dl.w_k.asSliceMut(f32), sl.w_k);
-                downloadIfAllocated(try dl.w_v.asSliceMut(f32), sl.w_v);
-                downloadIfAllocated(try dl.w_o.asSliceMut(f32), sl.w_o);
-                if (sl.q_bias) |v| downloadIfAllocated(try dl.q_bias.?.asSliceMut(f32), v);
-                if (sl.k_bias) |v| downloadIfAllocated(try dl.k_bias.?.asSliceMut(f32), v);
-                if (sl.v_bias) |v| downloadIfAllocated(try dl.v_bias.?.asSliceMut(f32), v);
-                if (sl.q_norm) |v| downloadIfAllocated(try dl.q_norm.?.asSliceMut(f32), v);
-                if (sl.k_norm) |v| downloadIfAllocated(try dl.k_norm.?.asSliceMut(f32), v);
+                if (sl.layer_kind == .linear_attention) {
+                    const sg = &sl.gdn.?;
+                    const dg = &dl.gdn.?;
+                    downloadIfAllocated(try dg.in_proj_qkv.asSliceMut(f32), sg.in_proj_qkv);
+                    downloadIfAllocated(try dg.in_proj_z.asSliceMut(f32), sg.in_proj_z);
+                    downloadIfAllocated(try dg.in_proj_b.asSliceMut(f32), sg.in_proj_b);
+                    downloadIfAllocated(try dg.in_proj_a.asSliceMut(f32), sg.in_proj_a);
+                    downloadIfAllocated(try dg.conv1d_weight.asSliceMut(f32), sg.conv1d_weight);
+                    downloadIfAllocated(try dg.a_log.asSliceMut(f32), sg.a_log);
+                    downloadIfAllocated(try dg.dt_bias.asSliceMut(f32), sg.dt_bias);
+                    downloadIfAllocated(try dg.norm_weight.asSliceMut(f32), sg.norm_weight);
+                    downloadIfAllocated(try dg.out_proj.asSliceMut(f32), sg.out_proj);
+                } else {
+                    downloadIfAllocated(try dl.w_q.asSliceMut(f32), sl.w_q);
+                    downloadIfAllocated(try dl.w_k.asSliceMut(f32), sl.w_k);
+                    downloadIfAllocated(try dl.w_v.asSliceMut(f32), sl.w_v);
+                    downloadIfAllocated(try dl.w_o.asSliceMut(f32), sl.w_o);
+                    if (sl.q_bias) |v| downloadIfAllocated(try dl.q_bias.?.asSliceMut(f32), v);
+                    if (sl.k_bias) |v| downloadIfAllocated(try dl.k_bias.?.asSliceMut(f32), v);
+                    if (sl.v_bias) |v| downloadIfAllocated(try dl.v_bias.?.asSliceMut(f32), v);
+                    if (sl.q_norm) |v| downloadIfAllocated(try dl.q_norm.?.asSliceMut(f32), v);
+                    if (sl.k_norm) |v| downloadIfAllocated(try dl.k_norm.?.asSliceMut(f32), v);
+                }
                 downloadIfAllocated(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
                 downloadIfAllocated(try dl.w_gate.asSliceMut(f32), sl.w_gate);
                 downloadIfAllocated(try dl.w_up.asSliceMut(f32), sl.w_up);
@@ -2360,15 +2603,29 @@ const MetalParamArena = struct {
             downloadIfAllocated(try dst_l.converter.bias.asSliceMut(f32), src_l.converter.bias);
             for (src_l.decoder.layers, dst_l.decoder.layers) |sl, *dl| {
                 downloadIfAllocated(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
-                downloadIfAllocated(try dl.w_q.asSliceMut(f32), sl.w_q);
-                downloadIfAllocated(try dl.w_k.asSliceMut(f32), sl.w_k);
-                downloadIfAllocated(try dl.w_v.asSliceMut(f32), sl.w_v);
-                downloadIfAllocated(try dl.w_o.asSliceMut(f32), sl.w_o);
-                if (sl.q_bias) |v| downloadIfAllocated(try dl.q_bias.?.asSliceMut(f32), v);
-                if (sl.k_bias) |v| downloadIfAllocated(try dl.k_bias.?.asSliceMut(f32), v);
-                if (sl.v_bias) |v| downloadIfAllocated(try dl.v_bias.?.asSliceMut(f32), v);
-                if (sl.q_norm) |v| downloadIfAllocated(try dl.q_norm.?.asSliceMut(f32), v);
-                if (sl.k_norm) |v| downloadIfAllocated(try dl.k_norm.?.asSliceMut(f32), v);
+                if (sl.layer_kind == .linear_attention) {
+                    const sg = &sl.gdn.?;
+                    const dg = &dl.gdn.?;
+                    downloadIfAllocated(try dg.in_proj_qkv.asSliceMut(f32), sg.in_proj_qkv);
+                    downloadIfAllocated(try dg.in_proj_z.asSliceMut(f32), sg.in_proj_z);
+                    downloadIfAllocated(try dg.in_proj_b.asSliceMut(f32), sg.in_proj_b);
+                    downloadIfAllocated(try dg.in_proj_a.asSliceMut(f32), sg.in_proj_a);
+                    downloadIfAllocated(try dg.conv1d_weight.asSliceMut(f32), sg.conv1d_weight);
+                    downloadIfAllocated(try dg.a_log.asSliceMut(f32), sg.a_log);
+                    downloadIfAllocated(try dg.dt_bias.asSliceMut(f32), sg.dt_bias);
+                    downloadIfAllocated(try dg.norm_weight.asSliceMut(f32), sg.norm_weight);
+                    downloadIfAllocated(try dg.out_proj.asSliceMut(f32), sg.out_proj);
+                } else {
+                    downloadIfAllocated(try dl.w_q.asSliceMut(f32), sl.w_q);
+                    downloadIfAllocated(try dl.w_k.asSliceMut(f32), sl.w_k);
+                    downloadIfAllocated(try dl.w_v.asSliceMut(f32), sl.w_v);
+                    downloadIfAllocated(try dl.w_o.asSliceMut(f32), sl.w_o);
+                    if (sl.q_bias) |v| downloadIfAllocated(try dl.q_bias.?.asSliceMut(f32), v);
+                    if (sl.k_bias) |v| downloadIfAllocated(try dl.k_bias.?.asSliceMut(f32), v);
+                    if (sl.v_bias) |v| downloadIfAllocated(try dl.v_bias.?.asSliceMut(f32), v);
+                    if (sl.q_norm) |v| downloadIfAllocated(try dl.q_norm.?.asSliceMut(f32), v);
+                    if (sl.k_norm) |v| downloadIfAllocated(try dl.k_norm.?.asSliceMut(f32), v);
+                }
                 downloadIfAllocated(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
                 downloadIfAllocated(try dl.w_gate.asSliceMut(f32), sl.w_gate);
                 downloadIfAllocated(try dl.w_up.asSliceMut(f32), sl.w_up);
@@ -2413,15 +2670,29 @@ const MetalParamArena = struct {
             }
             for (src_l.encoder.layers, dst_l.encoder.layers) |sl, *dl| {
                 downloadGradOrZero(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
-                downloadGradOrZero(try dl.w_q.asSliceMut(f32), sl.w_q);
-                downloadGradOrZero(try dl.w_k.asSliceMut(f32), sl.w_k);
-                downloadGradOrZero(try dl.w_v.asSliceMut(f32), sl.w_v);
-                downloadGradOrZero(try dl.w_o.asSliceMut(f32), sl.w_o);
-                if (sl.q_bias) |v| downloadGradOrZero(try dl.q_bias.?.asSliceMut(f32), v);
-                if (sl.k_bias) |v| downloadGradOrZero(try dl.k_bias.?.asSliceMut(f32), v);
-                if (sl.v_bias) |v| downloadGradOrZero(try dl.v_bias.?.asSliceMut(f32), v);
-                if (sl.q_norm) |v| downloadGradOrZero(try dl.q_norm.?.asSliceMut(f32), v);
-                if (sl.k_norm) |v| downloadGradOrZero(try dl.k_norm.?.asSliceMut(f32), v);
+                if (sl.layer_kind == .linear_attention) {
+                    const sg = &sl.gdn.?;
+                    const dg = &dl.gdn.?;
+                    downloadGradOrZero(try dg.in_proj_qkv.asSliceMut(f32), sg.in_proj_qkv);
+                    downloadGradOrZero(try dg.in_proj_z.asSliceMut(f32), sg.in_proj_z);
+                    downloadGradOrZero(try dg.in_proj_b.asSliceMut(f32), sg.in_proj_b);
+                    downloadGradOrZero(try dg.in_proj_a.asSliceMut(f32), sg.in_proj_a);
+                    downloadGradOrZero(try dg.conv1d_weight.asSliceMut(f32), sg.conv1d_weight);
+                    downloadGradOrZero(try dg.a_log.asSliceMut(f32), sg.a_log);
+                    downloadGradOrZero(try dg.dt_bias.asSliceMut(f32), sg.dt_bias);
+                    downloadGradOrZero(try dg.norm_weight.asSliceMut(f32), sg.norm_weight);
+                    downloadGradOrZero(try dg.out_proj.asSliceMut(f32), sg.out_proj);
+                } else {
+                    downloadGradOrZero(try dl.w_q.asSliceMut(f32), sl.w_q);
+                    downloadGradOrZero(try dl.w_k.asSliceMut(f32), sl.w_k);
+                    downloadGradOrZero(try dl.w_v.asSliceMut(f32), sl.w_v);
+                    downloadGradOrZero(try dl.w_o.asSliceMut(f32), sl.w_o);
+                    if (sl.q_bias) |v| downloadGradOrZero(try dl.q_bias.?.asSliceMut(f32), v);
+                    if (sl.k_bias) |v| downloadGradOrZero(try dl.k_bias.?.asSliceMut(f32), v);
+                    if (sl.v_bias) |v| downloadGradOrZero(try dl.v_bias.?.asSliceMut(f32), v);
+                    if (sl.q_norm) |v| downloadGradOrZero(try dl.q_norm.?.asSliceMut(f32), v);
+                    if (sl.k_norm) |v| downloadGradOrZero(try dl.k_norm.?.asSliceMut(f32), v);
+                }
                 downloadGradOrZero(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
                 downloadGradOrZero(try dl.w_gate.asSliceMut(f32), sl.w_gate);
                 downloadGradOrZero(try dl.w_up.asSliceMut(f32), sl.w_up);
@@ -2432,15 +2703,29 @@ const MetalParamArena = struct {
             downloadGradOrZero(try dst_l.converter.bias.asSliceMut(f32), src_l.converter.bias);
             for (src_l.decoder.layers, dst_l.decoder.layers) |sl, *dl| {
                 downloadGradOrZero(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
-                downloadGradOrZero(try dl.w_q.asSliceMut(f32), sl.w_q);
-                downloadGradOrZero(try dl.w_k.asSliceMut(f32), sl.w_k);
-                downloadGradOrZero(try dl.w_v.asSliceMut(f32), sl.w_v);
-                downloadGradOrZero(try dl.w_o.asSliceMut(f32), sl.w_o);
-                if (sl.q_bias) |v| downloadGradOrZero(try dl.q_bias.?.asSliceMut(f32), v);
-                if (sl.k_bias) |v| downloadGradOrZero(try dl.k_bias.?.asSliceMut(f32), v);
-                if (sl.v_bias) |v| downloadGradOrZero(try dl.v_bias.?.asSliceMut(f32), v);
-                if (sl.q_norm) |v| downloadGradOrZero(try dl.q_norm.?.asSliceMut(f32), v);
-                if (sl.k_norm) |v| downloadGradOrZero(try dl.k_norm.?.asSliceMut(f32), v);
+                if (sl.layer_kind == .linear_attention) {
+                    const sg = &sl.gdn.?;
+                    const dg = &dl.gdn.?;
+                    downloadGradOrZero(try dg.in_proj_qkv.asSliceMut(f32), sg.in_proj_qkv);
+                    downloadGradOrZero(try dg.in_proj_z.asSliceMut(f32), sg.in_proj_z);
+                    downloadGradOrZero(try dg.in_proj_b.asSliceMut(f32), sg.in_proj_b);
+                    downloadGradOrZero(try dg.in_proj_a.asSliceMut(f32), sg.in_proj_a);
+                    downloadGradOrZero(try dg.conv1d_weight.asSliceMut(f32), sg.conv1d_weight);
+                    downloadGradOrZero(try dg.a_log.asSliceMut(f32), sg.a_log);
+                    downloadGradOrZero(try dg.dt_bias.asSliceMut(f32), sg.dt_bias);
+                    downloadGradOrZero(try dg.norm_weight.asSliceMut(f32), sg.norm_weight);
+                    downloadGradOrZero(try dg.out_proj.asSliceMut(f32), sg.out_proj);
+                } else {
+                    downloadGradOrZero(try dl.w_q.asSliceMut(f32), sl.w_q);
+                    downloadGradOrZero(try dl.w_k.asSliceMut(f32), sl.w_k);
+                    downloadGradOrZero(try dl.w_v.asSliceMut(f32), sl.w_v);
+                    downloadGradOrZero(try dl.w_o.asSliceMut(f32), sl.w_o);
+                    if (sl.q_bias) |v| downloadGradOrZero(try dl.q_bias.?.asSliceMut(f32), v);
+                    if (sl.k_bias) |v| downloadGradOrZero(try dl.k_bias.?.asSliceMut(f32), v);
+                    if (sl.v_bias) |v| downloadGradOrZero(try dl.v_bias.?.asSliceMut(f32), v);
+                    if (sl.q_norm) |v| downloadGradOrZero(try dl.q_norm.?.asSliceMut(f32), v);
+                    if (sl.k_norm) |v| downloadGradOrZero(try dl.k_norm.?.asSliceMut(f32), v);
+                }
                 downloadGradOrZero(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
                 downloadGradOrZero(try dl.w_gate.asSliceMut(f32), sl.w_gate);
                 downloadGradOrZero(try dl.w_up.asSliceMut(f32), sl.w_up);
@@ -2455,7 +2740,7 @@ const MetalParamArena = struct {
 // GPU Differential-LR AdamW Optimizer (Allocates State ONLY for Trainable Mask)
 // ---------------------------------------------------------------------------
 
-const MetalDiffAdamW = struct {
+pub const MetalDiffAdamW = struct {
     allocator: std.mem.Allocator,
     device: *Device,
     train_kernels: *const TrainKernelLib,
@@ -2492,15 +2777,28 @@ const MetalDiffAdamW = struct {
 
     fn sizeLayer(cursor: *usize, wl: *const MetalLayerViews) void {
         SharedArena.sizeFloats(cursor, wl.attn_norm.data.len);
-        SharedArena.sizeFloats(cursor, wl.w_q.data.len);
-        SharedArena.sizeFloats(cursor, wl.w_k.data.len);
-        SharedArena.sizeFloats(cursor, wl.w_v.data.len);
-        SharedArena.sizeFloats(cursor, wl.w_o.data.len);
-        if (wl.q_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
-        if (wl.k_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
-        if (wl.v_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
-        if (wl.q_norm) |v| SharedArena.sizeFloats(cursor, v.data.len);
-        if (wl.k_norm) |v| SharedArena.sizeFloats(cursor, v.data.len);
+        if (wl.layer_kind == .linear_attention) {
+            const gl = &wl.gdn.?;
+            SharedArena.sizeFloats(cursor, gl.in_proj_qkv.data.len);
+            SharedArena.sizeFloats(cursor, gl.in_proj_z.data.len);
+            SharedArena.sizeFloats(cursor, gl.in_proj_b.data.len);
+            SharedArena.sizeFloats(cursor, gl.in_proj_a.data.len);
+            SharedArena.sizeFloats(cursor, gl.conv1d_weight.data.len);
+            SharedArena.sizeFloats(cursor, gl.a_log.data.len);
+            SharedArena.sizeFloats(cursor, gl.dt_bias.data.len);
+            SharedArena.sizeFloats(cursor, gl.norm_weight.data.len);
+            SharedArena.sizeFloats(cursor, gl.out_proj.data.len);
+        } else {
+            SharedArena.sizeFloats(cursor, wl.w_q.data.len);
+            SharedArena.sizeFloats(cursor, wl.w_k.data.len);
+            SharedArena.sizeFloats(cursor, wl.w_v.data.len);
+            SharedArena.sizeFloats(cursor, wl.w_o.data.len);
+            if (wl.q_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
+            if (wl.k_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
+            if (wl.v_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
+            if (wl.q_norm) |v| SharedArena.sizeFloats(cursor, v.data.len);
+            if (wl.k_norm) |v| SharedArena.sizeFloats(cursor, v.data.len);
+        }
         SharedArena.sizeFloats(cursor, wl.ffn_norm.data.len);
         SharedArena.sizeFloats(cursor, wl.w_gate.data.len);
         SharedArena.sizeFloats(cursor, wl.w_up.data.len);
@@ -2518,22 +2816,37 @@ const MetalDiffAdamW = struct {
         lr_scale: f32,
     ) std.mem.Allocator.Error!void {
         try appendEntry(allocator, list, m_arena, v_arena, wl.attn_norm, gl.attn_norm, null, false, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_q, gl.w_q, if (bl) |b| b.w_q else null, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_k, gl.w_k, if (bl) |b| b.w_k else null, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_v, gl.w_v, if (bl) |b| b.w_v else null, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_o, gl.w_o, if (bl) |b| b.w_o else null, true, lr_scale);
-        if (wl.q_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.q_bias.?, null, false, lr_scale);
-        if (wl.k_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.k_bias.?, null, false, lr_scale);
-        if (wl.v_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.v_bias.?, null, false, lr_scale);
-        if (wl.q_norm) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.q_norm.?, null, false, lr_scale);
-        if (wl.k_norm) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.k_norm.?, null, false, lr_scale);
+        if (wl.layer_kind == .linear_attention) {
+            const wg = &wl.gdn.?;
+            const gg = &gl.gdn.?;
+            const bg: ?*const MetalGdnLayerBf16Views = if (bl) |b| &b.gdn.? else null;
+            try appendEntry(allocator, list, m_arena, v_arena, wg.in_proj_qkv, gg.in_proj_qkv, if (bg) |b| b.in_proj_qkv else null, true, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.in_proj_z, gg.in_proj_z, if (bg) |b| b.in_proj_z else null, true, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.in_proj_b, gg.in_proj_b, if (bg) |b| b.in_proj_b else null, true, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.in_proj_a, gg.in_proj_a, if (bg) |b| b.in_proj_a else null, true, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.conv1d_weight, gg.conv1d_weight, null, false, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.a_log, gg.a_log, null, false, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.dt_bias, gg.dt_bias, null, false, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.norm_weight, gg.norm_weight, null, false, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wg.out_proj, gg.out_proj, if (bg) |b| b.out_proj else null, true, lr_scale);
+        } else {
+            try appendEntry(allocator, list, m_arena, v_arena, wl.w_q, gl.w_q, if (bl) |b| b.w_q else null, true, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wl.w_k, gl.w_k, if (bl) |b| b.w_k else null, true, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wl.w_v, gl.w_v, if (bl) |b| b.w_v else null, true, lr_scale);
+            try appendEntry(allocator, list, m_arena, v_arena, wl.w_o, gl.w_o, if (bl) |b| b.w_o else null, true, lr_scale);
+            if (wl.q_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.q_bias.?, null, false, lr_scale);
+            if (wl.k_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.k_bias.?, null, false, lr_scale);
+            if (wl.v_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.v_bias.?, null, false, lr_scale);
+            if (wl.q_norm) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.q_norm.?, null, false, lr_scale);
+            if (wl.k_norm) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.k_norm.?, null, false, lr_scale);
+        }
         try appendEntry(allocator, list, m_arena, v_arena, wl.ffn_norm, gl.ffn_norm, null, false, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_gate, gl.w_gate, if (bl) |b| b.w_gate else null, true, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_up, gl.w_up, if (bl) |b| b.w_up else null, true, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_down, gl.w_down, if (bl) |b| b.w_down else null, true, lr_scale);
     }
 
-    fn init(
+    pub fn init(
         allocator: std.mem.Allocator,
         device: *Device,
         train_kernels: *const TrainKernelLib,
@@ -2698,14 +3011,14 @@ const MetalDiffAdamW = struct {
         };
     }
 
-    fn deinit(self: *MetalDiffAdamW) void {
+    pub fn deinit(self: *MetalDiffAdamW) void {
         self.allocator.free(self.entries);
         self.partial_arena.deinit();
         self.v_arena.deinit();
         self.m_arena.deinit();
     }
 
-    fn step(self: *MetalDiffAdamW, zero_grads_after: bool) Error!struct { lr: f32, grad_norm: f64 } {
+    pub fn step(self: *MetalDiffAdamW, zero_grads_after: bool) Error!struct { lr: f32, grad_norm: f64 } {
         self.step_count += 1;
 
         // 1. GPU gradient L2 norm partial reduction across all trainable tensors in 1 concurrent CB.
@@ -2789,7 +3102,41 @@ const MetalDiffAdamW = struct {
 // Batched Activation Cache (Zero Per-Step Metal Allocations, Full-Stack 1-CB)
 // ---------------------------------------------------------------------------
 
+const MAX_GDN_BWD_SEQS: usize = 16;
+
+const BatchedGdnLayerCache = struct {
+    qkv_raw: SharedView, // [total_rows, conv_dim]
+    conv_pre: SharedView, // [total_rows, conv_dim]
+    qkv_silu: SharedView, // [total_rows, conv_dim]
+    z_buf: SharedView, // [total_rows, val_dim]
+    a_buf: SharedView, // [total_rows, hv]
+    b_buf: SharedView, // [total_rows, hv]
+    g_buf: SharedView, // [total_rows, hv]
+    beta_buf: SharedView, // [total_rows, hv]
+    o_buf: SharedView, // [total_rows, val_dim]
+    gdn_inv_rms: SharedView, // [total_rows * hv]
+    gdn_normed: SharedView, // [total_rows, val_dim]
+    s_ckpt: SharedView, // [ckpt_elems] (or 1-float sentinel)
+};
+
+const GdnBwdScratch = struct {
+    d_gdn_normed: SharedView, // [max_rows, val_dim]
+    d_o: SharedView, // [max_rows, val_dim]
+    d_z: SharedView, // [max_rows, val_dim]
+    d_qkv_silu: SharedView, // [max_rows, conv_dim]
+    d_qkv_raw: SharedView, // [max_rows, conv_dim]
+    d_g: SharedView, // [max_rows, hv]
+    d_beta: SharedView, // [max_rows, hv]
+    d_a: SharedView, // [max_rows, hv]
+    d_b: SharedView, // [max_rows, hv]
+    state_scratch: SharedView, // [MAX_GDN_BWD_SEQS * hv * 8 * dk * dv]
+    zero_s_ckpt: SharedView, // [MAX_GDN_BWD_SEQS * hv * dk * dv] (always zeroed)
+    dq_hat_scratch: SharedView, // [max_rows * hv * dk]
+    dk_hat_scratch: SharedView, // [max_rows * hv * dk]
+};
+
 const BatchedLayerCache = struct {
+    layer_kind: photon.weights.LayerKind = .full_attention,
     h_in: SharedView,
     attn_inv_rms: SharedView,
     attn_normed: SharedView,
@@ -2800,8 +3147,11 @@ const BatchedLayerCache = struct {
     q_inv_rms: ?SharedView = null,
     k_pre_norm: ?SharedView = null,
     k_inv_rms: ?SharedView = null,
+    attn_gate: ?SharedView = null,
+    ctx_raw: ?SharedView = null,
     attn_probs: SharedView,
     ctx_buf: SharedView,
+    gdn: ?BatchedGdnLayerCache = null,
     h_mid: SharedView,
     ffn_inv_rms: SharedView,
     ffn_normed: SharedView,
@@ -2890,6 +3240,32 @@ const BatchedLevelCache = struct {
     dec_tail_out: ?SharedView,
 };
 
+fn gdnCkptElemsForStack(
+    cfg: StackConfig,
+    num_seqs: usize,
+    seq_len: usize,
+    swa_shape: ?SwaAttnShape,
+) usize {
+    if (!cfg.has_gdn_layers) return 0;
+    const cs = TrainKernelLib.gdn_default_chunk_size;
+    const hv = cfg.linear_num_value_heads;
+    const dk = cfg.linear_key_head_dim;
+    const dv = cfg.linear_value_head_dim;
+    if (swa_shape) |sw| {
+        const pref = if (sw.prefix_len > cs)
+            num_seqs * TrainKernelLib.gdnRecurrenceCkptElems(sw.num_chunks, sw.prefix_len, hv, dk, dv, cs)
+        else
+            0;
+        const tok = if (sw.num_tokens > cs)
+            num_seqs * TrainKernelLib.gdnRecurrenceCkptElems(1, sw.num_tokens, hv, dk, dv, cs)
+        else
+            0;
+        return pref + tok;
+    }
+    if (seq_len <= cs) return 0;
+    return TrainKernelLib.gdnRecurrenceCkptElems(num_seqs, seq_len, hv, dk, dv, cs);
+}
+
 fn sizeSingleLayerCache(
     cursor: *usize,
     cfg: StackConfig,
@@ -2897,28 +3273,52 @@ fn sizeSingleLayerCache(
     seq_len: usize,
     swa_shape: ?SwaAttnShape,
     save_probs: bool,
+    is_gdn: bool,
 ) void {
     const total_rows = num_seqs * seq_len;
     if (total_rows == 0) return;
     const d = cfg.d_model;
-    const q_dim = cfg.n_heads * cfg.head_dim;
-    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-    const probs_per_head = if (swa_shape) |sw| sw.probsPerHead() else seq_len * (seq_len + 1) / 2;
 
     SharedArena.sizeFloats(cursor, total_rows * d); // h_in
     SharedArena.sizeFloats(cursor, total_rows); // attn_inv_rms
     SharedArena.sizeFloats(cursor, total_rows * d); // attn_normed
-    SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_rot
-    SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_rot
-    SharedArena.sizeFloats(cursor, total_rows * kv_dim); // v_buf
-    if (cfg.has_qk_norm) {
-        SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_pre_norm
-        SharedArena.sizeFloats(cursor, total_rows * cfg.n_heads); // q_inv_rms
-        SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_pre_norm
-        SharedArena.sizeFloats(cursor, total_rows * cfg.n_kv_heads); // k_inv_rms
+    if (is_gdn) {
+        const conv_dim = cfg.gdnConvDim();
+        const val_dim = cfg.gdnValueDim();
+        const hv = cfg.linear_num_value_heads;
+        const ckpt_elems = if (save_probs) gdnCkptElemsForStack(cfg, num_seqs, seq_len, swa_shape) else 0;
+        SharedArena.sizeFloats(cursor, total_rows * conv_dim); // qkv_raw
+        SharedArena.sizeFloats(cursor, total_rows * conv_dim); // conv_pre
+        SharedArena.sizeFloats(cursor, total_rows * conv_dim); // qkv_silu
+        SharedArena.sizeFloats(cursor, total_rows * val_dim); // z_buf
+        SharedArena.sizeFloats(cursor, total_rows * hv); // a_buf
+        SharedArena.sizeFloats(cursor, total_rows * hv); // b_buf
+        SharedArena.sizeFloats(cursor, total_rows * hv); // g_buf
+        SharedArena.sizeFloats(cursor, total_rows * hv); // beta_buf
+        SharedArena.sizeFloats(cursor, total_rows * val_dim); // o_buf
+        SharedArena.sizeFloats(cursor, total_rows * hv); // gdn_inv_rms
+        SharedArena.sizeFloats(cursor, total_rows * val_dim); // gdn_normed
+        SharedArena.sizeFloats(cursor, @max(ckpt_elems, 1)); // s_ckpt
+    } else {
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const probs_per_head = if (swa_shape) |sw| sw.probsPerHead() else seq_len * (seq_len + 1) / 2;
+        SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_rot
+        SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_rot
+        SharedArena.sizeFloats(cursor, total_rows * kv_dim); // v_buf
+        if (cfg.has_qk_norm) {
+            SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_pre_norm
+            SharedArena.sizeFloats(cursor, total_rows * cfg.n_heads); // q_inv_rms
+            SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_pre_norm
+            SharedArena.sizeFloats(cursor, total_rows * cfg.n_kv_heads); // k_inv_rms
+        }
+        if (cfg.has_attn_output_gate) {
+            SharedArena.sizeFloats(cursor, total_rows * q_dim); // attn_gate
+            SharedArena.sizeFloats(cursor, total_rows * q_dim); // ctx_raw
+        }
+        SharedArena.sizeFloats(cursor, if (save_probs) num_seqs * cfg.n_heads * probs_per_head else 1); // attn_probs
+        SharedArena.sizeFloats(cursor, total_rows * q_dim); // ctx_buf
     }
-    SharedArena.sizeFloats(cursor, if (save_probs) num_seqs * cfg.n_heads * probs_per_head else 1); // attn_probs
-    SharedArena.sizeFloats(cursor, total_rows * q_dim); // ctx_buf
     SharedArena.sizeFloats(cursor, total_rows * d); // h_mid
     SharedArena.sizeFloats(cursor, total_rows); // ffn_inv_rms
     SharedArena.sizeFloats(cursor, total_rows * d); // ffn_normed
@@ -2957,8 +3357,8 @@ fn sizeStackCacheWithSwa(
             SharedArena.sizeFloats(cursor, 1); // dummy h_in
         }
     } else {
-        for (0..cfg.n_layers) |_| {
-            sizeSingleLayerCache(cursor, cfg, num_seqs, seq_len, swa_shape, save_layer_h_in);
+        for (0..cfg.n_layers) |li| {
+            sizeSingleLayerCache(cursor, cfg, num_seqs, seq_len, swa_shape, save_layer_h_in, cfg.layerIsGdn(li));
         }
     }
     SharedArena.sizeFloats(cursor, total_rows * d); // h_final_in
@@ -3081,7 +3481,13 @@ const EmaLowerEncoder = struct {
         const lower_levels = if (cfg.num_levels > 1) cfg.num_levels - 1 else 0;
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const hv = cfg.linear_num_value_heads;
+        const dv = cfg.linear_value_head_dim;
+        const ck = cfg.linear_conv_kernel_dim;
 
         var f32_bytes: usize = 0;
         SharedArena.sizeFloats(&f32_bytes, 1); // sentinel for omitted frozen 2D weights
@@ -3108,22 +3514,36 @@ const EmaLowerEncoder = struct {
                 },
             }
             for (src_l.encoder.layers) |sl| {
-                const lay_has_f32 = (sl.w_q.data.len == q_dim * d);
+                const lay_has_f32 = (sl.w_gate.data.len == cfg.d_ff * d);
                 SharedArena.sizeFloats(&f32_bytes, d);
-                if (lay_has_f32) {
-                    SharedArena.sizeFloats(&f32_bytes, q_dim * d);
-                    SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
-                    SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
-                    SharedArena.sizeFloats(&f32_bytes, d * q_dim);
-                }
-                if (cfg.has_qkv_bias) {
-                    SharedArena.sizeFloats(&f32_bytes, q_dim);
-                    SharedArena.sizeFloats(&f32_bytes, kv_dim);
-                    SharedArena.sizeFloats(&f32_bytes, kv_dim);
-                }
-                if (cfg.has_qk_norm) {
-                    SharedArena.sizeFloats(&f32_bytes, cfg.head_dim);
-                    SharedArena.sizeFloats(&f32_bytes, cfg.head_dim);
+                if (sl.layer_kind == .linear_attention) {
+                    if (lay_has_f32) {
+                        SharedArena.sizeFloats(&f32_bytes, conv_dim * d);
+                        SharedArena.sizeFloats(&f32_bytes, val_dim * d);
+                        SharedArena.sizeFloats(&f32_bytes, hv * d);
+                        SharedArena.sizeFloats(&f32_bytes, hv * d);
+                        SharedArena.sizeFloats(&f32_bytes, d * val_dim);
+                    }
+                    SharedArena.sizeFloats(&f32_bytes, conv_dim * ck);
+                    SharedArena.sizeFloats(&f32_bytes, hv);
+                    SharedArena.sizeFloats(&f32_bytes, hv);
+                    SharedArena.sizeFloats(&f32_bytes, dv);
+                } else {
+                    if (lay_has_f32) {
+                        SharedArena.sizeFloats(&f32_bytes, q_proj_out * d);
+                        SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
+                        SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
+                        SharedArena.sizeFloats(&f32_bytes, d * q_dim);
+                    }
+                    if (cfg.has_qkv_bias) {
+                        SharedArena.sizeFloats(&f32_bytes, q_proj_out);
+                        SharedArena.sizeFloats(&f32_bytes, kv_dim);
+                        SharedArena.sizeFloats(&f32_bytes, kv_dim);
+                    }
+                    if (cfg.has_qk_norm) {
+                        SharedArena.sizeFloats(&f32_bytes, cfg.head_dim);
+                        SharedArena.sizeFloats(&f32_bytes, cfg.head_dim);
+                    }
                 }
                 SharedArena.sizeFloats(&f32_bytes, d);
                 if (lay_has_f32) {
@@ -3143,16 +3563,25 @@ const EmaLowerEncoder = struct {
         errdefer bf16_arena.deinit();
         if (enable_bf16 and lower_levels > 0) {
             var bf16_bytes: usize = 0;
+            SharedArena.sizeU16s(&bf16_bytes, 1); // sentinel
             for (0..lower_levels) |lvl| {
                 const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
                 if (cfg.chunkerTypeAt(lvl) != .concat) {
                     SharedArena.sizeU16s(&bf16_bytes, d * flat_in);
                 }
-                for (0..cfg.encLayersAt(lvl)) |_| {
-                    SharedArena.sizeU16s(&bf16_bytes, q_dim * d);
-                    SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
-                    SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
-                    SharedArena.sizeU16s(&bf16_bytes, d * q_dim);
+                for (0..cfg.encLayersAt(lvl)) |li| {
+                    if (cfg.encLayerIsGdn(lvl, li)) {
+                        SharedArena.sizeU16s(&bf16_bytes, conv_dim * d);
+                        SharedArena.sizeU16s(&bf16_bytes, val_dim * d);
+                        SharedArena.sizeU16s(&bf16_bytes, hv * d);
+                        SharedArena.sizeU16s(&bf16_bytes, hv * d);
+                        SharedArena.sizeU16s(&bf16_bytes, d * val_dim);
+                    } else {
+                        SharedArena.sizeU16s(&bf16_bytes, q_proj_out * d);
+                        SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
+                        SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
+                        SharedArena.sizeU16s(&bf16_bytes, d * q_dim);
+                    }
                     SharedArena.sizeU16s(&bf16_bytes, cfg.d_ff * d);
                     SharedArena.sizeU16s(&bf16_bytes, cfg.d_ff * d);
                     SharedArena.sizeU16s(&bf16_bytes, d * cfg.d_ff);
@@ -3163,6 +3592,7 @@ const EmaLowerEncoder = struct {
 
         const sentinel = weight_arena.allocFloats(1);
         sentinel.data[0] = 0.0;
+        const bf16_sentinel: SharedU16View = if (enable_bf16 and lower_levels > 0) bf16_arena.allocU16s(1) else undefined;
 
         const enc_embed = weight_arena.allocFloats(cfg.vocab_size * cfg.d_0_enc);
         @memcpy(enc_embed.data, params.w.enc_embed.data);
@@ -3223,36 +3653,78 @@ const EmaLowerEncoder = struct {
             errdefer allocator.free(enc_layer_has_f32);
 
             for (enc_layers, src_l.encoder.layers, 0..) |*dl, sl, li| {
-                const lay_has_f32 = (sl.w_q.data.len == q_dim * d);
+                const lay_has_f32 = (sl.w_gate.data.len == cfg.d_ff * d);
                 enc_layer_has_f32[li] = lay_has_f32;
-                dl.* = .{
-                    .attn_norm = weight_arena.allocFloats(d),
-                    .w_q = if (lay_has_f32) weight_arena.allocFloats(q_dim * d) else sentinel,
-                    .w_k = if (lay_has_f32) weight_arena.allocFloats(kv_dim * d) else sentinel,
-                    .w_v = if (lay_has_f32) weight_arena.allocFloats(kv_dim * d) else sentinel,
-                    .w_o = if (lay_has_f32) weight_arena.allocFloats(d * q_dim) else sentinel,
-                    .q_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(q_dim) else null,
-                    .k_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null,
-                    .v_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null,
-                    .q_norm = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null,
-                    .k_norm = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null,
-                    .ffn_norm = weight_arena.allocFloats(d),
-                    .w_gate = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
-                    .w_up = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
-                    .w_down = if (lay_has_f32) weight_arena.allocFloats(d * cfg.d_ff) else sentinel,
-                };
-                @memcpy(dl.attn_norm.data, sl.attn_norm.data);
-                if (lay_has_f32) {
-                    @memcpy(dl.w_q.data, sl.w_q.data);
-                    @memcpy(dl.w_k.data, sl.w_k.data);
-                    @memcpy(dl.w_v.data, sl.w_v.data);
-                    @memcpy(dl.w_o.data, sl.w_o.data);
+                if (sl.layer_kind == .linear_attention) {
+                    const sg = &sl.gdn.?;
+                    dl.* = .{
+                        .layer_kind = .linear_attention,
+                        .attn_norm = weight_arena.allocFloats(d),
+                        .w_q = sentinel,
+                        .w_k = sentinel,
+                        .w_v = sentinel,
+                        .w_o = sentinel,
+                        .gdn = .{
+                            .in_proj_qkv = if (lay_has_f32) weight_arena.allocFloats(conv_dim * d) else sentinel,
+                            .in_proj_z = if (lay_has_f32) weight_arena.allocFloats(val_dim * d) else sentinel,
+                            .in_proj_b = if (lay_has_f32) weight_arena.allocFloats(hv * d) else sentinel,
+                            .in_proj_a = if (lay_has_f32) weight_arena.allocFloats(hv * d) else sentinel,
+                            .conv1d_weight = weight_arena.allocFloats(conv_dim * ck),
+                            .a_log = weight_arena.allocFloats(hv),
+                            .dt_bias = weight_arena.allocFloats(hv),
+                            .norm_weight = weight_arena.allocFloats(dv),
+                            .out_proj = if (lay_has_f32) weight_arena.allocFloats(d * val_dim) else sentinel,
+                        },
+                        .ffn_norm = weight_arena.allocFloats(d),
+                        .w_gate = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
+                        .w_up = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
+                        .w_down = if (lay_has_f32) weight_arena.allocFloats(d * cfg.d_ff) else sentinel,
+                    };
+                    @memcpy(dl.attn_norm.data, sl.attn_norm.data);
+                    const dg = &dl.gdn.?;
+                    if (lay_has_f32) {
+                        @memcpy(dg.in_proj_qkv.data, sg.in_proj_qkv.data);
+                        @memcpy(dg.in_proj_z.data, sg.in_proj_z.data);
+                        @memcpy(dg.in_proj_b.data, sg.in_proj_b.data);
+                        @memcpy(dg.in_proj_a.data, sg.in_proj_a.data);
+                        @memcpy(dg.out_proj.data, sg.out_proj.data);
+                    }
+                    @memcpy(dg.conv1d_weight.data, sg.conv1d_weight.data);
+                    @memcpy(dg.a_log.data, sg.a_log.data);
+                    @memcpy(dg.dt_bias.data, sg.dt_bias.data);
+                    @memcpy(dg.norm_weight.data, sg.norm_weight.data);
+                } else {
+                    dl.* = .{
+                        .layer_kind = .full_attention,
+                        .attn_norm = weight_arena.allocFloats(d),
+                        .w_q = if (lay_has_f32) weight_arena.allocFloats(q_proj_out * d) else sentinel,
+                        .w_k = if (lay_has_f32) weight_arena.allocFloats(kv_dim * d) else sentinel,
+                        .w_v = if (lay_has_f32) weight_arena.allocFloats(kv_dim * d) else sentinel,
+                        .w_o = if (lay_has_f32) weight_arena.allocFloats(d * q_dim) else sentinel,
+                        .q_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(q_proj_out) else null,
+                        .k_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null,
+                        .v_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null,
+                        .q_norm = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null,
+                        .k_norm = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null,
+                        .gdn = null,
+                        .ffn_norm = weight_arena.allocFloats(d),
+                        .w_gate = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
+                        .w_up = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
+                        .w_down = if (lay_has_f32) weight_arena.allocFloats(d * cfg.d_ff) else sentinel,
+                    };
+                    @memcpy(dl.attn_norm.data, sl.attn_norm.data);
+                    if (lay_has_f32) {
+                        @memcpy(dl.w_q.data, sl.w_q.data);
+                        @memcpy(dl.w_k.data, sl.w_k.data);
+                        @memcpy(dl.w_v.data, sl.w_v.data);
+                        @memcpy(dl.w_o.data, sl.w_o.data);
+                    }
+                    if (dl.q_bias) |v| @memcpy(v.data, sl.q_bias.?.data);
+                    if (dl.k_bias) |v| @memcpy(v.data, sl.k_bias.?.data);
+                    if (dl.v_bias) |v| @memcpy(v.data, sl.v_bias.?.data);
+                    if (dl.q_norm) |v| @memcpy(v.data, sl.q_norm.?.data);
+                    if (dl.k_norm) |v| @memcpy(v.data, sl.k_norm.?.data);
                 }
-                if (dl.q_bias) |v| @memcpy(v.data, sl.q_bias.?.data);
-                if (dl.k_bias) |v| @memcpy(v.data, sl.k_bias.?.data);
-                if (dl.v_bias) |v| @memcpy(v.data, sl.v_bias.?.data);
-                if (dl.q_norm) |v| @memcpy(v.data, sl.q_norm.?.data);
-                if (dl.k_norm) |v| @memcpy(v.data, sl.k_norm.?.data);
                 @memcpy(dl.ffn_norm.data, sl.ffn_norm.data);
                 if (lay_has_f32) {
                     @memcpy(dl.w_gate.data, sl.w_gate.data);
@@ -3276,21 +3748,23 @@ const EmaLowerEncoder = struct {
                 }
                 const bl = try allocator.alloc(MetalLayerBf16Views, cfg.encLayersAt(lvl));
                 for (bl, 0..) |*b, li| {
-                    b.* = .{
-                        .w_q = bf16_arena.allocU16s(q_dim * d),
-                        .w_k = bf16_arena.allocU16s(kv_dim * d),
-                        .w_v = bf16_arena.allocU16s(kv_dim * d),
-                        .w_o = bf16_arena.allocU16s(d * q_dim),
-                        .w_gate = bf16_arena.allocU16s(cfg.d_ff * d),
-                        .w_up = bf16_arena.allocU16s(cfg.d_ff * d),
-                        .w_down = bf16_arena.allocU16s(d * cfg.d_ff),
-                    };
+                    b.* = MetalParamArena.allocBf16LayerViews(cfg, &bf16_arena, bf16_sentinel, cfg.encLayerIsGdn(lvl, li));
                     if (!enc_layer_has_f32[li]) {
                         const sb = &src_bl.?.encoder.layers[li];
-                        @memcpy(b.w_q.data, sb.w_q.data);
-                        @memcpy(b.w_k.data, sb.w_k.data);
-                        @memcpy(b.w_v.data, sb.w_v.data);
-                        @memcpy(b.w_o.data, sb.w_o.data);
+                        if (b.layer_kind == .linear_attention) {
+                            const db = &b.gdn.?;
+                            const sbg = &sb.gdn.?;
+                            @memcpy(db.in_proj_qkv.data, sbg.in_proj_qkv.data);
+                            @memcpy(db.in_proj_z.data, sbg.in_proj_z.data);
+                            @memcpy(db.in_proj_b.data, sbg.in_proj_b.data);
+                            @memcpy(db.in_proj_a.data, sbg.in_proj_a.data);
+                            @memcpy(db.out_proj.data, sbg.out_proj.data);
+                        } else {
+                            @memcpy(b.w_q.data, sb.w_q.data);
+                            @memcpy(b.w_k.data, sb.w_k.data);
+                            @memcpy(b.w_v.data, sb.w_v.data);
+                            @memcpy(b.w_o.data, sb.w_o.data);
+                        }
                         @memcpy(b.w_gate.data, sb.w_gate.data);
                         @memcpy(b.w_up.data, sb.w_up.data);
                         @memcpy(b.w_down.data, sb.w_down.data);
@@ -3395,10 +3869,20 @@ const EmaLowerEncoder = struct {
             if (lv.encoder_bf16) |eb| {
                 for (lv.encoder.layers, eb.layers, lv.enc_layer_has_f32) |lay, blay, has_f32| {
                     if (!has_f32) continue;
-                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
-                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
-                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
-                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                    if (lay.layer_kind == .linear_attention) {
+                        const lg = &lay.gdn.?;
+                        const bg = &blay.gdn.?;
+                        try train_kernels.encodeCastF32ToBf16(&enc, lg.in_proj_qkv.slice, bg.in_proj_qkv.slice, lg.in_proj_qkv.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lg.in_proj_z.slice, bg.in_proj_z.slice, lg.in_proj_z.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lg.in_proj_b.slice, bg.in_proj_b.slice, lg.in_proj_b.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lg.in_proj_a.slice, bg.in_proj_a.slice, lg.in_proj_a.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lg.out_proj.slice, bg.out_proj.slice, lg.out_proj.data.len);
+                    } else {
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                    }
                     try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
                     try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
                     try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
@@ -3442,17 +3926,33 @@ const EmaLowerEncoder = struct {
             }
             for (dl.encoder.layers, sl.encoder.layers, dl.enc_layer_has_f32) |dlay, slay, has_f32| {
                 blendSlice(dlay.attn_norm.data, slay.attn_norm.data, decay);
-                if (has_f32) {
-                    blendSlice(dlay.w_q.data, slay.w_q.data, decay);
-                    blendSlice(dlay.w_k.data, slay.w_k.data, decay);
-                    blendSlice(dlay.w_v.data, slay.w_v.data, decay);
-                    blendSlice(dlay.w_o.data, slay.w_o.data, decay);
+                if (dlay.layer_kind == .linear_attention) {
+                    const dg = &dlay.gdn.?;
+                    const sg = &slay.gdn.?;
+                    if (has_f32) {
+                        blendSlice(dg.in_proj_qkv.data, sg.in_proj_qkv.data, decay);
+                        blendSlice(dg.in_proj_z.data, sg.in_proj_z.data, decay);
+                        blendSlice(dg.in_proj_b.data, sg.in_proj_b.data, decay);
+                        blendSlice(dg.in_proj_a.data, sg.in_proj_a.data, decay);
+                        blendSlice(dg.out_proj.data, sg.out_proj.data, decay);
+                    }
+                    blendSlice(dg.conv1d_weight.data, sg.conv1d_weight.data, decay);
+                    blendSlice(dg.a_log.data, sg.a_log.data, decay);
+                    blendSlice(dg.dt_bias.data, sg.dt_bias.data, decay);
+                    blendSlice(dg.norm_weight.data, sg.norm_weight.data, decay);
+                } else {
+                    if (has_f32) {
+                        blendSlice(dlay.w_q.data, slay.w_q.data, decay);
+                        blendSlice(dlay.w_k.data, slay.w_k.data, decay);
+                        blendSlice(dlay.w_v.data, slay.w_v.data, decay);
+                        blendSlice(dlay.w_o.data, slay.w_o.data, decay);
+                    }
+                    if (dlay.q_bias) |v| blendSlice(v.data, slay.q_bias.?.data, decay);
+                    if (dlay.k_bias) |v| blendSlice(v.data, slay.k_bias.?.data, decay);
+                    if (dlay.v_bias) |v| blendSlice(v.data, slay.v_bias.?.data, decay);
+                    if (dlay.q_norm) |v| blendSlice(v.data, slay.q_norm.?.data, decay);
+                    if (dlay.k_norm) |v| blendSlice(v.data, slay.k_norm.?.data, decay);
                 }
-                if (dlay.q_bias) |v| blendSlice(v.data, slay.q_bias.?.data, decay);
-                if (dlay.k_bias) |v| blendSlice(v.data, slay.k_bias.?.data, decay);
-                if (dlay.v_bias) |v| blendSlice(v.data, slay.v_bias.?.data, decay);
-                if (dlay.q_norm) |v| blendSlice(v.data, slay.q_norm.?.data, decay);
-                if (dlay.k_norm) |v| blendSlice(v.data, slay.k_norm.?.data, decay);
                 blendSlice(dlay.ffn_norm.data, slay.ffn_norm.data, decay);
                 if (has_f32) {
                     blendSlice(dlay.w_gate.data, slay.w_gate.data, decay);
@@ -3490,6 +3990,10 @@ pub const MetalDistillEngine = struct {
     last_logits_view: ?SharedView = null,
     last_logit_alloc_rows: usize = 0,
     dk_pre_scratch: ?SharedView = null,
+    q_gate_scratch: ?SharedView = null,
+    d_attn_gate_scratch: ?SharedView = null,
+    d_ctx_raw_scratch: ?SharedView = null,
+    gdn_bwd_scratch: ?GdnBwdScratch = null,
     last_recall_sel_counts: ?SharedU32View = null,
     last_recall_sel_blocks: ?SharedU32View = null,
     last_recall_num_metas: usize = 0,
@@ -3610,8 +4114,89 @@ pub const MetalDistillEngine = struct {
         self.params.deinit();
     }
 
-    /// Runs a no-grad Transformer stack forward pass in ONE CommandBuffer using caller-supplied
-    /// scratch buffers (zero `act_arena` or `layer_cache_pool` allocations).
+    fn sizeHeteroScratch(cursor: *usize, cfg: *const PhotonConfig, max_rows: usize, include_bwd: bool) void {
+        if (max_rows == 0) return;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        if (cfg.has_attn_output_gate) {
+            SharedArena.sizeFloats(cursor, max_rows * 2 * q_dim); // q_gate_scratch
+            if (include_bwd) {
+                SharedArena.sizeFloats(cursor, max_rows * q_dim); // d_attn_gate_scratch
+                SharedArena.sizeFloats(cursor, max_rows * q_dim); // d_ctx_raw_scratch
+            }
+        }
+        if (cfg.has_gdn_layers and include_bwd) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hv = cfg.linear_num_value_heads;
+            const dk = cfg.linear_key_head_dim;
+            const dv = cfg.linear_value_head_dim;
+            SharedArena.sizeFloats(cursor, max_rows * val_dim); // d_gdn_normed
+            SharedArena.sizeFloats(cursor, max_rows * val_dim); // d_o
+            SharedArena.sizeFloats(cursor, max_rows * val_dim); // d_z
+            SharedArena.sizeFloats(cursor, max_rows * conv_dim); // d_qkv_silu
+            SharedArena.sizeFloats(cursor, max_rows * conv_dim); // d_qkv_raw
+            SharedArena.sizeFloats(cursor, max_rows * hv); // d_g
+            SharedArena.sizeFloats(cursor, max_rows * hv); // d_beta
+            SharedArena.sizeFloats(cursor, max_rows * hv); // d_a
+            SharedArena.sizeFloats(cursor, max_rows * hv); // d_b
+            SharedArena.sizeFloats(cursor, TrainKernelLib.gdnRecurrenceBwdStateScratchElems(MAX_GDN_BWD_SEQS, hv, dk, dv, TrainKernelLib.gdn_default_chunk_size)); // state_scratch
+            SharedArena.sizeFloats(cursor, MAX_GDN_BWD_SEQS * hv * dk * dv); // zero_s_ckpt
+            SharedArena.sizeFloats(cursor, max_rows * hv * dk); // dq_hat_scratch
+            SharedArena.sizeFloats(cursor, max_rows * hv * dk); // dk_hat_scratch
+        }
+    }
+
+    fn allocHeteroScratchFromArena(self: *MetalDistillEngine, arena: *SharedArena, max_rows: usize, include_bwd: bool) void {
+        const cfg = &self.config;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        if (cfg.has_attn_output_gate and max_rows > 0) {
+            self.q_gate_scratch = arena.allocFloats(max_rows * 2 * q_dim);
+            if (include_bwd) {
+                self.d_attn_gate_scratch = arena.allocFloats(max_rows * q_dim);
+                self.d_ctx_raw_scratch = arena.allocFloats(max_rows * q_dim);
+            } else {
+                self.d_attn_gate_scratch = null;
+                self.d_ctx_raw_scratch = null;
+            }
+        } else {
+            self.q_gate_scratch = null;
+            self.d_attn_gate_scratch = null;
+            self.d_ctx_raw_scratch = null;
+        }
+        if (cfg.has_gdn_layers and include_bwd and max_rows > 0) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hv = cfg.linear_num_value_heads;
+            const dk = cfg.linear_key_head_dim;
+            const dv = cfg.linear_value_head_dim;
+            const zero_ckpt = arena.allocFloats(MAX_GDN_BWD_SEQS * hv * dk * dv);
+            @memset(zero_ckpt.data, 0.0);
+            self.gdn_bwd_scratch = .{
+                .d_gdn_normed = arena.allocFloats(max_rows * val_dim),
+                .d_o = arena.allocFloats(max_rows * val_dim),
+                .d_z = arena.allocFloats(max_rows * val_dim),
+                .d_qkv_silu = arena.allocFloats(max_rows * conv_dim),
+                .d_qkv_raw = arena.allocFloats(max_rows * conv_dim),
+                .d_g = arena.allocFloats(max_rows * hv),
+                .d_beta = arena.allocFloats(max_rows * hv),
+                .d_a = arena.allocFloats(max_rows * hv),
+                .d_b = arena.allocFloats(max_rows * hv),
+                .state_scratch = arena.allocFloats(TrainKernelLib.gdnRecurrenceBwdStateScratchElems(MAX_GDN_BWD_SEQS, hv, dk, dv, TrainKernelLib.gdn_default_chunk_size)),
+                .zero_s_ckpt = zero_ckpt,
+                .dq_hat_scratch = arena.allocFloats(max_rows * hv * dk),
+                .dk_hat_scratch = arena.allocFloats(max_rows * hv * dk),
+            };
+        } else {
+            self.gdn_bwd_scratch = null;
+        }
+    }
+
+    fn sliceAtFloats(base: BufferSlice, elem_offset: usize) BufferSlice {
+        return BufferSlice.at(base.buffer, base.offset + @as(u64, @intCast(elem_offset * @sizeOf(f32))));
+    }
+
+    /// Runs a no-grad Transformer stack forward pass in ONE CommandBuffer using `recompute_arena`
+    /// (zero `act_arena` or `layer_cache_pool` allocations; supports full heterogeneous GDN + gated partial-RoPE).
     fn batchedStackForwardNoGradGpu(
         self: *MetalDistillEngine,
         cfg: StackConfig,
@@ -3635,13 +4220,42 @@ pub const MetalDistillEngine = struct {
         ffn_hidden: SharedView,
         act_bf16: ?SharedU16View,
     ) Error!void {
+        _ = normed;
+        _ = q_buf;
+        _ = k_buf;
+        _ = v_buf;
+        _ = ctx_buf;
+        _ = gate;
+        _ = up;
+        _ = ffn_hidden;
         const total_rows = num_seqs * seq_len;
+        if (total_rows == 0) return;
         const d = cfg.d_model;
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         @memcpy(h_buf.data[0 .. total_rows * d], input.data[0 .. total_rows * d]);
 
-        const use_bf16 = (self.precision == .bf16_nax and stack_bf16 != null and act_bf16 != null);
+        var work_bytes: usize = 0;
+        const has_full = cfg.hasAnyFullAttnLayer();
+        const has_gdn = cfg.hasAnyGdnLayer();
+        if (has_full) sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, null, false, false);
+        if (has_gdn) sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, null, false, true);
+        if (cfg.has_attn_output_gate) SharedArena.sizeFloats(&work_bytes, total_rows * cfg.qProjOutDim());
+        try self.recompute_arena.ensureCapacity(self.device, work_bytes + 4096);
+        self.recompute_arena.reset();
+
+        const work_full: BatchedLayerCache = if (has_full)
+            allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, null, false, false)
+        else
+            undefined;
+        const work_gdn: BatchedLayerCache = if (has_gdn)
+            allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, null, false, true)
+        else
+            undefined;
+        const prev_q_gate = self.q_gate_scratch;
+        if (cfg.has_attn_output_gate) {
+            self.q_gate_scratch = self.recompute_arena.allocFloats(total_rows * cfg.qProjOutDim());
+        }
+        defer self.q_gate_scratch = prev_q_gate;
+
         const lora_stack = self.findLoRAStack(stack_w);
         if (lora_stack != null) try self.lora_state.?.ensureScratch(total_rows);
 
@@ -3651,100 +4265,30 @@ pub const MetalDistillEngine = struct {
 
         for (0..cfg.n_layers) |li| {
             const lw = &stack_w.layers[li];
+            const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16) |sb| &sb.layers[li] else null;
             const ll_opt: ?*const lora.LoRALayerViews = if (lora_stack) |ls| &ls.layers[li] else null;
-            const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
-            const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
-            const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
-            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, lw.attn_norm.slice, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, qb, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, kb, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, vb, v_buf.slice, total_rows, kv_dim, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, qb, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, kb, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, vb, v_buf.slice, total_rows, kv_dim, d);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                const ls = self.lora_state.?;
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_q, normed.slice, q_buf.slice, total_rows);
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_k, normed.slice, k_buf.slice, total_rows);
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_v, normed.slice, v_buf.slice, total_rows);
-            }
-            if (lw.q_norm != null or lw.k_norm != null) {
-                if (lw.q_norm) |qn| try self.photon_kernels.encodeRmsNorm(&enc, q_buf.slice, qn.slice, q_buf.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
-                if (lw.k_norm) |kn| try self.photon_kernels.encodeRmsNorm(&enc, k_buf.slice, kn.slice, k_buf.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
-                enc.memoryBarrier();
-            }
-            if (cfg.layerUsesRope(li)) {
-                if (cfg.rope_stride > 1.0) {
-                    try self.photon_kernels.encodeBatchedRopeStride(&enc, q_buf.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
-                    try self.photon_kernels.encodeBatchedRopeStride(&enc, k_buf.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
-                } else {
-                    try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                    try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                }
-                enc.memoryBarrier();
-            }
-            try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, num_seqs, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, ctx_buf.slice, ab, total_rows * q_dim);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                try self.lora_state.?.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_o, ctx_buf.slice, sub_out.slice, total_rows);
-            }
-            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
-            enc.memoryBarrier();
-            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, lw.ffn_norm.slice, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                const ls = self.lora_state.?;
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_gate, normed.slice, gate.slice, total_rows);
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_up, normed.slice, up.slice, total_rows);
-            }
-            try self.photon_kernels.encodeSiluMul(&enc, gate.slice, up.slice, ffn_hidden.slice, total_rows * cfg.d_ff);
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, ffn_hidden.slice, ab, total_rows * cfg.d_ff);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                try self.lora_state.?.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_down, ffn_hidden.slice, sub_out.slice, total_rows);
-            }
-            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
-            enc.memoryBarrier();
+            const lc_dst: *const BatchedLayerCache = if (cfg.layerIsGdn(li)) &work_gdn else &work_full;
+            try self.encodeSingleLayerForward(
+                &enc,
+                cfg,
+                lw,
+                lb_opt,
+                ll_opt,
+                li,
+                h_buf,
+                lc_dst,
+                num_seqs,
+                seq_len,
+                pos_offset,
+                null,
+                null,
+                null,
+                sub_out,
+                act_bf16,
+                false,
+                true,
+                null,
+            );
         }
         try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, stack_w.final_norm.slice, out.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
         enc.end();
@@ -3873,16 +4417,67 @@ pub const MetalDistillEngine = struct {
         seq_len: usize,
         swa_shape: ?SwaAttnShape,
         save_probs: bool,
+        is_gdn: bool,
     ) BatchedLayerCache {
         const total_rows = num_seqs * seq_len;
         const d = cfg.d_model;
+        const h_in = arena.allocFloats(total_rows * d);
+        const attn_inv_rms = arena.allocFloats(total_rows);
+        const attn_normed = arena.allocFloats(total_rows * d);
+
+        if (is_gdn) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hv = cfg.linear_num_value_heads;
+            const ckpt_elems = if (save_probs) gdnCkptElemsForStack(cfg, num_seqs, seq_len, swa_shape) else 0;
+            const gdn_cache = BatchedGdnLayerCache{
+                .qkv_raw = arena.allocFloats(total_rows * conv_dim),
+                .conv_pre = arena.allocFloats(total_rows * conv_dim),
+                .qkv_silu = arena.allocFloats(total_rows * conv_dim),
+                .z_buf = arena.allocFloats(total_rows * val_dim),
+                .a_buf = arena.allocFloats(total_rows * hv),
+                .b_buf = arena.allocFloats(total_rows * hv),
+                .g_buf = arena.allocFloats(total_rows * hv),
+                .beta_buf = arena.allocFloats(total_rows * hv),
+                .o_buf = arena.allocFloats(total_rows * val_dim),
+                .gdn_inv_rms = arena.allocFloats(total_rows * hv),
+                .gdn_normed = arena.allocFloats(total_rows * val_dim),
+                .s_ckpt = arena.allocFloats(@max(ckpt_elems, 1)),
+            };
+            return .{
+                .layer_kind = .linear_attention,
+                .h_in = h_in,
+                .attn_inv_rms = attn_inv_rms,
+                .attn_normed = attn_normed,
+                .q_rot = undefined,
+                .k_rot = undefined,
+                .v_buf = undefined,
+                .q_pre_norm = null,
+                .q_inv_rms = null,
+                .k_pre_norm = null,
+                .k_inv_rms = null,
+                .attn_gate = null,
+                .ctx_raw = null,
+                .attn_probs = undefined,
+                .ctx_buf = undefined,
+                .gdn = gdn_cache,
+                .h_mid = arena.allocFloats(total_rows * d),
+                .ffn_inv_rms = arena.allocFloats(total_rows),
+                .ffn_normed = arena.allocFloats(total_rows * d),
+                .gate = arena.allocFloats(total_rows * cfg.d_ff),
+                .up = arena.allocFloats(total_rows * cfg.d_ff),
+                .ffn_hidden = arena.allocFloats(total_rows * cfg.d_ff),
+            };
+        }
+
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const probs_per_head = if (swa_shape) |sw| sw.probsPerHead() else seq_len * (seq_len + 1) / 2;
         return .{
-            .h_in = arena.allocFloats(total_rows * d),
-            .attn_inv_rms = arena.allocFloats(total_rows),
-            .attn_normed = arena.allocFloats(total_rows * d),
+            .layer_kind = .full_attention,
+            .h_in = h_in,
+            .attn_inv_rms = attn_inv_rms,
+            .attn_normed = attn_normed,
             .q_rot = arena.allocFloats(total_rows * q_dim),
             .k_rot = arena.allocFloats(total_rows * kv_dim),
             .v_buf = arena.allocFloats(total_rows * kv_dim),
@@ -3890,8 +4485,11 @@ pub const MetalDistillEngine = struct {
             .q_inv_rms = if (cfg.has_qk_norm) arena.allocFloats(total_rows * cfg.n_heads) else null,
             .k_pre_norm = if (cfg.has_qk_norm) arena.allocFloats(total_rows * kv_dim) else null,
             .k_inv_rms = if (cfg.has_qk_norm) arena.allocFloats(total_rows * cfg.n_kv_heads) else null,
+            .attn_gate = if (cfg.has_attn_output_gate) arena.allocFloats(total_rows * q_dim) else null,
+            .ctx_raw = if (cfg.has_attn_output_gate) arena.allocFloats(total_rows * q_dim) else null,
             .attn_probs = arena.allocFloats(if (save_probs) num_seqs * cfg.n_heads * probs_per_head else 1),
             .ctx_buf = arena.allocFloats(total_rows * q_dim),
+            .gdn = null,
             .h_mid = arena.allocFloats(total_rows * d),
             .ffn_inv_rms = arena.allocFloats(total_rows),
             .ffn_normed = arena.allocFloats(total_rows * d),
@@ -3901,12 +4499,6 @@ pub const MetalDistillEngine = struct {
         };
     }
 
-    /// Encodes a single Transformer layer forward pass into `lc`.
-    /// - When `run_w_down == true` (normal forward): reads/updates `h_inout` in-place, writes
-    ///   `save_next_h_in` if non-null, and executes full Attention + FFN (`W_down` + residual).
-    /// - When `run_w_down == false` (checkpoint recompute in backward): treats `h_inout` as read-only
-    ///   (`lc.h_in`), computes `lc.h_mid = h_inout + sub_out` out-of-place, and stops right after
-    ///   `SiLU(gate) * up -> lc.ffn_hidden` (exact set of intermediates read by backward!).
     fn encodeSingleLayerForward(
         self: *MetalDistillEngine,
         enc: *metal.ComputeEncoder,
@@ -3931,139 +4523,320 @@ pub const MetalDistillEngine = struct {
     ) Error!void {
         const total_rows = num_seqs * seq_len;
         const d = cfg.d_model;
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const use_bf16 = (self.precision == .bf16_nax and lb_opt != null and act_bf16 != null);
-
-        const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
-        const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
-        const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
-        const q_proj_out = if (lw.q_norm != null) lc.q_pre_norm.?.slice else lc.q_rot.slice;
-        const k_proj_out = if (lw.k_norm != null) lc.k_pre_norm.?.slice else lc.k_rot.slice;
 
         try self.train_kernels.encodeRmsNormFwdTrain(enc, h_inout.slice, lw.attn_norm.slice, lc.attn_normed.slice, lc.attn_inv_rms.slice, total_rows, d, cfg.norm_eps);
         enc.memoryBarrier();
-        if (use_bf16) {
-            const lb = lb_opt.?;
-            const ab = act_bf16.?.slice;
-            try self.train_kernels.encodeCastF32ToBf16(enc, lc.attn_normed.slice, ab, total_rows * d);
+
+        if (lw.layer_kind == .linear_attention) {
+            const gw = &lw.gdn.?;
+            const glc = &lc.gdn.?;
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hk = cfg.linear_num_key_heads;
+            const hv = cfg.linear_num_value_heads;
+            const dk = cfg.linear_key_head_dim;
+            const dv = cfg.linear_value_head_dim;
+            const ck = cfg.linear_conv_kernel_dim;
+            const cs = TrainKernelLib.gdn_default_chunk_size;
+
+            if (use_bf16) {
+                const gb = &lb_opt.?.gdn.?;
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(enc, lc.attn_normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, gb.in_proj_qkv.slice, null, glc.qkv_raw.slice, total_rows, conv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, gb.in_proj_z.slice, null, glc.z_buf.slice, total_rows, val_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, gb.in_proj_a.slice, null, glc.a_buf.slice, total_rows, hv, d);
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, gb.in_proj_b.slice, null, glc.b_buf.slice, total_rows, hv, d);
+            } else {
+                try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, gw.in_proj_qkv.slice, null, glc.qkv_raw.slice, total_rows, conv_dim, d);
+                try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, gw.in_proj_z.slice, null, glc.z_buf.slice, total_rows, val_dim, d);
+                try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, gw.in_proj_a.slice, null, glc.a_buf.slice, total_rows, hv, d);
+                try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, gw.in_proj_b.slice, null, glc.b_buf.slice, total_rows, hv, d);
+            }
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
-            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
-            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
+            if (ll_opt) |ll| {
+                const ls = self.lora_state.?;
+                try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.in_proj_qkv.?, lc.attn_normed.slice, glc.qkv_raw.slice, total_rows);
+                try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.in_proj_z.?, lc.attn_normed.slice, glc.z_buf.slice, total_rows);
+            }
+
+            try self.train_kernels.encodeGdnGatePrepFwd(enc, glc.a_buf.slice, glc.b_buf.slice, gw.a_log.slice, gw.dt_bias.slice, glc.g_buf.slice, glc.beta_buf.slice, total_rows, hv);
+
+            if (swa_shape) |sw| {
+                const pref_rows = sw.num_chunks * sw.prefix_len;
+                const seq_rows = sw.seqRows();
+                for (0..num_seqs) |b| {
+                    const p_row = b * seq_rows;
+                    try self.train_kernels.encodeGdnConv1dSiluFwd(
+                        enc,
+                        sliceAtFloats(glc.qkv_raw.slice, p_row * conv_dim),
+                        gw.conv1d_weight.slice,
+                        sliceAtFloats(glc.qkv_silu.slice, p_row * conv_dim),
+                        sliceAtFloats(glc.conv_pre.slice, p_row * conv_dim),
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        conv_dim,
+                        ck,
+                    );
+                    if (sw.num_tokens > 0) {
+                        const t_row = p_row + pref_rows;
+                        try self.train_kernels.encodeGdnConv1dSiluFwd(
+                            enc,
+                            sliceAtFloats(glc.qkv_raw.slice, t_row * conv_dim),
+                            gw.conv1d_weight.slice,
+                            sliceAtFloats(glc.qkv_silu.slice, t_row * conv_dim),
+                            sliceAtFloats(glc.conv_pre.slice, t_row * conv_dim),
+                            1,
+                            sw.num_tokens,
+                            conv_dim,
+                            ck,
+                        );
+                    }
+                }
+                enc.memoryBarrier();
+
+                const need_pref_ckpt = save_probs and (sw.prefix_len > cs);
+                const need_tok_ckpt = save_probs and (sw.num_tokens > cs);
+                const pref_ckpt_per_seq = if (need_pref_ckpt) TrainKernelLib.gdnRecurrenceCkptElems(sw.num_chunks, sw.prefix_len, hv, dk, dv, cs) else 0;
+                const tok_ckpt_per_seq = if (need_tok_ckpt) TrainKernelLib.gdnRecurrenceCkptElems(1, sw.num_tokens, hv, dk, dv, cs) else 0;
+                const tok_ckpt_base = num_seqs * pref_ckpt_per_seq;
+                for (0..num_seqs) |b| {
+                    const p_row = b * seq_rows;
+                    try self.train_kernels.encodeGdnRecurrenceFwd(
+                        enc,
+                        sliceAtFloats(glc.qkv_silu.slice, p_row * conv_dim),
+                        sliceAtFloats(glc.g_buf.slice, p_row * hv),
+                        sliceAtFloats(glc.beta_buf.slice, p_row * hv),
+                        sliceAtFloats(glc.o_buf.slice, p_row * val_dim),
+                        if (need_pref_ckpt) sliceAtFloats(glc.s_ckpt.slice, b * pref_ckpt_per_seq) else null,
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        hk,
+                        hv,
+                        dk,
+                        dv,
+                        cs,
+                        1e-6,
+                    );
+                    if (sw.num_tokens > 0) {
+                        const t_row = p_row + pref_rows;
+                        try self.train_kernels.encodeGdnRecurrenceFwd(
+                            enc,
+                            sliceAtFloats(glc.qkv_silu.slice, t_row * conv_dim),
+                            sliceAtFloats(glc.g_buf.slice, t_row * hv),
+                            sliceAtFloats(glc.beta_buf.slice, t_row * hv),
+                            sliceAtFloats(glc.o_buf.slice, t_row * val_dim),
+                            if (need_tok_ckpt) sliceAtFloats(glc.s_ckpt.slice, tok_ckpt_base + b * tok_ckpt_per_seq) else null,
+                            1,
+                            sw.num_tokens,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            cs,
+                            1e-6,
+                        );
+                    }
+                }
+            } else {
+                try self.train_kernels.encodeGdnConv1dSiluFwd(enc, glc.qkv_raw.slice, gw.conv1d_weight.slice, glc.qkv_silu.slice, glc.conv_pre.slice, num_seqs, seq_len, conv_dim, ck);
+                enc.memoryBarrier();
+                const need_ckpt = save_probs and (seq_len > cs);
+                try self.train_kernels.encodeGdnRecurrenceFwd(
+                    enc,
+                    glc.qkv_silu.slice,
+                    glc.g_buf.slice,
+                    glc.beta_buf.slice,
+                    glc.o_buf.slice,
+                    if (need_ckpt) glc.s_ckpt.slice else null,
+                    num_seqs,
+                    seq_len,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    cs,
+                    1e-6,
+                );
+            }
+            enc.memoryBarrier();
+
+            try self.train_kernels.encodeGdnGatedRmsNormFwd(enc, glc.o_buf.slice, glc.z_buf.slice, gw.norm_weight.slice, glc.gdn_normed.slice, glc.gdn_inv_rms.slice, total_rows * hv, dv, cfg.norm_eps);
+            enc.memoryBarrier();
+
+            if (use_bf16) {
+                const gb = &lb_opt.?.gdn.?;
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(enc, glc.gdn_normed.slice, ab, total_rows * val_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, gb.out_proj.slice, null, sub_out.slice, total_rows, d, val_dim);
+            } else {
+                try self.train_kernels.encodeMatmul(enc, glc.gdn_normed.slice, gw.out_proj.slice, null, sub_out.slice, total_rows, d, val_dim);
+            }
+            enc.memoryBarrier();
+            if (ll_opt) |ll| {
+                try self.lora_state.?.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.out_proj.?, glc.gdn_normed.slice, sub_out.slice, total_rows);
+            }
         } else {
-            try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
-            try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
-            try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
-        }
-        enc.memoryBarrier();
-        if (ll_opt) |ll| {
-            const ls = self.lora_state.?;
-            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_q, lc.attn_normed.slice, q_proj_out, total_rows);
-            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_k, lc.attn_normed.slice, k_proj_out, total_rows);
-            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_v, lc.attn_normed.slice, lc.v_buf.slice, total_rows);
-        }
-        if (lw.q_norm != null or lw.k_norm != null) {
-            if (lw.q_norm) |qn| {
-                try self.train_kernels.encodeRmsNormFwdTrain(enc, lc.q_pre_norm.?.slice, qn.slice, lc.q_rot.slice, lc.q_inv_rms.?.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
-            }
-            if (lw.k_norm) |kn| {
-                try self.train_kernels.encodeRmsNormFwdTrain(enc, lc.k_pre_norm.?.slice, kn.slice, lc.k_rot.slice, lc.k_inv_rms.?.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            const q_dim = cfg.n_heads * cfg.head_dim;
+            const q_proj_out_dim = cfg.qProjOutDim();
+            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
+            const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
+            const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
+            const q_split_dst = if (lw.q_norm != null) lc.q_pre_norm.?.slice else lc.q_rot.slice;
+            const q_matmul_dst = if (cfg.has_attn_output_gate) self.q_gate_scratch.?.slice else q_split_dst;
+            const k_proj_out = if (lw.k_norm != null) lc.k_pre_norm.?.slice else lc.k_rot.slice;
+
+            if (use_bf16) {
+                const lb = lb_opt.?;
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(enc, lc.attn_normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_q.slice, qb, q_matmul_dst, total_rows, q_proj_out_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
+            } else {
+                try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_q.slice, qb, q_matmul_dst, total_rows, q_proj_out_dim, d);
+                try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
-        }
-        if (swa_shape) |sw| {
-            if (cfg.layerUsesRope(li)) {
-                try self.train_kernels.encodeBatchedSwaRope(enc, lc.q_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
-                try self.train_kernels.encodeBatchedSwaRope(enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+            if (ll_opt) |ll| {
+                const ls = self.lora_state.?;
+                try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_q, lc.attn_normed.slice, q_matmul_dst, total_rows);
+                try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_k, lc.attn_normed.slice, k_proj_out, total_rows);
+                try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_v, lc.attn_normed.slice, lc.v_buf.slice, total_rows);
+            }
+            if (cfg.has_attn_output_gate) {
+                try self.train_kernels.encodeSplitQGate(enc, q_matmul_dst, q_split_dst, lc.attn_gate.?.slice, total_rows, cfg.n_heads, cfg.head_dim);
                 enc.memoryBarrier();
             }
-            if (swa_recall_meta) |rm| {
-                try self.train_kernels.encodeBatchedSwaRecallAttnFwd(
-                    enc,
-                    lc.q_rot.slice,
-                    lc.k_rot.slice,
-                    lc.v_buf.slice,
-                    rm.recall_k[li].slice,
-                    rm.recall_v[li].slice,
-                    rm.meta_sel_counts.slice,
-                    rm.meta_sel_blocks.slice,
-                    lc.ctx_buf.slice,
-                    if (save_probs) lc.attn_probs.slice else null,
-                    num_seqs,
-                    sw.num_chunks,
-                    sw.prefix_len,
-                    sw.chunk_size,
-                    sw.num_tokens,
-                    sw.swa_window,
-                    rm.meta_stride,
-                    rm.num_metas,
-                    rm.max_k,
-                    rm.max_elig_blocks,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                );
-            } else {
-                try self.train_kernels.encodeBatchedSwaPrefixAttnFwd(
-                    enc,
-                    lc.q_rot.slice,
-                    lc.k_rot.slice,
-                    lc.v_buf.slice,
-                    lc.ctx_buf.slice,
-                    if (save_probs) lc.attn_probs.slice else null,
-                    num_seqs,
-                    sw.num_chunks,
-                    sw.prefix_len,
-                    sw.chunk_size,
-                    sw.num_tokens,
-                    sw.swa_window,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                );
-            }
-        } else {
-            if (cfg.layerUsesRope(li)) {
-                if (recall_rope_shape) |rr| {
-                    try self.train_kernels.encodeBatchedRecallBlockRope(enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
-                    try self.train_kernels.encodeBatchedRecallBlockRope(enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
-                } else if (cfg.rope_stride > 1.0) {
-                    try self.photon_kernels.encodeBatchedRopeStride(enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
-                    try self.photon_kernels.encodeBatchedRopeStride(enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
-                } else {
-                    try self.train_kernels.encodeBatchedRope(enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                    try self.train_kernels.encodeBatchedRope(enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| {
+                    try self.train_kernels.encodeRmsNormFwdTrain(enc, lc.q_pre_norm.?.slice, qn.slice, lc.q_rot.slice, lc.q_inv_rms.?.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+                }
+                if (lw.k_norm) |kn| {
+                    try self.train_kernels.encodeRmsNormFwdTrain(enc, lc.k_pre_norm.?.slice, kn.slice, lc.k_rot.slice, lc.k_inv_rms.?.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
                 }
                 enc.memoryBarrier();
             }
-            try self.train_kernels.encodeBatchedCausalAttnFwd(
-                enc,
-                lc.q_rot.slice,
-                lc.k_rot.slice,
-                lc.v_buf.slice,
-                lc.ctx_buf.slice,
-                if (save_probs) lc.attn_probs.slice else null,
-                num_seqs,
-                seq_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-            );
-        }
-        enc.memoryBarrier();
-        if (use_bf16) {
-            const lb = lb_opt.?;
-            const ab = act_bf16.?.slice;
-            try self.train_kernels.encodeCastF32ToBf16(enc, lc.ctx_buf.slice, ab, total_rows * q_dim);
+            const sdpa_dst = if (cfg.has_attn_output_gate) lc.ctx_raw.?.slice else lc.ctx_buf.slice;
+            if (swa_shape) |sw| {
+                if (cfg.layerUsesRope(li)) {
+                    if (cfg.usesPartialRope()) {
+                        const rdim = cfg.effectiveRotaryDim();
+                        try self.train_kernels.encodeBatchedSwaPartialRope(enc, lc.q_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, rdim, cfg.rope_theta, true);
+                        try self.train_kernels.encodeBatchedSwaPartialRope(enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, rdim, cfg.rope_theta, true);
+                    } else {
+                        try self.train_kernels.encodeBatchedSwaRope(enc, lc.q_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
+                        try self.train_kernels.encodeBatchedSwaRope(enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+                    }
+                    enc.memoryBarrier();
+                }
+                if (swa_recall_meta) |rm| {
+                    try self.train_kernels.encodeBatchedSwaRecallAttnFwd(
+                        enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        rm.recall_k[li].slice,
+                        rm.recall_v[li].slice,
+                        rm.meta_sel_counts.slice,
+                        rm.meta_sel_blocks.slice,
+                        sdpa_dst,
+                        if (save_probs) lc.attn_probs.slice else null,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        sw.chunk_size,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        rm.meta_stride,
+                        rm.num_metas,
+                        rm.max_k,
+                        rm.max_elig_blocks,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                } else {
+                    try self.train_kernels.encodeBatchedSwaPrefixAttnFwd(
+                        enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        sdpa_dst,
+                        if (save_probs) lc.attn_probs.slice else null,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        sw.chunk_size,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                }
+            } else {
+                if (cfg.layerUsesRope(li)) {
+                    if (recall_rope_shape) |rr| {
+                        if (cfg.usesPartialRope()) {
+                            const rdim = cfg.effectiveRotaryDim();
+                            try self.train_kernels.encodeBatchedRecallBlockPartialRope(enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, rdim, cfg.rope_theta, true);
+                            try self.train_kernels.encodeBatchedRecallBlockPartialRope(enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, rdim, cfg.rope_theta, true);
+                        } else {
+                            try self.train_kernels.encodeBatchedRecallBlockRope(enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
+                            try self.train_kernels.encodeBatchedRecallBlockRope(enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+                        }
+                    } else if (cfg.rope_stride > 1.0) {
+                        try self.photon_kernels.encodeBatchedRopeStride(enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                        try self.photon_kernels.encodeBatchedRopeStride(enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                    } else if (cfg.usesPartialRope()) {
+                        const rdim = cfg.effectiveRotaryDim();
+                        try self.train_kernels.encodeBatchedPartialRope(enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, rdim, pos_offset, cfg.rope_theta, true);
+                        try self.train_kernels.encodeBatchedPartialRope(enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, rdim, pos_offset, cfg.rope_theta, true);
+                    } else {
+                        try self.train_kernels.encodeBatchedRope(enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                        try self.train_kernels.encodeBatchedRope(enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                    }
+                    enc.memoryBarrier();
+                }
+                try self.train_kernels.encodeBatchedCausalAttnFwd(
+                    enc,
+                    lc.q_rot.slice,
+                    lc.k_rot.slice,
+                    lc.v_buf.slice,
+                    sdpa_dst,
+                    if (save_probs) lc.attn_probs.slice else null,
+                    num_seqs,
+                    seq_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                );
+            }
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
-        } else {
-            try self.train_kernels.encodeMatmul(enc, lc.ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
-        }
-        enc.memoryBarrier();
-        if (ll_opt) |ll| {
-            try self.lora_state.?.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_o, lc.ctx_buf.slice, sub_out.slice, total_rows);
+            if (cfg.has_attn_output_gate) {
+                try self.train_kernels.encodeAttnOutputGateFwd(enc, lc.ctx_raw.?.slice, lc.attn_gate.?.slice, lc.ctx_buf.slice, total_rows * q_dim);
+                enc.memoryBarrier();
+            }
+            if (use_bf16) {
+                const lb = lb_opt.?;
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(enc, lc.ctx_buf.slice, ab, total_rows * q_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            } else {
+                try self.train_kernels.encodeMatmul(enc, lc.ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            }
+            enc.memoryBarrier();
+            if (ll_opt) |ll| {
+                try self.lora_state.?.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_o, lc.ctx_buf.slice, sub_out.slice, total_rows);
+            }
         }
         if (run_w_down) {
             try self.train_kernels.encodeResidualAddSave(enc, h_inout.slice, sub_out.slice, lc.h_mid.slice, total_rows * d);
@@ -4133,31 +4906,21 @@ pub const MetalDistillEngine = struct {
         const total_rows = num_seqs * seq_len;
         if (total_rows == 0) return;
         const d = cfg.d_model;
-        const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const has_full = cfg.hasAnyFullAttnLayer();
+        const has_gdn = cfg.hasAnyGdnLayer();
 
         var needed: usize = 0;
         SharedArena.sizeFloats(&needed, total_rows * d); // h_buf
-        SharedArena.sizeFloats(&needed, total_rows); // attn_inv_rms
-        SharedArena.sizeFloats(&needed, total_rows * d); // attn_normed
-        SharedArena.sizeFloats(&needed, total_rows * q_dim); // q_rot
-        if (cfg.has_qk_norm) {
-            SharedArena.sizeFloats(&needed, total_rows * q_dim); // q_pre_norm
-            SharedArena.sizeFloats(&needed, total_rows * cfg.n_heads); // q_inv_rms
-            SharedArena.sizeFloats(&needed, total_rows * kv_dim); // k_pre_norm
-            SharedArena.sizeFloats(&needed, total_rows * cfg.n_kv_heads); // k_inv_rms
-        }
-        SharedArena.sizeFloats(&needed, 1); // attn_probs dummy
-        SharedArena.sizeFloats(&needed, total_rows * q_dim); // ctx_buf
-        SharedArena.sizeFloats(&needed, total_rows * d); // h_mid
-        SharedArena.sizeFloats(&needed, total_rows); // ffn_inv_rms
-        SharedArena.sizeFloats(&needed, total_rows * d); // ffn_normed
-        SharedArena.sizeFloats(&needed, total_rows * cfg.d_ff); // gate
-        SharedArena.sizeFloats(&needed, total_rows * cfg.d_ff); // up
-        SharedArena.sizeFloats(&needed, total_rows * cfg.d_ff); // ffn_hidden
-        for (0..cfg.n_layers) |_| {
-            SharedArena.sizeFloats(&needed, total_rows * kv_dim); // k_rot[li]
-            SharedArena.sizeFloats(&needed, total_rows * kv_dim); // v_buf[li]
+        if (has_full) sizeSingleLayerCache(&needed, cfg, num_seqs, seq_len, null, false, false);
+        if (has_gdn) sizeSingleLayerCache(&needed, cfg, num_seqs, seq_len, null, false, true);
+        if (cfg.has_attn_output_gate) SharedArena.sizeFloats(&needed, total_rows * cfg.qProjOutDim());
+        SharedArena.sizeFloats(&needed, 1); // dummy sentinel for GDN layer slots
+        for (0..cfg.n_layers) |li| {
+            if (!cfg.layerIsGdn(li)) {
+                SharedArena.sizeFloats(&needed, total_rows * kv_dim); // k_rot[li]
+                SharedArena.sizeFloats(&needed, total_rows * kv_dim); // v_buf[li]
+            }
         }
         try self.recompute_arena.ensureCapacity(self.device, needed + 4096);
         self.recompute_arena.reset();
@@ -4165,29 +4928,29 @@ pub const MetalDistillEngine = struct {
         const h_buf = self.recompute_arena.allocFloats(total_rows * d);
         @memcpy(h_buf.data, input_host[0 .. total_rows * d]);
 
-        var work_lc = BatchedLayerCache{
-            .h_in = h_buf,
-            .attn_inv_rms = self.recompute_arena.allocFloats(total_rows),
-            .attn_normed = self.recompute_arena.allocFloats(total_rows * d),
-            .q_rot = self.recompute_arena.allocFloats(total_rows * q_dim),
-            .k_rot = undefined,
-            .v_buf = undefined,
-            .q_pre_norm = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * q_dim) else null,
-            .q_inv_rms = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * cfg.n_heads) else null,
-            .k_pre_norm = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * kv_dim) else null,
-            .k_inv_rms = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * cfg.n_kv_heads) else null,
-            .attn_probs = self.recompute_arena.allocFloats(1),
-            .ctx_buf = self.recompute_arena.allocFloats(total_rows * q_dim),
-            .h_mid = self.recompute_arena.allocFloats(total_rows * d),
-            .ffn_inv_rms = self.recompute_arena.allocFloats(total_rows),
-            .ffn_normed = self.recompute_arena.allocFloats(total_rows * d),
-            .gate = self.recompute_arena.allocFloats(total_rows * cfg.d_ff),
-            .up = self.recompute_arena.allocFloats(total_rows * cfg.d_ff),
-            .ffn_hidden = self.recompute_arena.allocFloats(total_rows * cfg.d_ff),
-        };
+        var work_full: BatchedLayerCache = if (has_full)
+            allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, null, false, false)
+        else
+            undefined;
+        var work_gdn: BatchedLayerCache = if (has_gdn)
+            allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, null, false, true)
+        else
+            undefined;
+        const prev_q_gate = self.q_gate_scratch;
+        if (cfg.has_attn_output_gate) {
+            self.q_gate_scratch = self.recompute_arena.allocFloats(total_rows * cfg.qProjOutDim());
+        }
+        defer self.q_gate_scratch = prev_q_gate;
+
+        const dummy_kv = self.recompute_arena.allocFloats(1);
         for (0..cfg.n_layers) |li| {
-            out_k[li] = self.recompute_arena.allocFloats(total_rows * kv_dim);
-            out_v[li] = self.recompute_arena.allocFloats(total_rows * kv_dim);
+            if (cfg.layerIsGdn(li)) {
+                out_k[li] = dummy_kv;
+                out_v[li] = dummy_kv;
+            } else {
+                out_k[li] = self.recompute_arena.allocFloats(total_rows * kv_dim);
+                out_v[li] = self.recompute_arena.allocFloats(total_rows * kv_dim);
+            }
         }
 
         const lora_stack = self.findLoRAStack(stack_w);
@@ -4201,8 +4964,15 @@ pub const MetalDistillEngine = struct {
             const lw = &stack_w.layers[li];
             const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16) |sb| &sb.layers[li] else null;
             const ll_opt: ?*const lora.LoRALayerViews = if (lora_stack) |ls| &ls.layers[li] else null;
-            work_lc.k_rot = out_k[li];
-            work_lc.v_buf = out_v[li];
+            const lc_ptr: *BatchedLayerCache = if (lw.layer_kind == .linear_attention) blk: {
+                work_gdn.h_in = h_buf;
+                break :blk &work_gdn;
+            } else blk: {
+                work_full.h_in = h_buf;
+                work_full.k_rot = out_k[li];
+                work_full.v_buf = out_v[li];
+                break :blk &work_full;
+            };
             try self.encodeSingleLayerForward(
                 &enc,
                 cfg,
@@ -4211,7 +4981,7 @@ pub const MetalDistillEngine = struct {
                 ll_opt,
                 li,
                 h_buf,
-                &work_lc,
+                lc_ptr,
                 num_seqs,
                 seq_len,
                 pos_offset,
@@ -4253,22 +5023,28 @@ pub const MetalDistillEngine = struct {
         const save_h_in = self.save_layer_h_in;
 
         const layers = try self.allocLayerCaches(cfg.n_layers);
-        var work_lc: BatchedLayerCache = undefined;
+        var work_full: BatchedLayerCache = undefined;
+        var work_gdn: BatchedLayerCache = undefined;
         if (checkpointed) {
+            const has_full = cfg.hasAnyFullAttnLayer();
+            const has_gdn = cfg.hasAnyGdnLayer();
             var work_bytes: usize = 0;
-            sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, swa_shape, false);
+            if (has_full) sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, swa_shape, false, false);
+            if (has_gdn) sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, swa_shape, false, true);
             try self.recompute_arena.ensureCapacity(self.device, work_bytes + 4096);
             self.recompute_arena.reset();
-            work_lc = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, swa_shape, false);
+            if (has_full) work_full = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, swa_shape, false, false);
+            if (has_gdn) work_gdn = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, swa_shape, false, true);
 
             const dummy_h_in = if (!save_h_in) self.act_arena.allocFloats(1) else undefined;
-            for (layers) |*lc| {
-                lc.* = work_lc;
+            for (layers, 0..) |*lc, li| {
+                const is_gdn = cfg.layerIsGdn(li);
+                lc.* = if (is_gdn) work_gdn else work_full;
                 lc.h_in = if (save_h_in) self.act_arena.allocFloats(total_rows * d) else dummy_h_in;
             }
         } else {
-            for (layers) |*lc| {
-                lc.* = allocSingleLayerCacheFromArena(&self.act_arena, cfg, num_seqs, seq_len, swa_shape, save_probs);
+            for (layers, 0..) |*lc, li| {
+                lc.* = allocSingleLayerCacheFromArena(&self.act_arena, cfg, num_seqs, seq_len, swa_shape, save_probs, cfg.layerIsGdn(li));
             }
         }
         const h_final_in = self.act_arena.allocFloats(total_rows * d);
@@ -4290,7 +5066,10 @@ pub const MetalDistillEngine = struct {
             const lw = &stack_w.layers[li];
             const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16) |sb| &sb.layers[li] else null;
             const ll_opt: ?*const lora.LoRALayerViews = if (lora_stack) |ls| &ls.layers[li] else null;
-            const lc_dst: *const BatchedLayerCache = if (checkpointed) &work_lc else &layers[li];
+            const lc_dst: *const BatchedLayerCache = if (checkpointed)
+                (if (lw.layer_kind == .linear_attention) &work_gdn else &work_full)
+            else
+                &layers[li];
             const save_next: ?SharedView = if (li + 1 < cfg.n_layers and (!checkpointed or save_h_in)) layers[li + 1].h_in else null;
 
             try self.encodeSingleLayerForward(
@@ -4331,6 +5110,62 @@ pub const MetalDistillEngine = struct {
             .h_final_in = h_final_in,
             .final_inv_rms = final_inv_rms,
         };
+    }
+
+    fn encodeGdnRecurrenceBwdChunked(
+        self: *MetalDistillEngine,
+        enc: *metal.ComputeEncoder,
+        gscr: *const GdnBwdScratch,
+        qkv_silu: BufferSlice,
+        g_in: BufferSlice,
+        beta_in: BufferSlice,
+        s_ckpt_opt: ?BufferSlice,
+        d_o: BufferSlice,
+        d_qkv_silu: BufferSlice,
+        d_g: BufferSlice,
+        d_beta: BufferSlice,
+        sub_num_seqs: usize,
+        sub_seq_len: usize,
+        hk: usize,
+        hv: usize,
+        dk: usize,
+        dv: usize,
+        cs: usize,
+    ) Error!void {
+        if (sub_num_seqs == 0 or sub_seq_len == 0) return;
+        const conv_dim = 2 * hk * dk + hv * dv;
+        const val_dim = hv * dv;
+        const ckpt_per_seq = TrainKernelLib.gdnRecurrenceCkptElems(1, sub_seq_len, hv, dk, dv, cs);
+        var seq_start: usize = 0;
+        while (seq_start < sub_num_seqs) {
+            const take = @min(MAX_GDN_BWD_SEQS, sub_num_seqs - seq_start);
+            const row_off = seq_start * sub_seq_len;
+            const ckpt_slice = if (s_ckpt_opt) |sc| sliceAtFloats(sc, seq_start * ckpt_per_seq) else gscr.zero_s_ckpt.slice;
+            try self.train_kernels.encodeGdnRecurrenceBwd(
+                enc,
+                sliceAtFloats(qkv_silu, row_off * conv_dim),
+                sliceAtFloats(g_in, row_off * hv),
+                sliceAtFloats(beta_in, row_off * hv),
+                ckpt_slice,
+                sliceAtFloats(d_o, row_off * val_dim),
+                gscr.state_scratch.slice,
+                gscr.dq_hat_scratch.slice,
+                gscr.dk_hat_scratch.slice,
+                sliceAtFloats(d_qkv_silu, row_off * conv_dim),
+                sliceAtFloats(d_g, row_off * hv),
+                sliceAtFloats(d_beta, row_off * hv),
+                take,
+                sub_seq_len,
+                hk,
+                hv,
+                dk,
+                dv,
+                cs,
+                1e-6,
+            );
+            enc.memoryBarrier();
+            seq_start += take;
+        }
     }
 
     /// Runs an ENTIRE PHOTON Transformer stack backward in ONE CommandBuffer on GPU,
@@ -4436,15 +5271,20 @@ pub const MetalDistillEngine = struct {
         const lora_stack = self.findLoRAStack(stack_w);
         if (lora_stack != null) try self.lora_state.?.ensureScratch(total_rows);
 
-        var work_lc: BatchedLayerCache = undefined;
+        var work_full: BatchedLayerCache = undefined;
+        var work_gdn: BatchedLayerCache = undefined;
         var recompute_sub_out: SharedView = undefined;
         if (cache.checkpointed) {
+            const has_full = cfg.hasAnyFullAttnLayer();
+            const has_gdn = cfg.hasAnyGdnLayer();
             var work_bytes: usize = 0;
-            sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, cache.swa_shape, true);
+            if (has_full) sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, cache.swa_shape, true, false);
+            if (has_gdn) sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, cache.swa_shape, true, true);
             SharedArena.sizeFloats(&work_bytes, total_rows * d); // recompute_sub_out
             try self.recompute_arena.ensureCapacity(self.device, work_bytes + 4096);
             self.recompute_arena.reset();
-            work_lc = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, cache.swa_shape, true);
+            if (has_full) work_full = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, cache.swa_shape, true, false);
+            if (has_gdn) work_gdn = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, cache.swa_shape, true, true);
             recompute_sub_out = self.recompute_arena.allocFloats(total_rows * d);
         }
 
@@ -4479,7 +5319,8 @@ pub const MetalDistillEngine = struct {
 
             if (cache.checkpointed) {
                 const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16) |sb| &sb.layers[li] else null;
-                work_lc.h_in = lc_saved.h_in;
+                const work_ptr: *BatchedLayerCache = if (lw.layer_kind == .linear_attention) &work_gdn else &work_full;
+                work_ptr.h_in = lc_saved.h_in;
                 try self.encodeSingleLayerForward(
                     &enc,
                     cfg,
@@ -4488,7 +5329,7 @@ pub const MetalDistillEngine = struct {
                     ll_opt,
                     li,
                     lc_saved.h_in,
-                    &work_lc,
+                    work_ptr,
                     num_seqs,
                     seq_len,
                     cache.pos_offset,
@@ -4502,7 +5343,10 @@ pub const MetalDistillEngine = struct {
                     null,
                 );
             }
-            const lc: *const BatchedLayerCache = if (cache.checkpointed) &work_lc else lc_saved;
+            const lc: *const BatchedLayerCache = if (cache.checkpointed)
+                (if (lw.layer_kind == .linear_attention) &work_gdn else &work_full)
+            else
+                lc_saved;
 
             // FFN backward: dense W_down -> SwiGLU -> W_gate + W_up -> ffn_norm
             if (use_bf16) {
@@ -4581,221 +5425,528 @@ pub const MetalDistillEngine = struct {
             );
             enc.memoryBarrier();
 
-            // Attention sublayer backward: W_o -> GPU Causal Attn Bwd -> RoPE Bwd -> W_q/k/v -> attn_norm
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ba = bf16_a.?.slice;
-                const bx = bf16_x.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, dh.slice, ba, total_rows * d);
-                if (trainable) {
-                    try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ctx_buf.slice, bx, total_rows * q_dim);
-                }
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
-                if (trainable) {
-                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_o.slice, total_rows, d, q_dim, true);
-                }
-            } else {
-                try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
-                if (trainable) {
-                    try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ctx_buf.slice, lg.w_o.slice, total_rows, d, q_dim, true);
-                }
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                try self.lora_state.?.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_o, lc.ctx_buf.slice, dh.slice, d_ctx.slice, total_rows);
-            }
+            // Sublayer backward: EITHER GDN linear attention OR Full Attention (with optional output gate + partial RoPE)
+            if (lw.layer_kind == .linear_attention) {
+                const gw = &lw.gdn.?;
+                const gg = &lg.gdn.?;
+                const glc = &lc.gdn.?;
+                const gscr = &self.gdn_bwd_scratch.?;
+                const conv_dim = cfg.gdnConvDim();
+                const val_dim = cfg.gdnValueDim();
+                const hk = cfg.linear_num_key_heads;
+                const hv = cfg.linear_num_value_heads;
+                const gdn_dk = cfg.linear_key_head_dim;
+                const gdn_dv = cfg.linear_value_head_dim;
+                const ck = cfg.linear_conv_kernel_dim;
+                const cs = TrainKernelLib.gdn_default_chunk_size;
 
-            if (cache.swa_shape) |sw| {
-                if (swa_recall_meta) |rm| {
-                    try self.train_kernels.encodeBatchedSwaRecallAttnBwd(
-                        &enc,
-                        lc.q_rot.slice,
-                        lc.k_rot.slice,
-                        lc.v_buf.slice,
-                        rm.recall_k[li].slice,
-                        rm.recall_v[li].slice,
-                        rm.meta_sel_counts.slice,
-                        rm.meta_sel_blocks.slice,
-                        lc.attn_probs.slice,
-                        lc.ctx_buf.slice,
-                        d_ctx.slice,
-                        dot_pd_scratch.slice,
-                        dq.slice,
-                        dk.slice,
-                        dv.slice,
-                        d_recall_k_out.?[li].slice,
-                        d_recall_v_out.?[li].slice,
-                        num_seqs,
-                        sw.num_chunks,
-                        sw.prefix_len,
-                        sw.chunk_size,
-                        sw.num_tokens,
-                        sw.swa_window,
-                        rm.meta_stride,
-                        rm.num_metas,
-                        rm.max_k,
-                        rm.max_elig_blocks,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                    );
+                // 1. out_proj backward: dh [total_rows, d] -> d_gdn_normed [total_rows, val_dim]
+                if (use_bf16) {
+                    const gb = &stack_bf16.?.layers[li].gdn.?;
+                    const ba = bf16_a.?.slice;
+                    const bx = bf16_x.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, dh.slice, ba, total_rows * d);
+                    if (trainable) {
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, glc.gdn_normed.slice, bx, total_rows * val_dim);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, gb.out_proj.slice, gscr.d_gdn_normed.slice, total_rows, d, val_dim, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, gg.out_proj.slice, total_rows, d, val_dim, true);
+                    }
                 } else {
-                    try self.train_kernels.encodeBatchedSwaPrefixAttnBwd(
-                        &enc,
-                        lc.q_rot.slice,
-                        lc.k_rot.slice,
-                        lc.v_buf.slice,
-                        lc.attn_probs.slice,
-                        lc.ctx_buf.slice,
-                        d_ctx.slice,
-                        dot_pd_scratch.slice,
-                        dq.slice,
-                        dk.slice,
-                        dv.slice,
-                        num_seqs,
-                        sw.num_chunks,
-                        sw.prefix_len,
-                        sw.chunk_size,
-                        sw.num_tokens,
-                        sw.swa_window,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                    );
+                    try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, gw.out_proj.slice, gscr.d_gdn_normed.slice, total_rows, d, val_dim, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, glc.gdn_normed.slice, gg.out_proj.slice, total_rows, d, val_dim, true);
+                    }
                 }
                 enc.memoryBarrier();
-
-                if (cfg.layerUsesRope(li)) {
-                    try self.train_kernels.encodeBatchedSwaRope(&enc, dq.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
-                    try self.train_kernels.encodeBatchedSwaRope(&enc, dk.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
+                if (ll_opt) |ll| {
+                    try self.lora_state.?.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.out_proj.?, glc.gdn_normed.slice, dh.slice, gscr.d_gdn_normed.slice, total_rows);
                 }
-            } else {
-                try self.train_kernels.encodeBatchedCausalAttnBwd(
+
+                // 2. Gated RMSNorm backward: d_gdn_normed -> d_o, d_z (+ optional d_norm_weight)
+                try self.train_kernels.encodeGdnGatedRmsNormBwd(
                     &enc,
-                    lc.q_rot.slice,
-                    lc.k_rot.slice,
-                    lc.v_buf.slice,
-                    lc.attn_probs.slice,
-                    lc.ctx_buf.slice,
-                    d_ctx.slice,
-                    dot_pd_scratch.slice,
-                    dq.slice,
-                    dk.slice,
-                    dv.slice,
-                    num_seqs,
-                    seq_len,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
+                    glc.o_buf.slice,
+                    glc.z_buf.slice,
+                    gw.norm_weight.slice,
+                    glc.gdn_inv_rms.slice,
+                    gscr.d_gdn_normed.slice,
+                    gscr.d_o.slice,
+                    gscr.d_z.slice,
+                    if (trainable) gg.norm_weight.slice else null,
+                    total_rows * hv,
+                    gdn_dv,
+                    false,
+                    true,
                 );
                 enc.memoryBarrier();
 
-                if (extra_dk_in) |edk| {
-                    try self.train_kernels.encodeResidualAddSave(&enc, dk.slice, edk[li].slice, null, total_rows * kv_dim);
-                    try self.train_kernels.encodeResidualAddSave(&enc, dv.slice, extra_dv_in.?[li].slice, null, total_rows * kv_dim);
-                    enc.memoryBarrier();
+                // 3. DeltaNet Recurrence backward (chunked over MAX_GDN_BWD_SEQS) + Conv1D+SiLU backward
+                if (cache.swa_shape) |sw| {
+                    const pref_rows = sw.num_chunks * sw.prefix_len;
+                    const seq_rows = sw.seqRows();
+                    const need_pref_ckpt = sw.prefix_len > cs;
+                    const need_tok_ckpt = sw.num_tokens > cs;
+                    const pref_ckpt_per_seq = if (need_pref_ckpt) TrainKernelLib.gdnRecurrenceCkptElems(sw.num_chunks, sw.prefix_len, hv, gdn_dk, gdn_dv, cs) else 0;
+                    const tok_ckpt_per_seq = if (need_tok_ckpt) TrainKernelLib.gdnRecurrenceCkptElems(1, sw.num_tokens, hv, gdn_dk, gdn_dv, cs) else 0;
+                    const tok_ckpt_base = num_seqs * pref_ckpt_per_seq;
+                    for (0..num_seqs) |b| {
+                        const p_row = b * seq_rows;
+                        try self.encodeGdnRecurrenceBwdChunked(
+                            &enc,
+                            gscr,
+                            sliceAtFloats(glc.qkv_silu.slice, p_row * conv_dim),
+                            sliceAtFloats(glc.g_buf.slice, p_row * hv),
+                            sliceAtFloats(glc.beta_buf.slice, p_row * hv),
+                            if (need_pref_ckpt) sliceAtFloats(glc.s_ckpt.slice, b * pref_ckpt_per_seq) else null,
+                            sliceAtFloats(gscr.d_o.slice, p_row * val_dim),
+                            sliceAtFloats(gscr.d_qkv_silu.slice, p_row * conv_dim),
+                            sliceAtFloats(gscr.d_g.slice, p_row * hv),
+                            sliceAtFloats(gscr.d_beta.slice, p_row * hv),
+                            sw.num_chunks,
+                            sw.prefix_len,
+                            hk,
+                            hv,
+                            gdn_dk,
+                            gdn_dv,
+                            cs,
+                        );
+                        if (sw.num_tokens > 0) {
+                            const t_row = p_row + pref_rows;
+                            try self.encodeGdnRecurrenceBwdChunked(
+                                &enc,
+                                gscr,
+                                sliceAtFloats(glc.qkv_silu.slice, t_row * conv_dim),
+                                sliceAtFloats(glc.g_buf.slice, t_row * hv),
+                                sliceAtFloats(glc.beta_buf.slice, t_row * hv),
+                                if (need_tok_ckpt) sliceAtFloats(glc.s_ckpt.slice, tok_ckpt_base + b * tok_ckpt_per_seq) else null,
+                                sliceAtFloats(gscr.d_o.slice, t_row * val_dim),
+                                sliceAtFloats(gscr.d_qkv_silu.slice, t_row * conv_dim),
+                                sliceAtFloats(gscr.d_g.slice, t_row * hv),
+                                sliceAtFloats(gscr.d_beta.slice, t_row * hv),
+                                1,
+                                sw.num_tokens,
+                                hk,
+                                hv,
+                                gdn_dk,
+                                gdn_dv,
+                                cs,
+                            );
+                        }
+                    }
+
+                    for (0..num_seqs) |b| {
+                        const p_row = b * seq_rows;
+                        try self.train_kernels.encodeGdnConv1dSiluBwd(
+                            &enc,
+                            sliceAtFloats(glc.qkv_raw.slice, p_row * conv_dim),
+                            sliceAtFloats(glc.conv_pre.slice, p_row * conv_dim),
+                            gw.conv1d_weight.slice,
+                            sliceAtFloats(gscr.d_qkv_silu.slice, p_row * conv_dim),
+                            sliceAtFloats(gscr.d_qkv_raw.slice, p_row * conv_dim),
+                            if (trainable) gg.conv1d_weight.slice else null,
+                            sw.num_chunks,
+                            sw.prefix_len,
+                            conv_dim,
+                            ck,
+                            false,
+                            true,
+                        );
+                        if (trainable) enc.memoryBarrier();
+                        if (sw.num_tokens > 0) {
+                            const t_row = p_row + pref_rows;
+                            try self.train_kernels.encodeGdnConv1dSiluBwd(
+                                &enc,
+                                sliceAtFloats(glc.qkv_raw.slice, t_row * conv_dim),
+                                sliceAtFloats(glc.conv_pre.slice, t_row * conv_dim),
+                                gw.conv1d_weight.slice,
+                                sliceAtFloats(gscr.d_qkv_silu.slice, t_row * conv_dim),
+                                sliceAtFloats(gscr.d_qkv_raw.slice, t_row * conv_dim),
+                                if (trainable) gg.conv1d_weight.slice else null,
+                                1,
+                                sw.num_tokens,
+                                conv_dim,
+                                ck,
+                                false,
+                                true,
+                            );
+                            if (trainable) enc.memoryBarrier();
+                        }
+                    }
+                } else {
+                    try self.encodeGdnRecurrenceBwdChunked(
+                        &enc,
+                        gscr,
+                        glc.qkv_silu.slice,
+                        glc.g_buf.slice,
+                        glc.beta_buf.slice,
+                        if (seq_len > cs) glc.s_ckpt.slice else null,
+                        gscr.d_o.slice,
+                        gscr.d_qkv_silu.slice,
+                        gscr.d_g.slice,
+                        gscr.d_beta.slice,
+                        num_seqs,
+                        seq_len,
+                        hk,
+                        hv,
+                        gdn_dk,
+                        gdn_dv,
+                        cs,
+                    );
+                    try self.train_kernels.encodeGdnConv1dSiluBwd(
+                        &enc,
+                        glc.qkv_raw.slice,
+                        glc.conv_pre.slice,
+                        gw.conv1d_weight.slice,
+                        gscr.d_qkv_silu.slice,
+                        gscr.d_qkv_raw.slice,
+                        if (trainable) gg.conv1d_weight.slice else null,
+                        num_seqs,
+                        seq_len,
+                        conv_dim,
+                        ck,
+                        false,
+                        true,
+                    );
                 }
-                if (cfg.layerUsesRope(li)) {
-                    if (cache.recall_rope_shape) |rr| {
-                        try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dq.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
-                        try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dk.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
-                    } else if (cfg.rope_stride > 1.0) {
-                        try self.photon_kernels.encodeBatchedRopeStride(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
-                        try self.photon_kernels.encodeBatchedRopeStride(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
-                    } else {
-                        try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
-                        try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+
+                // 4. Gate prep backward: (d_g, d_beta) -> (d_a, d_b, optional d_a_log, d_dt_bias)
+                try self.train_kernels.encodeGdnGatePrepBwd(
+                    &enc,
+                    glc.a_buf.slice,
+                    glc.b_buf.slice,
+                    gw.a_log.slice,
+                    gw.dt_bias.slice,
+                    gscr.d_g.slice,
+                    gscr.d_beta.slice,
+                    gscr.d_a.slice,
+                    gscr.d_b.slice,
+                    if (trainable) gg.a_log.slice else null,
+                    if (trainable) gg.dt_bias.slice else null,
+                    total_rows,
+                    hv,
+                    false,
+                    true,
+                );
+                enc.memoryBarrier();
+
+                // 5. Four GDN input projections backward -> d_normed
+                if (use_bf16) {
+                    const gb = &stack_bf16.?.layers[li].gdn.?;
+                    const ba = bf16_a.?.slice;
+                    const bb = bf16_b.?.slice;
+                    const bc = bf16_c.?.slice;
+                    const bx = bf16_x.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, gscr.d_qkv_raw.slice, ba, total_rows * conv_dim);
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, gscr.d_z.slice, bb, total_rows * val_dim);
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, gscr.d_a.slice, bc, total_rows * hv);
+                    if (trainable) {
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, bx, total_rows * d);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, gb.in_proj_qkv.slice, d_normed.slice, total_rows, conv_dim, d, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, gg.in_proj_qkv.slice, total_rows, conv_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bb, bx, gg.in_proj_z.slice, total_rows, val_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bc, bx, gg.in_proj_a.slice, total_rows, hv, d, true);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bb, gb.in_proj_z.slice, d_normed.slice, total_rows, val_dim, d, true);
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, gscr.d_b.slice, ba, total_rows * hv);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bc, gb.in_proj_a.slice, d_normed.slice, total_rows, hv, d, true);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, gg.in_proj_b.slice, total_rows, hv, d, true);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, gb.in_proj_b.slice, d_normed.slice, total_rows, hv, d, true);
+                } else {
+                    try self.train_kernels.encodeMatmulGradX(&enc, gscr.d_qkv_raw.slice, gw.in_proj_qkv.slice, d_normed.slice, total_rows, conv_dim, d, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradW(&enc, gscr.d_qkv_raw.slice, lc.attn_normed.slice, gg.in_proj_qkv.slice, total_rows, conv_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradW(&enc, gscr.d_z.slice, lc.attn_normed.slice, gg.in_proj_z.slice, total_rows, val_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradW(&enc, gscr.d_a.slice, lc.attn_normed.slice, gg.in_proj_a.slice, total_rows, hv, d, true);
+                        try self.train_kernels.encodeMatmulGradW(&enc, gscr.d_b.slice, lc.attn_normed.slice, gg.in_proj_b.slice, total_rows, hv, d, true);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradX(&enc, gscr.d_z.slice, gw.in_proj_z.slice, d_normed.slice, total_rows, val_dim, d, true);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradX(&enc, gscr.d_a.slice, gw.in_proj_a.slice, d_normed.slice, total_rows, hv, d, true);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradX(&enc, gscr.d_b.slice, gw.in_proj_b.slice, d_normed.slice, total_rows, hv, d, true);
+                }
+                enc.memoryBarrier();
+                if (ll_opt) |ll| {
+                    const ls = self.lora_state.?;
+                    try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.in_proj_qkv.?, lc.attn_normed.slice, gscr.d_qkv_raw.slice, d_normed.slice, total_rows);
+                    try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.in_proj_z.?, lc.attn_normed.slice, gscr.d_z.slice, d_normed.slice, total_rows);
+                }
+            } else {
+                const q_proj_out_dim = cfg.qProjOutDim();
+
+                // Full Attention sublayer backward: W_o -> [Output Gate] -> SDPA Bwd -> [Partial] RoPE Bwd -> [QK-Norm] -> [Merge dQ/dGate] -> W_q/k/v
+                if (use_bf16) {
+                    const lb = &stack_bf16.?.layers[li];
+                    const ba = bf16_a.?.slice;
+                    const bx = bf16_x.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, dh.slice, ba, total_rows * d);
+                    if (trainable) {
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ctx_buf.slice, bx, total_rows * q_dim);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_o.slice, total_rows, d, q_dim, true);
+                    }
+                } else {
+                    try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ctx_buf.slice, lg.w_o.slice, total_rows, d, q_dim, true);
                     }
                 }
-            }
-            enc.memoryBarrier();
+                enc.memoryBarrier();
+                if (ll_opt) |ll| {
+                    try self.lora_state.?.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_o, lc.ctx_buf.slice, dh.slice, d_ctx.slice, total_rows);
+                }
 
-            // Optional per-head QK-RMSNorm backward (right after inverse RoPE, before Q/K linear backward).
-            // `d_ctx` is dead here (`total_rows * q_dim`), so reuse it for `dq_pre`; use `dk_pre_scratch` for `dk_pre`.
-            const dq_proj = if (lw.q_norm != null) d_ctx else dq;
-            const dk_proj = if (lw.k_norm != null) self.dk_pre_scratch.? else dk;
-            if (lw.q_norm != null or lw.k_norm != null) {
-                if (lw.q_norm) |qn| {
-                    try self.train_kernels.encodeRmsNormBwdOptionalWeight(
+                const sdpa_ctx_slice = if (cfg.has_attn_output_gate) lc.ctx_raw.?.slice else lc.ctx_buf.slice;
+                const sdpa_d_ctx_slice = if (cfg.has_attn_output_gate) self.d_ctx_raw_scratch.?.slice else d_ctx.slice;
+                if (cfg.has_attn_output_gate) {
+                    try self.train_kernels.encodeAttnOutputGateBwd(
                         &enc,
-                        lc.q_pre_norm.?.slice,
-                        qn.slice,
-                        lc.q_inv_rms.?.slice,
+                        d_ctx.slice,
+                        lc.ctx_raw.?.slice,
+                        lc.attn_gate.?.slice,
+                        sdpa_d_ctx_slice,
+                        self.d_attn_gate_scratch.?.slice,
+                        total_rows * q_dim,
+                    );
+                    enc.memoryBarrier();
+                }
+
+                if (cache.swa_shape) |sw| {
+                    if (swa_recall_meta) |rm| {
+                        try self.train_kernels.encodeBatchedSwaRecallAttnBwd(
+                            &enc,
+                            lc.q_rot.slice,
+                            lc.k_rot.slice,
+                            lc.v_buf.slice,
+                            rm.recall_k[li].slice,
+                            rm.recall_v[li].slice,
+                            rm.meta_sel_counts.slice,
+                            rm.meta_sel_blocks.slice,
+                            lc.attn_probs.slice,
+                            sdpa_ctx_slice,
+                            sdpa_d_ctx_slice,
+                            dot_pd_scratch.slice,
+                            dq.slice,
+                            dk.slice,
+                            dv.slice,
+                            d_recall_k_out.?[li].slice,
+                            d_recall_v_out.?[li].slice,
+                            num_seqs,
+                            sw.num_chunks,
+                            sw.prefix_len,
+                            sw.chunk_size,
+                            sw.num_tokens,
+                            sw.swa_window,
+                            rm.meta_stride,
+                            rm.num_metas,
+                            rm.max_k,
+                            rm.max_elig_blocks,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                    } else {
+                        try self.train_kernels.encodeBatchedSwaPrefixAttnBwd(
+                            &enc,
+                            lc.q_rot.slice,
+                            lc.k_rot.slice,
+                            lc.v_buf.slice,
+                            lc.attn_probs.slice,
+                            sdpa_ctx_slice,
+                            sdpa_d_ctx_slice,
+                            dot_pd_scratch.slice,
+                            dq.slice,
+                            dk.slice,
+                            dv.slice,
+                            num_seqs,
+                            sw.num_chunks,
+                            sw.prefix_len,
+                            sw.chunk_size,
+                            sw.num_tokens,
+                            sw.swa_window,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                    }
+                    enc.memoryBarrier();
+
+                    if (cfg.layerUsesRope(li)) {
+                        if (cfg.usesPartialRope()) {
+                            const rdim = cfg.effectiveRotaryDim();
+                            try self.train_kernels.encodeBatchedSwaPartialRope(&enc, dq.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, rdim, cfg.rope_theta, false);
+                            try self.train_kernels.encodeBatchedSwaPartialRope(&enc, dk.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, rdim, cfg.rope_theta, false);
+                        } else {
+                            try self.train_kernels.encodeBatchedSwaRope(&enc, dq.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
+                            try self.train_kernels.encodeBatchedSwaRope(&enc, dk.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
+                        }
+                    }
+                } else {
+                    try self.train_kernels.encodeBatchedCausalAttnBwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        lc.attn_probs.slice,
+                        sdpa_ctx_slice,
+                        sdpa_d_ctx_slice,
+                        dot_pd_scratch.slice,
                         dq.slice,
-                        dq_proj.slice,
-                        if (trainable) lg.q_norm.?.slice else null,
-                        total_rows * cfg.n_heads,
-                        cfg.head_dim,
-                        false,
-                        true,
-                    );
-                }
-                if (lw.k_norm) |kn| {
-                    try self.train_kernels.encodeRmsNormBwdOptionalWeight(
-                        &enc,
-                        lc.k_pre_norm.?.slice,
-                        kn.slice,
-                        lc.k_inv_rms.?.slice,
                         dk.slice,
-                        dk_proj.slice,
-                        if (trainable) lg.k_norm.?.slice else null,
-                        total_rows * cfg.n_kv_heads,
+                        dv.slice,
+                        num_seqs,
+                        seq_len,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
                         cfg.head_dim,
-                        false,
-                        true,
                     );
-                }
-                enc.memoryBarrier();
-            }
+                    enc.memoryBarrier();
 
-            if (trainable and lw.q_bias != null) {
-                try self.train_kernels.encodeBiasGrad(&enc, dq_proj.slice, lg.q_bias.?.slice, total_rows, q_dim, true);
-                try self.train_kernels.encodeBiasGrad(&enc, dk_proj.slice, lg.k_bias.?.slice, total_rows, kv_dim, true);
-                try self.train_kernels.encodeBiasGrad(&enc, dv.slice, lg.v_bias.?.slice, total_rows, kv_dim, true);
-            }
+                    if (extra_dk_in) |edk| {
+                        try self.train_kernels.encodeResidualAddSave(&enc, dk.slice, edk[li].slice, null, total_rows * kv_dim);
+                        try self.train_kernels.encodeResidualAddSave(&enc, dv.slice, extra_dv_in.?[li].slice, null, total_rows * kv_dim);
+                        enc.memoryBarrier();
+                    }
+                    if (cfg.layerUsesRope(li)) {
+                        if (cache.recall_rope_shape) |rr| {
+                            if (cfg.usesPartialRope()) {
+                                const rdim = cfg.effectiveRotaryDim();
+                                try self.train_kernels.encodeBatchedRecallBlockPartialRope(&enc, dq.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, rdim, cfg.rope_theta, false);
+                                try self.train_kernels.encodeBatchedRecallBlockPartialRope(&enc, dk.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, rdim, cfg.rope_theta, false);
+                            } else {
+                                try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dq.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
+                                try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dk.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
+                            }
+                        } else if (cfg.rope_stride > 1.0) {
+                            try self.photon_kernels.encodeBatchedRopeStride(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
+                            try self.photon_kernels.encodeBatchedRopeStride(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
+                        } else if (cfg.usesPartialRope()) {
+                            const rdim = cfg.effectiveRotaryDim();
+                            try self.train_kernels.encodeBatchedPartialRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, rdim, cache.pos_offset, cfg.rope_theta, false);
+                            try self.train_kernels.encodeBatchedPartialRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, rdim, cache.pos_offset, cfg.rope_theta, false);
+                        } else {
+                            try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                            try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                        }
+                    }
+                }
+                enc.memoryBarrier();
 
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ba = bf16_a.?.slice;
-                const bb = bf16_b.?.slice;
-                const bc = bf16_c.?.slice;
-                const bx = bf16_x.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, dq_proj.slice, ba, total_rows * q_dim);
-                try self.train_kernels.encodeCastF32ToBf16(&enc, dk_proj.slice, bb, total_rows * kv_dim);
-                try self.train_kernels.encodeCastF32ToBf16(&enc, dv.slice, bc, total_rows * kv_dim);
-                if (trainable) {
-                    try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, bx, total_rows * d);
+                // Optional per-head QK-RMSNorm backward (right after inverse RoPE, before Q/K linear backward).
+                // `d_ctx` is dead here (`total_rows * q_dim`), so reuse it for `dq_pre`; use `dk_pre_scratch` for `dk_pre`.
+                const dq_pre_merge = if (lw.q_norm != null) d_ctx else dq;
+                const dk_proj = if (lw.k_norm != null) self.dk_pre_scratch.? else dk;
+                if (lw.q_norm != null or lw.k_norm != null) {
+                    if (lw.q_norm) |qn| {
+                        try self.train_kernels.encodeRmsNormBwdOptionalWeight(
+                            &enc,
+                            lc.q_pre_norm.?.slice,
+                            qn.slice,
+                            lc.q_inv_rms.?.slice,
+                            dq.slice,
+                            dq_pre_merge.slice,
+                            if (trainable) lg.q_norm.?.slice else null,
+                            total_rows * cfg.n_heads,
+                            cfg.head_dim,
+                            false,
+                            true,
+                        );
+                    }
+                    if (lw.k_norm) |kn| {
+                        try self.train_kernels.encodeRmsNormBwdOptionalWeight(
+                            &enc,
+                            lc.k_pre_norm.?.slice,
+                            kn.slice,
+                            lc.k_inv_rms.?.slice,
+                            dk.slice,
+                            dk_proj.slice,
+                            if (trainable) lg.k_norm.?.slice else null,
+                            total_rows * cfg.n_kv_heads,
+                            cfg.head_dim,
+                            false,
+                            true,
+                        );
+                    }
+                    enc.memoryBarrier();
+                }
+
+                const dq_proj = if (cfg.has_attn_output_gate) self.q_gate_scratch.? else dq_pre_merge;
+                if (cfg.has_attn_output_gate) {
+                    try self.train_kernels.encodeMergeDqDgate(
+                        &enc,
+                        dq_pre_merge.slice,
+                        self.d_attn_gate_scratch.?.slice,
+                        dq_proj.slice,
+                        total_rows,
+                        cfg.n_heads,
+                        cfg.head_dim,
+                    );
+                    enc.memoryBarrier();
+                }
+
+                if (trainable and lw.q_bias != null) {
+                    try self.train_kernels.encodeBiasGrad(&enc, dq_proj.slice, lg.q_bias.?.slice, total_rows, q_proj_out_dim, true);
+                    try self.train_kernels.encodeBiasGrad(&enc, dk_proj.slice, lg.k_bias.?.slice, total_rows, kv_dim, true);
+                    try self.train_kernels.encodeBiasGrad(&enc, dv.slice, lg.v_bias.?.slice, total_rows, kv_dim, true);
+                }
+
+                if (use_bf16) {
+                    const lb = &stack_bf16.?.layers[li];
+                    const ba = bf16_a.?.slice;
+                    const bb = bf16_b.?.slice;
+                    const bc = bf16_c.?.slice;
+                    const bx = bf16_x.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, dq_proj.slice, ba, total_rows * q_proj_out_dim);
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, dk_proj.slice, bb, total_rows * kv_dim);
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, dv.slice, bc, total_rows * kv_dim);
+                    if (trainable) {
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, bx, total_rows * d);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_q.slice, d_normed.slice, total_rows, q_proj_out_dim, d, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_q.slice, total_rows, q_proj_out_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bb, bx, lg.w_k.slice, total_rows, kv_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bc, bx, lg.w_v.slice, total_rows, kv_dim, d, true);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bb, lb.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bc, lb.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                } else {
+                    try self.train_kernels.encodeMatmulGradX(&enc, dq_proj.slice, lw.w_q.slice, d_normed.slice, total_rows, q_proj_out_dim, d, false);
+                    if (trainable) {
+                        try self.train_kernels.encodeMatmulGradW(&enc, dq_proj.slice, lc.attn_normed.slice, lg.w_q.slice, total_rows, q_proj_out_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradW(&enc, dk_proj.slice, lc.attn_normed.slice, lg.w_k.slice, total_rows, kv_dim, d, true);
+                        try self.train_kernels.encodeMatmulGradW(&enc, dv.slice, lc.attn_normed.slice, lg.w_v.slice, total_rows, kv_dim, d, true);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradX(&enc, dk_proj.slice, lw.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradX(&enc, dv.slice, lw.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
                 }
                 enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
-                if (trainable) {
-                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_q.slice, total_rows, q_dim, d, true);
-                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bb, bx, lg.w_k.slice, total_rows, kv_dim, d, true);
-                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bc, bx, lg.w_v.slice, total_rows, kv_dim, d, true);
+                if (ll_opt) |ll| {
+                    const ls = self.lora_state.?;
+                    try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_q, lc.attn_normed.slice, dq_proj.slice, d_normed.slice, total_rows);
+                    try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_k, lc.attn_normed.slice, dk_proj.slice, d_normed.slice, total_rows);
+                    try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_v, lc.attn_normed.slice, dv.slice, d_normed.slice, total_rows);
                 }
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bb, lb.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bc, lb.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
-            } else {
-                try self.train_kernels.encodeMatmulGradX(&enc, dq_proj.slice, lw.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
-                if (trainable) {
-                    try self.train_kernels.encodeMatmulGradW(&enc, dq_proj.slice, lc.attn_normed.slice, lg.w_q.slice, total_rows, q_dim, d, true);
-                    try self.train_kernels.encodeMatmulGradW(&enc, dk_proj.slice, lc.attn_normed.slice, lg.w_k.slice, total_rows, kv_dim, d, true);
-                    try self.train_kernels.encodeMatmulGradW(&enc, dv.slice, lc.attn_normed.slice, lg.w_v.slice, total_rows, kv_dim, d, true);
-                }
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradX(&enc, dk_proj.slice, lw.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradX(&enc, dv.slice, lw.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                const ls = self.lora_state.?;
-                try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_q, lc.attn_normed.slice, dq_proj.slice, d_normed.slice, total_rows);
-                try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_k, lc.attn_normed.slice, dk_proj.slice, d_normed.slice, total_rows);
-                try ls.encodeBackward(&enc, self.train_kernels, self.photon_kernels, &ll.w_v, lc.attn_normed.slice, dv.slice, d_normed.slice, total_rows);
             }
 
             try self.train_kernels.encodeRmsNormBwdOptionalWeight(
@@ -4819,9 +5970,109 @@ pub const MetalDistillEngine = struct {
         _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_stack");
     }
 
-    const ArenaByteSizes = struct { act_bytes: usize, scratch_bytes: usize };
+    pub const ArenaByteSizes = struct { act_bytes: usize, scratch_bytes: usize };
 
-    fn computeRequiredArenaBytes(
+    pub const TrainingMemoryEstimate = struct {
+        param_bytes: u64,
+        grad_bytes: u64,
+        bf16_bytes: u64,
+        adamw_bytes: u64,
+        lora_bytes: u64,
+        lora_params: u64,
+        act_bytes: u64,
+        scratch_bytes: u64,
+        recompute_bytes: u64,
+
+        pub fn totalBytes(self: TrainingMemoryEstimate) u64 {
+            return self.param_bytes + self.grad_bytes + self.bf16_bytes +
+                self.adamw_bytes + self.lora_bytes + self.act_bytes +
+                self.scratch_bytes + self.recompute_bytes;
+        }
+    };
+
+    /// Computes exact GPU UMA byte budget for a heterogeneous or dense PHOTON training run
+    /// without allocating any GPU buffers (used by 27B memory verification and CLI pre-flight).
+    pub fn estimateTrainingMemoryBytes(
+        cfg: *const PhotonConfig,
+        mask_opt: ?*const TrainableMask,
+        precision: TrainPrecision,
+        lora_cfg: lora.LoRAConfig,
+        batch_size: usize,
+        seq_len: usize,
+        top_k: usize,
+        effective_recall_k: u32,
+        logit_chunk_rows: usize,
+        grad_checkpoint: bool,
+        detach_recall_kv: bool,
+    ) photon.Error!TrainingMemoryEstimate {
+        const omit_frozen = (precision == .bf16_nax and mask_opt != null);
+        const param_bytes: usize = if (omit_frozen)
+            MetalParamArena.calcMaskedBytes(cfg, mask_opt, true)
+        else
+            MetalParamArena.calcMaskedBytes(cfg, null, false);
+        const grad_bytes: usize = MetalParamArena.calcMaskedBytes(cfg, mask_opt, true);
+        const include_bf16_dec_embed = omit_frozen and !mask_opt.?.dec_embed;
+        const bf16_bytes: usize = if (precision == .bf16_nax) MetalParamArena.calcTotalBf16Bytes(cfg, include_bf16_dec_embed) else 0;
+        // MetalDiffAdamW allocates m_arena and v_arena for every trainable tensor (upper-bounded by grad_bytes each).
+        const adamw_bytes: u64 = @as(u64, @intCast(grad_bytes)) * 2;
+        const lora_est = lora.MetalLoRAState.estimateGpuBytes(cfg.*, lora_cfg);
+        const arenas = try computeRequiredArenaBytesWithRecall(
+            cfg,
+            batch_size,
+            seq_len,
+            top_k,
+            precision == .bf16_nax,
+            true,
+            effective_recall_k,
+            logit_chunk_rows,
+            true,
+            grad_checkpoint,
+            detach_recall_kv,
+        );
+
+        // Compute worst-case single-layer recompute_arena size when grad_checkpoint is active.
+        var max_recompute: usize = 0;
+        if (grad_checkpoint) {
+            const c0 = cfg.chunk_sizes[0];
+            const r0 = cfg.prefix_lens[0];
+            const num_tokens = seq_len - 1;
+            const num_active_chunks = ((num_tokens - 1) / c0) + 1;
+            const meta_stride = try cfg.cumStride(cfg.num_levels);
+            const num_metas = ((num_tokens - 1) / meta_stride) + 1;
+            const max_elig = if (effective_recall_k > 0 and (seq_len / meta_stride) > 0)
+                photon.ops.eligibleRecallBlockCount(num_metas - 1, meta_stride, cfg.local_swa_window)
+            else
+                0;
+            const sw = SwaAttnShape{
+                .num_chunks = num_active_chunks,
+                .prefix_len = r0,
+                .chunk_size = c0,
+                .num_tokens = num_tokens,
+                .swa_window = cfg.local_swa_window,
+                .recall_max_keys = if (max_elig > 0) @as(usize, effective_recall_k) * meta_stride else 0,
+            };
+            const dec0_cfg = StackConfig.fromPhotonDecoder(cfg, 0);
+            var rb: usize = 0;
+            if (dec0_cfg.hasAnyFullAttnLayer()) sizeSingleLayerCache(&rb, dec0_cfg, batch_size, sw.seqRows(), sw, true, false);
+            if (dec0_cfg.hasAnyGdnLayer()) sizeSingleLayerCache(&rb, dec0_cfg, batch_size, sw.seqRows(), sw, true, true);
+            SharedArena.sizeFloats(&rb, batch_size * sw.seqRows() * dec0_cfg.d_model);
+            max_recompute = rb + 4096;
+        }
+
+        return .{
+            .param_bytes = @intCast(param_bytes),
+            .grad_bytes = @intCast(grad_bytes),
+            .bf16_bytes = @intCast(bf16_bytes),
+            .adamw_bytes = adamw_bytes,
+            .lora_bytes = lora_est.total_bytes,
+            .lora_params = lora_est.total_params,
+            .act_bytes = @intCast(arenas.act_bytes),
+            .scratch_bytes = @intCast(arenas.scratch_bytes),
+            .recompute_bytes = @intCast(max_recompute),
+        };
+    }
+
+    pub fn computeRequiredArenaBytes(
         cfg: *const PhotonConfig,
         batch_size: usize,
         seq_len: usize,
@@ -4832,7 +6083,7 @@ pub const MetalDistillEngine = struct {
         return computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k, enable_bf16, include_lm_head, cfg.sparse_recall_top_k, batch_size * seq_len, true, false, false);
     }
 
-    fn computeRequiredArenaBytesWithRecall(
+    pub fn computeRequiredArenaBytesWithRecall(
         cfg: *const PhotonConfig,
         batch_size: usize,
         seq_len: usize,
@@ -4971,9 +6222,14 @@ pub const MetalDistillEngine = struct {
                     const blk0_rows = batch_size * meta_stride;
                     const halo_blocks = if (max_elig > 1) max_elig - 1 else 0;
                     const halo_rows = batch_size * halo_blocks * 2 * meta_stride;
-                    for (0..cfg.decLayersAt(0)) |_| {
-                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact K
-                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact V
+                    for (0..cfg.decLayersAt(0)) |li| {
+                        if (cfg.decLayerIsGdn(0, li)) {
+                            SharedArena.sizeFloats(&act, 1);
+                            SharedArena.sizeFloats(&act, 1);
+                        } else {
+                            SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact K
+                            SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact V
+                        }
                     }
                     if (!detach_rec) {
                         SharedArena.sizeFloats(&act, blk0_rows * d_dec);
@@ -4988,14 +6244,25 @@ pub const MetalDistillEngine = struct {
                             SharedArena.sizeFloats(&act, halo_rows * d_dec);
                             sizeStackCache(&act, dec0_cfg, batch_size * halo_blocks, 2 * meta_stride);
                         }
-                        for (0..cfg.decLayersAt(0)) |_| {
-                            SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_k
-                            SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_v
-                            SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_k
-                            SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_v
-                            if (halo_blocks > 0) {
-                                SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_k
-                                SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_v
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) {
+                                SharedArena.sizeFloats(&act, 1);
+                                SharedArena.sizeFloats(&act, 1);
+                                SharedArena.sizeFloats(&act, 1);
+                                SharedArena.sizeFloats(&act, 1);
+                                if (halo_blocks > 0) {
+                                    SharedArena.sizeFloats(&act, 1);
+                                    SharedArena.sizeFloats(&act, 1);
+                                }
+                            } else {
+                                SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_k
+                                SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_v
+                                SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_k
+                                SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_v
+                                if (halo_blocks > 0) {
+                                    SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_k
+                                    SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_v
+                                }
                             }
                         }
                     } else if (do_backward) {
@@ -5030,7 +6297,14 @@ pub const MetalDistillEngine = struct {
 
         var scr: usize = 0;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const gdn_conv = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const gdn_val = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const gdn_hv = if (cfg.has_gdn_layers) cfg.linear_num_value_heads else 0;
+        const max_proj_a = @max(d_model, @max(q_proj_out, @max(cfg.d_ff, @max(gdn_conv, gdn_val))));
+        const max_proj_b = @max(d_model, @max(kv_dim, @max(cfg.d_ff, gdn_val)));
+        const max_proj_c = @max(d_model, @max(kv_dim, gdn_hv));
         SharedArena.sizeFloats(&scr, max_stack_rows * d_model); // sub_out / dh
         SharedArena.sizeFloats(&scr, max_stack_rows * cfg.d_ff); // d_ffn_hidden
         SharedArena.sizeFloats(&scr, max_stack_rows * cfg.d_ff); // d_gate
@@ -5048,10 +6322,11 @@ pub const MetalDistillEngine = struct {
         SharedArena.sizeFloats(&scr, max_stack_rows * d_model); // d_local_in
         SharedArena.sizeFloats(&scr, @max(max_conv_u, max_chunk_flat)); // d_u / d_chunk_aux
         SharedArena.sizeFloats(&scr, @max(max_chunk_flat, max_stack_rows * d_model)); // d_chunk_in / d_agg
+        sizeHeteroScratch(&scr, cfg, max_stack_rows, do_backward);
         if (enable_bf16) {
-            const max_act_a = @max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat));
-            const max_act_b = max_stack_rows * @max(d_model, @max(kv_dim, cfg.d_ff));
-            const max_act_c = max_stack_rows * @max(d_model, kv_dim);
+            const max_act_a = @max(max_stack_rows * max_proj_a, @max(max_conv_u, max_chunk_flat));
+            const max_act_b = max_stack_rows * max_proj_b;
+            const max_act_c = max_stack_rows * max_proj_c;
             const max_act_x = @max(max_act_a, batch_size * seq_len * d_0_dec);
             SharedArena.sizeU16s(&scr, max_act_a); // bf16_a
             SharedArena.sizeU16s(&scr, max_act_b); // bf16_b
@@ -5177,11 +6452,8 @@ pub const MetalDistillEngine = struct {
                 cfg.d_0_enc,
                 enc_token_inputs.data[b * seq_len * cfg.d_0_enc ..][0 .. seq_len * cfg.d_0_enc],
             );
-            try photon.ops.embedLookup(
+            try self.params.embedLookupDec(
                 toks,
-                self.params.w.dec_embed.data,
-                vocab_size,
-                d_0_dec,
                 dec_token_inputs.data[b * seq_len * d_0_dec ..][0 .. seq_len * d_0_dec],
             );
         }
@@ -5225,10 +6497,13 @@ pub const MetalDistillEngine = struct {
             }
         }
         const fwd_sub_out = self.scratch_arena.allocFloats(max_stack_rows * d_model);
+        self.allocHeteroScratchFromArena(&self.scratch_arena, max_stack_rows, false);
         const fwd_act_bf16: ?SharedU16View = if (use_bf16) blk: {
-            const q_dim_f = cfg.n_heads * cfg.head_dim;
+            const q_proj_f = cfg.qProjOutDim();
+            const gdn_w_f = if (cfg.has_gdn_layers) @max(cfg.gdnConvDim(), cfg.gdnValueDim()) else 0;
+            const max_w_f = @max(d_model, @max(q_proj_f, @max(cfg.d_ff, gdn_w_f)));
             const max_elems = @max(
-                max_stack_rows * @max(d_model, @max(q_dim_f, cfg.d_ff)),
+                max_stack_rows * max_w_f,
                 @max(max_fwd_chunk_flat, @max(max_fwd_conv_in, batch_size * seq_len * d_0_dec)),
             );
             break :blk self.scratch_arena.allocU16s(max_elems);
@@ -5336,7 +6611,8 @@ pub const MetalDistillEngine = struct {
             SharedArena.sizeFloats(&p_bytes, max_p_flat); // probe_aux
             SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_agg
             if (use_bf16) {
-                const max_p_bf16 = @max(max_p_rows * @max(d_model, @max(q_dim_p, cfg.d_ff)), max_p_flat);
+                const max_p_w = @max(d_model, @max(cfg.qProjOutDim(), @max(cfg.d_ff, if (cfg.has_gdn_layers) @max(cfg.gdnConvDim(), cfg.gdnValueDim()) else 0)));
+                const max_p_bf16 = @max(max_p_rows * max_p_w, max_p_flat);
                 SharedArena.sizeU16s(&p_bytes, max_p_bf16);
             }
             try self.probe_arena.ensureCapacity(self.device, p_bytes + 4096);
@@ -5366,7 +6642,8 @@ pub const MetalDistillEngine = struct {
             probe_aux = self.probe_arena.allocFloats(max_p_flat);
             probe_agg = self.probe_arena.allocFloats(max_p_rows * d_model);
             if (use_bf16) {
-                const max_p_bf16 = @max(max_p_rows * @max(d_model, @max(q_dim_p, cfg.d_ff)), max_p_flat);
+                const max_p_w = @max(d_model, @max(cfg.qProjOutDim(), @max(cfg.d_ff, if (cfg.has_gdn_layers) @max(cfg.gdnConvDim(), cfg.gdnValueDim()) else 0)));
+                const max_p_bf16 = @max(max_p_rows * max_p_w, max_p_flat);
                 probe_act_bf16 = self.probe_arena.allocU16s(max_p_bf16);
             }
 
@@ -6163,8 +7440,13 @@ pub const MetalDistillEngine = struct {
                     const recall_rows = batch_size * recall_max_elig * meta_stride_top;
                     const blk_elems = meta_stride_top * kv_dim_r;
                     for (0..cfg.decLayersAt(0)) |li| {
-                        compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
-                        compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        if (cfg.decLayerIsGdn(0, li)) {
+                            compact_k[li] = self.act_arena.allocFloats(1);
+                            compact_v[li] = self.act_arena.allocFloats(1);
+                        } else {
+                            compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        }
                     }
 
                     const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
@@ -6201,6 +7483,7 @@ pub const MetalDistillEngine = struct {
                             fwd_act_bf16,
                         );
                         for (0..cfg.decLayersAt(0)) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) continue;
                             for (0..batch_size) |b| {
                                 const dst0 = (b * recall_max_elig) * blk_elems;
                                 @memcpy(compact_k[li].data[dst0..][0..blk_elems], tmp_k[li].data[b * blk_elems ..][0..blk_elems]);
@@ -6242,6 +7525,7 @@ pub const MetalDistillEngine = struct {
                                 fwd_act_bf16,
                             );
                             for (0..cfg.decLayersAt(0)) |li| {
+                                if (cfg.decLayerIsGdn(0, li)) continue;
                                 for (0..batch_size) |b| {
                                     for (0..halo_blocks) |bi| {
                                         const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
@@ -6321,6 +7605,7 @@ pub const MetalDistillEngine = struct {
                         }
 
                         for (0..cfg.decLayersAt(0)) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) continue;
                             for (0..batch_size) |b| {
                                 const dst0 = (b * recall_max_elig) * blk_elems;
                                 @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
@@ -6843,20 +8128,28 @@ pub const MetalDistillEngine = struct {
         }
         const d_u_buf = self.scratch_arena.allocFloats(@max(max_conv_u, max_chunk_flat));
         const d_chunk_in_buf = self.scratch_arena.allocFloats(@max(max_chunk_flat, max_stack_rows * d_model));
+        self.allocHeteroScratchFromArena(&self.scratch_arena, max_stack_rows, true);
+        const q_proj_out_b = cfg.qProjOutDim();
+        const gdn_conv_b = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const gdn_val_b = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const gdn_hv_b = if (cfg.has_gdn_layers) cfg.linear_num_value_heads else 0;
+        const max_proj_a_b = @max(d_model, @max(q_proj_out_b, @max(cfg.d_ff, @max(gdn_conv_b, gdn_val_b))));
+        const max_proj_b_b = @max(d_model, @max(kv_dim, @max(cfg.d_ff, gdn_val_b)));
+        const max_proj_c_b = @max(d_model, @max(kv_dim, gdn_hv_b));
         const bf16_a: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(@max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat)))
+            self.scratch_arena.allocU16s(@max(max_stack_rows * max_proj_a_b, @max(max_conv_u, max_chunk_flat)))
         else
             null;
         const bf16_b: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(max_stack_rows * @max(d_model, @max(kv_dim, cfg.d_ff)))
+            self.scratch_arena.allocU16s(max_stack_rows * max_proj_b_b)
         else
             null;
         const bf16_c: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(max_stack_rows * @max(d_model, kv_dim))
+            self.scratch_arena.allocU16s(max_stack_rows * max_proj_c_b)
         else
             null;
         const bf16_x: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(@max(@max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat)), batch_size * seq_len * d_0_dec))
+            self.scratch_arena.allocU16s(@max(@max(max_stack_rows * max_proj_a_b, @max(max_conv_u, max_chunk_flat)), batch_size * seq_len * d_0_dec))
         else
             null;
 
@@ -6957,8 +8250,13 @@ pub const MetalDistillEngine = struct {
                         }
                     } else {
                         for (0..cfg.decLayersAt(0)) |li| {
-                            d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
-                            d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            if (cfg.decLayerIsGdn(0, li)) {
+                                d_recall_k[li] = self.act_arena.allocFloats(1);
+                                d_recall_v[li] = self.act_arena.allocFloats(1);
+                            } else {
+                                d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                                d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            }
                         }
                     }
 
@@ -7003,6 +8301,11 @@ pub const MetalDistillEngine = struct {
                         const d_blk0_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                         defer self.allocator.free(d_blk0_v);
                         for (0..cfg.decLayersAt(0)) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) {
+                                d_blk0_k[li] = self.act_arena.allocFloats(1);
+                                d_blk0_v[li] = self.act_arena.allocFloats(1);
+                                continue;
+                            }
                             d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
                             d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
                             for (0..batch_size) |b| {
@@ -7059,6 +8362,11 @@ pub const MetalDistillEngine = struct {
                             const d_halo_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                             defer self.allocator.free(d_halo_v);
                             for (0..cfg.decLayersAt(0)) |li| {
+                                if (cfg.decLayerIsGdn(0, li)) {
+                                    d_halo_k[li] = self.act_arena.allocFloats(1);
+                                    d_halo_v[li] = self.act_arena.allocFloats(1);
+                                    continue;
+                                }
                                 d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
                                 d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
                                 @memset(d_halo_k[li].data, 0.0);
@@ -7775,11 +9083,8 @@ pub const MetalDistillEngine = struct {
                 cfg.d_0_enc,
                 enc_token_inputs.data[b * seq_len * cfg.d_0_enc ..][0 .. seq_len * cfg.d_0_enc],
             );
-            try photon.ops.embedLookup(
+            try self.params.embedLookupDec(
                 toks,
-                self.params.w.dec_embed.data,
-                vocab_size,
-                d_0_dec,
                 dec_token_inputs.data[b * seq_len * d_0_dec ..][0 .. seq_len * d_0_dec],
             );
         }
@@ -7822,10 +9127,13 @@ pub const MetalDistillEngine = struct {
             }
         }
         const fwd_sub_out = self.scratch_arena.allocFloats(max_stack_rows * d_model);
+        self.allocHeteroScratchFromArena(&self.scratch_arena, max_stack_rows, false);
         const fwd_act_bf16: ?SharedU16View = if (use_bf16) blk: {
-            const q_dim_f = cfg.n_heads * cfg.head_dim;
+            const q_proj_f = cfg.qProjOutDim();
+            const gdn_w_f = if (cfg.has_gdn_layers) @max(cfg.gdnConvDim(), cfg.gdnValueDim()) else 0;
+            const max_w_f = @max(d_model, @max(q_proj_f, @max(cfg.d_ff, gdn_w_f)));
             const max_elems = @max(
-                max_stack_rows * @max(d_model, @max(q_dim_f, cfg.d_ff)),
+                max_stack_rows * max_w_f,
                 @max(max_fwd_chunk_flat, @max(max_fwd_conv_in, batch_size * seq_len * d_0_dec)),
             );
             break :blk self.scratch_arena.allocU16s(max_elems);
@@ -8134,8 +9442,13 @@ pub const MetalDistillEngine = struct {
                     const recall_rows = batch_size * recall_max_elig * meta_stride_top;
                     const blk_elems = meta_stride_top * kv_dim_r;
                     for (0..cfg.decLayersAt(0)) |li| {
-                        compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
-                        compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        if (cfg.decLayerIsGdn(0, li)) {
+                            compact_k[li] = self.act_arena.allocFloats(1);
+                            compact_v[li] = self.act_arena.allocFloats(1);
+                        } else {
+                            compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        }
                     }
 
                     const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
@@ -8172,6 +9485,7 @@ pub const MetalDistillEngine = struct {
                             fwd_act_bf16,
                         );
                         for (0..cfg.decLayersAt(0)) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) continue;
                             for (0..batch_size) |b| {
                                 const dst0 = (b * recall_max_elig) * blk_elems;
                                 @memcpy(compact_k[li].data[dst0..][0..blk_elems], tmp_k[li].data[b * blk_elems ..][0..blk_elems]);
@@ -8213,6 +9527,7 @@ pub const MetalDistillEngine = struct {
                                 fwd_act_bf16,
                             );
                             for (0..cfg.decLayersAt(0)) |li| {
+                                if (cfg.decLayerIsGdn(0, li)) continue;
                                 for (0..batch_size) |b| {
                                     for (0..halo_blocks) |bi| {
                                         const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
@@ -8292,6 +9607,7 @@ pub const MetalDistillEngine = struct {
                         }
 
                         for (0..cfg.decLayersAt(0)) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) continue;
                             for (0..batch_size) |b| {
                                 const dst0 = (b * recall_max_elig) * blk_elems;
                                 @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
@@ -8773,20 +10089,28 @@ pub const MetalDistillEngine = struct {
         }
         const d_u_buf = self.scratch_arena.allocFloats(@max(max_conv_u, max_chunk_flat));
         const d_chunk_in_buf = self.scratch_arena.allocFloats(@max(max_chunk_flat, max_stack_rows * d_model));
+        self.allocHeteroScratchFromArena(&self.scratch_arena, max_stack_rows, true);
+        const q_proj_out_b = cfg.qProjOutDim();
+        const gdn_conv_b = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const gdn_val_b = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const gdn_hv_b = if (cfg.has_gdn_layers) cfg.linear_num_value_heads else 0;
+        const max_proj_a_b = @max(d_model, @max(q_proj_out_b, @max(cfg.d_ff, @max(gdn_conv_b, gdn_val_b))));
+        const max_proj_b_b = @max(d_model, @max(kv_dim, @max(cfg.d_ff, gdn_val_b)));
+        const max_proj_c_b = @max(d_model, @max(kv_dim, gdn_hv_b));
         const bf16_a: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(@max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat)))
+            self.scratch_arena.allocU16s(@max(max_stack_rows * max_proj_a_b, @max(max_conv_u, max_chunk_flat)))
         else
             null;
         const bf16_b: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(max_stack_rows * @max(d_model, @max(kv_dim, cfg.d_ff)))
+            self.scratch_arena.allocU16s(max_stack_rows * max_proj_b_b)
         else
             null;
         const bf16_c: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(max_stack_rows * @max(d_model, kv_dim))
+            self.scratch_arena.allocU16s(max_stack_rows * max_proj_c_b)
         else
             null;
         const bf16_x: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(@max(@max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat)), batch_size * seq_len * d_0_dec))
+            self.scratch_arena.allocU16s(@max(@max(max_stack_rows * max_proj_a_b, @max(max_conv_u, max_chunk_flat)), batch_size * seq_len * d_0_dec))
         else
             null;
 
@@ -8843,8 +10167,13 @@ pub const MetalDistillEngine = struct {
                         }
                     } else {
                         for (0..cfg.decLayersAt(0)) |li| {
-                            d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
-                            d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            if (cfg.decLayerIsGdn(0, li)) {
+                                d_recall_k[li] = self.act_arena.allocFloats(1);
+                                d_recall_v[li] = self.act_arena.allocFloats(1);
+                            } else {
+                                d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                                d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            }
                         }
                     }
 
@@ -8889,6 +10218,11 @@ pub const MetalDistillEngine = struct {
                         const d_blk0_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                         defer self.allocator.free(d_blk0_v);
                         for (0..cfg.decLayersAt(0)) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) {
+                                d_blk0_k[li] = self.act_arena.allocFloats(1);
+                                d_blk0_v[li] = self.act_arena.allocFloats(1);
+                                continue;
+                            }
                             d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
                             d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
                             for (0..batch_size) |b| {
@@ -8945,6 +10279,11 @@ pub const MetalDistillEngine = struct {
                             const d_halo_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                             defer self.allocator.free(d_halo_v);
                             for (0..cfg.decLayersAt(0)) |li| {
+                                if (cfg.decLayerIsGdn(0, li)) {
+                                    d_halo_k[li] = self.act_arena.allocFloats(1);
+                                    d_halo_v[li] = self.act_arena.allocFloats(1);
+                                    continue;
+                                }
                                 d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
                                 d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
                                 @memset(d_halo_k[li].data, 0.0);
@@ -9551,9 +10890,12 @@ pub const MetalDistillEngine = struct {
             }
         }
         const fwd_sub_out = self.scratch_arena.allocFloats(max_stack_rows * d_model);
+        self.allocHeteroScratchFromArena(&self.scratch_arena, max_stack_rows, false);
         const fwd_act_bf16: ?SharedU16View = if (use_bf16) blk: {
-            const q_dim_f = cfg.n_heads * cfg.head_dim;
-            const max_elems = @max(max_stack_rows * @max(d_model, @max(q_dim_f, cfg.d_ff)), max_fwd_chunk_flat);
+            const q_proj_f = cfg.qProjOutDim();
+            const gdn_w_f = if (cfg.has_gdn_layers) @max(cfg.gdnConvDim(), cfg.gdnValueDim()) else 0;
+            const max_w_f = @max(d_model, @max(q_proj_f, @max(cfg.d_ff, gdn_w_f)));
+            const max_elems = @max(max_stack_rows * max_w_f, max_fwd_chunk_flat);
             break :blk self.scratch_arena.allocU16s(max_elems);
         } else null;
 
@@ -9828,7 +11170,843 @@ pub const MetalDistillEngine = struct {
             @memcpy(out_rows[b * rows_per_seq * d_model ..][0 .. rows_per_seq * d_model], src);
         }
     }
+
+    /// Streams backbone weights 1 layer at a time from a HuggingFace safetensors directory directly into
+    /// GPU `bf16_arena` (and FP32 1D/trainable tensors) WITHOUT allocating a host FP32 `PhotonWeights`,
+    /// alongside compact host adapter weights (`enc_embed`, chunkers, converters, `start_latent`, indexer).
+    pub fn uploadStreamingFromSafetensors(
+        self: *MetalDistillEngine,
+        io: std.Io,
+        backbone_spec: StreamingBackboneSpec,
+        adapters: StreamingAdapterWeights,
+    ) Error!void {
+        const cfg = &self.config;
+        if (adapters.levels.len != cfg.num_levels) return error.ShapeMismatch;
+
+        var stream = wsp.StreamingSafetensors.openDirPath(self.allocator, io, backbone_spec.hf_dir) catch return error.CheckpointIoFailed;
+        defer stream.deinit();
+
+        const prefix: []const u8 = if (backbone_spec.layer_prefix.len > 0)
+            backbone_spec.layer_prefix
+        else if (stream.findTensor("model.language_model.embed_tokens.weight") != null)
+            "model.language_model."
+        else
+            "model.";
+
+        var name_buf: [256]u8 = undefined;
+
+        // 1. Compact host adapters: enc_embed, start_latent, Lightning Indexer
+        if (adapters.enc_embed.len != self.params.w.enc_embed.data.len) return error.ShapeMismatch;
+        @memcpy(self.params.w.enc_embed.data, adapters.enc_embed);
+
+        if (self.params.w.start_latent) |sl| {
+            if (adapters.start_latent) |src| {
+                if (src.len != sl.data.len) return error.ShapeMismatch;
+                @memcpy(sl.data, src);
+            } else {
+                @memset(sl.data, 0.0);
+            }
+        }
+        if (adapters.indexer_w_q.len != self.params.w.indexer_w_q.data.len or
+            adapters.indexer_w_k.len != self.params.w.indexer_w_k.data.len or
+            adapters.indexer_w_head.len != self.params.w.indexer_w_head.data.len)
+        {
+            return error.ShapeMismatch;
+        }
+        @memcpy(self.params.w.indexer_w_q.data, adapters.indexer_w_q);
+        @memcpy(self.params.w.indexer_w_k.data, adapters.indexer_w_k);
+        @memcpy(self.params.w.indexer_w_head.data, adapters.indexer_w_head);
+
+        // 2. Streaming dec_embed & lm_head directly from safetensors into GPU unified memory
+        const emb_key = std.fmt.bufPrint(&name_buf, "{s}embed_tokens.weight", .{prefix}) catch return error.TensorNotFound;
+        const dec_emb_elems = cfg.vocab_size * cfg.d0Dec();
+        try streamLoadHfTensor(
+            self.allocator,
+            &stream,
+            emb_key,
+            self.params.w.dec_embed,
+            if (self.params.w_bf16) |*b| b.dec_embed else null,
+            dec_emb_elems,
+            false,
+        );
+
+        var lm_key_buf: [256]u8 = undefined;
+        const lm_key: []const u8 = if (stream.findTensor("lm_head.weight") != null)
+            "lm_head.weight"
+        else blk: {
+            const pref_lm = std.fmt.bufPrint(&lm_key_buf, "{s}lm_head.weight", .{prefix}) catch return error.TensorNotFound;
+            break :blk if (stream.findTensor(pref_lm) != null) pref_lm else emb_key;
+        };
+        try streamLoadHfTensor(
+            self.allocator,
+            &stream,
+            lm_key,
+            self.params.w.lm_head,
+            if (self.params.w_bf16) |*b| b.lm_head else null,
+            dec_emb_elems,
+            false,
+        );
+
+        // 3. Per-level adapters + 1-layer-at-a-time backbone streaming for encoders & decoders
+        const norm_key = std.fmt.bufPrint(&name_buf, "{s}norm.weight", .{prefix}) catch return error.TensorNotFound;
+        for (0..cfg.num_levels) |lvl| {
+            const la = &adapters.levels[lvl];
+            const lw_lvl = &self.params.w.levels[lvl];
+            const lb_lvl_opt: ?*MetalLevelBf16Views = if (self.params.w_bf16) |*b| &b.levels[lvl] else null;
+
+            switch (lw_lvl.chunker) {
+                .concat => {},
+                .rmsnorm_linear => |cw| {
+                    const nw = la.chunker_norm_weight orelse return error.ShapeMismatch;
+                    const pw = la.chunker_proj_weight orelse return error.ShapeMismatch;
+                    const pb = la.chunker_proj_bias orelse return error.ShapeMismatch;
+                    if (nw.len != cw.norm_weight.data.len or pb.len != cw.proj_bias.data.len) return error.ShapeMismatch;
+                    @memcpy(cw.norm_weight.data, nw);
+                    @memcpy(cw.proj_bias.data, pb);
+                    try copyHostF32ToViews(pw, cw.proj_weight, if (lb_lvl_opt) |lb| lb.chunker_proj_weight else null);
+                },
+                .pos_linear => |cw| {
+                    const pe = la.chunker_pos_emb orelse return error.ShapeMismatch;
+                    const pw = la.chunker_proj_weight orelse return error.ShapeMismatch;
+                    const pb = la.chunker_proj_bias orelse return error.ShapeMismatch;
+                    if (pe.len != cw.pos_emb.data.len or pb.len != cw.proj_bias.data.len) return error.ShapeMismatch;
+                    @memcpy(cw.pos_emb.data, pe);
+                    @memcpy(cw.proj_bias.data, pb);
+                    try copyHostF32ToViews(pw, cw.proj_weight, if (lb_lvl_opt) |lb| lb.chunker_proj_weight else null);
+                },
+                .linear => |cw| {
+                    const pw = la.chunker_proj_weight orelse return error.ShapeMismatch;
+                    const pb = la.chunker_proj_bias orelse return error.ShapeMismatch;
+                    if (pb.len != cw.proj_bias.data.len) return error.ShapeMismatch;
+                    @memcpy(cw.proj_bias.data, pb);
+                    try copyHostF32ToViews(pw, cw.proj_weight, if (lb_lvl_opt) |lb| lb.chunker_proj_weight else null);
+                },
+            }
+
+            if (la.converter_bias.len != lw_lvl.converter.bias.data.len) return error.ShapeMismatch;
+            @memcpy(lw_lvl.converter.bias.data, la.converter_bias);
+            try copyHostF32ToViews(la.converter_weight, lw_lvl.converter.weight, if (lb_lvl_opt) |lb| lb.converter_weight else null);
+
+            try streamUploadStackFromHf(
+                self.allocator,
+                &stream,
+                cfg,
+                prefix,
+                backbone_spec.fold_plus_one_norms,
+                norm_key,
+                backbone_spec.enc_teacher_layers[lvl],
+                la.enc_final_norm,
+                &lw_lvl.encoder,
+                if (lb_lvl_opt) |lb| &lb.encoder else null,
+            );
+            try streamUploadStackFromHf(
+                self.allocator,
+                &stream,
+                cfg,
+                prefix,
+                backbone_spec.fold_plus_one_norms,
+                norm_key,
+                backbone_spec.dec_teacher_layers[lvl],
+                la.dec_final_norm,
+                &lw_lvl.decoder,
+                if (lb_lvl_opt) |lb| &lb.decoder else null,
+            );
+        }
+
+        self.params.zeroAllGrads();
+    }
+
+    /// Streams the trained model 1 tensor at a time (in <= 64 MiB row chunks) directly to disk as a
+    /// canonical, SHA-256-verified `RFRT v1` `"photon-hierarchical"` checkpoint:
+    /// - Reads FP32 master copy when resident, or dequantizes GPU `bf16_arena` on-the-fly for frozen 2D weights.
+    /// - Folds attached LoRA adapters (`W += (alpha / r) * B @ A`) on-the-fly if `self.lora_state != null`.
+    /// - Packs every `model.schema.isHint8EligibleTensor` 2D projection via `core.quant.packHint8PcCpu` into `DType.hint8_pc`.
+    /// - Keeps peak host RAM `< 128 MiB` even for 27B models!
+    pub fn exportHint8PcStreaming(
+        self: *const MetalDistillEngine,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        out_path: []const u8,
+        provenance_seed: u64,
+        max_seq_len: u32,
+        hint8_seed: u32,
+    ) Error!StreamingExportSummary {
+        const cfg = &self.config;
+        const meta = generation.configToMeta(cfg, max_seq_len) catch return error.CheckpointIoFailed;
+        var manifest = model.schema.generateExpectedManifest(allocator, &meta) catch return error.CheckpointIoFailed;
+        defer manifest.deinit();
+
+        const sources = try self.collectStreamingTensorSources(allocator, &manifest);
+        defer allocator.free(sources);
+
+        const count = manifest.tensors.len;
+        const out_dtypes = try allocator.alloc(core.DType, count);
+        defer allocator.free(out_dtypes);
+        const out_byte_sizes = try allocator.alloc(u64, count);
+        defer allocator.free(out_byte_sizes);
+        const rel_offsets = try allocator.alloc(u64, count);
+        defer allocator.free(rel_offsets);
+
+        var table_size: u64 = 0;
+        var payload_size: u64 = 0;
+        var total_params: u64 = 0;
+        var hint8_pc_tensors: usize = 0;
+
+        for (manifest.tensors, 0..) |*exp, i| {
+            const use_hint8_pc = model.schema.isHint8EligibleTensor(exp.name(), exp.shape);
+            const dt: core.DType = if (use_hint8_pc) .hint8_pc else exp.dtype;
+            if (use_hint8_pc) hint8_pc_tensors += 1;
+            const byte_len_usize = dt.tensorByteSize(exp.shape.slice()) catch return error.CheckpointIoFailed;
+            const byte_len: u64 = @intCast(byte_len_usize);
+            const numel = exp.shape.numel() catch return error.CheckpointIoFailed;
+            total_params += @intCast(numel);
+
+            out_dtypes[i] = dt;
+            out_byte_sizes[i] = byte_len;
+
+            const entry_bytes: u64 = 8 + @as(u64, exp.shape.rank) * 8 + 16 + @as(u64, exp.name().len);
+            table_size += entry_bytes;
+            rel_offsets[i] = payload_size;
+            payload_size = model.schema.alignUpU64(payload_size + byte_len, model.schema.PAYLOAD_ALIGNMENT) catch return error.CheckpointIoFailed;
+        }
+
+        const has_nope_mask = meta.hasAnyNopeMask();
+        const has_hetero = meta.isHeterogeneous();
+        const meta_offset: u64 = model.schema.FIXED_HEADER_SIZE;
+        const lm_meta_size: u64 = model.schema.META_BASE_SIZE + @as(u64, meta.num_levels) * model.schema.LEVEL_META_SIZE;
+        const nope_meta_size: u64 = if (has_nope_mask) @as(u64, meta.num_levels) * model.schema.NOPE_MASK_PER_LEVEL_BYTES else 0;
+        const hetero_meta_size: u64 = if (has_hetero)
+            model.schema.HETERO_HEADER_SIZE + @as(u64, meta.num_levels) * model.schema.GDN_MASK_PER_LEVEL_BYTES
+        else
+            0;
+        const meta_size: u64 = lm_meta_size + nope_meta_size + hetero_meta_size;
+        const table_offset: u64 = meta_offset + meta_size;
+        const table_end: u64 = table_offset + table_size;
+        const payload_offset: u64 = model.schema.alignUpU64(table_end, model.schema.PAYLOAD_ALIGNMENT) catch return error.CheckpointIoFailed;
+        const total_size_u64: u64 = payload_offset + payload_size + model.schema.SHA256_SIZE;
+
+        // Build compact header + metadata + tensor directory + pre-payload alignment padding (< 1 MiB)
+        const prefix_len: usize = @intCast(payload_offset);
+        const prefix_buf = try allocator.alloc(u8, prefix_len);
+        defer allocator.free(prefix_buf);
+        @memset(prefix_buf, 0);
+
+        // Section A: Fixed File Header (128 bytes)
+        @memcpy(prefix_buf[0..4], &model.schema.MAGIC);
+        rftsWriteU32(prefix_buf[4..8], model.schema.FORMAT_VERSION);
+        var flags: u32 = 0;
+        if (meta.has_qkv_bias) flags |= model.schema.FLAG_HAS_QKV_BIAS;
+        if (meta.has_qk_norm) flags |= model.schema.FLAG_HAS_QK_NORM;
+        if (has_nope_mask) flags |= model.schema.FLAG_HAS_NOPE_MASK;
+        if (meta.use_stride_rope) flags |= model.schema.FLAG_HAS_STRIDE_ROPE;
+        if (hint8_pc_tensors > 0) flags |= model.schema.FLAG_HAS_HINT8_WEIGHTS;
+        if (has_hetero) flags |= model.schema.FLAG_HAS_HETEROGENEOUS_LAYERS;
+        rftsWriteU32(prefix_buf[8..12], flags);
+        rftsWriteU32(prefix_buf[12..16], model.schema.FIXED_HEADER_SIZE);
+        @memcpy(prefix_buf[16 .. 16 + model.schema.ARCH_TAG.len], model.schema.ARCH_TAG);
+        const spec_ver = model.DEFAULT_SPEC_VERSION;
+        @memcpy(prefix_buf[48 .. 48 + spec_ver.len], spec_ver);
+        rftsWriteU64(prefix_buf[64..72], provenance_seed);
+        rftsWriteU64(prefix_buf[72..80], meta_offset);
+        rftsWriteU64(prefix_buf[80..88], meta_size);
+        rftsWriteU64(prefix_buf[88..96], table_offset);
+        rftsWriteU64(prefix_buf[96..104], table_size);
+        rftsWriteU64(prefix_buf[104..112], payload_offset);
+        rftsWriteU64(prefix_buf[112..120], payload_size);
+        rftsWriteU32(prefix_buf[120..124], @intCast(count));
+        rftsWriteU32(prefix_buf[124..128], model.schema.PAYLOAD_ALIGNMENT);
+
+        // Section B: Hierarchy Metadata
+        const moff: usize = @intCast(meta_offset);
+        rftsWriteU32(prefix_buf[moff + 0 ..][0..4], meta.num_levels);
+        rftsWriteU32(prefix_buf[moff + 4 ..][0..4], meta.vocab_size);
+        rftsWriteU32(prefix_buf[moff + 8 ..][0..4], meta.enc_embed_dim);
+        rftsWriteU32(prefix_buf[moff + 12 ..][0..4], meta.dec_embed_dim);
+        rftsWriteU32(prefix_buf[moff + 16 ..][0..4], meta.max_seq_len);
+        rftsWriteU32(prefix_buf[moff + 20 ..][0..4], @bitCast(meta.rope_theta));
+        rftsWriteU32(prefix_buf[moff + 24 ..][0..4], @bitCast(meta.norm_eps));
+        prefix_buf[moff + 28] = @intFromEnum(meta.start_latent_mode);
+        prefix_buf[moff + 29] = @intFromEnum(meta.dtype);
+        prefix_buf[moff + 30] = 0; // non-synthetic trained export
+        prefix_buf[moff + 31] = 0;
+        rftsWriteU32(prefix_buf[moff + 32 ..][0..4], meta.local_swa_window);
+        rftsWriteU32(prefix_buf[moff + 36 ..][0..4], meta.sparse_recall_top_k);
+        rftsWriteU32(prefix_buf[moff + 40 ..][0..4], meta.lightning_indexer_dim);
+        rftsWriteU32(prefix_buf[moff + 44 ..][0..4], meta.lightning_indexer_heads);
+
+        for (0..meta.num_levels) |lvl| {
+            const lm = meta.levels[lvl];
+            const loff = moff + model.schema.META_BASE_SIZE + lvl * model.schema.LEVEL_META_SIZE;
+            rftsWriteU32(prefix_buf[loff + 0 ..][0..4], lm.chunk_size);
+            rftsWriteU32(prefix_buf[loff + 4 ..][0..4], lm.prefix_len);
+            rftsWriteU32(prefix_buf[loff + 8 ..][0..4], lm.hidden_dim);
+            rftsWriteU32(prefix_buf[loff + 12 ..][0..4], lm.d_ff);
+            rftsWriteU32(prefix_buf[loff + 16 ..][0..4], lm.n_heads);
+            rftsWriteU32(prefix_buf[loff + 20 ..][0..4], lm.n_kv_heads);
+            rftsWriteU32(prefix_buf[loff + 24 ..][0..4], lm.head_dim);
+            rftsWriteU32(prefix_buf[loff + 28 ..][0..4], lm.enc_layers);
+            rftsWriteU32(prefix_buf[loff + 32 ..][0..4], lm.dec_layers);
+            prefix_buf[loff + 36] = @intFromEnum(lm.chunker_type);
+        }
+
+        if (has_nope_mask) {
+            const noff_base = moff + @as(usize, @intCast(lm_meta_size));
+            for (0..meta.num_levels) |lvl| {
+                const noff = noff_base + lvl * model.schema.NOPE_MASK_PER_LEVEL_BYTES;
+                rftsWriteU64(prefix_buf[noff + 0 ..][0..8], meta.levels[lvl].enc_nope_mask);
+                rftsWriteU64(prefix_buf[noff + 8 ..][0..8], meta.levels[lvl].dec_nope_mask);
+            }
+        }
+
+        if (has_hetero) {
+            const hoff = moff + @as(usize, @intCast(lm_meta_size + nope_meta_size));
+            prefix_buf[hoff + 0] = if (meta.has_attn_output_gate) 1 else 0;
+            prefix_buf[hoff + 1] = if (meta.has_gdn_layers) 1 else 0;
+            rftsWriteU32(prefix_buf[hoff + 4 ..][0..4], @bitCast(meta.partial_rotary_factor));
+            rftsWriteU32(prefix_buf[hoff + 8 ..][0..4], meta.linear_num_key_heads);
+            rftsWriteU32(prefix_buf[hoff + 12 ..][0..4], meta.linear_num_value_heads);
+            rftsWriteU32(prefix_buf[hoff + 16 ..][0..4], meta.linear_key_head_dim);
+            rftsWriteU32(prefix_buf[hoff + 20 ..][0..4], meta.linear_value_head_dim);
+            rftsWriteU32(prefix_buf[hoff + 24 ..][0..4], meta.linear_conv_kernel_dim);
+            const mask_base = hoff + model.schema.HETERO_HEADER_SIZE;
+            for (0..meta.num_levels) |lvl| {
+                const mask_off = mask_base + lvl * model.schema.GDN_MASK_PER_LEVEL_BYTES;
+                rftsWriteU64(prefix_buf[mask_off + 0 ..][0..8], meta.levels[lvl].enc_gdn_mask);
+                rftsWriteU64(prefix_buf[mask_off + 8 ..][0..8], meta.levels[lvl].dec_gdn_mask);
+            }
+        }
+
+        // Section C: Tensor Directory Table
+        var t_cur: usize = @intCast(table_offset);
+        for (manifest.tensors, 0..) |*exp, i| {
+            const nm = exp.name();
+            std.mem.writeInt(u16, prefix_buf[t_cur..][0..2], @intCast(nm.len), .little);
+            prefix_buf[t_cur + 2] = @intFromEnum(out_dtypes[i]);
+            prefix_buf[t_cur + 3] = exp.shape.rank;
+            rftsWriteU32(prefix_buf[t_cur + 4 ..][0..4], 0);
+            t_cur += 8;
+            for (exp.shape.slice()) |dim_v| {
+                rftsWriteU64(prefix_buf[t_cur..][0..8], @intCast(dim_v));
+                t_cur += 8;
+            }
+            rftsWriteU64(prefix_buf[t_cur..][0..8], rel_offsets[i]);
+            rftsWriteU64(prefix_buf[t_cur + 8 ..][0..8], out_byte_sizes[i]);
+            t_cur += 16;
+            @memcpy(prefix_buf[t_cur .. t_cur + nm.len], nm);
+            t_cur += nm.len;
+        }
+        std.debug.assert(t_cur == @as(usize, @intCast(table_end)));
+
+        // Open atomic temp file and stream Header + Tensors + SHA-256 Trailer
+        if (std.fs.path.dirname(out_path)) |parent| {
+            if (parent.len > 0) {
+                std.Io.Dir.cwd().createDirPath(io, parent) catch return error.CheckpointIoFailed;
+            }
+        }
+        const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{out_path});
+        defer allocator.free(tmp_path);
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var file_off: u64 = 0;
+        const zero_pad: [model.schema.PAYLOAD_ALIGNMENT]u8 = @splat(0);
+
+        // Single reusable FP32 row-chunk buffer (<= 64 MiB peak host RAM even at 27B!)
+        const max_chunk_floats: usize = 16 * 1024 * 1024;
+        var chunk_f32: []f32 = &.{};
+        defer if (chunk_f32.len > 0) allocator.free(chunk_f32);
+
+        {
+            var file = std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true }) catch return error.CheckpointIoFailed;
+            errdefer {
+                file.close(io);
+                std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            }
+
+            try writePositionalAndHash(file, io, &file_off, &hasher, prefix_buf);
+
+            for (manifest.tensors, 0..) |*exp, i| {
+                const src = sources[i];
+                const dt = out_dtypes[i];
+                const rows = src.rows;
+                const cols = src.cols;
+                const numel = rows * cols;
+                const has_f32_master = (src.f32_data.len == numel);
+
+                if (dt == .hint8_pc) {
+                    const rows_per_chunk = @max(@as(usize, 1), @min(rows, max_chunk_floats / @max(cols, 1)));
+                    const need_floats = rows_per_chunk * cols;
+                    if (chunk_f32.len < need_floats) {
+                        if (chunk_f32.len > 0) allocator.free(chunk_f32);
+                        chunk_f32 = try allocator.alloc(f32, need_floats);
+                    }
+                    const scales_bytes = try allocator.alloc(u8, rows * @sizeOf(f32));
+                    defer allocator.free(scales_bytes);
+
+                    var r_start: usize = 0;
+                    while (r_start < rows) {
+                        const r_take = @min(rows_per_chunk, rows - r_start);
+                        const elem_off = r_start * cols;
+                        const elem_take = r_take * cols;
+                        const dst_chunk = chunk_f32[0..elem_take];
+                        if (has_f32_master) {
+                            @memcpy(dst_chunk, src.f32_data[elem_off .. elem_off + elem_take]);
+                        } else {
+                            const bsrc = src.bf16_data.?[elem_off .. elem_off + elem_take];
+                            for (bsrc, dst_chunk) |bv, *fv| fv.* = bf16ToF32Local(bv);
+                        }
+                        if (src.lora_proj) |lp| {
+                            const ls = self.lora_state.?;
+                            lora.MetalLoRAState.foldProjRowsIntoSlice(dst_chunk, r_start, r_take, lp, @intCast(ls.lora_cfg.rank), ls.scale);
+                        }
+                        const packed_chunk = core.quant.packHint8PcCpu(allocator, dst_chunk, r_take, cols, hint8_seed) catch return error.CheckpointIoFailed;
+                        defer allocator.free(packed_chunk);
+                        try writePositionalAndHash(file, io, &file_off, &hasher, packed_chunk[0..elem_take]);
+                        @memcpy(scales_bytes[r_start * 4 .. (r_start + r_take) * 4], packed_chunk[elem_take .. elem_take + r_take * 4]);
+                        r_start += r_take;
+                    }
+                    try writePositionalAndHash(file, io, &file_off, &hasher, scales_bytes);
+                } else {
+                    if (has_f32_master and src.lora_proj == null) {
+                        try writePositionalAndHash(file, io, &file_off, &hasher, std.mem.sliceAsBytes(src.f32_data));
+                    } else {
+                        const rows_per_chunk = @max(@as(usize, 1), @min(rows, max_chunk_floats / @max(cols, 1)));
+                        const need_floats = rows_per_chunk * cols;
+                        if (chunk_f32.len < need_floats) {
+                            if (chunk_f32.len > 0) allocator.free(chunk_f32);
+                            chunk_f32 = try allocator.alloc(f32, need_floats);
+                        }
+                        var r_start: usize = 0;
+                        while (r_start < rows) {
+                            const r_take = @min(rows_per_chunk, rows - r_start);
+                            const elem_off = r_start * cols;
+                            const elem_take = r_take * cols;
+                            const dst_chunk = chunk_f32[0..elem_take];
+                            if (has_f32_master) {
+                                @memcpy(dst_chunk, src.f32_data[elem_off .. elem_off + elem_take]);
+                            } else {
+                                const bsrc = src.bf16_data.?[elem_off .. elem_off + elem_take];
+                                for (bsrc, dst_chunk) |bv, *fv| fv.* = bf16ToF32Local(bv);
+                            }
+                            if (src.lora_proj) |lp| {
+                                const ls = self.lora_state.?;
+                                lora.MetalLoRAState.foldProjRowsIntoSlice(dst_chunk, r_start, r_take, lp, @intCast(ls.lora_cfg.rank), ls.scale);
+                            }
+                            try writePositionalAndHash(file, io, &file_off, &hasher, std.mem.sliceAsBytes(dst_chunk));
+                            r_start += r_take;
+                        }
+                    }
+                }
+
+                // Pad payload to 64-byte alignment matching CheckpointWriter
+                const aligned_len = model.schema.alignUpU64(out_byte_sizes[i], model.schema.PAYLOAD_ALIGNMENT) catch return error.CheckpointIoFailed;
+                const pad_bytes: usize = @intCast(aligned_len - out_byte_sizes[i]);
+                if (pad_bytes > 0) {
+                    try writePositionalAndHash(file, io, &file_off, &hasher, zero_pad[0..pad_bytes]);
+                }
+                _ = exp;
+            }
+
+            var sha256: [32]u8 = undefined;
+            hasher.final(&sha256);
+            try writeBytesPositionalChunked(file, io, &file_off, &sha256);
+            std.debug.assert(file_off == total_size_u64);
+            file.sync(io) catch return error.CheckpointIoFailed;
+            file.close(io);
+
+            std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), out_path, io) catch return error.CheckpointIoFailed;
+            return .{
+                .byte_size = file_off,
+                .total_params = total_params,
+                .hint8_pc_tensors = hint8_pc_tensors,
+                .sha256 = sha256,
+            };
+        }
+    }
+
+    const StreamingTensorSource = struct {
+        f32_data: []const f32,
+        bf16_data: ?[]const u16 = null,
+        lora_proj: ?*const lora.LoRAProjViews = null,
+        rows: usize,
+        cols: usize,
+    };
+
+    fn appendStackSources(
+        list: *std.ArrayList(StreamingTensorSource),
+        allocator: std.mem.Allocator,
+        cfg: *const PhotonConfig,
+        d: usize,
+        stack_w: *const MetalStackViews,
+        stack_bf16_opt: ?*const MetalStackBf16Views,
+        stack_lora_opt: ?*const lora.LoRAStackViews,
+    ) Error!void {
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const gdn_conv = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const gdn_val = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const gdn_hv = cfg.linear_num_value_heads;
+        const gdn_dv = cfg.linear_value_head_dim;
+        const gdn_ck = cfg.linear_conv_kernel_dim;
+
+        for (stack_w.layers, 0..) |*lw, li| {
+            const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16_opt) |sb| &sb.layers[li] else null;
+            const ll_opt: ?*const lora.LoRALayerViews = if (stack_lora_opt) |sl| &sl.layers[li] else null;
+
+            try list.append(allocator, .{ .f32_data = lw.attn_norm.data, .rows = 1, .cols = d });
+            if (lw.layer_kind == .linear_attention) {
+                const gw = &lw.gdn.?;
+                const gb_opt: ?*const MetalGdnLayerBf16Views = if (lb_opt) |lb| &lb.gdn.? else null;
+                try list.append(allocator, .{ .f32_data = gw.in_proj_qkv.data, .bf16_data = if (gb_opt) |gb| gb.in_proj_qkv.data else null, .lora_proj = if (ll_opt) |ll| &ll.in_proj_qkv.? else null, .rows = gdn_conv, .cols = d });
+                try list.append(allocator, .{ .f32_data = gw.in_proj_z.data, .bf16_data = if (gb_opt) |gb| gb.in_proj_z.data else null, .lora_proj = if (ll_opt) |ll| &ll.in_proj_z.? else null, .rows = gdn_val, .cols = d });
+                try list.append(allocator, .{ .f32_data = gw.in_proj_b.data, .bf16_data = if (gb_opt) |gb| gb.in_proj_b.data else null, .rows = gdn_hv, .cols = d });
+                try list.append(allocator, .{ .f32_data = gw.in_proj_a.data, .bf16_data = if (gb_opt) |gb| gb.in_proj_a.data else null, .rows = gdn_hv, .cols = d });
+                try list.append(allocator, .{ .f32_data = gw.conv1d_weight.data, .rows = gdn_conv, .cols = gdn_ck });
+                try list.append(allocator, .{ .f32_data = gw.a_log.data, .rows = 1, .cols = gdn_hv });
+                try list.append(allocator, .{ .f32_data = gw.dt_bias.data, .rows = 1, .cols = gdn_hv });
+                try list.append(allocator, .{ .f32_data = gw.norm_weight.data, .rows = 1, .cols = gdn_dv });
+                try list.append(allocator, .{ .f32_data = gw.out_proj.data, .bf16_data = if (gb_opt) |gb| gb.out_proj.data else null, .lora_proj = if (ll_opt) |ll| &ll.out_proj.? else null, .rows = d, .cols = gdn_val });
+            } else {
+                try list.append(allocator, .{ .f32_data = lw.w_q.data, .bf16_data = if (lb_opt) |lb| lb.w_q.data else null, .lora_proj = if (ll_opt) |ll| &ll.w_q else null, .rows = q_proj_out, .cols = d });
+                try list.append(allocator, .{ .f32_data = lw.w_k.data, .bf16_data = if (lb_opt) |lb| lb.w_k.data else null, .lora_proj = if (ll_opt) |ll| &ll.w_k else null, .rows = kv_dim, .cols = d });
+                try list.append(allocator, .{ .f32_data = lw.w_v.data, .bf16_data = if (lb_opt) |lb| lb.w_v.data else null, .lora_proj = if (ll_opt) |ll| &ll.w_v else null, .rows = kv_dim, .cols = d });
+                try list.append(allocator, .{ .f32_data = lw.w_o.data, .bf16_data = if (lb_opt) |lb| lb.w_o.data else null, .lora_proj = if (ll_opt) |ll| &ll.w_o else null, .rows = d, .cols = q_dim });
+                if (lw.q_bias) |qb| try list.append(allocator, .{ .f32_data = qb.data, .rows = 1, .cols = q_proj_out });
+                if (lw.k_bias) |kb| try list.append(allocator, .{ .f32_data = kb.data, .rows = 1, .cols = kv_dim });
+                if (lw.v_bias) |vb| try list.append(allocator, .{ .f32_data = vb.data, .rows = 1, .cols = kv_dim });
+                if (lw.q_norm) |qn| try list.append(allocator, .{ .f32_data = qn.data, .rows = 1, .cols = cfg.head_dim });
+                if (lw.k_norm) |kn| try list.append(allocator, .{ .f32_data = kn.data, .rows = 1, .cols = cfg.head_dim });
+            }
+            try list.append(allocator, .{ .f32_data = lw.ffn_norm.data, .rows = 1, .cols = d });
+            try list.append(allocator, .{ .f32_data = lw.w_gate.data, .bf16_data = if (lb_opt) |lb| lb.w_gate.data else null, .lora_proj = if (ll_opt) |ll| &ll.w_gate else null, .rows = cfg.d_ff, .cols = d });
+            try list.append(allocator, .{ .f32_data = lw.w_up.data, .bf16_data = if (lb_opt) |lb| lb.w_up.data else null, .lora_proj = if (ll_opt) |ll| &ll.w_up else null, .rows = cfg.d_ff, .cols = d });
+            try list.append(allocator, .{ .f32_data = lw.w_down.data, .bf16_data = if (lb_opt) |lb| lb.w_down.data else null, .lora_proj = if (ll_opt) |ll| &ll.w_down else null, .rows = d, .cols = cfg.d_ff });
+        }
+        try list.append(allocator, .{ .f32_data = stack_w.final_norm.data, .rows = 1, .cols = d });
+    }
+
+    fn collectStreamingTensorSources(
+        self: *const MetalDistillEngine,
+        allocator: std.mem.Allocator,
+        manifest: *const model.ExpectedManifest,
+    ) Error![]StreamingTensorSource {
+        const cfg = &self.config;
+        const w = &self.params.w;
+        const wb_opt: ?*const MetalModelBf16Views = if (self.params.w_bf16) |*b| b else null;
+        const ls_opt = self.lora_state;
+
+        var list: std.ArrayList(StreamingTensorSource) = .empty;
+        errdefer list.deinit(allocator);
+        try list.ensureTotalCapacity(allocator, manifest.tensors.len);
+
+        const d_0_dec = cfg.d0Dec();
+        try list.append(allocator, .{ .f32_data = w.enc_embed.data, .rows = cfg.vocab_size, .cols = cfg.d_0_enc });
+        try list.append(allocator, .{
+            .f32_data = w.dec_embed.data,
+            .bf16_data = if (wb_opt) |wb| if (wb.dec_embed) |de| de.data else null else null,
+            .rows = cfg.vocab_size,
+            .cols = d_0_dec,
+        });
+        try list.append(allocator, .{
+            .f32_data = w.lm_head.data,
+            .bf16_data = if (wb_opt) |wb| wb.lm_head.data else null,
+            .rows = cfg.vocab_size,
+            .cols = d_0_dec,
+        });
+        if (w.start_latent) |sl| {
+            try list.append(allocator, .{ .f32_data = sl.data, .rows = 1, .cols = cfg.d_model });
+        }
+        try list.append(allocator, .{ .f32_data = w.indexer_w_q.data, .rows = @intCast(cfg.lightning_indexer_dim), .cols = cfg.d_model });
+        try list.append(allocator, .{ .f32_data = w.indexer_w_k.data, .rows = @intCast(cfg.lightning_indexer_dim), .cols = cfg.d_model });
+        try list.append(allocator, .{ .f32_data = w.indexer_w_head.data, .rows = 1, .cols = @intCast(cfg.lightning_indexer_heads) });
+
+        for (0..cfg.num_levels) |lvl| {
+            const lw = &w.levels[lvl];
+            const lb_opt: ?*const MetalLevelBf16Views = if (wb_opt) |wb| &wb.levels[lvl] else null;
+            const ll_opt: ?*const lora.LoRALevelViews = if (ls_opt) |ls| &ls.levels[lvl] else null;
+            const c_l = cfg.chunk_sizes[lvl];
+            const r_l = cfg.prefix_lens[lvl];
+            const d_in = cfg.chunkerInputDim(lvl);
+            const flat_in = c_l * d_in;
+            const d_dec = cfg.decoderDimAt(lvl);
+
+            switch (lw.chunker) {
+                .concat => {},
+                .rmsnorm_linear => |cw| {
+                    try list.append(allocator, .{ .f32_data = cw.norm_weight.data, .rows = 1, .cols = flat_in });
+                    try list.append(allocator, .{ .f32_data = cw.proj_weight.data, .bf16_data = if (lb_opt) |lb| if (lb.chunker_proj_weight) |cp| cp.data else null else null, .rows = cfg.d_model, .cols = flat_in });
+                    try list.append(allocator, .{ .f32_data = cw.proj_bias.data, .rows = 1, .cols = cfg.d_model });
+                },
+                .pos_linear => |cw| {
+                    try list.append(allocator, .{ .f32_data = cw.pos_emb.data, .rows = c_l, .cols = d_in });
+                    try list.append(allocator, .{ .f32_data = cw.proj_weight.data, .bf16_data = if (lb_opt) |lb| if (lb.chunker_proj_weight) |cp| cp.data else null else null, .rows = cfg.d_model, .cols = flat_in });
+                    try list.append(allocator, .{ .f32_data = cw.proj_bias.data, .rows = 1, .cols = cfg.d_model });
+                },
+                .linear => |cw| {
+                    try list.append(allocator, .{ .f32_data = cw.proj_weight.data, .bf16_data = if (lb_opt) |lb| if (lb.chunker_proj_weight) |cp| cp.data else null else null, .rows = cfg.d_model, .cols = flat_in });
+                    try list.append(allocator, .{ .f32_data = cw.proj_bias.data, .rows = 1, .cols = cfg.d_model });
+                },
+            }
+
+            try appendStackSources(
+                &list,
+                allocator,
+                cfg,
+                cfg.d_model,
+                &lw.encoder,
+                if (lb_opt) |lb| &lb.encoder else null,
+                if (ll_opt) |ll| &ll.encoder else null,
+            );
+
+            try list.append(allocator, .{
+                .f32_data = lw.converter.weight.data,
+                .bf16_data = if (lb_opt) |lb| lb.converter_weight.data else null,
+                .rows = r_l * d_dec,
+                .cols = cfg.d_model,
+            });
+            try list.append(allocator, .{ .f32_data = lw.converter.bias.data, .rows = 1, .cols = r_l * d_dec });
+
+            try appendStackSources(
+                &list,
+                allocator,
+                cfg,
+                d_dec,
+                &lw.decoder,
+                if (lb_opt) |lb| &lb.decoder else null,
+                if (ll_opt) |ll| &ll.decoder else null,
+            );
+        }
+
+        if (list.items.len != manifest.tensors.len) return error.CheckpointIoFailed;
+        for (list.items, manifest.tensors) |src, *exp| {
+            const expected_n = exp.shape.numel() catch return error.CheckpointIoFailed;
+            if (src.rows * src.cols != expected_n) return error.CheckpointIoFailed;
+            if (src.f32_data.len != expected_n and (src.bf16_data == null or src.bf16_data.?.len != expected_n)) {
+                return error.CheckpointIoFailed;
+            }
+        }
+        return list.toOwnedSlice(allocator);
+    }
 };
+
+// ---------------------------------------------------------------------------
+// Zero-Host-FP32 BF16 Streaming Init & Streaming LoRA-Fold HINT8-PC Export
+// ---------------------------------------------------------------------------
+
+pub const StreamingBackboneSpec = struct {
+    hf_dir: []const u8,
+    layer_prefix: []const u8 = "model.", // e.g. "model.language_model." or "model."
+    fold_plus_one_norms: bool = true,
+    enc_teacher_layers: [photon.MAX_LEVELS][]const usize = @splat(&.{}),
+    dec_teacher_layers: [photon.MAX_LEVELS][]const usize = @splat(&.{}),
+};
+
+pub const StreamingLevelAdapters = struct {
+    chunker_norm_weight: ?[]const f32 = null,
+    chunker_pos_emb: ?[]const f32 = null,
+    chunker_proj_weight: ?[]const f32 = null,
+    chunker_proj_bias: ?[]const f32 = null,
+    converter_weight: []const f32,
+    converter_bias: []const f32,
+    enc_final_norm: ?[]const f32 = null,
+    dec_final_norm: ?[]const f32 = null,
+};
+
+pub const StreamingAdapterWeights = struct {
+    enc_embed: []const f32,
+    start_latent: ?[]const f32 = null,
+    indexer_w_q: []const f32,
+    indexer_w_k: []const f32,
+    indexer_w_head: []const f32,
+    levels: []const StreamingLevelAdapters,
+};
+
+pub const StreamingExportSummary = struct {
+    byte_size: u64,
+    total_params: u64,
+    hint8_pc_tensors: usize,
+    sha256: [32]u8,
+};
+
+inline fn f32ToBf16Local(val: f32) u16 {
+    const bits: u32 = @bitCast(val);
+    if ((bits & 0x7FFFFFFF) > 0x7F800000) return @truncate((bits >> 16) | 0x0040);
+    const lsb: u32 = (bits >> 16) & 1;
+    const rounded = bits +% (0x7FFF + lsb);
+    return @truncate(rounded >> 16);
+}
+
+inline fn bf16ToF32Local(val: u16) f32 {
+    return @bitCast(@as(u32, val) << 16);
+}
+
+fn copyHostF32ToViews(src: []const f32, f32_dst: SharedView, bf16_dst_opt: ?SharedU16View) Error!void {
+    if (f32_dst.data.len == src.len) {
+        @memcpy(f32_dst.data, src);
+    }
+    if (bf16_dst_opt) |bd| {
+        if (bd.data.len != src.len) return error.ShapeMismatch;
+        for (src, bd.data) |v, *b| b.* = f32ToBf16Local(v);
+    } else if (f32_dst.data.len != src.len) {
+        return error.ShapeMismatch;
+    }
+}
+
+fn streamLoadHfTensor(
+    allocator: std.mem.Allocator,
+    stream: *const wsp.StreamingSafetensors,
+    name: []const u8,
+    f32_dst: SharedView,
+    bf16_dst_opt: ?SharedU16View,
+    expected_elems: usize,
+    fold_plus_one: bool,
+) Error!void {
+    const loc = stream.findTensor(name) orelse return error.TensorNotFound;
+    if (loc.num_elements != expected_elems) return error.ShapeMismatch;
+    if (expected_elems == 0) return;
+
+    const has_f32 = (f32_dst.data.len == expected_elems);
+    const has_bf16 = (bf16_dst_opt != null and bf16_dst_opt.?.data.len == expected_elems);
+    if (!has_f32 and !has_bf16) return error.ShapeMismatch;
+
+    if (has_f32) {
+        stream.readTensorAsF32(name, f32_dst.data) catch return error.CheckpointIoFailed;
+        if (fold_plus_one) {
+            for (f32_dst.data) |*v| v.* += 1.0;
+        }
+        if (has_bf16) {
+            const bd = bf16_dst_opt.?.data;
+            for (f32_dst.data, bd) |v, *b| b.* = f32ToBf16Local(v);
+        }
+        return;
+    }
+
+    // Zero-Host-FP32 fast path: frozen 2D weight lives ONLY in GPU bf16_arena!
+    const bd = bf16_dst_opt.?.data;
+    if (loc.dtype == .bf16 and !fold_plus_one) {
+        const file = stream.shard_files[loc.shard_idx];
+        const dst_bytes = std.mem.sliceAsBytes(bd);
+        const chunk_max: usize = 64 * 1024 * 1024;
+        var done: usize = 0;
+        while (done < dst_bytes.len) {
+            const take = @min(chunk_max, dst_bytes.len - done);
+            const n = try file.readPositionalAll(stream.io, dst_bytes[done .. done + take], loc.file_offset + @as(u64, @intCast(done)));
+            if (n != take) return error.CheckpointIoFailed;
+            done += take;
+        }
+        return;
+    }
+
+    // Streaming chunk conversion for F16/F32 safetensors or +1 norm folding (<= 8 MiB host scratch)
+    const chunk_elems: usize = 2 * 1024 * 1024;
+    const f32_chunk = try allocator.alloc(f32, @min(expected_elems, chunk_elems));
+    defer allocator.free(f32_chunk);
+    var done: usize = 0;
+    while (done < expected_elems) {
+        const take = @min(chunk_elems, expected_elems - done);
+        stream.readTensorSliceAsF32(name, done, f32_chunk[0..take]) catch return error.CheckpointIoFailed;
+        if (fold_plus_one) {
+            for (f32_chunk[0..take], bd[done .. done + take]) |v, *b| b.* = f32ToBf16Local(v + 1.0);
+        } else {
+            for (f32_chunk[0..take], bd[done .. done + take]) |v, *b| b.* = f32ToBf16Local(v);
+        }
+        done += take;
+    }
+}
+
+fn streamUploadStackFromHf(
+    allocator: std.mem.Allocator,
+    stream: *const wsp.StreamingSafetensors,
+    cfg: *const PhotonConfig,
+    prefix: []const u8,
+    fold_plus_one_norms: bool,
+    norm_key: []const u8,
+    teacher_layers: []const usize,
+    final_norm_override: ?[]const f32,
+    stack_w: *MetalStackViews,
+    stack_bf16_opt: ?*MetalStackBf16Views,
+) Error!void {
+    if (teacher_layers.len != stack_w.layers.len) return error.ShapeMismatch;
+    const d = stack_w.final_norm.data.len;
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const q_proj_out = cfg.qProjOutDim();
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    const gdn_conv = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+    const gdn_val = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+    const gdn_hv = cfg.linear_num_value_heads;
+    const gdn_dv = cfg.linear_value_head_dim;
+    const gdn_ck = cfg.linear_conv_kernel_dim;
+
+    var key_buf: [256]u8 = undefined;
+    for (stack_w.layers, 0..) |*lw, li| {
+        const tl = teacher_layers[li];
+        const lb_opt: ?*MetalLayerBf16Views = if (stack_bf16_opt) |sb| &sb.layers[li] else null;
+
+        try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.input_layernorm.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.attn_norm, null, d, fold_plus_one_norms);
+        try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.post_attention_layernorm.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.ffn_norm, null, d, fold_plus_one_norms);
+
+        try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.mlp.gate_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.w_gate, if (lb_opt) |lb| lb.w_gate else null, cfg.d_ff * d, false);
+        try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.mlp.up_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.w_up, if (lb_opt) |lb| lb.w_up else null, cfg.d_ff * d, false);
+        try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.mlp.down_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.w_down, if (lb_opt) |lb| lb.w_down else null, d * cfg.d_ff, false);
+
+        if (lw.layer_kind == .linear_attention) {
+            const gw = &lw.gdn.?;
+            const gb_opt: ?*MetalGdnLayerBf16Views = if (lb_opt) |lb| &lb.gdn.? else null;
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.in_proj_qkv.weight", .{ prefix, tl }) catch return error.TensorNotFound, gw.in_proj_qkv, if (gb_opt) |gb| gb.in_proj_qkv else null, gdn_conv * d, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.in_proj_z.weight", .{ prefix, tl }) catch return error.TensorNotFound, gw.in_proj_z, if (gb_opt) |gb| gb.in_proj_z else null, gdn_val * d, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.in_proj_b.weight", .{ prefix, tl }) catch return error.TensorNotFound, gw.in_proj_b, if (gb_opt) |gb| gb.in_proj_b else null, gdn_hv * d, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.in_proj_a.weight", .{ prefix, tl }) catch return error.TensorNotFound, gw.in_proj_a, if (gb_opt) |gb| gb.in_proj_a else null, gdn_hv * d, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.out_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, gw.out_proj, if (gb_opt) |gb| gb.out_proj else null, d * gdn_val, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.conv1d.weight", .{ prefix, tl }) catch return error.TensorNotFound, gw.conv1d_weight, null, gdn_conv * gdn_ck, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.A_log", .{ prefix, tl }) catch return error.TensorNotFound, gw.a_log, null, gdn_hv, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.dt_bias", .{ prefix, tl }) catch return error.TensorNotFound, gw.dt_bias, null, gdn_hv, false);
+            // CRITICAL: Qwen3.5/3.8 linear_attn.norm.weight uses standard RMSNorm (NO +1 fold!).
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.linear_attn.norm.weight", .{ prefix, tl }) catch return error.TensorNotFound, gw.norm_weight, null, gdn_dv, false);
+        } else {
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.q_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.w_q, if (lb_opt) |lb| lb.w_q else null, q_proj_out * d, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.k_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.w_k, if (lb_opt) |lb| lb.w_k else null, kv_dim * d, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.v_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.w_v, if (lb_opt) |lb| lb.w_v else null, kv_dim * d, false);
+            try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.o_proj.weight", .{ prefix, tl }) catch return error.TensorNotFound, lw.w_o, if (lb_opt) |lb| lb.w_o else null, d * q_dim, false);
+            if (lw.q_bias) |qb| {
+                const k = std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.q_proj.bias", .{ prefix, tl }) catch return error.TensorNotFound;
+                if (stream.findTensor(k) != null) try streamLoadHfTensor(allocator, stream, k, qb, null, q_proj_out, false) else @memset(qb.data, 0.0);
+            }
+            if (lw.k_bias) |kb| {
+                const k = std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.k_proj.bias", .{ prefix, tl }) catch return error.TensorNotFound;
+                if (stream.findTensor(k) != null) try streamLoadHfTensor(allocator, stream, k, kb, null, kv_dim, false) else @memset(kb.data, 0.0);
+            }
+            if (lw.v_bias) |vb| {
+                const k = std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.v_proj.bias", .{ prefix, tl }) catch return error.TensorNotFound;
+                if (stream.findTensor(k) != null) try streamLoadHfTensor(allocator, stream, k, vb, null, kv_dim, false) else @memset(vb.data, 0.0);
+            }
+            if (lw.q_norm) |qn| {
+                try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.q_norm.weight", .{ prefix, tl }) catch return error.TensorNotFound, qn, null, cfg.head_dim, fold_plus_one_norms);
+            }
+            if (lw.k_norm) |kn| {
+                try streamLoadHfTensor(allocator, stream, std.fmt.bufPrint(&key_buf, "{s}layers.{d}.self_attn.k_norm.weight", .{ prefix, tl }) catch return error.TensorNotFound, kn, null, cfg.head_dim, fold_plus_one_norms);
+            }
+        }
+    }
+
+    if (final_norm_override) |fn_ovr| {
+        if (fn_ovr.len != d) return error.ShapeMismatch;
+        @memcpy(stack_w.final_norm.data, fn_ovr);
+    } else {
+        try streamLoadHfTensor(allocator, stream, norm_key, stack_w.final_norm, null, d, fold_plus_one_norms);
+    }
+}
+
+fn writePositionalAndHash(
+    file: std.Io.File,
+    io: std.Io,
+    offset: *u64,
+    hasher: *std.crypto.hash.sha2.Sha256,
+    bytes: []const u8,
+) Error!void {
+    if (bytes.len == 0) return;
+    hasher.update(bytes);
+    try writeBytesPositionalChunked(file, io, offset, bytes);
+}
 
 // ---------------------------------------------------------------------------
 // Resumable Training State Sidecar (`RFTS` v1) & Atomic Checkpointing
@@ -9917,6 +12095,28 @@ fn computeTrainingLayoutHash(
         };
         for (lvals) |v| {
             std.mem.writeInt(u64, &buf8, v, .little);
+            hasher.update(&buf8);
+        }
+    }
+    if (cfg.isHeterogeneous()) {
+        const hetero_vals = [_]u64{
+            if (cfg.has_attn_output_gate) 1 else 0,
+            @as(u32, @bitCast(cfg.partial_rotary_factor)),
+            if (cfg.has_gdn_layers) 1 else 0,
+            @intCast(cfg.linear_num_key_heads),
+            @intCast(cfg.linear_num_value_heads),
+            @intCast(cfg.linear_key_head_dim),
+            @intCast(cfg.linear_value_head_dim),
+            @intCast(cfg.linear_conv_kernel_dim),
+        };
+        for (hetero_vals) |v| {
+            std.mem.writeInt(u64, &buf8, v, .little);
+            hasher.update(&buf8);
+        }
+        for (0..cfg.num_levels) |lvl| {
+            std.mem.writeInt(u64, &buf8, cfg.enc_gdn_mask[lvl], .little);
+            hasher.update(&buf8);
+            std.mem.writeInt(u64, &buf8, cfg.dec_gdn_mask[lvl], .little);
             hasher.update(&buf8);
         }
     }
