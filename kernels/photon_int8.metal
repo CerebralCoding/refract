@@ -4361,7 +4361,7 @@ static inline float dot_f32x8_u2(thread const float (&x)[8], uint2 w8) {
     return dot(float4(x[0], x[1], x[2], x[3]), w0) + dot(float4(x[4], x[5], x[6], x[7]), w1);
 }
 
-template <typename ActT>
+template <typename ActT, bool PER_CHANNEL = false>
 static inline void dot_hint8_inline_2rows(
     device const ActT* x_row,
     device const char* w_row0,
@@ -4392,10 +4392,56 @@ static inline void dot_hint8_inline_2rows(
         fwht256_in_register(v, simd_lane);
 
         const uint w_idx = (g << 5) + simd_lane; // 32 lanes x 8 bytes = 256 bytes coalesced!
-        const size_t s_off = (size_t)g * (size_t)n_dim;
-        acc0 = fma(dot_f32x8_u2(v, w0_u2[w_idx]), w_scales[s_off + n0], acc0);
-        if (has_n1) {
-            acc1 = fma(dot_f32x8_u2(v, w1_u2[w_idx]), w_scales[s_off + n1], acc1);
+        if (PER_CHANNEL) {
+            acc0 += dot_f32x8_u2(v, w0_u2[w_idx]);
+            if (has_n1) {
+                acc1 += dot_f32x8_u2(v, w1_u2[w_idx]);
+            }
+        } else {
+            const size_t s_off = (size_t)g * (size_t)n_dim;
+            acc0 = fma(dot_f32x8_u2(v, w0_u2[w_idx]), w_scales[s_off + n0], acc0);
+            if (has_n1) {
+                acc1 = fma(dot_f32x8_u2(v, w1_u2[w_idx]), w_scales[s_off + n1], acc1);
+            }
+        }
+    }
+}
+
+kernel void gemv_hint8_pc_inline_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearW8A8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m = tg_id.y;
+    if (n0 >= params.n || m >= params.m) return;
+
+    const bool has_n1 = (n1 < params.n);
+    device const float* x_row = x + (size_t)m * (size_t)params.k;
+    device const char* w_row0 = w_i8 + (size_t)n0 * (size_t)params.k;
+    device const char* w_row1 = has_n1 ? (w_i8 + (size_t)n1 * (size_t)params.k) : w_row0;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    dot_hint8_inline_2rows<float, true>(x_row, w_row0, w_row1, w_scales, params.n, n0, n1, has_n1, params.num_blocks, params.seed, simd_lane, acc0, acc1);
+
+    float total0 = simd_reduce_sum_xor(acc0) * w_scales[n0];
+    if (simd_lane == 0u) {
+        if (params.has_bias != 0u) total0 += bias[n0];
+        out[(size_t)m * (size_t)params.n + (size_t)n0] = total0;
+    }
+    if (has_n1) {
+        float total1 = simd_reduce_sum_xor(acc1) * w_scales[n1];
+        if (simd_lane == 0u) {
+            if (params.has_bias != 0u) total1 += bias[n1];
+            out[(size_t)m * (size_t)params.n + (size_t)n1] = total1;
         }
     }
 }
@@ -6215,7 +6261,7 @@ kernel void matmul_i8_w8a8_nax_b256_narrow_add_residual_f32(
 // Inline-FWHT Native W8A8 NAX GEMM (zero external scratch buffer!):
 // Cooperatively rotates & quantizes each [16, 256] activation tile (from FP32 or FP16) into
 // 4 KB of threadgroup memory, then executes native int8xint8->int32 NAX matmul2d against HINT8 weights.
-template <typename ActT>
+template <typename ActT, bool PER_CHANNEL = false>
 static inline void matmul_i8_hint8_inline_impl(
     device const ActT* x,
     device const int8_t* w_i8,
@@ -6275,8 +6321,11 @@ static inline void matmul_i8_hint8_inline_impl(
         const uint16_t cap = cT.get_capacity();
         const uint16_t fast_cap = min(cap, MAX_COOP_CAP);
 
+        if (PER_CHANNEL && tid < static_cast<uint>(TILE_N)) {
+            ws_tg[tid] = w_scales[(size_t)(block_n + static_cast<int>(tid))];
+        }
         for (uint g = 0u; g < params.num_blocks; ++g) {
-            if (tid < static_cast<uint>(TILE_N)) {
+            if (!PER_CHANNEL && tid < static_cast<uint>(TILE_N)) {
                 ws_tg[tid] = w_scales[(size_t)g * (size_t)params.n + (size_t)(block_n + static_cast<int>(tid))];
             }
             // 4 SGs each rotate & quantize 4 rows of the 16-row tile
@@ -6323,7 +6372,11 @@ static inline void matmul_i8_hint8_inline_impl(
                     auto idx = cT.get_multidimensional_index(i);
                     const uint gm = static_cast<uint>(block_m + idx[1]);
                     if (gm < params.m) {
-                        acc[i] = fma(float(cT[i]), xs_tg[idx[1]] * ws_tg[idx[0]], acc[i]);
+                        if (PER_CHANNEL) {
+                            acc[i] = fma(float(cT[i]), xs_tg[idx[1]], acc[i]);
+                        } else {
+                            acc[i] = fma(float(cT[i]), xs_tg[idx[1]] * ws_tg[idx[0]], acc[i]);
+                        }
                     }
                 }
             }
@@ -6337,7 +6390,7 @@ static inline void matmul_i8_hint8_inline_impl(
                 const uint gn = static_cast<uint>(block_n + idx[0]);
                 const uint gm = static_cast<uint>(block_m + idx[1]);
                 if (gm < params.m) {
-                    float val = acc[i];
+                    float val = PER_CHANNEL ? (acc[i] * ws_tg[idx[0]]) : acc[i];
                     if (params.has_bias != 0u) val += bias[gn];
                     out[(size_t)gm * (size_t)params.n + (size_t)gn] = val;
                 }
@@ -6353,8 +6406,12 @@ static inline void matmul_i8_hint8_inline_impl(
         const uint16_t cap = cT.get_capacity();
         const uint16_t fast_cap = min(cap, MAX_COOP_CAP);
 
+        if (PER_CHANNEL && tid < static_cast<uint>(TILE_N)) {
+            const uint gn = static_cast<uint>(block_n) + tid;
+            ws_tg[tid] = (gn < params.n) ? w_scales[(size_t)gn] : 0.0f;
+        }
         for (uint g = 0u; g < params.num_blocks; ++g) {
-            if (tid < static_cast<uint>(TILE_N)) {
+            if (!PER_CHANNEL && tid < static_cast<uint>(TILE_N)) {
                 const uint gn = static_cast<uint>(block_n) + tid;
                 ws_tg[tid] = (gn < params.n) ? w_scales[(size_t)g * (size_t)params.n + (size_t)gn] : 0.0f;
             }
@@ -6406,7 +6463,11 @@ static inline void matmul_i8_hint8_inline_impl(
                     const uint gn = static_cast<uint>(block_n + idx[0]);
                     const uint gm = static_cast<uint>(block_m + idx[1]);
                     if (gn < params.n && gm < params.m) {
-                        acc[i] = fma(float(cT[i]), xs_tg[idx[1]] * ws_tg[idx[0]], acc[i]);
+                        if (PER_CHANNEL) {
+                            acc[i] = fma(float(cT[i]), xs_tg[idx[1]], acc[i]);
+                        } else {
+                            acc[i] = fma(float(cT[i]), xs_tg[idx[1]] * ws_tg[idx[0]], acc[i]);
+                        }
                     }
                 }
             }
@@ -6420,7 +6481,7 @@ static inline void matmul_i8_hint8_inline_impl(
                 const uint gn = static_cast<uint>(block_n + idx[0]);
                 const uint gm = static_cast<uint>(block_m + idx[1]);
                 if (gn < params.n && gm < params.m) {
-                    float val = acc[i];
+                    float val = PER_CHANNEL ? (acc[i] * ws_tg[idx[0]]) : acc[i];
                     if (params.has_bias != 0u) val += bias[gn];
                     out[(size_t)gm * (size_t)params.n + (size_t)gn] = val;
                 }
@@ -6444,7 +6505,7 @@ kernel void matmul_i8_hint8_inline_f32(
     threadgroup int8_t tx_i8[16 * 256];
     threadgroup float xs_tg[16];
     threadgroup float ws_tg[64];
-    matmul_i8_hint8_inline_impl<float>(x, w_i8, w_scales, bias, out, params, tx_i8, xs_tg, ws_tg, tg_id, tid, simd_lane, simd_id);
+    matmul_i8_hint8_inline_impl<float, false>(x, w_i8, w_scales, bias, out, params, tx_i8, xs_tg, ws_tg, tg_id, tid, simd_lane, simd_id);
 }
 
 kernel void matmul_i8_hint8_inline_f16in_f32(
@@ -6462,7 +6523,43 @@ kernel void matmul_i8_hint8_inline_f16in_f32(
     threadgroup int8_t tx_i8[16 * 256];
     threadgroup float xs_tg[16];
     threadgroup float ws_tg[64];
-    matmul_i8_hint8_inline_impl<half>(x, w_i8, w_scales, bias, out, params, tx_i8, xs_tg, ws_tg, tg_id, tid, simd_lane, simd_id);
+    matmul_i8_hint8_inline_impl<half, false>(x, w_i8, w_scales, bias, out, params, tx_i8, xs_tg, ws_tg, tg_id, tid, simd_lane, simd_id);
+}
+
+kernel void matmul_i8_hint8_pc_inline_f32(
+    device const float* x [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearW8A8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup int8_t tx_i8[16 * 256];
+    threadgroup float xs_tg[16];
+    threadgroup float ws_tg[64];
+    matmul_i8_hint8_inline_impl<float, true>(x, w_i8, w_scales, bias, out, params, tx_i8, xs_tg, ws_tg, tg_id, tid, simd_lane, simd_id);
+}
+
+kernel void matmul_i8_hint8_pc_inline_f16in_f32(
+    device const half* x [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearW8A8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup int8_t tx_i8[16 * 256];
+    threadgroup float xs_tg[16];
+    threadgroup float ws_tg[64];
+    matmul_i8_hint8_inline_impl<half, true>(x, w_i8, w_scales, bias, out, params, tx_i8, xs_tg, ws_tg, tg_id, tid, simd_lane, simd_id);
 }
 
 // ---------------------------------------------------------------------------

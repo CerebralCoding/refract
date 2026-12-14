@@ -4,6 +4,7 @@ pub const buffer = @import("buffer.zig");
 pub const pipeline = @import("pipeline.zig");
 pub const profiler = @import("profiler.zig");
 pub const photon_kernels = @import("photon_kernels.zig");
+pub const gdn_kernels = @import("gdn_kernels.zig");
 pub const int8_kernels = @import("int8_kernels.zig");
 pub const train_kernels = @import("train_kernels.zig");
 pub const vision_kernels = @import("vision_kernels.zig");
@@ -33,6 +34,7 @@ pub const ProfileSummary = profiler.ProfileSummary;
 
 pub const BufferSlice = photon_kernels.BufferSlice;
 pub const PhotonKernelLib = photon_kernels.PhotonKernelLib;
+pub const GdnKernelLib = gdn_kernels.GdnKernelLib;
 pub const TrainKernelLib = train_kernels.TrainKernelLib;
 pub const VisionKernelLib = vision_kernels.VisionKernelLib;
 pub const VisionMetalError = vision_weights.VisionMetalError;
@@ -82,3 +84,5 @@ pub const probe_metallib_bytes: []const u8 = @embedFile("probe_metallib");
 pub const photon_ops_metallib_bytes: []const u8 = photon_kernels.photon_ops_metallib_bytes;
 /// Precompiled Metal library bytes for `kernels/vision_ops.metal`, built by `build.zig`.
 pub const vision_ops_metallib_bytes: []const u8 = vision_kernels.vision_ops_metallib_bytes;
+/// Precompiled Metal library bytes for `kernels/qwen38_gdn.metal`, built by `build.zig`.
+pub const qwen38_gdn_metallib_bytes: []const u8 = gdn_kernels.qwen38_gdn_metallib_bytes;
