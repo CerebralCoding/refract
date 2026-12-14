@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const refract = @import("refract");
 
+const core = refract.core;
 const metal = refract.metal;
 const model = refract.model;
 const photon = refract.photon;
@@ -2948,20 +2949,311 @@ fn runWspPipeline(
                 @as(f64, @floatFromInt(adapter_rep.peak_gpu_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
             },
         );
-        // WAVE2B_SEAM: Coordinator wires Wave 2B streaming Stage B + export calls here using `adapter_rep`:
-        //   1. `lora.generateOfflineTopKCacheQwen38Streaming(...)` when `opts.offline_teacher_cache != null`
-        //   2. `MetalDistillEngine.uploadStreamingFromSafetensors(..., &adapter_rep)` + frozen-backbone Stage B polish
-        //   3. `exportHint8PcStreaming(...)` when `!opts.no_export` (honoring `opts.export_hint8_pc` / `opts.export_hint8`)
-        try out.print(
-            "[3/4] Streaming Stage B / HINT8-PC export seam ready (export_hint8={} export_hint8_pc={} offline_cache={s})\n",
-            .{
-                opts.export_hint8,
-                opts.export_hint8_pc,
-                opts.offline_teacher_cache orelse "none",
-            },
+        // Build StreamingAdapterWeights slices borrowing from `adapter_rep` before freeing it after upload.
+        const level_adapters = try gpa.alloc(metal_distill.StreamingLevelAdapters, adapter_rep.levels.len);
+        defer gpa.free(level_adapters);
+        for (adapter_rep.levels, 0..) |*lv, li| {
+            var ch_norm: ?[]const f32 = null;
+            var ch_pos: ?[]const f32 = null;
+            var ch_proj: ?[]const f32 = null;
+            var ch_bias: ?[]const f32 = null;
+            switch (lv.chunker) {
+                .concat => {},
+                .rmsnorm_linear => |*c| {
+                    ch_norm = try c.norm_weight.asSliceConst(f32);
+                    ch_proj = try c.proj_weight.asSliceConst(f32);
+                    ch_bias = try c.proj_bias.asSliceConst(f32);
+                },
+                .pos_linear => |*c| {
+                    ch_pos = try c.pos_emb.asSliceConst(f32);
+                    ch_proj = try c.proj_weight.asSliceConst(f32);
+                    ch_bias = try c.proj_bias.asSliceConst(f32);
+                },
+                .linear => |*c| {
+                    ch_proj = try c.proj_weight.asSliceConst(f32);
+                    ch_bias = try c.proj_bias.asSliceConst(f32);
+                },
+            }
+            level_adapters[li] = .{
+                .chunker_norm_weight = ch_norm,
+                .chunker_pos_emb = ch_pos,
+                .chunker_proj_weight = ch_proj,
+                .chunker_proj_bias = ch_bias,
+                .converter_weight = try lv.converter.weight.asSliceConst(f32),
+                .converter_bias = try lv.converter.bias.asSliceConst(f32),
+                .enc_final_norm = try lv.enc_final_norm.asSliceConst(f32),
+                .dec_final_norm = try lv.dec_final_norm.asSliceConst(f32),
+            };
+        }
+        const stream_adapters = metal_distill.StreamingAdapterWeights{
+            .enc_embed = try adapter_rep.enc_embed.asSliceConst(f32),
+            .start_latent = if (adapter_rep.start_latent) |*sl| try sl.asSliceConst(f32) else null,
+            .indexer_w_q = try adapter_rep.indexer_w_q.asSliceConst(f32),
+            .indexer_w_k = try adapter_rep.indexer_w_k.asSliceConst(f32),
+            .indexer_w_head = try adapter_rep.indexer_w_head.asSliceConst(f32),
+            .levels = level_adapters,
+        };
+        var enc_teacher_layers: [photon.MAX_LEVELS][]const usize = @splat(&.{});
+        var dec_teacher_layers: [photon.MAX_LEVELS][]const usize = @splat(&.{});
+        enc_teacher_layers[0] = adapter_rep.mapping.enc1Slice();
+        dec_teacher_layers[0] = adapter_rep.mapping.dec1Slice();
+        if (adapter_rep.target_cfg.num_levels >= 2) {
+            enc_teacher_layers[1] = adapter_rep.mapping.enc2Slice();
+            dec_teacher_layers[1] = adapter_rep.mapping.dec2Slice();
+        }
+        const backbone_spec = metal_distill.StreamingBackboneSpec{
+            .hf_dir = opts.hf_dir,
+            .layer_prefix = adapter_rep.layer_prefix,
+            .fold_plus_one_norms = adapter_rep.fold_plus_one_norms,
+            .enc_teacher_layers = enc_teacher_layers,
+            .dec_teacher_layers = dec_teacher_layers,
+        };
+
+        // Generate/open offline top-K teacher cache BEFORE allocating the 27B student GPU engine
+        // so the teacher (< 4 GiB) is completely freed before the 50 GiB student BF16 arena!
+        const stage_b_steps: usize = if (opts.eval_only)
+            0
+        else if (opts.steps_override) |n|
+            n
+        else if (opts.phase1_steps_explicit)
+            opts.phase1_steps
+        else
+            opts.phase2_steps;
+
+        var offline_reader_opt: ?lora.OfflineTopKCacheReader = null;
+        defer if (offline_reader_opt) |*r| r.deinit();
+
+        const cache_wins: []const []const u32 = if (opts.offline_cache_windows > 0 and opts.offline_cache_windows < train_windows.len)
+            train_windows[0..opts.offline_cache_windows]
+        else
+            train_windows;
+
+        if (!opts.eval_only and stage_b_steps > 0) {
+            if (opts.offline_teacher_cache) |cache_path| {
+                offline_reader_opt = lora.OfflineTopKCacheReader.open(
+                    gpa,
+                    io,
+                    cache_path,
+                    adapter_rep.target_cfg.vocab_size,
+                    opts.seq_len,
+                    opts.kl_topk,
+                ) catch |err| blk_gen: {
+                    try out.print("[3/4] Generating Qwen3.8/streaming offline top-K cache ({s}) due to {s}...\n", .{ cache_path, @errorName(err) });
+                    try out.flush();
+                    if (t_cfg.is_qwen38_hybrid or t_cfg.hasGdnLayers()) {
+                        try lora.generateOfflineTopKCacheQwen38Streaming(
+                            gpa,
+                            io,
+                            &device,
+                            &train_kernels,
+                            &photon_kernels,
+                            if (gdn_kernels_opt) |*g| g else null,
+                            opts.hf_dir,
+                            cache_wins,
+                            opts.kl_topk,
+                            opts.distill_temp,
+                            effective_precision,
+                            cache_path,
+                            out,
+                        );
+                    } else {
+                        try lora.generateOfflineTopKCacheStreaming(
+                            gpa,
+                            io,
+                            &device,
+                            &train_kernels,
+                            &photon_kernels,
+                            opts.hf_dir,
+                            cache_wins,
+                            opts.kl_topk,
+                            opts.distill_temp,
+                            effective_precision,
+                            cache_path,
+                            out,
+                        );
+                    }
+                    break :blk_gen try lora.OfflineTopKCacheReader.open(
+                        gpa,
+                        io,
+                        cache_path,
+                        adapter_rep.target_cfg.vocab_size,
+                        opts.seq_len,
+                        opts.kl_topk,
+                    );
+                };
+            }
+        }
+
+        // Release GdnKernelLib before allocating 27B training engine.
+        if (gdn_kernels_opt) |*g| {
+            g.deinit();
+            gdn_kernels_opt = null;
+        }
+
+        const train_mask = calibrate.TrainableMask.armBAdaptersOnly(&adapter_rep.target_cfg);
+        const target_cfg_copy = adapter_rep.target_cfg;
+        {
+        var engine = try metal_distill.MetalDistillEngine.initWithPrecisionAndMask(
+            gpa,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            target_cfg_copy,
+            effective_precision,
+            &train_mask,
         );
+        defer engine.deinit();
+
+        var lora_state_opt: ?lora.MetalLoRAState = if (opts.lora_rank > 0)
+            try lora.MetalLoRAState.init(gpa, &device, target_cfg_copy, .{
+                .rank = opts.lora_rank,
+                .alpha = opts.lora_alpha,
+                .lr_scale = opts.lora_lr_scale,
+                .seed = opts.seed + 777,
+            })
+        else
+            null;
+        defer if (lora_state_opt) |*ls| ls.deinit();
+        if (lora_state_opt) |*ls| engine.lora_state = ls;
+
+        try engine.uploadStreamingFromSafetensors(io, backbone_spec, stream_adapters);
+
+        if (val_windows.len > 0) {
+            const step0_eval = try engine.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, @min(val_windows.len, 2));
+            try out.print(
+                "[2/4] Step-0 Streaming Held-Out Eval ({s}): val_nll_{d}={d:.4} val_ppl_{d}={d:.3} val_lrec={d:.4} | acct_peak={d:.2} GiB\n",
+                .{
+                    effective_precision.name(),
+                    opts.eval_seq_len,
+                    step0_eval.token_nll,
+                    opts.eval_seq_len,
+                    step0_eval.perplexity,
+                    step0_eval.rec_loss,
+                    @as(f64, @floatFromInt(device.accounting.peak_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                },
+            );
+            try out.flush();
+        }
+
+        if (!opts.eval_only and stage_b_steps > 0) {
+            const distill_loss_cfg = calibrate.DistillLossConfig{
+                .lambda_ce = opts.lambda_ce,
+                .lambda_kl = if (offline_reader_opt != null) opts.lambda_kl else 0.0,
+                .temperature = opts.distill_temp,
+                .loss_cfg = .{
+                    .alpha = opts.alpha,
+                    .stop_grad_target = true,
+                    .rec_loss_mode = opts.rec_loss_mode,
+                    .rec_ema_decay = opts.rec_ema_decay,
+                },
+            };
+            const log_ev = if (opts.log_every > 0) opts.log_every else @max(stage_b_steps / 10, 1);
+            const eval_ev = if (opts.eval_every > 0) opts.eval_every else @max(stage_b_steps / 4, 1);
+            const use_streaming_ds_b = (wsp_train_ds != null and offline_reader_opt == null);
+
+            try out.print(
+                "[3/4] Streaming Stage B Polish ({s}, offline_cache={}, lora_r={d}, grad_accum={d}): steps={d} batch={d} seq={d} lr={d:.5} lambda_ce={d:.2} lambda_kl={d:.2}\n",
+                .{
+                    effective_precision.name(),
+                    offline_reader_opt != null,
+                    opts.lora_rank,
+                    opts.grad_accum_steps,
+                    stage_b_steps,
+                    opts.batch_size,
+                    opts.seq_len,
+                    opts.adapter_lr,
+                    distill_loss_cfg.lambda_ce,
+                    distill_loss_cfg.lambda_kl,
+                },
+            );
+            try out.flush();
+
+            const b_sum = try metal_distill.calibratePhotonMetalStreaming(
+                gpa,
+                &engine,
+                train_mask,
+                cache_wins,
+                val_windows,
+                .{
+                    .steps = stage_b_steps,
+                    .batch_size = opts.batch_size,
+                    .grad_accum_steps = opts.grad_accum_steps,
+                    .seed = opts.seed + 300,
+                    .adapter_lr = opts.adapter_lr,
+                    .min_lr = opts.adapter_lr * 0.05,
+                    .backbone_lr_scale = 0.0,
+                    .vocab_lr_scale = 0.0,
+                    .indexer_lr_scale = opts.indexer_lr_scale,
+                    .weight_decay = 0.01,
+                    .grad_clip_norm = 1.0,
+                    .warmup_steps = @max(stage_b_steps / 10, 1),
+                    .lr_total_steps = opts.lr_total_steps,
+                    .distill = distill_loss_cfg,
+                    .log_every = log_ev,
+                    .eval_every = eval_ev,
+                    .eval_batch_size = @min(@max(val_windows.len, 1), 2),
+                    .precision = effective_precision,
+                    .kl_mode = .topk64,
+                    .kl_topk = opts.kl_topk,
+                    .rec_scheduled_p = opts.rec_scheduled_p,
+                    .lora_cfg = .{
+                        .rank = opts.lora_rank,
+                        .alpha = opts.lora_alpha,
+                        .lr_scale = opts.lora_lr_scale,
+                        .seed = opts.seed + 777,
+                    },
+                    .offline_topk_cache = if (offline_reader_opt) |*r| r else null,
+                    .train_dataset = if (use_streaming_ds_b) &wsp_train_ds.? else null,
+                    .dataset_seq_len = opts.seq_len,
+                    .save_every = opts.save_every,
+                    .checkpoint_path = opts.checkpoint_path,
+                    .save_best_path = opts.save_best_path,
+                    .resume_state_path = opts.resume_state_path,
+                    .io = io,
+                    .provenance_seed = opts.seed + 401,
+                    .checkpoint_max_seq_len = max_seq_len_u32,
+                    .grad_checkpoint = opts.grad_checkpoint,
+                    .detach_recall_kv = opts.detach_recall_kv,
+                },
+                out,
+            );
+            const b_tps = if (b_sum.elapsed_ns > 0) @as(f64, @floatFromInt(b_sum.tokens_processed)) / formatSec(b_sum.elapsed_ns) else 0.0;
+            try out.print(
+                "[3/4] Streaming Stage B Done: tokens={d} val_nll_{d}={d:.4} val_ppl_{d}={d:.3} val_lrec={d:.4} ({d:.2}s, {d:.0} tok/s)\n",
+                .{ b_sum.tokens_processed, opts.eval_seq_len, b_sum.val_eval.token_nll, opts.eval_seq_len, b_sum.val_eval.perplexity, b_sum.val_eval.rec_loss, formatSec(b_sum.elapsed_ns), b_tps },
+            );
+            try out.flush();
+        }
+
+        if (!opts.no_export) {
+            const out_fname = opts.out_name orelse "photon-qwen38-hint8pc.rfrt";
+            const out_full_path = try std.fs.path.join(gpa, &.{ opts.out_dir, out_fname });
+            defer gpa.free(out_full_path);
+            const exp = try engine.exportHint8PcStreaming(
+                gpa,
+                io,
+                out_full_path,
+                opts.seed + 401,
+                max_seq_len_u32,
+                core.quant.HINT8_DEFAULT_SEED,
+            );
+            var hex: [64]u8 = undefined;
+            const digits = "0123456789abcdef";
+            for (exp.sha256, 0..) |b, bi| {
+                hex[bi * 2] = digits[b >> 4];
+                hex[bi * 2 + 1] = digits[b & 0x0f];
+            }
+            try out.print(
+                "[4/4] Exported Streaming RFRT v1 (hint8_pc): {s} ({d} bytes, {d} params, {d} hint8_pc tensors, sha256={s})\n",
+                .{ out_full_path, exp.byte_size, exp.total_params, exp.hint8_pc_tensors, hex[0..64] },
+            );
+            try out.flush();
+        }
+        }
+
         try out.print(
-            "WSP Streaming Adapters-Only Complete: total_wall={d:.2}s | peak_device_alloc={d:.2} GiB | live_buffers={d}\n",
+            "WSP Streaming Pipeline Complete: total_wall={d:.2}s | peak_device_alloc={d:.2} GiB | live_buffers={d}\n",
             .{
                 formatSec(nowNs() -| t_pipeline_start),
                 @as(f64, @floatFromInt(device.accounting.peak_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),

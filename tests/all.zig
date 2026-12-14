@@ -50,4 +50,7 @@ comptime {
     _ = @import("heterogeneous_photon_oracle_test.zig");
     _ = @import("gdn_train_kernels_test.zig");
     _ = @import("photon_hint8_pc_kernels_test.zig");
+    _ = @import("heterogeneous_photon_metal_test.zig");
+    _ = @import("heterogeneous_photon_distill_test.zig");
+    _ = @import("qwen38_photon_wsp_test.zig");
 }

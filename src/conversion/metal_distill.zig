@@ -12936,6 +12936,391 @@ pub fn calibratePhotonMetal(
     };
 }
 
+/// Zero-host-FP32 streaming Stage B calibration loop running directly on a pre-uploaded
+/// `MetalDistillEngine` (populated via `uploadStreamingFromSafetensors`).
+/// Never allocates a host FP32 `PhotonWeights`; periodic and best checkpoints stream
+/// LoRA-folded `HINT8-PC` `RFRT v1` weights alongside atomic `RFTS v1` training state.
+pub fn calibratePhotonMetalStreaming(
+    allocator: std.mem.Allocator,
+    engine: *MetalDistillEngine,
+    mask: TrainableMask,
+    train_windows: []const []const u32,
+    val_windows: []const []const u32,
+    cfg: MetalDistillConfig,
+    log_writer: ?*std.Io.Writer,
+) Error!calibrate.CalibrateSummary {
+    if (cfg.grad_accum_steps == 0) return error.InvalidGradAccumSteps;
+    if (cfg.train_dataset == null and train_windows.len == 0) return error.EmptyCorpus;
+    if ((cfg.checkpoint_path != null or cfg.save_best_path != null or cfg.resume_state_path != null) and cfg.io == null) {
+        return error.MissingIoForCheckpointing;
+    }
+
+    const seq_len: usize = if (cfg.train_dataset != null)
+        (if (cfg.dataset_seq_len >= 2) cfg.dataset_seq_len else if (train_windows.len > 0) train_windows[0].len else return error.InsufficientTokens)
+    else
+        train_windows[0].len;
+    const ds_stride: usize = if (cfg.dataset_stride > 0) cfg.dataset_stride else seq_len;
+    const ds_total_windows: u64 = if (cfg.train_dataset) |ds| blk_dw: {
+        const tw = ds.totalWindows(seq_len, ds_stride);
+        if (tw == 0) return error.EmptyCorpus;
+        break :blk_dw tw;
+    } else 0;
+
+    const total_params: u64 = (try photon.param_count.compute(&engine.config)).total;
+    const lora_trainable: u64 = if (engine.lora_state) |ls| ls.total_params else 0;
+
+    engine.params.zeroAllGrads();
+    const use_ema = cfg.distill.loss_cfg.rec_loss_mode == .jepa_smooth_l1 and
+        cfg.distill.loss_cfg.rec_ema_decay > 0.0 and
+        engine.config.num_levels >= 2;
+    if (use_ema) {
+        try engine.initEmaLowerEncoder();
+    }
+
+    const effective_total_steps: usize = @max(cfg.lr_total_steps, cfg.steps);
+    const adamw_cfg = training.AdamWConfig{
+        .lr = cfg.adapter_lr,
+        .min_lr = cfg.min_lr,
+        .beta1 = 0.9,
+        .beta2 = 0.95,
+        .eps = 1e-8,
+        .weight_decay = cfg.weight_decay,
+        .grad_clip_norm = cfg.grad_clip_norm,
+        .warmup_steps = @min(cfg.warmup_steps, @max(effective_total_steps / 5, 1)),
+        .total_steps = effective_total_steps,
+    };
+    var opt = try MetalDiffAdamW.init(
+        allocator,
+        engine.device,
+        engine.train_kernels,
+        engine.profiler,
+        &engine.params,
+        &mask,
+        cfg.backbone_lr_scale,
+        cfg.vocab_lr_scale,
+        cfg.indexer_lr_scale,
+        adamw_cfg,
+    );
+    defer opt.deinit();
+
+    var base_trainable: u64 = 0;
+    for (opt.entries) |e| base_trainable += @intCast(e.param.data.len);
+    const trainable_params = base_trainable + lora_trainable;
+
+    if (log_writer) |lw| {
+        const ms = engine.paramMemoryStats();
+        lw.print("  [Streaming 27B] GPU param/grad/bf16={d:.2} GiB (bf16={d:.2} GiB, param={d:.2} GiB, grad={d:.2} GiB, adamw={d:.2} GiB)\n", .{
+            @as(f64, @floatFromInt(ms.totalBytes())) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(ms.bf16_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(ms.param_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(ms.grad_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(opt.m_arena.capacity + opt.v_arena.capacity)) / (1024.0 * 1024.0 * 1024.0),
+        }) catch {};
+        if (engine.lora_state) |ls| {
+            lw.print("  [Streaming 27B] Frozen-Backbone LoRA (r={d}, alpha={d:.1}, scale={d:.3}): +{d} params ({d:.2} GiB GPU W+G+AdamW)\n", .{
+                cfg.lora_cfg.rank,
+                cfg.lora_cfg.alpha,
+                ls.scale,
+                ls.total_params,
+                @as(f64, @floatFromInt(ls.totalGpuBytes())) / (1024.0 * 1024.0 * 1024.0),
+            }) catch {};
+        }
+        lw.flush() catch {};
+    }
+
+    var rng = DeterministicRng.init(cfg.seed);
+    var tokens_processed: u64 = 0;
+    var dataset_cursor: u64 = 0;
+    var best_val_nll: f64 = std.math.inf(f64);
+
+    if (cfg.resume_state_path) |sp| {
+        const loaded_state = try loadTrainingStateFile(
+            cfg.io.?,
+            sp,
+            &engine.config,
+            &opt,
+            if (engine.ema_lower != null) &engine.ema_lower.? else null,
+            engine.lora_state,
+            engine.device,
+            engine.train_kernels,
+            engine.profiler,
+        );
+        opt.step_count = loaded_state.step_count;
+        if (cfg.lr_total_steps == 0 and loaded_state.total_steps >= cfg.steps) {
+            opt.config.total_steps = loaded_state.total_steps;
+            opt.config.warmup_steps = @min(cfg.warmup_steps, @max(loaded_state.total_steps / 5, 1));
+        }
+        tokens_processed = loaded_state.tokens_processed;
+        rng.state = loaded_state.rng_state;
+        dataset_cursor = loaded_state.dataset_cursor;
+        best_val_nll = loaded_state.best_val_nll;
+    }
+
+    const batch_windows = try allocator.alloc([]const u32, cfg.batch_size);
+    defer allocator.free(batch_windows);
+    const batch_indices = try allocator.alloc(usize, cfg.batch_size);
+    defer allocator.free(batch_indices);
+
+    const top_k: usize = if (cfg.offline_topk_cache) |oc| @intCast(oc.header.top_k) else 0;
+    const use_host_topk_buf = (cfg.offline_topk_cache != null and top_k > 0);
+    const batch_ids: []u32 = if (use_host_topk_buf)
+        try allocator.alloc(u32, cfg.batch_size * (seq_len - 1) * top_k)
+    else
+        &.{};
+    defer if (batch_ids.len > 0) allocator.free(batch_ids);
+    const batch_probs: []f32 = if (use_host_topk_buf)
+        try allocator.alloc(f32, cfg.batch_size * (seq_len - 1) * top_k)
+    else
+        &.{};
+    defer if (batch_probs.len > 0) allocator.free(batch_probs);
+
+    const inv_eff_batch: f32 = 1.0 / @as(f32, @floatFromInt(cfg.batch_size * cfg.grad_accum_steps));
+    const ckpt_state_path: ?[]u8 = if (cfg.checkpoint_path) |cp|
+        try std.fmt.allocPrint(allocator, "{s}.state", .{cp})
+    else
+        null;
+    defer if (ckpt_state_path) |p| allocator.free(p);
+    const best_state_path: ?[]u8 = if (cfg.save_best_path) |bp|
+        try std.fmt.allocPrint(allocator, "{s}.state", .{bp})
+    else
+        null;
+    defer if (best_state_path) |p| allocator.free(p);
+
+    const start_ns = nowNs();
+    const start_step: usize = opt.step_count;
+    const start_tokens: u64 = tokens_processed;
+    var steps_executed: usize = 0;
+    var initial_nll: f64 = 0.0;
+    var final_nll: f64 = 0.0;
+    var initial_kl: f64 = 0.0;
+    var final_kl: f64 = 0.0;
+    var initial_rec: f64 = 0.0;
+    var final_rec: f64 = 0.0;
+
+    var step_idx: usize = start_step;
+    while (step_idx < cfg.steps) : (step_idx += 1) {
+        var step_nll_sum: f64 = 0.0;
+        var step_kl_sum: f64 = 0.0;
+        var step_rec_sum: f64 = 0.0;
+
+        for (0..cfg.grad_accum_steps) |_| {
+            for (0..cfg.batch_size) |bi| {
+                if (cfg.train_dataset) |ds| {
+                    const wi_u64 = training.permutedWindowIndex(dataset_cursor, ds_total_windows, cfg.seed);
+                    dataset_cursor += 1;
+                    batch_indices[bi] = @intCast(wi_u64);
+                    batch_windows[bi] = ds.windowSlice(wi_u64, seq_len, ds_stride) catch return error.EmptyCorpus;
+                } else {
+                    const wi: usize = @intCast(rng.nextU64() % train_windows.len);
+                    batch_indices[bi] = wi;
+                    batch_windows[bi] = train_windows[wi];
+                }
+            }
+
+            const distill_src: DistillTargetSource = if (cfg.offline_topk_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
+                try cfg.offline_topk_cache.?.readWindowBatch(batch_indices, batch_ids, batch_probs);
+                break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
+            } else .none;
+
+            const use_sched = if (cfg.rec_scheduled_p > 0.0 and engine.config.num_levels >= 2) blk_s: {
+                const roll_u: f32 = @as(f32, @floatFromInt(rng.nextU64() >> 40)) / 16777216.0;
+                break :blk_s roll_u < cfg.rec_scheduled_p;
+            } else false;
+
+            const res = try engine.forwardBackwardBatchDistillEx(
+                batch_windows,
+                &mask,
+                distill_src,
+                cfg.distill,
+                inv_eff_batch,
+                true,
+                .{
+                    .use_scheduled_rollout = use_sched,
+                    .use_ema_target = use_ema,
+                    .grad_checkpoint = cfg.grad_checkpoint,
+                    .detach_recall_kv = cfg.detach_recall_kv,
+                },
+            );
+            tokens_processed += @intCast(res.valid_targets);
+            step_nll_sum += res.token_nll;
+            step_kl_sum += res.kl_loss;
+            step_rec_sum += res.rec_loss;
+        }
+
+        const opt_res = try opt.step(true);
+        if (engine.lora_state) |ls| {
+            const l_norm = @sqrt(ls.gradNormSq());
+            const l_clip: f32 = if (cfg.grad_clip_norm > 0.0 and l_norm > @as(f64, cfg.grad_clip_norm))
+                @floatCast(@as(f64, cfg.grad_clip_norm) / l_norm)
+            else
+                1.0;
+            const step_f: f64 = @floatFromInt(opt.step_count);
+            const inv_bc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, opt.config.beta1), step_f)));
+            const inv_bc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, opt.config.beta2), step_f)));
+            try ls.stepAdamW(engine.train_kernels, opt_res.lr, opt.config.beta1, opt.config.beta2, inv_bc1, inv_bc2, opt.config.eps, cfg.weight_decay, l_clip);
+        }
+        if (use_ema) {
+            try engine.updateEmaLowerEncoder(cfg.distill.loss_cfg.rec_ema_decay);
+        }
+
+        const inv_accum_f64: f64 = 1.0 / @as(f64, @floatFromInt(cfg.grad_accum_steps));
+        const step_nll = step_nll_sum * inv_accum_f64;
+        const step_kl = step_kl_sum * inv_accum_f64;
+        const step_rec = step_rec_sum * inv_accum_f64;
+
+        if (steps_executed == 0) {
+            initial_nll = step_nll;
+            initial_kl = step_kl;
+            initial_rec = step_rec;
+        }
+        final_nll = step_nll;
+        final_kl = step_kl;
+        final_rec = step_rec;
+        steps_executed += 1;
+
+        const do_log = cfg.log_every > 0 and ((step_idx + 1) % cfg.log_every == 0 or step_idx == start_step or step_idx + 1 == cfg.steps);
+        const do_val = cfg.eval_every > 0 and val_windows.len > 0 and ((step_idx + 1) % cfg.eval_every == 0) and (step_idx + 1 < cfg.steps);
+        const do_save = cfg.save_every > 0 and cfg.checkpoint_path != null and ((step_idx + 1) % cfg.save_every == 0) and (step_idx + 1 < cfg.steps);
+
+        if (do_val) {
+            const mid_val = try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size);
+            const is_new_best = mid_val.token_nll < best_val_nll;
+            if (is_new_best) {
+                best_val_nll = mid_val.token_nll;
+                if (cfg.save_best_path) |bp| {
+                    _ = try engine.exportHint8PcStreaming(allocator, cfg.io.?, bp, cfg.provenance_seed, cfg.checkpoint_max_seq_len, core.quant.HINT8_DEFAULT_SEED);
+                    try saveTrainingStateAtomic(
+                        allocator,
+                        cfg.io.?,
+                        best_state_path.?,
+                        &engine.config,
+                        &opt,
+                        if (engine.ema_lower != null) &engine.ema_lower.? else null,
+                        engine.lora_state,
+                        .{
+                            .step_count = opt.step_count,
+                            .total_steps = opt.config.total_steps,
+                            .tokens_processed = tokens_processed,
+                            .rng_state = rng.state,
+                            .dataset_cursor = dataset_cursor,
+                            .best_val_nll = best_val_nll,
+                        },
+                    );
+                }
+            }
+            if (log_writer) |lw| {
+                const elapsed_s = @as(f64, @floatFromInt(nowNs() -| start_ns)) * 1e-9;
+                const run_toks = tokens_processed -| start_tokens;
+                const tps = if (elapsed_s > 0.0) @as(f64, @floatFromInt(run_toks)) / elapsed_s else 0.0;
+                lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4}{s} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                    step_idx + 1,
+                    cfg.steps,
+                    tokens_processed,
+                    step_nll,
+                    step_kl,
+                    step_rec,
+                    mid_val.token_nll,
+                    mid_val.perplexity,
+                    mid_val.rec_loss,
+                    if (is_new_best and cfg.save_best_path != null) " [BEST]" else "",
+                    opt_res.lr,
+                    opt_res.grad_norm,
+                    elapsed_s,
+                    tps,
+                }) catch {};
+                lw.flush() catch {};
+            }
+        } else if (do_log) {
+            if (log_writer) |lw| {
+                const elapsed_s = @as(f64, @floatFromInt(nowNs() -| start_ns)) * 1e-9;
+                const run_toks = tokens_processed -| start_tokens;
+                const tps = if (elapsed_s > 0.0) @as(f64, @floatFromInt(run_toks)) / elapsed_s else 0.0;
+                lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                    step_idx + 1,
+                    cfg.steps,
+                    tokens_processed,
+                    step_nll,
+                    @exp(step_nll),
+                    step_kl,
+                    step_rec,
+                    opt_res.lr,
+                    opt_res.grad_norm,
+                    elapsed_s,
+                    tps,
+                }) catch {};
+                lw.flush() catch {};
+            }
+        }
+
+        if (do_save) {
+            _ = try engine.exportHint8PcStreaming(allocator, cfg.io.?, cfg.checkpoint_path.?, cfg.provenance_seed, cfg.checkpoint_max_seq_len, core.quant.HINT8_DEFAULT_SEED);
+            try saveTrainingStateAtomic(
+                allocator,
+                cfg.io.?,
+                ckpt_state_path.?,
+                &engine.config,
+                &opt,
+                if (engine.ema_lower != null) &engine.ema_lower.? else null,
+                engine.lora_state,
+                .{
+                    .step_count = opt.step_count,
+                    .total_steps = opt.config.total_steps,
+                    .tokens_processed = tokens_processed,
+                    .rng_state = rng.state,
+                    .dataset_cursor = dataset_cursor,
+                    .best_val_nll = best_val_nll,
+                },
+            );
+            if (log_writer) |lw| {
+                lw.print("  [checkpoint] saved streaming HINT8-PC {s} + .state at step {d}/{d}\n", .{ cfg.checkpoint_path.?, step_idx + 1, cfg.steps }) catch {};
+                lw.flush() catch {};
+            }
+        }
+    }
+
+    const elapsed_ns = nowNs() -| start_ns;
+    const val_eval: training.EvalMetrics = if (val_windows.len > 0)
+        try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size)
+    else
+        .{ .token_nll = final_nll, .perplexity = @exp(final_nll), .rec_loss = final_rec, .total_targets = 0 };
+
+    if (cfg.checkpoint_path) |cp| {
+        _ = try engine.exportHint8PcStreaming(allocator, cfg.io.?, cp, cfg.provenance_seed, cfg.checkpoint_max_seq_len, core.quant.HINT8_DEFAULT_SEED);
+        try saveTrainingStateAtomic(
+            allocator,
+            cfg.io.?,
+            ckpt_state_path.?,
+            &engine.config,
+            &opt,
+            if (engine.ema_lower != null) &engine.ema_lower.? else null,
+            engine.lora_state,
+            .{
+                .step_count = opt.step_count,
+                .total_steps = opt.config.total_steps,
+                .tokens_processed = tokens_processed,
+                .rng_state = rng.state,
+                .dataset_cursor = dataset_cursor,
+                .best_val_nll = @min(best_val_nll, val_eval.token_nll),
+            },
+        );
+    }
+
+    return .{
+        .steps_run = steps_executed,
+        .trainable_params = trainable_params,
+        .total_params = total_params,
+        .tokens_processed = tokens_processed,
+        .elapsed_ns = elapsed_ns,
+        .initial_step_nll = initial_nll,
+        .final_step_nll = final_nll,
+        .initial_step_kl = initial_kl,
+        .final_step_kl = final_kl,
+        .initial_step_rec = initial_rec,
+        .final_step_rec = final_rec,
+        .val_eval = val_eval,
+    };
+}
+
 /// Standalone single-step Metal GPU masked forward+backward entrypoint for strict CPU-vs-Metal gradient parity testing.
 /// Downloads ALL parameter gradients into `all_grads_out` (including frozen tensors so callers can assert exact `0.0`).
 pub fn photonForwardBackwardDistillMetal(
