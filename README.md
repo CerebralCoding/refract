@@ -9,11 +9,11 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 
 - **Canonical Pure 8-Bit `HINT8-PC` + Apple M5 NAX W8A8:** 256-point signed Walsh–Hadamard rotated per-channel `int8` weights with native `int8 × int8 → int32` Apple M5 (`MTLGPUFamilyApple10`) Neural Accelerator (NAX) execution, native Metal 4 command queues & residency sets, and `INT8` KV caches.
 - **`Qwen4-35B-A3B` MoE (`qwen4-moe`, native architecture — non-PHOTON):** 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention + 256-expert top-8 MoE + 4-stream Hyper-Connections + 1M context, 20 GiB CPU-mmap Engram N-gram tables (`0 B` GPU VRAM), embedded 27-layer Vision tower, embedded INT8 `DFlash-2` block-diffusion + SuffixDecoding cascade drafter, and continuous batched MoE decode.
-- **`Qwen3.8-27B` / `Qwen3.5` (`qwen38-hybrid-photon`, native GDN+Attention default with optional coarse PHOTON):** 48 Gated DeltaNet + 16 full-attention layers running lossless dense NAX attention up to 256K by default (`--recall-mode exact`), with optional `--recall-mode coarse` Hybrid PHOTON KV compression, embedded Vision tower (3D M-RoPE), and lossless speculative drafting (`MTP-1`, `SuffixDecoding`, `DFlash-2`, and `cascade`).
+- **`Qwen3.8-27B` / `Qwen3.5` (`qwen38-hybrid-photon`, native GDN+Attention default with optional coarse PHOTON):** 48 Gated DeltaNet + 16 full-attention layers running lossless dense NAX attention up to 256K by default (`--recall-mode exact`), with optional `--recall-mode coarse` Hybrid PHOTON KV compression, embedded Vision tower (3D M-RoPE), packed multi-slot prefill + continuous batched speculative decode (`B = 2..8`), and lossless speculative drafting (single-CB fused `MTP-1`, `SuffixDecoding`, batched `DFlash-2`, and `cascade`).
 - **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation (`refract-train`, `refract-convert`).
 
 > [!WARNING]
-> **Experimental / Pre-Release Software (`0.3.0-experimental`)**
+> **Experimental / Pre-Release Software (`0.4.0-experimental`)**
 >
 > Refract is an **experimental research inference engine** under active development and is **not production-ready**. CLI flags, HTTP/SSE serving endpoints, internal Zig/Metal APIs, and the `RFRT v1` binary checkpoint format may change without notice prior to `1.0`.
 >
@@ -60,19 +60,19 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `prefill_chunk = 
 
 ### 2. `Qwen3.8-27B` Pure 8-Bit Showdown (`llmprobe`, Apple M5 Max 128 GiB)
 
-Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, default `--recall-mode exact` lossless dense NAX attention, official [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) weights on both sides) comparing **Refract ([CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8): native `Qwen3.8-27B` in `HINT8-PC` + embedded Vision + `incoai/Qwen3.8-27B-DFlash2` block-16 + SuffixDecoding cascade, `28.88 GiB` GPU weights, zero-blit ping-pong GDN verify & 32-row GQA NAX SDPA)** against **`mlx-serve 26.12.3` ([ddalcu/Qwen3.8-27B-MLX-Serve-8bit](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit): 8-bit Affine-G64 + MTP + DFlash-2 + PLD, `kv8`)**:
+Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, default `--recall-mode exact` lossless dense NAX attention, official [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) weights on both sides) comparing **Refract ([CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8): native `Qwen3.8-27B` in `HINT8-PC` + embedded Vision + `incoai/Qwen3.8-27B-DFlash2` block-16 + SuffixDecoding cascade, `28.88 GiB` GPU weights, zero-blit ping-pong GDN verify, 32-row GQA NAX SDPA, packed multi-slot prefill, and batched continuous speculative decode)** against **`mlx-serve 26.12.3` ([ddalcu/Qwen3.8-27B-MLX-Serve-8bit](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit): 8-bit Affine-G64 + MTP + DFlash-2 + PLD, `kv8`)**:
 
 | Metric | Refract (`HINT8-PC` + `DFlash-2` cascade) | `mlx-serve 26.12.3` (`8-bit` + MTP/DFlash/PLD) | Delta |
 |---|---:|---:|---:|
-| Short-prompt decode (median) | **`203.9 tok/s`** (`230.2` max) | `88.8 tok/s` | **`2.30×` faster** |
-| Short-prompt TTFT (median) | **`138 ms`** | `198 ms` | **`1.43×` faster** |
-| Prefill (`10.4K` prompt, median) | **`1,486.9 tok/s`** | `1,205.5 tok/s` | **`+23.3%`** |
-| Unseen prefill (`6.9K` prompt, median) | **`1,591.5 tok/s`** | `1,219.0 tok/s` | **`+30.6%`** |
-| Speculative decode (predictable / novel) | **`249.2`** / `43.2 tok/s` (`5.77×`) | `186.7` / **`58.2 tok/s`** (`3.21×`) | **`+33.5%`** spec |
-| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`2 ms`** (`3,573×`) / **`198 ms`** (`36.5×`) | `101 ms` (`87.9×`) / `361 ms` (`24.8×`) | **`50.5×`** / **`1.82×`** |
-| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`170.7`** / **`170.2`** / **`160.5`** / **`167.8 tok/s`** | `54.1` / `95.6` / `75.4` / `87.4 tok/s` | **`1.78×–3.16×`** |
-| Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,918`** / **`1,657`** / **`1,566`** / **`1,314 tok/s`** | `1,060` / `1,255` / `1,181` / `1,138 tok/s` | **`1.15×–1.81×`** |
-| Context scaling `16K` decode | **`70.4 tok/s`** | `66.9 tok/s` | **`+5.2%`** |
+| Short-prompt decode (median) | **`233.6 tok/s`** (`235.3` max, `235.9` steady) | `88.8 tok/s` | **`2.63×` faster** |
+| Short-prompt TTFT (median) | **`160 ms`** | `198 ms` | **`1.24×` faster** |
+| Prefill (`10.4K` prompt, median) | **`1,420.8 tok/s`** | `1,205.5 tok/s` | **`+17.9%`** |
+| Unseen prefill (`6.9K` prompt, median) | **`1,526.7 tok/s`** | `1,219.0 tok/s` | **`+25.2%`** |
+| Speculative decode (predictable / novel) | **`234.5`** / `43.5 tok/s` (`5.39×`) | `186.7` / **`58.2 tok/s`** (`3.21×`) | **`+25.6%`** spec |
+| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`2 ms`** (`3,711×`) / **`214 ms`** (`35.1×`) | `101 ms` (`87.9×`) / `361 ms` (`24.8×`) | **`50.5×`** / **`1.69×`** |
+| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`150.7`** / **`201.8`** / **`225.7`** / **`260.1 tok/s`** (`0.3–1.3s` worst TTFT) | `54.1` / `95.6` / `75.4` / `87.4 tok/s` | **`2.11×–2.99×`** |
+| Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,555`** / **`1,594`** / **`1,502`** / **`1,251 tok/s`** | `1,060` / `1,255` / `1,181` / `1,138 tok/s` | **`1.10×–1.47×`** |
+| Context scaling `16K` decode | `58.7 tok/s` | **`66.9 tok/s`** | `-12.3%` |
 
 ## Install, Build & Standalone CLI
 
@@ -139,14 +139,14 @@ zig build test --summary all
 - `src/metal/` — Objective-C/C Metal 4 ABI bridge (`bridge.h`, `bridge.m` with native Metal 4 command queues, residency sets, and chunked `>4 GiB` blits) and kernel/runtime wrappers
 - `src/photon/` — Normative FP32 PHOTON config, parameter accounting, `f64`-accumulated reference ops, and forward/loss passes
 - `src/qwen4/` — `Qwen4-35B-A3B` MoE (`qwen4-moe`) CPU oracle, `HINT8-PC` GPU converter, `RFRT v1` I/O + CPU-mmap Engram tables, Vision + `DFlash-2` cascade, and continuous batched Metal 4 runtime
-- `src/qwen38/` — `Qwen3.8-27B` / `Qwen3.5` Gated DeltaNet + Hybrid PHOTON (`qwen38-hybrid-photon`) converter, Vision (3D M-RoPE), `DFlash-2` / `MTP` / `SuffixDecoding` drafters, and Metal 4 runtime
+- `src/qwen38/` — `Qwen3.8-27B` / `Qwen3.5` Gated DeltaNet + Hybrid PHOTON (`qwen38-hybrid-photon`) converter, Vision (3D M-RoPE), batched `DFlash-2` / single-CB fused `MTP-1` / `SuffixDecoding` drafters, packed multi-slot prefill, and continuous batched Metal 4 runtime
 - `src/model/` — Unified `RFRT v1` schema, validator, zero-copy reader/writer, `SafetensorsFile`, and `ByteTokenizer`/`BpeTokenizer`
 - `src/generation/`, `src/vision/`, `src/scheduler/` — CPU/Metal `HierGen`/`RecGen`, SigLIP ViT + Apple `ImageIO`, memory budgets, and `ConcurrentScheduler`
-- `src/training/`, `src/conversion/` — Pure-Zig autograd, Metal GPU trainer, Streaming WSP compiler, Offline-Teacher LoRA, and BF16-NAX distillation
-- `src/serve/` — OpenAI HTTP/1.1 + SSE server, pure-Zig HF Jinja2 template engine (`jinja.zig`), streaming `<think>`/tool-call parser, JSON Schema logit masking, LRU prefix cache, and `refract chat`
+- `src/training/`, `src/conversion/` — Pure-Zig autograd, Metal GPU trainer (`mmap` token shards, gradient accumulation, atomic `RFTS v1` crash-resume, `HINT8` export), Streaming WSP compiler, Offline-Teacher LoRA, and BF16-NAX distillation
+- `src/serve/` — OpenAI HTTP/1.1 + SSE server (`SO_NOSIGPIPE`, SIMD JSON escaping, continuous batching for `Qwen4` and `Qwen3.8`), pure-Zig HF Jinja2 template engine (`jinja.zig`), streaming `<think>`/tool-call parser, JSON Schema logit masking, LRU prefix cache, and `refract chat`
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
 - `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`, `qwen38_gdn.metal`, `qwen38_dflash2.metal`, `qwen4_moe.metal`)
-- `tests/` — 47 verification suites covering core ABI, PHOTON parity/long-context/vision/serving/scale-training, Jinja2/JSON Schema, NAX W8A8, pure 8-bit GPTQ, `Qwen3.8-27B` Hybrid PHOTON + `DFlash-2`, and `Qwen4-35B-A3B` MoE `HINT8-PC`
+- `tests/` — 48 verification suites covering core ABI, PHOTON parity/long-context/vision/serving/scale-training, Jinja2/JSON Schema, NAX W8A8, pure 8-bit GPTQ, `Qwen3.8-27B` Hybrid PHOTON + batched `DFlash-2`, and `Qwen4-35B-A3B` MoE `HINT8-PC`
 - `benchmarks/` — Serialized benchmark driver (`bench.zig`) and flat Vanilla comparison baseline (`vanilla_metal.zig`)
 - `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), and ADRs (`docs/adr/`)
 - `research/` — [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), and [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md)
