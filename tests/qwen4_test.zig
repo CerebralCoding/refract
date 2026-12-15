@@ -707,9 +707,9 @@ test "QWEN4-6: 1M context & 128K output limits + dynamic QSA KV/indexer growth p
         var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
         defer mw.deinit();
 
-        // Session A starts tiny (`initial_kv_cap = 32`) and grows 32 -> 64 -> 128 dynamically.
+        // Session A starts tiny (`initial_kv_cap = 32`) and grows 32 -> 64 -> 128 -> 256 dynamically.
         var grow_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
-            .max_seq = 128,
+            .max_seq = 256,
             .initial_kv_cap = 32,
             .max_prefill_chunk = 16,
             .max_verify_tokens = 4,
@@ -769,6 +769,17 @@ test "QWEN4-6: 1M context & 128K output limits + dynamic QSA KV/indexer growth p
         const rb = try ref_sess.decodeStep(55);
         try testing.expect(cosineSimilarity(gb, rb) >= 0.999999);
         try testing.expectEqual(argmaxF32(rb), argmaxF32(gb));
+
+        // Grow beyond 4 * initial_kv_cap (256 > 32 * 4), then reset() -> must shrink back to 32 and remain bit-exact!
+        try grow_sess.ensureQsaCapacity(160);
+        try testing.expectEqual(@as(usize, 256), grow_sess.kv_cap);
+        try grow_sess.reset();
+        try testing.expectEqual(@as(usize, 32), grow_sess.kv_cap);
+        try ref_sess.reset();
+        const gs_post = try grow_sess.prefill(&p0);
+        const rs_post = try ref_sess.prefill(&p0);
+        try testing.expect(cosineSimilarity(gs_post, rs_post) >= 0.999999);
+        try testing.expectEqual(argmaxF32(rs_post), argmaxF32(gs_post));
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
@@ -4376,6 +4387,8 @@ test "QWEN4-18: True continuous batched MoE decode (B=2,4,8 heterogeneous dense+
                     }
                 }
                 for (0..4) |bi| batch_sess.releaseBatchSlot(bi);
+                try testing.expect(batch_sess.batch_slots[0] != null);
+                for (1..4) |bi| try testing.expect(batch_sess.batch_slots[bi] == null);
             }
         }
     }
@@ -5422,6 +5435,7 @@ test "QWEN4-22: Single-dispatch batched QSA Prep + heterogeneous dense/sparse GQ
                     .idx_raw_k_addr = got_rk[bi].gpu_address,
                     .pos_offset = @intCast(slot_pos[bi]),
                     .max_seq = @intCast(slot_padded[bi]),
+                    .idx_raw_k_row = @intCast(slot_pos[bi]),
                 };
                 sdpa_descs[bi] = .{
                     .k_cache_addr = got_kc[bi].gpu_address,
@@ -6087,6 +6101,241 @@ test "QWEN4-23: MAX_BATCH_SLOTS=32 continuous batched decode (B=16,32, packed pr
                 try testing.expectEqualSlices(u32, step1_toks[0..batch_b], g1);
                 for (0..batch_b) |bi| batch_sess.releaseBatchSlot(bi);
             }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-24: QSA tail+scratch, tiled idx_scores (>256), non-aligned checkpoint & verify rollback, and GuestScope spillover (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.max_position_embeddings = 1024;
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x9424_CAFE);
+        defer host_w.deinit();
+
+        const tmp_path = "zig-out/test-qwen4-24-fixes.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer mw.deinit();
+
+        // 1. Tiled idx_scores_buf (>256 queries in one chunk) vs 16-token chunked reference (0-ULP parity!)
+        {
+            var tiled_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 512,
+                .initial_kv_cap = 512,
+                .max_prefill_chunk = 320,
+                .max_verify_tokens = 4,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer tiled_sess.deinit();
+            try testing.expectEqual(@as(usize, 256), tiled_sess.idx_scores_tile_rows);
+
+            var ref_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 512,
+                .initial_kv_cap = 512,
+                .max_prefill_chunk = 150,
+                .max_verify_tokens = 4,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer ref_sess.deinit();
+
+            var prompt: [280]u32 = undefined;
+            for (&prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 5) % 115);
+
+            const lg_tiled = try tiled_sess.prefill(&prompt);
+            const lg_ref = try ref_sess.prefill(&prompt);
+            try testing.expect(cosineSimilarity(lg_tiled, lg_ref) >= 0.9999);
+            try testing.expectEqual(argmaxF32(lg_ref), argmaxF32(lg_tiled));
+
+            // Batched prefill with total_m = 300 > 256 (exercises tiled batched scoring across 2 slots)
+            try tiled_sess.resetBatchSlot(0);
+            try tiled_sess.resetBatchSlot(1);
+            var p0: [150]u32 = undefined;
+            var p1: [150]u32 = undefined;
+            for (&p0, 0..) |*t, i| t.* = @intCast((i * 7 + 1) % 115);
+            for (&p1, 0..) |*t, i| t.* = @intCast((i * 11 + 9) % 115);
+            const b_slots = [_]usize{ 0, 1 };
+            const b_slices = [_][]const u32{ &p0, &p1 };
+            const b_flags = [_]bool{ true, true };
+            const packed_lg = try tiled_sess.prefillBatchSlots(&b_slots, &b_slices, &b_flags);
+
+            try ref_sess.reset();
+            const r0 = try allocator.dupe(f32, try ref_sess.prefill(&p0));
+            defer allocator.free(r0);
+            try ref_sess.reset();
+            const r1 = try allocator.dupe(f32, try ref_sess.prefill(&p1));
+            defer allocator.free(r1);
+            try testing.expect(cosineSimilarity(packed_lg[0..cfg.vocab_size], r0) >= 0.9999);
+            try testing.expect(cosineSimilarity(packed_lg[cfg.vocab_size .. 2 * cfg.vocab_size], r1) >= 0.9999);
+            try testing.expectEqual(argmaxF32(r0), argmaxF32(packed_lg[0..cfg.vocab_size]));
+            try testing.expectEqual(argmaxF32(r1), argmaxF32(packed_lg[cfg.vocab_size .. 2 * cfg.vocab_size]));
+            tiled_sess.releaseBatchSlot(0);
+            tiled_sess.releaseBatchSlot(1);
+        }
+
+        // 2. Non-block-aligned prefix checkpoint (pos=23, 23%4=3) + M=2 and M=4 verify rollback across block boundary
+        {
+            var sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 128,
+                .initial_kv_cap = 128,
+                .max_prefill_chunk = 32,
+                .max_verify_tokens = 4,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess.deinit();
+
+            var ref_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 128,
+                .initial_kv_cap = 128,
+                .max_prefill_chunk = 32,
+                .max_verify_tokens = 4,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer ref_sess.deinit();
+
+            // Prefill 23 tokens (compress_ratio=4 -> 5 full blocks + 3 tail rows)
+            var base_p: [23]u32 = undefined;
+            for (&base_p, 0..) |*t, i| t.* = @intCast((i * 5 + 3) % 115);
+            _ = try sess.prefill(&base_p);
+            try sess.savePrefixCheckpoint(0);
+
+            // Advance past block boundary (overwriting curTail) then restore non-aligned checkpoint
+            _ = try sess.decodeStep(41);
+            _ = try sess.decodeStep(42);
+            _ = try sess.decodeStep(43);
+            try sess.restorePrefixCheckpoint(0);
+            try testing.expectEqual(@as(usize, 23), sess.pos);
+
+            // Verify M=4 crossing block boundary (23 -> 27) with partial accept = 2 (23 -> 25, crossing 24!)
+            try sess.snapshotState();
+            _ = try sess.verifyDraftTokens(&.{ 50, 51, 52, 53 });
+            try sess.restoreStateTo(2);
+            try testing.expectEqual(@as(usize, 25), sess.pos);
+
+            // Immediately verify M=2 (25 -> 27) with partial accept = 1 (25 -> 26), then decode 4 more tokens
+            try sess.snapshotState();
+            _ = try sess.verifyDraftTokens(&.{ 60, 61 });
+            try sess.restoreStateTo(1);
+            try testing.expectEqual(@as(usize, 26), sess.pos);
+
+            // Compare exact continuation against clean ref_sess on `base_p ++ [50, 51, 60]`
+            _ = try ref_sess.prefill(&base_p);
+            _ = try ref_sess.decodeStep(50);
+            _ = try ref_sess.decodeStep(51);
+            _ = try ref_sess.decodeStep(60);
+
+            const tail_toks = [_]u32{ 70, 71, 72, 73, 74 };
+            for (tail_toks) |t| {
+                const gl = try sess.decodeStep(t);
+                const rl = try ref_sess.decodeStep(t);
+                try testing.expect(cosineSimilarity(gl, rl) >= 0.999999);
+                try testing.expectEqual(argmaxF32(rl), argmaxF32(gl));
+            }
+        }
+
+        // 3. GuestScope seamless spillover (no silent truncation past guest_max_seq)
+        {
+            var eng = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 1024,
+                .guest_max_seq = 64,
+                .prefill_chunk = 256,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .use_wy64_prefill = false,
+            });
+            defer eng.destroy();
+
+            const Sink = struct {
+                alloc: std.mem.Allocator,
+                toks: std.ArrayList(u32) = .empty,
+                fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    try self.toks.append(self.alloc, tok);
+                }
+            };
+            var cancel = std.atomic.Value(bool).init(false);
+            var stop_srv = std.atomic.Value(bool).init(false);
+
+            // Seed main session with 520 tokens so GuestScope activates for short disjoint prompts
+            var main_p: [520]u32 = undefined;
+            for (&main_p, 0..) |*t, i| t.* = @intCast((i * 3 + 1) % 60);
+            var sink_main = Sink{ .alloc = allocator };
+            defer sink_main.toks.deinit(allocator);
+            const out_main = try eng.runRequest(.{
+                .prompt = &main_p,
+                .max_new_tokens = 2,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_main), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expect(!out_main.used_guest_scope);
+
+            // Send 16-token disjoint prompt requesting 60 new tokens (`16 + 60 = 76 > guest_max_seq = 64`):
+            // enters GuestScope and seamlessly spills over to main at pos=63 without truncating!
+            var spill_p: [16]u32 = undefined;
+            for (&spill_p, 0..) |*t, i| t.* = @intCast(80 + (i % 30));
+            var sink_spill = Sink{ .alloc = allocator };
+            defer sink_spill.toks.deinit(allocator);
+            const out_spill = try eng.runRequest(.{
+                .prompt = &spill_p,
+                .max_new_tokens = 60,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_spill), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(u64, 1), eng.statsSnapshot().guest_requests_served);
+            try testing.expect(!out_spill.used_guest_scope);
+            try testing.expectEqual(@as(usize, 60), out_spill.tokens_emitted);
+            try testing.expectEqual(@as(usize, 60), sink_spill.toks.items.len);
+
+            // Verify bit-identical tokens against a fresh non-guest engine
+            var ref_eng = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 1024,
+                .prefill_chunk = 256,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .use_wy64_prefill = false,
+            });
+            defer ref_eng.destroy();
+            var sink_ref = Sink{ .alloc = allocator };
+            defer sink_ref.toks.deinit(allocator);
+            const out_ref = try ref_eng.runRequest(.{
+                .prompt = &spill_p,
+                .max_new_tokens = 60,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_ref), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 60), out_ref.tokens_emitted);
+            try testing.expectEqualSlices(u32, sink_ref.toks.items, sink_spill.toks.items);
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);

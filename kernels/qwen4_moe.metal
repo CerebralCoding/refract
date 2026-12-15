@@ -11077,7 +11077,7 @@ kernel void qwen4_qsa_update_block_keys(
     for (uint i = simd_lane; i < hd; i += 32u) {
         float acc = 0.0f;
         for (uint t = 0u; t < r; ++t) {
-            acc += float(raw_k_cache[(ulong)(blk * r + t) * (ulong)hd + (ulong)i]);
+            acc += float(raw_k_cache[(ulong)(bi * r + t) * (ulong)hd + (ulong)i]);
         }
         const float m_val = acc * inv_r;
         pooled[k_idx++] = m_val;
@@ -11111,6 +11111,22 @@ kernel void qwen4_qsa_update_block_keys(
     }
     for (uint i = p.rotary_dim + simd_lane; i < hd; i += 32u) {
         block_k_cache[dst_base + i] = half(s_norm[i]);
+    }
+}
+
+kernel void qwen4_copy_f16_rows(
+    device const half* src [[buffer(0)]],
+    device half* dst       [[buffer(1)]],
+    constant uint4& p      [[buffer(2)]], // x=src_row_off, y=dst_row_off, z=n_rows, w=row_elems
+    uint2 tg_id            [[threadgroup_position_in_grid]],
+    uint tid               [[thread_index_in_threadgroup]])
+{
+    const uint r = tg_id.y;
+    if (r >= p.z) return;
+    const ulong src_base = (ulong)(p.x + r) * (ulong)p.w;
+    const ulong dst_base = (ulong)(p.y + r) * (ulong)p.w;
+    for (uint i = tid; i < p.w; i += 32u) {
+        dst[dst_base + i] = src[src_base + i];
     }
 }
 
@@ -14244,7 +14260,7 @@ struct QsaBatchPrepSlotDesc {
     device half* idx_raw_k;
     uint pos_offset;
     uint max_seq;
-    uint _pad0;
+    uint idx_raw_k_row;
     uint _pad1;
 };
 
@@ -14415,7 +14431,7 @@ kernel void qwen4_qsa_indexer_prep_batch(
     const ulong src_base = (ulong)bi * (ulong)stride + (ulong)h * (ulong)p.idx_head_dim;
 
     if (h == p.idx_n_heads) {
-        const ulong dst_base = (ulong)desc.pos_offset * (ulong)p.idx_head_dim;
+        const ulong dst_base = (ulong)desc.idx_raw_k_row * (ulong)p.idx_head_dim;
         for (uint i = simd_lane; i < p.idx_head_dim; i += 32u) {
             desc.idx_raw_k[dst_base + i] = half(idx_qk[src_base + i]);
         }

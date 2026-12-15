@@ -546,6 +546,7 @@ pub const Qwen4ContinuousBatch = struct {
 
 pub const Qwen4ServeConfig = struct {
     max_context_tokens: usize = DEFAULT_QWEN4_MAX_CONTEXT,
+    guest_max_seq: usize = q38p_backend.GUEST_SESSION_MAX_SEQ,
     prefill_chunk: usize = DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_precision: KvPrecision = .i8,
     draft_mode: DraftMode = .cascade,
@@ -1393,7 +1394,7 @@ pub const Qwen4ServeEngine = struct {
         if (req.preprocessed_images.len > 0) return false;
         const main_len = self.longestValidMainPrefixLen();
         if (main_len < q38p_backend.GUEST_MIN_MAIN_PREFIX) return false;
-        const guest_cap: usize = @min(q38p_backend.GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens);
+        const guest_cap: usize = @min(self.config.guest_max_seq, self.config.max_context_tokens);
         if (req.prompt.len >= guest_cap) return false;
         if (req.prompt.len > q38p_backend.GUEST_MAX_PROMPT_TOKENS) return false;
         if (req.prompt.len * 2 > main_len) return false;
@@ -1405,7 +1406,7 @@ pub const Qwen4ServeEngine = struct {
         if (self.guest_session == null) {
             const guest_max_seq: usize = @max(
                 @as(usize, 32),
-                @min(q38p_backend.GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens),
+                @min(self.config.guest_max_seq, self.config.max_context_tokens),
             );
             self.guest_session = try qwen4.Qwen4MetalSession.init(
                 self.allocator,
@@ -1584,16 +1585,18 @@ pub const Qwen4ServeEngine = struct {
 
     fn runGenerationOnSession(
         self: *Qwen4ServeEngine,
-        sess: *qwen4.Qwen4MetalSession,
+        sess_in: *qwen4.Qwen4MetalSession,
         req: Q38pRunRequest,
         cached_tokens: usize,
-        is_guest: bool,
+        is_guest_in: bool,
         shadow_tok: ?*const model.Tokenizer,
         shadow_text: []const u8,
         waiting_peers: ?*const std.atomic.Value(usize),
         handover_out: ?*BatchHandoverState,
         did_handover: *bool,
     ) !Q38pRunOutcome {
+        var sess = sess_in;
+        var is_guest = is_guest_in;
         const vocab_size = self.weights.config.vocab_size;
         const uncached = req.prompt[cached_tokens..];
 
@@ -1606,7 +1609,7 @@ pub const Qwen4ServeEngine = struct {
 
         const has_penalties = req.sampling.hasPenalties();
         const has_images = req.preprocessed_images.len > 0;
-        const df_opt: ?*qwen38.dflash2.DFlash2MetalSession = if (is_guest)
+        var df_opt: ?*qwen38.dflash2.DFlash2MetalSession = if (is_guest)
             (if (self.config.draft_mode == .cascade and self.guest_dflash2_session != null) &self.guest_dflash2_session.? else null)
         else
             (if (self.config.draft_mode == .cascade and self.dflash2_session != null) &self.dflash2_session.? else null);
@@ -1629,12 +1632,12 @@ pub const Qwen4ServeEngine = struct {
             sess.setMtpEnabled(false);
         };
 
-        const keep_dflash2_synced = df_opt != null and (is_guest or self.dflash2_synced);
+        var keep_dflash2_synced = df_opt != null and (is_guest or self.dflash2_synced);
         const use_spec = (keep_dflash2_synced or (self.config.draft_mode == .cascade and has_mtp)) and
             req.mask == null and
             !req.return_logprobs and
             req.think_budget == null;
-        const can_use_dflash2 = use_spec and keep_dflash2_synced;
+        var can_use_dflash2 = use_spec and keep_dflash2_synced;
         const can_use_suffix = use_spec and suf_drafter_opt != null;
 
         var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
@@ -1947,7 +1950,7 @@ pub const Qwen4ServeEngine = struct {
         defer if (pen_row.len > 0) self.allocator.free(pen_row);
 
         var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
-        const target_shared: ?qwen38.dflash2.TargetSharedRef = if (can_use_dflash2)
+        var target_shared: ?qwen38.dflash2.TargetSharedRef = if (can_use_dflash2)
             try sess.sharedDFlash2Ref(&lm_head_view)
         else
             null;
@@ -1984,7 +1987,7 @@ pub const Qwen4ServeEngine = struct {
         var pending_df_ingest_n: usize = 0;
         var pending_mtp_accepted: [16]u32 = undefined;
         var pending_mtp_accepted_len: usize = 0;
-        const mtp_synced: bool = if (has_mtp_decl and has_mtp and !has_images)
+        var mtp_synced: bool = if (has_mtp_decl and has_mtp and !has_images)
             (sess.pos > 0 and sess.mtp_pos + 1 == sess.pos)
         else
             false;
@@ -2018,8 +2021,53 @@ pub const Qwen4ServeEngine = struct {
                 break;
             }
             if (sess.pos + 1 >= sess.scfg.max_seq) {
-                stop_reason = .max_tokens;
-                break;
+                if (is_guest and sess.scfg.max_seq < self.config.max_context_tokens) {
+                    // Seamless spillover: replay `prompt ++ generated[0..len-1]` onto main session
+                    // so generation continues past `GUEST_SESSION_MAX_SEQ` without truncation.
+                    if (keep_dflash2_synced) {
+                        sess.setHiddenTapLayers(&.{}) catch {};
+                        taps_enabled = false;
+                    }
+                    if (has_mtp_decl and has_mtp) {
+                        sess.setMtpEnabled(false);
+                    }
+                    try self.session.reset();
+                    if (self.dflash2_session) |*df| df.reset();
+                    self.dflash2_synced = false;
+                    self.active_tokens.clearRetainingCapacity();
+                    self.invalidateAllPrefixSlots();
+
+                    sess = &self.session;
+                    is_guest = false;
+                    df_opt = null;
+                    keep_dflash2_synced = false;
+                    can_use_dflash2 = false;
+                    pending_df_ingest_n = 0;
+                    target_shared = null;
+                    mtp_synced = false;
+                    pending_mtp_accepted_len = 0;
+
+                    const hist_gen_len = generated.items.len -| 1;
+                    const spill_len = req.prompt.len + hist_gen_len;
+                    const spill_buf = try self.allocator.alloc(u32, spill_len);
+                    defer self.allocator.free(spill_buf);
+                    @memcpy(spill_buf[0..req.prompt.len], req.prompt);
+                    if (hist_gen_len > 0) {
+                        @memcpy(spill_buf[req.prompt.len..], generated.items[0..hist_gen_len]);
+                    }
+                    try sess.ensureQsaCapacity(@min(self.config.max_context_tokens, spill_len + 1));
+                    var sp_off: usize = 0;
+                    while (sp_off < spill_len) {
+                        const take = @min(self.config.prefill_chunk, spill_len - sp_off);
+                        _ = try sess.prefillChunk(spill_buf[sp_off .. sp_off + take], false);
+                        sp_off += take;
+                    }
+                    try self.active_tokens.appendSlice(self.allocator, spill_buf);
+                    std.debug.assert(sess.pos == self.active_tokens.items.len);
+                } else {
+                    stop_reason = .max_tokens;
+                    break;
+                }
             }
 
             // Seamless Mid-Flight Handover: if a 2nd concurrent request just arrived in the server
