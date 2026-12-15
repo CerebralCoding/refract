@@ -590,6 +590,9 @@ pub const MetalGpuStats = struct {
     recall_blocks_materialized: u64 = 0,
     recall_blocks_reused: u64 = 0,
     recall_refreshes_skipped: u64 = 0,
+    /// P2-G6 opt-in 4-region One-Softmax coarse background dispatches and attended unrefined blocks.
+    one_softmax_bg_dispatches: u64 = 0,
+    one_softmax_bg_chunks_attended: u64 = 0,
     total_gpu_ns: u64 = 0,
     total_host_encode_ns: u64 = 0,
     total_host_submit_to_complete_ns: u64 = 0,
@@ -613,6 +616,14 @@ pub const MetalMemoryReport = struct {
     device_tracked_allocated_bytes: u64,
     device_live_buffers: usize,
     driver_current_allocated_bytes: u64,
+    /// P2-G6 opt-in `O(T/B)` coarse KV summary cache bytes (`0` when `one_softmax_bg_mode == .none`).
+    bg_summary_kv_logical_bytes: u64 = 0,
+    bg_summary_kv_allocated_bytes: u64 = 0,
+    swa_kv_allocated_bytes: u64 = 0,
+    recall_kv_allocated_bytes: u64 = 0,
+    indexer_k_allocated_bytes: u64 = 0,
+    swa_gdn_allocated_bytes: u64 = 0,
+    history_tokens_bytes: u64 = 0,
 };
 
 pub const MetalSessionReleaseReport = struct {
@@ -2227,6 +2238,12 @@ fn encodeMaterializeContiguousRecallBlocksWithHalo(
     );
 }
 
+const MetalBgSummaryCtx = struct {
+    bg_kv: KvCacheBuffers,
+    bg_log_w: BufferSlice,
+    bg_count: usize,
+};
+
 fn encodeTransformerLayerSwaRecallQuantized(
     lin: LinearContext,
     enc: *ComputeEncoder,
@@ -2240,6 +2257,7 @@ fn encodeTransformerLayerSwaRecallQuantized(
     recall_kv: ?KvCacheBuffers,
     recall_len: usize,
     ring_kv: KvCacheBuffers,
+    bg_ctx: ?MetalBgSummaryCtx,
     input: BufferSlice,
     out: BufferSlice,
     seq_len: usize,
@@ -2323,7 +2341,35 @@ fn encodeTransformerLayerSwaRecallQuantized(
     );
     enc.memoryBarrier();
 
-    if (use_recall) {
+    if (bg_ctx) |bg| {
+        const rkv_k = if (use_recall) recall_kv.?.k_cache else ring_kv.k_cache;
+        const rkv_v = if (use_recall) recall_kv.?.v_cache else ring_kv.v_cache;
+        try kernels.encodeCausalSdpaSwaRecallBg(
+            enc,
+            scratch.q,
+            pref_kv.k_cache,
+            pref_kv.v_cache,
+            rkv_k,
+            rkv_v,
+            ring_kv.k_cache,
+            ring_kv.v_cache,
+            bg.bg_kv.k_cache,
+            bg.bg_kv.v_cache,
+            bg.bg_log_w,
+            scratch.attn_ctx,
+            seq_len,
+            prefix_len,
+            if (use_recall) recall_len else 0,
+            bg.bg_count,
+            chunk_size,
+            swa_window,
+            tok_pos,
+            ring_cap,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+        );
+    } else if (use_recall) {
         const rkv = recall_kv.?;
         try kernels.encodeCausalSdpaSwaRecall(
             enc,
@@ -2559,6 +2605,8 @@ fn encodeSwaDecoderStackBatchedWithRecall(
     out_tokens: ?BufferSlice,
     capture_pref_kv: ?*MetalKvCache,
     capture_swa_kv: ?*MetalKvCache,
+    capture_bg_kv: ?*MetalKvCache,
+    bg_block_size: usize,
     swa_gdn: ?*MetalGdnStackState,
     recall_ctx: ?MetalPrefillRecallCtx,
 ) RuntimeError!void {
@@ -2581,6 +2629,8 @@ fn encodeSwaDecoderStackBatchedWithRecall(
         out_tokens,
         capture_pref_kv,
         capture_swa_kv,
+        capture_bg_kv,
+        bg_block_size,
         swa_gdn,
         recall_ctx,
     );
@@ -2605,6 +2655,8 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
     out_tokens: ?BufferSlice,
     capture_pref_kv: ?*MetalKvCache,
     capture_swa_kv: ?*MetalKvCache,
+    capture_bg_kv: ?*MetalKvCache,
+    bg_block_size: usize,
     swa_gdn: ?*MetalGdnStackState,
     recall_ctx: ?MetalPrefillRecallCtx,
 ) RuntimeError!void {
@@ -2866,6 +2918,32 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
                     ring_cap,
                 );
                 enc.memoryBarrier();
+            }
+
+            if (capture_bg_kv) |bgkv| {
+                if (bg_block_size > 0 and num_tokens >= bg_block_size) {
+                    const dst_blk_off = start_tok_pos / bg_block_size;
+                    const max_blks = if (bgkv.capacity > dst_blk_off) bgkv.capacity - dst_blk_off else 0;
+                    const n_blks = @min(num_tokens / bg_block_size, max_blks);
+                    if (n_blks > 0) {
+                        const bg_bufs = try bgkv.layerBuffers(layer_idx);
+                        try kernels.encodeSummarizeKvBlocks(
+                            enc,
+                            k_tok,
+                            v_tok,
+                            bg_bufs.k_cache,
+                            bg_bufs.v_cache,
+                            0,
+                            dst_blk_off,
+                            n_blks,
+                            bg_block_size,
+                            0,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                        enc.memoryBarrier();
+                    }
+                }
             }
 
             if (recall_ctx) |rctx| {
@@ -3209,6 +3287,11 @@ pub const MetalSession = struct {
     indexer_k_buf: ?Buffer = null,
     indexer_k_len: usize = 0,
 
+    // Optional P2-G6 O(T/B) One-Softmax Coarse Background KV summary cache (`null` when mode == .none)
+    bg_summary_kv: ?MetalKvCache = null,
+    bg_log_w_buf: ?Buffer = null,
+    bg_blocks_written: usize = 0,
+
     // Host open-token bookkeeping
     open_tokens: []u32,
     open_tokens_len: usize,
@@ -3433,6 +3516,22 @@ pub const MetalSession = struct {
             null;
         errdefer if (indexer_k_buf) |*b| b.deinit();
 
+        const bg_cap: usize = if (config.one_softmax_bg_mode != .none and cfg.local_swa_window > 0)
+            (config.max_context_tokens / @max(meta_size, 1)) + 2
+        else
+            0;
+        var bg_summary_kv: ?MetalKvCache = if (bg_cap > 0)
+            try MetalKvCache.init(device, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, bg_cap)
+        else
+            null;
+        errdefer if (bg_summary_kv) |*bkv| bkv.deinit();
+        var bg_log_w_buf: ?Buffer = if (bg_cap > 0)
+            try device.allocShared(bg_cap * @sizeOf(f32))
+        else
+            null;
+        errdefer if (bg_log_w_buf) |*b| b.deinit();
+        if (bg_log_w_buf) |*b| @memset(try b.asSliceMut(f32), -1.0e30);
+
         const open_tokens = try allocator.alloc(u32, cfg.chunk_sizes[0]);
         errdefer allocator.free(open_tokens);
         @memset(open_tokens, 0);
@@ -3533,6 +3632,9 @@ pub const MetalSession = struct {
             .recall_dst_slot_buf = recall_dst_slot_buf,
             .indexer_k_buf = indexer_k_buf,
             .indexer_k_len = 0,
+            .bg_summary_kv = bg_summary_kv,
+            .bg_log_w_buf = bg_log_w_buf,
+            .bg_blocks_written = 0,
             .open_tokens = open_tokens,
             .open_tokens_len = 0,
             .open_enc_states = open_enc_states,
@@ -3582,6 +3684,8 @@ pub const MetalSession = struct {
         if (self.recall_rope_buf) |*b| b.deinit();
         if (self.recall_dst_slot_buf) |*b| b.deinit();
         if (self.indexer_k_buf) |*b| b.deinit();
+        if (self.bg_summary_kv) |*bkv| bkv.deinit();
+        if (self.bg_log_w_buf) |*b| b.deinit();
         self.history_tokens.deinit(self.allocator);
 
         self.allocator.free(self.open_tokens);
@@ -3817,7 +3921,11 @@ pub const MetalSession = struct {
             );
         }
         self.indexer_k_len = 0;
-        self.history_tokens.clearRetainingCapacity();
+        if (self.bg_summary_kv) |*bkv| {
+            try bkv.ensureAllocated(self.device);
+            bkv.reset();
+        }
+        self.bg_blocks_written = 0;
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
         self.resident_recall_blocks = @splat(0);
@@ -3885,6 +3993,8 @@ pub const MetalSession = struct {
             self.indexer_k_buf = null;
         }
         self.indexer_k_len = 0;
+        if (self.bg_summary_kv) |*bkv| bkv.release();
+        self.bg_blocks_written = 0;
         self.history_tokens.clearAndFree(self.allocator);
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
@@ -4399,6 +4509,35 @@ pub const MetalSession = struct {
             null;
         const dec0_layers = stack.layers.len;
 
+        // P2-G6: Populate `bg_log_w` once per decode step before encoding layers.
+        // Uses `self.resident_recall_blocks` (the exact blocks resident in `self.recall_kv`)
+        // to guarantee zero double-counting between exact recall and coarse background.
+        var bg_count_step: usize = 0;
+        var bg_unrefined_step: u64 = 0;
+        if (self.config.one_softmax_bg_mode != .none and m == 1 and self.bg_summary_kv != null and self.bg_log_w_buf != null and self.bg_blocks_written > 0) {
+            const meta_stride = self.cum_strides[cfg.num_levels];
+            const elig_raw = photon.ops.eligibleRecallBlockCount(p / meta_stride, meta_stride, swa_window);
+            const bg_cnt = @min(elig_raw, self.bg_blocks_written);
+            if (bg_cnt > 0) {
+                const lw_slice = try self.bg_log_w_buf.?.asSliceMut(f32);
+                const log_b: f32 = @floatCast(@log(@as(f64, @floatFromInt(meta_stride))));
+                for (0..bg_cnt) |bi| lw_slice[bi] = log_b;
+                if (recall_len > 0) {
+                    for (self.resident_recall_blocks[0..self.resident_recall_count]) |rb| {
+                        if (rb < bg_cnt) lw_slice[rb] = -1.0e30;
+                    }
+                }
+                var unrefined: u64 = 0;
+                for (0..bg_cnt) |bi| {
+                    if (lw_slice[bi] > -1.0e19) unrefined += 1;
+                }
+                if (unrefined > 0) {
+                    bg_count_step = bg_cnt;
+                    bg_unrefined_step = unrefined;
+                }
+            }
+        }
+
         for (0..dec0_layers) |layer_idx| {
             const lw = stack.layerWeights(layer_idx);
             const layer_in = if (layer_idx == 0)
@@ -4444,7 +4583,17 @@ pub const MetalSession = struct {
                 try self.recall_kv.?.layerBuffers(layer_idx)
             else
                 null;
-            if (stack.precision == .f32 and !stack.has_hint8 and !cfg.has_attn_output_gate) {
+            var bg_ctx_opt: ?MetalBgSummaryCtx = null;
+            if (bg_count_step > 0) {
+                bg_ctx_opt = .{
+                    .bg_kv = try self.bg_summary_kv.?.layerBuffers(layer_idx),
+                    .bg_log_w = BufferSlice.whole(&self.bg_log_w_buf.?),
+                    .bg_count = bg_count_step,
+                };
+                self.gpu_stats.one_softmax_bg_dispatches += 1;
+                self.gpu_stats.one_softmax_bg_chunks_attended += bg_unrefined_step;
+            }
+            if (stack.precision == .f32 and !stack.has_hint8 and !cfg.has_attn_output_gate and bg_ctx_opt == null) {
                 try self.kernels.encodeTransformerLayerSwaRecallBatch(
                     enc,
                     layer_cfg_i,
@@ -4476,6 +4625,7 @@ pub const MetalSession = struct {
                     recall_bufs,
                     recall_len,
                     ring_bufs,
+                    bg_ctx_opt,
                     layer_in,
                     layer_out,
                     m,
@@ -4484,6 +4634,42 @@ pub const MetalSession = struct {
                     swa_window,
                     p,
                 );
+            }
+            // P2-G6: Whenever token `p` completes a meta-block of size `B = meta_stride`,
+            // summarize all `B` post-RoPE KV slots directly from `swa_kv` ring BEFORE eviction!
+            if (self.config.one_softmax_bg_mode != .none and m == 1 and self.bg_summary_kv != null) {
+                const meta_stride = self.cum_strides[cfg.num_levels];
+                if (meta_stride > 0 and ((p + 1) % meta_stride == 0)) {
+                    const blk_id = p / meta_stride;
+                    if (blk_id < self.bg_summary_kv.?.capacity) {
+                        const bg_bufs = try self.bg_summary_kv.?.layerBuffers(layer_idx);
+                        try self.kernels.encodeSummarizeKvBlocks(
+                            enc,
+                            ring_bufs.k_cache,
+                            ring_bufs.v_cache,
+                            bg_bufs.k_cache,
+                            bg_bufs.v_cache,
+                            blk_id * meta_stride,
+                            blk_id,
+                            1,
+                            meta_stride,
+                            skv.capacity,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                        enc.memoryBarrier();
+                    }
+                }
+            }
+        }
+        if (self.config.one_softmax_bg_mode != .none and m == 1 and self.bg_summary_kv != null) {
+            const meta_stride = self.cum_strides[cfg.num_levels];
+            if (meta_stride > 0 and ((p + 1) % meta_stride == 0)) {
+                const blk_id = p / meta_stride;
+                if (blk_id < self.bg_summary_kv.?.capacity) {
+                    self.bg_blocks_written = @max(self.bg_blocks_written, blk_id + 1);
+                    self.bg_summary_kv.?.len = self.bg_blocks_written;
+                }
             }
         }
 
@@ -5695,9 +5881,18 @@ pub const MetalSession = struct {
                 tok_out_slice,
                 if (r1 > 0) &self.dec_kv[0] else null,
                 skv,
+                if (self.bg_summary_kv != null) &self.bg_summary_kv.? else null,
+                meta_size,
                 &self.swa_gdn,
                 prefill_recall_ctx,
             );
+            if (self.bg_summary_kv) |*bgkv| {
+                if (meta_size > 0) {
+                    const written = @min(total_pos / meta_size, bgkv.capacity);
+                    self.bg_blocks_written = written;
+                    bgkv.len = written;
+                }
+            }
             self.counters.decoder_local_steps[0] += @intCast(n_pref_1 * r_1 + total_pos);
 
             const last_tok_off = swa_tok_out_off + @as(u64, @intCast((total_pos - 1) * d_0_dec)) * @sizeOf(f32);
@@ -6002,7 +6197,7 @@ pub const MetalSession = struct {
             // offset `S <= T - (N * W + 1)`.
             const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             const dec0_has_gdn = cfg.has_gdn_layers and cfg.dec_gdn_mask[0] != 0;
-            tail_meta_start = if (!dec0_has_gdn and active_prompt.len > swa_receptive_len)
+            tail_meta_start = if (!dec0_has_gdn and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
                 0;
@@ -6839,9 +7034,18 @@ pub const MetalSession = struct {
                 tok_out_slice,
                 if (r_counts[0] > 0) &self.dec_kv[0] else null,
                 skv,
+                if (self.bg_summary_kv != null) &self.bg_summary_kv.? else null,
+                meta_size,
                 &self.swa_gdn,
                 prefill_recall_ctx,
             );
+            if (self.bg_summary_kv) |*bgkv| {
+                if (meta_size > 0) {
+                    const written = @min(active_prompt.len / meta_size, bgkv.capacity);
+                    self.bg_blocks_written = written;
+                    bgkv.len = written;
+                }
+            }
             self.counters.decoder_local_steps[0] += @intCast(n_pref[1] * r_1 + active_prompt.len);
 
             const last_tok_off = swa_tok_out_off + @as(u64, @intCast((tail_tok_len - 1) * d_0_dec)) * @sizeOf(f32);
@@ -7366,7 +7570,7 @@ pub const MetalSession = struct {
             }
             const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             const dec0_has_gdn = cfg.has_gdn_layers and cfg.dec_gdn_mask[0] != 0;
-            tail_meta_start = if (!dec0_has_gdn and active_prompt.len > swa_receptive_len)
+            tail_meta_start = if (!dec0_has_gdn and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
                 0;
@@ -8157,9 +8361,18 @@ pub const MetalSession = struct {
                 tok_out_slice,
                 if (r_counts[0] > 0) &self.dec_kv[0] else null,
                 skv,
+                if (self.bg_summary_kv != null) &self.bg_summary_kv.? else null,
+                meta_size,
                 &self.swa_gdn,
                 prefill_recall_ctx,
             );
+            if (self.bg_summary_kv) |*bgkv| {
+                if (meta_size > 0) {
+                    const written = @min(active_prompt.len / meta_size, bgkv.capacity);
+                    self.bg_blocks_written = written;
+                    bgkv.len = written;
+                }
+            }
             self.counters.decoder_local_steps[0] += @intCast(n_pref[1] * r_1 + active_prompt.len);
 
             const last_tok_off = swa_tok_out_off + @as(u64, @intCast((tail_tok_len - 1) * d_0_dec)) * @sizeOf(f32);
@@ -9748,6 +9961,13 @@ pub const MetalSession = struct {
             .device_tracked_allocated_bytes = self.device.accounting.totalAllocatedBytes(),
             .device_live_buffers = self.device.accounting.live_buffer_count,
             .driver_current_allocated_bytes = self.device.driverCurrentAllocatedBytes(),
+            .bg_summary_kv_logical_bytes = if (self.bg_summary_kv) |*bkv| bkv.logicalBytes() else 0,
+            .bg_summary_kv_allocated_bytes = if (self.bg_summary_kv) |*bkv| bkv.allocatedBytes() else 0,
+            .swa_kv_allocated_bytes = self.swa_kv.allocatedBytes(),
+            .recall_kv_allocated_bytes = if (self.recall_kv) |*rkv| rkv.allocatedBytes() else 0,
+            .indexer_k_allocated_bytes = if (self.indexer_k_buf) |*ib| ib.allocated_bytes else 0,
+            .swa_gdn_allocated_bytes = self.swa_gdn.allocatedBytes(),
+            .history_tokens_bytes = @as(u64, @intCast(self.history_tokens.items.len)) * @sizeOf(u32),
         };
     }
 
@@ -10290,6 +10510,8 @@ pub fn forwardTraceMetalWithOptions(
                 if (num_tokens > 0) dec0_toks else null,
                 null,
                 null,
+                null,
+                0,
                 null,
                 trace_recall_ctx,
             );

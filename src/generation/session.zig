@@ -37,6 +37,12 @@ pub const GenerationMode = enum(u8) {
     rec_gen = 2,
 };
 
+/// Opt-in One-Softmax Coarse Background mode for `dec[1]` split-region attention (Phase II P2-G6).
+pub const OneSoftmaxBgMode = enum(u8) {
+    none = 0,
+    mean = 1,
+};
+
 /// Explicit fallback classification (PHOTON_SPEC §5.5–§5.6; always `.none` during normal decode).
 pub const FallbackReason = enum(u8) {
     none = 0,
@@ -122,6 +128,8 @@ pub const SessionConfig = struct {
     return_logprobs: bool = false,
     /// Number of top logprob alternatives (`0..20`) to record when `return_logprobs == true`.
     top_logprobs: u8 = 0,
+    /// Opt-in 4-region One-Softmax Coarse Background mode (`.none` preserves canonical 3-region behavior).
+    one_softmax_bg_mode: OneSoftmaxBgMode = .none,
 };
 
 pub const SessionReleaseReport = struct {

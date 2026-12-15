@@ -245,6 +245,32 @@ struct RopeQkKvParams {
     uint rotary_dim; // 0 or >= head_dim => full head_dim
 };
 
+struct SummarizeKvBlocksParams {
+    uint start_tok_pos;
+    uint dst_block_offset;
+    uint num_blocks;
+    uint block_size;
+    uint ring_cap; // 0 => contiguous [start_tok_pos + b*B + s], >0 => ring % ring_cap
+    uint n_kv_heads;
+    uint head_dim;
+    uint _pad;
+};
+
+struct CausalSdpaSwaRecallBgParams {
+    uint q_len;
+    uint prefix_len;
+    uint recall_len;
+    uint bg_count;
+    uint chunk_size;
+    uint swa_window;
+    uint start_tok_pos;
+    uint ring_cap;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    float scale;
+};
+
 inline float nyquist_stride_inv_freq(float base_inv_freq, float rope_stride) {
     if (rope_stride <= 1.0f) {
         return base_inv_freq;
@@ -4637,5 +4663,220 @@ kernel void axpy_f32(
 ) {
     if (gid < params.count) {
         dst[gid] += params.alpha * src[gid];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 39. P2-G6: Post-RoPE KV Block Mean Summarizer (Contiguous Prefill or SWA Ring)
+//     Grid: (n_kv_heads * head_dim, num_blocks, 1)
+// ---------------------------------------------------------------------------
+
+kernel void summarize_kv_blocks_f32(
+    device const float* k_src [[buffer(0)]],
+    device const float* v_src [[buffer(1)]],
+    device float* k_bg [[buffer(2)]],
+    device float* v_bg [[buffer(3)]],
+    constant SummarizeKvBlocksParams& params [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint kv_stride = params.n_kv_heads * params.head_dim;
+    const uint col = gid.x;
+    const uint b = gid.y;
+    if (col >= kv_stride || b >= params.num_blocks) {
+        return;
+    }
+
+    const uint base_pos = params.start_tok_pos + b * params.block_size;
+    const float inv_b = 1.0f / float(params.block_size);
+    float sum_k = 0.0f;
+    float sum_v = 0.0f;
+    for (uint s = 0u; s < params.block_size; ++s) {
+        const uint pos = base_pos + s;
+        const uint slot = (params.ring_cap == 0u) ? pos : (pos % params.ring_cap);
+        const size_t idx = (size_t)slot * (size_t)kv_stride + (size_t)col;
+        sum_k += k_src[idx];
+        sum_v += v_src[idx];
+    }
+    const size_t dst_idx = (size_t)(params.dst_block_offset + b) * (size_t)kv_stride + (size_t)col;
+    k_bg[dst_idx] = sum_k * inv_b;
+    v_bg[dst_idx] = sum_v * inv_b;
+}
+
+// ---------------------------------------------------------------------------
+// 40. P2-G6: 4-Region One-Softmax Split-Attention SDPA (Opt-in Coarse Background)
+//     Fuses [Region 1: k_pref | Region 2: k_recall | Region 3: k_ring | Region 4: k_bg]
+//     in ONE numerically stable online log-sum-exp pass!
+//     Background block `b` with `bg_log_w[b] < -1e19f` is skipped (already refined in recall_kv).
+//     Grid: (n_heads, q_len, 1); TG: (256 or 128, 1, 1)
+// ---------------------------------------------------------------------------
+
+kernel void causal_sdpa_swa_recall_bg_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_pref [[buffer(1)]],
+    device const float* v_pref [[buffer(2)]],
+    device const float* k_recall [[buffer(3)]],
+    device const float* v_recall [[buffer(4)]],
+    device const float* k_ring [[buffer(5)]],
+    device const float* v_ring [[buffer(6)]],
+    device const float* k_bg [[buffer(7)]],
+    device const float* v_bg [[buffer(8)]],
+    device const float* bg_log_w [[buffer(9)]],
+    device float* out [[buffer(10)]],
+    constant CausalSdpaSwaRecallBgParams& params [[buffer(11)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint q_idx = tg_id.y;
+    if (head >= params.n_heads || q_idx >= params.q_len) {
+        return;
+    }
+
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+
+    const uint p = params.start_tok_pos + q_idx;
+    const uint q_start = (p > params.swa_window) ? (p - params.swa_window) : 0u;
+    const uint tok_keys = p - q_start + 1u;
+    const uint pref_plus_recall = params.prefix_len + params.recall_len;
+    const uint exact_keys = pref_plus_recall + tok_keys;
+    const uint total_keys = exact_keys + params.bg_count;
+
+    const size_t pref_chunk_row = (params.ring_cap == 0u && params.chunk_size > 0u)
+        ? ((size_t)(p / params.chunk_size) * (size_t)params.prefix_len)
+        : (size_t)0u;
+
+    const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+
+    threadgroup float tg_max[8];
+    threadgroup float tg_sum[8];
+    threadgroup float tg_factor[8];
+    threadgroup float tg_acc[8][32];
+
+    const uint num_chunks = (params.head_dim + 31u) >> 5;
+    float q_reg[8];
+    float acc[8];
+    for (uint c = 0u; c < num_chunks; ++c) {
+        const uint d = c * 32u + simd_lane;
+        q_reg[c] = (d < params.head_dim) ? q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float sg_max = -FLT_MAX;
+    float sg_sum = 0.0f;
+    bool sg_active = false;
+
+    for (uint key_idx = simd_id; key_idx < total_keys; key_idx += simd_groups) {
+        device const float* k_src;
+        device const float* v_src;
+        float score_bias = 0.0f;
+
+        if (key_idx < params.prefix_len) {
+            const size_t kv_base = (pref_chunk_row + (size_t)key_idx) * kv_stride + kv_head_off;
+            k_src = k_pref + kv_base;
+            v_src = v_pref + kv_base;
+        } else if (key_idx < pref_plus_recall) {
+            const size_t kv_base = (size_t)(key_idx - params.prefix_len) * kv_stride + kv_head_off;
+            k_src = k_recall + kv_base;
+            v_src = v_recall + kv_base;
+        } else if (key_idx < exact_keys) {
+            const uint q_pos = q_start + (key_idx - pref_plus_recall);
+            const uint slot = (params.ring_cap == 0u) ? q_pos : (q_pos % params.ring_cap);
+            const size_t kv_base = (size_t)slot * kv_stride + kv_head_off;
+            k_src = k_ring + kv_base;
+            v_src = v_ring + kv_base;
+        } else {
+            const uint bg_idx = key_idx - exact_keys;
+            const float lw = bg_log_w[bg_idx];
+            if (lw < -1.0e19f) {
+                continue;
+            }
+            score_bias = lw;
+            const size_t kv_base = (size_t)bg_idx * kv_stride + kv_head_off;
+            k_src = k_bg + kv_base;
+            v_src = v_bg + kv_base;
+        }
+
+        float partial = 0.0f;
+        for (uint c = 0u; c < num_chunks; ++c) {
+            const uint d = c * 32u + simd_lane;
+            if (d < params.head_dim) {
+                partial += q_reg[c] * k_src[d];
+            }
+        }
+        const float score = simd_sum(partial) * params.scale + score_bias;
+
+        if (!sg_active) {
+            sg_max = score;
+            sg_sum = 1.0f;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    acc[c] = v_src[d];
+                }
+            }
+            sg_active = true;
+        } else {
+            const float new_max = max(sg_max, score);
+            const float rescale = exp(sg_max - new_max);
+            const float weight = exp(score - new_max);
+            sg_sum = sg_sum * rescale + weight;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    acc[c] = acc[c] * rescale + weight * v_src[d];
+                }
+            }
+            sg_max = new_max;
+        }
+    }
+
+    if (simd_lane == 0u) {
+        tg_max[simd_id] = sg_max;
+        tg_sum[simd_id] = sg_active ? sg_sum : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u && simd_lane == 0u) {
+        float g_max = -FLT_MAX;
+        bool any = false;
+        for (uint s = 0u; s < simd_groups; ++s) {
+            if (tg_sum[s] > 0.0f) {
+                g_max = any ? max(g_max, tg_max[s]) : tg_max[s];
+                any = true;
+            }
+        }
+        float g_sum = 0.0f;
+        for (uint s = 0u; s < simd_groups; ++s) {
+            if (tg_sum[s] > 0.0f) {
+                float f = exp(tg_max[s] - g_max);
+                tg_factor[s] = f;
+                g_sum += tg_sum[s] * f;
+            } else {
+                tg_factor[s] = 0.0f;
+            }
+        }
+        tg_sum[0] = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_g_sum = tg_sum[0];
+    const float my_factor = tg_factor[simd_id];
+    for (uint c = 0u; c < num_chunks; ++c) {
+        tg_acc[simd_id][simd_lane] = acc[c] * my_factor;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const uint d = c * 32u + simd_lane;
+            if (d < params.head_dim) {
+                float total = 0.0f;
+                for (uint s = 0u; s < simd_groups; ++s) total += tg_acc[s][simd_lane];
+                out[q_base + d] = total * inv_g_sum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
