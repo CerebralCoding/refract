@@ -506,7 +506,7 @@ pub const StreamingSafetensors = struct {
         try self.readTensorAsF32FoldPlusOne(name, try dst.asSliceMut(f32), fold_plus_one);
     }
 
-    fn fmtPrefixedLayerName(buf: *[192]u8, prefix: []const u8, li: usize, suffix: []const u8) []const u8 {
+    pub fn fmtPrefixedLayerName(buf: *[192]u8, prefix: []const u8, li: usize, suffix: []const u8) []const u8 {
         return std.fmt.bufPrint(buf, "{s}layers.{d}.{s}", .{ prefix, li, suffix }) catch unreachable;
     }
 
@@ -1935,7 +1935,20 @@ pub const StreamingQwen38LayerGpu = struct {
         h_out: []f32, // [batch_size * seq_len * d] (valid until next call)
         q_rot: ?[]f32, // [batch_size * seq_len * n_heads * head_dim] on full-attn layers, null on GDN
         k_rot: ?[]f32, // [batch_size * seq_len * n_kv_heads * head_dim] on full-attn layers, null on GDN
+        h_mid: ?[]f32 = null, // [batch_size * seq_len * d] pre-FFN residual stream when `capture_ffn == true`
+        ffn_hidden: ?[]f32 = null, // [batch_size * seq_len * d_ff] SwiGLU basis `SiLU(W_gate u) * (W_up u)` when `capture_ffn == true`
     };
+
+    /// Overrides the currently loaded layer's FFN `w_down` weights directly in GPU unified memory.
+    pub fn setWDownOverride(self: *StreamingQwen38LayerGpu, w_down_f32: []const f32) void {
+        if (self.precision == .bf16_nax) {
+            std.debug.assert(w_down_f32.len == self.w_down_bf16_data.len);
+            for (w_down_f32, self.w_down_bf16_data) |v, *dst| dst.* = f32ToBf16(v);
+        } else {
+            std.debug.assert(w_down_f32.len == self.w_down_f32_data.len);
+            @memcpy(self.w_down_f32_data, w_down_f32);
+        }
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2334,6 +2347,19 @@ pub const StreamingQwen38LayerGpu = struct {
         batch_size: usize,
         seq_len: usize,
     ) (core.MetalError || std.mem.Allocator.Error)!Qwen38LayerBatchOut {
+        return self.forwardLayerBatchEx(li, h_in, batch_size, seq_len, false);
+    }
+
+    /// Extended forward pass that optionally captures the pre-FFN residual stream `h_mid` and
+    /// SwiGLU nonlinear basis `ffn_hidden = SiLU(W_gate u) * (W_up u)` for closed-form block compilation.
+    pub fn forwardLayerBatchEx(
+        self: *StreamingQwen38LayerGpu,
+        li: usize,
+        h_in: []const f32,
+        batch_size: usize,
+        seq_len: usize,
+        capture_ffn: bool,
+    ) (core.MetalError || std.mem.Allocator.Error)!Qwen38LayerBatchOut {
         const cfg = &self.cfg;
         const d = cfg.d_model;
         const ff = cfg.d_ff;
@@ -2352,6 +2378,7 @@ pub const StreamingQwen38LayerGpu = struct {
 
             var act_bytes: usize = 0;
             SharedArena.sizeFloats(&act_bytes, total_rows * d); // h
+            if (capture_ffn) SharedArena.sizeFloats(&act_bytes, total_rows * d); // h_mid
             SharedArena.sizeFloats(&act_bytes, total_rows * d); // normed
             SharedArena.sizeFloats(&act_bytes, total_rows); // inv_rms
             SharedArena.sizeFloats(&act_bytes, total_rows * conv_dim); // qkv_raw
@@ -2376,6 +2403,7 @@ pub const StreamingQwen38LayerGpu = struct {
 
             const h_buf = self.act_arena.allocFloats(total_rows * d);
             @memcpy(h_buf.data, h_in);
+            const h_mid_opt = if (capture_ffn) self.act_arena.allocFloats(total_rows * d) else null;
             const normed = self.act_arena.allocFloats(total_rows * d);
             const inv_rms = self.act_arena.allocFloats(total_rows);
             const qkv_raw = self.act_arena.allocFloats(total_rows * conv_dim);
@@ -2481,7 +2509,7 @@ pub const StreamingQwen38LayerGpu = struct {
                 try self.train_kernels.encodeMatmul(&enc, gdn_out.slice, self.gdn_out_f32, null, sub_out.slice, total_rows, d, val_dim);
             }
             enc.memoryBarrier();
-            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, if (h_mid_opt) |hm| hm.slice else null, total_rows * d);
             enc.memoryBarrier();
 
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, self.ffn_norm, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
@@ -2518,6 +2546,8 @@ pub const StreamingQwen38LayerGpu = struct {
                 .h_out = h_buf.data,
                 .q_rot = null,
                 .k_rot = null,
+                .h_mid = if (h_mid_opt) |hm| hm.data else null,
+                .ffn_hidden = if (capture_ffn) ffn.data else null,
             };
         }
 
@@ -2529,6 +2559,7 @@ pub const StreamingQwen38LayerGpu = struct {
 
         var act_bytes: usize = 0;
         SharedArena.sizeFloats(&act_bytes, total_rows * d); // h
+        if (capture_ffn) SharedArena.sizeFloats(&act_bytes, total_rows * d); // h_mid
         SharedArena.sizeFloats(&act_bytes, total_rows * d); // normed
         SharedArena.sizeFloats(&act_bytes, total_rows); // inv_rms
         SharedArena.sizeFloats(&act_bytes, total_rows * q_proj_out); // q_raw
@@ -2549,6 +2580,7 @@ pub const StreamingQwen38LayerGpu = struct {
 
         const h_buf = self.act_arena.allocFloats(total_rows * d);
         @memcpy(h_buf.data, h_in);
+        const h_mid_opt = if (capture_ffn) self.act_arena.allocFloats(total_rows * d) else null;
         const normed = self.act_arena.allocFloats(total_rows * d);
         const inv_rms = self.act_arena.allocFloats(total_rows);
         const q_raw = self.act_arena.allocFloats(total_rows * q_proj_out);
@@ -2713,7 +2745,7 @@ pub const StreamingQwen38LayerGpu = struct {
             try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, self.w_o_f32, null, sub_out.slice, total_rows, d, q_dim);
         }
         enc.memoryBarrier();
-        try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+        try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, if (h_mid_opt) |hm| hm.slice else null, total_rows * d);
         enc.memoryBarrier();
 
         try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, self.ffn_norm, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
@@ -2750,6 +2782,8 @@ pub const StreamingQwen38LayerGpu = struct {
             .h_out = h_buf.data,
             .q_rot = q_active.data,
             .k_rot = k_buf.data,
+            .h_mid = if (h_mid_opt) |hm| hm.data else null,
+            .ffn_hidden = if (capture_ffn) ffn.data else null,
         };
     }
 };
@@ -3399,6 +3433,12 @@ pub fn runStreamingWspAdaptersOnly(
                 bi_scores,
                 layer_ret_scores,
             );
+        }
+        if (opts.overrides.custom_dec1_layers) |cl| {
+            spec.mapping.dec1_count = cl.len;
+            spec.mapping.layers_per_stack = cl.len;
+            for (cl, 0..) |t_li, i| spec.mapping.dec1_layers[i] = t_li;
+            spec.mapping.dec1_start = cl[0];
         }
         conv_init.applyTeacherHeteroMasksToConfig(t_cfg, &spec.mapping, &spec.target_cfg);
     }

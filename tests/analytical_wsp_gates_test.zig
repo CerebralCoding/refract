@@ -980,3 +980,429 @@ test "AWSP-G5-G6-G7: Genuine HierGen causality, closed-form RecGen bottleneck co
     defer f_load.deinit();
     try testing.expectEqualSlices(f32, try f_orig.logits.asSliceConst(f32), try f_load.logits.asSliceConst(f32));
 }
+
+test "AWSP-P2: fast dual-space W_down ridge matches reference and paired bootstrap is deterministic" {
+    const allocator = testing.allocator;
+    const block_compile = conversion.block_compile;
+    const phase2_eval = conversion.phase2_eval;
+
+    const n_tr: usize = 24;
+    const n_va: usize = 12;
+    const d_ff: usize = 48;
+    const d_m: usize = 16;
+
+    var rng = reference.DeterministicRng.init(2026_1214);
+    const phi_tr = try allocator.alloc(f32, n_tr * d_ff);
+    defer allocator.free(phi_tr);
+    const phi_va = try allocator.alloc(f32, n_va * d_ff);
+    defer allocator.free(phi_va);
+    const h_pre_tr = try allocator.alloc(f32, n_tr * d_m);
+    defer allocator.free(h_pre_tr);
+    const h_pre_va = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(h_pre_va);
+    const w0 = try allocator.alloc(f32, d_m * d_ff);
+    defer allocator.free(w0);
+    const w_true = try allocator.alloc(f32, d_m * d_ff);
+    defer allocator.free(w_true);
+
+    for (phi_tr) |*v| v.* = rng.nextNormal(0.5);
+    for (phi_va) |*v| v.* = rng.nextNormal(0.5);
+    for (h_pre_tr) |*v| v.* = rng.nextNormal(0.3);
+    for (h_pre_va) |*v| v.* = rng.nextNormal(0.3);
+    for (w0, w_true) |*a, *b| {
+        a.* = rng.nextNormal(0.1);
+        b.* = a.* + rng.nextNormal(0.08);
+    }
+
+    const y_tr = try allocator.alloc(f32, n_tr * d_m);
+    defer allocator.free(y_tr);
+    const y_va = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(y_va);
+    photon.ops.linear(phi_tr, w_true, null, n_tr, d_ff, d_m, y_tr);
+    photon.ops.linear(phi_va, w_true, null, n_va, d_ff, d_m, y_va);
+    for (0..n_tr * d_m) |i| y_tr[i] += h_pre_tr[i];
+    for (0..n_va * d_m) |i| y_va[i] += h_pre_va[i];
+
+    const lam_grid = [_]f64{ 1e-3, 1e-2, 1e-1, 1.0, 10.0 };
+
+    const w_ref = try allocator.dupe(f32, w0);
+    defer allocator.free(w_ref);
+    const ref_rep = try awsp.fitStackOutputResidualClosedForm(
+        allocator,
+        phi_tr,
+        h_pre_tr,
+        y_tr,
+        phi_va,
+        h_pre_va,
+        y_va,
+        w_ref,
+        n_tr,
+        n_va,
+        d_ff,
+        d_m,
+        &lam_grid,
+    );
+
+    const w_fast = try allocator.alloc(f32, d_m * d_ff);
+    defer allocator.free(w_fast);
+    const h_out_tr = try allocator.alloc(f32, n_tr * d_m);
+    defer allocator.free(h_out_tr);
+    const h_out_va = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(h_out_va);
+    const fast_rep = try block_compile.fitWDownDualRidgeFast(
+        allocator,
+        phi_tr,
+        h_pre_tr,
+        y_tr,
+        phi_va,
+        h_pre_va,
+        y_va,
+        w0,
+        n_tr,
+        n_va,
+        d_ff,
+        d_m,
+        &lam_grid,
+        w_fast,
+        h_out_tr,
+        h_out_va,
+    );
+
+    try testing.expect(!fast_rep.kept_prior);
+    try testing.expectEqual(ref_rep.ridge_report.chosen_lambda_rel, fast_rep.chosen_lambda_rel);
+    try testing.expectApproxEqAbs(ref_rep.comm_err_before_val, fast_rep.comm_val_before, 1e-5);
+    try testing.expectApproxEqAbs(ref_rep.comm_err_after_val, fast_rep.comm_val_after, 1e-5);
+    const w_err = awsp.computeTensorErrorsF32(w_ref, w_fast);
+    try testing.expect(w_err.rel_l2_err <= 1e-4);
+
+    // Check dual-space output prediction matches explicit matmul `h_pre_va + phi_va @ w_fast^T`
+    const h_check = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(h_check);
+    photon.ops.linear(phi_va, w_fast, null, n_va, d_ff, d_m, h_check);
+    for (0..n_va * d_m) |i| h_check[i] += h_pre_va[i];
+    try testing.expect(awsp.computeTensorErrorsF32(h_check, h_out_va).rel_l2_err <= 1e-4);
+
+    // Paired bootstrap CI sanity & determinism
+    const ref_w = [_]f64{ 2.50, 2.60, 2.40, 2.55, 2.48, 2.62 };
+    const cand_w = [_]f64{ 2.52, 2.63, 2.42, 2.58, 2.50, 2.65 };
+    const b1 = try phase2_eval.computePairedBootstrapDelta(allocator, &ref_w, &cand_w, 42, 500);
+    const b2 = try phase2_eval.computePairedBootstrapDelta(allocator, &ref_w, &cand_w, 42, 500);
+    try testing.expectEqual(b1.rel_ppl_delta, b2.rel_ppl_delta);
+    try testing.expectEqual(b1.rel_ppl_ci95_low, b2.rel_ppl_ci95_low);
+    try testing.expectEqual(b1.rel_ppl_ci95_high, b2.rel_ppl_ci95_high);
+    try testing.expect(b1.rel_ppl_ci95_low <= b1.rel_ppl_delta and b1.rel_ppl_delta <= b1.rel_ppl_ci95_high);
+}
+
+test "AWSP-P2-G6: Metal summarize_kv_blocks and 4-region one-softmax background parity & zero double-counting" {
+    const allocator = testing.allocator;
+    const metal = refract.metal;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    var rng = reference.DeterministicRng.init(2026_606);
+    const n_heads: usize = 4;
+    const n_kv_heads: usize = 2;
+    const head_dim: usize = 64;
+    const kv_dim = n_kv_heads * head_dim;
+    const q_dim = n_heads * head_dim;
+    const prefix_len: usize = 2;
+    const chunk_size: usize = 4;
+    const block_size: usize = 4; // B = 4
+    const swa_window: usize = 8;
+    const ring_cap: usize = swa_window + 1; // 9
+    const num_bg_blocks: usize = 5; // covers tokens 0..19 (all strictly before q_start = 24 - 8 = 16? wait: p=28 -> q_start=20!)
+    const start_tok_pos: usize = 28; // q_start = 20, ring holds positions 20..28 (9 slots)
+    const recall_blocks = [_]usize{ 1, 3 }; // refined blocks (2 blocks = 8 rows in k_recall)
+    const recall_len: usize = recall_blocks.len * block_size;
+
+    // 1. Build synthetic KV history for 20 background tokens + 9 ring tokens + 2 prefix tokens + 1 query
+    const bg_tok_k = try allocator.alloc(f32, num_bg_blocks * block_size * kv_dim);
+    defer allocator.free(bg_tok_k);
+    const bg_tok_v = try allocator.alloc(f32, num_bg_blocks * block_size * kv_dim);
+    defer allocator.free(bg_tok_v);
+    for (bg_tok_k) |*x| x.* = rng.nextNormal(0.6);
+    for (bg_tok_v) |*x| x.* = rng.nextNormal(0.6);
+
+    const k_pref_h = try allocator.alloc(f32, prefix_len * kv_dim);
+    defer allocator.free(k_pref_h);
+    const v_pref_h = try allocator.alloc(f32, prefix_len * kv_dim);
+    defer allocator.free(v_pref_h);
+    for (k_pref_h) |*x| x.* = rng.nextNormal(0.6);
+    for (v_pref_h) |*x| x.* = rng.nextNormal(0.6);
+
+    const k_ring_h = try allocator.alloc(f32, ring_cap * kv_dim);
+    defer allocator.free(k_ring_h);
+    const v_ring_h = try allocator.alloc(f32, ring_cap * kv_dim);
+    defer allocator.free(v_ring_h);
+    for (k_ring_h) |*x| x.* = rng.nextNormal(0.6);
+    for (v_ring_h) |*x| x.* = rng.nextNormal(0.6);
+
+    const k_rec_h = try allocator.alloc(f32, recall_len * kv_dim);
+    defer allocator.free(k_rec_h);
+    const v_rec_h = try allocator.alloc(f32, recall_len * kv_dim);
+    defer allocator.free(v_rec_h);
+    for (recall_blocks, 0..) |rb, ri| {
+        @memcpy(
+            k_rec_h[ri * block_size * kv_dim ..][0 .. block_size * kv_dim],
+            bg_tok_k[rb * block_size * kv_dim ..][0 .. block_size * kv_dim],
+        );
+        @memcpy(
+            v_rec_h[ri * block_size * kv_dim ..][0 .. block_size * kv_dim],
+            bg_tok_v[rb * block_size * kv_dim ..][0 .. block_size * kv_dim],
+        );
+    }
+
+    const q_h = try allocator.alloc(f32, q_dim);
+    defer allocator.free(q_h);
+    for (q_h) |*x| x.* = rng.nextNormal(0.6);
+
+    // 2. Upload buffers to Metal and run `summarize_kv_blocks_f32`
+    var b_tok_k = try device.allocShared(bg_tok_k.len * @sizeOf(f32));
+    defer b_tok_k.deinit();
+    try b_tok_k.writeSlice(f32, bg_tok_k);
+    var b_tok_v = try device.allocShared(bg_tok_v.len * @sizeOf(f32));
+    defer b_tok_v.deinit();
+    try b_tok_v.writeSlice(f32, bg_tok_v);
+    var b_bg_k = try device.allocShared(num_bg_blocks * kv_dim * @sizeOf(f32));
+    defer b_bg_k.deinit();
+    var b_bg_v = try device.allocShared(num_bg_blocks * kv_dim * @sizeOf(f32));
+    defer b_bg_v.deinit();
+
+    {
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try kernels.encodeSummarizeKvBlocks(
+            &enc,
+            metal.BufferSlice.whole(&b_tok_k),
+            metal.BufferSlice.whole(&b_tok_v),
+            metal.BufferSlice.whole(&b_bg_k),
+            metal.BufferSlice.whole(&b_bg_v),
+            0,
+            0,
+            num_bg_blocks,
+            block_size,
+            0,
+            n_kv_heads,
+            head_dim,
+        );
+        enc.end();
+        _ = try cmd.commitAndWait(null, "p2_g6_summarize");
+    }
+
+    const gpu_bg_k = try b_bg_k.asSliceConst(f32);
+    const gpu_bg_v = try b_bg_v.asSliceConst(f32);
+    const cpu_bg_k = try allocator.alloc(f32, num_bg_blocks * kv_dim);
+    defer allocator.free(cpu_bg_k);
+    const cpu_bg_v = try allocator.alloc(f32, num_bg_blocks * kv_dim);
+    defer allocator.free(cpu_bg_v);
+    @memset(cpu_bg_k, 0.0);
+    @memset(cpu_bg_v, 0.0);
+    for (0..num_bg_blocks) |b| {
+        for (0..block_size) |s| {
+            for (0..kv_dim) |c| {
+                cpu_bg_k[b * kv_dim + c] += bg_tok_k[(b * block_size + s) * kv_dim + c] / @as(f32, @floatFromInt(block_size));
+                cpu_bg_v[b * kv_dim + c] += bg_tok_v[(b * block_size + s) * kv_dim + c] / @as(f32, @floatFromInt(block_size));
+            }
+        }
+    }
+    try testing.expect(awsp.computeTensorErrorsF32(cpu_bg_k, gpu_bg_k).rel_l2_err <= 1e-6);
+    try testing.expect(awsp.computeTensorErrorsF32(cpu_bg_v, gpu_bg_v).rel_l2_err <= 1e-6);
+
+    // 3. Compare Metal 4-region `causal_sdpa_swa_recall_bg_f32` vs:
+    //    (A) 3-region exact recall when ALL bg blocks are masked (-1e30)
+    //    (B) Exact FP64 CPU 4-region one-softmax when blocks {1, 3} are masked (recalled) & {0, 2, 4} are unrefined!
+    var b_q = try device.allocShared(q_dim * @sizeOf(f32));
+    defer b_q.deinit();
+    try b_q.writeSlice(f32, q_h);
+    var b_kp = try device.allocShared(k_pref_h.len * @sizeOf(f32));
+    defer b_kp.deinit();
+    try b_kp.writeSlice(f32, k_pref_h);
+    var b_vp = try device.allocShared(v_pref_h.len * @sizeOf(f32));
+    defer b_vp.deinit();
+    try b_vp.writeSlice(f32, v_pref_h);
+    var b_kr = try device.allocShared(k_rec_h.len * @sizeOf(f32));
+    defer b_kr.deinit();
+    try b_kr.writeSlice(f32, k_rec_h);
+    var b_vr = try device.allocShared(v_rec_h.len * @sizeOf(f32));
+    defer b_vr.deinit();
+    try b_vr.writeSlice(f32, v_rec_h);
+    var b_kring = try device.allocShared(k_ring_h.len * @sizeOf(f32));
+    defer b_kring.deinit();
+    try b_kring.writeSlice(f32, k_ring_h);
+    var b_vring = try device.allocShared(v_ring_h.len * @sizeOf(f32));
+    defer b_vring.deinit();
+    try b_vring.writeSlice(f32, v_ring_h);
+    var b_lw = try device.allocShared(num_bg_blocks * @sizeOf(f32));
+    defer b_lw.deinit();
+    var b_out3 = try device.allocShared(q_dim * @sizeOf(f32));
+    defer b_out3.deinit();
+    var b_out4_allref = try device.allocShared(q_dim * @sizeOf(f32));
+    defer b_out4_allref.deinit();
+    var b_out4_mix = try device.allocShared(q_dim * @sizeOf(f32));
+    defer b_out4_mix.deinit();
+
+    // (A) All-refined parity
+    {
+        const lw = try b_lw.asSliceMut(f32);
+        @memset(lw, -1.0e30);
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try kernels.encodeCausalSdpaSwaRecall(
+            &enc,
+            metal.BufferSlice.whole(&b_q),
+            metal.BufferSlice.whole(&b_kp),
+            metal.BufferSlice.whole(&b_vp),
+            metal.BufferSlice.whole(&b_kr),
+            metal.BufferSlice.whole(&b_vr),
+            metal.BufferSlice.whole(&b_kring),
+            metal.BufferSlice.whole(&b_vring),
+            metal.BufferSlice.whole(&b_out3),
+            1,
+            prefix_len,
+            recall_len,
+            chunk_size,
+            swa_window,
+            start_tok_pos,
+            ring_cap,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        );
+        try kernels.encodeCausalSdpaSwaRecallBg(
+            &enc,
+            metal.BufferSlice.whole(&b_q),
+            metal.BufferSlice.whole(&b_kp),
+            metal.BufferSlice.whole(&b_vp),
+            metal.BufferSlice.whole(&b_kr),
+            metal.BufferSlice.whole(&b_vr),
+            metal.BufferSlice.whole(&b_kring),
+            metal.BufferSlice.whole(&b_vring),
+            metal.BufferSlice.whole(&b_bg_k),
+            metal.BufferSlice.whole(&b_bg_v),
+            metal.BufferSlice.whole(&b_lw),
+            metal.BufferSlice.whole(&b_out4_allref),
+            1,
+            prefix_len,
+            recall_len,
+            num_bg_blocks,
+            chunk_size,
+            swa_window,
+            start_tok_pos,
+            ring_cap,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        );
+        enc.end();
+        _ = try cmd.commitAndWait(null, "p2_g6_allref");
+    }
+    const o3 = try b_out3.asSliceConst(f32);
+    const o4_all = try b_out4_allref.asSliceConst(f32);
+    try testing.expect(awsp.computeTensorErrorsF32(o3, o4_all).rel_l2_err <= 1e-6);
+
+    // (B) Selective recall {1, 3} + unrefined coarse mean background {0, 2, 4} vs exact FP64 CPU reference
+    const log_b: f32 = @floatCast(@log(@as(f64, @floatFromInt(block_size))));
+    {
+        const lw = try b_lw.asSliceMut(f32);
+        @memset(lw, log_b);
+        for (recall_blocks) |rb| lw[rb] = -1.0e30;
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try kernels.encodeCausalSdpaSwaRecallBg(
+            &enc,
+            metal.BufferSlice.whole(&b_q),
+            metal.BufferSlice.whole(&b_kp),
+            metal.BufferSlice.whole(&b_vp),
+            metal.BufferSlice.whole(&b_kr),
+            metal.BufferSlice.whole(&b_vr),
+            metal.BufferSlice.whole(&b_kring),
+            metal.BufferSlice.whole(&b_vring),
+            metal.BufferSlice.whole(&b_bg_k),
+            metal.BufferSlice.whole(&b_bg_v),
+            metal.BufferSlice.whole(&b_lw),
+            metal.BufferSlice.whole(&b_out4_mix),
+            1,
+            prefix_len,
+            recall_len,
+            num_bg_blocks,
+            chunk_size,
+            swa_window,
+            start_tok_pos,
+            ring_cap,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        );
+        enc.end();
+        _ = try cmd.commitAndWait(null, "p2_g6_mix");
+    }
+
+    const cpu_mix = try allocator.alloc(f32, q_dim);
+    defer allocator.free(cpu_mix);
+    const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+    const group_size = n_heads / n_kv_heads;
+    const q_start = start_tok_pos - swa_window;
+    for (0..n_heads) |h| {
+        const kvh = h / group_size;
+        const qv = q_h[h * head_dim ..][0..head_dim];
+        var m_max: f64 = -std.math.inf(f64);
+        var z_sum: f64 = 0.0;
+        var acc: [head_dim]f64 = @splat(0.0);
+
+        const addKey = struct {
+            fn f(
+                q_s: []const f32,
+                k_s: []const f32,
+                v_s: []const f32,
+                sc: f64,
+                bias: f64,
+                mm: *f64,
+                zz: *f64,
+                aa: *[head_dim]f64,
+            ) void {
+                var dot: f64 = 0.0;
+                for (0..head_dim) |d| dot += @as(f64, q_s[d]) * @as(f64, k_s[d]);
+                const score = dot * sc + bias;
+                if (zz.* == 0.0) {
+                    mm.* = score;
+                    zz.* = 1.0;
+                    for (0..head_dim) |d| aa[d] = v_s[d];
+                } else {
+                    const nm = @max(mm.*, score);
+                    const rs = @exp(mm.* - nm);
+                    const w = @exp(score - nm);
+                    zz.* = zz.* * rs + w;
+                    for (0..head_dim) |d| aa[d] = aa[d] * rs + w * @as(f64, v_s[d]);
+                    mm.* = nm;
+                }
+            }
+        }.f;
+
+        for (0..prefix_len) |i| {
+            addKey(qv, k_pref_h[i * kv_dim + kvh * head_dim ..][0..head_dim], v_pref_h[i * kv_dim + kvh * head_dim ..][0..head_dim], scale, 0.0, &m_max, &z_sum, &acc);
+        }
+        for (0..recall_len) |i| {
+            addKey(qv, k_rec_h[i * kv_dim + kvh * head_dim ..][0..head_dim], v_rec_h[i * kv_dim + kvh * head_dim ..][0..head_dim], scale, 0.0, &m_max, &z_sum, &acc);
+        }
+        for (q_start..start_tok_pos + 1) |pos| {
+            const slot = pos % ring_cap;
+            addKey(qv, k_ring_h[slot * kv_dim + kvh * head_dim ..][0..head_dim], v_ring_h[slot * kv_dim + kvh * head_dim ..][0..head_dim], scale, 0.0, &m_max, &z_sum, &acc);
+        }
+        for (0..num_bg_blocks) |b| {
+            if (b == 1 or b == 3) continue; // refined -> must not double-count!
+            addKey(qv, cpu_bg_k[b * kv_dim + kvh * head_dim ..][0..head_dim], cpu_bg_v[b * kv_dim + kvh * head_dim ..][0..head_dim], scale, @as(f64, log_b), &m_max, &z_sum, &acc);
+        }
+        for (0..head_dim) |d| cpu_mix[h * head_dim + d] = @floatCast(acc[d] / z_sum);
+    }
+    const o4_mix = try b_out4_mix.asSliceConst(f32);
+    const mix_err = awsp.computeTensorErrorsF32(cpu_mix, o4_mix);
+    try testing.expect(mix_err.rel_l2_err <= 1e-5);
+    // Confirm unrefined coarse background actually changes output vs sparse-only!
+    try testing.expect(awsp.computeTensorErrorsF32(o3, o4_mix).rel_l2_err > 1e-3);
+}

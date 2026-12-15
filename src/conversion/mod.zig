@@ -8,6 +8,9 @@ pub const gdn_lift = @import("gdn_lift.zig");
 pub const hier_attn = @import("hier_attn.zig");
 pub const analytical_wsp = @import("analytical_wsp.zig");
 pub const analytical_pipeline = @import("analytical_pipeline.zig");
+pub const phase2_eval = @import("phase2_eval.zig");
+pub const block_compile = @import("block_compile.zig");
+pub const phase2_pipeline = @import("phase2_pipeline.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;

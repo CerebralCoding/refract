@@ -148,6 +148,22 @@ const CliOptions = struct {
     compile_recgen: bool = false,
     export_rfrt_path: ?[]const u8 = null,
     ledger_out_path: ?[]const u8 = null,
+    // Experimental Phase II strictly gradient-free pipeline (`exp/wsp`)
+    phase2_mode: ?conversion.phase2_pipeline.Phase2Mode = null,
+    phase2_rfrt_path: ?[]const u8 = null,
+    native_hint8_rfrt_path: ?[]const u8 = null,
+    phase2_run_id: []const u8 = "p2_default",
+    phase2_max_context: usize = 4096,
+    phase2_use_test_split: bool = false,
+    phase2_profile_layers: bool = false,
+    phase2_prune_count: usize = 0,
+    phase2_prune_layers_csv: ?[]const u8 = null,
+    phase2_prune_gdn_only: bool = false,
+    phase2_compile_mode: conversion.block_compile.CompileMode = .absorb_and_heal_cascade,
+    phase2_no_build_photon: bool = false,
+    phase2_recgen_horizons_csv: []const u8 = "64,256,1024",
+    phase2_no_capabilities: bool = false,
+    phase2_one_softmax_bg: generation.OneSoftmaxBgMode = .none,
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -585,6 +601,62 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.ledger_out_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--phase2-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_mode = conversion.phase2_pipeline.Phase2Mode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--phase2-rfrt")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_rfrt_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--native-hint8-rfrt")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.native_hint8_rfrt_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--run-id")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_run_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--max-context")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_max_context = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--use-test-split")) {
+            opts.phase2_use_test_split = true;
+        } else if (std.mem.eql(u8, arg, "--profile-layers")) {
+            opts.phase2_profile_layers = true;
+        } else if (std.mem.eql(u8, arg, "--prune-count")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_prune_count = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--prune-layers")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_prune_layers_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--prune-gdn-only")) {
+            opts.phase2_prune_gdn_only = true;
+        } else if (std.mem.eql(u8, arg, "--compile-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_compile_mode = conversion.block_compile.CompileMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--no-build-photon")) {
+            opts.phase2_no_build_photon = true;
+        } else if (std.mem.eql(u8, arg, "--recgen-horizons")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase2_recgen_horizons_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-capabilities")) {
+            opts.phase2_no_capabilities = true;
+        } else if (std.mem.eql(u8, arg, "--one-softmax-bg")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            if (std.mem.eql(u8, args[i], "none")) {
+                opts.phase2_one_softmax_bg = .none;
+            } else if (std.mem.eql(u8, args[i], "mean")) {
+                opts.phase2_one_softmax_bg = .mean;
+            } else {
+                return error.InvalidArguments;
+            }
         } else {
             return error.InvalidArguments;
         }
@@ -1225,6 +1297,47 @@ pub fn main(init: std.process.Init) !void {
             formatSec(nowNs() -| t0),
         });
         try out.flush();
+        return;
+    }
+
+    // Experimental Phase II strictly gradient-free analytical PHOTON pipeline (`exp/wsp`)
+    if (opts.phase2_mode) |p2_mode| {
+        try conversion.phase2_pipeline.runPhase2Pipeline(gpa, io, .{
+            .mode = p2_mode,
+            .hf_dir = opts.hf_dir,
+            .corpus_dir = opts.corpus_dir,
+            .phase2_rfrt_path = opts.phase2_rfrt_path,
+            .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+            .export_rfrt_path = opts.export_rfrt_path,
+            .ledger_out_path = opts.ledger_out_path orelse "docs/experiments/wsp/phase2_ledger.jsonl",
+            .run_id = opts.phase2_run_id,
+            .chunk_sizes = opts.chunk_sizes,
+            .enc1_layers = opts.enc1_layers,
+            .enc2_layers = opts.enc2_layers,
+            .dec2_layers = opts.dec2_layers,
+            .swa_window = opts.swa_window,
+            .sparse_recall_k = opts.sparse_recall_k,
+            .indexer_dim = opts.indexer_dim,
+            .indexer_heads = opts.indexer_heads,
+            .bos_sink_conv1 = opts.bos_sink_conv1,
+            .lambda_rel = opts.ridge_lambda,
+            .cal_tokens = opts.wsp_cal_tokens,
+            .seq_len = opts.seq_len,
+            .eval_windows = opts.eval_windows_cap,
+            .max_context = opts.phase2_max_context,
+            .seed = opts.seed,
+            .use_test_split = opts.phase2_use_test_split,
+            .compile_recgen = opts.compile_recgen,
+            .profile_layers = opts.phase2_profile_layers,
+            .prune_count = opts.phase2_prune_count,
+            .prune_layers_csv = opts.phase2_prune_layers_csv,
+            .prune_gdn_only = opts.phase2_prune_gdn_only,
+            .compile_mode = opts.phase2_compile_mode,
+            .build_photon = !opts.phase2_no_build_photon,
+            .recgen_horizons_csv = opts.phase2_recgen_horizons_csv,
+            .run_capabilities = !opts.phase2_no_capabilities,
+            .one_softmax_bg_mode = opts.phase2_one_softmax_bg,
+        }, out);
         return;
     }
 

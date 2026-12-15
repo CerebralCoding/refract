@@ -3432,6 +3432,10 @@ pub const DistillStepOptions = struct {
     logit_chunk_rows: usize = DEFAULT_LOGIT_CHUNK_ROWS,
     /// When true, materializes the full `[B*T, V]` `last_logits_view` (used by `evalNeedleRecall`).
     retain_full_logits: bool = false,
+    /// Optional per-window mean NLL output slice (`[batch_size]`, populated on `do_backward == false` evals).
+    out_per_window_nll: ?[]f64 = null,
+    /// Optional final `dec[0]` pre-`lm_head` hidden states (`[batch_size * (seq_len - 1) * d_0_dec]`) for streamed KL eval.
+    out_dec0_hidden: ?[]f32 = null,
     /// When true, stores only per-layer inputs `h_in` in `act_arena` and recomputes each layer's
     /// forward intermediates on the fly in backward (`~15x` lower activation UMA, bit-exact gradients).
     grad_checkpoint: bool = false,
@@ -8011,11 +8015,22 @@ pub const MetalDistillEngine = struct {
         var nll_sum: f64 = 0.0;
         var kl_sum: f64 = 0.0;
         for (0..batch_size) |b| {
+            var win_nll_sum: f64 = 0.0;
             for (1..seq_len) |p| {
                 const idx = b * seq_len + p;
                 const w: f64 = if (use_row_weights) @as(f64, @floatCast(row_weights_view.data[idx])) else 1.0;
-                nll_sum += w * @as(f64, @floatCast(row_nll.data[idx]));
+                const rn = w * @as(f64, @floatCast(row_nll.data[idx]));
+                nll_sum += rn;
+                win_nll_sum += rn;
                 kl_sum += w * @as(f64, @floatCast(row_kl.data[idx]));
+                if (step_opts.out_dec0_hidden) |h_dst| {
+                    const dst_row = b * num_targets_per_seq + (p - 1);
+                    const src_row = b * seq_len + p;
+                    @memcpy(h_dst[dst_row * d_0_dec ..][0..d_0_dec], level_caches[0].dec_reconstructions.data[src_row * d_0_dec ..][0..d_0_dec]);
+                }
+            }
+            if (step_opts.out_per_window_nll) |wn_dst| {
+                wn_dst[b] = win_nll_sum / @as(f64, @floatFromInt(num_targets_per_seq));
             }
         }
         const total_targets = batch_size * num_targets_per_seq;
@@ -8986,6 +9001,87 @@ pub const MetalDistillEngine = struct {
                 .{
                     .zero_coarse_prefix_lvl0 = zero_coarse_prefix_lvl0,
                     .sparse_recall_top_k_override = sparse_recall_k_override,
+                },
+            );
+            const w_f: f64 = @floatFromInt(res.valid_targets);
+            const b_f: f64 = @floatFromInt(slice.len);
+            total_nll += res.token_nll * w_f;
+            total_rec += res.rec_loss * b_f;
+            total_targets += res.valid_targets;
+            idx = end;
+        }
+
+        if (total_targets == 0) {
+            return .{ .token_nll = 0.0, .perplexity = 1.0, .rec_loss = 0.0, .total_targets = 0 };
+        }
+        const mean_nll = total_nll / @as(f64, @floatFromInt(total_targets));
+        return .{
+            .token_nll = mean_nll,
+            .perplexity = @exp(mean_nll),
+            .rec_loss = total_rec / @as(f64, @floatFromInt(windows.len)),
+            .total_targets = total_targets,
+        };
+    }
+
+    pub const DetailedEvalResult = struct {
+        token_nll: f64,
+        perplexity: f64,
+        rec_loss: f64,
+        total_targets: usize,
+    };
+
+    /// Evaluates held-out windows on Metal GPU with per-window NLL recording and optional
+    /// final `dec[0]` hidden state capture (for memory-bounded streamed exact KL & top-k evaluation).
+    pub fn evalWindowsMetalDetailed(
+        self: *MetalDistillEngine,
+        windows: []const []const u32,
+        loss_cfg: LossConfig,
+        eval_batch_size: usize,
+        zero_coarse_prefix_lvl0: bool,
+        sparse_recall_k_override: ?u32,
+        per_window_nll_out: ?[]f64,
+        dec0_hidden_out: ?[]f32,
+    ) Error!DetailedEvalResult {
+        if (windows.len == 0) {
+            return .{ .token_nll = 0.0, .perplexity = 1.0, .rec_loss = 0.0, .total_targets = 0 };
+        }
+        const bs = @max(eval_batch_size, 1);
+        const seq_len = windows[0].len;
+        const targets_per_win = seq_len - 1;
+        const d_0_dec = self.config.d0Dec();
+        const dummy_mask = TrainableMask{};
+        const d_cfg = DistillLossConfig{
+            .lambda_ce = 1.0,
+            .lambda_kl = 0.0,
+            .temperature = 1.0,
+            .loss_cfg = loss_cfg,
+        };
+
+        var total_nll: f64 = 0.0;
+        var total_rec: f64 = 0.0;
+        var total_targets: usize = 0;
+
+        var idx: usize = 0;
+        while (idx < windows.len) {
+            const end = @min(idx + bs, windows.len);
+            const slice = windows[idx..end];
+            const wn_sub: ?[]f64 = if (per_window_nll_out) |pwn| pwn[idx..end] else null;
+            const h_sub: ?[]f32 = if (dec0_hidden_out) |hd|
+                hd[idx * targets_per_win * d_0_dec .. end * targets_per_win * d_0_dec]
+            else
+                null;
+            const res = try self.forwardBackwardBatchDistillEx(
+                slice,
+                &dummy_mask,
+                .none,
+                d_cfg,
+                0.0,
+                false,
+                .{
+                    .zero_coarse_prefix_lvl0 = zero_coarse_prefix_lvl0,
+                    .sparse_recall_top_k_override = sparse_recall_k_override,
+                    .out_per_window_nll = wn_sub,
+                    .out_dec0_hidden = h_sub,
                 },
             );
             const w_f: f64 = @floatFromInt(res.valid_targets);
@@ -11205,6 +11301,22 @@ pub const MetalDistillEngine = struct {
             },
             .concat => return error.UnsupportedOperation,
         }
+    }
+
+    /// Updates a specific `dec[1]` (level 0 decoder) layer's FFN `w_down` weights in both FP32 and BF16 GPU views.
+    /// Used by strictly gradient-free analytical macro-block compilation (Phase II P2-G3/P2-G5).
+    pub fn updateDec1LayerWDown(
+        self: *MetalDistillEngine,
+        layer_idx: usize,
+        w_down: []const f32,
+    ) Error!void {
+        const layers = self.params.w.levels[0].decoder.layers;
+        if (layer_idx >= layers.len) return error.ShapeMismatch;
+        const bf16_view: ?SharedU16View = if (self.params.w_bf16) |*wb|
+            wb.levels[0].decoder.layers[layer_idx].w_down
+        else
+            null;
+        try copyHostF32ToViews(w_down, layers[layer_idx].w_down, bf16_view);
     }
 
     /// Streams backbone weights 1 layer at a time from a HuggingFace safetensors directory directly into

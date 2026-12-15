@@ -226,6 +226,8 @@ pub const AsymmetricOverrides = struct {
     d_0_enc: ?usize = null,
     level1_chunker_type: ?photon.ChunkerType = null,
     use_stride_rope: bool = false,
+    /// Optional explicit list of teacher layer indices for `dec[1]` (overrides BI/default selection).
+    custom_dec1_layers: ?[]const usize = null,
 };
 
 pub const MAX_STACK_LAYERS: usize = 64;
@@ -393,7 +395,8 @@ pub fn resolveTargetSpecEx(
     const has_explicit_stack_override = overrides.enc1_layers != null or
         overrides.enc2_layers != null or
         overrides.dec2_layers != null or
-        overrides.dec1_layers != null;
+        overrides.dec1_layers != null or
+        overrides.custom_dec1_layers != null;
 
     if (preset == .qwen38_27b or (preset == .auto and teacher_cfg.isQwen38_27B() and layer_map_mode != .full_dec1)) {
         if (preset == .qwen38_27b and !teacher_cfg.isQwen38_27B()) return error.IncompatibleDimensions;
@@ -401,9 +404,9 @@ pub fn resolveTargetSpecEx(
         const enc1_c: usize = overrides.enc1_layers orelse defaults[0];
         const enc2_c: usize = overrides.enc2_layers orelse defaults[1];
         const dec2_c: usize = overrides.dec2_layers orelse defaults[2];
-        const dec1_c: usize = overrides.dec1_layers orelse defaults[3];
+        const dec1_c: usize = if (overrides.custom_dec1_layers) |cl| cl.len else overrides.dec1_layers orelse defaults[3];
 
-        const mapping = try computeHeterogeneousAsymmetricLayerMapping(
+        var mapping = try computeHeterogeneousAsymmetricLayerMapping(
             teacher_cfg,
             enc1_c,
             enc2_c,
@@ -412,6 +415,12 @@ pub fn resolveTargetSpecEx(
             null,
             null,
         );
+        if (overrides.custom_dec1_layers) |cl| {
+            mapping.dec1_count = cl.len;
+            mapping.layers_per_stack = cl.len;
+            for (cl, 0..) |t_li, i| mapping.dec1_layers[i] = t_li;
+            mapping.dec1_start = cl[0];
+        }
         const c1: usize = if (overrides.chunk_sizes) |cs| cs[0] else 4;
         const c2: usize = if (overrides.chunk_sizes) |cs| cs[1] else 4;
         const r1: usize = if (overrides.prefix_lens) |ps| ps[0] else 2;
@@ -456,14 +465,20 @@ pub fn resolveTargetSpecEx(
         const enc1_c: usize = if (overrides.enc1_layers) |v| v else if (layer_map_mode == .full_dec1) (if (is_hetero) defaults[0] else 1) else defaults[0];
         const enc2_c: usize = if (overrides.enc2_layers) |v| v else if (layer_map_mode == .full_dec1) (if (is_hetero) defaults[1] else 1) else defaults[1];
         const dec2_c: usize = if (overrides.dec2_layers) |v| v else if (layer_map_mode == .full_dec1) (if (is_hetero) defaults[2] else 1) else defaults[2];
-        const dec1_c: usize = if (overrides.dec1_layers) |v| v else if (layer_map_mode == .full_dec1) teacher_cfg.n_layers else defaults[3];
+        const dec1_c: usize = if (overrides.custom_dec1_layers) |cl| cl.len else if (overrides.dec1_layers) |v| v else if (layer_map_mode == .full_dec1) teacher_cfg.n_layers else defaults[3];
 
-        const mapping = if (layer_map_mode == .full_dec1 and !has_explicit_stack_override)
+        var mapping = if (layer_map_mode == .full_dec1 and !has_explicit_stack_override and overrides.custom_dec1_layers == null)
             try computeFullDec1LayerMapping(teacher_cfg.n_layers, enc1_c, enc2_c, dec2_c)
         else if (is_hetero)
             try computeHeterogeneousAsymmetricLayerMapping(teacher_cfg, enc1_c, enc2_c, dec2_c, dec1_c, null, null)
         else
             try computeAsymmetricLayerMapping(teacher_cfg.n_layers, enc1_c, enc2_c, dec2_c, dec1_c, null, null);
+        if (overrides.custom_dec1_layers) |cl| {
+            mapping.dec1_count = cl.len;
+            mapping.layers_per_stack = cl.len;
+            for (cl, 0..) |t_li, i| mapping.dec1_layers[i] = t_li;
+            mapping.dec1_start = cl[0];
+        }
 
         const c1: usize = if (overrides.chunk_sizes) |cs| cs[0] else 4;
         const c2: usize = if (overrides.chunk_sizes) |cs| cs[1] else 4;
