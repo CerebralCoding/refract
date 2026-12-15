@@ -43,6 +43,47 @@ pub const OneSoftmaxBgMode = enum(u8) {
     mean = 1,
 };
 
+/// Opt-in sparse fine-block router policy for Phase III (P3-G1 diagnostics & P3-G2 causal query-aware routing).
+/// Default `.lightning_indexer` preserves 100% canonical ADR-0007 behavior.
+pub const SparseRouterMode = enum(u8) {
+    /// Default ADR-0007 Lightning Indexer on top-level completed meta-contexts `X_{g-1}^(L)`.
+    lightning_indexer = 0,
+    /// Control: deterministic most-recent `K` eligible historical blocks `[E-K .. E-1]`.
+    recent_eligible = 1,
+    /// Control: deterministic seeded random `K` eligible historical blocks from `[0 .. E-1]`.
+    random_eligible = 2,
+    /// Diagnostic ONLY (P3-G1): selects annotated `oracle_target_blocks` (if `< E`), padded up to `K` with recent eligible blocks.
+    needle_oracle = 3,
+    /// Causal query-aware (P3-G2 Family D): live post-RoPE `q` scored against completed block key means `mu_{k,m}`.
+    mean_key_q = 4,
+    /// Causal query-aware (P3-G2 Family E / QUEST): live post-RoPE `q` scored via exact coordinate-extrema upper bound `[k_min, k_max]`.
+    quest_minmax = 5,
+    /// Causal query-aware hybrid: convex combination of QUEST upper bound and midpoint estimate.
+    quest_hybrid = 6,
+    /// Diagnostic ONLY (P3-G1): exact candidate-mass oracle `logsumexp_{i in B_m} (q^T k_i / sqrt(d))` over retained exact fine keys.
+    candidate_exact_mass_oracle = 7,
+
+    pub fn parse(s: []const u8) ?SparseRouterMode {
+        if (std.mem.eql(u8, s, "lightning_indexer")) return .lightning_indexer;
+        if (std.mem.eql(u8, s, "recent_eligible")) return .recent_eligible;
+        if (std.mem.eql(u8, s, "random_eligible")) return .random_eligible;
+        if (std.mem.eql(u8, s, "needle_oracle")) return .needle_oracle;
+        if (std.mem.eql(u8, s, "mean_key_q")) return .mean_key_q;
+        if (std.mem.eql(u8, s, "quest_minmax")) return .quest_minmax;
+        if (std.mem.eql(u8, s, "quest_hybrid")) return .quest_hybrid;
+        if (std.mem.eql(u8, s, "candidate_exact_mass_oracle")) return .candidate_exact_mass_oracle;
+        return null;
+    }
+
+    pub fn isQueryAware(self: SparseRouterMode) bool {
+        return self == .mean_key_q or self == .quest_minmax or self == .quest_hybrid or self == .candidate_exact_mass_oracle;
+    }
+
+    pub fn isDiagnosticOracle(self: SparseRouterMode) bool {
+        return self == .needle_oracle or self == .candidate_exact_mass_oracle;
+    }
+};
+
 /// Explicit fallback classification (PHOTON_SPEC §5.5–§5.6; always `.none` during normal decode).
 pub const FallbackReason = enum(u8) {
     none = 0,
@@ -130,6 +171,24 @@ pub const SessionConfig = struct {
     top_logprobs: u8 = 0,
     /// Opt-in 4-region One-Softmax Coarse Background mode (`.none` preserves canonical 3-region behavior).
     one_softmax_bg_mode: OneSoftmaxBgMode = .none,
+    /// Opt-in additive log-weight calibration bias for approximate coarse background blocks (`0.0` = exact `log(B)`).
+    bg_log_w_bias: f32 = 0.0,
+    /// Opt-in Phase III sparse recall router mode (default `.lightning_indexer` = 100% legacy behavior).
+    sparse_router_mode: SparseRouterMode = .lightning_indexer,
+    /// Deterministic PRNG seed for `.random_eligible` control.
+    router_seed: u64 = 20261215,
+    /// Query-aware decode refresh interval in tokens (`16` = meta-boundary, `4` = chunk-boundary, `1` = every token).
+    router_refresh_interval: u32 = 16,
+    /// Temperature inverse for per-head softmax aggregation in query-aware routing (`1.0` default).
+    router_inv_temp: f32 = 1.0,
+    /// Blend weight for `.quest_hybrid` (`0.5` = 50% upper bound + 50% midpoint).
+    router_hybrid_alpha: f32 = 0.5,
+    /// Minimum full-attention layer fraction `[0.0 .. 1.0)` included in query-aware routing aggregation (e.g. `0.25` skips earliest local layers).
+    router_min_layer_frac: f32 = 0.0,
+    /// Diagnostic ONLY: annotated target block IDs for `.needle_oracle` (ignored in all other modes).
+    oracle_target_blocks: []const u32 = &.{},
+    /// Opt-in Phase III P3-G4 fused HINT8-PC decode path (pre-rotated x_rot + fused SwiGLU + fused AddResidual + stacked projections).
+    use_fused_hint8_decode: bool = false,
 };
 
 pub const SessionReleaseReport = struct {

@@ -164,6 +164,27 @@ const CliOptions = struct {
     phase2_recgen_horizons_csv: []const u8 = "64,256,1024",
     phase2_no_capabilities: bool = false,
     phase2_one_softmax_bg: generation.OneSoftmaxBgMode = .none,
+    // Experimental Phase III strictly gradient-free pipeline (`exp/wsp`)
+    phase3_mode: ?conversion.phase3_pipeline.Phase3Mode = null,
+    phase3_wt2_dir: []const u8 = "zig-out/hf-cache/wikitext2-full",
+    phase3_manifest_out: []const u8 = "docs/experiments/wsp/phase3_manifest.json",
+    phase3_partition: conversion.phase3_eval.CorpusPartitionKind = .fw_dev,
+    phase3_allow_confirmation: bool = false,
+    phase3_prompt_len: usize = 64,
+    phase3_cont_len: usize = 1024,
+    phase3_router_mode: generation.SparseRouterMode = .quest_hybrid,
+    phase3_router_refresh: u32 = 1,
+    phase3_router_inv_temp: f32 = 1.0,
+    phase3_router_hybrid_alpha: f32 = 0.5,
+    phase3_router_min_layer_frac: f32 = 0.5,
+    phase3_bg_log_w_bias: f32 = 0.0,
+    phase3_fused_hint8: bool = false,
+    phase3_needle_trials: usize = 20,
+    phase3_needle_filler_sents: usize = 32,
+    phase3_needle_max_new: usize = 24,
+    phase3_bench_repeats: usize = 5,
+    phase3_run_capabilities: bool = false,
+    phase3_model_label: []const u8 = "photon_cand",
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -657,6 +678,76 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             } else {
                 return error.InvalidArguments;
             }
+        } else if (std.mem.eql(u8, arg, "--phase3-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_mode = conversion.phase3_pipeline.Phase3Mode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--wt2-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_wt2_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--manifest-out")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_manifest_out = args[i];
+        } else if (std.mem.eql(u8, arg, "--partition")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_partition = conversion.phase3_eval.CorpusPartitionKind.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--allow-confirmation")) {
+            opts.phase3_allow_confirmation = true;
+        } else if (std.mem.eql(u8, arg, "--prompt-len")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_prompt_len = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--cont-len")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_cont_len = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--router-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_router_mode = generation.SparseRouterMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--router-refresh")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_router_refresh = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--router-inv-temp")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_router_inv_temp = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--router-hybrid-alpha")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_router_hybrid_alpha = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--router-min-layer-frac")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_router_min_layer_frac = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--bg-log-w-bias")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_bg_log_w_bias = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--fused-hint8")) {
+            opts.phase3_fused_hint8 = true;
+        } else if (std.mem.eql(u8, arg, "--p3-needle-trials")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_needle_trials = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p3-needle-filler")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_needle_filler_sents = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--bench-repeats")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_bench_repeats = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--run-capabilities")) {
+            opts.phase3_run_capabilities = true;
+        } else if (std.mem.eql(u8, arg, "--model-label")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase3_model_label = args[i];
         } else {
             return error.InvalidArguments;
         }
@@ -1297,6 +1388,44 @@ pub fn main(init: std.process.Init) !void {
             formatSec(nowNs() -| t0),
         });
         try out.flush();
+        return;
+    }
+
+    // Experimental Phase III strictly gradient-free analytical PHOTON pipeline (`exp/wsp`)
+    if (opts.phase3_mode) |p3_mode| {
+        try conversion.phase3_pipeline.runPhase3Pipeline(gpa, io, .{
+            .mode = p3_mode,
+            .hf_dir = opts.hf_dir,
+            .corpus_dir = opts.corpus_dir,
+            .wt2_dir = opts.phase3_wt2_dir,
+            .photon_rfrt_path = opts.phase2_rfrt_path,
+            .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+            .ledger_out_path = opts.ledger_out_path orelse "docs/experiments/wsp/phase3_ledger.jsonl",
+            .manifest_out_path = opts.phase3_manifest_out,
+            .run_id = opts.phase2_run_id,
+            .partition = opts.phase3_partition,
+            .allow_confirmation = opts.phase3_allow_confirmation,
+            .prompt_len = opts.phase3_prompt_len,
+            .cont_len = opts.phase3_cont_len,
+            .eval_windows = opts.eval_windows_cap,
+            .max_context_tokens = opts.phase2_max_context,
+            .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 4,
+            .bg_mode = opts.phase2_one_softmax_bg,
+            .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+            .router_mode = opts.phase3_router_mode,
+            .router_refresh_interval = opts.phase3_router_refresh,
+            .router_inv_temp = opts.phase3_router_inv_temp,
+            .router_hybrid_alpha = opts.phase3_router_hybrid_alpha,
+            .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+            .use_fused_hint8_decode = opts.phase3_fused_hint8,
+            .needle_trials = opts.phase3_needle_trials,
+            .needle_filler_sents = opts.phase3_needle_filler_sents,
+            .needle_max_new = opts.phase3_needle_max_new,
+            .bench_repeats = opts.phase3_bench_repeats,
+            .run_capabilities = opts.phase3_run_capabilities,
+            .seed = opts.seed,
+            .model_label = opts.phase3_model_label,
+        });
         return;
     }
 

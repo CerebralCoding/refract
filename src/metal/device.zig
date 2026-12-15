@@ -158,6 +158,14 @@ pub const Device = struct {
         return pipeline_mod.CommandQueue.init(self);
     }
 
+    pub fn hostPhysFootprintBytes() u64 {
+        return c.refract_metal_host_phys_footprint_bytes();
+    }
+
+    pub fn hostResidentBytes() u64 {
+        return c.refract_metal_host_resident_bytes();
+    }
+
     pub fn recordBufferAlloc(self: *Device, mode: buffer_mod.StorageMode, logical: u64, allocated: u64) void {
         switch (mode) {
             .shared => {

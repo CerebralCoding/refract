@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 #import <os/lock.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -607,6 +608,24 @@ bool refract_metal_device_query_info(RefractMetalDevice device, RefractMetalDevi
 
         return true;
     }
+}
+
+uint64_t refract_metal_host_phys_footprint_bytes(void) {
+    task_vm_info_data_t vm_info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return (uint64_t)vm_info.phys_footprint;
+}
+
+uint64_t refract_metal_host_resident_bytes(void) {
+    task_vm_info_data_t vm_info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return (uint64_t)vm_info.resident_size;
 }
 
 uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device) {

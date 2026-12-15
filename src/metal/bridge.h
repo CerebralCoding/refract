@@ -90,6 +90,10 @@ typedef struct RefractMetalCommandTiming {
 /* Monotonic host clock in nanoseconds (CLOCK_UPTIME_RAW, same timebase as Metal GPU timestamps). */
 uint64_t refract_metal_host_time_ns(void);
 
+/* Process physical memory footprint & resident size from macOS Mach task_vm_info. */
+uint64_t refract_metal_host_phys_footprint_bytes(void);
+uint64_t refract_metal_host_resident_bytes(void);
+
 /* Device discovery & capabilities */
 RefractMetalDevice refract_metal_device_create_default(void);
 void refract_metal_device_release(RefractMetalDevice device);

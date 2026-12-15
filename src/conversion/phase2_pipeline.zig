@@ -1390,6 +1390,9 @@ pub fn runPhase2Pipeline(
             }
         },
         .g3_g5 => {
+            if (opts.use_test_split) {
+                return error.ConfirmationLeakageForbidden;
+            }
             // 1. Optional per-layer compilability profile on Calibration -> Validation (never Test!)
             const prof_cal = parts.cal_windows[0..@min(parts.cal_windows.len, 4)];
             const prof_val = parts.val_windows[0..@min(parts.val_windows.len, 2)];
@@ -1577,10 +1580,12 @@ pub fn runPhase2Pipeline(
                 try out.flush();
 
                 // Compile RecGen strictly on Calibration + Validation (NEVER Test!)
+                // Compute baseline PPL on `parts.val_windows` at the exact same recall setting!
                 var post_rec_ppl = det.perplexity;
                 var rec_applied = false;
                 if (opts.compile_recgen) {
-                    const rg = try compileRecGenOnDisjointVal(allocator, &engine, &adapters, parts.cal_windows, parts.val_windows, opts.seq_len, det.perplexity);
+                    const val_base = try engine.evalWindowsMetalDetailed(parts.val_windows, .{ .alpha = 0.25, .stop_grad_target = true }, @min(parts.val_windows.len, 2), false, opts.sparse_recall_k, null, null);
+                    const rg = try compileRecGenOnDisjointVal(allocator, &engine, &adapters, parts.cal_windows, parts.val_windows, opts.seq_len, val_base.perplexity);
                     post_rec_ppl = rg.post_val_ppl;
                     rec_applied = rg.applied;
                     try out.print(
@@ -1603,7 +1608,10 @@ pub fn runPhase2Pipeline(
                 if (opts.export_rfrt_path) |rfrt_path| {
                     if (std.fs.path.dirname(rfrt_path)) |dname| try Io.Dir.cwd().createDirPath(io, dname);
                     const t_exp = nowNs();
-                    const exp = try engine.exportHint8PcStreaming(allocator, io, rfrt_path, opts.seed, @intCast(opts.max_context), core.quant.HINT8_DEFAULT_SEED);
+                    // Export checkpoint capacity from the source model's validated `max_position_embeddings`
+                    // (e.g. 262144 for Qwen3.8-27B / Qwen3.5-0.8B), decoupled from eval `opts.max_context`.
+                    const export_max_seq_len: u32 = @intCast(t_cfg.max_position_embeddings);
+                    const exp = try engine.exportHint8PcStreaming(allocator, io, rfrt_path, opts.seed, export_max_seq_len, core.quant.HINT8_DEFAULT_SEED);
                     var hex: [64]u8 = undefined;
                     const digits = "0123456789abcdef";
                     for (exp.sha256, 0..) |b, bi| {
@@ -1611,8 +1619,8 @@ pub fn runPhase2Pipeline(
                         hex[bi * 2 + 1] = digits[b & 0x0f];
                     }
                     try out.print(
-                        "[P2-G7 RFRT Export] {s} ({d:.2} GiB, {d} params, max_ctx={d}, sha256={s}, {d:.0}ms)\n",
-                        .{ rfrt_path, @as(f64, @floatFromInt(exp.byte_size)) / (1024.0 * 1024.0 * 1024.0), exp.total_params, opts.max_context, hex[0..16], elapsedMs(t_exp) },
+                        "[P2-G7 RFRT Export] {s} ({d:.2} GiB, {d} params, max_seq_len={d}, sha256={s}, {d:.0}ms)\n",
+                        .{ rfrt_path, @as(f64, @floatFromInt(exp.byte_size)) / (1024.0 * 1024.0 * 1024.0), exp.total_params, export_max_seq_len, hex[0..16], elapsedMs(t_exp) },
                     );
                     try out.flush();
                 }

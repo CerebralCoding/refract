@@ -11,6 +11,8 @@ pub const analytical_pipeline = @import("analytical_pipeline.zig");
 pub const phase2_eval = @import("phase2_eval.zig");
 pub const block_compile = @import("block_compile.zig");
 pub const phase2_pipeline = @import("phase2_pipeline.zig");
+pub const phase3_eval = @import("phase3_eval.zig");
+pub const phase3_pipeline = @import("phase3_pipeline.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;

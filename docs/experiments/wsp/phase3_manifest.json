@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-12-15T05:50:01Z",
+  "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "seed": 20260301,
+  "partitions": {
+    "wt2_dev_reg_1k": {
+      "role": "development_regression_only",
+      "corpus_dir": "zig-out/hf-cache/wikitext2-full",
+      "files": "val_0500..0900",
+      "n_windows": 16,
+      "window_len": 1088,
+      "scored_targets": 16384,
+      "combined_sha256": "72dae6d06cfe7544a7c7082322c0096ccaf4c6cffd511093c852a510bdfe2937"
+    },
+    "fw_dev_1k": {
+      "role": "development_validation",
+      "corpus_dir": "zig-out/hf-cache/fineweb-edu-qwen38",
+      "files": "train_fw_00000..09900",
+      "n_windows": 32,
+      "window_len": 1088,
+      "scored_targets": 32768,
+      "combined_sha256": "dd84c34fc5b7792b16b4c8df87b7de1bcbe863aa69fec741e6228b13c796a63e"
+    },
+    "fw_dev_4k": {
+      "role": "development_validation_long",
+      "corpus_dir": "zig-out/hf-cache/fineweb-edu-qwen38",
+      "files": "train_fw_00000..09900",
+      "n_windows": 8,
+      "window_len": 4096,
+      "scored_targets": 8192,
+      "combined_sha256": "e7f892c2232442249312a137578ee67a01db6d183d9db7d65c83bcb5a349ad4f"
+    },
+    "fw_confirm_1k": {
+      "role": "untouched_final_confirmation",
+      "corpus_dir": "zig-out/hf-cache/fineweb-edu-qwen38",
+      "files": "train_fw_12000..14900",
+      "n_windows": 32,
+      "window_len": 1088,
+      "scored_targets": 32768,
+      "combined_sha256": "159a6c7cd0aff61e17bfeeabde861858d563e7b381608abe26fe7bb74a7d58ee"
+    },
+    "fw_confirm_4k": {
+      "role": "untouched_final_confirmation_long",
+      "corpus_dir": "zig-out/hf-cache/fineweb-edu-qwen38",
+      "files": "train_fw_12000..14900",
+      "n_windows": 8,
+      "window_len": 4096,
+      "scored_targets": 8192,
+      "combined_sha256": "0d49e7a3665f7d3a050c89e7849ace3e885fe0112364fd41e92bbf48605c45a5"
+    }
+  }
+}

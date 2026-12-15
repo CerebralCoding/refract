@@ -1275,6 +1275,10 @@ pub const MetalPhotonWeights = struct {
     precision: WeightPrecision,
     has_hint8_weights: bool = false,
     is_synthetic_fixture: bool,
+    /// Checkpoint-declared maximum supported context length from RFRT Section B (`0` = runtime-chosen).
+    /// Decoupled from runtime `SessionConfig.max_context_tokens`: sessions allocate strictly for the
+    /// requested capacity while rejecting requests exceeding a nonzero checkpoint maximum.
+    checkpoint_max_seq_len: u32 = 0,
 
     // Residency Group 1 (releasable for RecGen): enc_embed, chunker[0..L-2], encoder[0..L-2]
     lower_encoder_buf: ?Buffer,
@@ -1662,47 +1666,50 @@ pub const MetalPhotonWeights = struct {
         const driver_before = device.driverCurrentAllocatedBytes();
 
         const finalized = blk: {
-            var lower_staging = try device.allocShared(plan.lower_builder.totalLogicalBytes());
-            defer lower_staging.deinit();
-            const lower_bytes = try lower_staging.asBytesMut();
-            @memset(lower_bytes, 0);
+            var lower_buf = lower_blk: {
+                var lower_staging = try device.allocShared(plan.lower_builder.totalLogicalBytes());
+                defer lower_staging.deinit();
+                const lower_bytes = try lower_staging.asBytesMut();
+                @memset(lower_bytes, 0);
 
-            try writeReaderTensorAt(lower_bytes, plan.enc_embed_offset, reader, "enc_embed.weight", .{}, &.{ cfg.vocab_size, cfg.d_0_enc });
-            for (0..top_lvl) |lvl| {
-                try writeChunkerFromReader(allocator, lower_bytes, plan.lower_chunker_offsets[lvl], reader, &cfg, lvl, precision);
-                try writeStackFromReader(allocator, lower_bytes, &plan.lower_encoder_offsets[lvl], reader, &cfg, lvl + 1, "encoder", precision);
-            }
-
-            var core_staging = try device.allocShared(plan.core_builder.totalLogicalBytes());
-            defer core_staging.deinit();
-            const core_bytes = try core_staging.asBytesMut();
-            @memset(core_bytes, 0);
-
-            try writeChunkerFromReader(allocator, core_bytes, plan.top_chunker_offset, reader, &cfg, top_lvl, precision);
-            try writeStackFromReader(allocator, core_bytes, &plan.top_encoder_offset, reader, &cfg, top_lvl + 1, "encoder", precision);
-            for (0..num_levels) |lvl| {
-                const l1 = lvl + 1;
-                const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
-                try writeReaderLinearAt(allocator, core_bytes, plan.converter_offsets[lvl].weight, precision, reader, "level.{d}.converter.weight", .{l1}, expanded, d_model);
-                try writeReaderTensorAt(core_bytes, plan.converter_offsets[lvl].bias, reader, "level.{d}.converter.bias", .{l1}, &.{expanded});
-                try writeStackFromReader(allocator, core_bytes, &plan.decoder_offsets[lvl], reader, &cfg, l1, "decoder", precision);
-            }
-            try writeReaderTensorAt(core_bytes, plan.dec_embed_offset, reader, "dec_embed.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
-            try writeReaderLinearAt(allocator, core_bytes, plan.lm_head_offset, precision, reader, "lm_head.weight", .{}, cfg.vocab_size, d_0_dec);
-            if (cfg.start_latent_mode == .learned) {
-                try writeReaderTensorAt(core_bytes, plan.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
-            }
-            {
-                const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
-                const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
-                try writeReaderTensorAt(core_bytes, plan.indexer_w_q_offset, reader, "indexer.w_q", .{}, &.{ d_idx, d_model });
-                try writeReaderTensorAt(core_bytes, plan.indexer_w_k_offset, reader, "indexer.w_k", .{}, &.{ d_idx, d_model });
-                try writeReaderTensorAt(core_bytes, plan.indexer_w_head_offset, reader, "indexer.w_head", .{}, &.{h_idx});
-            }
-
-            var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
+                try writeReaderTensorAt(lower_bytes, plan.enc_embed_offset, reader, "enc_embed.weight", .{}, &.{ cfg.vocab_size, cfg.d_0_enc });
+                for (0..top_lvl) |lvl| {
+                    try writeChunkerFromReader(allocator, lower_bytes, plan.lower_chunker_offsets[lvl], reader, &cfg, lvl, precision);
+                    try writeStackFromReader(allocator, lower_bytes, &plan.lower_encoder_offsets[lvl], reader, &cfg, lvl + 1, "encoder", precision);
+                }
+                break :lower_blk try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
+            };
             errdefer lower_buf.deinit();
-            var core_buf = try finalizeGroupBuffer(device, &core_staging, options.storage_mode);
+
+            var core_buf = core_blk: {
+                var core_staging = try device.allocShared(plan.core_builder.totalLogicalBytes());
+                defer core_staging.deinit();
+                const core_bytes = try core_staging.asBytesMut();
+                @memset(core_bytes, 0);
+
+                try writeChunkerFromReader(allocator, core_bytes, plan.top_chunker_offset, reader, &cfg, top_lvl, precision);
+                try writeStackFromReader(allocator, core_bytes, &plan.top_encoder_offset, reader, &cfg, top_lvl + 1, "encoder", precision);
+                for (0..num_levels) |lvl| {
+                    const l1 = lvl + 1;
+                    const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
+                    try writeReaderLinearAt(allocator, core_bytes, plan.converter_offsets[lvl].weight, precision, reader, "level.{d}.converter.weight", .{l1}, expanded, d_model);
+                    try writeReaderTensorAt(core_bytes, plan.converter_offsets[lvl].bias, reader, "level.{d}.converter.bias", .{l1}, &.{expanded});
+                    try writeStackFromReader(allocator, core_bytes, &plan.decoder_offsets[lvl], reader, &cfg, l1, "decoder", precision);
+                }
+                try writeReaderTensorAt(core_bytes, plan.dec_embed_offset, reader, "dec_embed.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
+                try writeReaderLinearAt(allocator, core_bytes, plan.lm_head_offset, precision, reader, "lm_head.weight", .{}, cfg.vocab_size, d_0_dec);
+                if (cfg.start_latent_mode == .learned) {
+                    try writeReaderTensorAt(core_bytes, plan.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
+                }
+                {
+                    const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+                    const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+                    try writeReaderTensorAt(core_bytes, plan.indexer_w_q_offset, reader, "indexer.w_q", .{}, &.{ d_idx, d_model });
+                    try writeReaderTensorAt(core_bytes, plan.indexer_w_k_offset, reader, "indexer.w_k", .{}, &.{ d_idx, d_model });
+                    try writeReaderTensorAt(core_bytes, plan.indexer_w_head_offset, reader, "indexer.w_head", .{}, &.{h_idx});
+                }
+                break :core_blk try finalizeGroupBuffer(device, &core_staging, options.storage_mode);
+            };
             errdefer core_buf.deinit();
             break :blk .{ .lower = lower_buf, .core = core_buf };
         };
@@ -1724,6 +1731,7 @@ pub const MetalPhotonWeights = struct {
             .precision = precision,
             .has_hint8_weights = plan.lower_builder.has_hint8 or plan.core_builder.has_hint8,
             .is_synthetic_fixture = reader.provenance().is_synthetic_fixture,
+            .checkpoint_max_seq_len = meta.max_seq_len,
             .lower_encoder_buf = finalized.lower,
             .enc_embed_offset = plan.enc_embed_offset,
             .lower_chunker_offsets = plan.lower_chunker_offsets,

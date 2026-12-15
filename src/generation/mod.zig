@@ -25,6 +25,7 @@ pub const GenerationError = session.GenerationError;
 pub const Error = session.Error;
 pub const GenerationMode = session.GenerationMode;
 pub const OneSoftmaxBgMode = session.OneSoftmaxBgMode;
+pub const SparseRouterMode = session.SparseRouterMode;
 pub const FallbackReason = session.FallbackReason;
 pub const GenerationCounters = session.GenerationCounters;
 pub const SessionConfig = session.SessionConfig;

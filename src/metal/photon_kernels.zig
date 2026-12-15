@@ -212,7 +212,7 @@ pub const CausalSdpaSwaParams = extern struct {
     n_kv_heads: u32,
     head_dim: u32,
     scale: f32,
-    _pad0: u32 = 0,
+    halo_len: u32 = 0,
     _pad1: u32 = 0,
 };
 
@@ -251,8 +251,8 @@ pub const CausalSdpaSwaRecallPrefillParams = extern struct {
     n_kv_heads: u32,
     head_dim: u32,
     scale: f32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
+    tile_tok_off: u32 = 0,
+    halo_len: u32 = 0,
 };
 
 pub const LightningIndexerParams = extern struct {
@@ -310,6 +310,28 @@ pub const CausalSdpaSwaRecallBgParams = extern struct {
     scale: f32,
 };
 
+pub const ScoreBlocksQueryParams = extern struct {
+    elig_blocks: u32,
+    block_size: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    mode: u32,
+    scale: f32,
+    extra: f32,
+};
+
+pub const SoftmaxAccumBlocksParams = extern struct {
+    elig_blocks: u32,
+    n_heads: u32,
+    accumulate: u32,
+    _pad0: u32 = 0,
+    inv_temp: f32,
+    layer_weight: f32,
+    _pad1: f32 = 0.0,
+    _pad2: f32 = 0.0,
+};
+
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
 pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 
@@ -340,6 +362,8 @@ comptime {
     std.debug.assert(@sizeOf(AxpyParams) == 8);
     std.debug.assert(@sizeOf(SummarizeKvBlocksParams) == 32);
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallBgParams) == 48);
+    std.debug.assert(@sizeOf(ScoreBlocksQueryParams) == 32);
+    std.debug.assert(@sizeOf(SoftmaxAccumBlocksParams) == 32);
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +481,7 @@ pub const PhotonKernelLib = struct {
     causal_sdpa_kv_i8_prefill_f32: Pipeline,
     causal_sdpa_kv_i8_prefill_mma_f32: Pipeline,
     kv_ring_append_f32: Pipeline,
+    kv_ring_unpack_halo_f32: Pipeline,
     rope_chunked_prefix_f32: Pipeline,
     causal_sdpa_chunked_prefix_f32: Pipeline,
     causal_sdpa_swa_f32: Pipeline,
@@ -480,6 +505,10 @@ pub const PhotonKernelLib = struct {
     axpy_f32: Pipeline,
     summarize_kv_blocks_f32: Pipeline,
     causal_sdpa_swa_recall_bg_f32: Pipeline,
+    summarize_kv_blocks_minmax_f32: Pipeline,
+    score_blocks_query_raw_f32: Pipeline,
+    softmax_head_block_scores_f32: Pipeline,
+    accum_block_probs_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -550,6 +579,9 @@ pub const PhotonKernelLib = struct {
         var kv_ring_append_f32 = try library.createPipeline("kv_ring_append_f32");
         errdefer kv_ring_append_f32.deinit();
 
+        var kv_ring_unpack_halo_f32 = try library.createPipeline("kv_ring_unpack_halo_f32");
+        errdefer kv_ring_unpack_halo_f32.deinit();
+
         var rope_chunked_prefix_f32 = try library.createPipeline("rope_chunked_prefix_f32");
         errdefer rope_chunked_prefix_f32.deinit();
 
@@ -619,6 +651,18 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_swa_recall_bg_f32 = try library.createPipeline("causal_sdpa_swa_recall_bg_f32");
         errdefer causal_sdpa_swa_recall_bg_f32.deinit();
 
+        var summarize_kv_blocks_minmax_f32 = try library.createPipeline("summarize_kv_blocks_minmax_f32");
+        errdefer summarize_kv_blocks_minmax_f32.deinit();
+
+        var score_blocks_query_raw_f32 = try library.createPipeline("score_blocks_query_raw_f32");
+        errdefer score_blocks_query_raw_f32.deinit();
+
+        var softmax_head_block_scores_f32 = try library.createPipeline("softmax_head_block_scores_f32");
+        errdefer softmax_head_block_scores_f32.deinit();
+
+        var accum_block_probs_f32 = try library.createPipeline("accum_block_probs_f32");
+        errdefer accum_block_probs_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -643,6 +687,7 @@ pub const PhotonKernelLib = struct {
             .causal_sdpa_kv_i8_prefill_f32 = causal_sdpa_kv_i8_prefill_f32,
             .causal_sdpa_kv_i8_prefill_mma_f32 = causal_sdpa_kv_i8_prefill_mma_f32,
             .kv_ring_append_f32 = kv_ring_append_f32,
+            .kv_ring_unpack_halo_f32 = kv_ring_unpack_halo_f32,
             .rope_chunked_prefix_f32 = rope_chunked_prefix_f32,
             .causal_sdpa_chunked_prefix_f32 = causal_sdpa_chunked_prefix_f32,
             .causal_sdpa_swa_f32 = causal_sdpa_swa_f32,
@@ -666,10 +711,18 @@ pub const PhotonKernelLib = struct {
             .axpy_f32 = axpy_f32,
             .summarize_kv_blocks_f32 = summarize_kv_blocks_f32,
             .causal_sdpa_swa_recall_bg_f32 = causal_sdpa_swa_recall_bg_f32,
+            .summarize_kv_blocks_minmax_f32 = summarize_kv_blocks_minmax_f32,
+            .score_blocks_query_raw_f32 = score_blocks_query_raw_f32,
+            .softmax_head_block_scores_f32 = softmax_head_block_scores_f32,
+            .accum_block_probs_f32 = accum_block_probs_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.accum_block_probs_f32.deinit();
+        self.softmax_head_block_scores_f32.deinit();
+        self.score_blocks_query_raw_f32.deinit();
+        self.summarize_kv_blocks_minmax_f32.deinit();
         self.causal_sdpa_swa_recall_bg_f32.deinit();
         self.summarize_kv_blocks_f32.deinit();
         self.axpy_f32.deinit();
@@ -693,6 +746,7 @@ pub const PhotonKernelLib = struct {
         self.causal_sdpa_swa_f32.deinit();
         self.causal_sdpa_chunked_prefix_f32.deinit();
         self.rope_chunked_prefix_f32.deinit();
+        self.kv_ring_unpack_halo_f32.deinit();
         self.kv_ring_append_f32.deinit();
         self.causal_sdpa_kv_i8_f32.deinit();
         self.causal_sdpa_kv_i8_prefill_f32.deinit();
@@ -1918,6 +1972,42 @@ pub const PhotonKernelLib = struct {
         );
     }
 
+    /// Unpacks `halo_len` prior post-RoPE K/V rows starting at `start_tok_pos` from `k_ring`/`v_ring`
+    /// into contiguous `k_out[0..halo_len-1]`/`v_out[0..halo_len-1]` for tiled SWA prefill.
+    pub fn encodeKvRingUnpackHalo(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_out: BufferSlice,
+        v_out: BufferSlice,
+        halo_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+    ) MetalError!void {
+        if (halo_len == 0) return;
+        if (n_kv_heads == 0 or head_dim == 0 or ring_cap == 0) return error.InvalidThreadgroupSize;
+
+        const kv_row_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.InvalidThreadgroupSize;
+        const params = KvRingAppendParams{
+            .seq_len = try checkedU32(halo_len),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .ring_cap = try checkedU32(ring_cap),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_row_dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.kv_ring_unpack_halo_f32,
+            .{ @intCast(kv_row_dim), @intCast(halo_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ k_ring.binding(0), v_ring.binding(1), k_out.binding(2), v_out.binding(3) },
+            &.{BytesBinding.fromValue(KvRingAppendParams, &params, 4)},
+        );
+    }
+
     /// Encodes chunked ephemeral prefix RoPE (`pos = (start_chunk_idx + k) * chunk_size + r`)
     /// in-place over `[num_chunks * prefix_len, n_heads, head_dim]`.
     pub fn encodeRopeChunkedPrefixInPlace(
@@ -2070,6 +2160,47 @@ pub const PhotonKernelLib = struct {
         n_kv_heads: usize,
         head_dim: usize,
     ) MetalError!void {
+        return self.encodeCausalSdpaSwaWithHalo(
+            enc,
+            q,
+            k_pref,
+            v_pref,
+            k_ring,
+            v_ring,
+            out,
+            q_len,
+            prefix_len,
+            chunk_size,
+            swa_window,
+            start_tok_pos,
+            ring_cap,
+            0,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        );
+    }
+
+    pub fn encodeCausalSdpaSwaWithHalo(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        swa_window: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        halo_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
         if (q_len == 0) return;
         if (prefix_len == 0 or chunk_size == 0 or swa_window == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
             return error.InvalidThreadgroupSize;
@@ -2086,6 +2217,7 @@ pub const PhotonKernelLib = struct {
             .n_kv_heads = try checkedU32(n_kv_heads),
             .head_dim = try checkedU32(head_dim),
             .scale = scale,
+            .halo_len = try checkedU32(halo_len),
         };
         const tg_x: u64 = if (q_len == 1) 256 else 128;
         try enc.dispatchThreadgroups(
@@ -2490,6 +2622,57 @@ pub const PhotonKernelLib = struct {
         n_kv_heads: usize,
         head_dim: usize,
     ) MetalError!void {
+        return self.encodeCausalSdpaSwaRecallPrefillWithHalo(
+            enc,
+            q,
+            k_pref,
+            v_pref,
+            k_recall_all,
+            v_recall_all,
+            k_tok,
+            v_tok,
+            meta_sel_counts,
+            meta_sel_blocks,
+            out,
+            q_len,
+            prefix_len,
+            chunk_size,
+            meta_stride,
+            max_k,
+            swa_window,
+            0,
+            0,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        );
+    }
+
+    pub fn encodeCausalSdpaSwaRecallPrefillWithHalo(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_recall_all: BufferSlice,
+        v_recall_all: BufferSlice,
+        k_tok: BufferSlice,
+        v_tok: BufferSlice,
+        meta_sel_counts: BufferSlice,
+        meta_sel_blocks: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        meta_stride: usize,
+        max_k: usize,
+        swa_window: usize,
+        tile_tok_off: usize,
+        halo_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
         if (q_len == 0) return;
         if (prefix_len == 0 or chunk_size == 0 or meta_stride == 0 or max_k == 0 or swa_window == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
             return error.InvalidThreadgroupSize;
@@ -2506,6 +2689,8 @@ pub const PhotonKernelLib = struct {
             .n_kv_heads = try checkedU32(n_kv_heads),
             .head_dim = try checkedU32(head_dim),
             .scale = scale,
+            .tile_tok_off = try checkedU32(tile_tok_off),
+            .halo_len = try checkedU32(halo_len),
         };
         try enc.dispatchThreadgroups(
             &self.causal_sdpa_swa_recall_prefill_f32,
@@ -3308,5 +3493,123 @@ pub const PhotonKernelLib = struct {
             &.{ dst.binding(0), src.binding(1) },
             &.{BytesBinding.fromValue(AxpyParams, &params, 2)},
         );
+    }
+
+    /// Phase III (P3-G2): Summarizes `num_blocks` post-RoPE KV blocks into `(k_mean, v_mean, k_min, k_max)`.
+    pub fn encodeSummarizeKvBlocksMinMax(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_src: BufferSlice,
+        v_src: BufferSlice,
+        k_mean: BufferSlice,
+        v_mean: BufferSlice,
+        k_min: BufferSlice,
+        k_max: BufferSlice,
+        start_tok_pos: usize,
+        dst_block_offset: usize,
+        num_blocks: usize,
+        block_size: usize,
+        ring_cap: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (num_blocks == 0 or block_size == 0) return;
+        const kv_stride = n_kv_heads * head_dim;
+        if (kv_stride == 0) return error.InvalidThreadgroupSize;
+        const params = SummarizeKvBlocksParams{
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .dst_block_offset = try checkedU32(dst_block_offset),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_size = try checkedU32(block_size),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_stride)), @as(u64, 128));
+        const tg_y: u64 = @min(@as(u64, @intCast(num_blocks)), @as(u64, 2));
+        try enc.dispatchThreads(
+            &self.summarize_kv_blocks_minmax_f32,
+            .{ @intCast(kv_stride), @intCast(num_blocks), 1 },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                k_src.binding(0),
+                v_src.binding(1),
+                k_mean.binding(2),
+                v_mean.binding(3),
+                k_min.binding(4),
+                k_max.binding(5),
+            },
+            &.{BytesBinding.fromValue(SummarizeKvBlocksParams, &params, 6)},
+        );
+    }
+
+    /// Phase III (P3-G1/G2): Query-aware block scoring + per-head softmax + layer mass accumulation.
+    /// `mode`: 0 = mean_key dot, 1 = QUEST minmax upper bound, 2 = QUEST hybrid, 3 = exact logsumexp mass oracle.
+    pub fn encodeScoreBlocksQueryAware(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_a: BufferSlice,
+        k_b: BufferSlice,
+        raw_scores_scratch: BufferSlice,
+        out_block_scores: BufferSlice,
+        elig_blocks: usize,
+        block_size: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        mode: u32,
+        extra: f32,
+        inv_temp: f32,
+        layer_weight: f32,
+        accumulate: bool,
+    ) MetalError!void {
+        if (elig_blocks == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0) return;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const raw_params = ScoreBlocksQueryParams{
+            .elig_blocks = try checkedU32(elig_blocks),
+            .block_size = try checkedU32(block_size),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .mode = mode,
+            .scale = scale,
+            .extra = extra,
+        };
+        try enc.dispatchThreadgroups(
+            &self.score_blocks_query_raw_f32,
+            .{ @intCast(elig_blocks), @intCast(n_heads), 1 },
+            .{ 32, 1, 1 },
+            &.{ q.binding(0), k_a.binding(1), k_b.binding(2), raw_scores_scratch.binding(3) },
+            &.{BytesBinding.fromValue(ScoreBlocksQueryParams, &raw_params, 4)},
+        );
+        enc.memoryBarrier();
+
+        const sm_params = SoftmaxAccumBlocksParams{
+            .elig_blocks = try checkedU32(elig_blocks),
+            .n_heads = try checkedU32(n_heads),
+            .accumulate = if (accumulate) 1 else 0,
+            .inv_temp = inv_temp,
+            .layer_weight = layer_weight,
+        };
+        const tg_sm: u64 = @min(@as(u64, 256), self.softmax_head_block_scores_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.softmax_head_block_scores_f32,
+            .{ @intCast(n_heads), 1, 1 },
+            .{ tg_sm, 1, 1 },
+            &.{raw_scores_scratch.binding(0)},
+            &.{BytesBinding.fromValue(SoftmaxAccumBlocksParams, &sm_params, 1)},
+        );
+        enc.memoryBarrier();
+
+        const tg_acc: u64 = @min(@as(u64, @intCast(elig_blocks)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.accum_block_probs_f32,
+            .{ @intCast(elig_blocks), 1, 1 },
+            .{ tg_acc, 1, 1 },
+            &.{ raw_scores_scratch.binding(0), out_block_scores.binding(1) },
+            &.{BytesBinding.fromValue(SoftmaxAccumBlocksParams, &sm_params, 2)},
+        );
+        enc.memoryBarrier();
     }
 };

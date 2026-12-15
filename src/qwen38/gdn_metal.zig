@@ -4556,6 +4556,10 @@ pub const Qwen38MetalSession = struct {
         options: SessionOptions,
     ) MetalRuntimeError!Qwen38MetalSession {
         const cfg = &weights.config;
+        if (options.max_seq == 0) return error.ContextLengthExceeded;
+        if (cfg.max_position_embeddings != 0 and options.max_seq > cfg.max_position_embeddings) {
+            return error.ContextLengthExceeded;
+        }
         const max_chunk = @max(@as(usize, 1), @min(options.max_prefill_chunk, options.max_seq));
         const d = cfg.hidden_size;
         const ff = cfg.intermediate_size;

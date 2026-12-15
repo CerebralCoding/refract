@@ -173,7 +173,7 @@ struct CausalSdpaSwaParams {
     uint n_kv_heads;
     uint head_dim;
     float scale;
-    uint _pad0;
+    uint halo_len;
     uint _pad1;
 };
 
@@ -212,8 +212,8 @@ struct CausalSdpaSwaRecallPrefillParams {
     uint n_kv_heads;
     uint head_dim;
     float scale;
-    uint _pad0;
-    uint _pad1;
+    uint tile_tok_off;
+    uint halo_len;
 };
 
 struct LightningIndexerParams {
@@ -269,6 +269,28 @@ struct CausalSdpaSwaRecallBgParams {
     uint n_kv_heads;
     uint head_dim;
     float scale;
+};
+
+struct ScoreBlocksQueryParams {
+    uint elig_blocks;
+    uint block_size;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint mode; // 0 = mean_key dot, 1 = QUEST minmax upper bound, 2 = QUEST hybrid (0.5*(mean+ub)), 3 = exact logsumexp mass oracle
+    float scale;
+    float extra; // optional temp/weight
+};
+
+struct SoftmaxAccumBlocksParams {
+    uint elig_blocks;
+    uint n_heads;
+    uint accumulate; // 0 = overwrite out_scores, 1 = add to out_scores
+    uint _pad0;
+    float inv_temp;
+    float layer_weight;
+    float _pad1;
+    float _pad2;
 };
 
 inline float nyquist_stride_inv_freq(float base_inv_freq, float rope_stride) {
@@ -1143,6 +1165,31 @@ kernel void kv_ring_append_f32(
     v_ring[dst] = v_in[src];
 }
 
+// Unpacks `seq_len` prior post-RoPE K/V rows starting at absolute position `start_tok_pos`
+// from `k_ring`/`v_ring` (`ring_cap`) into contiguous `k_out[0..seq_len-1]`/`v_out[0..seq_len-1]`
+// for tiled SWA prefill halo propagation across arbitrarily long contexts (16K..256K).
+kernel void kv_ring_unpack_halo_f32(
+    device const float* k_ring [[buffer(0)]],
+    device const float* v_ring [[buffer(1)]],
+    device float* k_out [[buffer(2)]],
+    device float* v_out [[buffer(3)]],
+    constant KvRingAppendParams& params [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint kv_row_dim = params.n_kv_heads * params.head_dim;
+    const uint elem = gid.x;
+    const uint s = gid.y;
+    if (elem >= kv_row_dim || s >= params.seq_len || params.ring_cap == 0u) {
+        return;
+    }
+
+    const uint slot = (params.start_tok_pos + s) % params.ring_cap;
+    const size_t src = (size_t)slot * (size_t)kv_row_dim + (size_t)elem;
+    const size_t dst = (size_t)s * (size_t)kv_row_dim + (size_t)elem;
+    k_out[dst] = k_ring[src];
+    v_out[dst] = v_ring[src];
+}
+
 // ---------------------------------------------------------------------------
 // 14. Chunked Ephemeral Prefix RoPE (ADR-0002)
 //     Applies in-place RoPE at global position `k * chunk_size + r` for chunk `k`,
@@ -1432,8 +1479,9 @@ kernel void causal_sdpa_swa_f32(
     const uint tok_keys = p - q_start + 1u;
     const uint total_keys = params.prefix_len + tok_keys;
     const size_t pref_chunk_row = (params.ring_cap == 0u)
-        ? ((size_t)(p / params.chunk_size) * (size_t)params.prefix_len)
+        ? ((size_t)(q_idx / params.chunk_size) * (size_t)params.prefix_len)
         : (size_t)0u;
+    const uint linear_base = (params.ring_cap == 0u) ? (params.start_tok_pos - params.halo_len) : 0u;
     const uint ring_start = (params.ring_cap != 0u) ? (q_start % params.ring_cap) : 0u;
     const bool fast_ring = (params.ring_cap != 0u) && (tok_keys <= params.ring_cap);
 
@@ -1466,7 +1514,7 @@ kernel void causal_sdpa_swa_f32(
                 const uint tok_off = key_idx - params.prefix_len;
                 uint slot;
                 if (params.ring_cap == 0u) {
-                    slot = q_start + tok_off;
+                    slot = (q_start + tok_off) - linear_base;
                 } else if (fast_ring) {
                     slot = ring_start + tok_off;
                     if (slot >= params.ring_cap) slot -= params.ring_cap;
@@ -1569,7 +1617,7 @@ kernel void causal_sdpa_swa_f32(
                 const uint tok_off = key_idx - params.prefix_len;
                 uint slot;
                 if (params.ring_cap == 0u) {
-                    slot = q_start + tok_off;
+                    slot = (q_start + tok_off) - linear_base;
                 } else if (fast_ring) {
                     slot = ring_start + tok_off;
                     if (slot >= params.ring_cap) slot -= params.ring_cap;
@@ -1670,7 +1718,7 @@ kernel void causal_sdpa_swa_f32(
                 k_src = k_pref + (pref_chunk_row + (size_t)key_idx) * kv_stride + kv_head_off;
             } else {
                 const uint q_pos = q_start + (key_idx - params.prefix_len);
-                const uint slot = (params.ring_cap == 0u) ? q_pos : (q_pos % params.ring_cap);
+                const uint slot = (params.ring_cap == 0u) ? (q_pos - linear_base) : (q_pos % params.ring_cap);
                 k_src = k_ring + (size_t)slot * kv_stride + kv_head_off;
             }
             float partial = 0.0f;
@@ -1709,7 +1757,7 @@ kernel void causal_sdpa_swa_f32(
                 k_src = k_pref + (pref_chunk_row + (size_t)key_idx) * kv_stride + kv_head_off;
             } else {
                 const uint q_pos = q_start + (key_idx - params.prefix_len);
-                const uint slot = (params.ring_cap == 0u) ? q_pos : (q_pos % params.ring_cap);
+                const uint slot = (params.ring_cap == 0u) ? (q_pos - linear_base) : (q_pos % params.ring_cap);
                 k_src = k_ring + (size_t)slot * kv_stride + kv_head_off;
             }
             float partial = 0.0f;
@@ -3026,7 +3074,7 @@ kernel void causal_sdpa_swa_recall_prefill_f32(
     const uint group_size = params.n_heads / params.n_kv_heads;
     const uint kv_head = head / group_size;
 
-    const uint p = q_idx;
+    const uint p = params.tile_tok_off + q_idx;
     const uint g = p / params.meta_stride;
     const uint sel_k = meta_sel_counts[g];
     const uint recall_len = sel_k * params.meta_stride;
@@ -3034,7 +3082,8 @@ kernel void causal_sdpa_swa_recall_prefill_f32(
     const uint tok_keys = p - q_start + 1u;
     const uint pref_plus_recall = params.prefix_len + recall_len;
     const uint total_keys = pref_plus_recall + tok_keys;
-    const size_t pref_chunk_row = (size_t)(p / params.chunk_size) * (size_t)params.prefix_len;
+    const size_t pref_chunk_row = (size_t)(q_idx / params.chunk_size) * (size_t)params.prefix_len;
+    const uint linear_base = params.tile_tok_off - params.halo_len;
 
     const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
     const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
@@ -3077,7 +3126,7 @@ kernel void causal_sdpa_swa_recall_prefill_f32(
                 k_src = k_recall_all + kv_base;
                 v_src = v_recall_all + kv_base;
             } else {
-                const uint q_pos = q_start + (key_idx - pref_plus_recall);
+                const uint q_pos = (q_start + (key_idx - pref_plus_recall)) - linear_base;
                 const size_t kv_base = (size_t)q_pos * kv_stride + kv_head_off;
                 k_src = k_tok + kv_base;
                 v_src = v_tok + kv_base;
@@ -3176,7 +3225,7 @@ kernel void causal_sdpa_swa_recall_prefill_f32(
                 const size_t row = (size_t)blk * (size_t)params.meta_stride + (size_t)b;
                 k_src = k_recall_all + row * kv_stride + kv_head_off;
             } else {
-                const uint q_pos = q_start + (key_idx - pref_plus_recall);
+                const uint q_pos = (q_start + (key_idx - pref_plus_recall)) - linear_base;
                 k_src = k_tok + (size_t)q_pos * kv_stride + kv_head_off;
             }
             float partial = 0.0f;
@@ -3220,7 +3269,7 @@ kernel void causal_sdpa_swa_recall_prefill_f32(
                 const size_t row = (size_t)blk * (size_t)params.meta_stride + (size_t)b;
                 k_src = k_recall_all + row * kv_stride + kv_head_off;
             } else {
-                const uint q_pos = q_start + (key_idx - pref_plus_recall);
+                const uint q_pos = (q_start + (key_idx - pref_plus_recall)) - linear_base;
                 k_src = k_tok + (size_t)q_pos * kv_stride + kv_head_off;
             }
             float partial = 0.0f;
@@ -4878,5 +4927,240 @@ kernel void causal_sdpa_swa_recall_bg_f32(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 41. Phase III (P3-G2): Post-RoPE KV Block Mean + QUEST Coordinate Extrema
+//     Computes k_mean, v_mean, k_min, k_max in ONE pass over `block_size` tokens.
+//     Grid: (n_kv_heads * head_dim, num_blocks, 1)
+// ---------------------------------------------------------------------------
+
+kernel void summarize_kv_blocks_minmax_f32(
+    device const float* k_src [[buffer(0)]],
+    device const float* v_src [[buffer(1)]],
+    device float* k_mean [[buffer(2)]],
+    device float* v_mean [[buffer(3)]],
+    device float* k_min [[buffer(4)]],
+    device float* k_max [[buffer(5)]],
+    constant SummarizeKvBlocksParams& params [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint kv_stride = params.n_kv_heads * params.head_dim;
+    const uint col = gid.x;
+    const uint b = gid.y;
+    if (col >= kv_stride || b >= params.num_blocks) {
+        return;
+    }
+
+    const uint base_pos = params.start_tok_pos + b * params.block_size;
+    const float inv_b = 1.0f / float(params.block_size);
+    float sum_k = 0.0f;
+    float sum_v = 0.0f;
+    float mn_k = FLT_MAX;
+    float mx_k = -FLT_MAX;
+    for (uint s = 0u; s < params.block_size; ++s) {
+        const uint pos = base_pos + s;
+        const uint slot = (params.ring_cap == 0u) ? pos : (pos % params.ring_cap);
+        const size_t idx = (size_t)slot * (size_t)kv_stride + (size_t)col;
+        const float kv = k_src[idx];
+        sum_k += kv;
+        sum_v += v_src[idx];
+        mn_k = min(mn_k, kv);
+        mx_k = max(mx_k, kv);
+    }
+    const size_t dst_idx = (size_t)(params.dst_block_offset + b) * (size_t)kv_stride + (size_t)col;
+    k_mean[dst_idx] = sum_k * inv_b;
+    v_mean[dst_idx] = sum_v * inv_b;
+    k_min[dst_idx] = mn_k;
+    k_max[dst_idx] = mx_k;
+}
+
+// ---------------------------------------------------------------------------
+// 42. Phase III (P3-G1/G2): Query-Aware Block Scoring
+//     Modes:
+//       0 = mean-key dot product (q . k_a) * scale
+//       1 = QUEST coordinate-extrema upper bound: sum_d max(q_d * k_a[d], q_d * k_b[d]) * scale
+//       2 = QUEST hybrid: 0.5 * (mean_dot + ub) * scale (k_a=k_min, k_b=k_max, extra unused -> uses (min+max)/2)
+//       3 = Exact Candidate-Mass Oracle: logsumexp_{s in [0..B-1]} (q . k_a[m*B + s]) * scale
+//     Grid: (elig_blocks, n_heads, 1); TG: (32, 1, 1)
+// ---------------------------------------------------------------------------
+
+kernel void score_blocks_query_raw_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_a [[buffer(1)]],
+    device const float* k_b [[buffer(2)]],
+    device float* raw_scores [[buffer(3)]],
+    constant ScoreBlocksQueryParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]]
+) {
+    const uint m = tg_id.x;
+    const uint head = tg_id.y;
+    if (m >= params.elig_blocks || head >= params.n_heads) {
+        return;
+    }
+
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+    device const float* q_h = q + (size_t)head * (size_t)params.head_dim;
+
+    float out_val = 0.0f;
+    if (params.mode == 0u) {
+        device const float* km = k_a + (size_t)m * kv_stride + kv_head_off;
+        float partial = 0.0f;
+        for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+            partial += q_h[d] * km[d];
+        }
+        out_val = simd_sum(partial) * params.scale;
+    } else if (params.mode == 1u) {
+        device const float* kmn = k_a + (size_t)m * kv_stride + kv_head_off;
+        device const float* kmx = k_b + (size_t)m * kv_stride + kv_head_off;
+        float partial = 0.0f;
+        for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+            const float qv = q_h[d];
+            partial += max(qv * kmn[d], qv * kmx[d]);
+        }
+        out_val = simd_sum(partial) * params.scale;
+    } else if (params.mode == 2u) {
+        // Hybrid: upper bound + center estimate (0.5*(k_min + k_max)) weighted by params.extra
+        device const float* kmn = k_a + (size_t)m * kv_stride + kv_head_off;
+        device const float* kmx = k_b + (size_t)m * kv_stride + kv_head_off;
+        float part_ub = 0.0f;
+        float part_mid = 0.0f;
+        for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+            const float qv = q_h[d];
+            const float p0 = qv * kmn[d];
+            const float p1 = qv * kmx[d];
+            part_ub += max(p0, p1);
+            part_mid += 0.5f * (p0 + p1);
+        }
+        const float ub = simd_sum(part_ub) * params.scale;
+        const float mid = simd_sum(part_mid) * params.scale;
+        out_val = params.extra * ub + (1.0f - params.extra) * mid;
+    } else {
+        // Mode 3: Exact candidate-mass oracle logsumexp over all B tokens in block m
+        const uint base_pos = m * params.block_size;
+        float lse_max = -FLT_MAX;
+        float lse_sum = 0.0f;
+        for (uint s = 0u; s < params.block_size; ++s) {
+            device const float* kt = k_a + (size_t)(base_pos + s) * kv_stride + kv_head_off;
+            float partial = 0.0f;
+            for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+                partial += q_h[d] * kt[d];
+            }
+            const float sc = simd_sum(partial) * params.scale;
+            if (s == 0u) {
+                lse_max = sc;
+                lse_sum = 1.0f;
+            } else {
+                const float nm = max(lse_max, sc);
+                lse_sum = lse_sum * exp(lse_max - nm) + exp(sc - nm);
+                lse_max = nm;
+            }
+        }
+        out_val = lse_max + log(max(lse_sum, 1.0e-30f));
+    }
+
+    if (simd_lane == 0u) {
+        raw_scores[(size_t)head * (size_t)params.elig_blocks + (size_t)m] = out_val;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 43. Phase III (P3-G1/G2): Per-Head Softmax + Deterministic Block Mass Accum
+//     (a) softmax_head_block_scores_f32: Grid (n_heads, 1, 1), TG (256, 1, 1)
+//     (b) accum_block_probs_f32: Grid (elig_blocks, 1, 1)
+// ---------------------------------------------------------------------------
+
+kernel void softmax_head_block_scores_f32(
+    device float* raw_scores [[buffer(0)]],
+    constant SoftmaxAccumBlocksParams& params [[buffer(1)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint head = tg_id;
+    const uint n = params.elig_blocks;
+    if (head >= params.n_heads || n == 0u) {
+        return;
+    }
+
+    device float* row = raw_scores + (size_t)head * (size_t)n;
+    threadgroup float sg_buf[32];
+
+    float local_max = -FLT_MAX;
+    for (uint m = tid; m < n; m += tg_size) {
+        local_max = max(local_max, row[m]);
+    }
+    float sm = simd_max(local_max);
+    if (simd_lane == 0u) sg_buf[simd_id] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        float v = (simd_lane < simd_groups) ? sg_buf[simd_lane] : -FLT_MAX;
+        float gm = simd_max(v);
+        if (simd_lane == 0u) sg_buf[0] = gm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = sg_buf[0];
+
+    float local_sum = 0.0f;
+    for (uint m = tid; m < n; m += tg_size) {
+        const float w = exp((row[m] - row_max) * params.inv_temp);
+        row[m] = w;
+        local_sum += w;
+    }
+    float ss = simd_sum(local_sum);
+    if (simd_lane == 0u) sg_buf[simd_id] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        float v = (simd_lane < simd_groups) ? sg_buf[simd_lane] : 0.0f;
+        float gs = simd_sum(v);
+        if (simd_lane == 0u) sg_buf[0] = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_sum = sg_buf[0];
+
+    for (uint m = tid; m < n; m += tg_size) {
+        row[m] *= inv_sum;
+    }
+}
+
+kernel void accum_block_probs_f32(
+    device const float* head_probs [[buffer(0)]],
+    device float* out_scores [[buffer(1)]],
+    constant SoftmaxAccumBlocksParams& params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint m = gid;
+    if (m >= params.elig_blocks) {
+        return;
+    }
+    const bool sq_sharp = (params.layer_weight < 0.0f);
+    const float w_abs = sq_sharp ? -params.layer_weight : params.layer_weight;
+    float acc = 0.0f;
+    for (uint h = 0u; h < params.n_heads; ++h) {
+        const size_t base = (size_t)h * (size_t)params.elig_blocks;
+        const float p = head_probs[base + (size_t)m];
+        if (sq_sharp) {
+            // Suppress query-independent attention-sink heads whose mass collapses onto block 0,
+            // while amplifying sharp content-retrieval heads: (1 - p0)^2 * p^2.
+            const float p0 = head_probs[base];
+            const float non_sink = 1.0f - p0;
+            acc += (p * p) * (non_sink * non_sink);
+        } else {
+            acc += p;
+        }
+    }
+    const float weighted = acc * (w_abs / float(params.n_heads));
+    if (params.accumulate != 0u) {
+        out_scores[m] += weighted;
+    } else {
+        out_scores[m] = weighted;
     }
 }

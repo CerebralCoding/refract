@@ -77,6 +77,8 @@ pub const CommandTiming = extern struct {
 };
 
 pub extern "c" fn refract_metal_host_time_ns() u64;
+pub extern "c" fn refract_metal_host_phys_footprint_bytes() u64;
+pub extern "c" fn refract_metal_host_resident_bytes() u64;
 
 pub extern "c" fn refract_metal_device_create_default() DeviceHandle;
 pub extern "c" fn refract_metal_device_release(device: DeviceHandle) void;
