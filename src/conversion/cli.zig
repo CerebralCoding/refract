@@ -247,6 +247,12 @@ const CliOptions = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    // P5-G7 Fresh Sealed Confirmation Corpus Builder & Capability Suite options
+    p5_confirm_out_dir: []const u8 = conversion.phase5_confirm_builder.DEFAULT_CONFIRM_OUT_DIR,
+    p5_confirm_inventory_only: bool = false,
+    p5_confirm_no_seal: bool = false,
+    p5_confirm_max_docs_per_dom: usize = 2500,
+    p5_confirm_max_dolma_lines: usize = 0,
 };
 
 const CliPhase5Mode = enum {
@@ -256,6 +262,8 @@ const CliPhase5Mode = enum {
     chat_sanity_eval,
     g3_needles,
     g6_recgen,
+    build_confirm_corpus,
+    g7_capability,
 
     fn parse(s: []const u8) ?CliPhase5Mode {
         if (conversion.phase5_oracle.Phase5Mode.parse(s)) |om| {
@@ -268,6 +276,8 @@ const CliPhase5Mode = enum {
         if (std.mem.eql(u8, s, "chat_sanity_eval")) return .chat_sanity_eval;
         if (std.mem.eql(u8, s, "g3_needles")) return .g3_needles;
         if (std.mem.eql(u8, s, "g6_recgen")) return .g6_recgen;
+        if (std.mem.eql(u8, s, "build_confirm_corpus")) return .build_confirm_corpus;
+        if (std.mem.eql(u8, s, "g7_capability")) return .g7_capability;
         return null;
     }
 };
@@ -1038,6 +1048,22 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.p5_max_bg_nodes = try std.fmt.parseInt(u32, args[i], 10);
             if (opts.p5_max_bg_nodes == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-confirm-out-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_confirm_out_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-confirm-inventory-only")) {
+            opts.p5_confirm_inventory_only = true;
+        } else if (std.mem.eql(u8, arg, "--p5-confirm-no-seal")) {
+            opts.p5_confirm_no_seal = true;
+        } else if (std.mem.eql(u8, arg, "--p5-confirm-max-docs-per-dom")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_confirm_max_docs_per_dom = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-confirm-max-dolma-lines")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_confirm_max_dolma_lines = try std.fmt.parseInt(usize, args[i], 10);
         } else {
             return error.InvalidArguments;
         }
@@ -1608,7 +1634,9 @@ pub fn main(init: std.process.Init) !void {
             \\  --threads <K>                  CPU worker threads (default: auto up to 16)
             \\  --seed <S>                     Deterministic RNG seed (default: 42)
             \\  --prompt <text>                Primary evaluation prompt (default: "The history of science is")
-            \\  --phase5-mode <g1_oracle|build_chat_sanity|chat_sanity_eval|g3_needles|g6_recgen>  Phase V evaluation harness modes
+            \\  --phase5-mode <g1_oracle|build_chat_sanity|chat_sanity_eval|g3_needles|g6_recgen|build_confirm_corpus|g7_capability>  Phase V evaluation harness modes
+            \\  --p5-confirm-out-dir <dir>     P5-G7 fresh sealed confirmation store output dir (default: zig-out/phase5-confirm)
+            \\  --p5-confirm-inventory-only    P5-G7 read-only local unused acquisition inventory without writing store
             \\  --p5-promotion-lock <path>     Sealed phase5_promotion_lock.json required for confirmation runs
             \\  --p5-needle-trials <N>         P5-G3.3 needle trials per context (20-40 dev; >=100 confirmation)
             \\  --p5-needle-prompt-len <T>     P5-G3.3 target needle prompt length in tokens (default: 2048)
@@ -1884,6 +1912,66 @@ pub fn main(init: std.process.Init) !void {
                     else
                         conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
                     .seed = opts.seed,
+                    .load_drafter = false,
+                }, out);
+            },
+            // --- P5-G7 (build_confirm_corpus & g7_capability) dispatch block ---
+            .build_confirm_corpus => {
+                try conversion.phase5_confirm_builder.runBuildConfirmCorpusCli(gpa, io, .{
+                    .hf_dir = opts.hf_dir,
+                    .p4_base_dir = opts.phase4_base_dir,
+                    .out_dir = opts.p5_confirm_out_dir,
+                    .include_assistant_eos = opts.phase5_include_assistant_eos,
+                    .seal_readonly = !opts.p5_confirm_no_seal,
+                    .max_docs_per_domain = opts.p5_confirm_max_docs_per_dom,
+                    .max_lines_per_dolma_gz = opts.p5_confirm_max_dolma_lines,
+                    .prior_docs_jsonl_path = opts.phase5_prior_p4_docs_path,
+                    .inventory_only = opts.p5_confirm_inventory_only,
+                }, out);
+            },
+            .g7_capability => {
+                try conversion.phase5_capability.runG7CapabilityCli(gpa, io, .{
+                    .hf_dir = opts.hf_dir,
+                    .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+                    .photon_rfrt_path = opts.phase2_rfrt_path,
+                    .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_capability.DEFAULT_PHASE5_LEDGER_PATH,
+                    .run_id = opts.phase2_run_id,
+                    .model_label = opts.phase3_model_label,
+                    .partition = if (opts.phase3_allow_confirmation) .confirmation else .development,
+                    .promotion_lock_path = opts.phase5_promotion_lock_path,
+                    .eval_limit = opts.phase4_eval_limit,
+                    .max_context_tokens = opts.phase2_max_context,
+                    .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+                    .bg_mode = opts.phase2_one_softmax_bg,
+                    .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+                    .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                    .router_mode = opts.phase3_router_mode,
+                    .router_refresh_interval = opts.phase3_router_refresh,
+                    .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+                    .use_fused_hint8_decode = opts.phase3_fused_hint8,
+                    .recall_repr_mode = opts.phase4_recall_repr,
+                    .recall_halo_blocks = opts.phase4_halo_blocks,
+                    .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+                    .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+                    .native_prefill_chunk = opts.phase4_native_prefill_chunk,
+                    .p5_prefill_mode = opts.p5_prefill_mode,
+                    .p5_group_q = opts.p5_group_q,
+                    .p5_swa_w = opts.p5_swa_w,
+                    .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+                    .p5_router_mode = opts.p5_router_mode,
+                    .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_max_visits = opts.p5_max_visits,
+                    .p5_adaptive_k_min = opts.p5_adaptive_k_min,
+                    .p5_adaptive_k_max = opts.p5_adaptive_k_max,
+                    .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
+                    .p5_query_pool_len = opts.p5_query_pool_len,
+                    .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .bootstrap_replicates = if (opts.phase5_bootstrap_resamples_explicit)
+                        opts.phase5_bootstrap_resamples
+                    else
+                        conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
+                    .seed = if (opts.seed == 42) conversion.phase5_capability.DEFAULT_CAPABILITY_SEED else opts.seed,
                     .load_drafter = false,
                 }, out);
             },

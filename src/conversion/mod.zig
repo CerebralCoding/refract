@@ -24,6 +24,8 @@ pub const phase5_chat_eval = @import("phase5_chat_eval.zig");
 pub const phase5_retrieval = @import("phase5_retrieval.zig");
 pub const phase5_recgen = @import("phase5_recgen.zig");
 pub const phase5_surrogate = @import("phase5_surrogate.zig");
+pub const phase5_confirm_builder = @import("phase5_confirm_builder.zig");
+pub const phase5_capability = @import("phase5_capability.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;
