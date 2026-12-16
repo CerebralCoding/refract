@@ -363,6 +363,25 @@ pub const CausalSdpaDensePrefixParams = extern struct {
     _pad0: u32 = 0,
 };
 
+pub const CausalSdpaGroupFrontierParams = extern struct {
+    q_len: u32,
+    prefix_len: u32,
+    recall_len: u32,
+    bg_count: u32,
+    chunk_size: u32,
+    start_chunk_idx: u32,
+    start_tok_pos: u32,
+    hist_boundary: u32,
+    ring_cap: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
 pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 
@@ -396,6 +415,7 @@ comptime {
     std.debug.assert(@sizeOf(ScoreBlocksQueryParams) == 32);
     std.debug.assert(@sizeOf(SoftmaxAccumBlocksParams) == 32);
     std.debug.assert(@sizeOf(CausalSdpaDensePrefixParams) == 40);
+    std.debug.assert(@sizeOf(CausalSdpaGroupFrontierParams) == 64);
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +565,7 @@ pub const PhotonKernelLib = struct {
     quantize_kv_blocks_i8_f32: Pipeline,
     dequantize_kv_blocks_i8_to_f32: Pipeline,
     causal_sdpa_dense_prefix_tiled_f32: Pipeline,
+    causal_sdpa_group_frontier_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -711,6 +732,9 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_dense_prefix_tiled_f32 = try library.createPipeline("causal_sdpa_dense_prefix_tiled_f32");
         errdefer causal_sdpa_dense_prefix_tiled_f32.deinit();
 
+        var causal_sdpa_group_frontier_f32 = try library.createPipeline("causal_sdpa_group_frontier_f32");
+        errdefer causal_sdpa_group_frontier_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -767,10 +791,12 @@ pub const PhotonKernelLib = struct {
             .quantize_kv_blocks_i8_f32 = quantize_kv_blocks_i8_f32,
             .dequantize_kv_blocks_i8_to_f32 = dequantize_kv_blocks_i8_to_f32,
             .causal_sdpa_dense_prefix_tiled_f32 = causal_sdpa_dense_prefix_tiled_f32,
+            .causal_sdpa_group_frontier_f32 = causal_sdpa_group_frontier_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.causal_sdpa_group_frontier_f32.deinit();
         self.causal_sdpa_dense_prefix_tiled_f32.deinit();
         self.dequantize_kv_blocks_i8_to_f32.deinit();
         self.quantize_kv_blocks_i8_f32.deinit();
@@ -3924,6 +3950,80 @@ pub const PhotonKernelLib = struct {
                 out.binding(5),
             },
             &.{BytesBinding.fromValue(CausalSdpaDensePrefixParams, &params, 6)},
+        );
+    }
+
+    /// Phase V (P5-G2): Batched causal group-frontier 4-region one-softmax SDPA.
+    /// Attends with ONE global FP32 online-softmax normalization over:
+    /// `[ephemeral prefix | exact historical recalls | disjoint bg summaries | bridge + in-group causal tokens [h, t]]`.
+    pub fn encodeCausalSdpaGroupFrontier(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_recall: BufferSlice,
+        v_recall: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_bg: BufferSlice,
+        v_bg: BufferSlice,
+        bg_log_w: BufferSlice,
+        bg_node_ids: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        recall_len: usize,
+        bg_count: usize,
+        chunk_size: usize,
+        start_chunk_idx: usize,
+        start_tok_pos: usize,
+        hist_boundary: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (prefix_len > 0 and chunk_size == 0) return error.InvalidThreadgroupSize;
+        const params = CausalSdpaGroupFrontierParams{
+            .q_len = try checkedU32(q_len),
+            .prefix_len = try checkedU32(prefix_len),
+            .recall_len = try checkedU32(recall_len),
+            .bg_count = try checkedU32(bg_count),
+            .chunk_size = try checkedU32(@max(chunk_size, 1)),
+            .start_chunk_idx = try checkedU32(start_chunk_idx),
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .hist_boundary = try checkedU32(hist_boundary),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const tg_x: u64 = if (q_len == 1) 256 else 128;
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_group_frontier_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                q.binding(0),
+                k_pref.binding(1),
+                v_pref.binding(2),
+                k_recall.binding(3),
+                v_recall.binding(4),
+                k_ring.binding(5),
+                v_ring.binding(6),
+                k_bg.binding(7),
+                v_bg.binding(8),
+                bg_log_w.binding(9),
+                bg_node_ids.binding(10),
+                out.binding(11),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaGroupFrontierParams, &params, 12)},
         );
     }
 };

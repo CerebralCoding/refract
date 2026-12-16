@@ -15,6 +15,7 @@ const MetalPhotonWeights = metal.MetalPhotonWeights;
 const MetalSession = metal.MetalSession;
 const MetalStateProbe = metal.photon_runtime.MetalStateProbe;
 pub const Phase5OracleMode = generation.session.Phase5OracleMode;
+pub const Phase5PrefillMode = generation.session.Phase5PrefillMode;
 
 pub const DEFAULT_PHASE5_LEDGER_PATH: []const u8 = "docs/experiments/wsp/phase5_ledger.jsonl";
 pub const DECOMPOSITION_IDENTITY_TOL: f64 = 1e-12;
@@ -1152,9 +1153,11 @@ pub fn compareSessionsStateAtCurrentStep(
 
 pub const Phase5Mode = enum {
     g1_oracle,
+    g2_oracle,
 
     pub fn parse(s: []const u8) ?Phase5Mode {
         if (std.mem.eql(u8, s, "g1_oracle")) return .g1_oracle;
+        if (std.mem.eql(u8, s, "g2_oracle")) return .g2_oracle;
         return null;
     }
 };
@@ -1208,6 +1211,12 @@ pub const Phase5OracleConfig = struct {
     probe_layers_csv: ?[]const u8 = null,
     seed: u64 = 2026_1216,
     load_drafter: bool = false,
+    // Phase V G2 causal hierarchical/sparse tiled prefill controls
+    prefill_mode: Phase5PrefillMode = .legacy_swa,
+    prefill_group_q: u32 = 32,
+    local_swa_window_override: ?u32 = null,
+    p5_pin_sink_blocks: u32 = 1,
+    include_g2_cells: bool = false,
 };
 
 fn utcNowIso8601(buf: *[32]u8) []const u8 {
@@ -1354,6 +1363,10 @@ pub fn evalOracleCell(
         .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
         .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
         .phase5_oracle_mode = oracle_mode,
+        .phase5_prefill_mode = cfg.prefill_mode,
+        .prefill_group_q = cfg.prefill_group_q,
+        .local_swa_window_override = cfg.local_swa_window_override,
+        .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
     });
     defer sess.deinit();
 
@@ -1462,7 +1475,8 @@ pub fn runStateFidelitySweep(
     if (tokens.len < prompt_len + cont_len) return error.WindowTooShort;
     const max_ctx = @max(cfg.max_context_tokens, prompt_len + cont_len + 64);
 
-    const positions = try buildDefaultProbePositions(allocator, prompt_len, cont_len, gpu_w.config.local_swa_window);
+    const eff_w: usize = cfg.local_swa_window_override orelse gpu_w.config.local_swa_window;
+    const positions = try buildDefaultProbePositions(allocator, prompt_len, cont_len, eff_w);
     defer allocator.free(positions);
 
     var ref_probe = try MetalStateProbe.init(device, &gpu_w.config, layer_ids);
@@ -1490,6 +1504,10 @@ pub fn runStateFidelitySweep(
                 .recall_kv_cache_cap_mib = c.recall_kv_cache_cap_mib,
                 .bg_adaptive_top_m = c.bg_adaptive_top_m,
                 .phase5_oracle_mode = om,
+                .phase5_prefill_mode = c.prefill_mode,
+                .prefill_group_q = c.prefill_group_q,
+                .local_swa_window_override = c.local_swa_window_override,
+                .p5_pin_sink_blocks = c.p5_pin_sink_blocks,
             };
         }
     }.run;
@@ -1939,7 +1957,107 @@ pub fn runPhase5OraclePipeline(
         try rec.appendSlice(allocator, "}}");
         try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec.items);
 
-        // Optional §3.3 State Fidelity Sweep (DD vs SD)
+        // Optional P5-G2 cells (`HD` = causal hier prefill + dense decode; `HS` = causal hier prefill + sparse decode)
+        const eval_g2 = (cfg.mode == .g2_oracle) or cfg.include_g2_cells;
+        if (eval_g2) {
+            var r_hd = try evalOracleCell(allocator, &device, &photon_kernels, &loaded.weights, sel_toks, prompt_len, cont_len, gm, .hd, cfg);
+            defer r_hd.deinit();
+            var r_hs = try evalOracleCell(allocator, &device, &photon_kernels, &loaded.weights, sel_toks, prompt_len, cont_len, gm, .hs, cfg);
+            defer r_hs.deinit();
+
+            if (!std.mem.eql(u8, &r_dd.target_hash, &r_hd.target_hash) or
+                !std.mem.eql(u8, &r_dd.target_hash, &r_hs.target_hash))
+            {
+                return error.TargetSequenceMismatch;
+            }
+
+            const decomp_g2 = try computeFactorialNllDecomposition(
+                allocator,
+                if (native_res) |*nr| nr.per_window_nll else null,
+                r_dd.per_window_nll,
+                r_hd.per_window_nll,
+                r_ds.per_window_nll,
+                r_hs.per_window_nll,
+                r_dd.per_window_targets,
+                r_dd.target_hash,
+                cfg.bootstrap_resamples,
+                cfg.seed,
+            );
+
+            try out.print(
+                "  [{s} P5-G2 Q={d}] HD={d:.5} HS={d:.5} | d_prefill_g2={d:.5}({d:.2}%) d_int_g2={d:.5}({d:.2}%) total_g2={d:.5}({d:.2}%) | prefill_ms HD={d:.1} HS={d:.1}\n",
+                .{
+                    @tagName(gm),
+                    cfg.prefill_group_q,
+                    r_hd.mean_nll,
+                    r_hs.mean_nll,
+                    decomp_g2.delta_prefill.mean_nats,
+                    decomp_g2.delta_prefill.rel_ppl_pct,
+                    decomp_g2.delta_int.mean_nats,
+                    decomp_g2.delta_int.rel_ppl_pct,
+                    decomp_g2.total_delta.mean_nats,
+                    decomp_g2.total_delta.rel_ppl_pct,
+                    r_hd.prefill_ms_median,
+                    r_hs.prefill_ms_median,
+                },
+            );
+
+            var g2rec: std.ArrayList(u8) = .empty;
+            defer g2rec.deinit(allocator);
+            try g2rec.print(
+                allocator,
+                "{{\"run_id\":\"{s}\",\"gate\":\"P5-G2\",\"record_kind\":\"nll_decomposition\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"gen_mode\":\"{s}\",\"prefill_mode\":\"{s}\",\"group_q\":{d},\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"mean_nll\":{{\"DD\":{d:.6},\"HD\":{d:.6},\"DS\":{d:.6},\"HS\":{d:.6}}},\"decomposition\":{{",
+                .{
+                    cfg.run_id,
+                    ts_str,
+                    cfg.model_label,
+                    loaded.manifest_sha,
+                    @tagName(partition),
+                    suite_name_loaded,
+                    manifest_sha,
+                    @tagName(gm),
+                    @tagName(if (cfg.prefill_mode == .legacy_swa) Phase5PrefillMode.causal_group_frontier else cfg.prefill_mode),
+                    cfg.prefill_group_q,
+                    @tagName(cfg.router_mode),
+                    cfg.recall_k,
+                    @tagName(cfg.bg_mode),
+                    @tagName(cfg.recall_repr_mode),
+                    n_eval,
+                    prompt_len,
+                    cont_len,
+                    decomp_g2.total_targets,
+                    decomp_g2.target_hash,
+                    decomp_g2.mean_nll_dd,
+                    decomp_g2.mean_nll_sd,
+                    decomp_g2.mean_nll_ds,
+                    decomp_g2.mean_nll_ss,
+                },
+            );
+            try appendTermCiJson(allocator, &g2rec, "delta_prefill_g2", decomp_g2.delta_prefill);
+            try g2rec.append(allocator, ',');
+            try appendTermCiJson(allocator, &g2rec, "delta_dec", decomp_g2.delta_dec);
+            try g2rec.append(allocator, ',');
+            try appendTermCiJson(allocator, &g2rec, "delta_int_g2", decomp_g2.delta_int);
+            try g2rec.append(allocator, ',');
+            try appendTermCiJson(allocator, &g2rec, "total_delta_g2", decomp_g2.total_delta);
+            try g2rec.print(
+                allocator,
+                "}},\"prefill_ms_median\":{{\"HD\":{d:.3},\"HS\":{d:.3}}},\"lower_enc_decode_dispatches\":{{\"HD\":{d},\"HS\":{d}}},\"per_win_nll\":{{\"HD\":",
+                .{
+                    r_hd.prefill_ms_median,
+                    r_hs.prefill_ms_median,
+                    r_hd.lower_enc_decode_dispatches,
+                    r_hs.lower_enc_decode_dispatches,
+                },
+            );
+            try appendF64ArrayJson(allocator, &g2rec, r_hd.per_window_nll);
+            try g2rec.appendSlice(allocator, ",\"HS\":");
+            try appendF64ArrayJson(allocator, &g2rec, r_hs.per_window_nll);
+            try g2rec.appendSlice(allocator, "}}");
+            try appendLedgerLine(allocator, io, cfg.ledger_out_path, g2rec.items);
+        }
+
+        // Optional §3.3 State Fidelity Sweep (DD vs SD, plus DD vs HD when G2 enabled)
         if (cfg.run_state_fidelity and cfg.state_fidelity_windows > 0) {
             const layer_ids = if (cfg.probe_layers_csv) |csv|
                 try parseUsizeCsv(allocator, csv)
@@ -1947,7 +2065,9 @@ pub fn runPhase5OraclePipeline(
                 try selectDefaultProbeLayers(allocator, &loaded.weights.config);
             defer allocator.free(layer_ids);
 
+            const cand_modes: []const Phase5OracleMode = if (eval_g2) &.{ .sd, .hd } else &.{.sd};
             const n_fid_w = @min(cfg.state_fidelity_windows, n_eval);
+            for (cand_modes) |cand_om| {
             for (0..n_fid_w) |wi| {
                 const sweep = try runStateFidelitySweep(
                     allocator,
@@ -1959,7 +2079,7 @@ pub fn runPhase5OraclePipeline(
                     cont_len,
                     gm,
                     .dd,
-                    .sd,
+                    cand_om,
                     layer_ids,
                     cfg,
                 );
@@ -1972,12 +2092,14 @@ pub fn runPhase5OraclePipeline(
                 defer srec.deinit(allocator);
                 try srec.print(
                     allocator,
-                    "{{\"run_id\":\"{s}\",\"gate\":\"P5-G1\",\"record_kind\":\"state_fidelity\",\"utc\":\"{s}\",\"model\":\"{s}\",\"gen_mode\":\"{s}\",\"ref_mode\":\"DD\",\"cand_mode\":\"SD\",\"window_idx\":{d},\"first_drift_seq_len\":{d},\"accumulates_with_depth\":{},\"accumulates_with_length\":{},\"early_layer_rel_l2\":{d:.6},\"late_layer_rel_l2\":{d:.6},\"positions\":[",
+                    "{{\"run_id\":\"{s}\",\"gate\":\"{s}\",\"record_kind\":\"state_fidelity\",\"utc\":\"{s}\",\"model\":\"{s}\",\"gen_mode\":\"{s}\",\"ref_mode\":\"DD\",\"cand_mode\":\"{s}\",\"window_idx\":{d},\"first_drift_seq_len\":{d},\"accumulates_with_depth\":{},\"accumulates_with_length\":{},\"early_layer_rel_l2\":{d:.6},\"late_layer_rel_l2\":{d:.6},\"positions\":[",
                     .{
                         cfg.run_id,
+                        if (cand_om == .hd) "P5-G2" else "P5-G1",
                         ts_str,
                         cfg.model_label,
                         @tagName(gm),
+                        if (cand_om == .hd) "HD" else "SD",
                         wi,
                         sweep.summary.first_drift_seq_len orelse 0,
                         sweep.summary.accumulates_with_depth,
@@ -2068,6 +2190,7 @@ pub fn runPhase5OraclePipeline(
                 }
                 try srec.appendSlice(allocator, "]}");
                 try appendLedgerLine(allocator, io, cfg.ledger_out_path, srec.items);
+            }
             }
         }
     }

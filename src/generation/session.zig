@@ -142,6 +142,10 @@ pub const Phase5OracleMode = enum(u8) {
         return self == .hd or self == .hs;
     }
 
+    pub fn usesCausalHierPrefill(self: Phase5OracleMode) bool {
+        return self == .hd or self == .hs;
+    }
+
     pub fn usesDenseExactPrefill(self: Phase5OracleMode) bool {
         return self == .dd or self == .ds;
     }
@@ -156,6 +160,33 @@ pub const Phase5OracleMode = enum(u8) {
 
     pub fn usesSparseHierDecode(self: Phase5OracleMode) bool {
         return self == .ds or self == .ss or self == .hs;
+    }
+};
+
+/// Opt-in Phase V (P5-G2) causal hierarchical/sparse tiled prefill policy.
+/// Default `.legacy_swa` preserves 100% existing P1-P4 behavior and reproductions.
+pub const Phase5PrefillMode = enum(u8) {
+    /// Legacy Phase I-IV SWA-only tiled prefill (default).
+    legacy_swa = 0,
+    /// Causal microgroup frontier prefill (`g = [a, b)` of length `Q` on absolute position grid).
+    /// Routes once per group using strictly causal row-`a` query & already-committed `[0, h)` history.
+    causal_group_frontier = 1,
+    /// Exact decode-policy parity reference (`Q = 1` per-token causal routing).
+    causal_row_reference = 2,
+
+    pub fn parse(s: []const u8) ?Phase5PrefillMode {
+        if (std.mem.eql(u8, s, "legacy_swa")) return .legacy_swa;
+        if (std.mem.eql(u8, s, "causal_group_frontier")) return .causal_group_frontier;
+        if (std.mem.eql(u8, s, "causal_row_reference")) return .causal_row_reference;
+        return null;
+    }
+
+    pub fn isCausalHierarchical(self: Phase5PrefillMode) bool {
+        return self == .causal_group_frontier or self == .causal_row_reference;
+    }
+
+    pub fn isValidGroupQ(q: u32) bool {
+        return q == 1 or q == 16 or q == 32 or q == 64 or q == 128;
     }
 };
 
@@ -323,6 +354,17 @@ pub const SessionConfig = struct {
     /// Diagnostic ONLY (P5-G1 / P5-G2): opt-in 2x2+ factorial prefill x decode oracle mode.
     /// Default `.none` preserves 100% production behavior and never activates silently.
     phase5_oracle_mode: Phase5OracleMode = .none,
+    /// Opt-in Phase V (P5-G2) causal hierarchical/sparse prefill policy.
+    /// Default `.legacy_swa` preserves 100% P1-P4 behavior.
+    phase5_prefill_mode: Phase5PrefillMode = .legacy_swa,
+    /// Microgroup length `Q` for `.causal_group_frontier` prefill (default 32; supported: 1, 16, 32, 64, 128).
+    /// Ignored when `.causal_row_reference` is selected (forces `Q = 1`).
+    prefill_group_q: u32 = 32,
+    /// Optional runtime override for `dec[1]` local SWA window `W` (e.g. 128, 256, 512).
+    /// `null` uses `model.config.local_swa_window`.
+    local_swa_window_override: ?u32 = null,
+    /// Number of initial sink blocks pinned as exact recalls in causal hierarchical prefill (`[0 .. pin)`).
+    p5_pin_sink_blocks: u32 = 1,
 };
 
 pub const SessionReleaseReport = struct {
