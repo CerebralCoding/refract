@@ -1696,14 +1696,14 @@ pub fn runPhase5OraclePipeline(
         if (s.windows.len == 0) return error.EmptyWindowSet;
         prompt_len = s.windows[0].prompt_len;
         cont_len = s.windows[0].cont_len;
-        for (s.windows, 0..) |w, wi| {
+        for (s.windows) |w| {
             try all_toks.append(allocator, w.tokens);
             try all_domains.append(allocator, w.domain);
             try all_doc_wins.append(allocator, .{
-                .doc_idx = wi,
-                .doc_sha256 = w.window_sha256,
-                .tokens = @constCast(w.tokens),
-                .source_file = w.source_id,
+                .doc_id = w.window_id,
+                .source_file = w.window_id,
+                .tokens = w.tokens,
+                .slice_sha256 = w.window_sha256,
             });
         }
     } else {
@@ -1758,8 +1758,8 @@ pub fn runPhase5OraclePipeline(
     }
     const sub_ws = phase3_eval.DocumentWindowSet{
         .allocator = allocator,
-        .partition = @tagName(partition),
-        .corpus_dir = man_path,
+        .partition = .fw_dev,
+        .corpus_dir = @constCast(man_path),
         .windows = sel_doc_wins,
         .combined_sha256 = manifest_sha,
         .files_scanned = 1,
@@ -1844,7 +1844,7 @@ pub fn runPhase5OraclePipeline(
         );
 
         try out.print(
-            "  [{s}] DD={d:.5} SD={d:.5} DS={d:.5} SS={d:.5} | d_arch={d:+.5}({d:+.2}%) d_prefill={d:+.5}({d:+.2}%) d_dec={d:+.5}({d:+.2}%) d_int={d:+.5}({d:+.2}%) | id_res={e:.2}\n",
+            "  [{s}] DD={d:.5} SD={d:.5} DS={d:.5} SS={d:.5} | d_arch={d:.5}({d:.2}%) d_prefill={d:.5}({d:.2}%) d_dec={d:.5}({d:.2}%) d_int={d:.5}({d:.2}%) | id_res={e:.2}\n",
             .{
                 @tagName(gm),
                 decomp.mean_nll_dd,

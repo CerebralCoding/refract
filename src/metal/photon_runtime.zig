@@ -10530,6 +10530,7 @@ pub const MetalSession = struct {
         capture_prefix_out: ?*?MetalPrefixSnapshot,
     ) RuntimeError!void {
         if (self.cancelled) return error.Cancelled;
+        if (self.config.phase5_oracle_mode != .none) return error.UnsupportedMode;
         if (tokens.len > self.config.max_context_tokens) {
             return error.ContextLengthExceeded;
         }

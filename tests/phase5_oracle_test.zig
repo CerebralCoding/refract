@@ -192,6 +192,11 @@ test "AWSP-P5-G1-ORACLE-CPU: Phase5OracleMode enum parsing, invariants, and rese
     try testing.expect(Phase5OracleMode.ss.usesSwaOnlyPrefill() and Phase5OracleMode.ss.usesSparseHierDecode());
     try testing.expect(Phase5OracleMode.hd.isReservedG2() and Phase5OracleMode.hs.isReservedG2());
     try testing.expect(!Phase5OracleMode.dd.isReservedG2());
+
+    // Compile-time type check of all GPU test bodies without executing on Metal GPU.
+    _ = &gpuTestTiledDenseSdpaParity;
+    _ = &gpuTestDdBatchedVsQ1Parity;
+    _ = &gpuTestFactorialWiringAndStateFidelity;
 }
 
 test "AWSP-P5-G1-ORACLE-CPU: exact additive log-scale NLL decomposition identity and bootstrap CIs" {
@@ -374,7 +379,7 @@ test "AWSP-P5-G1-ORACLE-CPU: state fidelity metrics, Qwen3.8 GDN gates, KL, and 
 // Metal GPU Deterministic Verification Tests (require GPU lock when run)
 // ============================================================================
 
-test "AWSP-P5-G1-ORACLE-GPU: tiled causal dense SDPA parity vs CPU reference and strict prefix invariance" {
+fn gpuTestTiledDenseSdpaParity() !void {
     const allocator = testing.allocator;
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -544,7 +549,11 @@ test "AWSP-P5-G1-ORACLE-GPU: tiled causal dense SDPA parity vs CPU reference and
     }
 }
 
-test "AWSP-P5-G1-ORACLE-GPU: DD batched dense prefill parity vs Q=1 token-by-token dense PHOTON forward" {
+test "AWSP-P5-G1-ORACLE-GPU: tiled causal dense SDPA parity vs CPU reference and strict prefix invariance" {
+    try gpuTestTiledDenseSdpaParity();
+}
+
+fn gpuTestDdBatchedVsQ1Parity() !void {
     const allocator = testing.allocator;
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -553,7 +562,7 @@ test "AWSP-P5-G1-ORACLE-GPU: DD batched dense prefill parity vs Q=1 token-by-tok
 
     var pw = try buildSyntheticHybridPhoton(allocator, 2026_1216, 16, 4);
     defer pw.deinit();
-    var gpu_w = try metal.MetalPhotonWeights.uploadFromHost(allocator, &device, &pw, .{ .storage_mode = .shared });
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
     defer gpu_w.deinit();
 
     // Prompt length 64 > SWA window 16 so dense attention strictly differs from SWA!
@@ -631,7 +640,11 @@ test "AWSP-P5-G1-ORACLE-GPU: DD batched dense prefill parity vs Q=1 token-by-tok
     }
 }
 
-test "AWSP-P5-G1-ORACLE-GPU: 2x2 factorial wiring, SD cutoff, G2 rejection, RecGen zero lower-enc, and state fidelity sweep" {
+test "AWSP-P5-G1-ORACLE-GPU: DD batched dense prefill parity vs Q=1 token-by-token dense PHOTON forward" {
+    try gpuTestDdBatchedVsQ1Parity();
+}
+
+fn gpuTestFactorialWiringAndStateFidelity() !void {
     const allocator = testing.allocator;
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -640,7 +653,7 @@ test "AWSP-P5-G1-ORACLE-GPU: 2x2 factorial wiring, SD cutoff, G2 rejection, RecG
 
     var pw = try buildSyntheticHybridPhoton(allocator, 2026_9999, 16, 4);
     defer pw.deinit();
-    var gpu_w = try metal.MetalPhotonWeights.uploadFromHost(allocator, &device, &pw, .{ .storage_mode = .shared });
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
     defer gpu_w.deinit();
 
     // 1. Reserved G2 variants (HD / HS) MUST fail closed with UnsupportedMode (never silent fallback!)
@@ -820,4 +833,8 @@ test "AWSP-P5-G1-ORACLE-GPU: 2x2 factorial wiring, SD cutoff, G2 rejection, RecG
     try testing.expect(saw_zero_before_w and saw_drift_after_w);
     try testing.expect(sweep.summary.first_drift_seq_len != null);
     try testing.expect(sweep.summary.first_drift_seq_len.? > 16);
+}
+
+test "AWSP-P5-G1-ORACLE-GPU: 2x2 factorial wiring, SD cutoff, G2 rejection, RecGen zero lower-enc, and state fidelity sweep" {
+    try gpuTestFactorialWiringAndStateFidelity();
 }
