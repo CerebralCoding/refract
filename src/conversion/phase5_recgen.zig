@@ -150,6 +150,43 @@ pub fn parseNestedHorizonsCsv(allocator: std.mem.Allocator, csv: []const u8) ![]
     return list.toOwnedSlice(allocator);
 }
 
+/// Resolves active nested horizons without silent truncation:
+/// - When `explicit_horizons == true` (e.g. user passed `--p5-recgen-horizons`), EVERY requested
+///   horizon MUST satisfy `h <= cont_len` AND `prompt_len + h <= max_context_tokens`; otherwise
+///   fails closed with `error.SilentTruncationForbidden` (NEVER silently drops a requested horizon!).
+/// - When `explicit_horizons == false` (default auto-nested horizons), selects all default horizons
+///   `<= cont_len` and verifies `prompt_len + max_h <= max_context_tokens` (failing closed if none fit).
+pub fn resolveNestedHorizons(
+    allocator: std.mem.Allocator,
+    requested_horizons: []const usize,
+    explicit_horizons: bool,
+    prompt_len: usize,
+    cont_len: usize,
+    max_context_tokens: usize,
+) ![]usize {
+    if (requested_horizons.len == 0) return error.EmptyHorizons;
+    for (requested_horizons, 0..) |h, hi| {
+        if (h == 0) return error.EmptyHorizons;
+        if (hi > 0 and h <= requested_horizons[hi - 1]) return error.HorizonsNotStrictlyIncreasing;
+    }
+
+    if (explicit_horizons) {
+        const max_req = requested_horizons[requested_horizons.len - 1];
+        try validateNoSilentTruncation(prompt_len, max_req, prompt_len + cont_len, max_context_tokens);
+        return allocator.dupe(usize, requested_horizons);
+    }
+
+    var active: std.ArrayList(usize) = .empty;
+    errdefer active.deinit(allocator);
+    for (requested_horizons) |h| {
+        if (h <= cont_len) try active.append(allocator, h);
+    }
+    if (active.items.len == 0) return error.SilentTruncationForbidden;
+    const max_h = active.items[active.items.len - 1];
+    try validateNoSilentTruncation(prompt_len, max_h, prompt_len + cont_len, max_context_tokens);
+    return active.toOwnedSlice(allocator);
+}
+
 // ============================================================================
 // 2. Exact Numerically Stable Log-Softmax, NLL & D_KL(p_Hier || q_Rec)
 // ============================================================================
@@ -1164,6 +1201,7 @@ pub const G6RecGenCliConfig = struct {
     run_id: []const u8 = "p5_g6_recgen",
     model_label: []const u8 = "p5_photon",
     horizons_csv: []const u8 = "64,256,512,1024,2048",
+    horizons_explicit: bool = false,
     free_greedy_max_new: usize = 256,
     free_greedy_windows: usize = 4,
     eval_windows_limit: usize = 0,
@@ -1217,6 +1255,31 @@ const SimpleWindow = struct {
     }
 };
 
+fn roundMilli(val: f32) i32 {
+    return @intFromFloat(@round(@as(f64, val) * 1000.0));
+}
+
+fn verifyG6OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G6RecGenCliConfig) !void {
+    if (op.load_drafter or cfg.load_drafter) return error.DrafterMustBeDisabled;
+    if (op.recall_k != cfg.recall_k or
+        !std.mem.eql(u8, op.router_mode, @tagName(cfg.router_mode)) or
+        op.router_refresh_interval != cfg.router_refresh_interval or
+        op.router_inv_temp_milli != roundMilli(cfg.router_inv_temp) or
+        op.router_min_layer_frac_milli != roundMilli(cfg.router_min_layer_frac) or
+        !std.mem.eql(u8, op.bg_mode, @tagName(cfg.bg_mode)) or
+        op.bg_adaptive_top_m != cfg.bg_adaptive_top_m or
+        op.bg_log_w_bias_milli != roundMilli(cfg.bg_log_w_bias) or
+        !std.mem.eql(u8, op.recall_repr_mode, @tagName(cfg.recall_repr_mode)) or
+        op.recall_halo_blocks != cfg.recall_halo_blocks or
+        op.recall_kv_cache_cap_mib != cfg.recall_kv_cache_cap_mib or
+        !std.mem.eql(u8, op.native_kv_precision, @tagName(cfg.native_kv_precision)) or
+        op.use_fused_hint8_decode != cfg.use_fused_hint8_decode or
+        op.seed != cfg.seed)
+    {
+        return error.OperatingPointMismatch;
+    }
+}
+
 /// Validates G6 confirmation policy before GPU work starts.
 pub fn validateG6RunPolicy(
     allocator: std.mem.Allocator,
@@ -1228,11 +1291,15 @@ pub fn validateG6RunPolicy(
     try validatePhase5LedgerPath(cfg.ledger_out_path);
 
     if (cfg.partition == .confirmation) {
+        if (cfg.eval_windows_limit != 0) return error.IncompleteConfirmationSubsetForbidden;
         const lock_path = cfg.promotion_lock_path orelse return error.ConfirmationRequiresPromotionLock;
         var lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
         defer lock.deinit();
 
-        if (lock.spec.op.load_drafter) return error.DrafterMustBeDisabled;
+        try verifyG6OperatingPointMatchesLock(lock.spec.op, cfg);
+        if (!std.mem.eql(u8, lock.spec.expected_run_id, cfg.run_id)) {
+            return error.RunIdMismatch;
+        }
         if (!std.mem.eql(u8, lock.spec.expected_ledger_path, cfg.ledger_out_path)) {
             return error.LedgerPathMismatch;
         }
@@ -1363,16 +1430,20 @@ pub fn runG6RecGenCli(
     const req_horizons = try parseNestedHorizonsCsv(allocator, cfg.horizons_csv);
     defer allocator.free(req_horizons);
 
-    // Select active horizons <= cont_len and strictly forbid silent truncation if p + max_H > max_ctx!
-    var active_h: std.ArrayList(usize) = .empty;
-    defer active_h.deinit(allocator);
+    // Resolve nested horizons without silent truncation: explicit `--p5-recgen-horizons`
+    // fails closed if ANY requested horizon exceeds `cont_len` or `max_context_tokens`.
     const cont_len = wins.items[0].cont_len;
     const p_len = wins.items[0].prompt_len;
-    for (req_horizons) |h| {
-        if (h <= cont_len) try active_h.append(allocator, h);
-    }
-    if (active_h.items.len == 0) return error.SilentTruncationForbidden;
-    const max_h = active_h.items[active_h.items.len - 1];
+    const active_h = try resolveNestedHorizons(
+        allocator,
+        req_horizons,
+        cfg.horizons_explicit,
+        p_len,
+        cont_len,
+        cfg.max_context_tokens,
+    );
+    defer allocator.free(active_h);
+    const max_h = active_h[active_h.len - 1];
 
     // Explicitly validate no silent truncation on EVERY window!
     for (wins.items[0..n_wins]) |w| {
@@ -1398,62 +1469,8 @@ pub fn runG6RecGenCli(
     var photon_kernels = try PhotonKernelLib.init(&device);
     defer photon_kernels.deinit();
 
-    var file = try Io.Dir.cwd().openFile(io, ppath, .{ .mode = .read_only });
-    defer file.close(io);
-    const stat = try file.stat(io);
-    const raw_map = try std.posix.mmap(null, @intCast(stat.size), .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
-    defer std.posix.munmap(raw_map);
-
-    var reader = try model.CheckpointReader.openBorrowed(allocator, raw_map);
-    defer reader.deinit();
-    const ckpt_manifest_sha = phase4_corpus.digestToHex(reader.validated.sha256);
-    var gpu_w = try MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &reader, .{ .storage_mode = .shared });
-    defer gpu_w.deinit();
-
-    var sess_hier = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
-        .mode = .hier_gen,
-        .max_context_tokens = cfg.max_context_tokens,
-        .eos_token_id = im_end_opt orelse eos_opt,
-        .sampling = .{ .mode = .greedy },
-        .sparse_recall_top_k_override = cfg.recall_k,
-        .one_softmax_bg_mode = cfg.bg_mode,
-        .bg_log_w_bias = cfg.bg_log_w_bias,
-        .sparse_router_mode = cfg.router_mode,
-        .router_seed = cfg.seed,
-        .router_refresh_interval = cfg.router_refresh_interval,
-        .router_inv_temp = cfg.router_inv_temp,
-        .router_min_layer_frac = cfg.router_min_layer_frac,
-        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
-        .recall_repr_mode = cfg.recall_repr_mode,
-        .recall_halo_blocks = cfg.recall_halo_blocks,
-        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
-        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
-    });
-    defer sess_hier.deinit();
-
-    var sess_rec = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
-        .mode = .rec_gen,
-        .max_context_tokens = cfg.max_context_tokens,
-        .eos_token_id = im_end_opt orelse eos_opt,
-        .sampling = .{ .mode = .greedy },
-        .sparse_recall_top_k_override = cfg.recall_k,
-        .one_softmax_bg_mode = cfg.bg_mode,
-        .bg_log_w_bias = cfg.bg_log_w_bias,
-        .sparse_router_mode = cfg.router_mode,
-        .router_seed = cfg.seed,
-        .router_refresh_interval = cfg.router_refresh_interval,
-        .router_inv_temp = cfg.router_inv_temp,
-        .router_min_layer_frac = cfg.router_min_layer_frac,
-        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
-        .recall_repr_mode = cfg.recall_repr_mode,
-        .recall_halo_blocks = cfg.recall_halo_blocks,
-        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
-        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
-    });
-    defer sess_rec.deinit();
-
-    // Optional Native reference on identical trajectories (Part A teacher-forced + Part B free-greedy,
-    // executed before uploading PHOTON weights so UMA stays bounded!).
+    // Optional Native reference on identical trajectories (Part A teacher-forced + Part B free-greedy),
+    // executed and completely freed BEFORE uploading PHOTON weights so both 27B models are NEVER resident simultaneously!
     const NativeFreeRec = struct {
         tokens: []u32,
         direct_tok_s: f64,
@@ -1552,6 +1569,61 @@ pub fn runG6RecGenCli(
         }
     }
 
+    // Now upload PHOTON candidate weights & sessions after Native GPU memory has been released!
+    var file = try Io.Dir.cwd().openFile(io, ppath, .{ .mode = .read_only });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const raw_map = try std.posix.mmap(null, @intCast(stat.size), .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    defer std.posix.munmap(raw_map);
+
+    var reader = try model.CheckpointReader.openBorrowed(allocator, raw_map);
+    defer reader.deinit();
+    const ckpt_manifest_sha = phase4_corpus.digestToHex(reader.validated.sha256);
+    var gpu_w = try MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &reader, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    var sess_hier = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
+        .mode = .hier_gen,
+        .max_context_tokens = cfg.max_context_tokens,
+        .eos_token_id = im_end_opt orelse eos_opt,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = cfg.recall_k,
+        .one_softmax_bg_mode = cfg.bg_mode,
+        .bg_log_w_bias = cfg.bg_log_w_bias,
+        .sparse_router_mode = cfg.router_mode,
+        .router_seed = cfg.seed,
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp = cfg.router_inv_temp,
+        .router_min_layer_frac = cfg.router_min_layer_frac,
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .recall_repr_mode = cfg.recall_repr_mode,
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+    });
+    defer sess_hier.deinit();
+
+    var sess_rec = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = cfg.max_context_tokens,
+        .eos_token_id = im_end_opt orelse eos_opt,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = cfg.recall_k,
+        .one_softmax_bg_mode = cfg.bg_mode,
+        .bg_log_w_bias = cfg.bg_log_w_bias,
+        .sparse_router_mode = cfg.router_mode,
+        .router_seed = cfg.seed,
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp = cfg.router_inv_temp,
+        .router_min_layer_frac = cfg.router_min_layer_frac,
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .recall_repr_mode = cfg.recall_repr_mode,
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+    });
+    defer sess_rec.deinit();
+
     // Part A: Teacher-forced nested horizons on IDENTICAL histories per window
     const trajs = try allocator.alloc(WindowNestedTrajectory, n_wins);
     defer allocator.free(trajs);
@@ -1634,7 +1706,7 @@ pub fn runG6RecGenCli(
     var tf_report = try evaluateNestedRecGenTrajectories(
         allocator,
         trajs,
-        active_h.items,
+        active_h,
         cfg.max_context_tokens,
         cfg.thresholds,
         .{

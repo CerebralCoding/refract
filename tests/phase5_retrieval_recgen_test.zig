@@ -724,3 +724,196 @@ test "AWSP-P5-G3-G6-HARNESS-7: free-greedy divergence, pre-divergence-only KL, r
     try p5l.appendLedgerLineAtomic(allocator, io, test_ledger, rec_json, true);
     try testing.expectError(error.DuplicateLedgerRunId, p5l.appendLedgerLineAtomic(allocator, io, test_ledger, rec_json, true));
 }
+
+test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explicit horizon fail-closed & RFRT W/B mismatch guard" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Real promotion lock roundtrip verifying run_id + full OP binding in G3 & G6
+    const lock_path = "zig-out/test-p5-g3-g6-promo-lock.json";
+    const ledger_path = "zig-out/test-p5-g3-g6-confirm-ledger.jsonl";
+    std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+    std.Io.Dir.cwd().deleteFile(io, ledger_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, ledger_path) catch {};
+
+    const hex_a: [64]u8 = @splat('a');
+    const hex_b: [64]u8 = @splat('b');
+    const hex_c: [64]u8 = @splat('c');
+    const suites = [_]p5l.SuiteLockEntry{.{
+        .suite_name = "confirm_4k",
+        .window_count = 16,
+        .prompt_len = 3072,
+        .cont_len = 1024,
+        .role_mask_sha256 = hex_a,
+        .combined_window_sha256 = hex_b,
+        .combined_prompt_sha256 = hex_c,
+        .combined_target_sha256 = hex_a,
+        .require_full_suite = true,
+    }};
+    const lock_spec = p5l.PromotionLockSpec{
+        .build_git_sha = "1cda8a0abcdef",
+        .build_flags = "-Doptimize=ReleaseFast",
+        .binary_sha256 = hex_a,
+        .native_rfrt_full_sha256 = hex_b,
+        .native_rfrt_manifest_sha256 = hex_c,
+        .candidate_rfrt_full_sha256 = hex_a,
+        .candidate_rfrt_manifest_sha256 = hex_b,
+        .tokenizer_sha256 = hex_a,
+        .tokenizer_config_sha256 = hex_b,
+        .chat_template_sha256 = hex_c,
+        .chat_format_version = "qwen38_native_jinja_v2",
+        .dev_selection_criterion = "pareto_min_rel_ppl",
+        .source_manifest_sha256 = hex_a,
+        .confirm_manifest_sha256 = hex_b,
+        .tokens_bin_sha256 = hex_c,
+        .role_masks_bin_sha256 = hex_a,
+        .required_suites = &suites,
+        .op = .{
+            .prefill_mode = "hier_prefill",
+            .decode_mode = "rec_gen",
+            .swa_window = 512,
+            .block_size = 16,
+            .recall_k = 16,
+            .adaptive_policy = "fixed_k",
+            .router_mode = "mean_key_q",
+            .router_refresh_interval = 16,
+            .router_inv_temp_milli = 4000,
+            .router_min_layer_frac_milli = 350,
+            .bg_mode = "hier_adaptive",
+            .bg_adaptive_top_m = 32,
+            .bg_log_w_bias_milli = 0,
+            .recall_repr_mode = "compressed_kv_int8",
+            .recall_halo_blocks = 1,
+            .recall_kv_cache_cap_mib = 256,
+            .native_kv_precision = "f32",
+            .weight_quantization = "hint8_pc",
+            .use_fused_hint8_decode = true,
+            .recgen_cadence = 16,
+            .seed = 2026_1216,
+            .measurement_mode = "confirm",
+            .load_drafter = false,
+        },
+        .expected_run_id = "p5_confirm_run_001",
+        .expected_ledger_path = ledger_path,
+    };
+    const lock_sha = try p5l.writePromotionLockFile(allocator, io, lock_path, &lock_spec);
+
+    // G3 matching confirmation config passes and returns canonical lock SHA.
+    const g3_ok = p5ret.G3NeedleCliConfig{
+        .partition = .confirmation,
+        .promotion_lock_path = lock_path,
+        .ledger_out_path = ledger_path,
+        .run_id = "p5_confirm_run_001",
+        .n_trials = 100,
+        .swa_window = 512,
+        .block_size = 16,
+        .recall_k = 16,
+        .router_mode = .mean_key_q,
+        .router_refresh_interval = 16,
+        .router_inv_temp = 4.0,
+        .router_min_layer_frac = 0.35,
+        .bg_mode = .hier_adaptive,
+        .bg_adaptive_top_m = 32,
+        .bg_log_w_bias = 0.0,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_halo_blocks = 1,
+        .recall_kv_cache_cap_mib = 256,
+        .native_kv_precision = .f32,
+        .use_fused_hint8_decode = true,
+        .seed = 2026_1216,
+        .load_drafter = false,
+    };
+    const g3_sha = (try p5ret.validateG3RunPolicy(allocator, io, g3_ok, null)).?;
+    try testing.expectEqualStrings(&lock_sha, &g3_sha);
+
+    // G3 mismatches MUST fail closed!
+    var g3_bad_run = g3_ok;
+    g3_bad_run.run_id = "p5_confirm_wrong_id";
+    try testing.expectError(error.RunIdMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_run, null));
+
+    var g3_bad_k = g3_ok;
+    g3_bad_k.recall_k = 8;
+    try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_k, null));
+
+    var g3_bad_w = g3_ok;
+    g3_bad_w.swa_window = 128;
+    try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_w, null));
+
+    var g3_bad_seed = g3_ok;
+    g3_bad_seed.seed = 999;
+    try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_seed, null));
+
+    // G6 matching confirmation config passes and mismatches fail closed!
+    const g6_ok = p5rec.G6RecGenCliConfig{
+        .partition = .confirmation,
+        .promotion_lock_path = lock_path,
+        .ledger_out_path = ledger_path,
+        .run_id = "p5_confirm_run_001",
+        .eval_windows_limit = 0,
+        .recall_k = 16,
+        .router_mode = .mean_key_q,
+        .router_refresh_interval = 16,
+        .router_inv_temp = 4.0,
+        .router_min_layer_frac = 0.35,
+        .bg_mode = .hier_adaptive,
+        .bg_adaptive_top_m = 32,
+        .bg_log_w_bias = 0.0,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_halo_blocks = 1,
+        .recall_kv_cache_cap_mib = 256,
+        .native_kv_precision = .f32,
+        .use_fused_hint8_decode = true,
+        .seed = 2026_1216,
+        .load_drafter = false,
+    };
+    const g6_sha = (try p5rec.validateG6RunPolicy(allocator, io, g6_ok, null)).?;
+    try testing.expectEqualStrings(&lock_sha, &g6_sha);
+
+    var g6_bad_run = g6_ok;
+    g6_bad_run.run_id = "wrong_run";
+    try testing.expectError(error.RunIdMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad_run, null));
+
+    var g6_bad_router = g6_ok;
+    g6_bad_router.router_mode = .quest_hybrid;
+    try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad_router, null));
+
+    var g6_bad_subset = g6_ok;
+    g6_bad_subset.eval_windows_limit = 4;
+    try testing.expectError(error.IncompleteConfirmationSubsetForbidden, p5rec.validateG6RunPolicy(allocator, io, g6_bad_subset, null));
+
+    // 2. Explicit vs default nested-horizon resolution (NO silent dropping of explicit horizons!)
+    const req_h = [_]usize{ 64, 256, 512, 1024, 2048 };
+    try testing.expectError(
+        error.SilentTruncationForbidden,
+        p5rec.resolveNestedHorizons(allocator, &req_h, true, 1024, 1024, 4096),
+    );
+    try testing.expectError(
+        error.SilentTruncationForbidden,
+        p5rec.resolveNestedHorizons(allocator, &.{ 64, 256, 1024 }, true, 3500, 1024, 4096),
+    );
+    const auto_h = try p5rec.resolveNestedHorizons(allocator, &req_h, false, 1024, 1024, 4096);
+    defer allocator.free(auto_h);
+    try testing.expectEqualSlices(usize, &.{ 64, 256, 512, 1024 }, auto_h);
+
+    const exp_ok = try p5rec.resolveNestedHorizons(allocator, &.{ 64, 256, 1024 }, true, 1024, 1024, 4096);
+    defer allocator.free(exp_ok);
+    try testing.expectEqualSlices(usize, &.{ 64, 256, 1024 }, exp_ok);
+
+    // 3. RFRT checkpoint W/B auto-adoption & mismatch fail-closed checks
+    const adopted = try p5ret.resolveCheckpointWindowAndBlock(128, false, 16, false, 512, 16);
+    try testing.expectEqual(@as(u32, 512), adopted.swa_window);
+    try testing.expectEqual(@as(u32, 16), adopted.block_size);
+
+    try testing.expectError(
+        error.CheckpointWindowMismatch,
+        p5ret.resolveCheckpointWindowAndBlock(128, true, 16, false, 512, 16),
+    );
+    try testing.expectError(
+        error.CheckpointBlockSizeMismatch,
+        p5ret.resolveCheckpointWindowAndBlock(512, true, 8, true, 512, 16),
+    );
+    const stricter = try p5ret.resolveCheckpointWindowAndBlock(1024, true, 16, true, 512, 16);
+    try testing.expectEqual(@as(u32, 1024), stricter.swa_window);
+    try testing.expectEqual(@as(u32, 16), stricter.block_size);
+}

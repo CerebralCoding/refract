@@ -43,6 +43,8 @@ pub const RetrievalError = error{
     InvalidReprAblation,
     OracleLeakDetected,
     InvalidBlockSize,
+    CheckpointWindowMismatch,
+    CheckpointBlockSizeMismatch,
 };
 
 fn splitMix64(x_in: u64) u64 {
@@ -1400,7 +1402,9 @@ pub const G3NeedleCliConfig = struct {
     max_new_tokens: usize = 24,
     max_context_tokens: usize = 4096,
     swa_window: u32 = 128,
+    swa_window_explicit: bool = false,
     block_size: u32 = 16,
+    block_size_explicit: bool = false,
     recall_k: u32 = 16,
     bg_mode: generation.OneSoftmaxBgMode = .hier_adaptive,
     bg_log_w_bias: f32 = 0.0,
@@ -1423,12 +1427,60 @@ pub const G3NeedleCliConfig = struct {
     load_drafter: bool = false,
 };
 
+fn roundMilli(val: f32) i32 {
+    return @intFromFloat(@round(@as(f64, val) * 1000.0));
+}
+
+/// Resolves effective `(swa_window, block_size)` against a PHOTON RFRT checkpoint's true
+/// `local_swa_window` and `metaContextSize()` (`B = prod(chunk_sizes)`):
+/// - Adopts checkpoint `W`/`B` when not explicitly overridden on the CLI.
+/// - Fails closed if `eff_swa < ckpt_swa` (would place needles inside the real SWA window!)
+///   or if `eff_blk != ckpt_blk` (would misalign required block IDs `R` against recall blocks!).
+pub fn resolveCheckpointWindowAndBlock(
+    cfg_swa_window: u32,
+    swa_window_explicit: bool,
+    cfg_block_size: u32,
+    block_size_explicit: bool,
+    ckpt_swa_window: u32,
+    ckpt_meta_block_size: u32,
+) RetrievalError!struct { swa_window: u32, block_size: u32 } {
+    const eff_swa: u32 = if (!swa_window_explicit and ckpt_swa_window > 0) ckpt_swa_window else cfg_swa_window;
+    const eff_blk: u32 = if (!block_size_explicit and ckpt_meta_block_size > 0) ckpt_meta_block_size else cfg_block_size;
+    if (eff_blk == 0) return error.InvalidBlockSize;
+    if (ckpt_swa_window > 0 and eff_swa < ckpt_swa_window) return error.CheckpointWindowMismatch;
+    if (ckpt_meta_block_size > 0 and eff_blk != ckpt_meta_block_size) return error.CheckpointBlockSizeMismatch;
+    return .{ .swa_window = eff_swa, .block_size = eff_blk };
+}
+
+fn verifyG3OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G3NeedleCliConfig) !void {
+    if (op.load_drafter or cfg.load_drafter) return error.DrafterMustBeDisabled;
+    if (op.swa_window != cfg.swa_window or
+        op.block_size != cfg.block_size or
+        op.recall_k != cfg.recall_k or
+        !std.mem.eql(u8, op.router_mode, @tagName(cfg.router_mode)) or
+        op.router_refresh_interval != cfg.router_refresh_interval or
+        op.router_inv_temp_milli != roundMilli(cfg.router_inv_temp) or
+        op.router_min_layer_frac_milli != roundMilli(cfg.router_min_layer_frac) or
+        !std.mem.eql(u8, op.bg_mode, @tagName(cfg.bg_mode)) or
+        op.bg_adaptive_top_m != cfg.bg_adaptive_top_m or
+        op.bg_log_w_bias_milli != roundMilli(cfg.bg_log_w_bias) or
+        !std.mem.eql(u8, op.recall_repr_mode, @tagName(cfg.recall_repr_mode)) or
+        op.recall_halo_blocks != cfg.recall_halo_blocks or
+        op.recall_kv_cache_cap_mib != cfg.recall_kv_cache_cap_mib or
+        !std.mem.eql(u8, op.native_kv_precision, @tagName(cfg.native_kv_precision)) or
+        op.use_fused_hint8_decode != cfg.use_fused_hint8_decode or
+        op.seed != cfg.seed)
+    {
+        return error.OperatingPointMismatch;
+    }
+}
+
 /// Enforces all fail-closed Phase V invariants before executing needle retrieval trials:
 /// - `load_drafter == false`
 /// - `phase4_ledger.jsonl` protection
 /// - On `.confirmation` partition: requires verified `phase5_promotion_lock.json`,
 ///   `n_trials >= 100`, forbids diagnostic oracle modes (`exact_kv`, `needle_oracle`, `fixed_trace`),
-///   and verifies tokenizer + RFRT checkpoint hashes + `run_id` / `ledger_path` bindings.
+///   and verifies tokenizer + RFRT checkpoint hashes + `expected_run_id` + `expected_ledger_path` + `op` bindings.
 pub fn validateG3RunPolicy(
     allocator: std.mem.Allocator,
     io: Io,
@@ -1453,7 +1505,10 @@ pub fn validateG3RunPolicy(
         var lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
         defer lock.deinit();
 
-        if (lock.spec.op.load_drafter) return error.DrafterMustBeDisabled;
+        try verifyG3OperatingPointMatchesLock(lock.spec.op, cfg);
+        if (!std.mem.eql(u8, lock.spec.expected_run_id, cfg.run_id)) {
+            return error.RunIdMismatch;
+        }
         if (!std.mem.eql(u8, lock.spec.expected_ledger_path, cfg.ledger_out_path)) {
             return error.LedgerPathMismatch;
         }
@@ -1736,11 +1791,42 @@ fn runCandidateNeedlesMetal(
 pub fn runG3NeedlesCli(
     allocator: std.mem.Allocator,
     io: Io,
-    cfg: G3NeedleCliConfig,
+    cfg_in: G3NeedleCliConfig,
     out: *Io.Writer,
 ) !void {
-    if (cfg.native_hint8_rfrt_path == null and cfg.photon_rfrt_path == null) {
+    if (cfg_in.native_hint8_rfrt_path == null and cfg_in.photon_rfrt_path == null) {
         return error.NoModelConfigured;
+    }
+
+    // Peek PHOTON RFRT header config up front (without uploading GPU weights!) so `W` and `B`
+    // match the actual checkpoint's `local_swa_window` and `metaContextSize()` before generating
+    // needle trials or verifying the promotion lock!
+    var cfg = cfg_in;
+    if (cfg.photon_rfrt_path) |ppath| {
+        var hdr_file = try Io.Dir.cwd().openFile(io, ppath, .{ .mode = .read_only });
+        defer hdr_file.close(io);
+        const hdr_stat = try hdr_file.stat(io);
+        const hdr_map = try std.posix.mmap(null, @intCast(hdr_stat.size), .{ .READ = true }, .{ .TYPE = .SHARED }, hdr_file.handle, 0);
+        defer std.posix.munmap(hdr_map);
+        var hdr_reader = try model.CheckpointReader.openBorrowed(allocator, hdr_map);
+        defer hdr_reader.deinit();
+        const ckpt_meta = hdr_reader.validated.meta;
+        var ckpt_blk_u64: u64 = 1;
+        const n_lvls: usize = @min(@as(usize, ckpt_meta.num_levels), model.schema.MAX_LEVELS);
+        for (0..n_lvls) |lvl| {
+            ckpt_blk_u64 = std.math.mul(u64, ckpt_blk_u64, ckpt_meta.levels[lvl].chunk_size) catch return error.InvalidBlockSize;
+        }
+        const ckpt_blk: u32 = std.math.cast(u32, ckpt_blk_u64) orelse return error.InvalidBlockSize;
+        const resolved = try resolveCheckpointWindowAndBlock(
+            cfg.swa_window,
+            cfg.swa_window_explicit,
+            cfg.block_size,
+            cfg.block_size_explicit,
+            ckpt_meta.local_swa_window,
+            ckpt_blk,
+        );
+        cfg.swa_window = resolved.swa_window;
+        cfg.block_size = resolved.block_size;
     }
 
     const assets = try phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
@@ -1766,7 +1852,38 @@ pub fn runG3NeedlesCli(
     }
 
     if (cfg.haystack_manifest_path) |mpath| {
-        if (cfg.partition == .development) {
+        if (cfg.partition == .confirmation) {
+            const lock_path = cfg.promotion_lock_path orelse return error.ConfirmationRequiresPromotionLock;
+            var lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
+            defer lock.deinit();
+            const bound = lock.findSuite(cfg.haystack_suite_name) orelse return error.SuiteNotBoundInLock;
+            const ticket = phase5_lock.VerifiedConfirmationTicket{
+                .lock_canonical_sha256 = lock.canonical_sha256,
+                .confirm_manifest_sha256 = lock.spec.confirm_manifest_sha256,
+                .suite_name = bound.suite_name,
+                .window_count = bound.window_count,
+                .role_mask_sha256 = bound.role_mask_sha256,
+                .combined_window_sha256 = bound.combined_window_sha256,
+                .combined_prompt_sha256 = bound.combined_prompt_sha256,
+                .combined_target_sha256 = bound.combined_target_sha256,
+                .run_id = lock.spec.expected_run_id,
+            };
+            var suite = try phase5_corpus.loadPhase5EvalSuite(
+                allocator,
+                io,
+                mpath,
+                cfg.haystack_suite_name,
+                assets,
+                .confirmation_eval,
+                &ticket,
+            );
+            defer suite.deinit();
+            for (suite.windows) |w| {
+                const dec = try bpe.decode(allocator, w.tokens[0..@min(w.tokens.len, 1024)]);
+                try haystack_texts.append(allocator, dec);
+                try haystack_groups.append(allocator, try allocator.dupe(u8, w.window_id));
+            }
+        } else {
             var suite = try phase5_corpus.loadPhase5EvalSuite(
                 allocator,
                 io,

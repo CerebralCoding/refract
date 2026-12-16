@@ -46,6 +46,7 @@ const CliOptions = struct {
     preset: conv_init.ConversionPreset = .auto,
     layer_map: conv_init.LayerMapMode = .sequential,
     swa_window: u32 = photon.DEFAULT_LOCAL_SWA_WINDOW,
+    swa_window_explicit: bool = false,
     sparse_recall_k: u32 = photon.DEFAULT_SPARSE_RECALL_TOP_K,
     sparse_recall_k_explicit: bool = false,
     indexer_dim: u32 = photon.DEFAULT_LIGHTNING_INDEXER_DIM,
@@ -229,6 +230,7 @@ const CliOptions = struct {
     phase5_needle_repr_ablation: conversion.phase5_retrieval.ReprAblationSuite = .single_op,
     phase5_needle_controlled_trace: bool = true,
     phase5_recgen_horizons_csv: []const u8 = "64,256,512,1024,2048",
+    phase5_recgen_horizons_explicit: bool = false,
     phase5_free_greedy_max_new: usize = 256,
     phase5_free_greedy_windows: usize = 4,
 };
@@ -302,6 +304,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.swa_window = try std.fmt.parseInt(u32, args[i], 10);
             if (opts.swa_window == 0) return error.InvalidArguments;
+            opts.swa_window_explicit = true;
         } else if (std.mem.eql(u8, arg, "--sparse-recall-k")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -949,6 +952,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase5_recgen_horizons_csv = args[i];
+            opts.phase5_recgen_horizons_explicit = true;
         } else if (std.mem.eql(u8, arg, "--p5-free-greedy-max-new")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1725,7 +1729,9 @@ pub fn main(init: std.process.Init) !void {
                     .max_new_tokens = opts.phase5_needle_max_new,
                     .max_context_tokens = opts.phase2_max_context,
                     .swa_window = opts.swa_window,
+                    .swa_window_explicit = opts.swa_window_explicit,
                     .block_size = 16,
+                    .block_size_explicit = false,
                     .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
                     .bg_mode = opts.phase2_one_softmax_bg,
                     .bg_log_w_bias = opts.phase3_bg_log_w_bias,
@@ -1764,6 +1770,7 @@ pub fn main(init: std.process.Init) !void {
                     .run_id = opts.phase2_run_id,
                     .model_label = opts.phase3_model_label,
                     .horizons_csv = opts.phase5_recgen_horizons_csv,
+                    .horizons_explicit = opts.phase5_recgen_horizons_explicit,
                     .free_greedy_max_new = opts.phase5_free_greedy_max_new,
                     .free_greedy_windows = opts.phase5_free_greedy_windows,
                     .eval_windows_limit = opts.phase4_eval_limit,
