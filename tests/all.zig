@@ -61,4 +61,5 @@ comptime {
     _ = @import("phase5_router_cache_test.zig");
     _ = @import("phase5_stats_chat_test.zig");
     _ = @import("phase5_retrieval_recgen_test.zig");
+    _ = @import("phase5_surrogate_test.zig");
 }
