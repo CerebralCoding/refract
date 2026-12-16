@@ -839,4 +839,137 @@ test "AWSP-P5-G7-CONFIRM-CAP-4: Schema v3 confirm corpus builder, dedupe, contig
         .expected_run_id = "r1",
         .expected_ledger_path = ledger_path,
     }));
+
+    // Verify zero-overlap proof fields are strictly zero for clean confirmation windows
+    try testing.expect(summary.zero_overlap.windows_checked >= 7);
+    try testing.expectEqual(@as(usize, 0), summary.zero_overlap.shared_doc_ids);
+    try testing.expectEqual(@as(usize, 0), summary.zero_overlap.shared_group_keys);
+    try testing.expectEqual(@as(usize, 0), summary.zero_overlap.shared_norm_hashes);
+    try testing.expectEqual(@as(usize, 0), summary.zero_overlap.exact_shingle13_total_hits);
+    try testing.expectEqual(@as(usize, 0), summary.zero_overlap.shingle_overlap_violations);
+}
+
+test "AWSP-P5-G7-CONFIRM-CAP-5: p5_acq_dir multi-dir inventory & exclusion of P1-P4 prior docs without mutating P4" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const p4_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/refract-phase4", .{tmp.sub_path});
+    defer allocator.free(p4_dir);
+    const p5_acq = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/refract-phase5/acquisition", .{tmp.sub_path});
+    defer allocator.free(p5_acq);
+    const p3_fw = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/fineweb-edu-qwen38", .{tmp.sub_path});
+    defer allocator.free(p3_fw);
+
+    const p4_man = try std.fmt.allocPrint(allocator, "{s}/manifests", .{p4_dir});
+    defer allocator.free(p4_man);
+    const p4_fw = try std.fmt.allocPrint(allocator, "{s}/acquisition/fineweb_edu_fresh", .{p4_dir});
+    defer allocator.free(p4_fw);
+    const p5_fw = try std.fmt.allocPrint(allocator, "{s}/fineweb_edu_fresh", .{p5_acq});
+    defer allocator.free(p5_fw);
+    const p5_fm = try std.fmt.allocPrint(allocator, "{s}/finemath_4plus", .{p5_acq});
+    defer allocator.free(p5_fm);
+    const p5_fw2 = try std.fmt.allocPrint(allocator, "{s}/fineweb2", .{p5_acq});
+    defer allocator.free(p5_fw2);
+
+    try std.Io.Dir.cwd().createDirPath(io, p4_man);
+    try std.Io.Dir.cwd().createDirPath(io, p4_fw);
+    try std.Io.Dir.cwd().createDirPath(io, p5_fw);
+    try std.Io.Dir.cwd().createDirPath(io, p5_fm);
+    try std.Io.Dir.cwd().createDirPath(io, p5_fw2);
+    try std.Io.Dir.cwd().createDirPath(io, p3_fw);
+
+    const p4_seen_text = "Phase four prior fineweb educational essay describing coastal marine botany, kelp forest nutrient cycling, and cold current upwelling along rocky northern archipelagos across seasonal tides and temperate shelves.";
+    const p4_hash = p4c.digestToHex(p4c.normalizeTextHash(p4_seen_text));
+    const p4_docs_line = try std.fmt.allocPrint(
+        allocator,
+        "{{\"doc_id\":\"fw:fw_fresh_200000.json:0\",\"domain\":\"fineweb_edu\",\"partition\":\"confirmation\",\"source\":\"fineweb-edu\",\"token_offset\":0,\"token_len\":40,\"text_sha256\":\"{s}\"}}\n",
+        .{p4_hash},
+    );
+    defer allocator.free(p4_docs_line);
+    const docs_jsonl_path = try std.fmt.allocPrint(allocator, "{s}/documents.jsonl", .{p4_man});
+    defer allocator.free(docs_jsonl_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = docs_jsonl_path, .data = p4_docs_line });
+
+    // P4 cached page containing the already-used P4 doc
+    const p4_page_path = try std.fmt.allocPrint(allocator, "{s}/fw_fresh_200000.json", .{p4_fw});
+    defer allocator.free(p4_page_path);
+    const p4_page = try std.fmt.allocPrint(
+        allocator,
+        "{{\"rows\":[{{\"row\":{{\"url\":\"https://p4-seen.example.org/kelp\",\"text\":\"{s}\"}}}}]}}",
+        .{p4_seen_text},
+    );
+    defer allocator.free(p4_page);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p4_page_path, .data = p4_page });
+
+    // P5 fresh acquisition pages: 1 duplicate of P4 (must be excluded!) + 1 genuinely fresh doc per domain (>= 200 bytes)
+    const p5_fw_path = try std.fmt.allocPrint(allocator, "{s}/fw_p5_300000.json", .{p5_fw});
+    defer allocator.free(p5_fw_path);
+    const p5_fw_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"rows\":[{{\"row\":{{\"url\":\"https://dup-copy.example.org/kelp\",\"text\":\"{s}\"}}}},{{\"row\":{{\"url\":\"https://fresh-p5.example.org/glacier\",\"text\":\"Alpine glacier hydrology study measuring meltwater runoff conductivity, moraine sediment transport, and subglacial drainage channels through granite valleys during late summer ablation cycles across twenty-four monitored high-altitude stations.\"}}}}]}}",
+        .{p4_seen_text},
+    );
+    defer allocator.free(p5_fw_json);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p5_fw_path, .data = p5_fw_json });
+
+    const p5_fm_path = try std.fmt.allocPrint(allocator, "{s}/fm4p_p5_100000.json", .{p5_fm});
+    defer allocator.free(p5_fm_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = p5_fm_path,
+        .data = "{\"rows\":[{\"row\":{\"url\":\"https://fresh-math.example.org/galois\",\"text\":\"Consider a finite separable field extension L over K with Galois group G. By the fundamental theorem of Galois theory, intermediate subfields correspond bijectively to subgroups of G under inclusion reversal, and normal subgroups correspond to normal intermediate extensions.\"}}]}",
+    });
+
+    const p5_fw2_path = try std.fmt.allocPrint(allocator, "{s}/fw2_p5_deu_Latn_50000.json", .{p5_fw2});
+    defer allocator.free(p5_fw2_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = p5_fw2_path,
+        .data = "{\"rows\":[{\"row\":{\"language\":\"deu\",\"url\":\"https://fresh-de.example.org/alpen\",\"text\":\"Die geologische Entwicklung der Ostalpen zeigt ausgepraegte Faltungen mesozoischer Kalksteine sowie kristalline Deckenueberschiebungen ueber mehrere tektonische Phasen hinweg, begleitet von ausgedehnten Metamorphosen und spaeteren Eiszeiten.\"}}]}",
+    });
+
+    // P3 prior page to verify `loadPhase3JsonDir` exclusion
+    const p3_page_path = try std.fmt.allocPrint(allocator, "{s}/fw_00000.json", .{p3_fw});
+    defer allocator.free(p3_page_path);
+    const p3_text = "Phase three historical telemetry document about estuarine salinity gradients and brackish sediment stratification across tidal marshes.";
+    const p3_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"rows\":[{{\"row\":{{\"url\":\"https://p3-prior.example.org/estuary\",\"text\":\"{s}\"}}}}]}}",
+        .{p3_text},
+    );
+    defer allocator.free(p3_json);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p3_page_path, .data = p3_json });
+
+    var bpe_opt: ?model.BpeTokenizer = null;
+    defer if (bpe_opt) |*b| b.deinit();
+    if (findLocalQwen38Dir(io)) |qdir| {
+        const tok_p = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{qdir});
+        defer allocator.free(tok_p);
+        const tb = try std.Io.Dir.cwd().readFileAlloc(io, tok_p, allocator, .unlimited);
+        defer allocator.free(tb);
+        bpe_opt = try model.BpeTokenizer.initFromJsonBytes(allocator, tb);
+    }
+
+    // Verify `inventoryLocalUnusedAcquisition` sees fresh P5 docs AND excludes both P4 doc_id & P4 norm hash copies!
+    const inv = try p5cb.inventoryLocalUnusedAcquisition(allocator, io, p4_dir, .{
+        .bpe = if (bpe_opt) |*b| b else null,
+        .p5_acq_dir = p5_acq,
+        .scan_dolma_gz = false,
+    });
+    try testing.expectEqual(@as(usize, 1), inv.prior_docs_loaded);
+    try testing.expectEqual(@as(usize, 1), inv.per_domain[p4c.DomainKind.fineweb_edu.idx()].unseen_total);
+    try testing.expectEqual(@as(usize, 2), inv.per_domain[p4c.DomainKind.fineweb_edu.idx()].prior_or_dup_excluded);
+    try testing.expectEqual(@as(usize, 1), inv.per_domain[p4c.DomainKind.math.idx()].unseen_total);
+    try testing.expectEqual(@as(usize, 1), inv.per_domain[p4c.DomainKind.multilingual.idx()].unseen_total);
+
+    // Verify `PriorExclusionIndex.loadPhase3JsonDir` excludes P3 text + canonical URL + shingles
+    var prior = p5cb.PriorExclusionIndex.init(allocator);
+    defer prior.deinit();
+    const p3_loaded = try prior.loadPhase3JsonDir(io, if (bpe_opt) |*b| b else null, p3_fw);
+    try testing.expectEqual(@as(usize, 1), p3_loaded);
+    try testing.expect(prior.isExcluded(null, "p3-prior.example.org/estuary", null));
+    try testing.expect(prior.isExcluded(null, null, p3_text));
+    if (bpe_opt != null) {
+        try testing.expectEqual(@as(usize, 1), prior.prior_token_slices.items.len);
+    }
 }

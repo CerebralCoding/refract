@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const model = @import("../model/mod.zig");
 const serve = @import("../serve/mod.zig");
+const calibrate = @import("calibrate.zig");
 const phase2_eval = @import("phase2_eval.zig");
 const phase3_eval = @import("phase3_eval.zig");
 const phase4_corpus = @import("phase4_corpus.zig");
@@ -17,8 +18,15 @@ pub const GroupKeyKind = phase5_corpus.GroupKeyKind;
 
 pub const DEFAULT_CONFIRM_OUT_DIR: []const u8 = "zig-out/phase5-confirm";
 pub const DEFAULT_P4_BASE_DIR: []const u8 = "zig-out/hf-cache/refract-phase4";
+pub const DEFAULT_P5_ACQ_DIR: []const u8 = "zig-out/hf-cache/refract-phase5/acquisition";
 pub const DEFAULT_QWEN38_HF_DIR: []const u8 = "zig-out/hf-cache/Qwen3.8-27B";
 pub const DEFAULT_CONFIRM_SPLIT_SEED: []const u8 = phase5_corpus.PHASE5_SPLIT_SEED;
+
+pub const REV_FINEWEB_EDU: []const u8 = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9";
+pub const REV_DOLMA: []const u8 = "7f48140530a023e9ea4c5cfb141160922727d4d3";
+pub const REV_FINEMATH: []const u8 = "e92b25a616738fe95dc186b64dfb19f9c8525594";
+pub const REV_OASST1: []const u8 = "fdf72ae0827c1cda404aff25b6603abec9e3399b";
+pub const REV_FINEWEB2: []const u8 = "af9c13333eb981300149d5ca60a8e9d659b276b9";
 
 pub const ConfirmBuilderError = error{
     EmptyConfirmationStore,
@@ -36,6 +44,7 @@ pub const ConfirmBuilderError = error{
     PackedLongContextForbidden,
     DuplicateGroupAcrossPartitions,
     PriorLeakDetected,
+    HfRevisionMismatch,
 };
 
 // ============================================================================
@@ -323,8 +332,8 @@ pub const PriorExclusionIndex = struct {
             const off: usize = @intCast(off_v.integer);
             const tlen: usize = @intCast(len_v.integer);
             if (tlen == 0 or off + tlen > n_tot) continue;
-            // Cap indexed prefix per prior doc to 2048 tokens for bounded memory while covering shingles
-            const take = @min(tlen, 2048);
+            // Index up to 16384 tokens per prior doc to cover shingles across long P4 documents
+            const take = @min(tlen, 16_384);
             const toks = try self.allocator.alloc(u32, take);
             for (0..take) |ti| {
                 const bo = (off + ti) * 4;
@@ -332,6 +341,68 @@ pub const PriorExclusionIndex = struct {
             }
             try self.prior_token_slices.append(self.allocator, toks);
             loaded += 1;
+        }
+        return loaded;
+    }
+
+    /// Loads Phase I-III prior HF Datasets Server `.json` pages (e.g. `fineweb-edu-qwen38`,
+    /// `wikitext2-full`) into normalized hashes, canonical URL group keys, and prefix token slices.
+    pub fn loadPhase3JsonDir(
+        self: *PriorExclusionIndex,
+        io: Io,
+        bpe_opt: ?*const model.BpeTokenizer,
+        dir_path: []const u8,
+    ) !usize {
+        const files = try collectSortedJsonFiles(self.allocator, io, dir_path, ".json");
+        defer {
+            for (files) |f| self.allocator.free(f);
+            self.allocator.free(files);
+        }
+        var dir = Io.Dir.cwd().openDir(io, dir_path, .{}) catch return 0;
+        defer dir.close(io);
+
+        var loaded: usize = 0;
+        for (files) |fnm| {
+            const bytes = dir.readFileAlloc(io, fnm, self.allocator, .unlimited) catch continue;
+            defer self.allocator.free(bytes);
+            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, bytes, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const rows_v = parsed.value.object.get("rows") orelse continue;
+            if (rows_v != .array) continue;
+            for (rows_v.array.items) |item| {
+                if (item != .object) continue;
+                const row_v = item.object.get("row") orelse continue;
+                if (row_v != .object) continue;
+                const text = switch (row_v.object.get("text") orelse continue) {
+                    .string => |s| s,
+                    else => continue,
+                };
+                if (text.len < 64) continue;
+                const url_opt: ?[]const u8 = if (row_v.object.get("url")) |uv| switch (uv) {
+                    .string => |s| s,
+                    else => null,
+                } else null;
+                var canon_url: ?[]u8 = null;
+                defer if (canon_url) |cu| self.allocator.free(cu);
+                if (url_opt) |u| {
+                    canon_url = phase5_corpus.canonicalizeGroupKey(self.allocator, .canonical_url, u) catch null;
+                }
+                const nh = phase4_corpus.normalizeTextHash(text);
+                const rh = sha256Bytes32(text);
+                try self.addPriorEntry(null, canon_url, nh, rh, null);
+                if (bpe_opt) |bpe| {
+                    const prefix = utf8ClipPrefix(text, 2048);
+                    const ids = bpe.encodeNoSpecial(self.allocator, prefix) catch null;
+                    if (ids) |toks| {
+                        defer self.allocator.free(toks);
+                        if (toks.len >= phase5_corpus.Phase5DedupeIndex.SHINGLE_LEN) {
+                            try self.addPriorTokens(toks);
+                        }
+                    }
+                }
+                loaded += 1;
+            }
         }
         return loaded;
     }
@@ -567,6 +638,8 @@ pub const LocalAcquisitionInventory = struct {
 pub const InventoryOptions = struct {
     /// Optional BPE tokenizer for exact token counting on candidate documents.
     bpe: ?*const model.BpeTokenizer = null,
+    /// Optional fresh Phase V acquisition directory (e.g. `zig-out/hf-cache/refract-phase5/acquisition`).
+    p5_acq_dir: ?[]const u8 = null,
     /// Scan the large compressed `dolma_v1_6_sample_*.json.gz` shards (streaming, bounded RAM).
     scan_dolma_gz: bool = true,
     /// Cap per-shard lines when scanning huge `.json.gz` files (0 = scan entire file).
@@ -579,6 +652,146 @@ pub const InventoryOptions = struct {
     /// Cap OASST1 trees scanned (0 = full file).
     max_oasst_trees: usize = 0,
 };
+
+/// Verifies that a public HuggingFace dataset repository's HEAD commit SHA matches
+/// `expected_sha` before downloading rows (never prints credentials or dataset text).
+pub fn verifyHfDatasetRevision(
+    allocator: std.mem.Allocator,
+    io: Io,
+    repo_id: []const u8,
+    expected_sha: []const u8,
+) !void {
+    const url = try std.fmt.allocPrint(allocator, "https://huggingface.co/api/datasets/{s}", .{repo_id});
+    defer allocator.free(url);
+
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    defer body.deinit();
+    const res = try client.fetch(.{
+        .location = .{ .url = url },
+        .response_writer = &body.writer,
+    });
+    if (res.status != .ok or body.written().len < 16) return error.HfRevisionMismatch;
+
+    // Fast exact scan for `"sha":"<40-hex>"` (avoids full JSON DOM parse of 1MB dataset sibling listings)
+    const needle = try std.fmt.allocPrint(allocator, "\"sha\":\"{s}\"", .{expected_sha});
+    defer allocator.free(needle);
+    if (std.mem.indexOf(u8, body.written(), needle) == null) return error.HfRevisionMismatch;
+}
+
+pub const FreshAcqReport = struct {
+    fineweb_edu_pages: usize = 0,
+    finemath_pages: usize = 0,
+    fineweb2_pages: usize = 0,
+};
+
+/// Acquires fresh, non-overlapping high-offset HF Datasets Server rows for `fineweb_edu`,
+/// `finemath` (`math`), and `fineweb-2` (`multilingual`) at the EXACT recorded Phase IV
+/// dataset revisions, storing ONLY into `p5_acq_dir` (NEVER mutating `refract-phase4/`).
+pub fn acquirePhase5FreshSources(
+    allocator: std.mem.Allocator,
+    io: Io,
+    p5_acq_dir: []const u8,
+    out: ?*Io.Writer,
+) !FreshAcqReport {
+    if (out) |w| {
+        try w.print("\n=== [P5-G7.1] Verifying exact Phase IV HF revisions & acquiring fresh sources -> {s} ===\n", .{p5_acq_dir});
+        try w.flush();
+    }
+
+    try verifyHfDatasetRevision(allocator, io, "HuggingFaceFW/fineweb-edu", REV_FINEWEB_EDU);
+    try verifyHfDatasetRevision(allocator, io, "HuggingFaceTB/finemath", REV_FINEMATH);
+    try verifyHfDatasetRevision(allocator, io, "HuggingFaceFW/fineweb-2", REV_FINEWEB2);
+    if (out) |w| {
+        try w.print("  verified HF Hub revisions: fineweb-edu={s}, finemath={s}, fineweb-2={s}\n", .{
+            REV_FINEWEB_EDU[0..12],
+            REV_FINEMATH[0..12],
+            REV_FINEWEB2[0..12],
+        });
+        try w.flush();
+    }
+
+    const fw_dir = try std.fmt.allocPrint(allocator, "{s}/fineweb_edu_fresh", .{p5_acq_dir});
+    defer allocator.free(fw_dir);
+    const fm_dir = try std.fmt.allocPrint(allocator, "{s}/finemath_4plus", .{p5_acq_dir});
+    defer allocator.free(fm_dir);
+    const fw2_dir = try std.fmt.allocPrint(allocator, "{s}/fineweb2", .{p5_acq_dir});
+    defer allocator.free(fw2_dir);
+
+    try Io.Dir.cwd().createDirPath(io, fw_dir);
+    try Io.Dir.cwd().createDirPath(io, fm_dir);
+    try Io.Dir.cwd().createDirPath(io, fw2_dir);
+
+    var rep = FreshAcqReport{};
+
+    // 1. fineweb-edu (sample-10BT): high offsets strictly disjoint from P3 (0..149) and P4 (2000,4500,7000,9500,12000,14500)
+    const fw_start_pages = [_]usize{ 3000, 5500, 8000, 10500, 13000, 16000, 18500, 21000, 23500, 26000 };
+    for (fw_start_pages) |sp| {
+        rep.fineweb_edu_pages += try calibrate.fetchHfDatasetPages(
+            allocator,
+            io,
+            fw_dir,
+            "HuggingFaceFW%2Ffineweb-edu",
+            "sample-10BT",
+            "train",
+            "fw_p5_",
+            3,
+            sp,
+            out,
+        );
+    }
+
+    // 2. finemath (finemath-4plus): high offsets strictly disjoint from P4 (500,2500,5000,7500)
+    const fm_start_pages = [_]usize{ 1000, 3500, 6000, 8500, 11000, 13500, 16000, 18500 };
+    for (fm_start_pages) |sp| {
+        rep.finemath_pages += try calibrate.fetchHfDatasetPages(
+            allocator,
+            io,
+            fm_dir,
+            "HuggingFaceTB%2Ffinemath",
+            "finemath-4plus",
+            "train",
+            "fm4p_p5_",
+            3,
+            sp,
+            out,
+        );
+    }
+
+    // 3. fineweb-2 (5 languages): high offsets strictly disjoint from P4 (page 10)
+    const langs = [_][]const u8{ "deu_Latn", "fra_Latn", "spa_Latn", "cmn_Hani", "dan_Latn" };
+    const fw2_start_pages = [_]usize{ 500, 1500, 2500 };
+    for (langs) |lang| {
+        const pfx = try std.fmt.allocPrint(allocator, "fw2_p5_{s}_", .{lang});
+        defer allocator.free(pfx);
+        for (fw2_start_pages) |sp| {
+            rep.fineweb2_pages += try calibrate.fetchHfDatasetPages(
+                allocator,
+                io,
+                fw2_dir,
+                "HuggingFaceFW%2Ffineweb-2",
+                lang,
+                "train",
+                pfx,
+                2,
+                sp,
+                out,
+            );
+        }
+    }
+
+    if (out) |w| {
+        try w.print("  acquisition complete (newly fetched pages): fineweb_edu={d}, finemath={d}, fineweb2={d}\n", .{
+            rep.fineweb_edu_pages,
+            rep.finemath_pages,
+            rep.fineweb2_pages,
+        });
+        try w.flush();
+    }
+    return rep;
+}
 
 fn estimateTokenLenFast(text: []const u8, dom: DomainKind) usize {
     if (text.len == 0) return 0;
@@ -761,119 +974,57 @@ pub fn inventoryLocalUnusedAcquisition(
         }
     }.run;
 
-    // 1. fineweb_edu (`acquisition/fineweb_edu_fresh/*.json`)
-    {
-        const fw_dir = try std.fmt.allocPrint(allocator, "{s}/acquisition/fineweb_edu_fresh", .{p4_base_dir});
-        defer allocator.free(fw_dir);
-        const files = try collectSortedJsonFiles(allocator, io, fw_dir, ".json");
-        defer {
-            for (files) |f| allocator.free(f);
-            allocator.free(files);
-        }
-        var dir_opt = Io.Dir.cwd().openDir(io, fw_dir, .{}) catch null;
-        defer if (dir_opt) |*d| d.close(io);
-        if (dir_opt) |*dir| {
-            for (files) |fnm| {
-                const bytes = dir.readFileAlloc(io, fnm, allocator, .unlimited) catch continue;
-                defer allocator.free(bytes);
-                var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch continue;
-                defer parsed.deinit();
-                const rows_v = parsed.value.object.get("rows") orelse continue;
-                if (rows_v != .array) continue;
-                for (rows_v.array.items, 0..) |item, ri| {
-                    const row = (item.object.get("row") orelse continue).object;
-                    const text = switch (row.get("text") orelse continue) {
-                        .string => |s| s,
-                        else => continue,
-                    };
-                    const url_opt: ?[]const u8 = if (row.get("url")) |uv| switch (uv) {
-                        .string => |s| s,
-                        else => null,
-                    } else null;
-                    const doc_id = try std.fmt.allocPrint(allocator, "fw:{s}:{d}", .{ fnm, ri });
-                    defer allocator.free(doc_id);
-                    const grp = url_opt orelse doc_id;
-                    try recordCandidate(allocator, &prior, &seen_hashes, &inv, .fineweb_edu, doc_id, grp, text, opts.bpe, opts.bpe != null);
-                }
+    // 1-3. fineweb_edu, finemath_4plus, fineweb2 (scan fresh p5_acq_dir first if set, plus p4_base_dir/acquisition)
+    const InvJsonSpec = struct { subdir: []const u8, dom: DomainKind, prefix: []const u8 };
+    const inv_json_specs = [_]InvJsonSpec{
+        .{ .subdir = "fineweb_edu_fresh", .dom = .fineweb_edu, .prefix = "fw" },
+        .{ .subdir = "finemath_4plus", .dom = .math, .prefix = "fm4p" },
+        .{ .subdir = "fineweb2", .dom = .multilingual, .prefix = "fw2" },
+    };
+    const p4_acq_root = try std.fmt.allocPrint(allocator, "{s}/acquisition", .{p4_base_dir});
+    defer allocator.free(p4_acq_root);
+    const acq_roots = [_]?[]const u8{ opts.p5_acq_dir, p4_acq_root };
+    for (inv_json_specs) |js| {
+        for (acq_roots) |root_opt| {
+            const root_dir = root_opt orelse continue;
+            const sdir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_dir, js.subdir });
+            defer allocator.free(sdir);
+            const files = try collectSortedJsonFiles(allocator, io, sdir, ".json");
+            defer {
+                for (files) |f| allocator.free(f);
+                allocator.free(files);
             }
-        }
-    }
-
-    // 2. finemath_4plus (`acquisition/finemath_4plus/*.json`)
-    {
-        const fm_dir = try std.fmt.allocPrint(allocator, "{s}/acquisition/finemath_4plus", .{p4_base_dir});
-        defer allocator.free(fm_dir);
-        const files = try collectSortedJsonFiles(allocator, io, fm_dir, ".json");
-        defer {
-            for (files) |f| allocator.free(f);
-            allocator.free(files);
-        }
-        var dir_opt = Io.Dir.cwd().openDir(io, fm_dir, .{}) catch null;
-        defer if (dir_opt) |*d| d.close(io);
-        if (dir_opt) |*dir| {
-            for (files) |fnm| {
-                const bytes = dir.readFileAlloc(io, fnm, allocator, .unlimited) catch continue;
-                defer allocator.free(bytes);
-                var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch continue;
-                defer parsed.deinit();
-                const rows_v = parsed.value.object.get("rows") orelse continue;
-                if (rows_v != .array) continue;
-                for (rows_v.array.items, 0..) |item, ri| {
-                    const row = (item.object.get("row") orelse continue).object;
-                    const text = switch (row.get("text") orelse continue) {
-                        .string => |s| s,
-                        else => continue,
-                    };
-                    const url_opt: ?[]const u8 = if (row.get("url")) |uv| switch (uv) {
-                        .string => |s| s,
-                        else => null,
-                    } else null;
-                    const doc_id = try std.fmt.allocPrint(allocator, "fm4p:{s}:{d}", .{ fnm, ri });
-                    defer allocator.free(doc_id);
-                    const grp = url_opt orelse doc_id;
-                    try recordCandidate(allocator, &prior, &seen_hashes, &inv, .math, doc_id, grp, text, opts.bpe, opts.bpe != null);
-                }
-            }
-        }
-    }
-
-    // 3. fineweb2 multilingual (`acquisition/fineweb2/*.json`)
-    {
-        const fw2_dir = try std.fmt.allocPrint(allocator, "{s}/acquisition/fineweb2", .{p4_base_dir});
-        defer allocator.free(fw2_dir);
-        const files = try collectSortedJsonFiles(allocator, io, fw2_dir, ".json");
-        defer {
-            for (files) |f| allocator.free(f);
-            allocator.free(files);
-        }
-        var dir_opt = Io.Dir.cwd().openDir(io, fw2_dir, .{}) catch null;
-        defer if (dir_opt) |*d| d.close(io);
-        if (dir_opt) |*dir| {
-            for (files) |fnm| {
-                const bytes = dir.readFileAlloc(io, fnm, allocator, .unlimited) catch continue;
-                defer allocator.free(bytes);
-                var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch continue;
-                defer parsed.deinit();
-                const rows_v = parsed.value.object.get("rows") orelse continue;
-                if (rows_v != .array) continue;
-                for (rows_v.array.items, 0..) |item, ri| {
-                    const row = (item.object.get("row") orelse continue).object;
-                    const text = switch (row.get("text") orelse continue) {
-                        .string => |s| s,
-                        else => continue,
-                    };
-                    const url_opt: ?[]const u8 = if (row.get("url")) |uv| switch (uv) {
-                        .string => |s| s,
-                        else => null,
-                    } else null;
-                    const lang_s: []const u8 = if (row.get("language")) |lv| switch (lv) {
-                        .string => |s| s,
-                        else => "multi",
-                    } else "multi";
-                    const doc_id = try std.fmt.allocPrint(allocator, "fw2:{s}:{s}:{d}", .{ lang_s, fnm, ri });
-                    defer allocator.free(doc_id);
-                    const grp = url_opt orelse doc_id;
-                    try recordCandidate(allocator, &prior, &seen_hashes, &inv, .multilingual, doc_id, grp, text, opts.bpe, opts.bpe != null);
+            var dir_opt = Io.Dir.cwd().openDir(io, sdir, .{}) catch null;
+            defer if (dir_opt) |*d| d.close(io);
+            if (dir_opt) |*dir| {
+                for (files) |fnm| {
+                    const bytes = dir.readFileAlloc(io, fnm, allocator, .unlimited) catch continue;
+                    defer allocator.free(bytes);
+                    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch continue;
+                    defer parsed.deinit();
+                    const rows_v = parsed.value.object.get("rows") orelse continue;
+                    if (rows_v != .array) continue;
+                    for (rows_v.array.items, 0..) |item, ri| {
+                        const row = (item.object.get("row") orelse continue).object;
+                        const text = switch (row.get("text") orelse continue) {
+                            .string => |s| s,
+                            else => continue,
+                        };
+                        const url_opt: ?[]const u8 = if (row.get("url")) |uv| switch (uv) {
+                            .string => |s| s,
+                            else => null,
+                        } else null;
+                        const doc_id = if (js.dom == .multilingual) blk_id: {
+                            const lang_s: []const u8 = if (row.get("language")) |lv| switch (lv) {
+                                .string => |s| s,
+                                else => "multi",
+                            } else "multi";
+                            break :blk_id try std.fmt.allocPrint(allocator, "fw2:{s}:{s}:{d}", .{ lang_s, fnm, ri });
+                        } else try std.fmt.allocPrint(allocator, "{s}:{s}:{d}", .{ js.prefix, fnm, ri });
+                        defer allocator.free(doc_id);
+                        const grp = url_opt orelse doc_id;
+                        try recordCandidate(allocator, &prior, &seen_hashes, &inv, js.dom, doc_id, grp, text, opts.bpe, opts.bpe != null);
+                    }
                 }
             }
         }
@@ -1155,6 +1306,16 @@ pub const CandidateDocRecord = struct {
 pub const BuildConfirmConfig = struct {
     hf_dir: []const u8 = DEFAULT_QWEN38_HF_DIR,
     p4_base_dir: []const u8 = DEFAULT_P4_BASE_DIR,
+    /// Optional fresh Phase V acquisition dir (e.g. `zig-out/hf-cache/refract-phase5/acquisition`).
+    /// Read alongside `p4_base_dir/acquisition/{dolma,oasst1}` while STILL excluding ALL P1-P4 docs + shingles.
+    p5_acq_dir: ?[]const u8 = null,
+    /// When true, verifies exact Phase IV HF revisions and downloads fresh high-offset pages into
+    /// `p5_acq_dir` (defaulting to `DEFAULT_P5_ACQ_DIR`) before building/inventorying.
+    acquire_fresh: bool = false,
+    /// Optional Phase I-III prior HF JSON dirs (`fineweb-edu-qwen38`, `wikitext2-full`) to exclude
+    /// alongside Phase IV `documents.jsonl` + `corpus_tokens.bin`.
+    p3_fw_dir: ?[]const u8 = null,
+    p3_wt2_dir: ?[]const u8 = null,
     out_dir: []const u8 = DEFAULT_CONFIRM_OUT_DIR,
     split_seed: []const u8 = DEFAULT_CONFIRM_SPLIT_SEED,
     jaccard_threshold: f64 = 0.70,
@@ -1176,6 +1337,120 @@ pub const BuildConfirmConfig = struct {
     /// If true, skips writing corpus and only runs the local unused inventory.
     inventory_only: bool = false,
 };
+
+pub const ZeroOverlapProof = struct {
+    windows_checked: usize = 0,
+    prior_docs_checked: usize = 0,
+    prior_shingles_indexed: usize = 0,
+    shared_doc_ids: usize = 0,
+    shared_group_keys: usize = 0,
+    shared_norm_hashes: usize = 0,
+    exact_shingle13_hit_windows: usize = 0,
+    exact_shingle13_total_hits: usize = 0,
+    shingle_overlap_violations: usize = 0,
+};
+
+fn splitMix64Local(x_in: u64) u64 {
+    var z = x_in +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn hashTokenShingle13Local(tokens: []const u32) u64 {
+    var h: u64 = 0x243f6a8885a308d3;
+    for (tokens, 0..) |t, i| {
+        h = splitMix64Local(h ^ (@as(u64, t) +% (@as(u64, i) *% 0x9e3779b97f4a7c15)));
+    }
+    return h;
+}
+
+fn buildPriorShingle13Set(
+    allocator: std.mem.Allocator,
+    prior: *const PriorExclusionIndex,
+) !std.AutoHashMap(u64, void) {
+    var set = std.AutoHashMap(u64, void).init(allocator);
+    errdefer set.deinit();
+    const sh_len = phase5_corpus.Phase5DedupeIndex.SHINGLE_LEN;
+    for (prior.prior_token_slices.items) |toks| {
+        if (toks.len < sh_len) continue;
+        const n_sh = toks.len - sh_len + 1;
+        // Stride-1 for full coverage up to 2048 shingles, bounded stride for huge prior docs
+        const stride: usize = @max(@as(usize, 1), n_sh / 2048);
+        var i: usize = 0;
+        while (i < n_sh) : (i += stride) {
+            const sh = hashTokenShingle13Local(toks[i .. i + sh_len]);
+            try set.put(sh, {});
+        }
+    }
+    return set;
+}
+
+fn countPriorShingle13Hits(
+    prior_shingles: *const std.AutoHashMap(u64, void),
+    tokens: []const u32,
+) struct { hits: usize, checked: usize } {
+    const sh_len = phase5_corpus.Phase5DedupeIndex.SHINGLE_LEN;
+    if (prior_shingles.count() == 0 or tokens.len < sh_len) return .{ .hits = 0, .checked = 0 };
+    const n_sh = tokens.len - sh_len + 1;
+    var hits: usize = 0;
+    for (0..n_sh) |i| {
+        const sh = hashTokenShingle13Local(tokens[i .. i + sh_len]);
+        if (prior_shingles.contains(sh)) hits += 1;
+    }
+    return .{ .hits = hits, .checked = n_sh };
+}
+
+fn auditZeroPriorOverlap(
+    prior: *const PriorExclusionIndex,
+    prior_shingles: *const std.AutoHashMap(u64, void),
+    builder: *const phase5_chat_eval.FreshPhase5CorpusBuilder,
+    all_suite_windows: []const []phase5_corpus.Phase5EvalWindow,
+    shingle_overlap_threshold: f64,
+) ZeroOverlapProof {
+    var proof = ZeroOverlapProof{
+        .prior_docs_checked = prior.prior_doc_count,
+        .prior_shingles_indexed = prior_shingles.count(),
+    };
+    for (all_suite_windows) |wins| {
+        for (wins) |w| {
+            proof.windows_checked += 1;
+            var did_it = std.mem.splitScalar(u8, w.doc_ids, ',');
+            while (did_it.next()) |did| {
+                if (did.len > 0 and prior.doc_ids.contains(did)) {
+                    proof.shared_doc_ids += 1;
+                }
+            }
+            var gk_it = std.mem.splitScalar(u8, w.group_keys, ',');
+            while (gk_it.next()) |gk| {
+                if (gk.len > 0 and prior.group_keys.contains(gk)) {
+                    proof.shared_group_keys += 1;
+                }
+            }
+            const tok_sl = builder.tokens.items[w.token_offset .. w.token_offset + w.token_len];
+            const sh_res = countPriorShingle13Hits(prior_shingles, tok_sl);
+            if (sh_res.hits > 0) {
+                proof.exact_shingle13_hit_windows += 1;
+                proof.exact_shingle13_total_hits += sh_res.hits;
+                if (sh_res.checked > 0) {
+                    const ratio = @as(f64, @floatFromInt(sh_res.hits)) / @as(f64, @floatFromInt(sh_res.checked));
+                    if (ratio >= shingle_overlap_threshold) {
+                        proof.shingle_overlap_violations += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (builder.docs.items) |doc| {
+        if (doc.partition != .confirmation) continue;
+        if (hexToBytes32(&doc.text_sha256)) |h32| {
+            if (prior.norm_text_hashes.contains(h32) or prior.raw_text_hashes.contains(h32)) {
+                proof.shared_norm_hashes += 1;
+            }
+        }
+    }
+    return proof;
+}
 
 pub const SuiteCoverageStats = struct {
     suite_name: []u8,
@@ -1222,6 +1497,7 @@ pub const BuildConfirmSummary = struct {
     corpus_manifest_path: []u8,
     sources_manifest_path: []u8,
     suite_stats: []SuiteCoverageStats,
+    zero_overlap: ZeroOverlapProof = .{},
 
     pub fn deinit(self: *BuildConfirmSummary) void {
         self.allocator.free(self.confirm_manifest_path);
@@ -1301,6 +1577,7 @@ fn buildConfirmationSuiteWindows(
     spec: CustomSuiteSpec,
     sep_token_id: u32,
     include_assistant_eos: bool,
+    prior_shingles: *const std.AutoHashMap(u64, void),
 ) !struct { windows: []phase5_corpus.Phase5EvalWindow, stats: SuiteCoverageStats } {
     const win_len = spec.prompt_len + spec.cont_len;
     var out: std.ArrayList(phase5_corpus.Phase5EvalWindow) = .empty;
@@ -1332,152 +1609,18 @@ fn buildConfirmationSuiteWindows(
         const per_dom = @max(@as(usize, 1), spec.target_windows / DomainKind.ALL.len);
         for (DomainKind.ALL) |dom| {
             var added: usize = 0;
-            // Pass 1: Contiguous single documents from distinct canonical groups
-            for (builder.docs.items, 0..) |*doc, di| {
+            // Pass 1a (strict 0 exact prior 13-token shingle hits) then Pass 1b (fallback if needed)
+            for ([_]bool{ true, false }) |require_zero_shingle| {
                 if (added >= per_dom) break;
-                if (doc.partition != .confirmation or doc.domain != dom or used_doc[di]) continue;
-                if (used_groups.contains(doc.canonical_group_key)) continue;
-                if (doc.token_len < win_len) continue;
-
-                const wid = try std.fmt.allocPrint(allocator, "conf_{s}_{s}_c{d}", .{ spec.name, @tagName(dom), added });
-                defer allocator.free(wid);
-                if (try makeContiguousEvalWindow(
-                    allocator,
-                    wid,
-                    doc,
-                    builder.tokens.items,
-                    builder.roles.items,
-                    spec.prompt_len,
-                    spec.cont_len,
-                    include_assistant_eos,
-                )) |win| {
-                    used_doc[di] = true;
-                    try used_groups.put(doc.canonical_group_key, {});
-                    try out.append(allocator, win);
-                    stats.contiguous_windows += 1;
-                    stats.per_domain_contiguous[dom.idx()] += 1;
-                    added += 1;
-                }
-            }
-
-            // Pass 2: Explicitly tagged `.packed_multi_doc` windows (ONLY when spec.allow_packed == true!)
-            if (added < per_dom and spec.allow_packed) {
-                var pack_toks: std.ArrayList(u32) = .empty;
-                defer pack_toks.deinit(allocator);
-                var pack_roles: std.ArrayList(ChatTokenRole) = .empty;
-                defer pack_roles.deinit(allocator);
-                var ids_buf: std.ArrayList(u8) = .empty;
-                defer ids_buf.deinit(allocator);
-                var grp_buf: std.ArrayList(u8) = .empty;
-                defer grp_buf.deinit(allocator);
-
                 for (builder.docs.items, 0..) |*doc, di| {
                     if (added >= per_dom) break;
                     if (doc.partition != .confirmation or doc.domain != dom or used_doc[di]) continue;
                     if (used_groups.contains(doc.canonical_group_key)) continue;
-                    used_doc[di] = true;
-                    try used_groups.put(doc.canonical_group_key, {});
-
-                    if (pack_toks.items.len > 0) {
-                        try pack_toks.append(allocator, sep_token_id);
-                        try pack_roles.append(allocator, .separator);
-                        try ids_buf.append(allocator, ',');
-                        try grp_buf.append(allocator, ',');
-                    }
-                    try pack_toks.appendSlice(allocator, builder.tokens.items[doc.token_offset .. doc.token_offset + doc.token_len]);
-                    try pack_roles.appendSlice(allocator, builder.roles.items[doc.role_offset .. doc.role_offset + doc.token_len]);
-                    try ids_buf.appendSlice(allocator, doc.doc_id);
-                    try grp_buf.appendSlice(allocator, doc.canonical_group_key);
-
-                    if (pack_toks.items.len >= win_len) {
-                        const slice_t = pack_toks.items[0..win_len];
-                        const slice_r = pack_roles.items[0..win_len];
-
-                        var asst_cnt: usize = 0;
-                        var valid_pack = true;
-                        if (dom == .chat) {
-                            if (phase5_corpus.validateChatContinuationBoundary(
-                                slice_r,
-                                spec.prompt_len,
-                                spec.cont_len,
-                                include_assistant_eos,
-                            )) |ac| {
-                                asst_cnt = ac;
-                            } else |_| {
-                                // Adjust boundary if landing on separator: skip packing this attempt if invalid
-                                valid_pack = false;
-                            }
-                        }
-                        if (valid_pack) {
-                            var full_cnt: usize = 0;
-                            var sep_cnt: usize = 0;
-                            for (slice_r[spec.prompt_len..win_len]) |r| {
-                                if (r.isScoredInFullTranscript()) {
-                                    full_cnt += 1;
-                                } else if (r == .separator) {
-                                    sep_cnt += 1;
-                                }
-                            }
-                            if (full_cnt > 0) {
-                                const off_t = builder.tokens.items.len;
-                                const off_r = builder.roles.items.len;
-                                try builder.tokens.appendSlice(allocator, slice_t);
-                                try builder.roles.appendSlice(allocator, slice_r);
-                                try out.append(allocator, .{
-                                    .window_id = try std.fmt.allocPrint(allocator, "conf_{s}_{s}_pk{d}", .{ spec.name, @tagName(dom), added }),
-                                    .domain = dom,
-                                    .packing = .packed_multi_doc,
-                                    .doc_ids = try ids_buf.toOwnedSlice(allocator),
-                                    .group_keys = try grp_buf.toOwnedSlice(allocator),
-                                    .token_offset = off_t,
-                                    .token_len = win_len,
-                                    .role_offset = off_r,
-                                    .prompt_len = spec.prompt_len,
-                                    .cont_len = spec.cont_len,
-                                    .separator_token_count = sep_cnt,
-                                    .full_transcript_target_tokens = full_cnt,
-                                    .assistant_target_tokens = asst_cnt,
-                                    .prompt_sha256 = phase2_eval.hashTokenSliceHex(slice_t[0..spec.prompt_len]),
-                                    .target_sha256 = phase2_eval.hashTokenSliceHex(slice_t[spec.prompt_len..win_len]),
-                                    .window_sha256 = phase2_eval.hashTokenSliceHex(slice_t),
-                                    .role_mask_sha256 = phase5_corpus.hashRoleSliceHex(slice_r),
-                                });
-                                stats.packed_windows += 1;
-                                stats.per_domain_packed[dom.idx()] += 1;
-                                added += 1;
-                                ids_buf = .empty;
-                                grp_buf = .empty;
-                            } else {
-                                ids_buf.clearRetainingCapacity();
-                                grp_buf.clearRetainingCapacity();
-                            }
-                        } else {
-                            ids_buf.clearRetainingCapacity();
-                            grp_buf.clearRetainingCapacity();
-                        }
-                        pack_toks.clearRetainingCapacity();
-                        pack_roles.clearRetainingCapacity();
-                    }
-                }
-            }
-        }
-    } else {
-        // Long-context suites (16K / 32K / 128K): STRICTLY contiguous single documents ONLY!
-        // Round-robin across domains to maximize honest domain diversity without ever faking coverage.
-        var dom_cursors: [DomainKind.ALL.len]usize = @splat(0);
-        var added: usize = 0;
-        while (added < spec.target_windows) {
-            var progressed = false;
-            for (DomainKind.ALL) |dom| {
-                if (added >= spec.target_windows) break;
-                const d_idx = dom.idx();
-                while (dom_cursors[d_idx] < builder.docs.items.len) {
-                    const di = dom_cursors[d_idx];
-                    dom_cursors[d_idx] += 1;
-                    const doc = &builder.docs.items[di];
-                    if (doc.partition != .confirmation or doc.domain != dom or used_doc[di]) continue;
-                    if (used_groups.contains(doc.canonical_group_key)) continue;
                     if (doc.token_len < win_len) continue;
+                    if (require_zero_shingle and prior_shingles.count() > 0) {
+                        const sh = countPriorShingle13Hits(prior_shingles, builder.tokens.items[doc.token_offset .. doc.token_offset + win_len]);
+                        if (sh.hits > 0) continue;
+                    }
 
                     const wid = try std.fmt.allocPrint(allocator, "conf_{s}_{s}_c{d}", .{ spec.name, @tagName(dom), added });
                     defer allocator.free(wid);
@@ -1495,14 +1638,175 @@ fn buildConfirmationSuiteWindows(
                         try used_groups.put(doc.canonical_group_key, {});
                         try out.append(allocator, win);
                         stats.contiguous_windows += 1;
-                        stats.per_domain_contiguous[d_idx] += 1;
+                        stats.per_domain_contiguous[dom.idx()] += 1;
                         added += 1;
-                        progressed = true;
-                        break;
                     }
                 }
             }
-            if (!progressed) break;
+
+            // Pass 2: Explicitly tagged `.packed_multi_doc` windows (ONLY when spec.allow_packed == true!)
+            if (added < per_dom and spec.allow_packed) {
+                var pack_toks: std.ArrayList(u32) = .empty;
+                defer pack_toks.deinit(allocator);
+                var pack_roles: std.ArrayList(ChatTokenRole) = .empty;
+                defer pack_roles.deinit(allocator);
+                var ids_buf: std.ArrayList(u8) = .empty;
+                defer ids_buf.deinit(allocator);
+                var grp_buf: std.ArrayList(u8) = .empty;
+                defer grp_buf.deinit(allocator);
+
+                for ([_]bool{ true, false }) |require_zero_shingle| {
+                    if (added >= per_dom) break;
+                    pack_toks.clearRetainingCapacity();
+                    pack_roles.clearRetainingCapacity();
+                    ids_buf.clearRetainingCapacity();
+                    grp_buf.clearRetainingCapacity();
+
+                    for (builder.docs.items, 0..) |*doc, di| {
+                        if (added >= per_dom) break;
+                        if (doc.partition != .confirmation or doc.domain != dom or used_doc[di]) continue;
+                        if (used_groups.contains(doc.canonical_group_key)) continue;
+                        if (require_zero_shingle and prior_shingles.count() > 0) {
+                            const sh = countPriorShingle13Hits(prior_shingles, builder.tokens.items[doc.token_offset .. doc.token_offset + doc.token_len]);
+                            if (sh.hits > 0) continue;
+                        }
+                        used_doc[di] = true;
+                        try used_groups.put(doc.canonical_group_key, {});
+
+                        if (pack_toks.items.len > 0) {
+                            try pack_toks.append(allocator, sep_token_id);
+                            try pack_roles.append(allocator, .separator);
+                            try ids_buf.append(allocator, ',');
+                            try grp_buf.append(allocator, ',');
+                        }
+                        try pack_toks.appendSlice(allocator, builder.tokens.items[doc.token_offset .. doc.token_offset + doc.token_len]);
+                        try pack_roles.appendSlice(allocator, builder.roles.items[doc.role_offset .. doc.role_offset + doc.token_len]);
+                        try ids_buf.appendSlice(allocator, doc.doc_id);
+                        try grp_buf.appendSlice(allocator, doc.canonical_group_key);
+
+                        if (pack_toks.items.len >= win_len) {
+                            const slice_t = pack_toks.items[0..win_len];
+                            const slice_r = pack_roles.items[0..win_len];
+
+                            var asst_cnt: usize = 0;
+                            var valid_pack = true;
+                            if (dom == .chat) {
+                                if (phase5_corpus.validateChatContinuationBoundary(
+                                    slice_r,
+                                    spec.prompt_len,
+                                    spec.cont_len,
+                                    include_assistant_eos,
+                                )) |ac| {
+                                    asst_cnt = ac;
+                                } else |_| {
+                                    // Adjust boundary if landing on separator: skip packing this attempt if invalid
+                                    valid_pack = false;
+                                }
+                            }
+                            if (valid_pack) {
+                                var full_cnt: usize = 0;
+                                var sep_cnt: usize = 0;
+                                for (slice_r[spec.prompt_len..win_len]) |r| {
+                                    if (r.isScoredInFullTranscript()) {
+                                        full_cnt += 1;
+                                    } else if (r == .separator) {
+                                        sep_cnt += 1;
+                                    }
+                                }
+                                if (full_cnt > 0) {
+                                    const off_t = builder.tokens.items.len;
+                                    const off_r = builder.roles.items.len;
+                                    try builder.tokens.appendSlice(allocator, slice_t);
+                                    try builder.roles.appendSlice(allocator, slice_r);
+                                    try out.append(allocator, .{
+                                        .window_id = try std.fmt.allocPrint(allocator, "conf_{s}_{s}_pk{d}", .{ spec.name, @tagName(dom), added }),
+                                        .domain = dom,
+                                        .packing = .packed_multi_doc,
+                                        .doc_ids = try ids_buf.toOwnedSlice(allocator),
+                                        .group_keys = try grp_buf.toOwnedSlice(allocator),
+                                        .token_offset = off_t,
+                                        .token_len = win_len,
+                                        .role_offset = off_r,
+                                        .prompt_len = spec.prompt_len,
+                                        .cont_len = spec.cont_len,
+                                        .separator_token_count = sep_cnt,
+                                        .full_transcript_target_tokens = full_cnt,
+                                        .assistant_target_tokens = asst_cnt,
+                                        .prompt_sha256 = phase2_eval.hashTokenSliceHex(slice_t[0..spec.prompt_len]),
+                                        .target_sha256 = phase2_eval.hashTokenSliceHex(slice_t[spec.prompt_len..win_len]),
+                                        .window_sha256 = phase2_eval.hashTokenSliceHex(slice_t),
+                                        .role_mask_sha256 = phase5_corpus.hashRoleSliceHex(slice_r),
+                                    });
+                                    stats.packed_windows += 1;
+                                    stats.per_domain_packed[dom.idx()] += 1;
+                                    added += 1;
+                                    ids_buf = .empty;
+                                    grp_buf = .empty;
+                                } else {
+                                    ids_buf.clearRetainingCapacity();
+                                    grp_buf.clearRetainingCapacity();
+                                }
+                            } else {
+                                ids_buf.clearRetainingCapacity();
+                                grp_buf.clearRetainingCapacity();
+                            }
+                            pack_toks.clearRetainingCapacity();
+                            pack_roles.clearRetainingCapacity();
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Long-context suites (16K / 32K / 128K): STRICTLY contiguous single documents ONLY!
+        // Round-robin across domains to maximize honest domain diversity without ever faking coverage.
+        // Prefer strictly 0 exact prior 13-token shingle hits first, then fallback if needed.
+        var added: usize = 0;
+        for ([_]bool{ true, false }) |require_zero_shingle| {
+            if (added >= spec.target_windows) break;
+            var dom_cursors: [DomainKind.ALL.len]usize = @splat(0);
+            while (added < spec.target_windows) {
+                var progressed = false;
+                for (DomainKind.ALL) |dom| {
+                    if (added >= spec.target_windows) break;
+                    const d_idx = dom.idx();
+                    while (dom_cursors[d_idx] < builder.docs.items.len) {
+                        const di = dom_cursors[d_idx];
+                        dom_cursors[d_idx] += 1;
+                        const doc = &builder.docs.items[di];
+                        if (doc.partition != .confirmation or doc.domain != dom or used_doc[di]) continue;
+                        if (used_groups.contains(doc.canonical_group_key)) continue;
+                        if (doc.token_len < win_len) continue;
+                        if (require_zero_shingle and prior_shingles.count() > 0) {
+                            const sh = countPriorShingle13Hits(prior_shingles, builder.tokens.items[doc.token_offset .. doc.token_offset + win_len]);
+                            if (sh.hits > 0) continue;
+                        }
+
+                        const wid = try std.fmt.allocPrint(allocator, "conf_{s}_{s}_c{d}", .{ spec.name, @tagName(dom), added });
+                        defer allocator.free(wid);
+                        if (try makeContiguousEvalWindow(
+                            allocator,
+                            wid,
+                            doc,
+                            builder.tokens.items,
+                            builder.roles.items,
+                            spec.prompt_len,
+                            spec.cont_len,
+                            include_assistant_eos,
+                        )) |win| {
+                            used_doc[di] = true;
+                            try used_groups.put(doc.canonical_group_key, {});
+                            try out.append(allocator, win);
+                            stats.contiguous_windows += 1;
+                            stats.per_domain_contiguous[d_idx] += 1;
+                            added += 1;
+                            progressed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!progressed) break;
+            }
         }
     }
 
@@ -1576,7 +1880,6 @@ fn writeCorpusSummaryManifest(
         \\    "rejected_shingle_dup": {d},
         \\    "total_tokens_stored": {d}
         \\  }},
-        \\  "confirm_docs_by_domain": {{
         \\
     , .{
         phase5_corpus.PHASE5_SCHEMA_VERSION,
@@ -1604,6 +1907,32 @@ fn writeCorpusSummaryManifest(
         summary.rejected_minhash_dup,
         summary.rejected_shingle_dup,
         summary.total_tokens_stored,
+    });
+
+    try js.print(allocator,
+        \\  "zero_overlap_audit": {{
+        \\    "windows_checked": {d},
+        \\    "prior_docs_checked": {d},
+        \\    "prior_shingles_indexed": {d},
+        \\    "shared_doc_ids": {d},
+        \\    "shared_group_keys": {d},
+        \\    "shared_norm_hashes": {d},
+        \\    "exact_shingle13_hit_windows": {d},
+        \\    "exact_shingle13_total_hits": {d},
+        \\    "shingle_overlap_violations": {d}
+        \\  }},
+        \\  "confirm_docs_by_domain": {{
+        \\
+    , .{
+        summary.zero_overlap.windows_checked,
+        summary.zero_overlap.prior_docs_checked,
+        summary.zero_overlap.prior_shingles_indexed,
+        summary.zero_overlap.shared_doc_ids,
+        summary.zero_overlap.shared_group_keys,
+        summary.zero_overlap.shared_norm_hashes,
+        summary.zero_overlap.exact_shingle13_hit_windows,
+        summary.zero_overlap.exact_shingle13_total_hits,
+        summary.zero_overlap.shingle_overlap_violations,
     });
 
     for (DomainKind.ALL, 0..) |dom, i| {
@@ -1835,6 +2164,9 @@ pub fn buildConfirmationCorpusFromDocs(
     if (builder.docs.items.len == 0) return error.EmptyConfirmationStore;
     try phase5_corpus.verifyPartitionDisjointness(allocator, builder.docs.items);
 
+    var prior_shingles = try buildPriorShingle13Set(allocator, prior);
+    defer prior_shingles.deinit();
+
     const default_specs = defaultSuiteSpecs();
     const specs: []const CustomSuiteSpec = cfg.custom_suites orelse &default_specs;
 
@@ -1859,7 +2191,7 @@ pub fn buildConfirmationCorpusFromDocs(
     defer emitted_specs.deinit(allocator);
 
     for (specs, 0..) |sp, i| {
-        const built = try buildConfirmationSuiteWindows(allocator, &builder, sp, sep_tok_id, cfg.include_assistant_eos);
+        const built = try buildConfirmationSuiteWindows(allocator, &builder, sp, sep_tok_id, cfg.include_assistant_eos, &prior_shingles);
         all_suite_windows[i] = built.windows;
         sw_init += 1;
         suite_stats[i] = built.stats;
@@ -1874,12 +2206,44 @@ pub fn buildConfirmationCorpusFromDocs(
 
     if (emitted_specs.items.len == 0) return error.NoValidConfirmationSuites;
 
-    // Populate source provenance token counts
+    const zero_overlap = auditZeroPriorOverlap(
+        prior,
+        &prior_shingles,
+        &builder,
+        all_suite_windows,
+        cfg.shingle_overlap_threshold,
+    );
+    if (zero_overlap.shared_doc_ids > 0 or
+        zero_overlap.shared_group_keys > 0 or
+        zero_overlap.shared_norm_hashes > 0 or
+        zero_overlap.shingle_overlap_violations > 0)
+    {
+        return error.PriorLeakDetected;
+    }
+
+    // Compute deterministic per-domain raw_sha256 over accepted documents
+    var dom_hashers: [DomainKind.ALL.len]std.crypto.hash.sha2.Sha256 = undefined;
+    for (0..DomainKind.ALL.len) |di| dom_hashers[di] = std.crypto.hash.sha2.Sha256.init(.{});
+    for (builder.docs.items) |doc| {
+        dom_hashers[doc.domain.idx()].update(doc.doc_id);
+        dom_hashers[doc.domain.idx()].update(":");
+        dom_hashers[doc.domain.idx()].update(&doc.text_sha256);
+        dom_hashers[doc.domain.idx()].update("\n");
+    }
+    var dom_raw_shas: [DomainKind.ALL.len][64]u8 = undefined;
+    for (0..DomainKind.ALL.len) |di| {
+        var dig: [32]u8 = undefined;
+        dom_hashers[di].final(&dig);
+        dom_raw_shas[di] = phase4_corpus.digestToHex(dig);
+    }
+
+    // Populate source provenance token counts & raw hashes
     var sources_buf = try allocator.alloc(phase5_corpus.SourceProvenance, if (base_sources.len > 0) base_sources.len else DomainKind.ALL.len);
     defer allocator.free(sources_buf);
     if (base_sources.len > 0) {
         for (base_sources, 0..) |src, i| {
             sources_buf[i] = src;
+            sources_buf[i].raw_sha256 = dom_raw_shas[src.domain.idx()];
             sources_buf[i].cal_tokens = dom_cal_toks[src.domain.idx()];
             sources_buf[i].dev_tokens = dom_dev_toks[src.domain.idx()];
             sources_buf[i].confirm_tokens = dom_conf_toks[src.domain.idx()];
@@ -1892,7 +2256,7 @@ pub fn buildConfirmationCorpusFromDocs(
                 .config = @tagName(dom),
                 .revision = "local",
                 .license = "permissive",
-                .raw_sha256 = @splat('0'),
+                .raw_sha256 = dom_raw_shas[dom.idx()],
                 .target_share = dom.targetShare(),
                 .cal_tokens = dom_cal_toks[dom.idx()],
                 .dev_tokens = dom_dev_toks[dom.idx()],
@@ -1942,6 +2306,7 @@ pub fn buildConfirmationCorpusFromDocs(
         .corpus_manifest_path = corp_man_path,
         .sources_manifest_path = src_man_path,
         .suite_stats = suite_stats,
+        .zero_overlap = zero_overlap,
     };
 
     summary.corpus_manifest_sha256 = try writeCorpusSummaryManifest(
@@ -2007,6 +2372,23 @@ pub fn buildFreshConfirmationCorpus(
     _ = try prior.loadDocumentsJsonl(io, docs_jsonl);
     _ = try prior.loadPriorTokenSlices(io, cfg.p4_base_dir);
 
+    // Also exclude Phase I-III prior HF JSON pages (`fineweb-edu-qwen38`, `wikitext2-full`) when present!
+    const p4_parent = std.fs.path.dirname(cfg.p4_base_dir);
+    if (cfg.p3_fw_dir) |d| {
+        _ = try prior.loadPhase3JsonDir(io, &bpe, d);
+    } else if (p4_parent) |par| {
+        const auto_fw = try std.fmt.allocPrint(allocator, "{s}/fineweb-edu-qwen38", .{par});
+        defer allocator.free(auto_fw);
+        _ = try prior.loadPhase3JsonDir(io, &bpe, auto_fw);
+    }
+    if (cfg.p3_wt2_dir) |d| {
+        _ = try prior.loadPhase3JsonDir(io, &bpe, d);
+    } else if (p4_parent) |par| {
+        const auto_wt = try std.fmt.allocPrint(allocator, "{s}/wikitext2-full", .{par});
+        defer allocator.free(auto_wt);
+        _ = try prior.loadPhase3JsonDir(io, &bpe, auto_wt);
+    }
+
     var candidates: std.ArrayList(CandidateDocRecord) = .empty;
     defer {
         for (candidates.items) |*c| c.deinit(allocator);
@@ -2014,7 +2396,8 @@ pub fn buildFreshConfirmationCorpus(
     }
     var per_dom_loaded: [DomainKind.ALL.len]usize = @splat(0);
 
-    // 1. OASST1 chat trees (streamed, unseen trees only, native Qwen3.8 v2 turns)
+    // 1. OASST1 chat trees (streamed, unseen trees only, native Qwen3.8 v2 turns;
+    //    always retain all long multi-turn trees >= 2500 chars across the full file!)
     {
         const oa_path = try std.fmt.allocPrint(allocator, "{s}/acquisition/oasst1/2023-04-12_oasst_ready.trees.jsonl", .{cfg.p4_base_dir});
         defer allocator.free(oa_path);
@@ -2028,6 +2411,7 @@ pub fn buildFreshConfirmationCorpus(
             defer line_buf.deinit(allocator);
             var file_off: u64 = 0;
             var scanned: usize = 0;
+            var long_chat_kept: usize = 0;
 
             const ingestOasst = struct {
                 fn run(
@@ -2035,12 +2419,14 @@ pub fn buildFreshConfirmationCorpus(
                     pr: *const PriorExclusionIndex,
                     cands: *std.ArrayList(CandidateDocRecord),
                     dom_cnt: *usize,
+                    long_cnt: *usize,
                     max_dom: usize,
                     raw_line: []const u8,
                 ) !void {
-                    if (dom_cnt.* >= max_dom) return;
                     const line = trimAsciiWs(raw_line);
                     if (line.len == 0) return;
+                    // Fast reject tiny JSON lines once short cap is reached
+                    if (dom_cnt.* >= max_dom and line.len < 2500) return;
                     var parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return;
                     defer parsed.deinit();
                     if (parsed.value != .object) return;
@@ -2069,6 +2455,14 @@ pub fn buildFreshConfirmationCorpus(
                     };
                     defer alloc.free(turns);
 
+                    var total_turn_chars: usize = 0;
+                    for (turns) |t| total_turn_chars += t.content.len;
+                    const is_long_chat = total_turn_chars >= 2500;
+                    if (dom_cnt.* >= max_dom and !(is_long_chat and long_cnt.* < 1024)) {
+                        alloc.free(doc_id);
+                        return;
+                    }
+
                     // Deep-copy turn strings so they outlive `parsed`
                     const owned_turns = try alloc.alloc(phase5_corpus.ChatTurn, turns.len);
                     errdefer alloc.free(owned_turns);
@@ -2089,7 +2483,7 @@ pub fn buildFreshConfirmationCorpus(
                         .group_kind = .conversation_tree_id,
                         .raw_group_key = try alloc.dupe(u8, tree_id),
                         .source_label = try alloc.dupe(u8, "OpenAssistant/oasst1"),
-                        .source_revision = try alloc.dupe(u8, "fdf72ae0827c1cda404aff25b6603abec9e3399b"),
+                        .source_revision = try alloc.dupe(u8, REV_OASST1),
                         .license = try alloc.dupe(u8, "apache-2.0"),
                         .domain = .chat,
                         .raw_text = try alloc.alloc(u8, 0),
@@ -2097,10 +2491,11 @@ pub fn buildFreshConfirmationCorpus(
                         .chat_turn_strings = owned_strs,
                     });
                     dom_cnt.* += 1;
+                    if (is_long_chat) long_cnt.* += 1;
                 }
             }.run;
 
-            outer_oa: while (file_off < stat.size and per_dom_loaded[DomainKind.chat.idx()] < cfg.max_docs_per_domain) {
+            outer_oa: while (file_off < stat.size) {
                 const n = try file.readPositional(io, &.{chunk_buf}, file_off);
                 if (n == 0) break;
                 file_off += n;
@@ -2109,16 +2504,17 @@ pub fn buildFreshConfirmationCorpus(
                 while (std.mem.indexOfScalarPos(u8, slice, start, '\n')) |nl| {
                     try line_buf.appendSlice(allocator, slice[start..nl]);
                     scanned += 1;
-                    try ingestOasst(allocator, &prior, &candidates, &per_dom_loaded[DomainKind.chat.idx()], cfg.max_docs_per_domain, line_buf.items);
+                    try ingestOasst(allocator, &prior, &candidates, &per_dom_loaded[DomainKind.chat.idx()], &long_chat_kept, cfg.max_docs_per_domain, line_buf.items);
                     line_buf.clearRetainingCapacity();
                     start = nl + 1;
-                    if (per_dom_loaded[DomainKind.chat.idx()] >= cfg.max_docs_per_domain or
-                        (cfg.max_oasst_trees > 0 and scanned >= cfg.max_oasst_trees))
-                    {
+                    if (cfg.max_oasst_trees > 0 and scanned >= cfg.max_oasst_trees) {
                         break :outer_oa;
                     }
                 }
                 if (start < slice.len) try line_buf.appendSlice(allocator, slice[start..]);
+            }
+            if (line_buf.items.len > 0 and (cfg.max_oasst_trees == 0 or scanned < cfg.max_oasst_trees)) {
+                try ingestOasst(allocator, &prior, &candidates, &per_dom_loaded[DomainKind.chat.idx()], &long_chat_kept, cfg.max_docs_per_domain, line_buf.items);
             }
         } else |_| {}
     }
@@ -2139,7 +2535,10 @@ pub fn buildFreshConfirmationCorpus(
             cands: *std.ArrayList(CandidateDocRecord),
             per_dom: *[DomainKind.ALL.len]usize,
             max_per_dom: usize,
-            long_docs_kept: usize = 0,
+            kept_4k: [DomainKind.ALL.len]usize = @splat(0),
+            kept_16k: [DomainKind.ALL.len]usize = @splat(0),
+            kept_32k: [DomainKind.ALL.len]usize = @splat(0),
+            kept_128k: [DomainKind.ALL.len]usize = @splat(0),
         };
 
         var dctx = DolmaLoadCtx{
@@ -2171,9 +2570,19 @@ pub fn buildFreshConfirmationCorpus(
                 };
                 if (text.len < 200 or containsSecretOrLeak(text) or !std.unicode.utf8ValidateSlice(text)) return true;
 
-                // Always keep genuinely long documents (>= 60KB chars) even if short cap reached, up to +128 long docs!
-                const is_long = text.len >= 60_000;
-                if (c.per_dom[dom.idx()] >= c.max_per_dom and !(is_long and c.long_docs_kept < 128)) {
+                // Tiered per-domain long-doc reservoirs so 16K/32K/128K contiguous docs are never starved!
+                const di = dom.idx();
+                const keep_tier = if (text.len >= 380_000 and c.kept_128k[di] < 128)
+                    true
+                else if (text.len >= 100_000 and c.kept_32k[di] < 128)
+                    true
+                else if (text.len >= 50_000 and c.kept_16k[di] < 128)
+                    true
+                else if (text.len >= 14_000 and c.kept_4k[di] < 128)
+                    true
+                else
+                    false;
+                if (c.per_dom[di] >= c.max_per_dom and !keep_tier) {
                     return true;
                 }
 
@@ -2184,21 +2593,29 @@ pub fn buildFreshConfirmationCorpus(
                     return true;
                 }
 
-                // Cap single doc at 600K chars (~150K tokens) on a valid UTF-8 boundary so 128K contiguous docs fit cleanly
-                const clipped = utf8ClipPrefix(text, 600_000);
+                // Clip at 700K chars (~150K-180K tokens) on a valid UTF-8 boundary so 128K contiguous docs fit cleanly
+                const clipped = utf8ClipPrefix(text, 700_000);
                 const gkind: GroupKeyKind = if (dom == .code) .repo_name else .document_id;
                 try c.cands.append(c.alloc, .{
                     .doc_id = doc_id,
                     .group_kind = gkind,
                     .raw_group_key = try c.alloc.dupe(u8, raw_id),
                     .source_label = try std.fmt.allocPrint(c.alloc, "allenai/dolma/{s}", .{src}),
-                    .source_revision = try c.alloc.dupe(u8, "7f48140530a023e9ea4c5cfb141160922727d4d3"),
+                    .source_revision = try c.alloc.dupe(u8, REV_DOLMA),
                     .license = try c.alloc.dupe(u8, "odc-by"),
                     .domain = dom,
                     .raw_text = try c.alloc.dupe(u8, clipped),
                 });
-                c.per_dom[dom.idx()] += 1;
-                if (is_long) c.long_docs_kept += 1;
+                c.per_dom[di] += 1;
+                if (text.len >= 380_000) {
+                    c.kept_128k[di] += 1;
+                } else if (text.len >= 100_000) {
+                    c.kept_32k[di] += 1;
+                } else if (text.len >= 50_000) {
+                    c.kept_16k[di] += 1;
+                } else if (text.len >= 14_000) {
+                    c.kept_4k[di] += 1;
+                }
                 return true;
             }
         }.handle;
@@ -2211,80 +2628,93 @@ pub fn buildFreshConfirmationCorpus(
         }
     }
 
-    // 3. Any remaining unseen docs from fineweb_edu_fresh, finemath_4plus, fineweb2, stack_blobs
+    // 3. Fresh Phase V (`cfg.p5_acq_dir`) + remaining unseen Phase IV JSON pages for fineweb_edu, finemath, fineweb2
     const JsonSourceSpec = struct { subdir: []const u8, dom: DomainKind, prefix: []const u8, label: []const u8, rev: []const u8 };
     const json_specs = [_]JsonSourceSpec{
-        .{ .subdir = "fineweb_edu_fresh", .dom = .fineweb_edu, .prefix = "fw", .label = "HuggingFaceFW/fineweb-edu", .rev = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9" },
-        .{ .subdir = "finemath_4plus", .dom = .math, .prefix = "fm4p", .label = "HuggingFaceTB/finemath", .rev = "e92b25a616738fe95dc186b64dfb19f9c8525594" },
-        .{ .subdir = "fineweb2", .dom = .multilingual, .prefix = "fw2", .label = "HuggingFaceFW/fineweb-2", .rev = "af9c13333eb981300149d5ca60a8e9d659b276b9" },
+        .{ .subdir = "fineweb_edu_fresh", .dom = .fineweb_edu, .prefix = "fw", .label = "HuggingFaceFW/fineweb-edu", .rev = REV_FINEWEB_EDU },
+        .{ .subdir = "finemath_4plus", .dom = .math, .prefix = "fm4p", .label = "HuggingFaceTB/finemath", .rev = REV_FINEMATH },
+        .{ .subdir = "fineweb2", .dom = .multilingual, .prefix = "fw2", .label = "HuggingFaceFW/fineweb-2", .rev = REV_FINEWEB2 },
     };
+    const p4_acq_root = try std.fmt.allocPrint(allocator, "{s}/acquisition", .{cfg.p4_base_dir});
+    defer allocator.free(p4_acq_root);
+    const acq_roots = [_]?[]const u8{ cfg.p5_acq_dir, p4_acq_root };
+    var json_long_kept: [DomainKind.ALL.len]usize = @splat(0);
+
     for (json_specs) |js| {
-        const sdir = try std.fmt.allocPrint(allocator, "{s}/acquisition/{s}", .{ cfg.p4_base_dir, js.subdir });
-        defer allocator.free(sdir);
-        const files = try collectSortedJsonFiles(allocator, io, sdir, ".json");
-        defer {
-            for (files) |f| allocator.free(f);
-            allocator.free(files);
-        }
-        var dir_opt = Io.Dir.cwd().openDir(io, sdir, .{}) catch null;
-        defer if (dir_opt) |*d| d.close(io);
-        if (dir_opt) |*dir| {
-            for (files) |fnm| {
-                const bytes = dir.readFileAlloc(io, fnm, allocator, .unlimited) catch continue;
-                defer allocator.free(bytes);
-                var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch continue;
-                defer parsed.deinit();
-                const rows_v = parsed.value.object.get("rows") orelse continue;
-                if (rows_v != .array) continue;
-                for (rows_v.array.items, 0..) |item, ri| {
-                    if (per_dom_loaded[js.dom.idx()] >= cfg.max_docs_per_domain) break;
-                    const row = (item.object.get("row") orelse continue).object;
-                    const text = switch (row.get("text") orelse continue) {
-                        .string => |s| s,
-                        else => continue,
-                    };
-                    if (text.len < 200 or containsSecretOrLeak(text) or !std.unicode.utf8ValidateSlice(text)) continue;
-                    const url_opt: ?[]const u8 = if (row.get("url")) |uv| switch (uv) {
-                        .string => |s| s,
-                        else => null,
-                    } else null;
-                    const doc_id = if (js.dom == .multilingual) blk_id: {
-                        const lang_s: []const u8 = if (row.get("language")) |lv| switch (lv) {
+        for (acq_roots) |root_opt| {
+            const root_dir = root_opt orelse continue;
+            const sdir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root_dir, js.subdir });
+            defer allocator.free(sdir);
+            const files = try collectSortedJsonFiles(allocator, io, sdir, ".json");
+            defer {
+                for (files) |f| allocator.free(f);
+                allocator.free(files);
+            }
+            var dir_opt = Io.Dir.cwd().openDir(io, sdir, .{}) catch null;
+            defer if (dir_opt) |*d| d.close(io);
+            if (dir_opt) |*dir| {
+                for (files) |fnm| {
+                    const bytes = dir.readFileAlloc(io, fnm, allocator, .unlimited) catch continue;
+                    defer allocator.free(bytes);
+                    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch continue;
+                    defer parsed.deinit();
+                    const rows_v = parsed.value.object.get("rows") orelse continue;
+                    if (rows_v != .array) continue;
+                    for (rows_v.array.items, 0..) |item, ri| {
+                        const row = (item.object.get("row") orelse continue).object;
+                        const text = switch (row.get("text") orelse continue) {
                             .string => |s| s,
-                            else => "multi",
-                        } else "multi";
-                        break :blk_id try std.fmt.allocPrint(allocator, "fw2:{s}:{s}:{d}", .{ lang_s, fnm, ri });
-                    } else try std.fmt.allocPrint(allocator, "{s}:{s}:{d}", .{ js.prefix, fnm, ri });
-                    errdefer allocator.free(doc_id);
-                    const grp = url_opt orelse doc_id;
-                    if (prior.isExcluded(doc_id, grp, text)) {
-                        allocator.free(doc_id);
-                        continue;
+                            else => continue,
+                        };
+                        if (text.len < 200 or containsSecretOrLeak(text) or !std.unicode.utf8ValidateSlice(text)) continue;
+                        const is_long = text.len >= 14_000;
+                        if (per_dom_loaded[js.dom.idx()] >= cfg.max_docs_per_domain and !(is_long and json_long_kept[js.dom.idx()] < 512)) {
+                            continue;
+                        }
+                        const url_opt: ?[]const u8 = if (row.get("url")) |uv| switch (uv) {
+                            .string => |s| s,
+                            else => null,
+                        } else null;
+                        const doc_id = if (js.dom == .multilingual) blk_id: {
+                            const lang_s: []const u8 = if (row.get("language")) |lv| switch (lv) {
+                                .string => |s| s,
+                                else => "multi",
+                            } else "multi";
+                            break :blk_id try std.fmt.allocPrint(allocator, "fw2:{s}:{s}:{d}", .{ lang_s, fnm, ri });
+                        } else try std.fmt.allocPrint(allocator, "{s}:{s}:{d}", .{ js.prefix, fnm, ri });
+                        errdefer allocator.free(doc_id);
+                        const grp = url_opt orelse doc_id;
+                        if (prior.isExcluded(doc_id, grp, text)) {
+                            allocator.free(doc_id);
+                            continue;
+                        }
+                        const clipped = utf8ClipPrefix(text, 700_000);
+                        try candidates.append(allocator, .{
+                            .doc_id = doc_id,
+                            .group_kind = if (url_opt != null) .canonical_url else .document_id,
+                            .raw_group_key = try allocator.dupe(u8, grp),
+                            .source_label = try allocator.dupe(u8, js.label),
+                            .source_revision = try allocator.dupe(u8, js.rev),
+                            .license = try allocator.dupe(u8, "odc-by"),
+                            .domain = js.dom,
+                            .raw_text = try allocator.dupe(u8, clipped),
+                            .canonical_url_opt = if (url_opt) |u| try allocator.dupe(u8, u) else null,
+                        });
+                        per_dom_loaded[js.dom.idx()] += 1;
+                        if (is_long) json_long_kept[js.dom.idx()] += 1;
                     }
-                    try candidates.append(allocator, .{
-                        .doc_id = doc_id,
-                        .group_kind = if (url_opt != null) .canonical_url else .document_id,
-                        .raw_group_key = try allocator.dupe(u8, grp),
-                        .source_label = try allocator.dupe(u8, js.label),
-                        .source_revision = try allocator.dupe(u8, js.rev),
-                        .license = try allocator.dupe(u8, "odc-by"),
-                        .domain = js.dom,
-                        .raw_text = try allocator.dupe(u8, text),
-                        .canonical_url_opt = if (url_opt) |u| try allocator.dupe(u8, u) else null,
-                    });
-                    per_dom_loaded[js.dom.idx()] += 1;
                 }
             }
         }
     }
 
     const base_sources = [_]phase5_corpus.SourceProvenance{
-        .{ .domain = .fineweb_edu, .repo = "HuggingFaceFW/fineweb-edu", .config = "sample-10BT", .revision = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9", .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.30 },
-        .{ .domain = .dolma_prose, .repo = "allenai/dolma", .config = "v1_6-sample", .revision = "7f48140530a023e9ea4c5cfb141160922727d4d3", .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.25 },
-        .{ .domain = .code, .repo = "allenai/dolma+bigcode/the-stack-v2-dedup", .config = "stack-dedup+swh", .revision = "611ef38fbfab78b65b38be47e870e4b3d70de038", .license = "permissive_spdx", .raw_sha256 = @splat('0'), .target_share = 0.20 },
-        .{ .domain = .math, .repo = "HuggingFaceTB/finemath+allenai/dolma", .config = "finemath-4plus+algebraic-stack", .revision = "e92b25a616738fe95dc186b64dfb19f9c8525594", .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.10 },
-        .{ .domain = .chat, .repo = "OpenAssistant/oasst1", .config = "ready_trees_qwen38_v2", .revision = "fdf72ae0827c1cda404aff25b6603abec9e3399b", .license = "apache-2.0", .raw_sha256 = @splat('0'), .target_share = 0.10 },
-        .{ .domain = .multilingual, .repo = "HuggingFaceFW/fineweb-2", .config = "deu,fra,spa,cmn,dan", .revision = "af9c13333eb981300149d5ca60a8e9d659b276b9", .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.05 },
+        .{ .domain = .fineweb_edu, .repo = "HuggingFaceFW/fineweb-edu", .config = "sample-10BT", .revision = REV_FINEWEB_EDU, .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.30 },
+        .{ .domain = .dolma_prose, .repo = "allenai/dolma", .config = "v1_6-sample(gutenberg,s2,wiki,c4,cc)", .revision = REV_DOLMA, .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.25 },
+        .{ .domain = .code, .repo = "allenai/dolma", .config = "v1_6-sample(stack-dedup)", .revision = REV_DOLMA, .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.20 },
+        .{ .domain = .math, .repo = "HuggingFaceTB/finemath", .config = "finemath-4plus", .revision = REV_FINEMATH, .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.10 },
+        .{ .domain = .chat, .repo = "OpenAssistant/oasst1", .config = "ready_trees_qwen38_v2", .revision = REV_OASST1, .license = "apache-2.0", .raw_sha256 = @splat('0'), .target_share = 0.10 },
+        .{ .domain = .multilingual, .repo = "HuggingFaceFW/fineweb-2", .config = "deu_Latn,fra_Latn,spa_Latn,cmn_Hani,dan_Latn", .revision = REV_FINEWEB2, .license = "odc-by", .raw_sha256 = @splat('0'), .target_share = 0.05 },
     };
 
     return buildConfirmationCorpusFromDocs(
@@ -2553,11 +2983,16 @@ pub fn runBuildConfirmCorpusCli(
     cfg: BuildConfirmConfig,
     out: *Io.Writer,
 ) !void {
+    const eff_p5_acq: ?[]const u8 = cfg.p5_acq_dir orelse if (cfg.acquire_fresh) DEFAULT_P5_ACQ_DIR else null;
     try out.print(
-        "\n=== REFRACT Phase V P5-G7 Fresh Sealed Confirmation Corpus Builder ===\n  hf_dir={s}\n  p4_base_dir={s}\n  out_dir={s}\n  split_seed={s}\n  inventory_only={}\n",
-        .{ cfg.hf_dir, cfg.p4_base_dir, cfg.out_dir, cfg.split_seed, cfg.inventory_only },
+        "\n=== REFRACT Phase V P5-G7 Fresh Sealed Confirmation Corpus Builder ===\n  hf_dir={s}\n  p4_base_dir={s}\n  p5_acq_dir={s}\n  out_dir={s}\n  split_seed={s}\n  acquire_fresh={}\n  inventory_only={}\n",
+        .{ cfg.hf_dir, cfg.p4_base_dir, eff_p5_acq orelse "(none)", cfg.out_dir, cfg.split_seed, cfg.acquire_fresh, cfg.inventory_only },
     );
     try out.flush();
+
+    if (cfg.acquire_fresh) {
+        _ = try acquirePhase5FreshSources(allocator, io, eff_p5_acq.?, out);
+    }
 
     if (cfg.inventory_only) {
         const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
@@ -2571,6 +3006,7 @@ pub fn runBuildConfirmCorpusCli(
 
         const inv = try inventoryLocalUnusedAcquisition(allocator, io, cfg.p4_base_dir, .{
             .bpe = if (bpe_opt) |*b| b else null,
+            .p5_acq_dir = eff_p5_acq,
             .scan_dolma_gz = true,
             .max_lines_per_dolma_gz = cfg.max_lines_per_dolma_gz,
             .max_oasst_trees = cfg.max_oasst_trees,
@@ -2580,7 +3016,9 @@ pub fn runBuildConfirmCorpusCli(
         return;
     }
 
-    var summary = try buildFreshConfirmationCorpus(allocator, io, cfg);
+    var eff_cfg = cfg;
+    eff_cfg.p5_acq_dir = eff_p5_acq;
+    var summary = try buildFreshConfirmationCorpus(allocator, io, eff_cfg);
     defer summary.deinit();
 
     try out.print(
@@ -2607,12 +3045,27 @@ pub fn runBuildConfirmCorpusCli(
         },
     );
     try out.print(
-        "  tokens_bin_sha={s} | role_masks_sha={s} | confirm_manifest_sha={s} | corpus_manifest_sha={s}\n",
+        "  zero_overlap_audit: windows={d} prior_docs={d} prior_shingles={d} | shared_ids={d} shared_grps={d} shared_norm={d} exact_sh13_wins={d} exact_sh13_hits={d} sh_thresh_viol={d}\n",
         .{
-            summary.tokens_bin_sha256[0..16],
-            summary.role_masks_bin_sha256[0..16],
-            summary.confirm_manifest_sha256[0..16],
-            summary.corpus_manifest_sha256[0..16],
+            summary.zero_overlap.windows_checked,
+            summary.zero_overlap.prior_docs_checked,
+            summary.zero_overlap.prior_shingles_indexed,
+            summary.zero_overlap.shared_doc_ids,
+            summary.zero_overlap.shared_group_keys,
+            summary.zero_overlap.shared_norm_hashes,
+            summary.zero_overlap.exact_shingle13_hit_windows,
+            summary.zero_overlap.exact_shingle13_total_hits,
+            summary.zero_overlap.shingle_overlap_violations,
+        },
+    );
+    try out.print(
+        "  tokens_bin_sha={s}\n  role_masks_sha={s}\n  confirm_manifest_sha={s}\n  sources_manifest_sha={s}\n  corpus_manifest_sha={s}\n",
+        .{
+            summary.tokens_bin_sha256,
+            summary.role_masks_bin_sha256,
+            summary.confirm_manifest_sha256,
+            summary.sources_manifest_sha256,
+            summary.corpus_manifest_sha256,
         },
     );
     for (summary.suite_stats) |ss| {

@@ -249,6 +249,8 @@ const CliOptions = struct {
     p5_max_bg_nodes: u32 = 64,
     // P5-G7 Fresh Sealed Confirmation Corpus Builder & Capability Suite options
     p5_confirm_out_dir: []const u8 = conversion.phase5_confirm_builder.DEFAULT_CONFIRM_OUT_DIR,
+    p5_confirm_fresh_acq_dir: ?[]const u8 = null,
+    p5_confirm_acquire_fresh: bool = false,
     p5_confirm_inventory_only: bool = false,
     p5_confirm_no_seal: bool = false,
     p5_confirm_max_docs_per_dom: usize = 2500,
@@ -1053,6 +1055,12 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p5_confirm_out_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-confirm-fresh-acq-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_confirm_fresh_acq_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-confirm-acquire-fresh")) {
+            opts.p5_confirm_acquire_fresh = true;
         } else if (std.mem.eql(u8, arg, "--p5-confirm-inventory-only")) {
             opts.p5_confirm_inventory_only = true;
         } else if (std.mem.eql(u8, arg, "--p5-confirm-no-seal")) {
@@ -1639,6 +1647,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --prompt <text>                Primary evaluation prompt (default: "The history of science is")
             \\  --phase5-mode <g1_oracle|build_chat_sanity|chat_sanity_eval|g3_needles|g6_recgen|build_confirm_corpus|g7_capability>  Phase V evaluation harness modes
             \\  --p5-confirm-out-dir <dir>     P5-G7 fresh sealed confirmation store output dir (default: zig-out/phase5-confirm)
+            \\  --p5-confirm-fresh-acq-dir <d> P5-G7 fresh acquisition dir (e.g. zig-out/hf-cache/refract-phase5/acquisition)
+            \\  --p5-confirm-acquire-fresh     P5-G7 verify HF revisions & fetch fresh high-offset pages into fresh-acq-dir
             \\  --p5-confirm-inventory-only    P5-G7 read-only local unused acquisition inventory without writing store
             \\  --p5-promotion-lock <path>     Sealed phase5_promotion_lock.json required for confirmation runs
             \\  --p5-needle-trials <N>         P5-G3.3 needle trials per context (20-40 dev; >=100 confirmation)
@@ -1950,6 +1960,8 @@ pub fn main(init: std.process.Init) !void {
                 try conversion.phase5_confirm_builder.runBuildConfirmCorpusCli(gpa, io, .{
                     .hf_dir = opts.hf_dir,
                     .p4_base_dir = opts.phase4_base_dir,
+                    .p5_acq_dir = opts.p5_confirm_fresh_acq_dir,
+                    .acquire_fresh = opts.p5_confirm_acquire_fresh,
                     .out_dir = opts.p5_confirm_out_dir,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .seal_readonly = !opts.p5_confirm_no_seal,
