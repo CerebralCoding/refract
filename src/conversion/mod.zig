@@ -16,6 +16,8 @@ pub const phase3_pipeline = @import("phase3_pipeline.zig");
 pub const phase4_corpus = @import("phase4_corpus.zig");
 pub const phase4_solver = @import("phase4_solver.zig");
 pub const phase4_pipeline = @import("phase4_pipeline.zig");
+pub const phase5_lock = @import("phase5_lock.zig");
+pub const phase5_corpus = @import("phase5_corpus.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;

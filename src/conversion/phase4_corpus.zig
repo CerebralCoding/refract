@@ -1696,6 +1696,9 @@ pub const ConfirmationGuard = struct {
     allow_confirmation: bool = false,
     expected_manifest_sha256: ?[]const u8 = null,
     readonly_checkpoint_sha256: ?[]const u8 = null,
+    expected_checkpoint_sha256: ?[]const u8 = null,
+    readonly_checkpoint_manifest_sha256: ?[]const u8 = null,
+    expected_checkpoint_manifest_sha256: ?[]const u8 = null,
 };
 
 pub fn loadFrozenEvalSuite(
@@ -1724,6 +1727,13 @@ pub fn loadFrozenEvalSuite(
         if (!std.mem.eql(u8, exp_m, &actual_m_sha)) return error.ConfirmationManifestHashMismatch;
         const ckpt_h = guard.readonly_checkpoint_sha256 orelse return error.ConfirmationCheckpointHashRequired;
         if (ckpt_h.len < 16) return error.ConfirmationCheckpointHashRequired;
+        if (guard.expected_checkpoint_sha256) |exp_ckpt| {
+            if (!std.mem.eql(u8, exp_ckpt, ckpt_h)) return error.ConfirmationCheckpointHashMismatch;
+        }
+        if (guard.expected_checkpoint_manifest_sha256) |exp_m_ckpt| {
+            const act_m_ckpt = guard.readonly_checkpoint_manifest_sha256 orelse return error.ConfirmationCheckpointManifestHashRequired;
+            if (!std.mem.eql(u8, exp_m_ckpt, act_m_ckpt)) return error.ConfirmationCheckpointManifestHashMismatch;
+        }
     }
 
     const m_tok_sha = (root.get("tokenizer_sha256") orelse return error.InvalidManifest).string;
