@@ -54,4 +54,5 @@ comptime {
     _ = @import("heterogeneous_photon_distill_test.zig");
     _ = @import("qwen38_photon_wsp_test.zig");
     _ = @import("analytical_wsp_gates_test.zig");
+    _ = @import("phase5_solver_test.zig");
 }
