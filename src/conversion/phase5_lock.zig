@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const model = @import("../model/mod.zig");
+const generation = @import("../generation/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const serve = @import("../serve/mod.zig");
 const phase3_eval = @import("phase3_eval.zig");
@@ -40,6 +41,7 @@ pub const LockError = error{
     OperatingPointMismatch,
     RunIdMismatch,
     LedgerPathMismatch,
+    Phase4LedgerProtected,
     DuplicateLedgerRunId,
     InvalidLedgerRecord,
     CorruptLedgerTrailingNewline,
@@ -64,6 +66,44 @@ pub fn enforcePartitionAccess(phase: ExecutionPhase, partition: phase4_corpus.Pa
     if (partition == .confirmation and !phase.allowConfirmationPartition()) {
         return error.ConfirmationPartitionAccessForbidden;
     }
+}
+
+/// Blocks Phase V confirmation/eval runs from appending into historical Phase II-IV ledgers.
+pub fn validatePhase5LedgerPath(path: []const u8) LockError!void {
+    if (std.mem.endsWith(u8, path, "phase4_ledger.jsonl") or
+        std.mem.endsWith(u8, path, "phase3_ledger.jsonl") or
+        std.mem.endsWith(u8, path, "phase2_ledger.jsonl"))
+    {
+        return error.Phase4LedgerProtected;
+    }
+}
+
+/// Multi-run master lock policy: allows either exact `expected_run_id` OR a suite/gate-qualified
+/// `<expected_run_id>:<non_empty_suffix>` under one master lock while `ledgerContainsRunId`
+/// still enforces strict exact-`run_id` uniqueness.
+pub fn matchesExpectedRunId(expected_run_id: []const u8, actual_run_id: []const u8) bool {
+    if (expected_run_id.len == 0 or actual_run_id.len == 0) return false;
+    if (std.mem.eql(u8, expected_run_id, actual_run_id)) return true;
+    return actual_run_id.len > expected_run_id.len + 1 and
+        std.mem.startsWith(u8, actual_run_id, expected_run_id) and
+        actual_run_id[expected_run_id.len] == ':';
+}
+
+/// Resolves the canonical `p5_miss_policy` string matching `SessionConfig.effectiveCompressedKvMissPolicy`.
+pub fn resolveEffectiveMissPolicyName(
+    prefill_mode: generation.session.Phase5PrefillMode,
+    router_mode: generation.session.Phase5RouterMode,
+    cache_policy: generation.session.Phase5CachePolicy,
+    miss_policy: ?generation.session.CompressedKvMissPolicy,
+) []const u8 {
+    if (miss_policy) |pol| return @tagName(pol);
+    if (prefill_mode != .legacy_swa or
+        router_mode != .legacy or
+        cache_policy != .recency_ring)
+    {
+        return @tagName(generation.session.CompressedKvMissPolicy.demote_to_bg_summary);
+    }
+    return @tagName(generation.session.CompressedKvMissPolicy.stateless_halo_fallback);
 }
 
 pub fn isValidSha256Hex(s: []const u8) bool {
@@ -183,6 +223,11 @@ pub const OperatingPointLock = struct {
     seed: u64,
     measurement_mode: []const u8,
     load_drafter: bool = false,
+    p5_group_q: u32 = 32,
+    p5_router_mode: []const u8 = "legacy",
+    p5_cache_policy: []const u8 = "recency_ring",
+    p5_miss_policy: []const u8 = "stateless_halo_fallback",
+    release_lower_enc_weights: bool = false,
 
     pub fn eql(a: OperatingPointLock, b: OperatingPointLock) bool {
         return std.mem.eql(u8, a.prefill_mode, b.prefill_mode) and
@@ -207,7 +252,12 @@ pub const OperatingPointLock = struct {
             a.recgen_cadence == b.recgen_cadence and
             a.seed == b.seed and
             std.mem.eql(u8, a.measurement_mode, b.measurement_mode) and
-            a.load_drafter == b.load_drafter;
+            a.load_drafter == b.load_drafter and
+            a.p5_group_q == b.p5_group_q and
+            std.mem.eql(u8, a.p5_router_mode, b.p5_router_mode) and
+            std.mem.eql(u8, a.p5_cache_policy, b.p5_cache_policy) and
+            std.mem.eql(u8, a.p5_miss_policy, b.p5_miss_policy) and
+            a.release_lower_enc_weights == b.release_lower_enc_weights;
     }
 };
 
@@ -267,7 +317,9 @@ pub fn validateSpecInvariants(spec: *const PromotionLockSpec) LockError!void {
         spec.op.adaptive_policy.len == 0 or spec.op.router_mode.len == 0 or
         spec.op.bg_mode.len == 0 or spec.op.recall_repr_mode.len == 0 or
         spec.op.native_kv_precision.len == 0 or spec.op.weight_quantization.len == 0 or
-        spec.op.measurement_mode.len == 0)
+        spec.op.measurement_mode.len == 0 or spec.op.p5_group_q == 0 or
+        spec.op.p5_router_mode.len == 0 or spec.op.p5_cache_policy.len == 0 or
+        spec.op.p5_miss_policy.len == 0)
     {
         return error.InvalidPromotionLock;
     }
@@ -356,12 +408,17 @@ pub fn encodeCanonicalSpecJson(
     try appendCanonicalKvBool(&out, allocator, &opf, "load_drafter", spec.op.load_drafter);
     try appendCanonicalKvStr(&out, allocator, &opf, "measurement_mode", spec.op.measurement_mode);
     try appendCanonicalKvStr(&out, allocator, &opf, "native_kv_precision", spec.op.native_kv_precision);
+    try appendCanonicalKvStr(&out, allocator, &opf, "p5_cache_policy", spec.op.p5_cache_policy);
+    try appendCanonicalKvInt(&out, allocator, &opf, "p5_group_q", spec.op.p5_group_q);
+    try appendCanonicalKvStr(&out, allocator, &opf, "p5_miss_policy", spec.op.p5_miss_policy);
+    try appendCanonicalKvStr(&out, allocator, &opf, "p5_router_mode", spec.op.p5_router_mode);
     try appendCanonicalKvStr(&out, allocator, &opf, "prefill_mode", spec.op.prefill_mode);
     try appendCanonicalKvInt(&out, allocator, &opf, "recall_halo_blocks", spec.op.recall_halo_blocks);
     try appendCanonicalKvInt(&out, allocator, &opf, "recall_k", spec.op.recall_k);
     try appendCanonicalKvInt(&out, allocator, &opf, "recall_kv_cache_cap_mib", spec.op.recall_kv_cache_cap_mib);
     try appendCanonicalKvStr(&out, allocator, &opf, "recall_repr_mode", spec.op.recall_repr_mode);
     try appendCanonicalKvInt(&out, allocator, &opf, "recgen_cadence", spec.op.recgen_cadence);
+    try appendCanonicalKvBool(&out, allocator, &opf, "release_lower_enc_weights", spec.op.release_lower_enc_weights);
     try appendCanonicalKvInt(&out, allocator, &opf, "router_inv_temp_milli", spec.op.router_inv_temp_milli);
     try appendCanonicalKvInt(&out, allocator, &opf, "router_min_layer_frac_milli", spec.op.router_min_layer_frac_milli);
     try appendCanonicalKvStr(&out, allocator, &opf, "router_mode", spec.op.router_mode);
@@ -614,6 +671,11 @@ pub fn parseAndVerifyPromotionLockBytes(
             .seed = try reqU64(op_obj, "seed"),
             .measurement_mode = try a.dupe(u8, try reqStr(op_obj, "measurement_mode")),
             .load_drafter = try reqBool(op_obj, "load_drafter"),
+            .p5_group_q = try reqU32(op_obj, "p5_group_q"),
+            .p5_router_mode = try a.dupe(u8, try reqStr(op_obj, "p5_router_mode")),
+            .p5_cache_policy = try a.dupe(u8, try reqStr(op_obj, "p5_cache_policy")),
+            .p5_miss_policy = try a.dupe(u8, try reqStr(op_obj, "p5_miss_policy")),
+            .release_lower_enc_weights = try reqBool(op_obj, "release_lower_enc_weights"),
         },
         .expected_run_id = try a.dupe(u8, try reqStr(sp_obj, "expected_run_id")),
         .expected_ledger_path = try a.dupe(u8, try reqStr(sp_obj, "expected_ledger_path")),
@@ -754,7 +816,8 @@ pub fn verifyConfirmationRuntime(
     if (!spec.op.eql(ctx.op)) return error.OperatingPointMismatch;
 
     // 8. Run ID & ledger path binding + duplicate run ID rejection
-    if (!std.mem.eql(u8, spec.expected_run_id, ctx.run_id)) return error.RunIdMismatch;
+    try validatePhase5LedgerPath(ctx.ledger_path);
+    if (!matchesExpectedRunId(spec.expected_run_id, ctx.run_id)) return error.RunIdMismatch;
     if (!std.mem.eql(u8, spec.expected_ledger_path, ctx.ledger_path)) return error.LedgerPathMismatch;
     if (try ledgerContainsRunId(allocator, io, ctx.ledger_path, ctx.run_id)) {
         return error.DuplicateLedgerRunId;
@@ -769,7 +832,7 @@ pub fn verifyConfirmationRuntime(
         .combined_window_sha256 = bound_suite.combined_window_sha256,
         .combined_prompt_sha256 = bound_suite.combined_prompt_sha256,
         .combined_target_sha256 = bound_suite.combined_target_sha256,
-        .run_id = spec.expected_run_id,
+        .run_id = ctx.run_id,
     };
 }
 

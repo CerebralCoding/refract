@@ -1275,7 +1275,16 @@ fn roundMilli(val: f32) i32 {
 
 fn verifyG6OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G6RecGenCliConfig) !void {
     if (op.load_drafter or cfg.load_drafter) return error.DrafterMustBeDisabled;
-    if (op.recall_k != cfg.recall_k or
+    const eff_swa: u32 = cfg.p5_swa_w orelse 128;
+    const eff_miss = phase5_lock.resolveEffectiveMissPolicyName(
+        cfg.p5_prefill_mode,
+        cfg.p5_router_mode,
+        cfg.p5_cache_policy,
+        cfg.p5_miss_policy,
+    );
+    if (!std.mem.eql(u8, op.prefill_mode, @tagName(cfg.p5_prefill_mode)) or
+        op.swa_window != eff_swa or
+        op.recall_k != cfg.recall_k or
         !std.mem.eql(u8, op.router_mode, @tagName(cfg.router_mode)) or
         op.router_refresh_interval != cfg.router_refresh_interval or
         op.router_inv_temp_milli != roundMilli(cfg.router_inv_temp) or
@@ -1288,7 +1297,12 @@ fn verifyG6OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G6
         op.recall_kv_cache_cap_mib != cfg.recall_kv_cache_cap_mib or
         !std.mem.eql(u8, op.native_kv_precision, @tagName(cfg.native_kv_precision)) or
         op.use_fused_hint8_decode != cfg.use_fused_hint8_decode or
-        op.seed != cfg.seed)
+        op.seed != cfg.seed or
+        op.p5_group_q != cfg.p5_group_q or
+        !std.mem.eql(u8, op.p5_router_mode, @tagName(cfg.p5_router_mode)) or
+        !std.mem.eql(u8, op.p5_cache_policy, @tagName(cfg.p5_cache_policy)) or
+        !std.mem.eql(u8, op.p5_miss_policy, eff_miss) or
+        op.release_lower_enc_weights != cfg.release_lower_enc_weights)
     {
         return error.OperatingPointMismatch;
     }
@@ -1311,7 +1325,7 @@ pub fn validateG6RunPolicy(
         defer lock.deinit();
 
         try verifyG6OperatingPointMatchesLock(lock.spec.op, cfg);
-        if (!std.mem.eql(u8, lock.spec.expected_run_id, cfg.run_id)) {
+        if (!phase5_lock.matchesExpectedRunId(lock.spec.expected_run_id, cfg.run_id)) {
             return error.RunIdMismatch;
         }
         if (!std.mem.eql(u8, lock.spec.expected_ledger_path, cfg.ledger_out_path)) {
@@ -1369,7 +1383,7 @@ pub fn runG6RecGenCli(
             .combined_window_sha256 = bound.combined_window_sha256,
             .combined_prompt_sha256 = bound.combined_prompt_sha256,
             .combined_target_sha256 = bound.combined_target_sha256,
-            .run_id = lk.spec.expected_run_id,
+            .run_id = cfg.run_id,
         };
     }
 

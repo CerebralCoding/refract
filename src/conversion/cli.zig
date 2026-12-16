@@ -257,6 +257,17 @@ const CliOptions = struct {
     p5_confirm_max_docs_per_dom: usize = 2500,
     p5_confirm_max_dolma_lines: usize = 0,
     p5_release_lower_enc_weights: bool = false,
+    // P5-G7 Promotion Lock generator & confirmation metadata flags
+    p5_lock_out_path: ?[]const u8 = null,
+    p5_binary_path: ?[]const u8 = null,
+    p5_build_git_sha: []const u8 = "",
+    p5_build_flags: []const u8 = "",
+    p5_dev_criterion: []const u8 = "",
+    p5_source_manifest_path: ?[]const u8 = null,
+    tokenizer_json_path: ?[]const u8 = null,
+    p5_chat_template_path: ?[]const u8 = null,
+    p5_required_suites_csv: ?[]const u8 = null,
+    p5_measurement_mode: []const u8 = "direct_monotonic",
 };
 
 const CliPhase5Mode = enum {
@@ -267,6 +278,7 @@ const CliPhase5Mode = enum {
     g3_needles,
     g6_recgen,
     build_confirm_corpus,
+    generate_promotion_lock,
     g7_capability,
 
     fn parse(s: []const u8) ?CliPhase5Mode {
@@ -281,6 +293,7 @@ const CliPhase5Mode = enum {
         if (std.mem.eql(u8, s, "g3_needles")) return .g3_needles;
         if (std.mem.eql(u8, s, "g6_recgen")) return .g6_recgen;
         if (std.mem.eql(u8, s, "build_confirm_corpus")) return .build_confirm_corpus;
+        if (std.mem.eql(u8, s, "generate_promotion_lock")) return .generate_promotion_lock;
         if (std.mem.eql(u8, s, "g7_capability")) return .g7_capability;
         return null;
     }
@@ -1080,6 +1093,46 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.p5_confirm_max_dolma_lines = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--p5-release-lower-enc-weights")) {
             opts.p5_release_lower_enc_weights = true;
+        } else if (std.mem.eql(u8, arg, "--p5-lock-out")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_lock_out_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-binary-path")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_binary_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-build-git-sha")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_build_git_sha = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-build-flags")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_build_flags = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-dev-criterion")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_dev_criterion = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-source-manifest")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_source_manifest_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--tokenizer-json")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.tokenizer_json_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-chat-template")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_chat_template_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-required-suites")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_required_suites_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-measurement-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_measurement_mode = args[i];
         } else {
             return error.InvalidArguments;
         }
@@ -1650,12 +1703,22 @@ pub fn main(init: std.process.Init) !void {
             \\  --threads <K>                  CPU worker threads (default: auto up to 16)
             \\  --seed <S>                     Deterministic RNG seed (default: 42)
             \\  --prompt <text>                Primary evaluation prompt (default: "The history of science is")
-            \\  --phase5-mode <g1_oracle|build_chat_sanity|chat_sanity_eval|g3_needles|g6_recgen|build_confirm_corpus|g7_capability>  Phase V evaluation harness modes
+            \\  --phase5-mode <g1_oracle|build_chat_sanity|chat_sanity_eval|g3_needles|g6_recgen|build_confirm_corpus|generate_promotion_lock|g7_capability>  Phase V evaluation harness modes
             \\  --p5-confirm-out-dir <dir>     P5-G7 fresh sealed confirmation store output dir (default: zig-out/phase5-confirm)
             \\  --p5-confirm-fresh-acq-dir <d> P5-G7 fresh acquisition dir (e.g. zig-out/hf-cache/refract-phase5/acquisition)
             \\  --p5-confirm-acquire-fresh     P5-G7 verify HF revisions & fetch fresh high-offset pages into fresh-acq-dir
             \\  --p5-confirm-inventory-only    P5-G7 read-only local unused acquisition inventory without writing store
             \\  --p5-promotion-lock <path>     Sealed phase5_promotion_lock.json required for confirmation runs
+            \\  --p5-lock-out <path>           Output path for --phase5-mode generate_promotion_lock
+            \\  --p5-binary-path <path>        Frozen executable path hashed into/verified against promotion lock
+            \\  --p5-build-git-sha <sha>       Git commit SHA bound in promotion lock
+            \\  --p5-build-flags <flags>       Build flags string bound in promotion lock
+            \\  --p5-dev-criterion <text>      Predeclared dev selection criterion bound in promotion lock
+            \\  --p5-source-manifest <path>    Frozen sources.json path hashed into/verified against promotion lock
+            \\  --tokenizer-json <path>        Optional explicit tokenizer.json path for lock/confirmation verification
+            \\  --p5-chat-template <path>      Optional explicit chat_template.jinja path for lock/confirmation verification
+            \\  --p5-required-suites <csv>     Optional CSV of confirmation suite names to bind in promotion lock (default: all)
+            \\  --p5-measurement-mode <mode>   Measurement mode tag bound in promotion lock (default: direct_monotonic)
             \\  --p5-needle-trials <N>         P5-G3.3 needle trials per context (20-40 dev; >=100 confirmation)
             \\  --p5-needle-prompt-len <T>     P5-G3.3 target needle prompt length in tokens (default: 2048)
             \\  --p5-repr-ablation <single_op|all_controlled|exact_kv|int8_cached|summary_only>  P5-G3.3 controlled representation ablation
@@ -1895,7 +1958,7 @@ pub fn main(init: std.process.Init) !void {
                     .load_drafter = false,
                     .p5_prefill_mode = opts.p5_prefill_mode,
                     .p5_group_q = opts.p5_group_q,
-                    .p5_swa_w = opts.p5_swa_w,
+                    .p5_swa_w = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else null),
                     .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
                     .p5_router_mode = opts.p5_router_mode,
                     .p5_cache_policy = opts.p5_cache_policy,
@@ -1950,7 +2013,7 @@ pub fn main(init: std.process.Init) !void {
                     .load_drafter = false,
                     .p5_prefill_mode = opts.p5_prefill_mode,
                     .p5_group_q = opts.p5_group_q,
-                    .p5_swa_w = opts.p5_swa_w,
+                    .p5_swa_w = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else null),
                     .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
                     .p5_router_mode = opts.p5_router_mode,
                     .p5_cache_policy = opts.p5_cache_policy,
@@ -1978,6 +2041,62 @@ pub fn main(init: std.process.Init) !void {
                     .max_lines_per_dolma_gz = opts.p5_confirm_max_dolma_lines,
                     .prior_docs_jsonl_path = opts.phase5_prior_p4_docs_path,
                     .inventory_only = opts.p5_confirm_inventory_only,
+                }, out);
+            },
+            .generate_promotion_lock => {
+                const eff_swa: u32 = opts.p5_swa_w orelse opts.swa_window;
+                const eff_miss = conversion.phase5_lock.resolveEffectiveMissPolicyName(
+                    opts.p5_prefill_mode,
+                    opts.p5_router_mode,
+                    opts.p5_cache_policy,
+                    opts.p5_miss_policy,
+                );
+                _ = try conversion.phase5_confirm_builder.runGeneratePromotionLockCli(gpa, io, .{
+                    .hf_dir = opts.hf_dir,
+                    .confirm_manifest_path = opts.phase4_manifest_path,
+                    .sources_manifest_path = opts.p5_source_manifest_path,
+                    .out_lock_path = opts.p5_lock_out_path,
+                    .required_suites_csv = opts.p5_required_suites_csv,
+                    .binary_path = opts.p5_binary_path,
+                    .build_git_sha = opts.p5_build_git_sha,
+                    .build_flags = opts.p5_build_flags,
+                    .native_rfrt_path = opts.native_hint8_rfrt_path,
+                    .candidate_rfrt_path = opts.phase2_rfrt_path,
+                    .tokenizer_json_path = opts.tokenizer_json_path,
+                    .chat_template_path = opts.p5_chat_template_path,
+                    .dev_selection_criterion = opts.p5_dev_criterion,
+                    .op = .{
+                        .prefill_mode = @tagName(opts.p5_prefill_mode),
+                        .decode_mode = "rec_gen",
+                        .swa_window = eff_swa,
+                        .block_size = 16,
+                        .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+                        .adaptive_policy = "fixed",
+                        .router_mode = @tagName(opts.phase3_router_mode),
+                        .router_refresh_interval = opts.phase3_router_refresh,
+                        .router_inv_temp_milli = @intFromFloat(@round(@as(f64, opts.phase3_router_inv_temp) * 1000.0)),
+                        .router_min_layer_frac_milli = @intFromFloat(@round(@as(f64, opts.phase3_router_min_layer_frac) * 1000.0)),
+                        .bg_mode = @tagName(opts.phase2_one_softmax_bg),
+                        .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                        .bg_log_w_bias_milli = @intFromFloat(@round(@as(f64, opts.phase3_bg_log_w_bias) * 1000.0)),
+                        .recall_repr_mode = @tagName(opts.phase4_recall_repr),
+                        .recall_halo_blocks = opts.phase4_halo_blocks,
+                        .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+                        .native_kv_precision = if (opts.phase4_native_kv_i8) "i8" else "f32",
+                        .weight_quantization = "hint8_pc",
+                        .use_fused_hint8_decode = opts.phase3_fused_hint8,
+                        .recgen_cadence = 4,
+                        .seed = opts.seed,
+                        .measurement_mode = opts.p5_measurement_mode,
+                        .load_drafter = false,
+                        .p5_group_q = opts.p5_group_q,
+                        .p5_router_mode = @tagName(opts.p5_router_mode),
+                        .p5_cache_policy = @tagName(opts.p5_cache_policy),
+                        .p5_miss_policy = eff_miss,
+                        .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
+                    },
+                    .expected_run_id = opts.phase2_run_id,
+                    .expected_ledger_path = opts.ledger_out_path orelse conversion.phase5_capability.DEFAULT_PHASE5_LEDGER_PATH,
                 }, out);
             },
             .g7_capability => {
@@ -2008,7 +2127,7 @@ pub fn main(init: std.process.Init) !void {
                     .native_prefill_chunk = opts.phase4_native_prefill_chunk,
                     .p5_prefill_mode = opts.p5_prefill_mode,
                     .p5_group_q = opts.p5_group_q,
-                    .p5_swa_w = opts.p5_swa_w,
+                    .p5_swa_w = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else null),
                     .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
                     .p5_router_mode = opts.p5_router_mode,
                     .p5_cache_policy = opts.p5_cache_policy,
@@ -2019,11 +2138,12 @@ pub fn main(init: std.process.Init) !void {
                     .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
                     .p5_query_pool_len = opts.p5_query_pool_len,
                     .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                     .bootstrap_replicates = if (opts.phase5_bootstrap_resamples_explicit)
                         opts.phase5_bootstrap_resamples
                     else
                         conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
-                    .seed = if (opts.seed == 42) conversion.phase5_capability.DEFAULT_CAPABILITY_SEED else opts.seed,
+                    .seed = opts.seed,
                     .load_drafter = false,
                 }, out);
             },
@@ -2054,7 +2174,10 @@ pub fn main(init: std.process.Init) !void {
             .export_rfrt_path = opts.export_rfrt_path,
             .photon_rfrt_path = opts.phase2_rfrt_path,
             .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
-            .ledger_out_path = opts.ledger_out_path orelse "docs/experiments/wsp/phase4_ledger.jsonl",
+            .ledger_out_path = opts.ledger_out_path orelse if (opts.phase5_promotion_lock_path != null)
+                conversion.phase5_capability.DEFAULT_PHASE5_LEDGER_PATH
+            else
+                "docs/experiments/wsp/phase4_ledger.jsonl",
             .run_id = opts.phase2_run_id,
             .model_label = opts.phase3_model_label,
             .max_context_tokens = opts.phase2_max_context,
@@ -2080,10 +2203,18 @@ pub fn main(init: std.process.Init) !void {
             .per_domain_limit = opts.phase4_per_domain_limit,
             .allow_confirmation = opts.phase3_allow_confirmation,
             .expected_manifest_sha256 = opts.phase4_expected_manifest_sha,
+            .promotion_lock_path = opts.phase5_promotion_lock_path,
+            .build_git_sha = opts.p5_build_git_sha,
+            .build_flags = opts.p5_build_flags,
+            .binary_path = opts.p5_binary_path,
+            .dev_selection_criterion = opts.p5_dev_criterion,
+            .source_manifest_path = opts.p5_source_manifest_path,
+            .measurement_mode = opts.p5_measurement_mode,
+            .load_drafter = false,
             .seed = opts.seed,
             .p5_prefill_mode = opts.p5_prefill_mode,
             .p5_group_q = opts.p5_group_q,
-            .p5_swa_w_override = opts.p5_swa_w,
+            .p5_swa_w_override = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else null),
             .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
             .p5_router_mode = opts.p5_router_mode,
             .p5_cache_policy = opts.p5_cache_policy,
@@ -2095,6 +2226,9 @@ pub fn main(init: std.process.Init) !void {
             .p5_query_pool_len = opts.p5_query_pool_len,
             .p5_max_bg_nodes = opts.p5_max_bg_nodes,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
+            .include_assistant_eos = opts.phase5_include_assistant_eos,
+            .tokenizer_json_path = opts.tokenizer_json_path,
+            .chat_template_path = opts.p5_chat_template_path,
         }, out);
         return;
     }

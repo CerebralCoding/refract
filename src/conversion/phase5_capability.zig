@@ -1978,6 +1978,7 @@ pub const G7CapabilityCliConfig = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    release_lower_enc_weights: bool = false,
     bootstrap_replicates: usize = phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
     seed: u64 = DEFAULT_CAPABILITY_SEED,
     thresholds: CapabilityGateThresholds = .{},
@@ -2008,24 +2009,42 @@ pub fn validateG7CapabilityPolicy(
 
         const op = lock.spec.op;
         if (op.load_drafter) return error.DrafterMustBeDisabled;
-        if (op.recall_k != cfg.recall_k or
-            !std.mem.eql(u8, op.router_mode, @tagName(cfg.router_mode)) or
-            op.router_refresh_interval != cfg.router_refresh_interval or
-            op.router_inv_temp_milli != roundMilli(cfg.router_inv_temp) or
-            op.router_min_layer_frac_milli != roundMilli(cfg.router_min_layer_frac) or
-            !std.mem.eql(u8, op.bg_mode, @tagName(cfg.bg_mode)) or
-            op.bg_adaptive_top_m != cfg.bg_adaptive_top_m or
-            op.bg_log_w_bias_milli != roundMilli(cfg.bg_log_w_bias) or
-            !std.mem.eql(u8, op.recall_repr_mode, @tagName(cfg.recall_repr_mode)) or
-            op.recall_halo_blocks != cfg.recall_halo_blocks or
-            op.recall_kv_cache_cap_mib != cfg.recall_kv_cache_cap_mib or
-            !std.mem.eql(u8, op.native_kv_precision, @tagName(cfg.native_kv_precision)) or
-            op.use_fused_hint8_decode != cfg.use_fused_hint8_decode or
-            op.seed != cfg.seed)
-        {
-            return error.OperatingPointMismatch;
+        if (cfg.native_hint8_rfrt_path != null and cfg.photon_rfrt_path == null) {
+            if (op.seed != cfg.seed) return error.OperatingPointMismatch;
+        } else {
+            const eff_swa: u32 = cfg.p5_swa_w orelse 128;
+            const eff_miss = phase5_lock.resolveEffectiveMissPolicyName(
+                cfg.p5_prefill_mode,
+                cfg.p5_router_mode,
+                cfg.p5_cache_policy,
+                cfg.p5_miss_policy,
+            );
+            if (!std.mem.eql(u8, op.prefill_mode, @tagName(cfg.p5_prefill_mode)) or
+                op.swa_window != eff_swa or
+                op.recall_k != cfg.recall_k or
+                !std.mem.eql(u8, op.router_mode, @tagName(cfg.router_mode)) or
+                op.router_refresh_interval != cfg.router_refresh_interval or
+                op.router_inv_temp_milli != roundMilli(cfg.router_inv_temp) or
+                op.router_min_layer_frac_milli != roundMilli(cfg.router_min_layer_frac) or
+                !std.mem.eql(u8, op.bg_mode, @tagName(cfg.bg_mode)) or
+                op.bg_adaptive_top_m != cfg.bg_adaptive_top_m or
+                op.bg_log_w_bias_milli != roundMilli(cfg.bg_log_w_bias) or
+                !std.mem.eql(u8, op.recall_repr_mode, @tagName(cfg.recall_repr_mode)) or
+                op.recall_halo_blocks != cfg.recall_halo_blocks or
+                op.recall_kv_cache_cap_mib != cfg.recall_kv_cache_cap_mib or
+                !std.mem.eql(u8, op.native_kv_precision, @tagName(cfg.native_kv_precision)) or
+                op.use_fused_hint8_decode != cfg.use_fused_hint8_decode or
+                op.seed != cfg.seed or
+                op.p5_group_q != cfg.p5_group_q or
+                !std.mem.eql(u8, op.p5_router_mode, @tagName(cfg.p5_router_mode)) or
+                !std.mem.eql(u8, op.p5_cache_policy, @tagName(cfg.p5_cache_policy)) or
+                !std.mem.eql(u8, op.p5_miss_policy, eff_miss) or
+                op.release_lower_enc_weights != cfg.release_lower_enc_weights)
+            {
+                return error.OperatingPointMismatch;
+            }
         }
-        if (!std.mem.eql(u8, lock.spec.expected_run_id, cfg.run_id)) return error.RunIdMismatch;
+        if (!phase5_lock.matchesExpectedRunId(lock.spec.expected_run_id, cfg.run_id)) return error.RunIdMismatch;
         if (!std.mem.eql(u8, lock.spec.expected_ledger_path, cfg.ledger_out_path)) return error.LedgerPathMismatch;
         if (try phase5_lock.ledgerContainsRunId(allocator, io, cfg.ledger_out_path, cfg.run_id)) {
             return error.DuplicateLedgerRunId;
@@ -2276,7 +2295,11 @@ fn runCandidateCapabilityMetal(
         const t_p0 = nowNs();
         try sess.prefill(pt);
         const pref_ms = elapsedMs(t_p0);
-        _ = sess.releaseLowerEncoders();
+        if (i + 1 == tasks.len and (cfg.release_lower_enc_weights or tasks.len == 1)) {
+            _ = sess.releaseLowerEncodersAndWeights(&gpu_w);
+        } else {
+            _ = sess.releaseLowerEncoders();
+        }
 
         const low_before = sess.gpu_stats.lower_encoder_decode_dispatches;
         const t_d0 = nowNs();

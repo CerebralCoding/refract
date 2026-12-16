@@ -2782,6 +2782,7 @@ pub fn generatePromotionLockFile(
     cfg: PromotionLockBuildConfig,
 ) !GeneratedPromotionLock {
     if (cfg.op.load_drafter) return error.DrafterMustBeDisabled;
+    try phase5_lock.validatePhase5LedgerPath(cfg.expected_ledger_path);
 
     const native_id: phase5_lock.RfrtIdentity = if (cfg.native_rfrt_identity) |nid|
         nid
@@ -3085,4 +3086,149 @@ pub fn runBuildConfirmCorpusCli(
         );
     }
     try out.flush();
+}
+
+pub const GeneratePromotionLockCliConfig = struct {
+    hf_dir: []const u8 = "zig-out/hf-cache/Qwen3.8-27B",
+    confirm_manifest_path: ?[]const u8 = null,
+    sources_manifest_path: ?[]const u8 = null,
+    out_lock_path: ?[]const u8 = null,
+    required_suites_csv: ?[]const u8 = null,
+    binary_path: ?[]const u8 = null,
+    build_git_sha: []const u8 = "",
+    build_flags: []const u8 = "",
+    native_rfrt_path: ?[]const u8 = null,
+    candidate_rfrt_path: ?[]const u8 = null,
+    tokenizer_json_path: ?[]const u8 = null,
+    chat_template_path: ?[]const u8 = null,
+    dev_selection_criterion: []const u8 = "",
+    op: phase5_lock.OperatingPointLock,
+    expected_run_id: []const u8,
+    expected_ledger_path: []const u8,
+};
+
+fn resolveLockTokenizerAssets(
+    allocator: std.mem.Allocator,
+    io: Io,
+    hf_dir: []const u8,
+    tokenizer_json_path: ?[]const u8,
+    chat_template_path: ?[]const u8,
+) !phase5_corpus.ChatAssetHashes {
+    if (tokenizer_json_path == null and chat_template_path == null) {
+        return phase5_corpus.hashQwen38TokenizerAssets(allocator, io, hf_dir);
+    }
+    const tok_path = if (tokenizer_json_path) |p|
+        try allocator.dupe(u8, p)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{hf_dir});
+    defer allocator.free(tok_path);
+
+    const tmpl_path = if (chat_template_path) |p|
+        try allocator.dupe(u8, p)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{hf_dir});
+    defer allocator.free(tmpl_path);
+
+    const primary_cfg = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{hf_dir});
+    defer allocator.free(primary_cfg);
+    const cfg_sha = phase3_eval.hashFileHex(allocator, io, primary_cfg) catch blk: {
+        if (std.fs.path.dirname(tok_path)) |dir| {
+            const alt_cfg = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{dir});
+            defer allocator.free(alt_cfg);
+            break :blk try phase3_eval.hashFileHex(allocator, io, alt_cfg);
+        }
+        return error.FileNotFound;
+    };
+
+    return .{
+        .tokenizer_sha256 = try phase3_eval.hashFileHex(allocator, io, tok_path),
+        .tokenizer_config_sha256 = cfg_sha,
+        .chat_template_sha256 = try phase3_eval.hashFileHex(allocator, io, tmpl_path),
+    };
+}
+
+/// CLI entrypoint for `--phase5-mode generate_promotion_lock`.
+/// Strictly emits canonical `phase5_promotion_lock.json` and NEVER executes confirmation eval.
+pub fn runGeneratePromotionLockCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cfg: GeneratePromotionLockCliConfig,
+    out: *Io.Writer,
+) !GeneratedPromotionLock {
+    const confirm_man = cfg.confirm_manifest_path orelse return error.InvalidConfirmManifest;
+    const sources_man = cfg.sources_manifest_path orelse return error.SourceManifestHashMismatch;
+    const lock_out = cfg.out_lock_path orelse return error.InvalidPromotionLock;
+    const bin_path = cfg.binary_path orelse return error.BuildIdentityMismatch;
+    const nat_path = cfg.native_rfrt_path orelse return error.NativeCheckpointFullShaMismatch;
+    const cand_path = cfg.candidate_rfrt_path orelse return error.CandidateCheckpointFullShaMismatch;
+
+    try phase5_lock.validatePhase5LedgerPath(cfg.expected_ledger_path);
+    const bin_sha = try phase3_eval.hashFileHex(allocator, io, bin_path);
+    const assets = try resolveLockTokenizerAssets(
+        allocator,
+        io,
+        cfg.hf_dir,
+        cfg.tokenizer_json_path,
+        cfg.chat_template_path,
+    );
+
+    var suites_list: std.ArrayList([]const u8) = .empty;
+    defer suites_list.deinit(allocator);
+    if (cfg.required_suites_csv) |csv| {
+        var it = std.mem.splitScalar(u8, csv, ',');
+        while (it.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+            if (trimmed.len > 0) try suites_list.append(allocator, trimmed);
+        }
+        if (suites_list.items.len == 0) return error.EmptySuiteBinding;
+    }
+
+    const gen = try generatePromotionLockFile(allocator, io, .{
+        .confirm_manifest_path = confirm_man,
+        .sources_manifest_path = sources_man,
+        .out_lock_path = lock_out,
+        .suite_names = suites_list.items,
+        .build_git_sha = cfg.build_git_sha,
+        .build_flags = cfg.build_flags,
+        .binary_sha256 = bin_sha,
+        .native_rfrt_path = nat_path,
+        .candidate_rfrt_path = cand_path,
+        .assets = assets,
+        .dev_selection_criterion = cfg.dev_selection_criterion,
+        .op = cfg.op,
+        .expected_run_id = cfg.expected_run_id,
+        .expected_ledger_path = cfg.expected_ledger_path,
+    });
+
+    try out.print(
+        "\n=== REFRACT Phase V Canonical Promotion Lock Generated ===\n  out_lock_path={s}\n  canonical_sha256={s}\n  binary_sha256={s}\n  confirm_manifest_sha256={s}\n  source_manifest_sha256={s}\n  tokens_bin_sha256={s}\n  role_masks_bin_sha256={s}\n  suites_bound={d}\n  expected_run_id={s}\n  expected_ledger_path={s}\n  op: prefill={s} Q={d} W={d} K={d} router={s}/{s} bg={s}(M={d}) repr={s} cache={s} miss={s} cap={d}MiB rel_low_enc={} seed={d}\n",
+        .{
+            lock_out,
+            gen.canonical_sha256,
+            bin_sha,
+            gen.confirm_manifest_sha256,
+            gen.source_manifest_sha256,
+            gen.tokens_bin_sha256,
+            gen.role_masks_bin_sha256,
+            gen.suite_count,
+            cfg.expected_run_id,
+            cfg.expected_ledger_path,
+            cfg.op.prefill_mode,
+            cfg.op.p5_group_q,
+            cfg.op.swa_window,
+            cfg.op.recall_k,
+            cfg.op.router_mode,
+            cfg.op.p5_router_mode,
+            cfg.op.bg_mode,
+            cfg.op.bg_adaptive_top_m,
+            cfg.op.recall_repr_mode,
+            cfg.op.p5_cache_policy,
+            cfg.op.p5_miss_policy,
+            cfg.op.recall_kv_cache_cap_mib,
+            cfg.op.release_lower_enc_weights,
+            cfg.op.seed,
+        },
+    );
+    try out.flush();
+    return gen;
 }

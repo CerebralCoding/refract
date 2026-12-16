@@ -75,6 +75,11 @@ fn makeValidLockSpec(
             .seed = 2026_0501,
             .measurement_mode = "latch_isolated",
             .load_drafter = false,
+            .p5_group_q = 64,
+            .p5_router_mode = "legacy",
+            .p5_cache_policy = "stratified_coverage",
+            .p5_miss_policy = "demote_to_bg_summary",
+            .release_lower_enc_weights = true,
         },
         .expected_run_id = "p5_confirm_run_001",
         .expected_ledger_path = ledger_path,
@@ -640,8 +645,49 @@ test "AWSP-P5-G0-CORPUS-LOCK-2: Promotion lock canonical JSON, RFRT identity, at
         c.op.measurement_mode = "unisolated";
         try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
     }
+    {
+        var c = base_ctx;
+        c.op.p5_group_q = 32;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.p5_router_mode = "extrema";
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.p5_cache_policy = "recency_ring";
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.p5_miss_policy = "stateless_halo_fallback";
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.release_lower_enc_weights = false;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
 
-    // 5g. Run ID & ledger path mismatch
+    // 5g. Run ID (exact + suite-qualified prefix) & ledger path mismatch
+    {
+        var c = base_ctx;
+        c.run_id = "p5_confirm_run_001:g2_1k";
+        const q_ticket = try p5l.verifyConfirmationRuntime(allocator, io, &lock, &c);
+        try testing.expectEqualStrings("p5_confirm_run_001:g2_1k", q_ticket.run_id);
+    }
+    {
+        var c = base_ctx;
+        c.run_id = "p5_confirm_run_001:"; // empty suffix MUST be rejected!
+        try testing.expectError(error.RunIdMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.run_id = "p5_confirm_run_001_nocolon";
+        try testing.expectError(error.RunIdMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
     {
         var c = base_ctx;
         c.run_id = "p5_confirm_run_999";
@@ -651,6 +697,11 @@ test "AWSP-P5-G0-CORPUS-LOCK-2: Promotion lock canonical JSON, RFRT identity, at
         var c = base_ctx;
         c.ledger_path = "zig-out/wrong_ledger.jsonl";
         try testing.expectError(error.LedgerPathMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.ledger_path = "docs/experiments/wsp/phase4_ledger.jsonl";
+        try testing.expectError(error.Phase4LedgerProtected, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
     }
 
     // 5h. Fit/tuning/dev-selection access to confirmation partition unconditionally blocked!
@@ -664,15 +715,26 @@ test "AWSP-P5-G0-CORPUS-LOCK-2: Promotion lock canonical JSON, RFRT identity, at
     // 6. Atomic append-only ledger + duplicate run_id rejection (never overwrites prior lines!)
     const line1 = "{\"run_id\":\"p5_prior_run\",\"status\":\"PASS\"}";
     const line2 = "{\"run_id\":\"p5_confirm_run_001\",\"status\":\"PASS\"}";
+    const line3 = "{\"run_id\":\"p5_confirm_run_001:g2_1k\",\"status\":\"PASS\"}";
     try p5l.appendLedgerLineAtomic(allocator, io, ledger_path, line1, true);
     try p5l.appendLedgerLineAtomic(allocator, io, ledger_path, line2, true);
+    try p5l.appendLedgerLineAtomic(allocator, io, ledger_path, line3, true);
     // Duplicate run_id rejected both at ledger append AND at confirmation runtime verification!
     try testing.expectError(error.DuplicateLedgerRunId, p5l.appendLedgerLineAtomic(allocator, io, ledger_path, line2, true));
     try testing.expectError(error.DuplicateLedgerRunId, p5l.verifyConfirmationRuntime(allocator, io, &lock, &base_ctx));
+    {
+        var dup_q = base_ctx;
+        dup_q.run_id = "p5_confirm_run_001:g2_1k";
+        try testing.expectError(error.DuplicateLedgerRunId, p5l.verifyConfirmationRuntime(allocator, io, &lock, &dup_q));
+        // Distinct qualified suffix under the SAME master lock still succeeds!
+        var fresh_q = base_ctx;
+        fresh_q.run_id = "p5_confirm_run_001:g2_4k";
+        _ = try p5l.verifyConfirmationRuntime(allocator, io, &lock, &fresh_q);
+    }
 
     const ledger_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ledger_path, allocator, .unlimited);
     defer allocator.free(ledger_bytes);
-    const expected_ledger = try std.fmt.allocPrint(allocator, "{s}\n{s}\n", .{ line1, line2 });
+    const expected_ledger = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n", .{ line1, line2, line3 });
     defer allocator.free(expected_ledger);
     try testing.expectEqualStrings(expected_ledger, ledger_bytes);
 }
@@ -1252,9 +1314,9 @@ test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema 
         .role_masks_bin_sha256 = rbin_sha,
         .required_suites = &.{bound_suite},
         .op = .{
-            .prefill_mode = "wy_default",
+            .prefill_mode = "causal_group_frontier",
             .decode_mode = "rec_gen",
-            .swa_window = 128,
+            .swa_window = 512,
             .block_size = 16,
             .recall_k = 16,
             .adaptive_policy = "fixed",
@@ -1275,6 +1337,11 @@ test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema 
             .seed = 2026_0501,
             .measurement_mode = "direct_monotonic",
             .load_drafter = false,
+            .p5_group_q = 64,
+            .p5_router_mode = "legacy",
+            .p5_cache_policy = "stratified_coverage",
+            .p5_miss_policy = "demote_to_bg_summary",
+            .release_lower_enc_weights = true,
         },
         .expected_run_id = "p5_pipe_confirm_001",
         .expected_ledger_path = ledger_path,
@@ -1289,7 +1356,7 @@ test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema 
         .native_hint8_rfrt_path = nat_path,
         .photon_rfrt_path = cand_path,
         .ledger_out_path = ledger_path,
-        .run_id = "p5_pipe_confirm_001",
+        .run_id = "p5_pipe_confirm_001:g2_1k",
         .recall_k = 16,
         .bg_mode = .hier_adaptive,
         .router_mode = .mean_key_q,
@@ -1312,6 +1379,13 @@ test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema 
         .measurement_mode = "direct_monotonic",
         .load_drafter = false,
         .seed = 2026_0501,
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w_override = 512,
+        .p5_router_mode = .legacy,
+        .p5_cache_policy = .stratified_coverage,
+        .p5_miss_policy = .demote_to_bg_summary,
+        .release_lower_enc_weights = true,
     };
 
     // 1. Positive pipeline verification with REAL non-ordinary chat role masks!
@@ -1356,5 +1430,93 @@ test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema 
         try testing.expectError(error.RoleMasksBufferHashMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, base_cfg));
         // Restore original role_masks.bin
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rbin_path, .data = std.mem.sliceAsBytes(&roles) });
+    }
+    // 2f. OP-P5-Bal parameter tampering MUST fail closed with OperatingPointMismatch!
+    {
+        var c = base_cfg;
+        c.p5_swa_w_override = 128;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.p5_group_q = 32;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.p5_cache_policy = .recency_ring;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.p5_miss_policy = .stateless_halo_fallback;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.ledger_out_path = "docs/experiments/wsp/phase4_ledger.jsonl";
+        try testing.expectError(error.Phase4LedgerProtected, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    // 2g. Native-only f32 and i8 controls pass locked confirmation without photon_rfrt_path,
+    //     while tampered native RFRT still fails closed!
+    {
+        var c_nat = base_cfg;
+        c_nat.photon_rfrt_path = null;
+        c_nat.native_kv_precision = .i8;
+        c_nat.run_id = "p5_pipe_confirm_001:g2_1k_nat_i8";
+        var v_nat = try p4p.verifyAndLoadG2EvalSuite(allocator, io, c_nat);
+        defer v_nat.deinit();
+        try testing.expect(v_nat.lock_verified);
+        try testing.expectEqualStrings(&bin_sha, &v_nat.binary_sha256.?);
+
+        c_nat.native_hint8_rfrt_path = cand_path;
+        try testing.expectError(error.NativeCheckpointFullShaMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c_nat));
+    }
+    // 3. Dual-masked evalMultiWindow role-mask scoring: strictly excludes .separator/.padding
+    //    and reports separate chat_assistant_only_nll vs chat_full_transcript_nll!
+    {
+        // Window 0: non-chat (ordinary_content + 2 poisoned sep/pad tokens)
+        const non_chat_roles = [_]u8{
+            p3e.ROLE_ORDINARY_CONTENT, p3e.ROLE_ORDINARY_CONTENT, p3e.ROLE_ORDINARY_CONTENT, p3e.ROLE_ORDINARY_CONTENT,
+            p3e.ROLE_ORDINARY_CONTENT, p3e.ROLE_ORDINARY_CONTENT, p3e.ROLE_SEPARATOR,        p3e.ROLE_PADDING,
+        };
+        const non_chat_nlls = [_]f64{ 2.0, 2.0, 1_000_000.0, 1_000_000.0 };
+        const w0 = try p3e.scoreWindowStepNllsWithRoleMask(&non_chat_nlls, &non_chat_roles, 4, false);
+        try testing.expect(!w0.is_chat_window);
+        try testing.expectEqual(@as(usize, 2), w0.scored_tokens);
+        try testing.expectEqual(@as(usize, 2), w0.excluded_sep_pad_tokens);
+        try testing.expectEqual(@as(usize, 0), w0.asst_tokens);
+        try testing.expectApproxEqAbs(@as(f64, 2.0), w0.mean_nll, 1e-12);
+
+        // Window 1: packed chat window (`roles` above: prompt=8, cont=8 -> 5 assistant_content,
+        // 1 assistant_eos, 1 template_control, 1 separator!)
+        const chat_role_bytes = std.mem.sliceAsBytes(&roles);
+        const chat_nlls = [_]f64{ 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 5.0, 1_000_000.0 };
+        const w1 = try p3e.scoreWindowStepNllsWithRoleMask(&chat_nlls, chat_role_bytes, 8, false);
+        try testing.expect(w1.is_chat_window);
+        try testing.expectEqual(@as(usize, 7), w1.scored_tokens);
+        try testing.expectEqual(@as(usize, 1), w1.excluded_sep_pad_tokens);
+        try testing.expectEqual(@as(usize, 5), w1.asst_tokens);
+        try testing.expectApproxEqAbs(@as(f64, 13.0 / 7.0), w1.mean_nll, 1e-12);
+
+        const agg = p3e.aggregateMaskedWindowScores(&.{ w0, w1 });
+        try testing.expectEqual(@as(usize, 9), agg.total_targets);
+        try testing.expectEqual(@as(usize, 3), agg.excluded_sep_pad_tokens);
+        try testing.expectApproxEqAbs(@as(f64, 17.0 / 9.0), agg.mean_nll, 1e-12);
+        try testing.expectEqual(@as(usize, 5), agg.chat_assistant_only_tokens);
+        try testing.expectApproxEqAbs(@as(f64, 1.0), agg.chat_assistant_only_nll, 1e-12);
+        try testing.expectApproxEqAbs(@exp(@as(f64, 1.0)), agg.chat_assistant_only_ppl, 1e-12);
+        try testing.expectEqual(@as(usize, 7), agg.chat_full_transcript_tokens);
+        try testing.expectApproxEqAbs(@as(f64, 13.0 / 7.0), agg.chat_full_transcript_nll, 1e-12);
+        try testing.expectApproxEqAbs(@exp(@as(f64, 13.0 / 7.0)), agg.chat_full_transcript_ppl, 1e-12);
+
+        // With include_assistant_eos = true, assistant_eos (nll=3.0) joins assistant mask: (5*1 + 3)/6 = 8/6
+        const w1_eos = try p3e.scoreWindowStepNllsWithRoleMask(&chat_nlls, chat_role_bytes, 8, true);
+        try testing.expectEqual(@as(usize, 6), w1_eos.asst_tokens);
+        try testing.expectApproxEqAbs(@as(f64, 8.0 / 6.0), w1_eos.asst_nll_sum / @as(f64, @floatFromInt(w1_eos.asst_tokens)), 1e-12);
+
+        // All-separator/padding continuation MUST fail closed!
+        const all_pad_roles = [_]u8{ p3e.ROLE_ORDINARY_CONTENT, p3e.ROLE_SEPARATOR, p3e.ROLE_PADDING };
+        try testing.expectError(error.EmptyScoredTargetMask, p3e.scoreWindowStepNllsWithRoleMask(&.{ 1.0, 2.0 }, &all_pad_roles, 1, false));
     }
 }

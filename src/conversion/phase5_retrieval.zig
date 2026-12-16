@@ -1472,7 +1472,19 @@ pub fn resolveCheckpointWindowAndBlock(
 
 fn verifyG3OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G3NeedleCliConfig) !void {
     if (op.load_drafter or cfg.load_drafter) return error.DrafterMustBeDisabled;
-    if (op.swa_window != cfg.swa_window or
+    if (cfg.native_hint8_rfrt_path != null and cfg.photon_rfrt_path == null) {
+        if (op.seed != cfg.seed) return error.OperatingPointMismatch;
+        return;
+    }
+    const eff_swa: u32 = cfg.p5_swa_w orelse cfg.swa_window;
+    const eff_miss = phase5_lock.resolveEffectiveMissPolicyName(
+        cfg.p5_prefill_mode,
+        cfg.p5_router_mode,
+        cfg.p5_cache_policy,
+        cfg.p5_miss_policy,
+    );
+    if (!std.mem.eql(u8, op.prefill_mode, @tagName(cfg.p5_prefill_mode)) or
+        op.swa_window != eff_swa or
         op.block_size != cfg.block_size or
         op.recall_k != cfg.recall_k or
         !std.mem.eql(u8, op.router_mode, @tagName(cfg.router_mode)) or
@@ -1487,7 +1499,12 @@ fn verifyG3OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G3
         op.recall_kv_cache_cap_mib != cfg.recall_kv_cache_cap_mib or
         !std.mem.eql(u8, op.native_kv_precision, @tagName(cfg.native_kv_precision)) or
         op.use_fused_hint8_decode != cfg.use_fused_hint8_decode or
-        op.seed != cfg.seed)
+        op.seed != cfg.seed or
+        op.p5_group_q != cfg.p5_group_q or
+        !std.mem.eql(u8, op.p5_router_mode, @tagName(cfg.p5_router_mode)) or
+        !std.mem.eql(u8, op.p5_cache_policy, @tagName(cfg.p5_cache_policy)) or
+        !std.mem.eql(u8, op.p5_miss_policy, eff_miss) or
+        op.release_lower_enc_weights != cfg.release_lower_enc_weights)
     {
         return error.OperatingPointMismatch;
     }
@@ -1524,7 +1541,7 @@ pub fn validateG3RunPolicy(
         defer lock.deinit();
 
         try verifyG3OperatingPointMatchesLock(lock.spec.op, cfg);
-        if (!std.mem.eql(u8, lock.spec.expected_run_id, cfg.run_id)) {
+        if (!phase5_lock.matchesExpectedRunId(lock.spec.expected_run_id, cfg.run_id)) {
             return error.RunIdMismatch;
         }
         if (!std.mem.eql(u8, lock.spec.expected_ledger_path, cfg.ledger_out_path)) {
@@ -1906,7 +1923,7 @@ pub fn runG3NeedlesCli(
                 .combined_window_sha256 = bound.combined_window_sha256,
                 .combined_prompt_sha256 = bound.combined_prompt_sha256,
                 .combined_target_sha256 = bound.combined_target_sha256,
-                .run_id = lock.spec.expected_run_id,
+                .run_id = cfg.run_id,
             };
             var suite = try phase5_corpus.loadPhase5EvalSuite(
                 allocator,

@@ -433,6 +433,144 @@ fn quantileSorted(sorted: []const f64, q: f64) f64 {
     return sorted[pos];
 }
 
+pub const ROLE_ORDINARY_CONTENT: u8 = 0;
+pub const ROLE_TEMPLATE_CONTROL: u8 = 1;
+pub const ROLE_SYSTEM_CONTENT: u8 = 2;
+pub const ROLE_USER_CONTENT: u8 = 3;
+pub const ROLE_ASSISTANT_THINKING: u8 = 4;
+pub const ROLE_ASSISTANT_CONTENT: u8 = 5;
+pub const ROLE_ASSISTANT_EOS: u8 = 6;
+pub const ROLE_SEPARATOR: u8 = 7;
+pub const ROLE_PADDING: u8 = 8;
+
+pub const RoleMaskedWindowScore = struct {
+    full_nll_sum: f64,
+    scored_tokens: usize,
+    mean_nll: f64,
+    asst_nll_sum: f64,
+    asst_tokens: usize,
+    excluded_sep_pad_tokens: usize,
+    is_chat_window: bool,
+};
+
+pub const RoleMaskedAggregateScore = struct {
+    total_targets: usize,
+    mean_nll: f64,
+    ppl: f64,
+    worst_window_ppl: f64,
+    chat_assistant_only_nll: f64,
+    chat_assistant_only_ppl: f64,
+    chat_assistant_only_tokens: usize,
+    chat_full_transcript_nll: f64,
+    chat_full_transcript_ppl: f64,
+    chat_full_transcript_tokens: usize,
+    excluded_sep_pad_tokens: usize,
+};
+
+/// Scores a single continuation window's per-step NLLs with optional Schema v3 role masks:
+/// - Never scores `.separator` (7) or `.padding` (8) tokens in primary NLL/PPL.
+/// - Separately accumulates `assistant_content` (5) (and optionally `assistant_eos` (6)) tokens
+///   and flags chat windows (any token in roles 1..6) for `chat_full_transcript_*` reporting.
+pub fn scoreWindowStepNllsWithRoleMask(
+    step_nlls: []const f64,
+    window_roles_opt: ?[]const u8,
+    prompt_len: usize,
+    include_assistant_eos: bool,
+) !RoleMaskedWindowScore {
+    if (step_nlls.len == 0) return error.EmptyScoredTargetMask;
+
+    var full_sum: f64 = 0.0;
+    var scored_cnt: usize = 0;
+    var asst_sum: f64 = 0.0;
+    var asst_cnt: usize = 0;
+    var excl_cnt: usize = 0;
+    var is_chat_win = false;
+
+    if (window_roles_opt) |roles| {
+        if (roles.len < prompt_len + step_nlls.len) return error.RoleMaskLengthMismatch;
+        for (roles[0 .. prompt_len + step_nlls.len]) |r| {
+            if (r >= ROLE_TEMPLATE_CONTROL and r <= ROLE_ASSISTANT_EOS) {
+                is_chat_win = true;
+                break;
+            }
+        }
+        for (step_nlls, 0..) |nll, step| {
+            if (!std.math.isFinite(nll)) return error.NonFiniteLogits;
+            const r = roles[prompt_len + step];
+            if (r == ROLE_SEPARATOR or r == ROLE_PADDING) {
+                excl_cnt += 1;
+                continue;
+            }
+            full_sum += nll;
+            scored_cnt += 1;
+            if (r == ROLE_ASSISTANT_CONTENT or (include_assistant_eos and r == ROLE_ASSISTANT_EOS)) {
+                asst_sum += nll;
+                asst_cnt += 1;
+            }
+        }
+        if (scored_cnt == 0) return error.EmptyScoredTargetMask;
+    } else {
+        for (step_nlls) |nll| {
+            if (!std.math.isFinite(nll)) return error.NonFiniteLogits;
+            full_sum += nll;
+        }
+        scored_cnt = step_nlls.len;
+    }
+
+    return .{
+        .full_nll_sum = full_sum,
+        .scored_tokens = scored_cnt,
+        .mean_nll = full_sum / @as(f64, @floatFromInt(scored_cnt)),
+        .asst_nll_sum = asst_sum,
+        .asst_tokens = asst_cnt,
+        .excluded_sep_pad_tokens = excl_cnt,
+        .is_chat_window = is_chat_win,
+    };
+}
+
+pub fn aggregateMaskedWindowScores(window_scores: []const RoleMaskedWindowScore) RoleMaskedAggregateScore {
+    var total_nll: f64 = 0.0;
+    var total_targets: usize = 0;
+    var worst_nll: f64 = -std.math.inf(f64);
+    var chat_asst_sum: f64 = 0.0;
+    var chat_asst_toks: usize = 0;
+    var chat_full_sum: f64 = 0.0;
+    var chat_full_toks: usize = 0;
+    var excl_sep_pad: usize = 0;
+
+    for (window_scores) |ws| {
+        total_nll += ws.full_nll_sum;
+        total_targets += ws.scored_tokens;
+        if (ws.mean_nll > worst_nll) worst_nll = ws.mean_nll;
+        excl_sep_pad += ws.excluded_sep_pad_tokens;
+        if (ws.asst_tokens > 0) {
+            chat_asst_sum += ws.asst_nll_sum;
+            chat_asst_toks += ws.asst_tokens;
+        }
+        if (ws.is_chat_window) {
+            chat_full_sum += ws.full_nll_sum;
+            chat_full_toks += ws.scored_tokens;
+        }
+    }
+
+    const mean_nll = if (total_targets > 0) total_nll / @as(f64, @floatFromInt(total_targets)) else 0.0;
+    const chat_asst_nll = if (chat_asst_toks > 0) chat_asst_sum / @as(f64, @floatFromInt(chat_asst_toks)) else 0.0;
+    const chat_full_nll = if (chat_full_toks > 0) chat_full_sum / @as(f64, @floatFromInt(chat_full_toks)) else 0.0;
+    return .{
+        .total_targets = total_targets,
+        .mean_nll = mean_nll,
+        .ppl = if (total_targets > 0) @exp(mean_nll) else 0.0,
+        .worst_window_ppl = if (window_scores.len > 0) @exp(worst_nll) else 0.0,
+        .chat_assistant_only_nll = chat_asst_nll,
+        .chat_assistant_only_ppl = if (chat_asst_toks > 0) @exp(chat_asst_nll) else 0.0,
+        .chat_assistant_only_tokens = chat_asst_toks,
+        .chat_full_transcript_nll = chat_full_nll,
+        .chat_full_transcript_ppl = if (chat_full_toks > 0) @exp(chat_full_nll) else 0.0,
+        .chat_full_transcript_tokens = chat_full_toks,
+        .excluded_sep_pad_tokens = excl_sep_pad,
+    };
+}
+
 pub const MultiWindowEvalResult = struct {
     allocator: std.mem.Allocator,
     model_label: []const u8,
@@ -445,6 +583,13 @@ pub const MultiWindowEvalResult = struct {
     ppl: f64,
     worst_window_ppl: f64,
     per_window_nll: []f64,
+    chat_assistant_only_nll: f64 = 0.0,
+    chat_assistant_only_ppl: f64 = 0.0,
+    chat_assistant_only_tokens: usize = 0,
+    chat_full_transcript_nll: f64 = 0.0,
+    chat_full_transcript_ppl: f64 = 0.0,
+    chat_full_transcript_tokens: usize = 0,
+    excluded_sep_pad_tokens: usize = 0,
     prefill_ms_median: f64,
     decode_tok_s: f64,
     ordinary_p50_ms: f64,
@@ -497,6 +642,36 @@ pub fn evalMultiWindowNativeWithOpts(
     kv_precision: metal.KvPrecision,
     max_prefill_chunk_override: usize,
 ) !MultiWindowEvalResult {
+    return evalMultiWindowNativeWithRoleMasks(
+        allocator,
+        io,
+        device,
+        photon_kernels,
+        rfrt_path,
+        win_set,
+        prompt_len,
+        cont_len,
+        kv_precision,
+        max_prefill_chunk_override,
+        null,
+        false,
+    );
+}
+
+pub fn evalMultiWindowNativeWithRoleMasks(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    rfrt_path: []const u8,
+    win_set: *const DocumentWindowSet,
+    prompt_len: usize,
+    cont_len: usize,
+    kv_precision: metal.KvPrecision,
+    max_prefill_chunk_override: usize,
+    role_masks: ?[]const []const u8,
+    include_assistant_eos: bool,
+) !MultiWindowEvalResult {
     var q38_kernels = try qwen38.Qwen38KernelLib.init(device);
     defer q38_kernels.deinit();
     var int8_kernels = try Int8KernelLib.init(device);
@@ -511,7 +686,21 @@ pub fn evalMultiWindowNativeWithOpts(
     });
     defer loaded.deinit();
 
-    return evalMultiWindowNativeLoadedWithOpts(allocator, device, photon_kernels, &q38_kernels, &int8_kernels, &loaded.weights, win_set, prompt_len, cont_len, kv_precision, max_prefill_chunk_override);
+    return evalMultiWindowNativeLoadedWithRoleMasks(
+        allocator,
+        device,
+        photon_kernels,
+        &q38_kernels,
+        &int8_kernels,
+        &loaded.weights,
+        win_set,
+        prompt_len,
+        cont_len,
+        kv_precision,
+        max_prefill_chunk_override,
+        role_masks,
+        include_assistant_eos,
+    );
 }
 
 pub fn evalMultiWindowNativeLoaded(
@@ -525,7 +714,7 @@ pub fn evalMultiWindowNativeLoaded(
     prompt_len: usize,
     cont_len: usize,
 ) !MultiWindowEvalResult {
-    return evalMultiWindowNativeLoadedWithOpts(allocator, device, photon_kernels, q38_kernels, int8_kernels, weights, win_set, prompt_len, cont_len, .f32, 0);
+    return evalMultiWindowNativeLoadedWithRoleMasks(allocator, device, photon_kernels, q38_kernels, int8_kernels, weights, win_set, prompt_len, cont_len, .f32, 0, null, false);
 }
 
 pub fn evalMultiWindowNativeLoadedWithOpts(
@@ -541,7 +730,30 @@ pub fn evalMultiWindowNativeLoadedWithOpts(
     kv_precision: metal.KvPrecision,
     max_prefill_chunk_override: usize,
 ) !MultiWindowEvalResult {
+    return evalMultiWindowNativeLoadedWithRoleMasks(allocator, device, photon_kernels, q38_kernels, int8_kernels, weights, win_set, prompt_len, cont_len, kv_precision, max_prefill_chunk_override, null, false);
+}
+
+pub fn evalMultiWindowNativeLoadedWithRoleMasks(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    q38_kernels: *const qwen38.Qwen38KernelLib,
+    int8_kernels: *const Int8KernelLib,
+    weights: *const qwen38.Qwen38MetalWeights,
+    win_set: *const DocumentWindowSet,
+    prompt_len: usize,
+    cont_len: usize,
+    kv_precision: metal.KvPrecision,
+    max_prefill_chunk_override: usize,
+    role_masks: ?[]const []const u8,
+    include_assistant_eos: bool,
+) !MultiWindowEvalResult {
     const t0 = nowNs();
+    const nw = win_set.windows.len;
+    if (role_masks) |rm| {
+        if (rm.len != nw) return error.RoleMaskLengthMismatch;
+    }
+
     const max_seq = prompt_len + cont_len + 64;
     const pref_chunk: usize = if (max_prefill_chunk_override > 0)
         max_prefill_chunk_override
@@ -558,9 +770,12 @@ pub fn evalMultiWindowNativeLoadedWithOpts(
     });
     defer sess.deinit();
 
-    const nw = win_set.windows.len;
     const per_win = try allocator.alloc(f64, nw);
     errdefer allocator.free(per_win);
+    const win_scores = try allocator.alloc(RoleMaskedWindowScore, nw);
+    defer allocator.free(win_scores);
+    const step_nlls = try allocator.alloc(f64, cont_len);
+    defer allocator.free(step_nlls);
     const pref_ms = try allocator.alloc(f64, nw);
     defer allocator.free(pref_ms);
 
@@ -570,11 +785,8 @@ pub fn evalMultiWindowNativeLoadedWithOpts(
     defer bnd_lat.deinit(allocator);
 
     var tgt_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var total_nll: f64 = 0.0;
-    var total_targets: usize = 0;
     var total_dec_ns: i128 = 0;
     var total_dec_steps: usize = 0;
-    var worst_nll: f64 = -std.math.inf(f64);
 
     for (win_set.windows, 0..) |w, wi| {
         const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
@@ -589,11 +801,10 @@ pub fn evalMultiWindowNativeLoadedWithOpts(
         var lg = try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
 
-        var w_nll: f64 = 0.0;
         for (0..cont_len) |step| {
             const nll = nllFromLogitsF64(lg, cont[step]);
             if (!std.math.isFinite(nll)) return error.NonFiniteLogits;
-            w_nll += nll;
+            step_nlls[step] = nll;
             if (step + 1 < cont_len) {
                 const ts = nowNs();
                 lg = try sess.decodeStep(cont[step]);
@@ -608,10 +819,14 @@ pub fn evalMultiWindowNativeLoadedWithOpts(
                 }
             }
         }
-        per_win[wi] = w_nll / @as(f64, @floatFromInt(cont_len));
-        if (per_win[wi] > worst_nll) worst_nll = per_win[wi];
-        total_nll += w_nll;
-        total_targets += cont_len;
+        const ws = try scoreWindowStepNllsWithRoleMask(
+            step_nlls,
+            if (role_masks) |rm| rm[wi] else null,
+            prompt_len,
+            include_assistant_eos,
+        );
+        win_scores[wi] = ws;
+        per_win[wi] = ws.mean_nll;
     }
 
     var dig: [32]u8 = undefined;
@@ -627,7 +842,7 @@ pub fn evalMultiWindowNativeLoadedWithOpts(
     std.mem.sort(f64, ord_lat.items, {}, std.sort.asc(f64));
     std.mem.sort(f64, bnd_lat.items, {}, std.sort.asc(f64));
 
-    const mean_nll = total_nll / @as(f64, @floatFromInt(@max(total_targets, 1)));
+    const agg = aggregateMaskedWindowScores(win_scores);
     const dec_ms = @as(f64, @floatFromInt(total_dec_ns)) / 1_000_000.0;
 
     return .{
@@ -636,12 +851,19 @@ pub fn evalMultiWindowNativeLoadedWithOpts(
         .n_windows = nw,
         .prompt_len = prompt_len,
         .cont_len = cont_len,
-        .total_targets = total_targets,
+        .total_targets = agg.total_targets,
         .target_hash = hex,
-        .mean_nll = mean_nll,
-        .ppl = @exp(mean_nll),
-        .worst_window_ppl = @exp(worst_nll),
+        .mean_nll = agg.mean_nll,
+        .ppl = agg.ppl,
+        .worst_window_ppl = agg.worst_window_ppl,
         .per_window_nll = per_win,
+        .chat_assistant_only_nll = agg.chat_assistant_only_nll,
+        .chat_assistant_only_ppl = agg.chat_assistant_only_ppl,
+        .chat_assistant_only_tokens = agg.chat_assistant_only_tokens,
+        .chat_full_transcript_nll = agg.chat_full_transcript_nll,
+        .chat_full_transcript_ppl = agg.chat_full_transcript_ppl,
+        .chat_full_transcript_tokens = agg.chat_full_transcript_tokens,
+        .excluded_sep_pad_tokens = agg.excluded_sep_pad_tokens,
         .prefill_ms_median = quantileSorted(pref_ms, 0.5),
         .decode_tok_s = if (dec_ms > 0.0) (@as(f64, @floatFromInt(total_dec_steps)) * 1000.0) / dec_ms else 0.0,
         .ordinary_p50_ms = quantileSorted(ord_lat.items, 0.5),
@@ -688,6 +910,11 @@ pub const PhotonEvalConfig = struct {
     p5_max_bg_nodes: u32 = 64,
     release_lower_enc_weights: bool = false,
     weights_mut: ?*metal.MetalPhotonWeights = null,
+    /// Optional per-window Schema v3 role-mask byte slices (`ChatTokenRole` enum values).
+    /// When set, excludes `.separator` (7) and `.padding` (8) from primary NLL/PPL and computes
+    /// dual-masked chat assistant-only vs full-transcript NLL/PPL separately.
+    role_masks: ?[]const []const u8 = null,
+    include_assistant_eos: bool = false,
 };
 
 pub fn evalMultiWindowPhoton(
@@ -740,8 +967,15 @@ pub fn evalMultiWindowPhoton(
     defer sess.deinit();
 
     const nw = win_set.windows.len;
+    if (eval_cfg.role_masks) |rm| {
+        if (rm.len != nw) return error.RoleMaskLengthMismatch;
+    }
     const per_win = try allocator.alloc(f64, nw);
     errdefer allocator.free(per_win);
+    const win_scores = try allocator.alloc(RoleMaskedWindowScore, nw);
+    defer allocator.free(win_scores);
+    const step_nlls = try allocator.alloc(f64, cont_len);
+    defer allocator.free(step_nlls);
     const pref_ms = try allocator.alloc(f64, nw);
     defer allocator.free(pref_ms);
 
@@ -751,11 +985,8 @@ pub fn evalMultiWindowPhoton(
     defer bnd_lat.deinit(allocator);
 
     var tgt_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var total_nll: f64 = 0.0;
-    var total_targets: usize = 0;
     var total_dec_ns: i128 = 0;
     var total_dec_steps: usize = 0;
-    var worst_nll: f64 = -std.math.inf(f64);
     var lower_disp: u64 = 0;
     var refresh_ev: u64 = 0;
     var mat_blks: u64 = 0;
@@ -791,12 +1022,11 @@ pub fn evalMultiWindowPhoton(
             }
         }
 
-        var w_nll: f64 = 0.0;
         for (0..cont_len) |step| {
             const lg = try sess.nextLogits();
             const nll = nllFromLogitsF64(lg, cont[step]);
             if (!std.math.isFinite(nll)) return error.NonFiniteLogits;
-            w_nll += nll;
+            step_nlls[step] = nll;
             if (step + 1 < cont_len) {
                 const ts = nowNs();
                 _ = try sess.stepForcedToken(cont[step]);
@@ -811,10 +1041,14 @@ pub fn evalMultiWindowPhoton(
                 }
             }
         }
-        per_win[wi] = w_nll / @as(f64, @floatFromInt(cont_len));
-        if (per_win[wi] > worst_nll) worst_nll = per_win[wi];
-        total_nll += w_nll;
-        total_targets += cont_len;
+        const ws = try scoreWindowStepNllsWithRoleMask(
+            step_nlls,
+            if (eval_cfg.role_masks) |rm| rm[wi] else null,
+            prompt_len,
+            eval_cfg.include_assistant_eos,
+        );
+        win_scores[wi] = ws;
+        per_win[wi] = ws.mean_nll;
         lower_disp += sess.gpu_stats.lower_encoder_decode_dispatches;
         refresh_ev += sess.routerRefreshEvents();
         mat_blks += sess.gpu_stats.recall_blocks_materialized;
@@ -841,7 +1075,7 @@ pub fn evalMultiWindowPhoton(
     std.mem.sort(f64, ord_lat.items, {}, std.sort.asc(f64));
     std.mem.sort(f64, bnd_lat.items, {}, std.sort.asc(f64));
 
-    const mean_nll = total_nll / @as(f64, @floatFromInt(@max(total_targets, 1)));
+    const agg = aggregateMaskedWindowScores(win_scores);
     const dec_ms = @as(f64, @floatFromInt(total_dec_ns)) / 1_000_000.0;
 
     return .{
@@ -850,12 +1084,19 @@ pub fn evalMultiWindowPhoton(
         .n_windows = nw,
         .prompt_len = prompt_len,
         .cont_len = cont_len,
-        .total_targets = total_targets,
+        .total_targets = agg.total_targets,
         .target_hash = hex,
-        .mean_nll = mean_nll,
-        .ppl = @exp(mean_nll),
-        .worst_window_ppl = @exp(worst_nll),
+        .mean_nll = agg.mean_nll,
+        .ppl = agg.ppl,
+        .worst_window_ppl = agg.worst_window_ppl,
         .per_window_nll = per_win,
+        .chat_assistant_only_nll = agg.chat_assistant_only_nll,
+        .chat_assistant_only_ppl = agg.chat_assistant_only_ppl,
+        .chat_assistant_only_tokens = agg.chat_assistant_only_tokens,
+        .chat_full_transcript_nll = agg.chat_full_transcript_nll,
+        .chat_full_transcript_ppl = agg.chat_full_transcript_ppl,
+        .chat_full_transcript_tokens = agg.chat_full_transcript_tokens,
+        .excluded_sep_pad_tokens = agg.excluded_sep_pad_tokens,
         .prefill_ms_median = quantileSorted(pref_ms, 0.5),
         .decode_tok_s = if (dec_ms > 0.0) (@as(f64, @floatFromInt(total_dec_steps)) * 1000.0) / dec_ms else 0.0,
         .ordinary_p50_ms = quantileSorted(ord_lat.items, 0.5),

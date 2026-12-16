@@ -770,12 +770,12 @@ test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explic
         .role_masks_bin_sha256 = hex_a,
         .required_suites = &suites,
         .op = .{
-            .prefill_mode = "hier_prefill",
+            .prefill_mode = "causal_group_frontier",
             .decode_mode = "rec_gen",
             .swa_window = 512,
             .block_size = 16,
             .recall_k = 16,
-            .adaptive_policy = "fixed_k",
+            .adaptive_policy = "fixed",
             .router_mode = "mean_key_q",
             .router_refresh_interval = 16,
             .router_inv_temp_milli = 4000,
@@ -789,22 +789,27 @@ test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explic
             .native_kv_precision = "f32",
             .weight_quantization = "hint8_pc",
             .use_fused_hint8_decode = true,
-            .recgen_cadence = 16,
+            .recgen_cadence = 4,
             .seed = 2026_1216,
-            .measurement_mode = "confirm",
+            .measurement_mode = "direct_monotonic",
             .load_drafter = false,
+            .p5_group_q = 64,
+            .p5_router_mode = "legacy",
+            .p5_cache_policy = "stratified_coverage",
+            .p5_miss_policy = "demote_to_bg_summary",
+            .release_lower_enc_weights = true,
         },
         .expected_run_id = "p5_confirm_run_001",
         .expected_ledger_path = ledger_path,
     };
     const lock_sha = try p5l.writePromotionLockFile(allocator, io, lock_path, &lock_spec);
 
-    // G3 matching confirmation config passes and returns canonical lock SHA.
+    // G3 matching confirmation config (both exact & suite-qualified run_id) passes and returns canonical lock SHA.
     const g3_ok = p5ret.G3NeedleCliConfig{
         .partition = .confirmation,
         .promotion_lock_path = lock_path,
         .ledger_out_path = ledger_path,
-        .run_id = "p5_confirm_run_001",
+        .run_id = "p5_confirm_run_001:g3_needles_4k",
         .n_trials = 100,
         .swa_window = 512,
         .block_size = 16,
@@ -823,6 +828,13 @@ test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explic
         .use_fused_hint8_decode = true,
         .seed = 2026_1216,
         .load_drafter = false,
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w = 512,
+        .p5_router_mode = .legacy,
+        .p5_cache_policy = .stratified_coverage,
+        .p5_miss_policy = .demote_to_bg_summary,
+        .release_lower_enc_weights = true,
     };
     const g3_sha = (try p5ret.validateG3RunPolicy(allocator, io, g3_ok, null)).?;
     try testing.expectEqualStrings(&lock_sha, &g3_sha);
@@ -831,6 +843,8 @@ test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explic
     var g3_bad_run = g3_ok;
     g3_bad_run.run_id = "p5_confirm_wrong_id";
     try testing.expectError(error.RunIdMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_run, null));
+    g3_bad_run.run_id = "p5_confirm_run_001:";
+    try testing.expectError(error.RunIdMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_run, null));
 
     var g3_bad_k = g3_ok;
     g3_bad_k.recall_k = 8;
@@ -838,18 +852,31 @@ test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explic
 
     var g3_bad_w = g3_ok;
     g3_bad_w.swa_window = 128;
+    g3_bad_w.p5_swa_w = 128;
     try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_w, null));
+
+    var g3_bad_q = g3_ok;
+    g3_bad_q.p5_group_q = 32;
+    try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_q, null));
+
+    var g3_bad_cp = g3_ok;
+    g3_bad_cp.p5_cache_policy = .recency_ring;
+    try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_cp, null));
+
+    var g3_bad_mp = g3_ok;
+    g3_bad_mp.p5_miss_policy = .stateless_halo_fallback;
+    try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_mp, null));
 
     var g3_bad_seed = g3_ok;
     g3_bad_seed.seed = 999;
     try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad_seed, null));
 
-    // G6 matching confirmation config passes and mismatches fail closed!
+    // G6 matching confirmation config (with distinct qualified run_id under same lock!) passes and mismatches fail closed!
     const g6_ok = p5rec.G6RecGenCliConfig{
         .partition = .confirmation,
         .promotion_lock_path = lock_path,
         .ledger_out_path = ledger_path,
-        .run_id = "p5_confirm_run_001",
+        .run_id = "p5_confirm_run_001:g6_recgen_4k",
         .eval_windows_limit = 0,
         .recall_k = 16,
         .router_mode = .mean_key_q,
@@ -866,9 +893,21 @@ test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explic
         .use_fused_hint8_decode = true,
         .seed = 2026_1216,
         .load_drafter = false,
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w = 512,
+        .p5_router_mode = .legacy,
+        .p5_cache_policy = .stratified_coverage,
+        .p5_miss_policy = .demote_to_bg_summary,
+        .release_lower_enc_weights = true,
     };
     const g6_sha = (try p5rec.validateG6RunPolicy(allocator, io, g6_ok, null)).?;
     try testing.expectEqualStrings(&lock_sha, &g6_sha);
+
+    // Record G3 run_id in ledger -> G3 duplicate MUST fail while distinct G6 run_id STILL passes!
+    try p5l.appendLedgerLineAtomic(allocator, io, ledger_path, "{\"run_id\":\"p5_confirm_run_001:g3_needles_4k\",\"status\":\"PASS\"}", true);
+    try testing.expectError(error.DuplicateLedgerRunId, p5ret.validateG3RunPolicy(allocator, io, g3_ok, null));
+    _ = try p5rec.validateG6RunPolicy(allocator, io, g6_ok, null);
 
     var g6_bad_run = g6_ok;
     g6_bad_run.run_id = "wrong_run";
@@ -877,6 +916,22 @@ test "AWSP-P5-G3-G6-HARNESS-8: confirmation lock run_id & OP enforcement, explic
     var g6_bad_router = g6_ok;
     g6_bad_router.router_mode = .quest_hybrid;
     try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad_router, null));
+
+    var g6_bad_w = g6_ok;
+    g6_bad_w.p5_swa_w = 128;
+    try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad_w, null));
+
+    var g6_bad_q = g6_ok;
+    g6_bad_q.p5_group_q = 32;
+    try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad_q, null));
+
+    var g6_bad_cp = g6_ok;
+    g6_bad_cp.p5_cache_policy = .recency_ring;
+    try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad_cp, null));
+
+    var g6_bad_mp = g6_ok;
+    g6_bad_mp.p5_miss_policy = .stateless_halo_fallback;
+    try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad_mp, null));
 
     var g6_bad_subset = g6_ok;
     g6_bad_subset.eval_windows_limit = 4;

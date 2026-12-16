@@ -25,6 +25,18 @@ const GdnKernelLib = metal.GdnKernelLib;
 const TeacherConfig = teacher.TeacherConfig;
 const StreamingSafetensors = wsp.StreamingSafetensors;
 
+comptime {
+    std.debug.assert(phase3_eval.ROLE_ORDINARY_CONTENT == @intFromEnum(phase5_corpus.ChatTokenRole.ordinary_content));
+    std.debug.assert(phase3_eval.ROLE_TEMPLATE_CONTROL == @intFromEnum(phase5_corpus.ChatTokenRole.template_control));
+    std.debug.assert(phase3_eval.ROLE_SYSTEM_CONTENT == @intFromEnum(phase5_corpus.ChatTokenRole.system_content));
+    std.debug.assert(phase3_eval.ROLE_USER_CONTENT == @intFromEnum(phase5_corpus.ChatTokenRole.user_content));
+    std.debug.assert(phase3_eval.ROLE_ASSISTANT_THINKING == @intFromEnum(phase5_corpus.ChatTokenRole.assistant_thinking));
+    std.debug.assert(phase3_eval.ROLE_ASSISTANT_CONTENT == @intFromEnum(phase5_corpus.ChatTokenRole.assistant_content));
+    std.debug.assert(phase3_eval.ROLE_ASSISTANT_EOS == @intFromEnum(phase5_corpus.ChatTokenRole.assistant_eos));
+    std.debug.assert(phase3_eval.ROLE_SEPARATOR == @intFromEnum(phase5_corpus.ChatTokenRole.separator));
+    std.debug.assert(phase3_eval.ROLE_PADDING == @intFromEnum(phase5_corpus.ChatTokenRole.padding));
+}
+
 pub const Phase4Mode = enum {
     g0_acquire_freeze,
     g1_compile,
@@ -119,6 +131,9 @@ pub const Phase4Config = struct {
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
     release_lower_enc_weights: bool = false,
+    include_assistant_eos: bool = false,
+    tokenizer_json_path: ?[]const u8 = null,
+    chat_template_path: ?[]const u8 = null,
 };
 
 fn utcNowIso8601(buf: *[32]u8) []const u8 {
@@ -473,12 +488,51 @@ pub const VerifiedG2Suite = struct {
     phase5_suite: ?phase5_corpus.LoadedPhase5EvalSuite = null,
     lock_verified: bool = false,
     lock_canonical_sha256: ?[64]u8 = null,
+    binary_sha256: ?[64]u8 = null,
 
     pub fn deinit(self: *VerifiedG2Suite) void {
         self.eval_suite.deinit();
         if (self.phase5_suite) |*s| s.deinit();
     }
 };
+
+fn resolveG2TokenizerAssets(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cfg: Phase4Config,
+) !phase5_corpus.ChatAssetHashes {
+    if (cfg.tokenizer_json_path == null and cfg.chat_template_path == null) {
+        return phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
+    }
+    const tok_path = if (cfg.tokenizer_json_path) |p|
+        try allocator.dupe(u8, p)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
+    defer allocator.free(tok_path);
+
+    const tmpl_path = if (cfg.chat_template_path) |p|
+        try allocator.dupe(u8, p)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{cfg.hf_dir});
+    defer allocator.free(tmpl_path);
+
+    const primary_cfg = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{cfg.hf_dir});
+    defer allocator.free(primary_cfg);
+    const cfg_sha = phase3_eval.hashFileHex(allocator, io, primary_cfg) catch blk: {
+        if (std.fs.path.dirname(tok_path)) |dir| {
+            const alt_cfg = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{dir});
+            defer allocator.free(alt_cfg);
+            break :blk try phase3_eval.hashFileHex(allocator, io, alt_cfg);
+        }
+        return error.FileNotFound;
+    };
+
+    return .{
+        .tokenizer_sha256 = try phase3_eval.hashFileHex(allocator, io, tok_path),
+        .tokenizer_config_sha256 = cfg_sha,
+        .chat_template_sha256 = try phase3_eval.hashFileHex(allocator, io, tmpl_path),
+    };
+}
 
 fn peekManifestSchemaVersion(allocator: std.mem.Allocator, io: Io, man_path: []const u8) !u32 {
     const raw = try Io.Dir.cwd().readFileAlloc(io, man_path, allocator, .unlimited);
@@ -512,21 +566,85 @@ pub fn verifyAndLoadG2EvalSuite(
     defer if (cfg.manifest_path == null) allocator.free(man_path);
 
     if (cfg.promotion_lock_path) |lock_path| {
+        try phase5_lock.validatePhase5LedgerPath(cfg.ledger_out_path);
         if (!cfg.allow_confirmation) return error.ConfirmationPartitionAccessForbidden;
         var loaded_lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
         defer loaded_lock.deinit();
 
-        const nat_path = cfg.native_hint8_rfrt_path orelse return error.NativeCheckpointFullShaMismatch;
-        const cand_path = cfg.photon_rfrt_path orelse return error.CandidateCheckpointFullShaMismatch;
+        if (cfg.native_hint8_rfrt_path == null and cfg.photon_rfrt_path == null) {
+            return error.CandidateCheckpointFullShaMismatch;
+        }
         const bin_path = cfg.binary_path orelse return error.BuildIdentityMismatch;
         const src_path = cfg.source_manifest_path orelse return error.SourceManifestHashMismatch;
 
-        // Compute each RFRT identity strictly ONCE (avoids double-hashing 37 GiB checkpoints).
-        const nat_id = try phase5_lock.computeRfrtIdentity(allocator, io, nat_path);
-        const cand_id = try phase5_lock.computeRfrtIdentity(allocator, io, cand_path);
-        const assets = try phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
+        // Compute each active RFRT identity strictly ONCE (avoids double-hashing 37 GiB checkpoints).
+        // Supports Native-only (`f32`/`i8` controls), Candidate-only, and Paired runs cleanly.
+        var nat_full_sha = loaded_lock.spec.native_rfrt_full_sha256;
+        var nat_man_sha = loaded_lock.spec.native_rfrt_manifest_sha256;
+        if (cfg.native_hint8_rfrt_path) |nat_path| {
+            const nat_id = try phase5_lock.computeRfrtIdentity(allocator, io, nat_path);
+            nat_full_sha = nat_id.full_sha256;
+            nat_man_sha = nat_id.manifest_sha256;
+        }
+
+        var cand_full_sha = loaded_lock.spec.candidate_rfrt_full_sha256;
+        var cand_man_sha = loaded_lock.spec.candidate_rfrt_manifest_sha256;
+        if (cfg.photon_rfrt_path) |cand_path| {
+            const cand_id = try phase5_lock.computeRfrtIdentity(allocator, io, cand_path);
+            cand_full_sha = cand_id.full_sha256;
+            cand_man_sha = cand_id.manifest_sha256;
+        }
+
+        const assets = try resolveG2TokenizerAssets(allocator, io, cfg);
         const bin_sha = try phase3_eval.hashFileHex(allocator, io, bin_path);
         const src_sha = try phase3_eval.hashFileHex(allocator, io, src_path);
+
+        const is_native_only = (cfg.native_hint8_rfrt_path != null and cfg.photon_rfrt_path == null);
+        const rt_op: phase5_lock.OperatingPointLock = if (is_native_only) blk_nat: {
+            var nat_op = loaded_lock.spec.op;
+            nat_op.load_drafter = cfg.load_drafter;
+            nat_op.seed = cfg.seed;
+            nat_op.measurement_mode = cfg.measurement_mode;
+            break :blk_nat nat_op;
+        } else blk_cand: {
+            const eff_swa: u32 = cfg.p5_swa_w_override orelse 128;
+            const eff_miss = phase5_lock.resolveEffectiveMissPolicyName(
+                cfg.p5_prefill_mode,
+                cfg.p5_router_mode,
+                cfg.p5_cache_policy,
+                cfg.p5_miss_policy,
+            );
+            break :blk_cand .{
+                .prefill_mode = @tagName(cfg.p5_prefill_mode),
+                .decode_mode = "rec_gen",
+                .swa_window = eff_swa,
+                .block_size = 16,
+                .recall_k = cfg.recall_k,
+                .adaptive_policy = "fixed",
+                .router_mode = @tagName(cfg.router_mode),
+                .router_refresh_interval = cfg.router_refresh_interval,
+                .router_inv_temp_milli = @intFromFloat(@round(cfg.router_inv_temp * 1000.0)),
+                .router_min_layer_frac_milli = @intFromFloat(@round(cfg.router_min_layer_frac * 1000.0)),
+                .bg_mode = @tagName(cfg.bg_mode),
+                .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+                .bg_log_w_bias_milli = @intFromFloat(@round(cfg.bg_log_w_bias * 1000.0)),
+                .recall_repr_mode = @tagName(cfg.recall_repr_mode),
+                .recall_halo_blocks = cfg.recall_halo_blocks,
+                .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+                .native_kv_precision = cfg.native_kv_precision.name(),
+                .weight_quantization = "hint8_pc",
+                .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+                .recgen_cadence = 4,
+                .seed = cfg.seed,
+                .measurement_mode = cfg.measurement_mode,
+                .load_drafter = cfg.load_drafter,
+                .p5_group_q = cfg.p5_group_q,
+                .p5_router_mode = @tagName(cfg.p5_router_mode),
+                .p5_cache_policy = @tagName(cfg.p5_cache_policy),
+                .p5_miss_policy = eff_miss,
+                .release_lower_enc_weights = cfg.release_lower_enc_weights,
+            };
+        };
 
         var locked = try phase5_corpus.loadAndVerifyPhase5ConfirmationSuite(
             allocator,
@@ -539,44 +657,28 @@ pub fn verifyAndLoadG2EvalSuite(
                 .build_git_sha = cfg.build_git_sha,
                 .build_flags = cfg.build_flags,
                 .binary_sha256 = bin_sha,
-                .native_rfrt_full_sha256 = nat_id.full_sha256,
-                .native_rfrt_manifest_sha256 = nat_id.manifest_sha256,
-                .candidate_rfrt_full_sha256 = cand_id.full_sha256,
-                .candidate_rfrt_manifest_sha256 = cand_id.manifest_sha256,
+                .native_rfrt_full_sha256 = nat_full_sha,
+                .native_rfrt_manifest_sha256 = nat_man_sha,
+                .candidate_rfrt_full_sha256 = cand_full_sha,
+                .candidate_rfrt_manifest_sha256 = cand_man_sha,
                 .dev_selection_criterion = cfg.dev_selection_criterion,
                 .source_manifest_sha256 = src_sha,
                 .eval_windows_limit = cfg.eval_windows_limit,
                 .per_domain_limit = cfg.per_domain_limit,
-                .op = .{
-                    .prefill_mode = if (cfg.native_prefill_chunk > 0) "chunked_override" else "wy_default",
-                    .decode_mode = "rec_gen",
-                    .swa_window = 128,
-                    .block_size = 16,
-                    .recall_k = cfg.recall_k,
-                    .adaptive_policy = "fixed",
-                    .router_mode = @tagName(cfg.router_mode),
-                    .router_refresh_interval = cfg.router_refresh_interval,
-                    .router_inv_temp_milli = @intFromFloat(@round(cfg.router_inv_temp * 1000.0)),
-                    .router_min_layer_frac_milli = @intFromFloat(@round(cfg.router_min_layer_frac * 1000.0)),
-                    .bg_mode = @tagName(cfg.bg_mode),
-                    .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
-                    .bg_log_w_bias_milli = @intFromFloat(@round(cfg.bg_log_w_bias * 1000.0)),
-                    .recall_repr_mode = @tagName(cfg.recall_repr_mode),
-                    .recall_halo_blocks = cfg.recall_halo_blocks,
-                    .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
-                    .native_kv_precision = cfg.native_kv_precision.name(),
-                    .weight_quantization = "hint8_pc",
-                    .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
-                    .recgen_cadence = 4,
-                    .seed = cfg.seed,
-                    .measurement_mode = cfg.measurement_mode,
-                    .load_drafter = cfg.load_drafter,
-                },
+                .op = rt_op,
                 .run_id = cfg.run_id,
                 .ledger_path = cfg.ledger_out_path,
             },
         );
         errdefer locked.deinit();
+
+        if (cfg.native_hint8_rfrt_path != null and cfg.photon_rfrt_path != null) {
+            const nat_run_id = try std.fmt.allocPrint(allocator, "{s}:native", .{cfg.run_id});
+            defer allocator.free(nat_run_id);
+            if (try phase5_lock.ledgerContainsRunId(allocator, io, cfg.ledger_out_path, nat_run_id)) {
+                return error.DuplicateLedgerRunId;
+            }
+        }
 
         const p4_view = try locked.suite.toPhase4EvalSuite(allocator);
         return .{
@@ -584,6 +686,7 @@ pub fn verifyAndLoadG2EvalSuite(
             .phase5_suite = locked.suite,
             .lock_verified = true,
             .lock_canonical_sha256 = locked.ticket.lock_canonical_sha256,
+            .binary_sha256 = bin_sha,
         };
     }
 
@@ -688,7 +791,57 @@ pub fn buildG2EvalPhotonConfig(
         .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
         .release_lower_enc_weights = cfg.release_lower_enc_weights,
         .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
+        .include_assistant_eos = cfg.include_assistant_eos,
     };
+}
+
+fn appendG2Phase5LedgerExtras(
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    cfg: Phase4Config,
+    verified: *const VerifiedG2Suite,
+    res: *const phase3_eval.MultiWindowEvalResult,
+) !void {
+    if (verified.lock_verified) {
+        const lock_sha = verified.lock_canonical_sha256 orelse @as([64]u8, @splat('0'));
+        const bin_sha = verified.binary_sha256 orelse @as([64]u8, @splat('0'));
+        const rmask_sha = if (verified.phase5_suite) |p5s| p5s.role_masks_bin_sha256 else @as([64]u8, @splat('0'));
+        try buf.print(
+            allocator,
+            ",\"promotion_lock_sha256\":\"{s}\",\"role_masks_bin_sha256\":\"{s}\",\"build_git_sha\":\"{s}\",\"binary_sha256\":\"{s}\"",
+            .{ lock_sha, rmask_sha, cfg.build_git_sha, bin_sha },
+        );
+    }
+    if (verified.phase5_suite != null) {
+        try buf.print(
+            allocator,
+            ",\"chat_assistant_only_nll\":{d:.6},\"chat_assistant_only_ppl\":{d:.6},\"chat_assistant_only_tokens\":{d},\"chat_full_transcript_nll\":{d:.6},\"chat_full_transcript_ppl\":{d:.6},\"chat_full_transcript_tokens\":{d},\"excluded_sep_pad_tokens\":{d}",
+            .{
+                res.chat_assistant_only_nll,
+                res.chat_assistant_only_ppl,
+                res.chat_assistant_only_tokens,
+                res.chat_full_transcript_nll,
+                res.chat_full_transcript_ppl,
+                res.chat_full_transcript_tokens,
+                res.excluded_sep_pad_tokens,
+            },
+        );
+    }
+}
+
+fn writeG2LedgerLine(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cfg: Phase4Config,
+    lock_verified: bool,
+    line: []const u8,
+) !void {
+    if (lock_verified) {
+        try phase5_lock.validatePhase5LedgerPath(cfg.ledger_out_path);
+        try phase5_lock.appendLedgerLineAtomic(allocator, io, cfg.ledger_out_path, line, true);
+    } else {
+        try appendLedgerLine(allocator, io, cfg.ledger_out_path, line);
+    }
 }
 
 /// Strict Fail-Closed Frozen-Manifest Evaluation with Per-Domain Breakdown & Paired 95% Bootstrap CI!
@@ -745,8 +898,21 @@ fn runG2Eval(
 
     const prompt_len = suite.windows[0].prompt_len;
     const cont_len = suite.windows[0].cont_len;
-    std.debug.print("  [P4-G2 Frozen Eval] partition={s} suite={s} ({d}/{d} wins, {d} targets) | manifest_sha={s} | tgt_sha={s}\n", .{
-        @tagName(suite.partition), suite.suite_name, n_eval, suite.windows.len, n_eval * cont_len, suite.manifest_sha256[0..16], suite.combined_target_sha256[0..16],
+    const gate_tag: []const u8 = if (verified.lock_verified) "P5-G7" else "P4-G2";
+
+    var sel_role_masks_buf: ?[][]const u8 = null;
+    defer if (sel_role_masks_buf) |rm| allocator.free(rm);
+    if (verified.phase5_suite) |*p5s| {
+        const rm = try allocator.alloc([]const u8, n_eval);
+        for (sel_indices.items, 0..) |src_i, dst_i| {
+            rm[dst_i] = std.mem.sliceAsBytes(p5s.windows[src_i].roles);
+        }
+        sel_role_masks_buf = rm;
+    }
+    const sel_role_masks: ?[]const []const u8 = sel_role_masks_buf;
+
+    std.debug.print("  [{s} Frozen Eval] partition={s} suite={s} ({d}/{d} wins, {d} targets, masked={}) | manifest_sha={s} | tgt_sha={s}\n", .{
+        gate_tag, @tagName(suite.partition), suite.suite_name, n_eval, suite.windows.len, n_eval * cont_len, sel_role_masks != null, suite.manifest_sha256[0..16], suite.combined_target_sha256[0..16],
     });
 
     var device = try Device.initDefault();
@@ -773,11 +939,31 @@ fn runG2Eval(
         }
     }.run;
 
+    const printMaskedChat = struct {
+        fn run(res: *const phase3_eval.MultiWindowEvalResult, tag: []const u8) void {
+            if (res.excluded_sep_pad_tokens > 0 or res.chat_assistant_only_tokens > 0 or res.chat_full_transcript_tokens > 0) {
+                std.debug.print(
+                    "    [{s} masked chat] full_nll={d:.5} full_ppl={d:.4} (n={d}) | asst_nll={d:.5} asst_ppl={d:.4} (n={d}) | excl_sep_pad={d}\n",
+                    .{
+                        tag,
+                        res.chat_full_transcript_nll,
+                        res.chat_full_transcript_ppl,
+                        res.chat_full_transcript_tokens,
+                        res.chat_assistant_only_nll,
+                        res.chat_assistant_only_ppl,
+                        res.chat_assistant_only_tokens,
+                        res.excluded_sep_pad_tokens,
+                    },
+                );
+            }
+        }
+    }.run;
+
     var native_res: ?phase3_eval.MultiWindowEvalResult = null;
     defer if (native_res) |*nr| nr.deinit();
 
     if (cfg.native_hint8_rfrt_path) |npath| {
-        native_res = try phase3_eval.evalMultiWindowNativeWithOpts(
+        native_res = try phase3_eval.evalMultiWindowNativeWithRoleMasks(
             allocator,
             io,
             &device,
@@ -788,6 +974,8 @@ fn runG2Eval(
             cont_len,
             cfg.native_kv_precision,
             cfg.native_prefill_chunk,
+            sel_role_masks,
+            cfg.include_assistant_eos,
         );
         const nr = &native_res.?;
         std.debug.print("  [Native HINT8 kv={s} chunk={d}] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s | phys={d:.2} GiB drv={d:.2} GiB\n", .{
@@ -796,6 +984,7 @@ fn runG2Eval(
             @as(f64, @floatFromInt(nr.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
         });
         printPerDomain(sel_eval_wins, nr.per_window_nll, "Native");
+        printMaskedChat(nr, "Native");
 
         var per_w_json: std.ArrayList(u8) = .empty;
         defer per_w_json.deinit(allocator);
@@ -805,19 +994,31 @@ fn runG2Eval(
         }
         try per_w_json.append(allocator, ']');
 
-        const rec = try std.fmt.allocPrint(
+        const nat_run_id_owned: ?[]u8 = if (verified.lock_verified and cfg.photon_rfrt_path != null)
+            try std.fmt.allocPrint(allocator, "{s}:native", .{cfg.run_id})
+        else
+            null;
+        defer if (nat_run_id_owned) |s| allocator.free(s);
+        const nat_run_id: []const u8 = nat_run_id_owned orelse cfg.run_id;
+
+        var rec_buf: std.ArrayList(u8) = .empty;
+        defer rec_buf.deinit(allocator);
+        try rec_buf.print(
             allocator,
-            "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"native_hint8\",\"kv_prec\":\"{s}\",\"pref_chunk\":{d},\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}}}",
-            .{ cfg.run_id, ts_str, cfg.native_kv_precision.name(), cfg.native_prefill_chunk, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, n_eval, prompt_len, cont_len, nr.total_targets, nr.target_hash, nr.ppl, nr.worst_window_ppl, per_w_json.items, nr.prefill_ms_median, nr.decode_tok_s, nr.ordinary_p50_ms, nr.ordinary_p95_ms, nr.host_phys_footprint_bytes, nr.metal_tracked_bytes, nr.metal_driver_bytes },
+            "{{\"run_id\":\"{s}\",\"gate\":\"{s}\",\"utc\":\"{s}\",\"model\":\"native_hint8\",\"kv_prec\":\"{s}\",\"pref_chunk\":{d},\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}",
+            .{ nat_run_id, gate_tag, ts_str, cfg.native_kv_precision.name(), cfg.native_prefill_chunk, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, n_eval, prompt_len, cont_len, nr.total_targets, nr.target_hash, nr.ppl, nr.worst_window_ppl, per_w_json.items, nr.prefill_ms_median, nr.decode_tok_s, nr.ordinary_p50_ms, nr.ordinary_p95_ms, nr.host_phys_footprint_bytes, nr.metal_tracked_bytes, nr.metal_driver_bytes },
         );
-        defer allocator.free(rec);
-        try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+        try appendG2Phase5LedgerExtras(&rec_buf, allocator, cfg, &verified, nr);
+        try rec_buf.append(allocator, '}');
+        try writeG2LedgerLine(allocator, io, cfg, verified.lock_verified, rec_buf.items);
     }
 
     if (cfg.photon_rfrt_path) |ppath| {
         var loaded = try loadPhotonWeights(allocator, io, &device, ppath);
         defer loaded.weights.deinit();
 
+        var eval_cfg = buildG2EvalPhotonConfig(cfg, prompt_len, cont_len, &loaded.weights);
+        eval_cfg.role_masks = sel_role_masks;
         var cand = try phase3_eval.evalMultiWindowPhoton(
             allocator,
             &device,
@@ -826,7 +1027,7 @@ fn runG2Eval(
             &sub_ws,
             prompt_len,
             cont_len,
-            buildG2EvalPhotonConfig(cfg, prompt_len, cont_len, &loaded.weights),
+            eval_cfg,
             cfg.model_label,
         );
         defer cand.deinit();
@@ -856,20 +1057,23 @@ fn runG2Eval(
                 @as(f64, @floatFromInt(cand.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
             });
             printPerDomain(sel_eval_wins, cand.per_window_nll, cfg.model_label);
+            printMaskedChat(&cand, cfg.model_label);
 
             var rec_buf: std.ArrayList(u8) = .empty;
             defer rec_buf.deinit(allocator);
             try rec_buf.print(
                 allocator,
-                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bg_demoted_misses\":{d},\"ckv_fallback_blocks\":{d}",
-                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks },
+                "{{\"run_id\":\"{s}\",\"gate\":\"{s}\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bg_demoted_misses\":{d},\"ckv_fallback_blocks\":{d}",
+                .{ cfg.run_id, gate_tag, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks },
             );
             try rec_buf.print(
                 allocator,
-                ",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"rel_ppl_delta\":{d:.6},\"rel_ppl_ci_lo\":{d:.6},\"rel_ppl_ci_hi\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"bnd_p50_ms\":{d:.3},\"lower_enc_disp\":{d},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}}}",
+                ",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"rel_ppl_delta\":{d:.6},\"rel_ppl_ci_lo\":{d:.6},\"rel_ppl_ci_hi\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"bnd_p50_ms\":{d:.3},\"lower_enc_disp\":{d},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}",
                 .{ n_eval, prompt_len, cont_len, cand.total_targets, cand.target_hash, cand.ppl, cand.worst_window_ppl, ci.rel_ppl_delta, ci.rel_ppl_delta_ci_lo, ci.rel_ppl_delta_ci_hi, per_w_json.items, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.boundary_p50_ms, cand.lower_enc_decode_dispatches, cand.host_phys_footprint_bytes, cand.metal_tracked_bytes, cand.metal_driver_bytes },
             );
-            try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec_buf.items);
+            try appendG2Phase5LedgerExtras(&rec_buf, allocator, cfg, &verified, &cand);
+            try rec_buf.append(allocator, '}');
+            try writeG2LedgerLine(allocator, io, cfg, verified.lock_verified, rec_buf.items);
         } else {
             std.debug.print("  [PHOTON {s} repr={s} bg={s}(avg_nodes={d:.1})] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s (p50={d:.1}ms p95={d:.1}ms) | ckv={d}/{d} (demote={d} fb={d}) | low_enc={d} | phys={d:.2} GiB drv={d:.2} GiB\n", .{
                 cfg.model_label, @tagName(cfg.recall_repr_mode), @tagName(cfg.bg_mode), avg_bg_nodes, cand.ppl, cand.worst_window_ppl, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.compressed_kv_hits, cand.compressed_kv_hits + cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks, cand.lower_enc_decode_dispatches,
@@ -877,20 +1081,23 @@ fn runG2Eval(
                 @as(f64, @floatFromInt(cand.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
             });
             printPerDomain(sel_eval_wins, cand.per_window_nll, cfg.model_label);
+            printMaskedChat(&cand, cfg.model_label);
 
             var rec_buf: std.ArrayList(u8) = .empty;
             defer rec_buf.deinit(allocator);
             try rec_buf.print(
                 allocator,
-                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bg_demoted_misses\":{d},\"ckv_fallback_blocks\":{d}",
-                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks },
+                "{{\"run_id\":\"{s}\",\"gate\":\"{s}\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bg_demoted_misses\":{d},\"ckv_fallback_blocks\":{d}",
+                .{ cfg.run_id, gate_tag, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks },
             );
             try rec_buf.print(
                 allocator,
-                ",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"bnd_p50_ms\":{d:.3},\"lower_enc_disp\":{d},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}}}",
+                ",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"bnd_p50_ms\":{d:.3},\"lower_enc_disp\":{d},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}",
                 .{ n_eval, prompt_len, cont_len, cand.total_targets, cand.target_hash, cand.ppl, cand.worst_window_ppl, per_w_json.items, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.boundary_p50_ms, cand.lower_enc_decode_dispatches, cand.host_phys_footprint_bytes, cand.metal_tracked_bytes, cand.metal_driver_bytes },
             );
-            try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec_buf.items);
+            try appendG2Phase5LedgerExtras(&rec_buf, allocator, cfg, &verified, &cand);
+            try rec_buf.append(allocator, '}');
+            try writeG2LedgerLine(allocator, io, cfg, verified.lock_verified, rec_buf.items);
         }
     }
 }

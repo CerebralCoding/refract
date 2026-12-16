@@ -66,8 +66,8 @@ fn makeMinimalSyntheticBpe(allocator: std.mem.Allocator) !model.BpeTokenizer {
 fn makeValidOpLock(seed: u64) p5l.OperatingPointLock {
     return .{
         .prefill_mode = "causal_group_frontier",
-        .decode_mode = "rec_gen_single_token",
-        .swa_window = 128,
+        .decode_mode = "rec_gen",
+        .swa_window = 512,
         .block_size = 16,
         .recall_k = 16,
         .adaptive_policy = "fixed",
@@ -86,8 +86,13 @@ fn makeValidOpLock(seed: u64) p5l.OperatingPointLock {
         .use_fused_hint8_decode = true,
         .recgen_cadence = 4,
         .seed = seed,
-        .measurement_mode = "latch_isolated",
+        .measurement_mode = "direct_monotonic",
         .load_drafter = false,
+        .p5_group_q = 64,
+        .p5_router_mode = "legacy",
+        .p5_cache_policy = "stratified_coverage",
+        .p5_miss_policy = "demote_to_bg_summary",
+        .release_lower_enc_weights = true,
     };
 }
 
@@ -847,6 +852,180 @@ test "AWSP-P5-G7-CONFIRM-CAP-4: Schema v3 confirm corpus builder, dedupe, contig
     try testing.expectEqual(@as(usize, 0), summary.zero_overlap.shared_norm_hashes);
     try testing.expectEqual(@as(usize, 0), summary.zero_overlap.exact_shingle13_total_hits);
     try testing.expectEqual(@as(usize, 0), summary.zero_overlap.shingle_overlap_violations);
+
+    // Multi-run qualified run_id + OP-P5-Bal validation through G7 capability verifier (including seed=42!)
+    const lock_seed42_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/phase5_promo_lock_s42.json", .{tmp.sub_path});
+    defer allocator.free(lock_seed42_path);
+    const op_s42 = makeValidOpLock(42);
+    const gen_s42 = try p5cb.generatePromotionLockFile(allocator, io, .{
+        .confirm_manifest_path = summary.confirm_manifest_path,
+        .sources_manifest_path = summary.sources_manifest_path,
+        .out_lock_path = lock_seed42_path,
+        .build_git_sha = "c00727d1234567890abcdef",
+        .build_flags = "ReleaseFast,metal4.0",
+        .binary_sha256 = fillHex('e'),
+        .native_rfrt_identity = native_id,
+        .candidate_rfrt_identity = cand_id,
+        .assets = assets,
+        .dev_selection_criterion = "min_5dom_dev_ppl_16k_under_256mib",
+        .op = op_s42,
+        .expected_run_id = "p5_confirm_master",
+        .expected_ledger_path = ledger_path,
+    });
+
+    const g7_ok = p5cap.G7CapabilityCliConfig{
+        .partition = .confirmation,
+        .promotion_lock_path = lock_seed42_path,
+        .ledger_out_path = ledger_path,
+        .run_id = "p5_confirm_master:g7_capability",
+        .eval_limit = 0,
+        .recall_k = 16,
+        .bg_mode = .hier_adaptive,
+        .bg_adaptive_top_m = 32,
+        .router_mode = .mean_key_q,
+        .router_refresh_interval = 16,
+        .router_inv_temp = 4.0,
+        .router_min_layer_frac = 0.35,
+        .use_fused_hint8_decode = true,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_halo_blocks = 1,
+        .recall_kv_cache_cap_mib = 256,
+        .native_kv_precision = .f32,
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w = 512,
+        .p5_router_mode = .legacy,
+        .p5_cache_policy = .stratified_coverage,
+        .p5_miss_policy = .demote_to_bg_summary,
+        .release_lower_enc_weights = true,
+        .seed = 42,
+        .load_drafter = false,
+    };
+    const g7_sha = (try p5cap.validateG7CapabilityPolicy(allocator, io, g7_ok, assets)).?;
+    try testing.expectEqualStrings(&gen_s42.canonical_sha256, &g7_sha);
+
+    // Tampered OP-P5 fields + empty suffix + duplicate ledger run_id MUST fail closed!
+    {
+        var bad = g7_ok;
+        bad.p5_swa_w = 128;
+        try testing.expectError(error.OperatingPointMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, bad, assets));
+    }
+    {
+        var bad = g7_ok;
+        bad.p5_group_q = 32;
+        try testing.expectError(error.OperatingPointMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, bad, assets));
+    }
+    {
+        var bad = g7_ok;
+        bad.p5_cache_policy = .recency_ring;
+        try testing.expectError(error.OperatingPointMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, bad, assets));
+    }
+    {
+        var bad = g7_ok;
+        bad.p5_miss_policy = .stateless_halo_fallback;
+        try testing.expectError(error.OperatingPointMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, bad, assets));
+    }
+    {
+        var bad = g7_ok;
+        bad.release_lower_enc_weights = false;
+        try testing.expectError(error.OperatingPointMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, bad, assets));
+    }
+    {
+        var bad = g7_ok;
+        bad.run_id = "p5_confirm_master:";
+        try testing.expectError(error.RunIdMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, bad, assets));
+    }
+    try p5l.appendLedgerLineAtomic(allocator, io, ledger_path, "{\"run_id\":\"p5_confirm_master:g7_capability\",\"status\":\"PASS\"}", true);
+    try testing.expectError(error.DuplicateLedgerRunId, p5cap.validateG7CapabilityPolicy(allocator, io, g7_ok, assets));
+
+    // Also verify `runGeneratePromotionLockCli` end-to-end with real on-disk synthetic RFRTs,
+    // binary path, required_suites_csv filtering, explicit tokenizer/chat-template paths, and OP-P5-Bal round-trip!
+    {
+        const cli_meta = try model.HierarchyMeta.initUniform(.{
+            .vocab_size = 16,
+            .enc_embed_dim = 4,
+            .hidden_dim = 8,
+            .d_ff = 16,
+            .n_heads = 2,
+            .n_kv_heads = 2,
+            .head_dim = 4,
+            .n_layers = 1,
+            .chunk_sizes = &.{2},
+            .prefix_lens = &.{1},
+        });
+        const nat_rfrt_p = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/cli_nat.rfrt", .{tmp.sub_path});
+        defer allocator.free(nat_rfrt_p);
+        const cand_rfrt_p = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/cli_cand.rfrt", .{tmp.sub_path});
+        defer allocator.free(cand_rfrt_p);
+        const cli_bin_p = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/cli_eval_bin", .{tmp.sub_path});
+        defer allocator.free(cli_bin_p);
+        const cli_lock_p = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/cli_promo_lock.json", .{tmp.sub_path});
+        defer allocator.free(cli_lock_p);
+
+        const nb = try model.serializeSyntheticFixture(allocator, cli_meta, 501);
+        defer allocator.free(nb);
+        const cb = try model.serializeSyntheticFixture(allocator, cli_meta, 502);
+        defer allocator.free(cb);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = nat_rfrt_p, .data = nb });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cand_rfrt_p, .data = cb });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cli_bin_p, .data = "REFRACT-CLI-BIN" });
+
+        // Only run CLI generator against the real HF dir when available (matching `assets` in confirm_manifest.json).
+        if (findLocalQwen38Dir(io)) |qdir| {
+            const exp_tok_p = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{qdir});
+            defer allocator.free(exp_tok_p);
+            const exp_tmpl_p = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{qdir});
+            defer allocator.free(exp_tmpl_p);
+
+            var out_buf: [4096]u8 = undefined;
+            var out_w = std.Io.Writer.fixed(&out_buf);
+            const cli_gen = try p5cb.runGeneratePromotionLockCli(allocator, io, .{
+                .hf_dir = qdir,
+                .confirm_manifest_path = summary.confirm_manifest_path,
+                .sources_manifest_path = summary.sources_manifest_path,
+                .out_lock_path = cli_lock_p,
+                .required_suites_csv = "short_mix",
+                .binary_path = cli_bin_p,
+                .build_git_sha = "e8c9b3d91234567890",
+                .build_flags = "ReleaseFast,metal4.0",
+                .native_rfrt_path = nat_rfrt_p,
+                .candidate_rfrt_path = cand_rfrt_p,
+                .tokenizer_json_path = exp_tok_p,
+                .chat_template_path = exp_tmpl_p,
+                .dev_selection_criterion = "OP-P5-Bal_pareto",
+                .op = op_s42,
+                .expected_run_id = "p5_cli_master",
+                .expected_ledger_path = ledger_path,
+            }, &out_w);
+            try testing.expectEqual(@as(usize, 1), cli_gen.suite_count);
+
+            var reloaded = try p5l.loadAndVerifyPromotionLockFile(allocator, io, cli_lock_p);
+            defer reloaded.deinit();
+            try testing.expectEqualStrings(&cli_gen.canonical_sha256, &reloaded.canonical_sha256);
+            try testing.expectEqual(@as(u32, 512), reloaded.spec.op.swa_window);
+            try testing.expectEqual(@as(u32, 64), reloaded.spec.op.p5_group_q);
+            try testing.expectEqualStrings("stratified_coverage", reloaded.spec.op.p5_cache_policy);
+            try testing.expectEqualStrings("demote_to_bg_summary", reloaded.spec.op.p5_miss_policy);
+            try testing.expect(reloaded.spec.op.release_lower_enc_weights);
+
+            // Reject phase4_ledger.jsonl as expected_ledger_path!
+            try testing.expectError(error.Phase4LedgerProtected, p5cb.runGeneratePromotionLockCli(allocator, io, .{
+                .hf_dir = qdir,
+                .confirm_manifest_path = summary.confirm_manifest_path,
+                .sources_manifest_path = summary.sources_manifest_path,
+                .out_lock_path = cli_lock_p,
+                .binary_path = cli_bin_p,
+                .build_git_sha = "e8c9b3d91234567890",
+                .build_flags = "ReleaseFast",
+                .native_rfrt_path = nat_rfrt_p,
+                .candidate_rfrt_path = cand_rfrt_p,
+                .dev_selection_criterion = "OP-P5-Bal_pareto",
+                .op = op_s42,
+                .expected_run_id = "p5_cli_master",
+                .expected_ledger_path = "docs/experiments/wsp/phase4_ledger.jsonl",
+            }, &out_w));
+        }
+    }
 }
 
 test "AWSP-P5-G7-CONFIRM-CAP-5: p5_acq_dir multi-dir inventory & exclusion of P1-P4 prior docs without mutating P4" {
