@@ -303,11 +303,11 @@ pub const SubspaceSolverMemoryPlan = struct {
 
         const pass2_replay_bytes = satAddU64(pass2_persist, pass2_batch_bytes);
 
-        // Pass 2 solve live: pass2_persist + g_work [r, r] + 5 * [d, r] + 2 * [d]
+        // Pass 2 solve live: pass2_persist + g_work [r, r] + 5 * [d, r] + 3 * [d] (4 * d total: e_va_col, best_cand_err, best_col_lam, best_col_jitter)
         const solver_gram_bytes = satMulU64(satMulU64(3, satMulU64(f64_r, f64_r)), 8);
         const solver_rhs_bytes = satAddU64(
             satMulU64(satMulU64(7, satMulU64(f64_r, f64_d)), 8),
-            satMulU64(satMulU64(3, f64_d), 8),
+            satMulU64(satMulU64(4, f64_d), 8),
         );
         const pass2_solve_bytes = satAddU64(u_row_bytes, satAddU64(solver_gram_bytes, solver_rhs_bytes));
 
@@ -1829,7 +1829,8 @@ pub const TwoPassSubspaceSolver = struct {
             const q_i: c_int = @intCast(q);
 
             const tau = try self.allocator.alloc(f64, q);
-            defer self.allocator.free(tau);
+            var tau_alive = true;
+            defer if (tau_alive) self.allocator.free(tau);
 
             // Workspace query for dgeqrf_ and dorgqr_
             var info: c_int = 0;
@@ -1871,9 +1872,14 @@ pub const TwoPassSubspaceSolver = struct {
                 if (info != 0) return error.QrFactorizationFailed;
             }
 
+            // Free tau immediately after dorgqr_ before SVD and u_row allocation.
+            self.allocator.free(tau);
+            tau_alive = false;
+
             // SVD of tiny R [q, l] (q <= l): R = U_R * diag(S) * V_R^T
             const s_vals = try self.allocator.alloc(f64, q);
-            defer self.allocator.free(s_vals);
+            var s_vals_alive = true;
+            defer if (s_vals_alive) self.allocator.free(s_vals);
             const u_r = try self.allocator.alloc(f64, q * q);
             var u_r_alive = true;
             defer if (u_r_alive) self.allocator.free(u_r);
@@ -1913,6 +1919,10 @@ pub const TwoPassSubspaceSolver = struct {
                     sigma_first_dropped = s_vals[actual_rank];
                 }
             }
+
+            // Free s_vals immediately before allocating u_row / m_gram.
+            self.allocator.free(s_vals);
+            s_vals_alive = false;
 
             if (actual_rank > 0) {
                 const u_row = try self.allocator.alloc(f64, f * actual_rank);

@@ -1027,6 +1027,81 @@ test "AWSP-P5-G0-SOLVER-5: Allocation counter proof (no f x f allocated), fail-c
         try testing.expect(counter.peak_bytes <= plan.total_estimated_bytes);
     }
 
+    // 2b. Solve-dominated shape (where pass2_solve_bytes == total_estimated_bytes, matching 27B regime)
+    //     and orth-dominated shape: verify exact peak_bytes <= plan.total_estimated_bytes with zero slack!
+    {
+        var rng = DeterministicRng.init(2026_0543);
+        const f_s: usize = 512;
+        const d_s: usize = 1024;
+        const r_s: usize = 128;
+        const p_s: usize = 16;
+        const mb_s: usize = 32;
+        const tile_s: usize = 64;
+        const n_tr_s: usize = 160;
+        const n_va_s: usize = 32;
+
+        const solve_plan = p4s.SubspaceSolverMemoryPlan.estimate(
+            f_s,
+            d_s,
+            r_s,
+            p_s,
+            mb_s,
+            tile_s,
+            false,
+            std.math.maxInt(u64),
+        );
+        // Explicitly assert this shape is solve-dominated!
+        try testing.expectEqual(solve_plan.pass2_solve_bytes, solve_plan.total_estimated_bytes);
+
+        const x_tr_s = try base_alloc.alloc(f64, n_tr_s * f_s);
+        defer base_alloc.free(x_tr_s);
+        const r_tr_s = try base_alloc.alloc(f64, n_tr_s * d_s);
+        defer base_alloc.free(r_tr_s);
+        const x_va_s = try base_alloc.alloc(f64, n_va_s * f_s);
+        defer base_alloc.free(x_va_s);
+        const r_va_s = try base_alloc.alloc(f64, n_va_s * d_s);
+        defer base_alloc.free(r_va_s);
+        const dw_out_s = try base_alloc.alloc(f64, d_s * f_s);
+        defer base_alloc.free(dw_out_s);
+
+        for (x_tr_s) |*v| v.* = rng.nextNormal(0.5);
+        for (x_va_s) |*v| v.* = rng.nextNormal(0.5);
+        for (0..n_tr_s) |i| {
+            for (0..d_s) |c| r_tr_s[i * d_s + c] = x_tr_s[i * f_s + (c % f_s)] + 0.25 * x_tr_s[i * f_s + ((c + 13) % f_s)];
+        }
+        for (0..n_va_s) |i| {
+            for (0..d_s) |c| r_va_s[i * d_s + c] = x_va_s[i * f_s + (c % f_s)] + 0.25 * x_va_s[i * f_s + ((c + 13) % f_s)];
+        }
+
+        var counter = CountingAllocator{ .backing = base_alloc };
+        {
+            var solver = try p4s.TwoPassSubspaceSolver.init(counter.allocator(), f_s, d_s, .{
+                .target_rank = r_s,
+                .oversampling = p_s,
+                .seed = 2026_0544,
+                .output_tile_cols = tile_s,
+                .max_batch_rows = mb_s,
+                .include_f32_pred0_in_plan = false,
+                .memory_budget_bytes = solve_plan.total_estimated_bytes,
+            });
+            defer solver.deinit();
+
+            try solver.addSketchTrainBatchF64(x_tr_s, r_tr_s, null, n_tr_s);
+            const diag = try solver.finalizeBasis();
+            try testing.expectEqual(r_s, diag.actual_rank);
+            try solver.addReplayBatchF64(x_tr_s, r_tr_s, null, n_tr_s, false);
+            try solver.addReplayBatchF64(x_va_s, r_va_s, null, n_va_s, true);
+            const rep = try solver.solveTiledF64(null, &.{ 0.1, 1.0 }, .{
+                .per_channel_lambda = true,
+                .prior_improvement_factor = 0.995,
+            }, dw_out_s);
+            try testing.expect(!rep.kept_prior);
+        }
+
+        try testing.expectEqual(@as(u64, 0), counter.current_bytes);
+        try testing.expect(counter.peak_bytes <= solve_plan.total_estimated_bytes);
+    }
+
     // 3. Honest 27B MemoryPlan verification across primal_exact, projected_full_primal, subspace_supervised & fitToBudget
     {
         const gib: u64 = 1024 * 1024 * 1024;
