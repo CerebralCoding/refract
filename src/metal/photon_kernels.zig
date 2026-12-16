@@ -350,6 +350,19 @@ pub const DequantizeKvBlocksI8Params = extern struct {
     head_dim: u32,
 };
 
+pub const CausalSdpaDensePrefixParams = extern struct {
+    q_len: u32,
+    prefix_len: u32,
+    chunk_size: u32,
+    start_tok_pos: u32,
+    start_chunk_idx: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32 = 0,
+};
+
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
 pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 
@@ -382,6 +395,7 @@ comptime {
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallBgParams) == 48);
     std.debug.assert(@sizeOf(ScoreBlocksQueryParams) == 32);
     std.debug.assert(@sizeOf(SoftmaxAccumBlocksParams) == 32);
+    std.debug.assert(@sizeOf(CausalSdpaDensePrefixParams) == 40);
 }
 
 // ---------------------------------------------------------------------------
@@ -530,6 +544,7 @@ pub const PhotonKernelLib = struct {
     causal_sdpa_swa_recall_bg_indexed_f32: Pipeline,
     quantize_kv_blocks_i8_f32: Pipeline,
     dequantize_kv_blocks_i8_to_f32: Pipeline,
+    causal_sdpa_dense_prefix_tiled_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -693,6 +708,9 @@ pub const PhotonKernelLib = struct {
         var dequantize_kv_blocks_i8_to_f32 = try library.createPipeline("dequantize_kv_blocks_i8_to_f32");
         errdefer dequantize_kv_blocks_i8_to_f32.deinit();
 
+        var causal_sdpa_dense_prefix_tiled_f32 = try library.createPipeline("causal_sdpa_dense_prefix_tiled_f32");
+        errdefer causal_sdpa_dense_prefix_tiled_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -748,10 +766,12 @@ pub const PhotonKernelLib = struct {
             .causal_sdpa_swa_recall_bg_indexed_f32 = causal_sdpa_swa_recall_bg_indexed_f32,
             .quantize_kv_blocks_i8_f32 = quantize_kv_blocks_i8_f32,
             .dequantize_kv_blocks_i8_to_f32 = dequantize_kv_blocks_i8_to_f32,
+            .causal_sdpa_dense_prefix_tiled_f32 = causal_sdpa_dense_prefix_tiled_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.causal_sdpa_dense_prefix_tiled_f32.deinit();
         self.dequantize_kv_blocks_i8_to_f32.deinit();
         self.quantize_kv_blocks_i8_f32.deinit();
         self.causal_sdpa_swa_recall_bg_indexed_f32.deinit();
@@ -3845,6 +3865,65 @@ pub const PhotonKernelLib = struct {
                 v_dst.binding(7),
             },
             &.{BytesBinding.fromValue(DequantizeKvBlocksI8Params, &params, 8)},
+        );
+    }
+
+    /// Phase V (P5-G1): Memory-bounded online-softmax tiled causal dense SDPA over
+    /// `[ephemeral chunk prefix R_1 | all causal candidate tokens 0..p]`.
+    /// Never materializes a `T x T` logits matrix (uses 16 KiB TG SRAM per 8-query block).
+    pub fn encodeCausalSdpaDensePrefixTiled(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_all: BufferSlice,
+        v_all: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        start_tok_pos: usize,
+        start_chunk_idx: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (prefix_len > 0 and chunk_size == 0) return error.InvalidThreadgroupSize;
+        if (self.causal_sdpa_dense_prefix_tiled_f32.max_total_threads_per_threadgroup < 256) {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const params = CausalSdpaDensePrefixParams{
+            .q_len = try checkedU32(q_len),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(@max(chunk_size, 1)),
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .start_chunk_idx = try checkedU32(start_chunk_idx),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+
+        const q_blocks = divCeilU64(@intCast(q_len), 8);
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_dense_prefix_tiled_f32,
+            .{ @intCast(n_heads), q_blocks, 1 },
+            .{ 256, 1, 1 },
+            &.{
+                q.binding(0),
+                k_pref.binding(1),
+                v_pref.binding(2),
+                k_all.binding(3),
+                v_all.binding(4),
+                out.binding(5),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaDensePrefixParams, &params, 6)},
         );
     }
 };

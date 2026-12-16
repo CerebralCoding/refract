@@ -57,4 +57,5 @@ comptime {
     _ = @import("phase5_solver_test.zig");
     _ = @import("compressed_kv_p5_g0_test.zig");
     _ = @import("phase5_corpus_lock_test.zig");
+    _ = @import("phase5_oracle_test.zig");
 }

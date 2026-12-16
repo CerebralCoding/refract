@@ -311,6 +311,19 @@ struct DequantizeKvBlocksI8Params {
     uint head_dim;
 };
 
+struct CausalSdpaDensePrefixParams {
+    uint q_len;
+    uint prefix_len;
+    uint chunk_size;
+    uint start_tok_pos;
+    uint start_chunk_idx;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    float scale;
+    uint _pad0;
+};
+
 inline float nyquist_stride_inv_freq(float base_inv_freq, float rope_stride) {
     if (rope_stride <= 1.0f) {
         return base_inv_freq;
@@ -5467,4 +5480,189 @@ kernel void dequantize_kv_blocks_i8_to_f32(
     const size_t dst_off = (size_t)dst_row * (size_t)kv_stride + (size_t)col;
     k_dst[dst_off] = float(k_i8[src_off]) * sk;
     v_dst[dst_off] = float(v_i8[src_off]) * sv;
+}
+
+// ---------------------------------------------------------------------------
+// 47. Phase V (P5-G1): Memory-Bounded Online-Softmax Tiled Causal Dense SDPA
+//     for dec[1] Candidate Full Causal Dense Prefill Oracle (DD / DS).
+//     Attends over [ephemeral chunk prefix R_1 | all causal tokens 0..p] with
+//     ZERO T x T logit materialization (16 KiB TG SRAM per block).
+//     Grid: (n_heads, ceil(q_len / 8), 1); TG: (256, 1, 1) = 8 SIMD-groups.
+// ---------------------------------------------------------------------------
+
+kernel void causal_sdpa_dense_prefix_tiled_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_pref [[buffer(1)]],
+    device const float* v_pref [[buffer(2)]],
+    device const float* k_all [[buffer(3)]],
+    device const float* v_all [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant CausalSdpaDensePrefixParams& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint q_tg_start = tg_id.y * 8u;
+    if (head >= params.n_heads || q_tg_start >= params.q_len || params.head_dim == 0u || params.head_dim > 256u) {
+        return;
+    }
+
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+    const uint num_chunks = (params.head_dim + 31u) >> 5;
+
+    const uint q_idx = q_tg_start + simd_id;
+    const bool valid_q = (q_idx < params.q_len);
+    const uint p = params.start_tok_pos + q_idx;
+
+    const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+
+    float q_reg[8];
+    float acc[8];
+    for (uint c = 0u; c < num_chunks; ++c) {
+        const uint d = c * 32u + simd_lane;
+        q_reg[c] = (valid_q && d < params.head_dim) ? (q[q_base + d] * params.scale) : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+
+    // Region 1: Ephemeral chunk prefix [0 .. prefix_len - 1] (counted once, exact global normalization)
+    if (valid_q && params.prefix_len > 0u) {
+        const uint pref_chunk = (p / params.chunk_size) - params.start_chunk_idx;
+        const size_t pref_row_base = (size_t)pref_chunk * (size_t)params.prefix_len;
+        for (uint r = 0u; r < params.prefix_len; ++r) {
+            const size_t kv_base = (pref_row_base + (size_t)r) * kv_stride + kv_head_off;
+            device const float* k_src = k_pref + kv_base;
+            device const float* v_src = v_pref + kv_base;
+
+            float partial = 0.0f;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    partial = fma(q_reg[c], k_src[d], partial);
+                }
+            }
+            const float score = simd_sum(partial);
+
+            if (l_i == 0.0f) {
+                m_i = score;
+                l_i = 1.0f;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = v_src[d];
+                    }
+                }
+            } else {
+                const float new_max = max(m_i, score);
+                const float rescale = exp(m_i - new_max);
+                const float weight = exp(score - new_max);
+                l_i = l_i * rescale + weight;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = fma(weight, v_src[d], acc[c] * rescale);
+                    }
+                }
+                m_i = new_max;
+            }
+        }
+    }
+
+    // Region 2: All causal candidate tokens [0 .. p] via 16-row KV tiling in 16 KiB TG SRAM
+    const uint q_tg_end = min(params.q_len, q_tg_start + 8u);
+    const uint max_kv_tg = params.start_tok_pos + q_tg_end;
+    threadgroup float kv_tile[16][256];
+
+    for (uint kv_start = 0u; kv_start < max_kv_tg; kv_start += 16u) {
+        const uint tile_len = min(16u, max_kv_tg - kv_start);
+
+        for (uint tk = simd_id; tk < tile_len; tk += 8u) {
+            const size_t kv_base = (size_t)(kv_start + tk) * kv_stride + kv_head_off;
+            device const float* k_src = k_all + kv_base;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    kv_tile[tk][d] = k_src[d];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float weights[16];
+        uint valid_cnt = 0u;
+        if (valid_q && kv_start <= p) {
+            valid_cnt = min(tile_len, p - kv_start + 1u);
+            float tile_max = -FLT_MAX;
+            for (uint tk = 0u; tk < valid_cnt; ++tk) {
+                float partial = 0.0f;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        partial = fma(q_reg[c], kv_tile[tk][d], partial);
+                    }
+                }
+                const float s = simd_sum(partial);
+                weights[tk] = s;
+                tile_max = max(tile_max, s);
+            }
+
+            const float new_max = (l_i > 0.0f) ? max(m_i, tile_max) : tile_max;
+            const float rescale = (l_i > 0.0f) ? exp(m_i - new_max) : 0.0f;
+            float tile_sum = 0.0f;
+            for (uint tk = 0u; tk < valid_cnt; ++tk) {
+                const float w = exp(weights[tk] - new_max);
+                weights[tk] = w;
+                tile_sum += w;
+            }
+            if (l_i > 0.0f) {
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    acc[c] *= rescale;
+                }
+            }
+            l_i = l_i * rescale + tile_sum;
+            m_i = new_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint tk = simd_id; tk < tile_len; tk += 8u) {
+            const size_t kv_base = (size_t)(kv_start + tk) * kv_stride + kv_head_off;
+            device const float* v_src = v_all + kv_base;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    kv_tile[tk][d] = v_src[d];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_cnt > 0u) {
+            for (uint tk = 0u; tk < valid_cnt; ++tk) {
+                const float w = weights[tk];
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = fma(w, kv_tile[tk][d], acc[c]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_q) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        for (uint c = 0u; c < num_chunks; ++c) {
+            const uint d = c * 32u + simd_lane;
+            if (d < params.head_dim) {
+                out[q_base + d] = acc[c] * inv_l;
+            }
+        }
+    }
 }

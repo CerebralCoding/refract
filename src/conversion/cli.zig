@@ -185,6 +185,47 @@ const CliOptions = struct {
     phase3_bench_repeats: usize = 5,
     phase3_run_capabilities: bool = false,
     phase3_model_label: []const u8 = "photon_cand",
+    // Experimental Phase V P5-G1 2x2 factorial diagnostic oracle & state fidelity (`exp/wsp`)
+    if (opts.phase5_mode) |p5_mode| {
+        try conversion.phase5_oracle.runPhase5OraclePipeline(gpa, io, .{
+            .mode = p5_mode,
+            .hf_dir = opts.hf_dir,
+            .p4_base_dir = opts.phase4_base_dir,
+            .manifest_path = opts.phase4_manifest_path,
+            .suite_name = opts.phase4_suite_name,
+            .photon_rfrt_path = opts.phase2_rfrt_path,
+            .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+            .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_oracle.DEFAULT_PHASE5_LEDGER_PATH,
+            .run_id = opts.phase2_run_id,
+            .model_label = opts.phase3_model_label,
+            .gen_mode = opts.phase5_gen_mode,
+            .max_context_tokens = opts.phase2_max_context,
+            .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+            .bg_mode = opts.phase2_one_softmax_bg,
+            .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+            .bg_adaptive_top_m = opts.phase4_bg_top_m,
+            .router_mode = opts.phase3_router_mode,
+            .router_refresh_interval = opts.phase3_router_refresh,
+            .router_inv_temp = opts.phase3_router_inv_temp,
+            .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+            .use_fused_hint8_decode = opts.phase3_fused_hint8,
+            .recall_repr_mode = opts.phase4_recall_repr,
+            .recall_halo_blocks = opts.phase4_halo_blocks,
+            .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+            .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+            .native_prefill_chunk = opts.phase4_native_prefill_chunk,
+            .eval_windows_limit = opts.phase4_eval_limit,
+            .per_domain_limit = opts.phase4_per_domain_limit,
+            .bootstrap_resamples = opts.phase5_bootstrap_resamples,
+            .run_state_fidelity = opts.phase5_state_fidelity_windows > 0,
+            .state_fidelity_windows = opts.phase5_state_fidelity_windows,
+            .probe_layers_csv = opts.phase5_probe_layers_csv,
+            .seed = opts.seed,
+            .load_drafter = false,
+        }, out);
+        return;
+    }
+
     // Experimental Phase IV strictly gradient-free multi-domain compiler & strict manifest eval (`exp/wsp`)
     phase4_mode: ?conversion.phase4_pipeline.Phase4Mode = null,
     phase4_base_dir: []const u8 = "zig-out/hf-cache/refract-phase4",
@@ -208,6 +249,12 @@ const CliOptions = struct {
     phase4_native_prefill_chunk: usize = 0,
     phase4_needle_skip_dense_e: bool = false,
     phase4_needle_skip_halo_sweep: bool = false,
+    // Experimental Phase V P5-G1 2x2 factorial diagnostic oracle & state fidelity (`exp/wsp`)
+    phase5_mode: ?conversion.phase5_oracle.Phase5Mode = null,
+    phase5_gen_mode: conversion.phase5_oracle.Phase5GenModeSelection = .rec_gen,
+    phase5_state_fidelity_windows: usize = 1,
+    phase5_probe_layers_csv: ?[]const u8 = null,
+    phase5_bootstrap_resamples: usize = 2000,
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -843,6 +890,26 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.phase4_needle_skip_dense_e = true;
         } else if (std.mem.eql(u8, arg, "--p4-skip-halo-sweep")) {
             opts.phase4_needle_skip_halo_sweep = true;
+        } else if (std.mem.eql(u8, arg, "--phase5-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_mode = conversion.phase5_oracle.Phase5Mode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-gen-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_gen_mode = conversion.phase5_oracle.Phase5GenModeSelection.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-state-fidelity-windows")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_state_fidelity_windows = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-probe-layers")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_probe_layers_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-bootstrap-resamples")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_bootstrap_resamples = try std.fmt.parseInt(usize, args[i], 10);
         } else {
             return error.InvalidArguments;
         }
@@ -1483,6 +1550,47 @@ pub fn main(init: std.process.Init) !void {
             formatSec(nowNs() -| t0),
         });
         try out.flush();
+        return;
+    }
+
+    // Experimental Phase V P5-G1 2x2 factorial diagnostic oracle & state fidelity (`exp/wsp`)
+    if (opts.phase5_mode) |p5_mode| {
+        try conversion.phase5_oracle.runPhase5OraclePipeline(gpa, io, .{
+            .mode = p5_mode,
+            .hf_dir = opts.hf_dir,
+            .p4_base_dir = opts.phase4_base_dir,
+            .manifest_path = opts.phase4_manifest_path,
+            .suite_name = opts.phase4_suite_name,
+            .photon_rfrt_path = opts.phase2_rfrt_path,
+            .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+            .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_oracle.DEFAULT_PHASE5_LEDGER_PATH,
+            .run_id = opts.phase2_run_id,
+            .model_label = opts.phase3_model_label,
+            .gen_mode = opts.phase5_gen_mode,
+            .max_context_tokens = opts.phase2_max_context,
+            .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+            .bg_mode = opts.phase2_one_softmax_bg,
+            .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+            .bg_adaptive_top_m = opts.phase4_bg_top_m,
+            .router_mode = opts.phase3_router_mode,
+            .router_refresh_interval = opts.phase3_router_refresh,
+            .router_inv_temp = opts.phase3_router_inv_temp,
+            .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+            .use_fused_hint8_decode = opts.phase3_fused_hint8,
+            .recall_repr_mode = opts.phase4_recall_repr,
+            .recall_halo_blocks = opts.phase4_halo_blocks,
+            .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+            .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+            .native_prefill_chunk = opts.phase4_native_prefill_chunk,
+            .eval_windows_limit = opts.phase4_eval_limit,
+            .per_domain_limit = opts.phase4_per_domain_limit,
+            .bootstrap_resamples = opts.phase5_bootstrap_resamples,
+            .run_state_fidelity = opts.phase5_state_fidelity_windows > 0,
+            .state_fidelity_windows = opts.phase5_state_fidelity_windows,
+            .probe_layers_csv = opts.phase5_probe_layers_csv,
+            .seed = opts.seed,
+            .load_drafter = false,
+        }, out);
         return;
     }
 

@@ -44,6 +44,7 @@ pub const GenerationMode = generation.GenerationMode;
 pub const GenerationCounters = generation.GenerationCounters;
 pub const SessionConfig = generation.SessionConfig;
 pub const SparseRouterMode = generation.SparseRouterMode;
+pub const Phase5OracleMode = generation.session.Phase5OracleMode;
 pub const StopReason = generation.StopReason;
 pub const StepResult = generation.StepResult;
 pub const GenerateOptions = generation.GenerateOptions;
@@ -3770,6 +3771,7 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
         bg_block_size,
         swa_gdn,
         recall_ctx,
+        false,
     );
 }
 
@@ -3805,6 +3807,7 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffsetTiled(
     bg_block_size: usize,
     swa_gdn: ?*MetalGdnStackState,
     recall_ctx: ?MetalPrefillRecallCtx,
+    dense_exact_prefill: bool,
 ) RuntimeError!void {
     const kernels = lin.kernels;
     const d = cfg.d_model;
@@ -4224,7 +4227,30 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffsetTiled(
                 }
             }
 
-            if (recall_ctx) |rctx| {
+            if (dense_exact_prefill) {
+                const okv = capture_oracle_k orelse return error.KvCacheOverflow;
+                if (start_tok_pos + num_tokens > okv.capacity) return error.KvCacheOverflow;
+                // Ensure newly copied [start_tok_pos .. start_tok_pos + num_tokens) KV rows are visible before dense SDPA.
+                enc.memoryBarrier();
+                const ok_bufs = try okv.layerBuffers(layer_idx);
+                try kernels.encodeCausalSdpaDensePrefixTiled(
+                    enc,
+                    q_tok,
+                    k_pref,
+                    v_pref,
+                    ok_bufs.k_cache,
+                    ok_bufs.v_cache,
+                    attn_ctx,
+                    num_tokens,
+                    r_1,
+                    c_1,
+                    start_tok_pos,
+                    start_chunk_idx,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                );
+            } else if (recall_ctx) |rctx| {
                 const rkv_bufs = try rctx.recall_kv.layerBuffers(layer_idx);
                 try kernels.encodeCausalSdpaSwaRecallPrefillWithHalo(
                     enc,
@@ -4490,6 +4516,181 @@ const DecodeArenaLayout = struct {
     }
 };
 
+/// Maximum number of `dec[1]` layers captured simultaneously by `MetalStateProbe`.
+pub const MAX_STATE_PROBE_LAYERS: usize = 16;
+
+/// Opt-in zero-overhead (when detached) diagnostic state/activation capture buffer for
+/// Phase V §3.3 state fidelity instrumentation during single-token `dec[1]` forward steps.
+pub const MetalStateProbe = struct {
+    pub const SlotLayout = struct {
+        layer_idx: usize = 0,
+        is_gdn: bool = false,
+        hidden_in_off: u64 = 0,
+        gdn_a_off: u64 = 0,
+        gdn_b_off: u64 = 0,
+        gdn_z_off: u64 = 0,
+        gdn_out_off: u64 = 0,
+        attn_ctx_off: u64 = 0,
+        layer_out_off: u64 = 0,
+    };
+
+    d_model: usize = 0,
+    q_dim: usize = 0,
+    gdn_hv: usize = 0,
+    gdn_val_dim: usize = 0,
+    n_slots: usize = 0,
+    slots: [MAX_STATE_PROBE_LAYERS]SlotLayout = @splat(.{}),
+    buf: ?Buffer = null,
+    captured_step_pos: usize = 0,
+    has_capture: bool = false,
+
+    pub fn init(device: *Device, cfg: *const PhotonConfig, layer_ids: []const usize) RuntimeError!MetalStateProbe {
+        var probe = MetalStateProbe{
+            .d_model = cfg.d_model,
+            .q_dim = cfg.n_heads * cfg.head_dim,
+            .gdn_hv = if (cfg.has_gdn_layers) cfg.linear_num_value_heads else 0,
+            .gdn_val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0,
+        };
+        const n_dec0 = cfg.decLayersAt(0);
+        const mask = if (cfg.has_gdn_layers) cfg.dec_gdn_mask[0] else 0;
+        var planner = ArenaPlanner{};
+
+        for (layer_ids) |li| {
+            if (li >= n_dec0) continue;
+            if (probe.n_slots >= MAX_STATE_PROBE_LAYERS) break;
+            // Skip duplicates
+            var dup = false;
+            for (0..probe.n_slots) |prev| {
+                if (probe.slots[prev].layer_idx == li) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            const is_gdn = cfg.has_gdn_layers and li < 64 and ((mask & (@as(u64, 1) << @intCast(li))) != 0);
+            var sl = SlotLayout{
+                .layer_idx = li,
+                .is_gdn = is_gdn,
+                .hidden_in_off = try planner.reserveFloats(probe.d_model),
+                .layer_out_off = try planner.reserveFloats(probe.d_model),
+            };
+            if (is_gdn) {
+                sl.gdn_a_off = try planner.reserveFloats(probe.gdn_hv);
+                sl.gdn_b_off = try planner.reserveFloats(probe.gdn_hv);
+                sl.gdn_z_off = try planner.reserveFloats(probe.gdn_val_dim);
+                sl.gdn_out_off = try planner.reserveFloats(probe.gdn_val_dim);
+            } else {
+                sl.attn_ctx_off = try planner.reserveFloats(probe.q_dim);
+            }
+            probe.slots[probe.n_slots] = sl;
+            probe.n_slots += 1;
+        }
+        if (probe.n_slots > 0) {
+            probe.buf = try device.allocShared(planner.totalBytes());
+            @memset(try probe.buf.?.asSliceMut(f32), 0.0);
+        }
+        return probe;
+    }
+
+    pub fn deinit(self: *MetalStateProbe) void {
+        if (self.buf) |*b| {
+            b.deinit();
+            self.buf = null;
+        }
+        self.n_slots = 0;
+        self.has_capture = false;
+    }
+
+    pub fn slotForLayer(self: *const MetalStateProbe, layer_idx: usize) ?*const SlotLayout {
+        for (0..self.n_slots) |i| {
+            if (self.slots[i].layer_idx == layer_idx) return &self.slots[i];
+        }
+        return null;
+    }
+
+    fn sliceAt(self: *const MetalStateProbe, byte_off: u64, len: usize) RuntimeError![]const f32 {
+        const b = if (self.buf) |*br| br else return &.{};
+        const all = try b.asSliceConst(f32);
+        const start: usize = @intCast(byte_off / @sizeOf(f32));
+        return all[start .. start + len];
+    }
+
+    pub fn hiddenIn(self: *const MetalStateProbe, slot: *const SlotLayout) RuntimeError![]const f32 {
+        return self.sliceAt(slot.hidden_in_off, self.d_model);
+    }
+
+    pub fn layerOut(self: *const MetalStateProbe, slot: *const SlotLayout) RuntimeError![]const f32 {
+        return self.sliceAt(slot.layer_out_off, self.d_model);
+    }
+
+    pub fn gdnA(self: *const MetalStateProbe, slot: *const SlotLayout) RuntimeError![]const f32 {
+        return self.sliceAt(slot.gdn_a_off, self.gdn_hv);
+    }
+
+    pub fn gdnB(self: *const MetalStateProbe, slot: *const SlotLayout) RuntimeError![]const f32 {
+        return self.sliceAt(slot.gdn_b_off, self.gdn_hv);
+    }
+
+    pub fn gdnZ(self: *const MetalStateProbe, slot: *const SlotLayout) RuntimeError![]const f32 {
+        return self.sliceAt(slot.gdn_z_off, self.gdn_val_dim);
+    }
+
+    pub fn gdnOut(self: *const MetalStateProbe, slot: *const SlotLayout) RuntimeError![]const f32 {
+        return self.sliceAt(slot.gdn_out_off, self.gdn_val_dim);
+    }
+
+    pub fn attnCtx(self: *const MetalStateProbe, slot: *const SlotLayout) RuntimeError![]const f32 {
+        return self.sliceAt(slot.attn_ctx_off, self.q_dim);
+    }
+};
+
+pub const MetalGdnStateSnapshot = struct {
+    allocator: std.mem.Allocator,
+    conv_state: []f32, // [conv_dim * conv_kernel_dim]
+    ssm_state: []f32, // [H_v * d_k * d_v]
+
+    pub fn deinit(self: *MetalGdnStateSnapshot) void {
+        self.allocator.free(self.conv_state);
+        self.allocator.free(self.ssm_state);
+    }
+};
+
+pub const MetalGdnGateParamsSnapshot = struct {
+    allocator: std.mem.Allocator,
+    a_log: []f32, // [H_v]
+    dt_bias: []f32, // [H_v]
+
+    pub fn deinit(self: *MetalGdnGateParamsSnapshot) void {
+        self.allocator.free(self.a_log);
+        self.allocator.free(self.dt_bias);
+    }
+};
+
+pub const MetalKvLayerSnapshot = struct {
+    allocator: std.mem.Allocator,
+    k: []f32, // [count * n_kv_heads * head_dim]
+    v: []f32, // [count * n_kv_heads * head_dim]
+
+    pub fn deinit(self: *MetalKvLayerSnapshot) void {
+        self.allocator.free(self.k);
+        self.allocator.free(self.v);
+    }
+};
+
+pub const MetalSwaRingSnapshot = struct {
+    allocator: std.mem.Allocator,
+    k: []f32, // [count * n_kv_heads * head_dim] chronological [start_pos .. start_pos + count)
+    v: []f32,
+    start_pos: usize,
+    count: usize,
+
+    pub fn deinit(self: *MetalSwaRingSnapshot) void {
+        self.allocator.free(self.k);
+        self.allocator.free(self.v);
+    }
+};
+
 /// Hardware-native Apple Silicon Metal PHOTON inference engine supporting `.hier_gen`,
 /// `.hier_gen_meta`, and `.rec_gen` for arbitrary `L >= 1` and uniform/nonuniform `C_l`.
 ///
@@ -4614,6 +4815,8 @@ pub const MetalSession = struct {
     // P3-G4: Deferred exact M = (r_1 + 1) coarse-prefix + next-token fused batching state.
     dec0_prefix_pending: bool = false,
     dec0_prefix_chunk_idx: usize = 0,
+    // P5-G1: Optional diagnostic activation/gate probe (null in production = zero overhead).
+    state_probe: ?*MetalStateProbe = null,
 
     // Host open-token bookkeeping
     open_tokens: []u32,
@@ -4743,6 +4946,11 @@ pub const MetalSession = struct {
         if (effective_sparse_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidSessionConfig;
         if (config.top_logprobs > generation.MAX_TOP_LOGPROBS) return error.InvalidSessionConfig;
         if (config.top_logprobs > 0 and !config.return_logprobs) return error.InvalidSessionConfig;
+        if (config.phase5_oracle_mode.isReservedG2()) return error.UnsupportedMode;
+        if (config.phase5_oracle_mode != .none and cfg.local_swa_window == 0) return error.UnsupportedMode;
+        if (config.phase5_oracle_mode.usesSparseHierDecode() and config.recall_repr_mode.isDiagnosticOracle()) {
+            return error.InvalidSessionConfig;
+        }
 
         var owned_int8: ?Int8KernelLib = if ((weights.precision.isQuantizedI8() or weights.has_hint8_weights) and borrowed_int8_kernels == null)
             try Int8KernelLib.init(device)
@@ -4875,8 +5083,11 @@ pub const MetalSession = struct {
             null;
         errdefer if (indexer_k_buf) |*b| b.deinit();
 
-        const q_aware_router = (effective_sparse_recall_k > 0) and isQueryAwareRouter(config.sparse_router_mode);
-        const need_bg_summary = (config.one_softmax_bg_mode != .none or q_aware_router) and cfg.local_swa_window > 0;
+        const dense_prefill_oracle = config.phase5_oracle_mode.usesDenseExactPrefill();
+        const dense_decode_oracle = config.recall_repr_mode == .dense_exact_kv_oracle or
+            config.phase5_oracle_mode.usesDenseExactDecode();
+        const q_aware_router = (effective_sparse_recall_k > 0) and isQueryAwareRouter(config.sparse_router_mode) and !dense_decode_oracle;
+        const need_bg_summary = !dense_decode_oracle and (config.one_softmax_bg_mode != .none or q_aware_router) and cfg.local_swa_window > 0;
         const bg_cap: usize = if (need_bg_summary)
             (config.max_context_tokens / @max(meta_size, 1)) + 2
         else
@@ -4901,6 +5112,8 @@ pub const MetalSession = struct {
 
         const need_oracle_kv = (q_aware_router and config.sparse_router_mode == .candidate_exact_mass_oracle) or
             config.recall_repr_mode.isDiagnosticOracle() or
+            dense_prefill_oracle or
+            dense_decode_oracle or
             config.capture_exact_kv_diagnostic;
         var oracle_exact_k: ?MetalKvCache = if (need_oracle_kv and cfg.local_swa_window > 0)
             try MetalKvCache.initCompact(device, cfg.decLayersAt(0), dec0_gdn_mask, cfg.n_kv_heads, cfg.head_dim, config.max_context_tokens)
@@ -4908,7 +5121,7 @@ pub const MetalSession = struct {
             null;
         errdefer if (oracle_exact_k) |*ok| ok.deinit();
 
-        var bg_log_w_buf: ?Buffer = if (config.one_softmax_bg_mode != .none and bg_cap > 0)
+        var bg_log_w_buf: ?Buffer = if (!dense_decode_oracle and config.one_softmax_bg_mode != .none and bg_cap > 0)
             try device.allocShared(bg_cap * @sizeOf(f32))
         else
             null;
@@ -4940,7 +5153,7 @@ pub const MetalSession = struct {
         var compressed_kv_write_slots: ?Buffer = null;
         errdefer if (compressed_kv_write_slots) |*b| b.deinit();
 
-        if (config.recall_repr_mode == .compressed_kv_int8 and cfg.local_swa_window > 0 and meta_size > 0) {
+        if (!dense_decode_oracle and config.recall_repr_mode == .compressed_kv_int8 and cfg.local_swa_window > 0 and meta_size > 0) {
             var n_full_l: usize = 0;
             for (0..cfg.decLayersAt(0)) |li| {
                 if (dec0_gdn_mask == 0 or li >= 64 or ((dec0_gdn_mask & (@as(u64, 1) << @intCast(li))) == 0)) n_full_l += 1;
@@ -5826,8 +6039,27 @@ pub const MetalSession = struct {
         return self.compressed_kv_plan;
     }
 
+    pub fn isDenseExactPrefill(self: *const MetalSession) bool {
+        return self.config.phase5_oracle_mode.usesDenseExactPrefill();
+    }
+
+    pub fn isDenseExactDecode(self: *const MetalSession) bool {
+        return self.config.recall_repr_mode == .dense_exact_kv_oracle or
+            self.config.phase5_oracle_mode.usesDenseExactDecode();
+    }
+
+    pub fn attachStateProbe(self: *MetalSession, probe: ?*MetalStateProbe) void {
+        self.state_probe = probe;
+    }
+
     fn finishDecodeStepPostSubmit(self: *MetalSession) RuntimeError!void {
         self.commitPendingCompressedKvWrites();
+        if (self.isDenseExactDecode()) {
+            self.recall_scores_pending_meta_g = 0;
+            self.router_scores_pending_elig = 0;
+            self.recall_kv_dirty = false;
+            return;
+        }
         if (self.effective_sparse_recall_k == 0) return;
         const cfg = &self.weights.config;
         const meta_size = self.cum_strides[cfg.num_levels];
@@ -6378,15 +6610,14 @@ pub const MetalSession = struct {
         const d_v = cfg.linear_value_head_dim;
         const ck = cfg.linear_conv_kernel_dim;
 
-        if (!disable_recall_and_bg and self.recall_kv_dirty) {
-            try self.encodeEnsureRecallKvMaterialized(enc);
-        }
-
         const p = self.swa_tokens_written;
         const skv = &self.swa_kv;
         const dense_exact_mode = !disable_recall_and_bg and
-            self.config.recall_repr_mode == .dense_exact_kv_oracle and
+            self.isDenseExactDecode() and
             self.oracle_exact_k != null;
+        if (!disable_recall_and_bg and !dense_exact_mode and self.recall_kv_dirty) {
+            try self.encodeEnsureRecallKvMaterialized(enc);
+        }
         const recall_len: usize = if (dense_exact_mode)
             (if (p > swa_window) @min(p - swa_window, self.oracle_exact_k.?.len) else 0)
         else if (!disable_recall_and_bg)
@@ -6580,6 +6811,23 @@ pub const MetalSession = struct {
                 try ik.encodeGemvHint8PcPreRotatedAddResidual(enc, x_rot, lw.w_down.hint8_pc.weights, lw.w_down.hint8_pc.scales, null, scratch.mid, layer_out, bm, d, ff);
                 if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 3;
                 enc.memoryBarrier();
+                if (!disable_recall_and_bg) {
+                    if (self.state_probe) |probe| {
+                        if (probe.buf) |*pbuf| {
+                            if (probe.slotForLayer(layer_idx)) |sl| {
+                                try encodeCopyFloats(self.kernels, enc, sliceRowOffset(layer_in, r_1, d), BufferSlice.at(pbuf, sl.hidden_in_off), 1, d);
+                                try encodeCopyFloats(self.kernels, enc, sliceRowOffset(gdn_a, r_1, hv), BufferSlice.at(pbuf, sl.gdn_a_off), 1, hv);
+                                try encodeCopyFloats(self.kernels, enc, sliceRowOffset(gdn_b, r_1, hv), BufferSlice.at(pbuf, sl.gdn_b_off), 1, hv);
+                                try encodeCopyFloats(self.kernels, enc, sliceRowOffset(gdn_z, r_1, val_dim), BufferSlice.at(pbuf, sl.gdn_z_off), 1, val_dim);
+                                try encodeCopyFloats(self.kernels, enc, sliceRowOffset(gdn_out, r_1, val_dim), BufferSlice.at(pbuf, sl.gdn_out_off), 1, val_dim);
+                                try encodeCopyFloats(self.kernels, enc, sliceRowOffset(layer_out, r_1, d), BufferSlice.at(pbuf, sl.layer_out_off), 1, d);
+                                enc.memoryBarrier();
+                                probe.captured_step_pos = p;
+                                probe.has_capture = true;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -6798,6 +7046,20 @@ pub const MetalSession = struct {
             try ik.encodeGemvHint8PcPreRotatedAddResidual(enc, x_rot, lw.w_down.hint8_pc.weights, lw.w_down.hint8_pc.scales, null, scratch.mid, layer_out, bm, d, ff);
             if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 3;
             enc.memoryBarrier();
+            if (!disable_recall_and_bg) {
+                if (self.state_probe) |probe| {
+                    if (probe.buf) |*pbuf| {
+                        if (probe.slotForLayer(layer_idx)) |sl| {
+                            try encodeCopyFloats(self.kernels, enc, sliceRowOffset(layer_in, r_1, d), BufferSlice.at(pbuf, sl.hidden_in_off), 1, d);
+                            try encodeCopyFloats(self.kernels, enc, ctx_tok, BufferSlice.at(pbuf, sl.attn_ctx_off), 1, q_dim);
+                            try encodeCopyFloats(self.kernels, enc, sliceRowOffset(layer_out, r_1, d), BufferSlice.at(pbuf, sl.layer_out_off), 1, d);
+                            enc.memoryBarrier();
+                            probe.captured_step_pos = p;
+                            probe.has_capture = true;
+                        }
+                    }
+                }
+            }
 
             // 5. Query-aware router scoring, oracle K capture, and block summary for token row r_1
             if (score_query_elig > 0 and layer_idx >= min_router_layer and self.router_raw_scores != null and self.router_block_scores != null and self.bg_summary_kv != null) {
@@ -6959,15 +7221,14 @@ pub const MetalSession = struct {
         }
         std.debug.assert(swa_window > 0 and m >= 1 and self.dec_kv[0].len == r_1);
 
-        if (!disable_recall_and_bg and self.recall_kv_dirty) {
-            try self.encodeEnsureRecallKvMaterialized(enc);
-        }
-
         const p = self.swa_tokens_written;
         const skv = &self.swa_kv;
         const dense_exact_mode = !disable_recall_and_bg and
-            self.config.recall_repr_mode == .dense_exact_kv_oracle and
+            self.isDenseExactDecode() and
             self.oracle_exact_k != null;
+        if (!disable_recall_and_bg and !dense_exact_mode and self.recall_kv_dirty) {
+            try self.encodeEnsureRecallKvMaterialized(enc);
+        }
         const recall_len: usize = if (dense_exact_mode)
             (if (p > swa_window) @min(p - swa_window, self.oracle_exact_k.?.len) else 0)
         else if (!disable_recall_and_bg)
@@ -7104,6 +7365,23 @@ pub const MetalSession = struct {
                     layer_out,
                     m,
                 );
+                if (!disable_recall_and_bg and m == 1) {
+                    if (self.state_probe) |probe| {
+                        if (probe.buf) |*pbuf| {
+                            if (probe.slotForLayer(layer_idx)) |sl| {
+                                try encodeCopyFloats(self.kernels, enc, layer_in, BufferSlice.at(pbuf, sl.hidden_in_off), 1, cfg.d_model);
+                                try encodeCopyFloats(self.kernels, enc, BufferSlice.at(&self.decode_arena, self.decode_layout.tf.gdn_a), BufferSlice.at(pbuf, sl.gdn_a_off), 1, cfg.linear_num_value_heads);
+                                try encodeCopyFloats(self.kernels, enc, BufferSlice.at(&self.decode_arena, self.decode_layout.tf.gdn_b), BufferSlice.at(pbuf, sl.gdn_b_off), 1, cfg.linear_num_value_heads);
+                                try encodeCopyFloats(self.kernels, enc, BufferSlice.at(&self.decode_arena, self.decode_layout.tf.gdn_z), BufferSlice.at(pbuf, sl.gdn_z_off), 1, cfg.gdnValueDim());
+                                try encodeCopyFloats(self.kernels, enc, BufferSlice.at(&self.decode_arena, self.decode_layout.tf.gdn_out), BufferSlice.at(pbuf, sl.gdn_out_off), 1, cfg.gdnValueDim());
+                                try encodeCopyFloats(self.kernels, enc, layer_out, BufferSlice.at(pbuf, sl.layer_out_off), 1, cfg.d_model);
+                                enc.memoryBarrier();
+                                probe.captured_step_pos = p;
+                                probe.has_capture = true;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -7170,6 +7448,20 @@ pub const MetalSession = struct {
                     swa_window,
                     p,
                 );
+            }
+            if (!disable_recall_and_bg and m == 1) {
+                if (self.state_probe) |probe| {
+                    if (probe.buf) |*pbuf| {
+                        if (probe.slotForLayer(layer_idx)) |sl| {
+                            try encodeCopyFloats(self.kernels, enc, layer_in, BufferSlice.at(pbuf, sl.hidden_in_off), 1, cfg.d_model);
+                            try encodeCopyFloats(self.kernels, enc, scratch.attn_ctx, BufferSlice.at(pbuf, sl.attn_ctx_off), 1, cfg.n_heads * cfg.head_dim);
+                            try encodeCopyFloats(self.kernels, enc, layer_out, BufferSlice.at(pbuf, sl.layer_out_off), 1, cfg.d_model);
+                            enc.memoryBarrier();
+                            probe.captured_step_pos = p;
+                            probe.has_capture = true;
+                        }
+                    }
+                }
             }
             // P3-G2: Query-aware candidate-space block scoring using live post-RoPE `scratch.q`.
             if (score_query_elig > 0 and m == 1 and layer_idx >= min_router_layer and self.router_raw_scores != null and self.router_block_scores != null and self.bg_summary_kv != null) {
@@ -7362,7 +7654,7 @@ pub const MetalSession = struct {
     ) RuntimeError!void {
         const cfg = &self.weights.config;
         var score_elig: usize = 0;
-        if (self.effective_sparse_recall_k > 0 and self.config.recall_repr_mode != .dense_exact_kv_oracle and isQueryAwareRouter(self.config.sparse_router_mode) and self.bg_blocks_written > 0) {
+        if (self.effective_sparse_recall_k > 0 and !self.isDenseExactDecode() and isQueryAwareRouter(self.config.sparse_router_mode) and self.bg_blocks_written > 0) {
             const meta_stride = self.cum_strides[cfg.num_levels];
             const elig_raw = photon.ops.eligibleRecallBlockCount(self.swa_tokens_written / meta_stride, meta_stride, cfg.local_swa_window);
             const elig = @min(elig_raw, self.bg_blocks_written);
@@ -7407,7 +7699,8 @@ pub const MetalSession = struct {
     pub fn prefill(self: *MetalSession, prompt: []const u32) RuntimeError!void {
         const cfg = &self.weights.config;
         const rmode = self.config.sparse_router_mode;
-        if (self.effective_sparse_recall_k > 0 and ((isQueryAwareRouter(rmode) and rmode != .candidate_exact_mass_oracle) or rmode == .fixed_trace) and
+        if (self.config.phase5_oracle_mode == .none and
+            self.effective_sparse_recall_k > 0 and ((isQueryAwareRouter(rmode) and rmode != .candidate_exact_mass_oracle) or rmode == .fixed_trace) and
             self.config.mode == .rec_gen and cfg.local_swa_window > 0 and prompt.len > cfg.local_swa_window + 32)
         {
             const tail: usize = 8;
@@ -8870,21 +9163,25 @@ pub const MetalSession = struct {
             (SWA_PREFILL_TILE_TOKENS / meta_size) * meta_size
         else
             @max(meta_size, SWA_PREFILL_TILE_TOKENS);
+        const p5_mode = self.config.phase5_oracle_mode;
+        const dense_prefill_oracle = p5_mode.usesDenseExactPrefill();
+        const dense_decode_oracle = self.isDenseExactDecode();
         const router_mode = self.config.sparse_router_mode;
-        const q_aware_mode = (self.effective_sparse_recall_k > 0) and isQueryAwareRouter(router_mode);
+        const q_aware_mode = (self.effective_sparse_recall_k > 0) and isQueryAwareRouter(router_mode) and !dense_decode_oracle;
         const prefill_num_metas: usize = if (use_swa_prefill) ((active_prompt.len - 1) / meta_size) + 1 else 0;
         const prefill_g_next: usize = if (use_swa_prefill) active_prompt.len / meta_size else 0;
         const elig_last_tok: usize = if (use_swa_prefill and self.effective_sparse_recall_k > 0)
             photon.ops.eligibleRecallBlockCount((active_prompt.len - 1) / meta_size, meta_size, cfg.local_swa_window)
         else
             0;
+        const use_p5_two_stage = p5_mode != .none and active_prompt.len >= 2;
         const use_p4_two_stage_recall = (self.config.recall_repr_mode != .stateless_halo or
             self.config.recall_halo_blocks > 1 or
             router_mode == .fixed_trace or
             router_mode == .needle_oracle) and
             active_prompt.len >= 2 and
             (elig_last_tok > 0 or self.config.recall_repr_mode == .dense_exact_kv_oracle);
-        const use_query_aware_probe = (q_aware_mode and active_prompt.len >= 2 and elig_last_tok > 0 and self.bg_summary_kv != null) or use_p4_two_stage_recall;
+        const use_query_aware_probe = (q_aware_mode and active_prompt.len >= 2 and elig_last_tok > 0 and self.bg_summary_kv != null) or use_p4_two_stage_recall or use_p5_two_stage;
         const prefill_max_elig: usize = if (use_swa_prefill and self.effective_sparse_recall_k > 0 and !use_query_aware_probe and !q_aware_mode and q_counts[num_levels] > 0)
             photon.ops.eligibleRecallBlockCount(@max(prefill_num_metas - 1, prefill_g_next), meta_size, cfg.local_swa_window)
         else
@@ -8915,7 +9212,7 @@ pub const MetalSession = struct {
             // offset `S <= T - (N * W + 1)`.
             const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             const dec0_has_gdn = cfg.has_gdn_layers and cfg.dec_gdn_mask[0] != 0;
-            tail_meta_start = if (!dec0_has_gdn and self.bg_summary_kv == null and self.compressed_kv_i8 == null and self.oracle_exact_k == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
+            tail_meta_start = if (self.config.phase5_oracle_mode == .none and !dec0_has_gdn and self.bg_summary_kv == null and self.compressed_kv_i8 == null and self.oracle_exact_k == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
                 0;
@@ -9280,6 +9577,37 @@ pub const MetalSession = struct {
                             d_h_idx,
                             num_full,
                         );
+                    } else if (use_query_aware_probe and !dense_decode_oracle and elig_last_tok > 0 and self.recall_scores_readback != null and self.decode_layout.has_indexer) {
+                        const g_last = (active_prompt.len - 1) / meta_size;
+                        if (g_last >= 1 and g_last <= num_full) {
+                            if (newly_encoded > 0) enc.memoryBarrier();
+                            const q_src_off = prefill_enc_offs[lvl] + @as(u64, @intCast((g_last - 1) * d_model)) * @sizeOf(f32);
+                            const idx_q_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.indexer_q);
+                            try self.kernels.encodeLinear(
+                                &enc,
+                                BufferSlice.at(arena_ref, q_src_off),
+                                self.weights.indexerWQ(),
+                                null,
+                                idx_q_slice,
+                                1,
+                                d_idx,
+                                d_model,
+                            );
+                            enc.memoryBarrier();
+                            try self.kernels.encodeLightningIndexerScores(
+                                &enc,
+                                idx_q_slice,
+                                idx_k_slice,
+                                self.weights.indexerWHead(),
+                                BufferSlice.whole(&self.recall_scores_readback.?),
+                                1,
+                                g_last,
+                                g_last - 1,
+                                h_idx,
+                                d_h_idx,
+                                g_last,
+                            );
+                        }
                     }
                     enc.memoryBarrier();
                 }
@@ -9797,7 +10125,7 @@ pub const MetalSession = struct {
                     (tail_n_pref_1 - tile_chunk_off)
                 else
                     (tile_len + c_1 - 1) / c_1;
-                const tile_halo: usize = @min(tile_tok_off, @as(usize, cfg.local_swa_window));
+                const tile_halo: usize = if (dense_prefill_oracle) 0 else @min(tile_tok_off, @as(usize, cfg.local_swa_window));
 
                 const cond_tile = sliceRowOffset(cond_l1, tile_chunk_off, d_model);
                 try prefill_lin.encodeConverter(&enc, cond_tile, self.weights.converter(0), u_l1_slice, tile_n_chunks, d_model, r_1, d_0_dec);
@@ -9858,6 +10186,7 @@ pub const MetalSession = struct {
                     meta_size,
                     &self.swa_gdn,
                     if (use_query_aware_probe) null else prefill_recall_ctx,
+                    dense_prefill_oracle,
                 );
 
                 last_tile_len = tile_len;
@@ -9909,7 +10238,7 @@ pub const MetalSession = struct {
                 var gdn_backup_buf: ?Buffer = null;
                 defer if (gdn_backup_buf) |*gb| gb.deinit();
 
-                if (q_aware_mode and self.config.recall_repr_mode != .dense_exact_kv_oracle) {
+                if (!dense_decode_oracle and q_aware_mode and elig_probe > 0 and self.router_block_scores != null) {
                     // Stage 2: Causal query probe on final prompt token `T_p - 1` (preserves pre-`T_p-1` GDN state).
                     cmd = try self.device.beginCommandBuffer();
                     if (self.swa_gdn.buf) |*sgb| {
@@ -9952,19 +10281,33 @@ pub const MetalSession = struct {
                         self.resident_recall_count = 0;
                         if (self.recall_kv) |*rkv| rkv.len = 0;
                     }
-                } else if (self.config.recall_repr_mode != .dense_exact_kv_oracle and self.effective_sparse_recall_k > 0) {
-                    // Non-query selection (`needle_oracle`, `fixed_trace`, `recent_eligible`, `random_eligible`):
+                } else if (!dense_decode_oracle and self.effective_sparse_recall_k > 0 and elig_probe > 0) {
                     const k_blk: usize = @intCast(self.effective_sparse_recall_k);
-                    const targets_slice = if (router_mode == .fixed_trace) self.config.fixed_recall_blocks else self.config.oracle_target_blocks;
-                    const n_sel = selectBlocksNonQuery(
-                        router_mode,
-                        elig_probe,
-                        k_blk,
-                        self.config.router_seed,
-                        @intCast(self.swa_tokens_written),
-                        targets_slice,
-                        &self.pending_recall_blocks,
-                    );
+                    const n_sel = if (router_mode == .lightning_indexer and self.recall_scores_readback != null) blk: {
+                        const g_last = (active_prompt.len - 1) / meta_size;
+                        const scores_all = try self.recall_scores_readback.?.asSliceConst(f32);
+                        break :blk if (g_last > 0 and g_last <= scores_all.len)
+                            photon.ops.selectTopKRecallBlocks(
+                                scores_all[0..g_last],
+                                elig_probe,
+                                k_blk,
+                                &self.pending_recall_blocks,
+                            )
+                        else
+                            0;
+                    } else blk: {
+                        // Non-query selection (`needle_oracle`, `fixed_trace`, `recent_eligible`, `random_eligible`):
+                        const targets_slice = if (router_mode == .fixed_trace) self.config.fixed_recall_blocks else self.config.oracle_target_blocks;
+                        break :blk selectBlocksNonQuery(
+                            router_mode,
+                            elig_probe,
+                            k_blk,
+                            self.config.router_seed,
+                            @intCast(self.swa_tokens_written),
+                            targets_slice,
+                            &self.pending_recall_blocks,
+                        );
+                    };
                     self.pending_recall_count = n_sel;
                     self.recall_kv_dirty = (n_sel > 0);
                     self.last_eligible_blocks = elig_probe;
@@ -9973,6 +10316,12 @@ pub const MetalSession = struct {
                         self.resident_recall_count = 0;
                         if (self.recall_kv) |*rkv| rkv.len = 0;
                     }
+                } else {
+                    self.pending_recall_count = 0;
+                    self.recall_kv_dirty = false;
+                    self.resident_recall_count = 0;
+                    self.last_eligible_blocks = if (dense_decode_oracle) 0 else elig_probe;
+                    if (self.recall_kv) |*rkv| rkv.len = 0;
                 }
 
                 // Stage 3: Restore pre-`T_p-1` GDN state (if probed), materialize selected `recall_kv`, and run final token `T_p - 1`.
@@ -10556,7 +10905,7 @@ pub const MetalSession = struct {
             }
             const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             const dec0_has_gdn = cfg.has_gdn_layers and cfg.dec_gdn_mask[0] != 0;
-            tail_meta_start = if (!dec0_has_gdn and self.bg_summary_kv == null and self.compressed_kv_i8 == null and self.oracle_exact_k == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
+            tail_meta_start = if (self.config.phase5_oracle_mode == .none and !dec0_has_gdn and self.bg_summary_kv == null and self.compressed_kv_i8 == null and self.oracle_exact_k == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
                 0;
@@ -11423,6 +11772,7 @@ pub const MetalSession = struct {
                     meta_size,
                     &self.swa_gdn,
                     prefill_recall_ctx,
+                    false,
                 );
 
                 last_tile_len = tile_len;
@@ -12861,6 +13211,8 @@ pub const MetalSession = struct {
         }
 
         const use_fused_greedy = (self.config.mode == .rec_gen) and
+            (self.config.phase5_oracle_mode == .none) and
+            (self.state_probe == null) and
             (!cfg.hasAnyGdnLayer()) and
             (self.compressed_kv_i8 == null) and
             (self.config.sparse_router_mode == .lightning_indexer) and
@@ -13274,6 +13626,126 @@ pub const MetalSession = struct {
             self.readActiveTokenRec(allocator)
         else
             self.readActiveRecState(allocator, num_levels - 2);
+    }
+
+    /// P5-G1 diagnostic readback of persistent GDN `conv_state` and `ssm_state` (`S_t`) for `dec[1]` layer `layer_idx`.
+    pub fn readSwaGdnLayerState(
+        self: *const MetalSession,
+        allocator: std.mem.Allocator,
+        layer_idx: usize,
+    ) RuntimeError!MetalGdnStateSnapshot {
+        const slices = try self.swa_gdn.layerState(layer_idx);
+        const conv = try self.readbackPrivateSlice(allocator, slices.conv_state, self.swa_gdn.conv_elems);
+        errdefer allocator.free(conv);
+        const ssm = try self.readbackPrivateSlice(allocator, slices.ssm_state, self.swa_gdn.ssm_elems);
+        return .{ .allocator = allocator, .conv_state = conv, .ssm_state = ssm };
+    }
+
+    /// P5-G1 diagnostic readback of Qwen3.8 GDN gate parameters (`a_log`, `dt_bias`) for `dec[1]` layer `layer_idx`.
+    pub fn readGdnLayerGateParams(
+        self: *const MetalSession,
+        allocator: std.mem.Allocator,
+        layer_idx: usize,
+    ) RuntimeError!MetalGdnGateParamsSnapshot {
+        const cfg = &self.weights.config;
+        const lw = self.weights.decoder(0).layerWeights(layer_idx);
+        const gdn_w = lw.gdn orelse return error.InvalidInputShape;
+        const hv = cfg.linear_num_value_heads;
+        const a_log = try self.readbackPrivateSlice(allocator, gdn_w.a_log, hv);
+        errdefer allocator.free(a_log);
+        const dt_bias = try self.readbackPrivateSlice(allocator, gdn_w.dt_bias, hv);
+        return .{ .allocator = allocator, .a_log = a_log, .dt_bias = dt_bias };
+    }
+
+    /// P5-G1 diagnostic readback of retained exact candidate K/V rows `[start_pos .. start_pos + count)`
+    /// from `oracle_exact_k` for full-attention `dec[1]` layer `layer_idx`.
+    pub fn readOracleExactKvLayer(
+        self: *const MetalSession,
+        allocator: std.mem.Allocator,
+        layer_idx: usize,
+        start_pos: usize,
+        count: usize,
+    ) RuntimeError!MetalKvLayerSnapshot {
+        const okv = if (self.oracle_exact_k) |*o| o else return error.KvCacheOverflow;
+        if (!okv.hasLayer(layer_idx) or start_pos + count > okv.capacity) return error.KvCacheOverflow;
+        const cfg = &self.weights.config;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const bufs = try okv.layerBuffers(layer_idx);
+        const byte_off = @as(u64, @intCast(start_pos * kv_dim)) * @sizeOf(f32);
+        const elems = count * kv_dim;
+        const k = try self.readbackPrivateSlice(allocator, BufferSlice.at(bufs.k_cache.buffer, bufs.k_cache.offset + byte_off), elems);
+        errdefer allocator.free(k);
+        const v = try self.readbackPrivateSlice(allocator, BufferSlice.at(bufs.v_cache.buffer, bufs.v_cache.offset + byte_off), elems);
+        return .{ .allocator = allocator, .k = k, .v = v };
+    }
+
+    /// P5-G1 diagnostic readback of active SWA ring K/V rows in chronological order `[start_pos .. start_pos + count)`.
+    pub fn readSwaRingKvLayer(
+        self: *const MetalSession,
+        allocator: std.mem.Allocator,
+        layer_idx: usize,
+    ) RuntimeError!MetalSwaRingSnapshot {
+        const skv = &self.swa_kv;
+        if (!skv.hasLayer(layer_idx)) return error.KvCacheOverflow;
+        const cfg = &self.weights.config;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const count = @min(self.swa_tokens_written, skv.capacity);
+        const start_pos = self.swa_tokens_written - count;
+        if (count == 0) {
+            return .{
+                .allocator = allocator,
+                .k = try allocator.alloc(f32, 0),
+                .v = try allocator.alloc(f32, 0),
+                .start_pos = 0,
+                .count = 0,
+            };
+        }
+        const bufs = try skv.layerBuffers(layer_idx);
+        const raw_k = try self.readbackPrivateSlice(allocator, bufs.k_cache, skv.capacity * kv_dim);
+        defer allocator.free(raw_k);
+        const raw_v = try self.readbackPrivateSlice(allocator, bufs.v_cache, skv.capacity * kv_dim);
+        defer allocator.free(raw_v);
+
+        const k_out = try allocator.alloc(f32, count * kv_dim);
+        errdefer allocator.free(k_out);
+        const v_out = try allocator.alloc(f32, count * kv_dim);
+        for (0..count) |i| {
+            const slot = (start_pos + i) % skv.capacity;
+            @memcpy(k_out[i * kv_dim .. (i + 1) * kv_dim], raw_k[slot * kv_dim .. (slot + 1) * kv_dim]);
+            @memcpy(v_out[i * kv_dim .. (i + 1) * kv_dim], raw_v[slot * kv_dim .. (slot + 1) * kv_dim]);
+        }
+        return .{
+            .allocator = allocator,
+            .k = k_out,
+            .v = v_out,
+            .start_pos = start_pos,
+            .count = count,
+        };
+    }
+
+    /// P5-G1 diagnostic readback of encoder KV rows `[start_pos .. start_pos + count)` at level `lvl` (FP32 KV).
+    pub fn readEncKvLayer(
+        self: *const MetalSession,
+        allocator: std.mem.Allocator,
+        lvl: usize,
+        layer_idx: usize,
+        start_pos: usize,
+        count: usize,
+    ) RuntimeError!MetalKvLayerSnapshot {
+        if (lvl >= self.enc_kv.len) return error.KvCacheOverflow;
+        const ekv = &self.enc_kv[lvl];
+        if (!ekv.isAllocated() or ekv.precision != .f32 or !ekv.hasLayer(layer_idx) or start_pos + count > ekv.capacity) {
+            return error.KvCacheOverflow;
+        }
+        const cfg = &self.weights.config;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const bufs = try ekv.layerBuffers(layer_idx);
+        const byte_off = @as(u64, @intCast(start_pos * kv_dim)) * @sizeOf(f32);
+        const elems = count * kv_dim;
+        const k = try self.readbackPrivateSlice(allocator, BufferSlice.at(bufs.k_cache.buffer, bufs.k_cache.offset + byte_off), elems);
+        errdefer allocator.free(k);
+        const v = try self.readbackPrivateSlice(allocator, BufferSlice.at(bufs.v_cache.buffer, bufs.v_cache.offset + byte_off), elems);
+        return .{ .allocator = allocator, .k = k, .v = v };
     }
 };
 

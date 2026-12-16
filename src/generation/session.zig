@@ -88,6 +88,77 @@ pub const RecallRepresentationMode = enum(u8) {
     }
 };
 
+/// Opt-in Phase V 2x2+ diagnostic prefill x decode factorial oracle mode (P5-G1 / P5-G2).
+/// Default `.none` preserves 100% canonical production behavior (never a silent fallback).
+/// Strictly gated non-production diagnostic switch; `.hd` and `.hs` are reserved for P5-G2.
+pub const Phase5OracleMode = enum(u8) {
+    /// Production / canonical behavior (default).
+    none = 0,
+    /// Diagnostic ONLY (P5-G1): Candidate full causal dense exact attention during preceding prompt
+    /// rows AND final prompt row + continuation decode.
+    dd = 1,
+    /// Diagnostic ONLY (P5-G1): Candidate SWA-only (Phase IV Stage 1) during preceding prompt rows;
+    /// candidate dense exact attention on final prompt row + continuation decode (reproducing Phase IV Mode E).
+    sd = 2,
+    /// Diagnostic ONLY (P5-G1): Candidate full causal dense exact attention during preceding prompt rows;
+    /// Phase IV deployable sparse + hierarchical decode on final prompt row + continuation.
+    ds = 3,
+    /// Diagnostic ONLY (P5-G1): Candidate SWA-only during preceding prompt rows;
+    /// Phase IV deployable sparse + hierarchical decode on final prompt row + continuation (OP-A/OP-B).
+    ss = 4,
+    /// Reserved for P5-G2: Hierarchical prefill + dense exact decode.
+    hd = 5,
+    /// Reserved for P5-G2: Hierarchical prefill + deployable sparse/hierarchical decode.
+    hs = 6,
+
+    pub fn parse(s: []const u8) ?Phase5OracleMode {
+        if (std.mem.eql(u8, s, "none")) return .none;
+        if (std.mem.eql(u8, s, "dd") or std.mem.eql(u8, s, "DD")) return .dd;
+        if (std.mem.eql(u8, s, "sd") or std.mem.eql(u8, s, "SD")) return .sd;
+        if (std.mem.eql(u8, s, "ds") or std.mem.eql(u8, s, "DS")) return .ds;
+        if (std.mem.eql(u8, s, "ss") or std.mem.eql(u8, s, "SS")) return .ss;
+        if (std.mem.eql(u8, s, "hd") or std.mem.eql(u8, s, "HD")) return .hd;
+        if (std.mem.eql(u8, s, "hs") or std.mem.eql(u8, s, "HS")) return .hs;
+        return null;
+    }
+
+    pub fn name(self: Phase5OracleMode) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .dd => "DD",
+            .sd => "SD",
+            .ds => "DS",
+            .ss => "SS",
+            .hd => "HD",
+            .hs => "HS",
+        };
+    }
+
+    pub fn isDiagnosticOracle(self: Phase5OracleMode) bool {
+        return self != .none;
+    }
+
+    pub fn isReservedG2(self: Phase5OracleMode) bool {
+        return self == .hd or self == .hs;
+    }
+
+    pub fn usesDenseExactPrefill(self: Phase5OracleMode) bool {
+        return self == .dd or self == .ds;
+    }
+
+    pub fn usesSwaOnlyPrefill(self: Phase5OracleMode) bool {
+        return self == .sd or self == .ss;
+    }
+
+    pub fn usesDenseExactDecode(self: Phase5OracleMode) bool {
+        return self == .dd or self == .sd or self == .hd;
+    }
+
+    pub fn usesSparseHierDecode(self: Phase5OracleMode) bool {
+        return self == .ds or self == .ss or self == .hs;
+    }
+};
+
 /// Opt-in sparse fine-block router policy for Phase III (P3-G1 diagnostics & P3-G2 causal query-aware routing).
 /// Default `.lightning_indexer` preserves 100% canonical ADR-0007 behavior.
 pub const SparseRouterMode = enum(u8) {
@@ -249,6 +320,9 @@ pub const SessionConfig = struct {
     bg_adaptive_top_m: u32 = 32,
     /// Diagnostic ONLY (P4-G3): capture exact causal candidate K/V even in stateless/compressed modes to measure K/V fidelity.
     capture_exact_kv_diagnostic: bool = false,
+    /// Diagnostic ONLY (P5-G1 / P5-G2): opt-in 2x2+ factorial prefill x decode oracle mode.
+    /// Default `.none` preserves 100% production behavior and never activates silently.
+    phase5_oracle_mode: Phase5OracleMode = .none,
 };
 
 pub const SessionReleaseReport = struct {
