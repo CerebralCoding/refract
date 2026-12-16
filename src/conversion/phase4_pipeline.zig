@@ -117,6 +117,7 @@ pub const Phase4Config = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    release_lower_enc_weights: bool = false,
 };
 
 fn utcNowIso8601(buf: *[32]u8) []const u8 {
@@ -650,6 +651,44 @@ pub fn verifyAndLoadG2EvalSuite(
     };
 }
 
+pub fn buildG2EvalPhotonConfig(
+    cfg: Phase4Config,
+    prompt_len: usize,
+    cont_len: usize,
+    weights_mut: *metal.MetalPhotonWeights,
+) phase3_eval.PhotonEvalConfig {
+    return .{
+        .mode = .rec_gen,
+        .recall_k = cfg.recall_k,
+        .bg_mode = cfg.bg_mode,
+        .bg_log_w_bias = cfg.bg_log_w_bias,
+        .router_mode = cfg.router_mode,
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp = cfg.router_inv_temp,
+        .router_min_layer_frac = cfg.router_min_layer_frac,
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .max_context_tokens = @max(cfg.max_context_tokens, prompt_len + cont_len + 64),
+        .recall_repr_mode = cfg.recall_repr_mode,
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+        .phase5_prefill_mode = cfg.p5_prefill_mode,
+        .prefill_group_q = cfg.p5_group_q,
+        .local_swa_window_override = cfg.p5_swa_w_override,
+        .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+        .p5_router_mode = cfg.p5_router_mode,
+        .p5_cache_policy = cfg.p5_cache_policy,
+        .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
+        .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
+        .release_lower_enc_weights = cfg.release_lower_enc_weights,
+        .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
+    };
+}
+
 /// Strict Fail-Closed Frozen-Manifest Evaluation with Per-Domain Breakdown & Paired 95% Bootstrap CI!
 fn runG2Eval(
     allocator: std.mem.Allocator,
@@ -777,34 +816,17 @@ fn runG2Eval(
         var loaded = try loadPhotonWeights(allocator, io, &device, ppath);
         defer loaded.weights.deinit();
 
-        var cand = try phase3_eval.evalMultiWindowPhoton(allocator, &device, &photon_kernels, &loaded.weights, &sub_ws, prompt_len, cont_len, .{
-            .mode = .rec_gen,
-            .recall_k = cfg.recall_k,
-            .bg_mode = cfg.bg_mode,
-            .bg_log_w_bias = cfg.bg_log_w_bias,
-            .router_mode = cfg.router_mode,
-            .router_refresh_interval = cfg.router_refresh_interval,
-            .router_inv_temp = cfg.router_inv_temp,
-            .router_min_layer_frac = cfg.router_min_layer_frac,
-            .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
-            .max_context_tokens = @max(cfg.max_context_tokens, prompt_len + cont_len + 64),
-            .recall_repr_mode = cfg.recall_repr_mode,
-            .recall_halo_blocks = cfg.recall_halo_blocks,
-            .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
-            .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
-            .phase5_prefill_mode = cfg.p5_prefill_mode,
-            .prefill_group_q = cfg.p5_group_q,
-            .local_swa_window_override = cfg.p5_swa_w_override,
-            .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
-            .p5_router_mode = cfg.p5_router_mode,
-            .p5_cache_policy = cfg.p5_cache_policy,
-            .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
-            .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
-            .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
-            .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
-            .p5_query_pool_len = cfg.p5_query_pool_len,
-            .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
-        }, cfg.model_label);
+        var cand = try phase3_eval.evalMultiWindowPhoton(
+            allocator,
+            &device,
+            &photon_kernels,
+            &loaded.weights,
+            &sub_ws,
+            prompt_len,
+            cont_len,
+            buildG2EvalPhotonConfig(cfg, prompt_len, cont_len, &loaded.weights),
+            cfg.model_label,
+        );
         defer cand.deinit();
 
         var per_w_json: std.ArrayList(u8) = .empty;

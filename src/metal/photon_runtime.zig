@@ -931,6 +931,22 @@ pub fn usesLightningIndexerForConfig(
         !config.p5_router_mode.isExtrema();
 }
 
+/// Resolves the effective tiled prefill mode for `MetalSession`.
+/// SWA-only (`.sd`, `.ss`) and dense-exact (`.dd`, `.ds`) oracle cells always force
+/// `.legacy_swa` regardless of `--p5-prefill-mode`.
+pub fn resolveEffectivePrefillMode(
+    oracle_mode: Phase5OracleMode,
+    prefill_mode: Phase5PrefillMode,
+) Phase5PrefillMode {
+    if (oracle_mode.usesCausalHierPrefill()) {
+        return if (prefill_mode == .legacy_swa) .causal_group_frontier else prefill_mode;
+    }
+    if (oracle_mode.usesDenseExactPrefill() or oracle_mode.usesSwaOnlyPrefill()) {
+        return .legacy_swa;
+    }
+    return prefill_mode;
+}
+
 pub const MetalGpuStats = struct {
     prefill_command_buffers: u64 = 0,
     decode_command_buffers: u64 = 0,
@@ -5480,12 +5496,10 @@ pub const MetalSession = struct {
             if (cfg.local_swa_window == 0 or ov == 0) return error.InvalidSessionConfig;
             break :blk ov;
         } else cfg.local_swa_window;
-        const effective_prefill_mode: Phase5PrefillMode = if (config.phase5_oracle_mode.usesCausalHierPrefill())
-            (if (config.phase5_prefill_mode == .legacy_swa) .causal_group_frontier else config.phase5_prefill_mode)
-        else if (config.phase5_oracle_mode.usesDenseExactPrefill())
-            .legacy_swa
-        else
-            config.phase5_prefill_mode;
+        const effective_prefill_mode: Phase5PrefillMode = resolveEffectivePrefillMode(
+            config.phase5_oracle_mode,
+            config.phase5_prefill_mode,
+        );
         const causal_hier_prefill = effective_prefill_mode.isCausalHierarchical();
         if (causal_hier_prefill) {
             if (effective_swa_window == 0) return error.UnsupportedMode;

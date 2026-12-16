@@ -2083,6 +2083,7 @@ pub fn main(init: std.process.Init) !void {
             .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
             .p5_query_pool_len = opts.p5_query_pool_len,
             .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+            .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
         }, out);
         return;
     }

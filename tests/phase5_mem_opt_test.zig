@@ -1210,3 +1210,85 @@ test "AWSP-P5-G4-WEIGHTS-GPU-2: Live Metal BF16 embed_lookup 0-ULP parity, FP32 
 
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+test "AWSP-P5-G4-WEIGHTS-CPU-7: Phase5OracleMode usesSwaOnlyPrefill override and G2 release_lower_enc_weights wiring" {
+    const OracleMode = generation.session.Phase5OracleMode;
+    const PrefillMode = generation.session.Phase5PrefillMode;
+    const resolve = metal.photon_runtime.resolveEffectivePrefillMode;
+
+    // Part A: SWA-only (.sd, .ss) and dense-exact (.dd, .ds) oracle cells ALWAYS force .legacy_swa,
+    // regardless of the requested --p5-prefill-mode.
+    const all_prefill = [_]PrefillMode{ .legacy_swa, .causal_group_frontier, .causal_row_reference };
+    for ([_]OracleMode{ .sd, .ss }) |om| {
+        try testing.expect(om.usesSwaOnlyPrefill());
+        for (all_prefill) |pm| {
+            try testing.expectEqual(PrefillMode.legacy_swa, resolve(om, pm));
+        }
+    }
+    for ([_]OracleMode{ .dd, .ds }) |om| {
+        try testing.expect(om.usesDenseExactPrefill());
+        for (all_prefill) |pm| {
+            try testing.expectEqual(PrefillMode.legacy_swa, resolve(om, pm));
+        }
+    }
+    for ([_]OracleMode{ .hd, .hs }) |om| {
+        try testing.expect(om.usesCausalHierPrefill());
+        try testing.expectEqual(PrefillMode.causal_group_frontier, resolve(om, .legacy_swa));
+        try testing.expectEqual(PrefillMode.causal_group_frontier, resolve(om, .causal_group_frontier));
+        try testing.expectEqual(PrefillMode.causal_row_reference, resolve(om, .causal_row_reference));
+    }
+    for (all_prefill) |pm| {
+        try testing.expectEqual(pm, resolve(.none, pm));
+    }
+
+    // Part B: runG2Eval -> evalMultiWindowPhoton config wiring for release_lower_enc_weights
+    const p4 = refract.conversion.phase4_pipeline;
+    var dummy_w: MetalPhotonWeights = undefined;
+
+    const eval_off = p4.buildG2EvalPhotonConfig(.{
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w_override = 512,
+        .release_lower_enc_weights = false,
+    }, 32768, 256, &dummy_w);
+    try testing.expect(!eval_off.release_lower_enc_weights);
+    try testing.expect(eval_off.weights_mut == null);
+    try testing.expectEqual(PrefillMode.causal_group_frontier, eval_off.phase5_prefill_mode);
+    try testing.expectEqual(@as(u32, 64), eval_off.prefill_group_q);
+    try testing.expectEqual(@as(?u32, 512), eval_off.local_swa_window_override);
+    try testing.expectEqual(@as(usize, 32768 + 256 + 64), eval_off.max_context_tokens);
+
+    const eval_on = p4.buildG2EvalPhotonConfig(.{
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w_override = 512,
+        .release_lower_enc_weights = true,
+    }, 131072, 256, &dummy_w);
+    try testing.expect(eval_on.release_lower_enc_weights);
+    try testing.expectEqual(@as(?*MetalPhotonWeights, &dummy_w), eval_on.weights_mut);
+    try testing.expectEqual(@as(usize, 131072 + 256 + 64), eval_on.max_context_tokens);
+
+    // Verify exact window-release trigger semantics used by evalMultiWindowPhoton:
+    // release only when weights_mut != null AND (release_lower_enc_weights or nw == 1) AND wi + 1 == nw.
+    const willReleaseWeights = struct {
+        fn check(ec: refract.conversion.phase3_eval.PhotonEvalConfig, nw: usize, wi: usize) bool {
+            return ec.mode == .rec_gen and
+                (ec.release_lower_enc_weights or nw == 1) and
+                (wi + 1 == nw) and
+                ec.weights_mut != null;
+        }
+    }.check;
+
+    // Default (flag off): never releases weights, even for single-window runs
+    try testing.expect(!willReleaseWeights(eval_off, 1, 0));
+    try testing.expect(!willReleaseWeights(eval_off, 4, 3));
+
+    // Flag on, single-window (32K/128K): releases immediately after window 0 prefill
+    try testing.expect(willReleaseWeights(eval_on, 1, 0));
+
+    // Flag on, multi-window: keeps weights alive through windows 0..nw-2, releases only on last window
+    try testing.expect(!willReleaseWeights(eval_on, 4, 0));
+    try testing.expect(!willReleaseWeights(eval_on, 4, 1));
+    try testing.expect(!willReleaseWeights(eval_on, 4, 2));
+    try testing.expect(willReleaseWeights(eval_on, 4, 3));
+}
