@@ -1,0 +1,416 @@
+{
+  "schema_version": 2,
+  "gate": "P5-G0/P5-G7-Freeze",
+  "created_utc": "2026-12-16T22:02:12Z",
+  "platform": {
+    "machine_model": "Mac17,14",
+    "hardware": "Apple M5 Max (18-core CPU: 6P/12E, 128 GiB UMA)",
+    "uma_bytes": 137438953472,
+    "os": "macOS 27.3",
+    "build_version": "26C62",
+    "sdk_version": "27.3",
+    "zig_version": "0.17.1",
+    "metal": {
+      "device_name": "Apple M5 Max",
+      "gpu_family": "Apple10",
+      "api_version": "Metal 4",
+      "features": [
+        "MTL4CommandQueue",
+        "MTL4Compiler",
+        "MTLTensor",
+        "MTLTensorAttachments",
+        "bfloat16"
+      ],
+      "recommended_max_working_set_bytes": 115448725504,
+      "max_buffer_length_bytes": 86586540032
+    }
+  },
+  "git": {
+    "branch": "exp/wsp",
+    "upstream_main_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
+    "phase4_reviewed_head_sha": "7aee098a3e0705a958d0bc69bd194b1a93f8d553",
+    "phase5_frozen_head_sha": "9d5c8d072f667158ac510cc5ba192cee0e69b4b1",
+    "ahead_behind_main": [32, 0],
+    "phase5_commits_ahead_of_phase4": 24
+  },
+  "build": {
+    "optimize": "ReleaseFast",
+    "frozen_p5_binary": {
+      "path": "zig-out/bin/refract-convert-p5-final",
+      "git_sha": "9d5c8d072f667158ac510cc5ba192cee0e69b4b1",
+      "file_sha256": "90202da6fbca59c86c59b9351403169953735821b74a48d062ecf0d761bdd5f5"
+    },
+    "pinned_p4_baseline_binary": {
+      "path": "zig-out/bin/refract-convert-p4-baseline",
+      "git_sha": "7aee098a3e0705a958d0bc69bd194b1a93f8d553",
+      "file_sha256": "689c8452d3496e4f42d40c25218cd7f5e44eb366f168de0daefedcf19dc49236"
+    },
+    "refract_cli_binary": {
+      "path": "zig-out/bin/refract",
+      "file_sha256": "23f1df3cde14f6e4fbef0a9d5a559374c9f0e2740294cbfb51fe336c563e4efa"
+    },
+    "strict_1_token_per_step": {
+      "load_drafter": false,
+      "load_mtp": false,
+      "max_verify_tokens": 1
+    },
+    "autorelease_pool_scoping": "window/trial/task/repeat/layer-scoped refract_metal_autorelease_pool_push/pop on same OS thread (LIFO defer)"
+  },
+  "regression_suites": {
+    "preflight_p4_head": {
+      "AWSP": { "passed": 18, "total": 18, "includes": "AWSP-P4-G0a lifecycle/leak regression" },
+      "wsp": { "passed": 23, "total": 23 },
+      "HETERO": { "passed": 15, "total": 15 },
+      "QWEN4-6": { "passed": 1, "total": 1 },
+      "QWEN4-24": { "passed": 1, "total": 1 },
+      "QWEN38-3": { "passed": 1, "total": 1, "note": "Live Qwen3.5-0.8B CPU-vs-Metal parity max_abs_diff=2.146e-5" }
+    },
+    "frozen_p5_head": {
+      "AWSP-P5": { "passed": 75, "total": 75, "failures": 0, "leaks": 0, "version_tag": "p5-final-freeze" }
+    }
+  },
+  "immutable_controls": {
+    "rfrt_27b": {
+      "native_p3_256k": {
+        "path": "zig-out/models/qwen38-27b-p3-256k-hint8.rfrt",
+        "file_sha256": "241408526471775de2623712fac47170254e2a317bd7b3c804d5efd5d7a10f46",
+        "manifest_sha256": "3f8a849bd53392d0027a2f116ff6b3b037776a3139fe06118c1879fba47a5551"
+      },
+      "p4_fulldec1_div_256k": {
+        "path": "zig-out/models/exp-wsp-p4-qwen38-27b-fulldec1-div-256k-hint8pc.rfrt",
+        "file_sha256": "c06c66ff0607b505f10a780135eda7dea528a8158fabc71fcdd6747fdcdc2ce5",
+        "manifest_sha256": "aaf6e0bbddfe1a041709f25c61d6b15fa4d7ff63f766cad1c1c5faa9673c3f01"
+      },
+      "p4_dec60_div32k_256k": {
+        "path": "zig-out/models/exp-wsp-p4-qwen38-27b-dec60-div32k-256k-hint8pc.rfrt",
+        "file_sha256": "f0d231d7032d9ebdf81fe3eddb6dd459fbbc1d48ed40ad7064e06adf52afddac",
+        "manifest_sha256": "1b9cc46fa724515d7ffe29b5667a7eaab5ee08538601bebbf874549ef0911f59"
+      },
+      "p4_dec56_div32k_256k": {
+        "path": "zig-out/models/exp-wsp-p4-qwen38-27b-dec56-div32k-256k-hint8pc.rfrt",
+        "file_sha256": "3553c243fdba7c0fe0d3ce2657f5a41af5081055346976612e938ebb13f8257b",
+        "manifest_sha256": "1753145cbdf4b7896ada9776d7b4c74bd0b1d7616aadd728edbb69a3480fc50d"
+      },
+      "p4_dec56_div2k_256k": {
+        "path": "zig-out/models/exp-wsp-p4-qwen38-27b-dec56-div2k-256k-hint8pc.rfrt",
+        "file_sha256": "f7e94a9f38c6932e405b3d4d25d71bbd2fd64900fa313958cf8c81918dea9f1",
+        "manifest_sha256": "20742abd70283c2cdc77209c5a409f0ea3d9928295be4dadb8bb7be488f59630"
+      },
+      "p3_dec56_256k": {
+        "path": "zig-out/models/exp-wsp-p3-qwen38-27b-dec56-256k-hint8pc.rfrt",
+        "file_sha256": "0436487aeaca241a800045c8ba3e5e6d706fd30af14e3a3aa8302f529e42baa0",
+        "manifest_sha256": "6aa9b0a81514f7fde8946c837c19f3f5e35bc0d81daa3d99d6fb171e456df076"
+      }
+    },
+    "rfrt_0.8b": {
+      "q35_0.8b_native": {
+        "path": "zig-out/models/qwen35-0.8b-hint8.rfrt",
+        "file_sha256": "5dcb73f77f59bb0c539ace06821e1d2a90b05fb13fa53088cc8f6b7978ddb569"
+      },
+      "q35_0.8b_p3_dec23_256k": {
+        "path": "zig-out/models/exp-wsp-p3-qwen35-0.8b-dec23-256k-hint8pc.rfrt",
+        "file_sha256": "76ed603eb3a89f2d8bec6a7715dc6c43c587840caf0fbbf13e7794151eadb92c",
+        "manifest_sha256": "2fe0df3fd816c83361c1dc624de0c66fb284145ee156951efe95374df77504e6"
+      },
+      "q35_0.8b_p2_dec23_compiled": {
+        "path": "zig-out/models/exp-wsp-p2-qwen35-0.8b-dec23-compiled-hint8pc.rfrt",
+        "file_sha256": "84e12089dc52d20ea6f14629d7bd65a02ccdae3df668aeeb6dda14c756bc129d"
+      }
+    },
+    "qwen38_27b_hf_assets": {
+      "tokenizer_json": {
+        "path": "zig-out/hf-cache/Qwen3.8-27B/tokenizer.json",
+        "file_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+      },
+      "tokenizer_config_json": {
+        "path": "zig-out/hf-cache/Qwen3.8-27B/tokenizer_config.json",
+        "file_sha256": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e"
+      },
+      "chat_template_jinja": {
+        "path": "zig-out/hf-cache/Qwen3.8-27B/chat_template.jinja",
+        "file_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375"
+      },
+      "config_json": {
+        "path": "zig-out/hf-cache/Qwen3.8-27B/config.json",
+        "file_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab"
+      }
+    }
+  },
+  "corpora": {
+    "phase4_frozen_corpus": {
+      "schema_version": 2,
+      "base_dir": "zig-out/hf-cache/refract-phase4",
+      "corpus_tokens_bin_sha256": "7dcb6909b3c19512eb766c2e0788c24bc8617bc6d30b1b8c0ef137da2586d630",
+      "fit_manifest_sha256": "919c3b5c304dc2f8adfce4245452aac682c134ff4567fd8bbb1fd8190cdf40eb",
+      "dev_manifest_sha256": "9e625b89ccaf162529780b3400ac51982202b9d996ed5bd9626e0b70dc7414c7",
+      "confirm_manifest_sha256": "3729f44179c1c618aebc0b383daa005ac05fdd64194b9d7c8b64bcdae8886de4",
+      "sources_manifest_sha256": "8f39a67ffc390bea017ae71b4550fffd3ea7377ea75b53332e9ca8cdc89c0eae"
+    },
+    "phase5_sealed_confirmation_store": {
+      "schema_version": 3,
+      "base_dir": "zig-out/phase5-confirm",
+      "sealed_readonly": true,
+      "split_seed": "refract-phase5-split-v1-20261216",
+      "chat_format_version": "qwen38_native_jinja_v2",
+      "tokens_bin_sha256": "34ea214c9819b65acce82d0732d90ac9a9ec2ef3d23bbd82b18b753a4c4ed177",
+      "role_masks_bin_sha256": "c475b393b192fe7100c58dbbb2a07f3811c68610f6e14f72a2aaf8c4535b1678",
+      "confirm_manifest_sha256": "da0ef42c7a0489cb5107b9a86bad82f764978359e2b4bbb9edbb06c0cffdf2fd",
+      "sources_manifest_sha256": "9f28244caa8b5e22e57f7e3fa61d61b9ab88286d72c923c7af1fb50620402345",
+      "corpus_manifest_repo_path": "docs/experiments/wsp/phase5_corpus_manifest.json",
+      "corpus_manifest_file_sha256": "5d503dfb6041e68597ad5b2089d0f3ef45b923b5d7c7ba6b086795c26a9b138d",
+      "total_windows": 148,
+      "zero_overlap_prior_p1_p4_verified": true,
+      "prior_docs_checked": 24767,
+      "prior_shingles13_indexed": 12297182,
+      "overlap_violations": 0
+    }
+  },
+  "phase4_before_fix_reproduced_baselines": {
+    "git_sha": "7aee098a3e0705a958d0bc69bd194b1a93f8d553",
+    "binary_sha256": "689c8452d3496e4f42d40c25218cd7f5e44eb366f168de0daefedcf19dc49236",
+    "max_overlapping_ppl_drift": 0.0,
+    "swap_growth_mib": 0.0,
+    "wt2_1k": {
+      "partition": "wt2_dev_reg",
+      "prompt_len": 64,
+      "cont_len": 1024,
+      "native_hint8_3x": {
+        "ppl": 4.535476,
+        "historical_p4_ppl": 4.535476,
+        "ppl_drift": 0.0,
+        "dec_med_tok_s": 18.30,
+        "dec_range_tok_s": [18.26, 18.32],
+        "prefill_ms": 113.0,
+        "ord_p50_ms": 54.2,
+        "ord_p95_ms": 58.3,
+        "phys_gib": 26.99,
+        "drv_gib": 26.59
+      },
+      "p3_dec56_op1_2x": {
+        "ppl": 4.699480,
+        "historical_p4_ppl": 4.699480,
+        "ppl_drift": 0.0,
+        "dec_med_tok_s": 18.54,
+        "dec_range_tok_s": [18.53, 18.54],
+        "prefill_ms": 339.3,
+        "ord_p50_ms": 46.9,
+        "bnd_p50_ms": 50.2,
+        "lower_enc_disp": 0,
+        "phys_gib": 35.04,
+        "trk_gib": 34.74,
+        "drv_gib": 34.74
+      }
+    },
+    "dev_1k_12w": {
+      "manifest_sha256": "9e625b89ccaf162529780b3400ac51982202b9d996ed5bd9626e0b70dc7414c7",
+      "target_hash_prefix": "419abb8c2f3a67ba",
+      "windows": 12,
+      "targets": 12288,
+      "native_f32": {
+        "ppl_all": 20.320176,
+        "ppl_5_clean": 5.566,
+        "historical_p4_ppl": 20.320176,
+        "ppl_drift": 0.0,
+        "prefill_s": 0.088,
+        "dec_tok_s": 18.32,
+        "ord_p95_ms": 58.5,
+        "phys_gib": 26.89,
+        "trk_gib": 26.59,
+        "drv_gib": 26.59
+      },
+      "native_i8": {
+        "ppl_all": 20.097176,
+        "ppl_5_clean": 5.566,
+        "rel_delta_5_clean_pct": -0.01,
+        "prefill_s": 0.089,
+        "dec_tok_s": 18.89,
+        "ord_p95_ms": 55.5,
+        "phys_gib": 26.79,
+        "trk_gib": 26.48,
+        "drv_gib": 26.49
+      },
+      "full64_op_a": {
+        "ppl_all": 19.309421,
+        "ppl_5_clean": 5.622,
+        "rel_delta_5_clean_pct": 1.01,
+        "prefill_s": 0.360,
+        "dec_tok_s": 17.84,
+        "ord_p95_ms": 60.8,
+        "avg_bg_nodes": 21.5,
+        "ckv_hits": 17574,
+        "ckv_lookups": 17574,
+        "lower_enc_disp": 0,
+        "phys_gib": 37.98,
+        "trk_gib": 37.76,
+        "drv_gib": 37.77
+      }
+    },
+    "dev_4k_4w": {
+      "manifest_sha256": "9e625b89ccaf162529780b3400ac51982202b9d996ed5bd9626e0b70dc7414c7",
+      "target_hash_prefix": "04d7c7f5a1f13b36",
+      "windows": 4,
+      "targets": 4096,
+      "native_f32": {
+        "ppl": 6.172740,
+        "prefill_s": 3.372,
+        "dec_tok_s": 18.26,
+        "ord_p95_ms": 56.2,
+        "phys_gib": 27.50,
+        "trk_gib": 27.19,
+        "drv_gib": 27.20
+      },
+      "native_i8": {
+        "ppl": 6.169853,
+        "rel_delta_pct": -0.05,
+        "prefill_s": 3.159,
+        "dec_tok_s": 18.56,
+        "ord_p95_ms": 55.6,
+        "phys_gib": 27.12,
+        "trk_gib": 26.81,
+        "drv_gib": 26.82
+      },
+      "full64_op_a": {
+        "ppl": 6.729697,
+        "historical_p4_ppl": 6.729697,
+        "ppl_drift": 0.0,
+        "rel_delta_pct": 9.02,
+        "prefill_s": 12.818,
+        "dec_tok_s": 17.37,
+        "ord_p95_ms": 61.8,
+        "avg_bg_nodes": 129.6,
+        "ckv_hits": 6376,
+        "ckv_lookups": 6376,
+        "lower_enc_disp": 0,
+        "phys_gib": 38.04,
+        "trk_gib": 37.77,
+        "drv_gib": 37.77
+      }
+    },
+    "dev_16k_4w": {
+      "manifest_sha256": "9e625b89ccaf162529780b3400ac51982202b9d996ed5bd9626e0b70dc7414c7",
+      "target_hash_prefix": "a725bf945fabd0c2",
+      "windows": 4,
+      "targets": 2048,
+      "native_f32": {
+        "ppl": 9.882848,
+        "historical_p4_ppl": 9.882848,
+        "ppl_drift": 0.0,
+        "worst_win_ppl": 14.3814,
+        "prefill_s": 48.878,
+        "dec_tok_s": 14.64,
+        "ord_p95_ms": 69.6,
+        "phys_gib": 28.84,
+        "trk_gib": 28.63,
+        "drv_gib": 28.63
+      },
+      "native_i8": {
+        "ppl": 9.885732,
+        "historical_p4_ppl": 9.885732,
+        "ppl_drift": 0.0,
+        "rel_delta_pct": 0.03,
+        "worst_win_ppl": 14.3845,
+        "prefill_s": 41.601,
+        "dec_tok_s": 15.33,
+        "ord_p95_ms": 66.5,
+        "phys_gib": 27.39,
+        "trk_gib": 27.18,
+        "drv_gib": 27.18
+      },
+      "full64_op_a": {
+        "ppl": 11.587576,
+        "historical_p4_ppl": 11.587576,
+        "ppl_drift": 0.0,
+        "rel_delta_pct": 17.25,
+        "worst_win_ppl": 15.9473,
+        "prefill_s": 62.406,
+        "dec_tok_s": 17.06,
+        "ord_p95_ms": 62.9,
+        "avg_bg_nodes": 220.1,
+        "ckv_hits": 3042,
+        "ckv_lookups": 3042,
+        "lower_enc_disp": 0,
+        "phys_gib": 38.53,
+        "trk_gib": 38.24,
+        "drv_gib": 38.25
+      }
+    },
+    "lifecycle_5cycle_0.8b_dec23": {
+      "run_id": "p5_g01_0.8b_dec23_lifecycle_5x",
+      "cycles": 5,
+      "ppl": 11.440469,
+      "dec_med_tok_s": 198.44,
+      "lower_enc_disp": 0,
+      "phys_gib": 2.51,
+      "trk_gib": 2.22,
+      "drv_gib": 2.22
+    },
+    "chat_sanity_v2_vs_v1_native_27b": {
+      "trees": 8,
+      "assistant_tokens": 481,
+      "v2_native_asst_ppl": 9.4769,
+      "v2_native_full_ppl": 11.7994,
+      "v1_legacy_asst_ppl": 4826.0259,
+      "v1_legacy_full_ppl": 3262.4416,
+      "asst_nll_reduction_nats": -6.232927
+    }
+  },
+  "frozen_operating_point": {
+    "name": "OP-P5-Bal",
+    "promotion_lock": {
+      "path": "docs/experiments/wsp/phase5_promotion_lock.json",
+      "schema_version": 1,
+      "file_sha256": "67d10a95a8a9e9dfcfb3138cbfcc64f451e69eed9511cdc5343bacc76503235f",
+      "canonical_sha256": "a63d783150054bca38df735e0aaf531ae12fe1bc765f983eb5090349d6bfb2ce",
+      "expected_run_id": "p5_g7_confirm",
+      "expected_ledger_path": "docs/experiments/wsp/phase5_ledger.jsonl",
+      "pre_confirm_ledger_records": 64,
+      "pre_confirm_confirm_records": 0,
+      "pre_confirm_ledger_sha256": "3639cf74c2ffbe1b2ed2ec556cea605fd1da3933f3cca337b79aebc408e68d74"
+    },
+    "dev_selection_criterion": "OP-P5-Bal selected strictly on dev (4K +0.44%, 16K +4.03%, 32K +3.83%, 128K +3.37%, needles 70/72 97.2%, RecGen PASS 1K/4K/16K, 128K memory < Native i8)",
+    "op": {
+      "adaptive_policy": "fixed",
+      "bg_adaptive_top_m": 64,
+      "bg_log_w_bias_milli": 0,
+      "bg_mode": "hier_adaptive",
+      "block_size": 16,
+      "decode_mode": "rec_gen",
+      "load_drafter": false,
+      "measurement_mode": "direct_monotonic",
+      "native_kv_precision": "f32",
+      "p5_cache_policy": "stratified_coverage",
+      "p5_group_q": 64,
+      "p5_miss_policy": "demote_to_bg_summary",
+      "p5_router_mode": "legacy",
+      "prefill_mode": "causal_group_frontier",
+      "recall_halo_blocks": 1,
+      "recall_k": 32,
+      "recall_kv_cache_cap_mib": 1024,
+      "recall_repr_mode": "compressed_kv_int8",
+      "recgen_cadence": 4,
+      "release_lower_enc_weights": true,
+      "router_inv_temp_milli": 1000,
+      "router_min_layer_frac_milli": 500,
+      "router_mode": "mean_key_q",
+      "router_refresh_interval": 1,
+      "seed": 42,
+      "swa_window": 512,
+      "use_fused_hint8_decode": true,
+      "weight_quantization": "hint8_pc"
+    },
+    "dev_validation_summary": {
+      "dev_4k_rel_ppl_pct": 0.44,
+      "dev_16k_rel_ppl_pct": 4.03,
+      "dev_32k_rel_ppl_pct": 3.83,
+      "dev_128k_rel_ppl_pct": 3.37,
+      "dev_128k_decode_tok_s": 15.12,
+      "dev_128k_prefill_s": 811.45,
+      "dev_128k_phys_gib": 30.49,
+      "dev_128k_trk_gib": 29.07,
+      "dev_needles_2k_exact": "24/24",
+      "dev_needles_4k_exact": "24/24",
+      "dev_needles_16k_exact": "22/24",
+      "dev_recgen_1k_4k_16k": "PASS"
+    }
+  }
+}
