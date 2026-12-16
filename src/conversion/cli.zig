@@ -190,6 +190,7 @@ const CliOptions = struct {
     phase4_base_dir: []const u8 = "zig-out/hf-cache/refract-phase4",
     phase4_manifest_path: ?[]const u8 = null,
     phase4_suite_name: []const u8 = "1k",
+    phase4_suite_name_explicit: bool = false,
     phase4_fit_tier: []const u8 = "diverse_32768",
     phase4_val_tier: []const u8 = "dev_act_val_4096",
     phase4_solver_backend: conversion.phase4_solver.SolverBackend = .primal_exact,
@@ -208,12 +209,31 @@ const CliOptions = struct {
     phase4_native_prefill_chunk: usize = 0,
     phase4_needle_skip_dense_e: bool = false,
     phase4_needle_skip_halo_sweep: bool = false,
-    // Experimental Phase V P5-G1 2x2 factorial diagnostic oracle & state fidelity (`exp/wsp`)
-    phase5_mode: ?conversion.phase5_oracle.Phase5Mode = null,
+    // Experimental Phase V P5-G1 2x2 factorial diagnostic oracle & P5-G0.4b chat sanity (`exp/wsp`)
+    phase5_mode: ?CliPhase5Mode = null,
     phase5_gen_mode: conversion.phase5_oracle.Phase5GenModeSelection = .rec_gen,
     phase5_state_fidelity_windows: usize = 1,
     phase5_probe_layers_csv: ?[]const u8 = null,
     phase5_bootstrap_resamples: usize = 2000,
+    phase5_bootstrap_resamples_explicit: bool = false,
+    phase5_chat_out_dir: []const u8 = conversion.phase5_chat_eval.DEFAULT_CHAT_SANITY_OUT_DIR,
+    phase5_oasst_jsonl_path: ?[]const u8 = null,
+    phase5_prior_p4_docs_path: ?[]const u8 = null,
+    phase5_include_assistant_eos: bool = false,
+    phase5_chat_max_window_tokens: usize = 1024,
+};
+
+const CliPhase5Mode = enum {
+    g1_oracle,
+    build_chat_sanity,
+    chat_sanity_eval,
+
+    fn parse(s: []const u8) ?CliPhase5Mode {
+        if (conversion.phase5_oracle.Phase5Mode.parse(s) != null) return .g1_oracle;
+        if (std.mem.eql(u8, s, "build_chat_sanity")) return .build_chat_sanity;
+        if (std.mem.eql(u8, s, "chat_sanity_eval")) return .chat_sanity_eval;
+        return null;
+    }
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -787,6 +807,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase4_suite_name = args[i];
+            opts.phase4_suite_name_explicit = true;
         } else if (std.mem.eql(u8, arg, "--p4-fit-tier")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -852,7 +873,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
         } else if (std.mem.eql(u8, arg, "--phase5-mode")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
-            opts.phase5_mode = conversion.phase5_oracle.Phase5Mode.parse(args[i]) orelse return error.InvalidArguments;
+            opts.phase5_mode = CliPhase5Mode.parse(args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--p5-gen-mode")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -869,6 +890,25 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase5_bootstrap_resamples = try std.fmt.parseInt(usize, args[i], 10);
+            opts.phase5_bootstrap_resamples_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--p5-chat-out-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_chat_out_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-oasst-jsonl")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_oasst_jsonl_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-prior-p4-docs")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_prior_p4_docs_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-include-assistant-eos")) {
+            opts.phase5_include_assistant_eos = true;
+        } else if (std.mem.eql(u8, arg, "--p5-chat-max-window-tokens")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_chat_max_window_tokens = try std.fmt.parseInt(usize, args[i], 10);
         } else {
             return error.InvalidArguments;
         }
@@ -1512,44 +1552,106 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // Experimental Phase V P5-G1 2x2 factorial diagnostic oracle & state fidelity (`exp/wsp`)
+    // Experimental Phase V modes (`g1_oracle`, `build_chat_sanity`, `chat_sanity_eval`) (`exp/wsp`)
     if (opts.phase5_mode) |p5_mode| {
-        try conversion.phase5_oracle.runPhase5OraclePipeline(gpa, io, .{
-            .mode = p5_mode,
-            .hf_dir = opts.hf_dir,
-            .p4_base_dir = opts.phase4_base_dir,
-            .manifest_path = opts.phase4_manifest_path,
-            .suite_name = opts.phase4_suite_name,
-            .photon_rfrt_path = opts.phase2_rfrt_path,
-            .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
-            .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_oracle.DEFAULT_PHASE5_LEDGER_PATH,
-            .run_id = opts.phase2_run_id,
-            .model_label = opts.phase3_model_label,
-            .gen_mode = opts.phase5_gen_mode,
-            .max_context_tokens = opts.phase2_max_context,
-            .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
-            .bg_mode = opts.phase2_one_softmax_bg,
-            .bg_log_w_bias = opts.phase3_bg_log_w_bias,
-            .bg_adaptive_top_m = opts.phase4_bg_top_m,
-            .router_mode = opts.phase3_router_mode,
-            .router_refresh_interval = opts.phase3_router_refresh,
-            .router_inv_temp = opts.phase3_router_inv_temp,
-            .router_min_layer_frac = opts.phase3_router_min_layer_frac,
-            .use_fused_hint8_decode = opts.phase3_fused_hint8,
-            .recall_repr_mode = opts.phase4_recall_repr,
-            .recall_halo_blocks = opts.phase4_halo_blocks,
-            .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
-            .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
-            .native_prefill_chunk = opts.phase4_native_prefill_chunk,
-            .eval_windows_limit = opts.phase4_eval_limit,
-            .per_domain_limit = opts.phase4_per_domain_limit,
-            .bootstrap_resamples = opts.phase5_bootstrap_resamples,
-            .run_state_fidelity = opts.phase5_state_fidelity_windows > 0,
-            .state_fidelity_windows = opts.phase5_state_fidelity_windows,
-            .probe_layers_csv = opts.phase5_probe_layers_csv,
-            .seed = opts.seed,
-            .load_drafter = false,
-        }, out);
+        switch (p5_mode) {
+            .g1_oracle => {
+                try conversion.phase5_oracle.runPhase5OraclePipeline(gpa, io, .{
+                    .mode = .g1_oracle,
+                    .hf_dir = opts.hf_dir,
+                    .p4_base_dir = opts.phase4_base_dir,
+                    .manifest_path = opts.phase4_manifest_path,
+                    .suite_name = opts.phase4_suite_name,
+                    .photon_rfrt_path = opts.phase2_rfrt_path,
+                    .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+                    .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_oracle.DEFAULT_PHASE5_LEDGER_PATH,
+                    .run_id = opts.phase2_run_id,
+                    .model_label = opts.phase3_model_label,
+                    .gen_mode = opts.phase5_gen_mode,
+                    .max_context_tokens = opts.phase2_max_context,
+                    .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+                    .bg_mode = opts.phase2_one_softmax_bg,
+                    .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+                    .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                    .router_mode = opts.phase3_router_mode,
+                    .router_refresh_interval = opts.phase3_router_refresh,
+                    .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+                    .use_fused_hint8_decode = opts.phase3_fused_hint8,
+                    .recall_repr_mode = opts.phase4_recall_repr,
+                    .recall_halo_blocks = opts.phase4_halo_blocks,
+                    .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+                    .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+                    .native_prefill_chunk = opts.phase4_native_prefill_chunk,
+                    .eval_windows_limit = opts.phase4_eval_limit,
+                    .per_domain_limit = opts.phase4_per_domain_limit,
+                    .bootstrap_resamples = opts.phase5_bootstrap_resamples,
+                    .run_state_fidelity = opts.phase5_state_fidelity_windows > 0,
+                    .state_fidelity_windows = opts.phase5_state_fidelity_windows,
+                    .probe_layers_csv = opts.phase5_probe_layers_csv,
+                    .seed = opts.seed,
+                    .load_drafter = false,
+                }, out);
+            },
+            .build_chat_sanity => {
+                const default_oasst = try std.fmt.allocPrint(gpa, "{s}/acquisition/oasst1/2023-04-12_oasst_ready.trees.jsonl", .{opts.phase4_base_dir});
+                defer gpa.free(default_oasst);
+                const default_p4_docs = try std.fmt.allocPrint(gpa, "{s}/manifests/documents.jsonl", .{opts.phase4_base_dir});
+                defer gpa.free(default_p4_docs);
+                try conversion.phase5_chat_eval.runBuildChatSanityCli(gpa, io, .{
+                    .hf_dir = opts.hf_dir,
+                    .oasst_jsonl_path = opts.phase5_oasst_jsonl_path orelse default_oasst,
+                    .prior_p4_docs_jsonl_path = opts.phase5_prior_p4_docs_path orelse default_p4_docs,
+                    .out_dir = opts.phase5_chat_out_dir,
+                    .suite_name_v2 = if (opts.phase4_suite_name_explicit) opts.phase4_suite_name else conversion.phase5_chat_eval.DEFAULT_CHAT_SANITY_SUITE_V2,
+                    .max_conversations = if (opts.phase4_eval_limit > 0) opts.phase4_eval_limit else 32,
+                    .max_window_tokens = opts.phase5_chat_max_window_tokens,
+                    .include_assistant_eos = opts.phase5_include_assistant_eos,
+                }, out);
+            },
+            .chat_sanity_eval => {
+                const default_man = try std.fmt.allocPrint(gpa, "{s}/dev_chat_sanity_v2_manifest.json", .{opts.phase5_chat_out_dir});
+                defer gpa.free(default_man);
+                const eval_gm: generation.GenerationMode = switch (opts.phase5_gen_mode) {
+                    .hier_gen => .hier_gen,
+                    .rec_gen, .both => .rec_gen,
+                };
+                try conversion.phase5_chat_eval.runChatSanityEvalCli(gpa, io, .{
+                    .hf_dir = opts.hf_dir,
+                    .manifest_path = opts.phase4_manifest_path orelse default_man,
+                    .suite_name = if (opts.phase4_suite_name_explicit) opts.phase4_suite_name else conversion.phase5_chat_eval.DEFAULT_CHAT_SANITY_SUITE_V2,
+                    .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+                    .photon_rfrt_path = opts.phase2_rfrt_path,
+                    .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_chat_eval.DEFAULT_PHASE5_LEDGER_PATH,
+                    .run_id = opts.phase2_run_id,
+                    .model_label = opts.phase3_model_label,
+                    .include_assistant_eos = opts.phase5_include_assistant_eos,
+                    .eval_windows_limit = opts.phase4_eval_limit,
+                    .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+                    .native_prefill_chunk = opts.phase4_native_prefill_chunk,
+                    .gen_mode = eval_gm,
+                    .max_context_tokens = opts.phase2_max_context,
+                    .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+                    .bg_mode = opts.phase2_one_softmax_bg,
+                    .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+                    .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                    .router_mode = opts.phase3_router_mode,
+                    .router_refresh_interval = opts.phase3_router_refresh,
+                    .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+                    .use_fused_hint8_decode = opts.phase3_fused_hint8,
+                    .recall_repr_mode = opts.phase4_recall_repr,
+                    .recall_halo_blocks = opts.phase4_halo_blocks,
+                    .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+                    .bootstrap_replicates = if (opts.phase5_bootstrap_resamples_explicit)
+                        opts.phase5_bootstrap_resamples
+                    else
+                        conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
+                    .seed = opts.seed,
+                    .load_drafter = false,
+                }, out);
+            },
+        }
         return;
     }
 

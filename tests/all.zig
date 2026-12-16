@@ -59,4 +59,5 @@ comptime {
     _ = @import("phase5_corpus_lock_test.zig");
     _ = @import("phase5_oracle_test.zig");
     _ = @import("phase5_router_cache_test.zig");
+    _ = @import("phase5_stats_chat_test.zig");
 }
