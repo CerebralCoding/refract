@@ -710,13 +710,24 @@ test "AWSP-P5-G4-WEIGHTS-GPU: Live Metal dedup upload, releaseLowerEncoders safe
         try testing.expect(w_dedup.logicalBytes() < w_nodedup.logicalBytes());
         try testing.expect(w_dedup.dec_embed_bf16_lossless_eligible);
 
-        // Verify enc[1] aliased layer points to core_decode_buf while final_norm stays in lower_encoder_buf
+        // Verify enc[1] aliased GDN layer 0 and full-attn layer 3 point to core_decode_buf while final_norm stays in lower_encoder_buf
         const enc0_slices = try w_dedup.encoder(0);
-        const enc0_l0_bufs = enc0_slices.layerBuffers(0);
-        const dec0_l0_bufs = w_dedup.decoder(0).layerBuffers(0);
-        try testing.expectEqual(dec0_l0_bufs.attn_norm.buffer, enc0_l0_bufs.attn_norm.buffer);
-        try testing.expectEqual(dec0_l0_bufs.attn_norm.offset, enc0_l0_bufs.attn_norm.offset);
-        try testing.expect(enc0_slices.finalNorm().buffer != dec0_l0_bufs.attn_norm.buffer);
+        const dec0_slices = w_dedup.decoder(0);
+        const enc0_l0_w = enc0_slices.layerWeights(0);
+        const dec0_l0_w = dec0_slices.layerWeights(0);
+        try testing.expectEqual(photon.weights.LayerKind.linear_attention, enc0_l0_w.layer_kind);
+        try testing.expectEqual(dec0_l0_w.attn_norm.buffer, enc0_l0_w.attn_norm.buffer);
+        try testing.expectEqual(dec0_l0_w.attn_norm.offset, enc0_l0_w.attn_norm.offset);
+        try testing.expectEqual(dec0_l0_w.gdn.?.in_proj_qkv.f32.buffer, enc0_l0_w.gdn.?.in_proj_qkv.f32.buffer);
+        try testing.expectEqual(dec0_l0_w.gdn.?.in_proj_qkv.f32.offset, enc0_l0_w.gdn.?.in_proj_qkv.f32.offset);
+
+        const enc0_l3_bufs = enc0_slices.layerBuffers(3);
+        const dec0_l3_bufs = dec0_slices.layerBuffers(3);
+        try testing.expectEqual(dec0_l3_bufs.attn_norm.buffer, enc0_l3_bufs.attn_norm.buffer);
+        try testing.expectEqual(dec0_l3_bufs.attn_norm.offset, enc0_l3_bufs.attn_norm.offset);
+        try testing.expectEqual(dec0_l3_bufs.w_q.buffer, enc0_l3_bufs.w_q.buffer);
+        try testing.expectEqual(dec0_l3_bufs.w_q.offset, enc0_l3_bufs.w_q.offset);
+        try testing.expect(enc0_slices.finalNorm().buffer != dec0_l0_w.attn_norm.buffer);
 
         // Run RecGen prefill -> releaseLowerEncoders -> generate and compare logits bit-for-bit
         const prompt = [_]u32{ 3, 11, 7, 19, 2, 14, 9, 25 };
