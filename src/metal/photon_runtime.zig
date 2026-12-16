@@ -4085,6 +4085,7 @@ fn encodeSwaDecoderStackBatchedWithRecall(
         null,
         0,
         0,
+        0,
         bg_block_size,
         swa_gdn,
         recall_ctx,
@@ -4117,6 +4118,7 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
     capture_compressed_dst_slots: ?BufferSlice,
     bg_tree_l1_base: usize,
     bg_tree_l2_base: usize,
+    bg_tree_l3_base: usize,
     bg_block_size: usize,
     swa_gdn: ?*MetalGdnStackState,
     recall_ctx: ?MetalPrefillRecallCtx,
@@ -4150,6 +4152,7 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
         capture_compressed_dst_slots,
         bg_tree_l1_base,
         bg_tree_l2_base,
+        bg_tree_l3_base,
         bg_block_size,
         swa_gdn,
         recall_ctx,
@@ -4187,6 +4190,7 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffsetTiled(
     capture_compressed_dst_slots: ?BufferSlice,
     bg_tree_l1_base: usize,
     bg_tree_l2_base: usize,
+    bg_tree_l3_base: usize,
     bg_block_size: usize,
     swa_gdn: ?*MetalGdnStackState,
     recall_ctx: ?MetalPrefillRecallCtx,
@@ -4551,6 +4555,25 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffsetTiled(
                                         cfg.head_dim,
                                     );
                                     enc.memoryBarrier();
+                                    const l3_start = l2_start / BG_TREE_FANOUT;
+                                    const l3_end = l2_end / BG_TREE_FANOUT;
+                                    if (l3_end > l3_start and bg_tree_l3_base > 0) {
+                                        try kernels.encodeSummarizeKvBlocks(
+                                            enc,
+                                            bg_bufs.k_cache,
+                                            bg_bufs.v_cache,
+                                            bg_bufs.k_cache,
+                                            bg_bufs.v_cache,
+                                            bg_tree_l2_base + l3_start * BG_TREE_FANOUT,
+                                            bg_tree_l3_base + l3_start,
+                                            l3_end - l3_start,
+                                            BG_TREE_FANOUT,
+                                            0,
+                                            cfg.n_kv_heads,
+                                            cfg.head_dim,
+                                        );
+                                        enc.memoryBarrier();
+                                    }
                                 }
                             }
                         }
@@ -12998,6 +13021,7 @@ pub const MetalSession = struct {
                     tile_ckv_slots,
                     self.bg_tree_l1_base,
                     self.bg_tree_l2_base,
+                    self.bg_tree_l3_base,
                     meta_size,
                     &self.swa_gdn,
                     if (use_query_aware_probe) null else prefill_recall_ctx,
@@ -13484,6 +13508,7 @@ pub const MetalSession = struct {
             const valid_recall = (!use_indexer_recall) or
                 (snap.indexer_k_buf != null and snap.indexer_k_len >= prefix_match_len / meta_size);
             if (!cfg.hasAnyGdnLayer() and
+                !self.isCausalHierPrefill() and
                 prefix_match_len >= meta_size and
                 prefix_match_len % meta_size == 0 and
                 prefix_match_len <= prompt_copy.len and
@@ -14746,6 +14771,7 @@ pub const MetalSession = struct {
                     tile_ckv_slots,
                     self.bg_tree_l1_base,
                     self.bg_tree_l2_base,
+                    self.bg_tree_l3_base,
                     meta_size,
                     &self.swa_gdn,
                     prefill_recall_ctx,
