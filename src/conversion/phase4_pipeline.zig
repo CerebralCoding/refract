@@ -453,49 +453,153 @@ fn runG1Compile(
     try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
 }
 
-/// Strict Fail-Closed Frozen-Manifest Evaluation with Per-Domain Breakdown & Paired 95% Bootstrap CI!
-fn runG2Eval(
+pub const VerifiedG2Suite = struct {
+    eval_suite: phase4_corpus.LoadedEvalSuite,
+    phase5_suite: ?phase5_corpus.LoadedPhase5EvalSuite = null,
+    lock_verified: bool = false,
+    lock_canonical_sha256: ?[64]u8 = null,
+
+    pub fn deinit(self: *VerifiedG2Suite) void {
+        self.eval_suite.deinit();
+        if (self.phase5_suite) |*s| s.deinit();
+    }
+};
+
+fn peekManifestSchemaVersion(allocator: std.mem.Allocator, io: Io, man_path: []const u8) !u32 {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, man_path, allocator, .unlimited);
+    defer allocator.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidManifest;
+    const sv = parsed.value.object.get("schema_version") orelse return 2;
+    return switch (sv) {
+        .integer => |iv| std.math.cast(u32, iv) orelse return error.InvalidManifest,
+        else => return error.InvalidManifest,
+    };
+}
+
+/// Loads and verifies an evaluation suite for `runG2Eval`:
+/// - Phase V locked confirmation (`cfg.promotion_lock_path != null`): loads `phase5_promotion_lock.json`,
+///   computes native & candidate RFRT identities ONCE each (no duplicate 37 GiB reads), loads Schema v3
+///   manifest + real `role_masks.bin`, and verifies EVERY bound lock field via `verifyConfirmationRuntime`.
+/// - Schema v3 dev manifests (`schema_version == 3`, `promotion_lock_path == null`): loads real role masks
+///   while unconditionally rejecting `.confirmation` without a promotion lock.
+/// - Legacy Phase IV Schema v2 manifests (`promotion_lock_path == null`): preserves Phase IV behavior
+///   with single-pass checkpoint hash comparison when predeclared.
+pub fn verifyAndLoadG2EvalSuite(
     allocator: std.mem.Allocator,
     io: Io,
-    ts_str: []const u8,
     cfg: Phase4Config,
-) !void {
+) !VerifiedG2Suite {
     if (cfg.load_drafter) return error.DrafterMustBeDisabled;
 
+    const man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/dev_manifest.json", .{cfg.p4_base_dir});
+    defer if (cfg.manifest_path == null) allocator.free(man_path);
+
+    if (cfg.promotion_lock_path) |lock_path| {
+        if (!cfg.allow_confirmation) return error.ConfirmationPartitionAccessForbidden;
+        var loaded_lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
+        defer loaded_lock.deinit();
+
+        const nat_path = cfg.native_hint8_rfrt_path orelse return error.NativeCheckpointFullShaMismatch;
+        const cand_path = cfg.photon_rfrt_path orelse return error.CandidateCheckpointFullShaMismatch;
+        const bin_path = cfg.binary_path orelse return error.BuildIdentityMismatch;
+        const src_path = cfg.source_manifest_path orelse return error.SourceManifestHashMismatch;
+
+        // Compute each RFRT identity strictly ONCE (avoids double-hashing 37 GiB checkpoints).
+        const nat_id = try phase5_lock.computeRfrtIdentity(allocator, io, nat_path);
+        const cand_id = try phase5_lock.computeRfrtIdentity(allocator, io, cand_path);
+        const assets = try phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
+        const bin_sha = try phase3_eval.hashFileHex(allocator, io, bin_path);
+        const src_sha = try phase3_eval.hashFileHex(allocator, io, src_path);
+
+        var locked = try phase5_corpus.loadAndVerifyPhase5ConfirmationSuite(
+            allocator,
+            io,
+            man_path,
+            cfg.suite_name,
+            assets,
+            &loaded_lock,
+            &.{
+                .build_git_sha = cfg.build_git_sha,
+                .build_flags = cfg.build_flags,
+                .binary_sha256 = bin_sha,
+                .native_rfrt_full_sha256 = nat_id.full_sha256,
+                .native_rfrt_manifest_sha256 = nat_id.manifest_sha256,
+                .candidate_rfrt_full_sha256 = cand_id.full_sha256,
+                .candidate_rfrt_manifest_sha256 = cand_id.manifest_sha256,
+                .dev_selection_criterion = cfg.dev_selection_criterion,
+                .source_manifest_sha256 = src_sha,
+                .eval_windows_limit = cfg.eval_windows_limit,
+                .per_domain_limit = cfg.per_domain_limit,
+                .op = .{
+                    .prefill_mode = if (cfg.native_prefill_chunk > 0) "chunked_override" else "wy_default",
+                    .decode_mode = "rec_gen",
+                    .swa_window = 128,
+                    .block_size = 16,
+                    .recall_k = cfg.recall_k,
+                    .adaptive_policy = "fixed",
+                    .router_mode = @tagName(cfg.router_mode),
+                    .router_refresh_interval = cfg.router_refresh_interval,
+                    .router_inv_temp_milli = @intFromFloat(@round(cfg.router_inv_temp * 1000.0)),
+                    .router_min_layer_frac_milli = @intFromFloat(@round(cfg.router_min_layer_frac * 1000.0)),
+                    .bg_mode = @tagName(cfg.bg_mode),
+                    .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+                    .bg_log_w_bias_milli = @intFromFloat(@round(cfg.bg_log_w_bias * 1000.0)),
+                    .recall_repr_mode = @tagName(cfg.recall_repr_mode),
+                    .recall_halo_blocks = cfg.recall_halo_blocks,
+                    .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+                    .native_kv_precision = cfg.native_kv_precision.name(),
+                    .weight_quantization = "hint8_pc",
+                    .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+                    .recgen_cadence = 4,
+                    .seed = cfg.seed,
+                    .measurement_mode = cfg.measurement_mode,
+                    .load_drafter = cfg.load_drafter,
+                },
+                .run_id = cfg.run_id,
+                .ledger_path = cfg.ledger_out_path,
+            },
+        );
+        errdefer locked.deinit();
+
+        const p4_view = try locked.suite.toPhase4EvalSuite(allocator);
+        return .{
+            .eval_suite = p4_view,
+            .phase5_suite = locked.suite,
+            .lock_verified = true,
+            .lock_canonical_sha256 = locked.ticket.lock_canonical_sha256,
+        };
+    }
+
+    const schema_ver = try peekManifestSchemaVersion(allocator, io, man_path);
+    if (schema_ver == phase5_corpus.PHASE5_SCHEMA_VERSION) {
+        const assets = try phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
+        const phase: phase5_lock.ExecutionPhase = if (cfg.allow_confirmation) .confirmation_eval else .dev_tuning;
+        // Without a promotion lock, Schema v3 confirmation manifests fail closed inside loadPhase5EvalSuite!
+        var p5_suite = try phase5_corpus.loadPhase5EvalSuite(allocator, io, man_path, cfg.suite_name, assets, phase, null);
+        errdefer p5_suite.deinit();
+        const p4_view = try p5_suite.toPhase4EvalSuite(allocator);
+        return .{
+            .eval_suite = p4_view,
+            .phase5_suite = p5_suite,
+            .lock_verified = false,
+            .lock_canonical_sha256 = null,
+        };
+    }
+
+    // Legacy Phase IV Schema v2 path (100% backwards-compatible)
     const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
     defer allocator.free(tok_path);
     const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
     defer allocator.free(tok_bytes);
     const tok_sha = phase3_eval.hashBytesHex(tok_bytes);
 
-    const man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/dev_manifest.json", .{cfg.p4_base_dir});
-    defer if (cfg.manifest_path == null) allocator.free(man_path);
-
-    // If confirmation, enforce complete suite (no unreported subset!) and verify predeclared lock / checkpoint identity
     var ckpt_sha_buf: [64]u8 = @splat('0');
     var ckpt_sha_opt: ?[]const u8 = null;
     var ckpt_msha_buf: [64]u8 = @splat('0');
     var ckpt_msha_opt: ?[]const u8 = null;
-    var lock_expected_manifest_sha: ?[]const u8 = cfg.expected_manifest_sha256;
-    var lock_expected_ckpt_sha: ?[]const u8 = cfg.expected_checkpoint_sha256;
-    var lock_expected_ckpt_msha: ?[]const u8 = cfg.expected_checkpoint_manifest_sha256;
-
-    var loaded_lock: ?phase5_lock.LoadedPromotionLock = null;
-    defer if (loaded_lock) |*lk| lk.deinit();
-
     if (cfg.allow_confirmation) {
-        if (cfg.promotion_lock_path) |lock_path| {
-            loaded_lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
-            const lk = &loaded_lock.?;
-            lock_expected_manifest_sha = &lk.spec.confirm_manifest_sha256;
-            if (cfg.photon_rfrt_path != null) {
-                lock_expected_ckpt_sha = &lk.spec.candidate_rfrt_full_sha256;
-                lock_expected_ckpt_msha = &lk.spec.candidate_rfrt_manifest_sha256;
-            } else if (cfg.native_hint8_rfrt_path != null) {
-                lock_expected_ckpt_sha = &lk.spec.native_rfrt_full_sha256;
-                lock_expected_ckpt_msha = &lk.spec.native_rfrt_manifest_sha256;
-            }
-        }
         if (cfg.photon_rfrt_path) |pp| {
             const id = try phase5_lock.computeRfrtIdentity(allocator, io, pp);
             ckpt_sha_buf = id.full_sha256;
@@ -513,123 +617,36 @@ fn runG2Eval(
 
     var suite = try phase4_corpus.loadFrozenEvalSuite(allocator, io, man_path, cfg.suite_name, &tok_sha, .{
         .allow_confirmation = cfg.allow_confirmation,
-        .expected_manifest_sha256 = lock_expected_manifest_sha,
+        .expected_manifest_sha256 = cfg.expected_manifest_sha256,
         .readonly_checkpoint_sha256 = ckpt_sha_opt,
-        .expected_checkpoint_sha256 = lock_expected_ckpt_sha,
+        .expected_checkpoint_sha256 = cfg.expected_checkpoint_sha256,
         .readonly_checkpoint_manifest_sha256 = ckpt_msha_opt,
-        .expected_checkpoint_manifest_sha256 = lock_expected_ckpt_msha,
+        .expected_checkpoint_manifest_sha256 = cfg.expected_checkpoint_manifest_sha256,
     });
-    defer suite.deinit();
+    errdefer suite.deinit();
 
     if (suite.partition == .confirmation and ((cfg.eval_windows_limit != 0 and cfg.eval_windows_limit < suite.windows.len) or cfg.per_domain_limit != 0)) {
         return error.IncompleteConfirmationSubsetForbidden;
     }
 
-    // If a Phase V promotion lock is supplied, independently hash and verify EVERY bound field BEFORE running confirmation!
-    if (suite.partition == .confirmation and loaded_lock != null) {
-        const lk = &loaded_lock.?;
-        const nat_path = cfg.native_hint8_rfrt_path orelse return error.NativeCheckpointFullShaMismatch;
-        const cand_path = cfg.photon_rfrt_path orelse return error.CandidateCheckpointFullShaMismatch;
-        const bin_path = cfg.binary_path orelse return error.BuildIdentityMismatch;
-        const src_path = cfg.source_manifest_path orelse return error.SourceManifestHashMismatch;
+    return .{
+        .eval_suite = suite,
+        .phase5_suite = null,
+        .lock_verified = false,
+        .lock_canonical_sha256 = null,
+    };
+}
 
-        const nat_id = try phase5_lock.computeRfrtIdentity(allocator, io, nat_path);
-        const cand_id = try phase5_lock.computeRfrtIdentity(allocator, io, cand_path);
-        const assets = try phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
-        const bin_sha = try phase3_eval.hashFileHex(allocator, io, bin_path);
-        const src_sha = try phase3_eval.hashFileHex(allocator, io, src_path);
-
-        // Read tokens_bin_path from manifest independently to verify actual tokens_bin_sha256.
-        const man_raw = try Io.Dir.cwd().readFileAlloc(io, man_path, allocator, .unlimited);
-        defer allocator.free(man_raw);
-        var man_parsed = try std.json.parseFromSlice(std.json.Value, allocator, man_raw, .{});
-        defer man_parsed.deinit();
-        const mroot = man_parsed.value.object;
-        const tbin_path = (mroot.get("tokens_bin_path") orelse return error.TokenBufferHashMismatch).string;
-        const actual_tbin_sha = try phase3_eval.hashFileHex(allocator, io, tbin_path);
-        const actual_rmask_bin_sha = if (mroot.get("role_masks_bin_path")) |rpv|
-            if (rpv == .string) try phase3_eval.hashFileHex(allocator, io, rpv.string) else return error.RoleMasksBufferHashMismatch
-        else
-            return error.RoleMasksBufferHashMismatch;
-
-        var win_h = std.crypto.hash.sha2.Sha256.init(.{});
-        var prm_h = std.crypto.hash.sha2.Sha256.init(.{});
-        var rmk_h = std.crypto.hash.sha2.Sha256.init(.{});
-        for (suite.windows) |w| {
-            win_h.update(&w.window_sha256);
-            prm_h.update(&w.prompt_sha256);
-            const ord_roles = try allocator.alloc(phase5_corpus.ChatTokenRole, w.tokens.len);
-            defer allocator.free(ord_roles);
-            @memset(ord_roles, .ordinary_content);
-            const rsha = phase5_corpus.hashRoleSliceHex(ord_roles);
-            rmk_h.update(&rsha);
-        }
-        var wd: [32]u8 = undefined;
-        var pd: [32]u8 = undefined;
-        var rd: [32]u8 = undefined;
-        win_h.final(&wd);
-        prm_h.final(&pd);
-        rmk_h.final(&rd);
-
-        const rt_ctx = phase5_lock.ConfirmationRuntimeContext{
-            .phase = .confirmation_eval,
-            .partition = suite.partition,
-            .build_git_sha = cfg.build_git_sha,
-            .build_flags = cfg.build_flags,
-            .binary_sha256 = bin_sha,
-            .native_rfrt_full_sha256 = nat_id.full_sha256,
-            .native_rfrt_manifest_sha256 = nat_id.manifest_sha256,
-            .candidate_rfrt_full_sha256 = cand_id.full_sha256,
-            .candidate_rfrt_manifest_sha256 = cand_id.manifest_sha256,
-            .tokenizer_sha256 = assets.tokenizer_sha256,
-            .tokenizer_config_sha256 = assets.tokenizer_config_sha256,
-            .chat_template_sha256 = assets.chat_template_sha256,
-            .chat_format_version = phase5_corpus.QWEN38_CHAT_FORMAT_VERSION,
-            .dev_selection_criterion = cfg.dev_selection_criterion,
-            .source_manifest_sha256 = src_sha,
-            .confirm_manifest_sha256 = suite.manifest_sha256,
-            .tokens_bin_sha256 = actual_tbin_sha,
-            .role_masks_bin_sha256 = actual_rmask_bin_sha,
-            .suite_name = cfg.suite_name,
-            .actual_window_count = suite.windows.len,
-            .actual_prompt_len = suite.windows[0].prompt_len,
-            .actual_cont_len = suite.windows[0].cont_len,
-            .eval_windows_limit = cfg.eval_windows_limit,
-            .per_domain_limit = cfg.per_domain_limit,
-            .actual_role_mask_sha256 = phase4_corpus.digestToHex(rd),
-            .actual_combined_window_sha256 = phase4_corpus.digestToHex(wd),
-            .actual_combined_prompt_sha256 = phase4_corpus.digestToHex(pd),
-            .actual_combined_target_sha256 = suite.combined_target_sha256,
-            .op = .{
-                .prefill_mode = if (cfg.native_prefill_chunk > 0) "chunked_override" else "wy_default",
-                .decode_mode = "rec_gen",
-                .swa_window = 128,
-                .block_size = 16,
-                .recall_k = cfg.recall_k,
-                .adaptive_policy = "fixed",
-                .router_mode = @tagName(cfg.router_mode),
-                .router_refresh_interval = cfg.router_refresh_interval,
-                .router_inv_temp_milli = @intFromFloat(@round(cfg.router_inv_temp * 1000.0)),
-                .router_min_layer_frac_milli = @intFromFloat(@round(cfg.router_min_layer_frac * 1000.0)),
-                .bg_mode = @tagName(cfg.bg_mode),
-                .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
-                .bg_log_w_bias_milli = @intFromFloat(@round(cfg.bg_log_w_bias * 1000.0)),
-                .recall_repr_mode = @tagName(cfg.recall_repr_mode),
-                .recall_halo_blocks = cfg.recall_halo_blocks,
-                .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
-                .native_kv_precision = cfg.native_kv_precision.name(),
-                .weight_quantization = "hint8_pc",
-                .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
-                .recgen_cadence = 4,
-                .seed = cfg.seed,
-                .measurement_mode = cfg.measurement_mode,
-                .load_drafter = cfg.load_drafter,
-            },
-            .run_id = cfg.run_id,
-            .ledger_path = cfg.ledger_out_path,
-        };
-        _ = try phase5_lock.verifyConfirmationRuntime(allocator, io, lk, &rt_ctx);
-    }
+/// Strict Fail-Closed Frozen-Manifest Evaluation with Per-Domain Breakdown & Paired 95% Bootstrap CI!
+fn runG2Eval(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ts_str: []const u8,
+    cfg: Phase4Config,
+) !void {
+    var verified = try verifyAndLoadG2EvalSuite(allocator, io, cfg);
+    defer verified.deinit();
+    const suite = &verified.eval_suite;
 
     // Build filtered indices (either full suite, per-domain balanced dev subset, or prefix limit)
     var sel_indices: std.ArrayList(usize) = .empty;

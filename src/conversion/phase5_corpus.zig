@@ -1566,7 +1566,278 @@ pub const LoadedPhase5EvalSuite = struct {
         self.allocator.free(self.windows);
         self.allocator.free(self.suite_name);
     }
+
+    /// Converts into `phase4_corpus.LoadedEvalSuite` view (duplicating owned buffers)
+    /// so `phase4_pipeline.runG2Eval` can run verified Schema v3 suites seamlessly.
+    pub fn toPhase4EvalSuite(self: *const LoadedPhase5EvalSuite, allocator: std.mem.Allocator) !phase4_corpus.LoadedEvalSuite {
+        var out_wins = try allocator.alloc(phase4_corpus.LoadedEvalWindow, self.windows.len);
+        var init_n: usize = 0;
+        errdefer {
+            for (out_wins[0..init_n]) |*w| w.deinit(allocator);
+            allocator.free(out_wins);
+        }
+        for (self.windows, 0..) |w, i| {
+            out_wins[i] = .{
+                .window_id = try allocator.dupe(u8, w.window_id),
+                .domain = w.domain,
+                .is_packed = w.packing == .packed_multi_doc,
+                .tokens = try allocator.dupe(u32, w.tokens),
+                .prompt_len = w.prompt_len,
+                .cont_len = w.cont_len,
+                .prompt_sha256 = w.prompt_sha256,
+                .target_sha256 = w.target_sha256,
+                .window_sha256 = w.window_sha256,
+            };
+            init_n += 1;
+        }
+        return .{
+            .allocator = allocator,
+            .partition = self.partition,
+            .suite_name = try allocator.dupe(u8, self.suite_name),
+            .manifest_sha256 = self.manifest_sha256,
+            .tokenizer_sha256 = self.assets.tokenizer_sha256,
+            .windows = out_wins,
+            .combined_target_sha256 = self.combined_target_sha256,
+        };
+    }
 };
+
+pub const LockRuntimeParams = struct {
+    build_git_sha: []const u8,
+    build_flags: []const u8,
+    binary_sha256: [64]u8,
+    native_rfrt_full_sha256: [64]u8,
+    native_rfrt_manifest_sha256: [64]u8,
+    candidate_rfrt_full_sha256: [64]u8,
+    candidate_rfrt_manifest_sha256: [64]u8,
+    dev_selection_criterion: []const u8,
+    source_manifest_sha256: [64]u8,
+    eval_windows_limit: usize = 0,
+    per_domain_limit: usize = 0,
+    op: phase5_lock.OperatingPointLock,
+    run_id: []const u8,
+    ledger_path: []const u8,
+};
+
+pub const LockedPhase5ConfirmationSuite = struct {
+    suite: LoadedPhase5EvalSuite,
+    ticket: phase5_lock.VerifiedConfirmationTicket,
+
+    pub fn deinit(self: *LockedPhase5ConfirmationSuite) void {
+        self.suite.deinit();
+    }
+};
+
+/// Single-pass fail-closed Schema v3 confirmation loader + full promotion-lock verifier:
+/// reads the manifest, `tokens.bin`, and real `role_masks.bin` ONCE, validates every
+/// per-window prompt/target/window/role-mask SHA-256, verifies EVERY field of `lock`
+/// via `phase5_lock.verifyConfirmationRuntime`, and fails closed on ANY mismatch.
+pub fn loadAndVerifyPhase5ConfirmationSuite(
+    allocator: std.mem.Allocator,
+    io: Io,
+    manifest_path: []const u8,
+    suite_name: []const u8,
+    expected_assets: ChatAssetHashes,
+    lock: *const phase5_lock.LoadedPromotionLock,
+    params: *const LockRuntimeParams,
+) !LockedPhase5ConfirmationSuite {
+    const m_bytes = try Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, .unlimited);
+    defer allocator.free(m_bytes);
+    const actual_m_sha = phase3_eval.hashBytesHex(m_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, m_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidManifest;
+    const root = parsed.value.object;
+
+    const ver_v = root.get("schema_version") orelse return error.InvalidManifest;
+    if (ver_v != .integer or ver_v.integer != PHASE5_SCHEMA_VERSION) return error.InvalidManifest;
+
+    const part_str = (root.get("partition") orelse return error.InvalidManifest).string;
+    const partition = PartitionKind.parse(part_str) orelse return error.InvalidManifest;
+    if (partition != .confirmation) return error.InvalidManifest;
+
+    // Early manifest SHA check before reading large token/mask buffers.
+    if (!std.mem.eql(u8, &lock.spec.confirm_manifest_sha256, &actual_m_sha)) {
+        return error.ConfirmManifestHashMismatch;
+    }
+
+    const m_tok = (root.get("tokenizer_sha256") orelse return error.InvalidManifest).string;
+    const m_cfg = (root.get("tokenizer_config_sha256") orelse return error.InvalidManifest).string;
+    const m_tmpl = (root.get("chat_template_sha256") orelse return error.InvalidManifest).string;
+    const m_fmt = (root.get("chat_format_version") orelse return error.InvalidManifest).string;
+    if (!std.mem.eql(u8, m_tok, &expected_assets.tokenizer_sha256)) return error.TokenizerHashMismatch;
+    if (!std.mem.eql(u8, m_cfg, &expected_assets.tokenizer_config_sha256)) return error.TokenizerConfigHashMismatch;
+    if (!std.mem.eql(u8, m_tmpl, &expected_assets.chat_template_sha256)) return error.ChatTemplateHashMismatch;
+
+    const bin_path = (root.get("tokens_bin_path") orelse return error.InvalidManifest).string;
+    const exp_bin_sha = (root.get("tokens_bin_sha256") orelse return error.InvalidManifest).string;
+    const bin_bytes = try Io.Dir.cwd().readFileAlloc(io, bin_path, allocator, .unlimited);
+    defer allocator.free(bin_bytes);
+    const actual_bin_sha = phase3_eval.hashBytesHex(bin_bytes);
+    if (!std.mem.eql(u8, exp_bin_sha, &actual_bin_sha)) return error.TokenBufferHashMismatch;
+    if (bin_bytes.len % @sizeOf(u32) != 0) return error.CorruptTokenBuffer;
+
+    const rmask_path = (root.get("role_masks_bin_path") orelse return error.InvalidManifest).string;
+    const exp_rmask_sha = (root.get("role_masks_bin_sha256") orelse return error.InvalidManifest).string;
+    const rmask_bytes = try Io.Dir.cwd().readFileAlloc(io, rmask_path, allocator, .unlimited);
+    defer allocator.free(rmask_bytes);
+    const actual_rmask_sha = phase3_eval.hashBytesHex(rmask_bytes);
+    if (!std.mem.eql(u8, exp_rmask_sha, &actual_rmask_sha)) return error.RoleMasksBufferHashMismatch;
+
+    const n_tot_toks = bin_bytes.len / @sizeOf(u32);
+    const suites_obj = (root.get("suites") orelse return error.InvalidManifest).object;
+    const suite_arr = (suites_obj.get(suite_name) orelse return error.SuiteNotFound).array;
+    if (suite_arr.items.len == 0) return error.EmptySuite;
+
+    var windows = try allocator.alloc(LoadedPhase5EvalWindow, suite_arr.items.len);
+    var init_n: usize = 0;
+    errdefer {
+        for (windows[0..init_n]) |*w| w.deinit(allocator);
+        allocator.free(windows);
+    }
+
+    var win_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var prm_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var tgt_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var rmk_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+    for (suite_arr.items, 0..) |item, wi| {
+        const obj = item.object;
+        const wid = (obj.get("window_id") orelse return error.InvalidManifest).string;
+        const dom = DomainKind.parse((obj.get("domain") orelse return error.InvalidManifest).string) orelse return error.InvalidManifest;
+        const packing = WindowPackingKind.parse((obj.get("packing") orelse return error.InvalidManifest).string) orelse return error.InvalidManifest;
+        const tok_off: usize = @intCast((obj.get("token_offset") orelse return error.InvalidManifest).integer);
+        const tok_len: usize = @intCast((obj.get("token_len") orelse return error.InvalidManifest).integer);
+        const role_off: usize = @intCast((obj.get("role_offset") orelse return error.InvalidManifest).integer);
+        const prompt_len: usize = @intCast((obj.get("prompt_len") orelse return error.InvalidManifest).integer);
+        const cont_len: usize = @intCast((obj.get("cont_len") orelse return error.InvalidManifest).integer);
+        const sep_cnt: usize = @intCast((obj.get("separator_token_count") orelse return error.InvalidManifest).integer);
+        const full_tgt_cnt: usize = @intCast((obj.get("full_transcript_target_tokens") orelse return error.InvalidManifest).integer);
+        const asst_tgt_cnt: usize = @intCast((obj.get("assistant_target_tokens") orelse return error.InvalidManifest).integer);
+        if (tok_off + tok_len > n_tot_toks or role_off + tok_len > rmask_bytes.len or prompt_len + cont_len != tok_len) {
+            return error.InvalidManifest;
+        }
+
+        const toks = try allocator.alloc(u32, tok_len);
+        errdefer allocator.free(toks);
+        for (0..tok_len) |ti| {
+            const bo = (tok_off + ti) * 4;
+            toks[ti] = std.mem.readInt(u32, bin_bytes[bo..][0..4], .little);
+        }
+
+        const roles = try allocator.alloc(ChatTokenRole, tok_len);
+        errdefer allocator.free(roles);
+        for (0..tok_len) |ti| {
+            const raw_r = rmask_bytes[role_off + ti];
+            roles[ti] = ChatTokenRole.fromByte(raw_r) orelse return error.InvalidManifest;
+        }
+
+        const p_sha = phase2_eval.hashTokenSliceHex(toks[0..prompt_len]);
+        const t_sha = phase2_eval.hashTokenSliceHex(toks[prompt_len .. prompt_len + cont_len]);
+        const w_sha = phase2_eval.hashTokenSliceHex(toks);
+        const r_sha = hashRoleSliceHex(roles);
+
+        const exp_p = (obj.get("prompt_sha256") orelse return error.InvalidManifest).string;
+        const exp_t = (obj.get("target_sha256") orelse return error.InvalidManifest).string;
+        const exp_w = (obj.get("window_sha256") orelse return error.InvalidManifest).string;
+        const exp_r = (obj.get("role_mask_sha256") orelse return error.InvalidManifest).string;
+        if (!std.mem.eql(u8, exp_p, &p_sha)) return error.PromptHashMismatch;
+        if (!std.mem.eql(u8, exp_t, &t_sha)) return error.TargetHashMismatch;
+        if (!std.mem.eql(u8, exp_w, &w_sha)) return error.WindowHashMismatch;
+        if (!std.mem.eql(u8, exp_r, &r_sha)) return error.RoleMaskHashMismatch;
+
+        win_hasher.update(&w_sha);
+        prm_hasher.update(&p_sha);
+        tgt_hasher.update(&t_sha);
+        rmk_hasher.update(&r_sha);
+
+        windows[wi] = .{
+            .window_id = try allocator.dupe(u8, wid),
+            .domain = dom,
+            .packing = packing,
+            .tokens = toks,
+            .roles = roles,
+            .prompt_len = prompt_len,
+            .cont_len = cont_len,
+            .separator_token_count = sep_cnt,
+            .full_transcript_target_tokens = full_tgt_cnt,
+            .assistant_target_tokens = asst_tgt_cnt,
+            .prompt_sha256 = p_sha,
+            .target_sha256 = t_sha,
+            .window_sha256 = w_sha,
+            .role_mask_sha256 = r_sha,
+        };
+        init_n += 1;
+    }
+
+    var wd: [32]u8 = undefined;
+    var pd: [32]u8 = undefined;
+    var td: [32]u8 = undefined;
+    var rd: [32]u8 = undefined;
+    win_hasher.final(&wd);
+    prm_hasher.final(&pd);
+    tgt_hasher.final(&td);
+    rmk_hasher.final(&rd);
+
+    const comb_w = phase4_corpus.digestToHex(wd);
+    const comb_p = phase4_corpus.digestToHex(pd);
+    const comb_t = phase4_corpus.digestToHex(td);
+    const comb_r = phase4_corpus.digestToHex(rd);
+
+    const rt_ctx = phase5_lock.ConfirmationRuntimeContext{
+        .phase = .confirmation_eval,
+        .partition = partition,
+        .build_git_sha = params.build_git_sha,
+        .build_flags = params.build_flags,
+        .binary_sha256 = params.binary_sha256,
+        .native_rfrt_full_sha256 = params.native_rfrt_full_sha256,
+        .native_rfrt_manifest_sha256 = params.native_rfrt_manifest_sha256,
+        .candidate_rfrt_full_sha256 = params.candidate_rfrt_full_sha256,
+        .candidate_rfrt_manifest_sha256 = params.candidate_rfrt_manifest_sha256,
+        .tokenizer_sha256 = expected_assets.tokenizer_sha256,
+        .tokenizer_config_sha256 = expected_assets.tokenizer_config_sha256,
+        .chat_template_sha256 = expected_assets.chat_template_sha256,
+        .chat_format_version = m_fmt,
+        .dev_selection_criterion = params.dev_selection_criterion,
+        .source_manifest_sha256 = params.source_manifest_sha256,
+        .confirm_manifest_sha256 = actual_m_sha,
+        .tokens_bin_sha256 = actual_bin_sha,
+        .role_masks_bin_sha256 = actual_rmask_sha,
+        .suite_name = suite_name,
+        .actual_window_count = windows.len,
+        .actual_prompt_len = windows[0].prompt_len,
+        .actual_cont_len = windows[0].cont_len,
+        .eval_windows_limit = params.eval_windows_limit,
+        .per_domain_limit = params.per_domain_limit,
+        .actual_role_mask_sha256 = comb_r,
+        .actual_combined_window_sha256 = comb_w,
+        .actual_combined_prompt_sha256 = comb_p,
+        .actual_combined_target_sha256 = comb_t,
+        .op = params.op,
+        .run_id = params.run_id,
+        .ledger_path = params.ledger_path,
+    };
+    const ticket = try phase5_lock.verifyConfirmationRuntime(allocator, io, lock, &rt_ctx);
+
+    return .{
+        .suite = .{
+            .allocator = allocator,
+            .partition = partition,
+            .suite_name = try allocator.dupe(u8, suite_name),
+            .manifest_sha256 = actual_m_sha,
+            .tokens_bin_sha256 = actual_bin_sha,
+            .role_masks_bin_sha256 = actual_rmask_sha,
+            .assets = expected_assets,
+            .windows = windows,
+            .combined_window_sha256 = comb_w,
+            .combined_prompt_sha256 = comb_p,
+            .combined_target_sha256 = comb_t,
+            .combined_role_mask_sha256 = comb_r,
+        },
+        .ticket = ticket,
+    };
+}
 
 /// Strict fail-closed Phase V Schema v3 evaluation suite loader.
 /// - Enforces partition access control via `phase`.

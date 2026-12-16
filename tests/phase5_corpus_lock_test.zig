@@ -7,6 +7,7 @@ const serve = refract.serve;
 const p2e = refract.conversion.phase2_eval;
 const p3e = refract.conversion.phase3_eval;
 const p4c = refract.conversion.phase4_corpus;
+const p4p = refract.conversion.phase4_pipeline;
 const p5c = refract.conversion.phase5_corpus;
 const p5l = refract.conversion.phase5_lock;
 
@@ -1059,4 +1060,301 @@ test "AWSP-P5-G0-CORPUS-LOCK-3: Phase V grouping, split-before-windowing, multi-
             .expected_checkpoint_manifest_sha256 = &fillHex('d'),
         },
     ));
+}
+
+test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema v3 confirmation + real chat role_masks.bin + lock tamper checks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const tmp_dir = "zig-out/test-tmp-phase5-g2-pipe";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    // Synthetic HF dir with deterministic tokenizer/config/template files
+    const hf_dir = try std.fmt.allocPrint(allocator, "{s}/hf", .{tmp_dir});
+    defer allocator.free(hf_dir);
+    try std.Io.Dir.cwd().createDirPath(io, hf_dir);
+    const tok_p = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{hf_dir});
+    defer allocator.free(tok_p);
+    const cfg_p = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{hf_dir});
+    defer allocator.free(cfg_p);
+    const tmpl_p = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{hf_dir});
+    defer allocator.free(tmpl_p);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tok_p, .data = "{\"synthetic\":\"tok\"}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_p, .data = "{\"synthetic\":\"cfg\"}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmpl_p, .data = "{{ messages }}" });
+    const assets = try p5c.hashQwen38TokenizerAssets(allocator, io, hf_dir);
+
+    // Real synthetic RFRTs (native + candidate with distinct seeds) and dummy eval binary
+    const meta = try model.HierarchyMeta.initUniform(.{
+        .vocab_size = 16,
+        .enc_embed_dim = 4,
+        .hidden_dim = 8,
+        .d_ff = 16,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 4,
+        .n_layers = 1,
+        .chunk_sizes = &.{2},
+        .prefix_lens = &.{1},
+    });
+    const nat_path = try std.fmt.allocPrint(allocator, "{s}/native.rfrt", .{tmp_dir});
+    defer allocator.free(nat_path);
+    const cand_path = try std.fmt.allocPrint(allocator, "{s}/cand.rfrt", .{tmp_dir});
+    defer allocator.free(cand_path);
+    const bin_path = try std.fmt.allocPrint(allocator, "{s}/eval_bin", .{tmp_dir});
+    defer allocator.free(bin_path);
+    {
+        const nb = try model.serializeSyntheticFixture(allocator, meta, 1001);
+        defer allocator.free(nb);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = nat_path, .data = nb });
+        const cb = try model.serializeSyntheticFixture(allocator, meta, 2002);
+        defer allocator.free(cb);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cand_path, .data = cb });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bin_path, .data = "REFRACT-BIN-V5" });
+    }
+    const nat_id = try p5l.computeRfrtIdentity(allocator, io, nat_path);
+    const cand_id = try p5l.computeRfrtIdentity(allocator, io, cand_path);
+    const bin_sha = try p3e.hashFileHex(allocator, io, bin_path);
+
+    // Real non-ordinary chat role masks (NOT all .ordinary_content!)
+    const toks = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 };
+    const roles = [_]p5c.ChatTokenRole{
+        .template_control, .user_content, .user_content, .template_control,
+        .template_control, .template_control, .template_control, .template_control,
+        .assistant_content, .assistant_content, .assistant_content, .assistant_content,
+        .assistant_content, .assistant_eos, .template_control, .separator,
+    };
+    const tbin_path = try std.fmt.allocPrint(allocator, "{s}/tokens.bin", .{tmp_dir});
+    defer allocator.free(tbin_path);
+    const rbin_path = try std.fmt.allocPrint(allocator, "{s}/role_masks.bin", .{tmp_dir});
+    defer allocator.free(rbin_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tbin_path, .data = std.mem.sliceAsBytes(&toks) });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rbin_path, .data = std.mem.sliceAsBytes(&roles) });
+    const tbin_sha = p3e.hashBytesHex(std.mem.sliceAsBytes(&toks));
+    const rbin_sha = p3e.hashBytesHex(std.mem.sliceAsBytes(&roles));
+
+    const eval_win = p5c.Phase5EvalWindow{
+        .window_id = try allocator.dupe(u8, "conf_chat_w0"),
+        .domain = .chat,
+        .packing = .contiguous,
+        .doc_ids = try allocator.dupe(u8, "oasst1:tree0"),
+        .group_keys = try allocator.dupe(u8, "tree0"),
+        .token_offset = 0,
+        .token_len = 16,
+        .role_offset = 0,
+        .prompt_len = 8,
+        .cont_len = 8,
+        .separator_token_count = 1,
+        .full_transcript_target_tokens = 7,
+        .assistant_target_tokens = 5,
+        .prompt_sha256 = p2e.hashTokenSliceHex(toks[0..8]),
+        .target_sha256 = p2e.hashTokenSliceHex(toks[8..16]),
+        .window_sha256 = p2e.hashTokenSliceHex(&toks),
+        .role_mask_sha256 = p5c.hashRoleSliceHex(&roles),
+    };
+    var eval_wins = [_]p5c.Phase5EvalWindow{eval_win};
+    defer eval_wins[0].deinit(allocator);
+
+    const conf_man_path = try std.fmt.allocPrint(allocator, "{s}/confirm_manifest.json", .{tmp_dir});
+    defer allocator.free(conf_man_path);
+    const src_man_path = try std.fmt.allocPrint(allocator, "{s}/sources.json", .{tmp_dir});
+    defer allocator.free(src_man_path);
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/phase5_promotion_lock.json", .{tmp_dir});
+    defer allocator.free(lock_path);
+    const ledger_path = try std.fmt.allocPrint(allocator, "{s}/phase5_ledger.jsonl", .{tmp_dir});
+    defer allocator.free(ledger_path);
+
+    const written_conf = try p5c.writePhase5EvalManifestFile(
+        allocator,
+        io,
+        conf_man_path,
+        .confirmation,
+        p5c.PHASE5_SPLIT_SEED,
+        assets,
+        tbin_path,
+        tbin_sha,
+        rbin_path,
+        rbin_sha,
+        &.{.{ .name = "1k", .windows = &eval_wins }},
+    );
+    const src_sha = try p5c.writePhase5SourcesManifestFile(
+        allocator,
+        io,
+        src_man_path,
+        p5c.PHASE5_SPLIT_SEED,
+        assets,
+        tbin_sha,
+        rbin_sha,
+        fillHex('a'),
+        fillHex('b'),
+        written_conf.manifest_sha256,
+        0,
+        1,
+        0,
+        &.{.{
+            .domain = .chat,
+            .repo = "OpenAssistant/oasst1",
+            .config = "qwen38_native",
+            .revision = "rev-test",
+            .license = "apache-2.0",
+            .raw_sha256 = fillHex('c'),
+            .target_share = 0.10,
+        }},
+    );
+
+    var wh = std.crypto.hash.sha2.Sha256.init(.{});
+    var ph = std.crypto.hash.sha2.Sha256.init(.{});
+    var th = std.crypto.hash.sha2.Sha256.init(.{});
+    var rh = std.crypto.hash.sha2.Sha256.init(.{});
+    wh.update(&eval_wins[0].window_sha256);
+    ph.update(&eval_wins[0].prompt_sha256);
+    th.update(&eval_wins[0].target_sha256);
+    rh.update(&eval_wins[0].role_mask_sha256);
+    var wd: [32]u8 = undefined;
+    var pd: [32]u8 = undefined;
+    var td: [32]u8 = undefined;
+    var rd: [32]u8 = undefined;
+    wh.final(&wd);
+    ph.final(&pd);
+    th.final(&td);
+    rh.final(&rd);
+
+    const bound_suite = p5l.SuiteLockEntry{
+        .suite_name = "1k",
+        .window_count = 1,
+        .prompt_len = 8,
+        .cont_len = 8,
+        .role_mask_sha256 = p4c.digestToHex(rd),
+        .combined_window_sha256 = p4c.digestToHex(wd),
+        .combined_prompt_sha256 = p4c.digestToHex(pd),
+        .combined_target_sha256 = p4c.digestToHex(td),
+        .require_full_suite = true,
+    };
+
+    const spec = p5l.PromotionLockSpec{
+        .build_git_sha = "7aee098a3e0705a958d0bc69bd194b1a93f8d553",
+        .build_flags = "ReleaseFast,metal4.0",
+        .binary_sha256 = bin_sha,
+        .native_rfrt_full_sha256 = nat_id.full_sha256,
+        .native_rfrt_manifest_sha256 = nat_id.manifest_sha256,
+        .candidate_rfrt_full_sha256 = cand_id.full_sha256,
+        .candidate_rfrt_manifest_sha256 = cand_id.manifest_sha256,
+        .tokenizer_sha256 = assets.tokenizer_sha256,
+        .tokenizer_config_sha256 = assets.tokenizer_config_sha256,
+        .chat_template_sha256 = assets.chat_template_sha256,
+        .chat_format_version = p5c.QWEN38_CHAT_FORMAT_VERSION,
+        .dev_selection_criterion = "min_dev_ppl",
+        .source_manifest_sha256 = src_sha,
+        .confirm_manifest_sha256 = written_conf.manifest_sha256,
+        .tokens_bin_sha256 = tbin_sha,
+        .role_masks_bin_sha256 = rbin_sha,
+        .required_suites = &.{bound_suite},
+        .op = .{
+            .prefill_mode = "wy_default",
+            .decode_mode = "rec_gen",
+            .swa_window = 128,
+            .block_size = 16,
+            .recall_k = 16,
+            .adaptive_policy = "fixed",
+            .router_mode = "mean_key_q",
+            .router_refresh_interval = 16,
+            .router_inv_temp_milli = 4000,
+            .router_min_layer_frac_milli = 350,
+            .bg_mode = "hier_adaptive",
+            .bg_adaptive_top_m = 32,
+            .bg_log_w_bias_milli = 0,
+            .recall_repr_mode = "compressed_kv_int8",
+            .recall_halo_blocks = 1,
+            .recall_kv_cache_cap_mib = 256,
+            .native_kv_precision = "f32",
+            .weight_quantization = "hint8_pc",
+            .use_fused_hint8_decode = true,
+            .recgen_cadence = 4,
+            .seed = 2026_0501,
+            .measurement_mode = "direct_monotonic",
+            .load_drafter = false,
+        },
+        .expected_run_id = "p5_pipe_confirm_001",
+        .expected_ledger_path = ledger_path,
+    };
+    const lock_sha = try p5l.writePromotionLockFile(allocator, io, lock_path, &spec);
+
+    const base_cfg = p4p.Phase4Config{
+        .mode = .g2_eval,
+        .hf_dir = hf_dir,
+        .manifest_path = conf_man_path,
+        .suite_name = "1k",
+        .native_hint8_rfrt_path = nat_path,
+        .photon_rfrt_path = cand_path,
+        .ledger_out_path = ledger_path,
+        .run_id = "p5_pipe_confirm_001",
+        .recall_k = 16,
+        .bg_mode = .hier_adaptive,
+        .router_mode = .mean_key_q,
+        .router_refresh_interval = 16,
+        .router_inv_temp = 4.0,
+        .router_min_layer_frac = 0.35,
+        .use_fused_hint8_decode = true,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_halo_blocks = 1,
+        .recall_kv_cache_cap_mib = 256,
+        .bg_adaptive_top_m = 32,
+        .native_kv_precision = .f32,
+        .allow_confirmation = true,
+        .promotion_lock_path = lock_path,
+        .build_git_sha = spec.build_git_sha,
+        .build_flags = spec.build_flags,
+        .binary_path = bin_path,
+        .dev_selection_criterion = spec.dev_selection_criterion,
+        .source_manifest_path = src_man_path,
+        .measurement_mode = "direct_monotonic",
+        .load_drafter = false,
+        .seed = 2026_0501,
+    };
+
+    // 1. Positive pipeline verification with REAL non-ordinary chat role masks!
+    var verified = try p4p.verifyAndLoadG2EvalSuite(allocator, io, base_cfg);
+    defer verified.deinit();
+    try testing.expect(verified.lock_verified);
+    try testing.expectEqualStrings(&lock_sha, &verified.lock_canonical_sha256.?);
+    try testing.expectEqual(@as(usize, 1), verified.eval_suite.windows.len);
+    try testing.expect(verified.phase5_suite != null);
+    try testing.expectEqualSlices(p5c.ChatTokenRole, &roles, verified.phase5_suite.?.windows[0].roles);
+
+    // 2. Negative checks through the pipeline entrypoint:
+    // 2a. Without lock on Schema v3 confirmation -> fails closed!
+    {
+        var c = base_cfg;
+        c.promotion_lock_path = null;
+        try testing.expectError(error.PromotionLockMissing, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    // 2b. Subset attempt -> fails closed!
+    {
+        var c = base_cfg;
+        c.eval_windows_limit = 1;
+        try testing.expectError(error.IncompleteConfirmationSubsetForbidden, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    // 2c. Drafter enabled -> fails closed!
+    {
+        var c = base_cfg;
+        c.load_drafter = true;
+        try testing.expectError(error.DrafterMustBeDisabled, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    // 2d. Wrong candidate checkpoint (swap native into candidate slot) -> fails closed!
+    {
+        var c = base_cfg;
+        c.photon_rfrt_path = nat_path;
+        try testing.expectError(error.CandidateCheckpointFullShaMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    // 2e. Tampered role_masks.bin on disk -> fails closed!
+    {
+        var bad_roles = roles;
+        bad_roles[8] = .user_content;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rbin_path, .data = std.mem.sliceAsBytes(&bad_roles) });
+        try testing.expectError(error.RoleMasksBufferHashMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, base_cfg));
+        // Restore original role_masks.bin
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rbin_path, .data = std.mem.sliceAsBytes(&roles) });
+    }
 }
