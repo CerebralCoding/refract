@@ -683,6 +683,8 @@ pub const PhotonEvalConfig = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    release_lower_enc_weights: bool = false,
+    weights_mut: ?*metal.MetalPhotonWeights = null,
 };
 
 pub fn evalMultiWindowPhoton(
@@ -772,7 +774,15 @@ pub fn evalMultiWindowPhoton(
         try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
         if (eval_cfg.mode == .rec_gen) {
-            _ = sess.releaseLowerEncoders();
+            if ((eval_cfg.release_lower_enc_weights or nw == 1) and wi + 1 == nw) {
+                if (eval_cfg.weights_mut) |w_mut| {
+                    _ = sess.releaseLowerEncodersAndWeights(w_mut);
+                } else {
+                    _ = sess.releaseLowerEncoders();
+                }
+            } else {
+                _ = sess.releaseLowerEncoders();
+            }
         }
 
         var w_nll: f64 = 0.0;
@@ -1345,7 +1355,15 @@ pub fn runNeedleSuitePhoton(
         try sess.prefill(tr.prompt_tokens);
         const pref_ms = elapsedMs(tp);
         if (eval_cfg.mode == .rec_gen) {
-            _ = sess.releaseLowerEncoders();
+            if ((eval_cfg.release_lower_enc_weights or trials.len == 1) and idx + 1 == trials.len) {
+                if (eval_cfg.weights_mut) |w_mut| {
+                    _ = sess.releaseLowerEncodersAndWeights(w_mut);
+                } else {
+                    _ = sess.releaseLowerEncoders();
+                }
+            } else {
+                _ = sess.releaseLowerEncoders();
+            }
         }
 
         // Capture exact selected recall blocks & router scores at prefill end (first answer token)!

@@ -785,3 +785,428 @@ test "AWSP-P5-G4-WEIGHTS-GPU: Live Metal dedup upload, releaseLowerEncoders safe
 
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+test "AWSP-P5-G4-WEIGHTS-CPU-5: Lossless BF16 dec_embed layout packing, exact byte savings, and fail-closed FP32 fallback" {
+    const allocator = testing.allocator;
+    const cfg = heteroL2DedupConfig();
+    const expected_bf16_saved: usize = cfg.vocab_size * cfg.d0Dec() * @sizeOf(u16);
+
+    // Part A: Eligible zero-padded BF16 dec_embed on in-memory PhotonWeights & RFRT CheckpointReader
+    {
+        var w = try initDeterministicWeights(allocator, cfg, 0x51A5_00B1, true);
+        defer w.deinit();
+        applyKnownAliasingPattern(&w);
+
+        var plan_fp32 = try MetalPhotonWeights.LayoutPlan.initWithLayoutOptions(allocator, &cfg, .f32, &w, .{
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = false,
+        });
+        defer plan_fp32.deinit(allocator);
+        var plan_bf16 = try MetalPhotonWeights.LayoutPlan.initWithLayoutOptions(allocator, &cfg, .f32, &w, .{
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = true,
+        });
+        defer plan_bf16.deinit(allocator);
+
+        try testing.expect(plan_fp32.dec_embed_bf16_lossless_eligible);
+        try testing.expect(!plan_fp32.dec_embed_is_bf16);
+        try testing.expectEqual(@as(usize, 0), plan_fp32.bf16_embed_bytes_saved);
+
+        try testing.expect(plan_bf16.dec_embed_bf16_lossless_eligible);
+        try testing.expect(plan_bf16.dec_embed_is_bf16);
+        try testing.expectEqual(expected_bf16_saved, plan_bf16.bf16_embed_bytes_saved);
+        try testing.expectEqual(
+            try plan_fp32.uniqueWeightBytes(&cfg),
+            (try plan_bf16.uniqueWeightBytes(&cfg)) + expected_bf16_saved,
+        );
+        try testing.expect(plan_bf16.coreLogicalBufferBytes() < plan_fp32.coreLogicalBufferBytes());
+
+        // Pack into CPU staging buffer and verify packed u16 unpacks 0-ULP bit-exact to original f32
+        const lower_buf = try allocator.alloc(u8, plan_bf16.lowerLogicalBufferBytes());
+        defer allocator.free(lower_buf);
+        const core_buf = try allocator.alloc(u8, plan_bf16.coreLogicalBufferBytes());
+        defer allocator.free(core_buf);
+        try plan_bf16.packFromPhotonWeights(allocator, &cfg, .f32, &w, lower_buf, core_buf);
+
+        const orig_f32 = try w.dec_embed.asSliceConst(f32);
+        const packed_off: usize = @intCast(plan_bf16.dec_embed_offset);
+        const packed_bytes = core_buf[packed_off .. packed_off + orig_f32.len * @sizeOf(u16)];
+        for (orig_f32, 0..) |orig_v, idx| {
+            const h = std.mem.readInt(u16, packed_bytes[idx * 2 ..][0..2], .little);
+            const rt_bits: u32 = @as(u32, h) << 16;
+            try testing.expectEqual(@as(u32, @bitCast(orig_v)), rt_bits);
+        }
+
+        // Verify identical BF16 packing & parameter-count accounting on serialized RFRT CheckpointReader
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try generation.weights_io.saveWeightsToFile(allocator, &w, tmp.dir, testing.io, "bf16_pack.rfrt", .{
+            .provenance_seed = 4211,
+            .quantize_hint8 = false,
+        });
+        var reader = try model.CheckpointReader.openFile(allocator, tmp.dir, testing.io, "bf16_pack.rfrt");
+        defer reader.deinit();
+
+        var rplan_fp32 = try MetalPhotonWeights.LayoutPlan.initForReaderWithLayoutOptions(allocator, &cfg, .f32, &reader, .{
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = false,
+        });
+        defer rplan_fp32.deinit(allocator);
+        var rplan_bf16 = try MetalPhotonWeights.LayoutPlan.initForReaderWithLayoutOptions(allocator, &cfg, .f32, &reader, .{
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = true,
+        });
+        defer rplan_bf16.deinit(allocator);
+
+        try testing.expect(rplan_bf16.dec_embed_is_bf16);
+        try testing.expectEqual(expected_bf16_saved, rplan_bf16.bf16_embed_bytes_saved);
+        try testing.expectEqual(
+            try rplan_fp32.uniqueWeightBytes(&cfg),
+            (try rplan_bf16.uniqueWeightBytes(&cfg)) + expected_bf16_saved,
+        );
+        const start_latent_omit: u64 = if (cfg.start_latent_mode == .zeros) cfg.d_model * @sizeOf(f32) else 0;
+        const expected_lm_params = (rplan_bf16.lower_builder.fp32_reference_bytes +
+            (rplan_bf16.core_builder.fp32_reference_bytes - start_latent_omit) +
+            rplan_bf16.aliased_fp32_reference_bytes) / @sizeOf(f32);
+        try testing.expectEqual(try reader.meta().totalParameters(), expected_lm_params);
+
+        const rcore_buf = try allocator.alloc(u8, rplan_bf16.coreLogicalBufferBytes());
+        defer allocator.free(rcore_buf);
+        try rplan_bf16.packCoreFromCheckpointReader(allocator, &cfg, .f32, &reader, rcore_buf);
+        const rpacked_off: usize = @intCast(rplan_bf16.dec_embed_offset);
+        try testing.expectEqualSlices(u8, packed_bytes, rcore_buf[rpacked_off .. rpacked_off + packed_bytes.len]);
+    }
+
+    // Part B: 1-bit flip in lower 16 bits of dec_embed MUST fail closed to FP32!
+    {
+        var w = try initDeterministicWeights(allocator, cfg, 0x51A5_00B2, true);
+        defer w.deinit();
+        // Flip bit 0 of element 7 (little-endian low 16 bits)
+        flipOneBit(&w.dec_embed, 7 * @sizeOf(f32));
+
+        var plan = try MetalPhotonWeights.LayoutPlan.initWithLayoutOptions(allocator, &cfg, .f32, &w, .{
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = true,
+        });
+        defer plan.deinit(allocator);
+
+        try testing.expect(!plan.dec_embed_bf16_lossless_eligible);
+        try testing.expect(!plan.dec_embed_is_bf16);
+        try testing.expectEqual(@as(usize, 0), plan.bf16_embed_bytes_saved);
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try generation.weights_io.saveWeightsToFile(allocator, &w, tmp.dir, testing.io, "bf16_fallback.rfrt", .{
+            .provenance_seed = 4212,
+            .quantize_hint8 = false,
+        });
+        var reader = try model.CheckpointReader.openFile(allocator, tmp.dir, testing.io, "bf16_fallback.rfrt");
+        defer reader.deinit();
+
+        var rplan = try MetalPhotonWeights.LayoutPlan.initForReaderWithLayoutOptions(allocator, &cfg, .f32, &reader, .{
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = true,
+        });
+        defer rplan.deinit(allocator);
+
+        try testing.expect(!rplan.dec_embed_bf16_lossless_eligible);
+        try testing.expect(!rplan.dec_embed_is_bf16);
+        try testing.expectEqual(@as(usize, 0), rplan.bf16_embed_bytes_saved);
+
+        // Verify full FP32 bytes are packed intact
+        const rcore = try allocator.alloc(u8, rplan.coreLogicalBufferBytes());
+        defer allocator.free(rcore);
+        try rplan.packCoreFromCheckpointReader(allocator, &cfg, .f32, &reader, rcore);
+        const roff: usize = @intCast(rplan.dec_embed_offset);
+        const orig_bytes = w.dec_embed.rawBytesConst();
+        try testing.expectEqualSlices(u8, orig_bytes, rcore[roff .. roff + orig_bytes.len]);
+    }
+}
+
+test "AWSP-P5-G4-WEIGHTS-CPU-6: Bounded recall_max_rows decode arena, lazy Lightning Indexer gating, and cycle-safe slot move planner" {
+    // Part A: 27B-geometry DecodeArenaLayout sizing check (bounded compressed_kv_int8 vs unbounded)
+    const mask64 = PhotonConfig.periodicGdnMask(64, 4);
+    const cfg_27b = try PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 1, 1 }, .{
+        .vocab_size = 248320,
+        .d_0_enc = 1280,
+        .d_model = 5120,
+        .d_ff = 17408,
+        .n_heads = 24,
+        .n_kv_heads = 4,
+        .head_dim = 256,
+        .enc_layers = &.{ 64, 64 },
+        .dec_layers = &.{ 64, 64 },
+        .rope_theta = 10_000_000.0,
+        .norm_eps = 1e-6,
+        .local_swa_window = 128,
+        .sparse_recall_top_k = 16,
+        .lightning_indexer_dim = 128,
+        .lightning_indexer_heads = 4,
+        .has_qk_norm = true,
+        .has_attn_output_gate = true,
+        .partial_rotary_factor = 0.25,
+        .has_gdn_layers = true,
+        .enc_gdn_mask = &.{ mask64, mask64 },
+        .dec_gdn_mask = &.{ mask64, mask64 },
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 48,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+    });
+    const meta_size = try cfg_27b.cumStride(cfg_27b.num_levels);
+    try testing.expectEqual(@as(usize, 16), meta_size);
+
+    const unbounded = try metal.photon_runtime.DecodeArenaLayout.plan(&cfg_27b, .rec_gen, meta_size, .f32, 16, 1, false, true);
+    const bounded = try metal.photon_runtime.DecodeArenaLayout.plan(&cfg_27b, .rec_gen, meta_size, .f32, 16, 1, true, false);
+
+    try testing.expectEqual(@as(usize, 512), unbounded.recall_max_rows);
+    try testing.expectEqual(@as(usize, 32), bounded.recall_max_rows);
+    try testing.expect(unbounded.has_indexer);
+    try testing.expect(!bounded.has_indexer);
+    try testing.expect(bounded.total_bytes < unbounded.total_bytes);
+    const saved_arena_bytes = unbounded.total_bytes - bounded.total_bytes;
+    // Expect >= 200 MiB saved on 27B at K=16!
+    try testing.expect(saved_arena_bytes >= 200 * 1024 * 1024);
+
+    // Part B: Lazy Lightning Indexer config predicate
+    try testing.expect(metal.photon_runtime.usesLightningIndexerForConfig(.{
+        .sparse_router_mode = .lightning_indexer,
+        .p5_router_mode = .legacy,
+    }, 16));
+    try testing.expect(!metal.photon_runtime.usesLightningIndexerForConfig(.{
+        .sparse_router_mode = .mean_key_q,
+        .p5_router_mode = .legacy,
+    }, 16));
+    try testing.expect(!metal.photon_runtime.usesLightningIndexerForConfig(.{
+        .sparse_router_mode = .lightning_indexer,
+        .p5_router_mode = .extrema,
+    }, 16));
+    try testing.expect(!metal.photon_runtime.usesLightningIndexerForConfig(.{
+        .sparse_router_mode = .lightning_indexer,
+        .p5_router_mode = .pool_max_extrema,
+    }, 16));
+    try testing.expect(!metal.photon_runtime.usesLightningIndexerForConfig(.{
+        .sparse_router_mode = .lightning_indexer,
+        .p5_router_mode = .two_stage_rerank,
+    }, 16));
+    try testing.expect(!metal.photon_runtime.usesLightningIndexerForConfig(.{
+        .sparse_router_mode = .lightning_indexer,
+        .p5_router_mode = .legacy,
+    }, 0));
+
+    // Part C: Exhaustive CPU verification of cycle-safe 1-block-scratch planRecallSlotMoves
+    var prng = std.Random.DefaultPrng.init(0x51A5_0C1E);
+    const rng = prng.random();
+    for (0..64) |trial| {
+        const n: usize = 1 + (trial % photon.MAX_SPARSE_RECALL_K);
+        var init_slots: [photon.MAX_SPARSE_RECALL_K]u32 = undefined;
+        for (0..photon.MAX_SPARSE_RECALL_K) |i| init_slots[i] = @intCast(1000 + i);
+
+        // Build a random partial injection reuse_src_slot[0..n]
+        var perm: [photon.MAX_SPARSE_RECALL_K]usize = undefined;
+        for (0..photon.MAX_SPARSE_RECALL_K) |i| perm[i] = i;
+        rng.shuffle(usize, &perm);
+
+        var reuse: [photon.MAX_SPARSE_RECALL_K]?usize = @splat(null);
+        for (0..n) |dst| {
+            if (trial < 4 or rng.boolean()) {
+                reuse[dst] = if (trial == 0)
+                    (dst + 1) % n // full cycle
+                else if (trial == 1)
+                    (n - 1 - dst) // disjoint 2-cycles
+                else
+                    perm[dst];
+            }
+        }
+
+        var ops: [2 * photon.MAX_SPARSE_RECALL_K]metal.photon_runtime.RecallSlotMoveOp = undefined;
+        const n_ops = metal.photon_runtime.planRecallSlotMoves(reuse[0..n], &ops);
+        try testing.expect(n_ops <= ops.len);
+
+        var sim = init_slots;
+        var scratch_val: u32 = 0xDEAD_BEEF;
+        for (ops[0..n_ops]) |op| {
+            const val: u32 = switch (op.src) {
+                .slot => |s| sim[s],
+                .scratch => scratch_val,
+            };
+            switch (op.dst) {
+                .slot => |d| sim[d] = val,
+                .scratch => scratch_val = val,
+            }
+        }
+        for (0..n) |dst| {
+            if (reuse[dst]) |old| {
+                try testing.expectEqual(init_slots[old], sim[dst]);
+            }
+        }
+    }
+}
+
+test "AWSP-P5-G4-WEIGHTS-GPU-2: Live Metal BF16 embed_lookup 0-ULP parity, FP32 fallback, and runtime buffer right-sizing" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    // Part A: Direct kernel 0-ULP parity for embed_lookup_bf16 (seq=1) & embed_lookup_batched_bf16 (seq=9)
+    {
+        const dims = [_]usize{ 29, 64 };
+        const vocab: usize = 37;
+        const toks = [_]u32{ 0, 5, 36, 17, 2, 19, 36, 99, 11 }; // 99 is OOB -> NaN parity
+
+        var prng = std.Random.DefaultPrng.init(0xBF16_CAFE);
+        const rng = prng.random();
+
+        for (dims) |dim| {
+            const host_f32 = try allocator.alloc(f32, vocab * dim);
+            defer allocator.free(host_f32);
+            const host_bf16 = try allocator.alloc(u16, vocab * dim);
+            defer allocator.free(host_bf16);
+            for (host_f32) |*v| {
+                const raw: f32 = (rng.float(f32) * 2.0 - 1.0) * 3.5;
+                v.* = @bitCast(@as(u32, @bitCast(raw)) & 0xFFFF_0000);
+            }
+            try metal.photon_weights.packF32ToBf16Lossless(host_f32, host_bf16);
+
+            var tok_buf = try device.allocShared(toks.len * @sizeOf(u32));
+            defer tok_buf.deinit();
+            try tok_buf.writeSlice(u32, &toks);
+
+            var f32_tbl = try device.allocShared(host_f32.len * @sizeOf(f32));
+            defer f32_tbl.deinit();
+            try f32_tbl.writeSlice(f32, host_f32);
+
+            var bf16_tbl = try device.allocShared(host_bf16.len * @sizeOf(u16));
+            defer bf16_tbl.deinit();
+            try bf16_tbl.writeSlice(u16, host_bf16);
+
+            var out_f32 = try device.allocShared(toks.len * dim * @sizeOf(f32));
+            defer out_f32.deinit();
+            var out_bf16 = try device.allocShared(toks.len * dim * @sizeOf(f32));
+            defer out_bf16.deinit();
+
+            // Single-token (embed_lookup_bf16) & batched (embed_lookup_batched_bf16)
+            for ([_]usize{ 1, toks.len }) |seq_len| {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                try kernels.encodeEmbedLookup(&enc, metal.BufferSlice.whole(&tok_buf), metal.BufferSlice.whole(&f32_tbl), metal.BufferSlice.whole(&out_f32), seq_len, vocab, dim);
+                if (seq_len == 1) {
+                    try kernels.encodeEmbedLookupBf16(&enc, metal.BufferSlice.whole(&tok_buf), metal.BufferSlice.whole(&bf16_tbl), metal.BufferSlice.whole(&out_bf16), seq_len, vocab, dim);
+                } else {
+                    try kernels.encodeEmbedLookupBatchedBf16(&enc, metal.BufferSlice.whole(&tok_buf), metal.BufferSlice.whole(&bf16_tbl), metal.BufferSlice.whole(&out_bf16), seq_len, vocab, dim);
+                }
+                enc.end();
+                _ = try cmd.commitAndWait(null, "bf16_embed_parity");
+
+                const ref_s = (try out_f32.asSliceConst(f32))[0 .. seq_len * dim];
+                const got_s = (try out_bf16.asSliceConst(f32))[0 .. seq_len * dim];
+                for (ref_s, got_s) |rv, gv| {
+                    if (std.math.isNan(rv)) {
+                        try testing.expect(std.math.isNan(gv));
+                    } else {
+                        try testing.expectEqual(@as(u32, @bitCast(rv)), @as(u32, @bitCast(gv)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Part B: Full MetalPhotonWeights + MetalSession 0-ULP parity (BF16 dec_embed vs FP32 dec_embed,
+    // automatic FP32 fallback, bounded decode_arena + lazy Lightning Indexer + zero_f32 GDN path).
+    {
+        const cfg = heteroL2DedupConfig();
+        var cpu_w = try initDeterministicWeights(allocator, cfg, 0x51A5_00B7, true);
+        defer cpu_w.deinit();
+        applyKnownAliasingPattern(&cpu_w);
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try generation.weights_io.saveWeightsToFile(allocator, &cpu_w, tmp.dir, testing.io, "bf16_gpu_ok.rfrt", .{
+            .provenance_seed = 4220,
+            .quantize_hint8 = false,
+        });
+        var reader_ok = try model.CheckpointReader.openFile(allocator, tmp.dir, testing.io, "bf16_gpu_ok.rfrt");
+        defer reader_ok.deinit();
+
+        var w_fp32 = try MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &reader_ok, .{
+            .storage_mode = .shared,
+            .precision = .f32,
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = false,
+        });
+        defer w_fp32.deinit();
+        var w_bf16 = try MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &reader_ok, .{
+            .storage_mode = .shared,
+            .precision = .f32,
+            .dedup_identical_layers = true,
+            .pack_lossless_bf16_embed = true,
+        });
+        defer w_bf16.deinit();
+
+        const expected_saved: usize = cfg.vocab_size * cfg.d0Dec() * @sizeOf(u16);
+        try testing.expect(!w_fp32.dec_embed_is_bf16);
+        try testing.expectEqual(@as(usize, 0), w_fp32.bf16_embed_bytes_saved);
+        try testing.expect(w_bf16.dec_embed_is_bf16);
+        try testing.expectEqual(expected_saved, w_bf16.bf16_embed_bytes_saved);
+        try testing.expectEqual(w_fp32.unique_weight_bytes, w_bf16.unique_weight_bytes + expected_saved);
+        try testing.expect(w_bf16.logicalBytes() < w_fp32.logicalBytes());
+
+        const prompt = [_]u32{ 2, 13, 5, 29, 1, 18, 7, 24, 9, 3, 15, 21 };
+        const sess_cfg = generation.SessionConfig{
+            .mode = .rec_gen,
+            .max_context_tokens = 32,
+            .sampling = .{ .mode = .greedy },
+            .sparse_router_mode = .mean_key_q,
+            .recall_repr_mode = .compressed_kv_int8,
+            .one_softmax_bg_mode = .hier_adaptive,
+        };
+
+        var sess_fp32 = try MetalSession.init(allocator, &device, &kernels, &w_fp32, sess_cfg);
+        defer sess_fp32.deinit();
+        var sess_bf16 = try MetalSession.init(allocator, &device, &kernels, &w_bf16, sess_cfg);
+        defer sess_bf16.deinit();
+
+        // Lazy Lightning Indexer & bounded recall_max_rows verified live on MetalSession
+        try testing.expectEqual(@as(u64, 0), sess_bf16.indexerKvAllocatedBytes());
+        try testing.expect(!sess_bf16.decode_layout.has_indexer);
+        try testing.expect(sess_bf16.decode_layout.recall_max_rows <= 32);
+
+        try sess_fp32.prefill(&prompt);
+        try sess_bf16.prefill(&prompt);
+        try testing.expectEqualSlices(f32, try sess_fp32.nextLogits(), try sess_bf16.nextLogits());
+
+        var res_fp32 = try sess_fp32.generate(allocator, .{ .max_new_tokens = 6, .capture_pre_sample_logits = true });
+        defer res_fp32.deinit();
+        var res_bf16 = try sess_bf16.generate(allocator, .{ .max_new_tokens = 6, .capture_pre_sample_logits = true });
+        defer res_bf16.deinit();
+
+        try testing.expectEqualSlices(u32, res_fp32.tokens, res_bf16.tokens);
+        try testing.expectEqualSlices(f32, res_fp32.pre_sample_logits.?, res_bf16.pre_sample_logits.?);
+
+        // Automatic fail-closed fallback to FP32 on non-zero low-16-bit dec_embed
+        flipOneBit(&cpu_w.dec_embed, 0);
+        try generation.weights_io.saveWeightsToFile(allocator, &cpu_w, tmp.dir, testing.io, "bf16_gpu_no.rfrt", .{
+            .provenance_seed = 4221,
+            .quantize_hint8 = false,
+        });
+        var reader_no = try model.CheckpointReader.openFile(allocator, tmp.dir, testing.io, "bf16_gpu_no.rfrt");
+        defer reader_no.deinit();
+
+        var w_fallback = try MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &reader_no, .{
+            .storage_mode = .shared,
+            .precision = .f32,
+            .pack_lossless_bf16_embed = true,
+        });
+        defer w_fallback.deinit();
+        try testing.expect(!w_fallback.dec_embed_bf16_lossless_eligible);
+        try testing.expect(!w_fallback.dec_embed_is_bf16);
+        try testing.expectEqual(@as(usize, 0), w_fallback.bf16_embed_bytes_saved);
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}

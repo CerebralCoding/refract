@@ -1225,6 +1225,19 @@ pub const G6RecGenCliConfig = struct {
     thresholds: NestedRecGenThresholds = .{},
     rep_cfg: RepetitionConfig = .{},
     load_drafter: bool = false,
+    p5_prefill_mode: generation.session.Phase5PrefillMode = .legacy_swa,
+    p5_group_q: u32 = 32,
+    p5_swa_w: ?u32 = null,
+    p5_pin_sink_blocks: u32 = 1,
+    p5_router_mode: generation.session.Phase5RouterMode = .legacy,
+    p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_max_visits: u32 = 256,
+    p5_adaptive_k_min: u32 = 0,
+    p5_adaptive_k_max: u32 = 0,
+    p5_adaptive_mass_thresh: f32 = 0.0,
+    p5_query_pool_len: u32 = 8,
+    p5_max_bg_nodes: u32 = 64,
+    release_lower_enc_weights: bool = false,
 };
 
 fn findAddedTokenId(bpe: *const model.BpeTokenizer, content: []const u8) ?u32 {
@@ -1600,6 +1613,18 @@ pub fn runG6RecGenCli(
         .recall_halo_blocks = cfg.recall_halo_blocks,
         .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
         .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+        .phase5_prefill_mode = cfg.p5_prefill_mode,
+        .prefill_group_q = cfg.p5_group_q,
+        .local_swa_window_override = cfg.p5_swa_w,
+        .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+        .p5_router_mode = cfg.p5_router_mode,
+        .p5_cache_policy = cfg.p5_cache_policy,
+        .p5_max_visited_nodes = cfg.p5_max_visits,
+        .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
     });
     defer sess_hier.deinit();
 
@@ -1621,6 +1646,18 @@ pub fn runG6RecGenCli(
         .recall_halo_blocks = cfg.recall_halo_blocks,
         .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
         .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+        .phase5_prefill_mode = cfg.p5_prefill_mode,
+        .prefill_group_q = cfg.p5_group_q,
+        .local_swa_window_override = cfg.p5_swa_w,
+        .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+        .p5_router_mode = cfg.p5_router_mode,
+        .p5_cache_policy = cfg.p5_cache_policy,
+        .p5_max_visited_nodes = cfg.p5_max_visits,
+        .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
     });
     defer sess_rec.deinit();
 
@@ -1829,6 +1866,9 @@ pub fn runG6RecGenCli(
                     if (isStopToken(h_tok, eos_opt, im_end_opt)) {
                         h_stop = .eos;
                         h_done = true;
+                        if (cfg.release_lower_enc_weights and fwi + 1 == n_free) {
+                            _ = gpu_w.releaseLowerEncoders();
+                        }
                     } else {
                         h_toks[h_cnt] = h_tok;
                         h_cnt += 1;

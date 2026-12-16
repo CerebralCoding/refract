@@ -518,6 +518,9 @@ pub const PhotonKernelLib = struct {
     residual_add_f32: Pipeline,
     add_row_broadcast_f32: Pipeline,
     embed_lookup_f32: Pipeline,
+    embed_lookup_bf16: Pipeline,
+    embed_lookup_batched_bf16: Pipeline,
+    zero_f32: Pipeline,
     matvec_f32: Pipeline,
     matvec_small_m_f32: Pipeline,
     matmul_f32: Pipeline,
@@ -595,6 +598,15 @@ pub const PhotonKernelLib = struct {
 
         var embed_lookup_f32 = try library.createPipeline("embed_lookup_f32");
         errdefer embed_lookup_f32.deinit();
+
+        var embed_lookup_bf16 = try library.createPipeline("embed_lookup_bf16");
+        errdefer embed_lookup_bf16.deinit();
+
+        var embed_lookup_batched_bf16 = try library.createPipeline("embed_lookup_batched_bf16");
+        errdefer embed_lookup_batched_bf16.deinit();
+
+        var zero_f32 = try library.createPipeline("zero_f32");
+        errdefer zero_f32.deinit();
 
         var matvec_f32 = try library.createPipeline("matvec_f32");
         errdefer matvec_f32.deinit();
@@ -744,6 +756,9 @@ pub const PhotonKernelLib = struct {
             .residual_add_f32 = residual_add_f32,
             .add_row_broadcast_f32 = add_row_broadcast_f32,
             .embed_lookup_f32 = embed_lookup_f32,
+            .embed_lookup_bf16 = embed_lookup_bf16,
+            .embed_lookup_batched_bf16 = embed_lookup_batched_bf16,
+            .zero_f32 = zero_f32,
             .matvec_f32 = matvec_f32,
             .matvec_small_m_f32 = matvec_small_m_f32,
             .matmul_f32 = matmul_f32,
@@ -844,6 +859,9 @@ pub const PhotonKernelLib = struct {
         self.matmul_f32.deinit();
         self.matvec_small_m_f32.deinit();
         self.matvec_f32.deinit();
+        self.zero_f32.deinit();
+        self.embed_lookup_batched_bf16.deinit();
+        self.embed_lookup_bf16.deinit();
         self.embed_lookup_f32.deinit();
         self.add_row_broadcast_f32.deinit();
         self.residual_add_f32.deinit();
@@ -1091,7 +1109,7 @@ pub const PhotonKernelLib = struct {
         );
     }
 
-    /// Encodes GPU token embedding lookup `[seq_len] -> [seq_len, dim]`.
+    /// Encodes GPU token embedding lookup `[seq_len] -> [seq_len, dim]` from FP32 table.
     pub fn encodeEmbedLookup(
         self: *const PhotonKernelLib,
         enc: *ComputeEncoder,
@@ -1117,6 +1135,102 @@ pub const PhotonKernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{ tokens.binding(0), table.binding(1), out.binding(2) },
             &.{BytesBinding.fromValue(EmbedParams, &params, 3)},
+        );
+    }
+
+    /// Encodes 0-ULP lossless BF16 (`u16` upper bits) embedding lookup `[seq_len] -> [seq_len, dim]` FP32.
+    pub fn encodeEmbedLookupBf16(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        tokens: BufferSlice,
+        table: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        vocab_size: usize,
+        dim: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (vocab_size == 0 or dim == 0) return error.InvalidThreadgroupSize;
+
+        const params = EmbedParams{
+            .seq_len = try checkedU32(seq_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .dim = try checkedU32(dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(dim)), @as(u64, 256));
+        const pipe = if (seq_len > 1) &self.embed_lookup_batched_bf16 else &self.embed_lookup_bf16;
+        try enc.dispatchThreads(
+            pipe,
+            .{ @intCast(dim), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ tokens.binding(0), table.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(EmbedParams, &params, 3)},
+        );
+    }
+
+    /// Encodes batched 0-ULP lossless BF16 embedding lookup explicitly via `embed_lookup_batched_bf16`.
+    pub fn encodeEmbedLookupBatchedBf16(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        tokens: BufferSlice,
+        table: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        vocab_size: usize,
+        dim: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (vocab_size == 0 or dim == 0) return error.InvalidThreadgroupSize;
+
+        const params = EmbedParams{
+            .seq_len = try checkedU32(seq_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .dim = try checkedU32(dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.embed_lookup_batched_bf16,
+            .{ @intCast(dim), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ tokens.binding(0), table.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(EmbedParams, &params, 3)},
+        );
+    }
+
+    /// Dispatches FP32 or 0-ULP BF16 embedding lookup according to `is_bf16`.
+    pub fn encodeEmbedLookupTyped(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        tokens: BufferSlice,
+        table: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        vocab_size: usize,
+        dim: usize,
+        is_bf16: bool,
+    ) MetalError!void {
+        if (is_bf16) {
+            return self.encodeEmbedLookupBf16(enc, tokens, table, out, seq_len, vocab_size, dim);
+        }
+        return self.encodeEmbedLookup(enc, tokens, table, out, seq_len, vocab_size, dim);
+    }
+
+    /// Zero-fills `count` FP32 elements in `dst` directly on GPU (`zero_f32`).
+    pub fn encodeZeroF32(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        dst: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = ElementwiseParams{ .count = try checkedU32(count) };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.zero_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{dst.binding(0)},
+            &.{BytesBinding.fromValue(ElementwiseParams, &params, 1)},
         );
     }
 

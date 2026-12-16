@@ -582,6 +582,64 @@ kernel void embed_lookup_f32(
     }
 }
 
+/// 0-ULP lossless BF16 (`ushort` upper 16 bits of zero-padded FP32) embedding lookup:
+/// reconstructs IEEE-754 FP32 via 1-cycle `uint(v) << 16`.
+kernel void embed_lookup_bf16(
+    device const uint* tokens [[buffer(0)]],
+    device const ushort* table [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedParams& params [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint s = gid.y;
+    if (d >= params.dim || s >= params.seq_len) {
+        return;
+    }
+    const uint tok = tokens[s];
+    const size_t dst = (size_t)s * (size_t)params.dim + (size_t)d;
+    if (tok < params.vocab_size) {
+        const uint bits = ((uint)table[(size_t)tok * (size_t)params.dim + (size_t)d]) << 16u;
+        out[dst] = as_type<float>(bits);
+    } else {
+        out[dst] = NAN;
+    }
+}
+
+/// Batched 0-ULP lossless BF16 embedding lookup (`seq_len >= 1`, arbitrary `dim`).
+kernel void embed_lookup_batched_bf16(
+    device const uint* tokens [[buffer(0)]],
+    device const ushort* table [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedParams& params [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint s = gid.y;
+    if (d >= params.dim || s >= params.seq_len) {
+        return;
+    }
+    const uint tok = tokens[s];
+    const size_t dst = (size_t)s * (size_t)params.dim + (size_t)d;
+    if (tok < params.vocab_size) {
+        const uint bits = ((uint)table[(size_t)tok * (size_t)params.dim + (size_t)d]) << 16u;
+        out[dst] = as_type<float>(bits);
+    } else {
+        out[dst] = NAN;
+    }
+}
+
+/// Zero-fills `params.count` contiguous FP32 elements in place without a host/shared source buffer.
+kernel void zero_f32(
+    device float* dst [[buffer(0)]],
+    constant ElementwiseParams& params [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < params.count) {
+        dst[gid] = 0.0f;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 7. Matvec (decode / small M): Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]
 //    4 SIMD-groups (128 threads) per threadgroup; 1 SIMD-group per output (m, n).

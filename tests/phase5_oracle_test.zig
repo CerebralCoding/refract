@@ -656,23 +656,21 @@ fn gpuTestFactorialWiringAndStateFidelity() !void {
     var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
     defer gpu_w.deinit();
 
-    // 1. Reserved G2 variants (HD / HS) MUST fail closed with UnsupportedMode (never silent fallback!)
-    try testing.expectError(
-        error.UnsupportedMode,
-        metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, .{
+    // 1. G2 variants (HD / HS) are un-gated on exp/wsp and initialize cleanly with causal hierarchical prefill.
+    {
+        var sess_hd = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, .{
             .mode = .rec_gen,
             .max_context_tokens = 128,
             .phase5_oracle_mode = .hd,
-        }),
-    );
-    try testing.expectError(
-        error.UnsupportedMode,
-        metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, .{
+        });
+        defer sess_hd.deinit();
+        var sess_hs = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, .{
             .mode = .rec_gen,
             .max_context_tokens = 128,
             .phase5_oracle_mode = .hs,
-        }),
-    );
+        });
+        defer sess_hs.deinit();
+    }
     // DS / SS with diagnostic exact_kv_oracle recall repr MUST fail closed!
     try testing.expectError(
         error.InvalidSessionConfig,

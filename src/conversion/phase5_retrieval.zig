@@ -1425,6 +1425,19 @@ pub const G3NeedleCliConfig = struct {
     seed: u64 = DEFAULT_NEEDLE_SEED,
     thresholds: RetrievalGateThresholds = .{},
     load_drafter: bool = false,
+    p5_prefill_mode: generation.session.Phase5PrefillMode = .legacy_swa,
+    p5_group_q: u32 = 32,
+    p5_swa_w: ?u32 = null,
+    p5_pin_sink_blocks: u32 = 1,
+    p5_router_mode: generation.session.Phase5RouterMode = .legacy,
+    p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_max_visits: u32 = 256,
+    p5_adaptive_k_min: u32 = 0,
+    p5_adaptive_k_max: u32 = 0,
+    p5_adaptive_mass_thresh: f32 = 0.0,
+    p5_query_pool_len: u32 = 8,
+    p5_max_bg_nodes: u32 = 64,
+    release_lower_enc_weights: bool = false,
 };
 
 fn roundMilli(val: f32) i32 {
@@ -1657,13 +1670,14 @@ fn runCandidateNeedlesMetal(
     allocator: std.mem.Allocator,
     device: *Device,
     photon_kernels: *const PhotonKernelLib,
-    gpu_w: *const MetalPhotonWeights,
+    gpu_w: *MetalPhotonWeights,
     bpe: *const model.BpeTokenizer,
     trials: []const NeedleTrialSpec,
     cfg: G3NeedleCliConfig,
     repr_kind: ReprAblationKind,
     fixed_trace_opt: ?[]const []const u32,
     record_trace_out: ?[][]u32,
+    is_last_suite: bool,
 ) !struct { outcomes: []CandidateTrialOutcome, texts: [][]u8, selected_bufs: [][]u32 } {
     var max_p: usize = 0;
     for (trials) |t| max_p = @max(max_p, t.prompt_tokens.len);
@@ -1697,6 +1711,18 @@ fn runCandidateNeedlesMetal(
         .recall_halo_blocks = cfg.recall_halo_blocks,
         .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
         .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+        .phase5_prefill_mode = cfg.p5_prefill_mode,
+        .prefill_group_q = cfg.p5_group_q,
+        .local_swa_window_override = cfg.p5_swa_w,
+        .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+        .p5_router_mode = if (fixed_trace_opt != null or eff_k == 0) .legacy else cfg.p5_router_mode,
+        .p5_cache_policy = cfg.p5_cache_policy,
+        .p5_max_visited_nodes = cfg.p5_max_visits,
+        .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
     });
     defer sess.deinit();
 
@@ -1735,7 +1761,11 @@ fn runCandidateNeedlesMetal(
         const t_p0 = nowNs();
         try sess.prefill(tr.prompt_tokens);
         const pref_ms = elapsedMs(t_p0);
-        _ = sess.releaseLowerEncoders();
+        if (is_last_suite and i + 1 == trials.len and (cfg.release_lower_enc_weights or trials.len == 1)) {
+            _ = sess.releaseLowerEncodersAndWeights(gpu_w);
+        } else {
+            _ = sess.releaseLowerEncoders();
+        }
 
         // Capture candidate's actual selected block IDs S (<= K).
         const active_sel = sess.activeRecallBlocks();
@@ -1826,6 +1856,9 @@ pub fn runG3NeedlesCli(
             ckpt_blk,
         );
         cfg.swa_window = resolved.swa_window;
+        if (cfg.p5_swa_w) |w_ov| {
+            if (w_ov > cfg.swa_window) cfg.swa_window = w_ov;
+        }
         cfg.block_size = resolved.block_size;
     }
 
@@ -2037,6 +2070,7 @@ pub fn runG3NeedlesCli(
             rk,
             if (fixed_const_opt) |fc| fc else null,
             if (should_record) saved_trace.? else null,
+            ri + 1 == n_reprs,
         );
         defer {
             allocator.free(cand_run.outcomes);

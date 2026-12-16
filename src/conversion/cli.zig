@@ -253,6 +253,7 @@ const CliOptions = struct {
     p5_confirm_no_seal: bool = false,
     p5_confirm_max_docs_per_dom: usize = 2500,
     p5_confirm_max_dolma_lines: usize = 0,
+    p5_release_lower_enc_weights: bool = false,
 };
 
 const CliPhase5Mode = enum {
@@ -1064,6 +1065,8 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p5_confirm_max_dolma_lines = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-release-lower-enc-weights")) {
+            opts.p5_release_lower_enc_weights = true;
         } else {
             return error.InvalidArguments;
         }
@@ -1644,6 +1647,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --p5-recgen-horizons <csv>     P5-G6 nested horizons CSV (default: 64,256,512,1024,2048)
             \\  --p5-free-greedy-max-new <N>   P5-G6 closed-loop free-greedy max new tokens (default: 256)
             \\  --p5-free-greedy-windows <N>   P5-G6 number of free-greedy windows (default: 4)
+            \\  --p5-release-lower-enc-weights Release lower-encoder GPU weight buffer (enc_embed) after final RecGen prefill
             \\
         );
         try out.flush();
@@ -1872,6 +1876,19 @@ pub fn main(init: std.process.Init) !void {
                         conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
                     .seed = opts.seed,
                     .load_drafter = false,
+                    .p5_prefill_mode = opts.p5_prefill_mode,
+                    .p5_group_q = opts.p5_group_q,
+                    .p5_swa_w = opts.p5_swa_w,
+                    .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+                    .p5_router_mode = opts.p5_router_mode,
+                    .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_max_visits = opts.p5_max_visits,
+                    .p5_adaptive_k_min = opts.p5_adaptive_k_min,
+                    .p5_adaptive_k_max = opts.p5_adaptive_k_max,
+                    .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
+                    .p5_query_pool_len = opts.p5_query_pool_len,
+                    .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                 }, out);
             },
             .g6_recgen => {
@@ -1913,6 +1930,19 @@ pub fn main(init: std.process.Init) !void {
                         conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
                     .seed = opts.seed,
                     .load_drafter = false,
+                    .p5_prefill_mode = opts.p5_prefill_mode,
+                    .p5_group_q = opts.p5_group_q,
+                    .p5_swa_w = opts.p5_swa_w,
+                    .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+                    .p5_router_mode = opts.p5_router_mode,
+                    .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_max_visits = opts.p5_max_visits,
+                    .p5_adaptive_k_min = opts.p5_adaptive_k_min,
+                    .p5_adaptive_k_max = opts.p5_adaptive_k_max,
+                    .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
+                    .p5_query_pool_len = opts.p5_query_pool_len,
+                    .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                 }, out);
             },
             // --- P5-G7 (build_confirm_corpus & g7_capability) dispatch block ---

@@ -90,6 +90,15 @@ pub const UploadOptions = struct {
     /// Verify and zero-copy alias bit-identical layers in `enc[1..L]` and `dec[2..L]` against `dec[1]`
     /// via exact per-tensor SHA-256 + dtype + shape + quant-metadata + byte-equality checks (0-ULP lossless).
     dedup_identical_layers: bool = true,
+    /// Losslessly pack `dec_embed.weight` as `u16` BF16 in `core_decode_buf` whenever every FP32
+    /// element has zero lower 16 mantissa bits (`isZeroPaddedBf16Bytes`). Fails closed to exact FP32
+    /// if any element has a non-zero low 16-bit half.
+    pack_lossless_bf16_embed: bool = true,
+};
+
+pub const LayoutOptions = struct {
+    dedup_identical_layers: bool = true,
+    pack_lossless_bf16_embed: bool = true,
 };
 
 /// Returns true iff every little-endian IEEE-754 f32 in `raw_f32_bytes` has zero lower 16 bits,
@@ -97,10 +106,32 @@ pub const UploadOptions = struct {
 pub fn isZeroPaddedBf16Bytes(raw_f32_bytes: []const u8) bool {
     if (raw_f32_bytes.len % @sizeOf(f32) != 0) return false;
     var i: usize = 0;
+    const bulk_end = raw_f32_bytes.len & ~@as(usize, 7);
+    while (i < bulk_end) : (i += 8) {
+        const pair = std.mem.readInt(u64, raw_f32_bytes[i..][0..8], .little);
+        if ((pair & 0x0000_FFFF_0000_FFFF) != 0) return false;
+    }
     while (i < raw_f32_bytes.len) : (i += 4) {
         if ((raw_f32_bytes[i] | raw_f32_bytes[i + 1]) != 0) return false;
     }
     return true;
+}
+
+/// Losslessly packs little-endian zero-padded BF16-in-FP32 bytes into little-endian `u16` BF16 bytes.
+/// Fails closed with `error.LossyBf16Conversion` if any element has non-zero lower 16 bits.
+pub fn packF32BytesToBf16Lossless(src_f32_bytes: []const u8, dst_bf16_bytes: []u8) WeightsError!void {
+    if (src_f32_bytes.len % @sizeOf(f32) != 0) return error.ElementCountMismatch;
+    if (dst_bf16_bytes.len != src_f32_bytes.len / 2) return error.ElementCountMismatch;
+    var si: usize = 0;
+    var di: usize = 0;
+    while (si < src_f32_bytes.len) : ({
+        si += 4;
+        di += 2;
+    }) {
+        if ((src_f32_bytes[si] | src_f32_bytes[si + 1]) != 0) return error.LossyBf16Conversion;
+        dst_bf16_bytes[di] = src_f32_bytes[si + 2];
+        dst_bf16_bytes[di + 1] = src_f32_bytes[si + 3];
+    }
 }
 
 /// Returns true iff every FP32 element in `values` has zero lower 16 bits (`(bits & 0xFFFF) == 0`),
@@ -612,6 +643,15 @@ const GroupBuilder = struct {
         const aligned = try self.reserveRaw(bytes);
         self.tensor_bytes += bytes;
         self.fp32_reference_bytes += bytes;
+        return aligned;
+    }
+
+    fn reserveBf16(self: *GroupBuilder, elems: usize) WeightsError!u64 {
+        const fp32_bytes = try checkedBytes(elems);
+        const bf16_bytes = try checkedTypedBytes(elems, @sizeOf(u16));
+        const aligned = try self.reserveRaw(bf16_bytes);
+        self.tensor_bytes += bf16_bytes;
+        self.fp32_reference_bytes += fp32_bytes;
         return aligned;
     }
 
@@ -1572,6 +1612,16 @@ fn writeHostTensorAt(dst_bytes: []u8, offset: u64, tensor: *const core.HostTenso
     @memcpy(dst_bytes[off .. off + src.len], src);
 }
 
+fn writeHostTensorBf16LosslessAt(dst_bytes: []u8, offset: u64, tensor: *const core.HostTensor) WeightsError!void {
+    if (tensor.desc.dtype != .f32) return error.TensorDTypeMismatch;
+    const src = tensor.rawBytesConst();
+    if (src.len % @sizeOf(f32) != 0) return error.ElementCountMismatch;
+    const bf16_len = src.len / 2;
+    const off: usize = @intCast(offset);
+    if (off + bf16_len > dst_bytes.len) return error.BufferTooSmall;
+    try packF32BytesToBf16Lossless(src, dst_bytes[off .. off + bf16_len]);
+}
+
 fn writeLinearF32SliceAt(
     allocator: std.mem.Allocator,
     dst_bytes: []u8,
@@ -1724,6 +1774,30 @@ fn writeReaderTensorAt(
     const off: usize = @intCast(offset);
     if (off + src.len > dst_bytes.len) return error.BufferTooSmall;
     @memcpy(dst_bytes[off .. off + src.len], src);
+}
+
+fn writeReaderTensorBf16LosslessAt(
+    dst_bytes: []u8,
+    offset: u64,
+    reader: *const model.CheckpointReader,
+    comptime fmt: []const u8,
+    args: anytype,
+    expected_shape: []const usize,
+) WeightsError!void {
+    var name_buf: [model.MAX_TENSOR_NAME_LEN]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, fmt, args) catch return error.InvalidTensorName;
+
+    const entry = reader.findEntry(name) orelse return error.MissingTensor;
+    if (entry.dtype != .f32) return error.TensorDTypeMismatch;
+    const expected = try core.Shape.init(expected_shape);
+    if (!entry.shape.eql(expected)) return error.TensorShapeMismatch;
+
+    const src = try reader.tensorBytes(name);
+    if (src.len % @sizeOf(f32) != 0) return error.ElementCountMismatch;
+    const bf16_len = src.len / 2;
+    const off: usize = @intCast(offset);
+    if (off + bf16_len > dst_bytes.len) return error.BufferTooSmall;
+    try packF32BytesToBf16Lossless(src, dst_bytes[off .. off + bf16_len]);
 }
 
 fn writeReaderLinearAt(
@@ -1981,6 +2055,10 @@ pub const MetalPhotonWeights = struct {
     core_decode_aliased_bytes: u64,
     /// True iff `dec_embed.weight` is FP32 with all lower 16 mantissa bits zero (0-ULP lossless BF16 eligible).
     dec_embed_bf16_lossless_eligible: bool,
+    /// True iff `dec_embed.weight` is stored as packed `u16` BF16 inside `core_decode_buf`.
+    dec_embed_is_bf16: bool,
+    /// Exact bytes saved in `core_decode_buf` by lossless `u16` BF16 `dec_embed` packing (`0` when FP32).
+    bf16_embed_bytes_saved: usize,
     linear_fp32_bytes: u64,
     linear_quantized_bytes: u64,
     quantized_matrix_count: usize,
@@ -2011,6 +2089,8 @@ pub const MetalPhotonWeights = struct {
         aliased_fp32_reference_bytes: u64,
         aliased_layer_count: usize,
         dec_embed_bf16_lossless_eligible: bool,
+        dec_embed_is_bf16: bool,
+        bf16_embed_bytes_saved: usize,
 
         pub fn initWithOptions(
             allocator: std.mem.Allocator,
@@ -2019,6 +2099,20 @@ pub const MetalPhotonWeights = struct {
             src: ?*const PhotonWeights,
             dedup_identical_layers: bool,
         ) WeightsError!LayoutPlan {
+            return initWithLayoutOptions(allocator, cfg, precision, src, .{
+                .dedup_identical_layers = dedup_identical_layers,
+                .pack_lossless_bf16_embed = true,
+            });
+        }
+
+        pub fn initWithLayoutOptions(
+            allocator: std.mem.Allocator,
+            cfg: *const PhotonConfig,
+            precision: WeightPrecision,
+            src: ?*const PhotonWeights,
+            layout_opts: LayoutOptions,
+        ) WeightsError!LayoutPlan {
+            const dedup_identical_layers = layout_opts.dedup_identical_layers;
             const num_levels = cfg.num_levels;
             const top_lvl = num_levels - 1;
 
@@ -2121,7 +2215,20 @@ pub const MetalPhotonWeights = struct {
                 }
             }
 
-            const dec_embed_offset = try core_b.reserveF32(cfg.vocab_size * cfg.d0Dec());
+            const dec_embed_bf16_eligible = if (src) |w|
+                w.dec_embed.desc.dtype == .f32 and isZeroPaddedBf16Bytes(w.dec_embed.rawBytesConst())
+            else
+                false;
+            const dec_embed_is_bf16 = layout_opts.pack_lossless_bf16_embed and dec_embed_bf16_eligible;
+            const dec_embed_elems = cfg.vocab_size * cfg.d0Dec();
+            const dec_embed_offset = if (dec_embed_is_bf16)
+                try core_b.reserveBf16(dec_embed_elems)
+            else
+                try core_b.reserveF32(dec_embed_elems);
+            const bf16_embed_bytes_saved: usize = if (dec_embed_is_bf16)
+                @intCast(try checkedTypedBytes(dec_embed_elems, @sizeOf(u16)))
+            else
+                0;
             const lm_head_offset = try core_b.reserveLinear(cfg.vocab_size, cfg.d0Dec());
             // Always allocate a `[d_model]` FP32 slot for start_latent (zero-filled when `.zeros`).
             const start_latent_offset = try core_b.reserveF32(cfg.d_model);
@@ -2131,11 +2238,6 @@ pub const MetalPhotonWeights = struct {
             const indexer_w_q_offset = try core_b.reserveF32(d_idx * cfg.d_model);
             const indexer_w_k_offset = try core_b.reserveF32(d_idx * cfg.d_model);
             const indexer_w_head_offset = try core_b.reserveF32(h_idx);
-
-            const dec_embed_bf16_eligible = if (src) |w|
-                w.dec_embed.desc.dtype == .f32 and isZeroPaddedBf16Bytes(w.dec_embed.rawBytesConst())
-            else
-                false;
 
             return .{
                 .lower_builder = lower,
@@ -2158,6 +2260,8 @@ pub const MetalPhotonWeights = struct {
                 .aliased_fp32_reference_bytes = lower_metrics.aliased_fp32_reference_bytes + core_metrics.aliased_fp32_reference_bytes,
                 .aliased_layer_count = lower_metrics.aliased_layer_count + core_metrics.aliased_layer_count,
                 .dec_embed_bf16_lossless_eligible = dec_embed_bf16_eligible,
+                .dec_embed_is_bf16 = dec_embed_is_bf16,
+                .bf16_embed_bytes_saved = bf16_embed_bytes_saved,
             };
         }
 
@@ -2168,6 +2272,20 @@ pub const MetalPhotonWeights = struct {
             reader: *const model.CheckpointReader,
             dedup_identical_layers: bool,
         ) WeightsError!LayoutPlan {
+            return initForReaderWithLayoutOptions(allocator, cfg, precision, reader, .{
+                .dedup_identical_layers = dedup_identical_layers,
+                .pack_lossless_bf16_embed = true,
+            });
+        }
+
+        pub fn initForReaderWithLayoutOptions(
+            allocator: std.mem.Allocator,
+            cfg: *const PhotonConfig,
+            precision: WeightPrecision,
+            reader: *const model.CheckpointReader,
+            layout_opts: LayoutOptions,
+        ) WeightsError!LayoutPlan {
+            const dedup_identical_layers = layout_opts.dedup_identical_layers;
             const num_levels = cfg.num_levels;
             const top_lvl = num_levels - 1;
 
@@ -2288,7 +2406,24 @@ pub const MetalPhotonWeights = struct {
                 }
             }
 
-            const dec_embed_offset = try core_b.reserveF32(cfg.vocab_size * cfg.d0Dec());
+            const dec_embed_bf16_eligible = blk: {
+                const entry = reader.findEntry("dec_embed.weight") orelse break :blk false;
+                if (entry.dtype != .f32) break :blk false;
+                const expected_shape = core.Shape.init(&.{ cfg.vocab_size, cfg.d0Dec() }) catch break :blk false;
+                if (!entry.shape.eql(expected_shape)) break :blk false;
+                const bytes = reader.tensorBytes("dec_embed.weight") catch break :blk false;
+                break :blk isZeroPaddedBf16Bytes(bytes);
+            };
+            const dec_embed_is_bf16 = layout_opts.pack_lossless_bf16_embed and dec_embed_bf16_eligible;
+            const dec_embed_elems = cfg.vocab_size * cfg.d0Dec();
+            const dec_embed_offset = if (dec_embed_is_bf16)
+                try core_b.reserveBf16(dec_embed_elems)
+            else
+                try core_b.reserveF32(dec_embed_elems);
+            const bf16_embed_bytes_saved: usize = if (dec_embed_is_bf16)
+                @intCast(try checkedTypedBytes(dec_embed_elems, @sizeOf(u16)))
+            else
+                0;
             const lm_head_offset = try core_b.reserveLinearForReader(reader, "lm_head.weight", .{}, cfg.vocab_size, cfg.d0Dec());
             const start_latent_offset = try core_b.reserveF32(cfg.d_model);
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
@@ -2296,13 +2431,6 @@ pub const MetalPhotonWeights = struct {
             const indexer_w_q_offset = try core_b.reserveF32(d_idx * cfg.d_model);
             const indexer_w_k_offset = try core_b.reserveF32(d_idx * cfg.d_model);
             const indexer_w_head_offset = try core_b.reserveF32(h_idx);
-
-            const dec_embed_bf16_eligible = blk: {
-                const entry = reader.findEntry("dec_embed.weight") orelse break :blk false;
-                if (entry.dtype != .f32) break :blk false;
-                const bytes = reader.tensorBytes("dec_embed.weight") catch break :blk false;
-                break :blk isZeroPaddedBf16Bytes(bytes);
-            };
 
             return .{
                 .lower_builder = lower,
@@ -2325,6 +2453,8 @@ pub const MetalPhotonWeights = struct {
                 .aliased_fp32_reference_bytes = lower_metrics.aliased_fp32_reference_bytes + core_metrics.aliased_fp32_reference_bytes,
                 .aliased_layer_count = lower_metrics.aliased_layer_count + core_metrics.aliased_layer_count,
                 .dec_embed_bf16_lossless_eligible = dec_embed_bf16_eligible,
+                .dec_embed_is_bf16 = dec_embed_is_bf16,
+                .bf16_embed_bytes_saved = bf16_embed_bytes_saved,
             };
         }
 
@@ -2385,7 +2515,11 @@ pub const MetalPhotonWeights = struct {
                 try writeHostTensorAt(core_bytes, self.converter_offsets[lvl].bias, &src.levels[lvl].converter.bias);
                 try writeStackFromPhoton(allocator, core_bytes, &self.decoder_offsets[lvl], &src.levels[lvl].decoder, cfg, precision);
             }
-            try writeHostTensorAt(core_bytes, self.dec_embed_offset, &src.dec_embed);
+            if (self.dec_embed_is_bf16) {
+                try writeHostTensorBf16LosslessAt(core_bytes, self.dec_embed_offset, &src.dec_embed);
+            } else {
+                try writeHostTensorAt(core_bytes, self.dec_embed_offset, &src.dec_embed);
+            }
             try writeHostLinearAt(allocator, core_bytes, self.lm_head_offset, precision, &src.lm_head, cfg.vocab_size, cfg.d0Dec());
             if (src.start_latent) |*sl| {
                 try writeHostTensorAt(core_bytes, self.start_latent_offset, sl);
@@ -2435,7 +2569,11 @@ pub const MetalPhotonWeights = struct {
                 try writeReaderTensorAt(core_bytes, self.converter_offsets[lvl].bias, reader, "level.{d}.converter.bias", .{l1}, &.{expanded});
                 try writeStackFromReader(allocator, core_bytes, &self.decoder_offsets[lvl], reader, cfg, l1, "decoder", precision);
             }
-            try writeReaderTensorAt(core_bytes, self.dec_embed_offset, reader, "dec_embed.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
+            if (self.dec_embed_is_bf16) {
+                try writeReaderTensorBf16LosslessAt(core_bytes, self.dec_embed_offset, reader, "dec_embed.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
+            } else {
+                try writeReaderTensorAt(core_bytes, self.dec_embed_offset, reader, "dec_embed.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
+            }
             try writeReaderLinearAt(allocator, core_bytes, self.lm_head_offset, precision, reader, "lm_head.weight", .{}, cfg.vocab_size, d_0_dec);
             if (cfg.start_latent_mode == .learned) {
                 try writeReaderTensorAt(core_bytes, self.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
@@ -2485,7 +2623,10 @@ pub const MetalPhotonWeights = struct {
         const cfg = src.config;
         const precision = options.precision;
 
-        var plan = try LayoutPlan.initWithOptions(allocator, &cfg, precision, src, options.dedup_identical_layers);
+        var plan = try LayoutPlan.initWithLayoutOptions(allocator, &cfg, precision, src, .{
+            .dedup_identical_layers = options.dedup_identical_layers,
+            .pack_lossless_bf16_embed = options.pack_lossless_bf16_embed,
+        });
         errdefer plan.deinit(allocator);
 
         const tracked_before = device.accounting.totalAllocatedBytes();
@@ -2554,6 +2695,8 @@ pub const MetalPhotonWeights = struct {
             .lower_encoder_aliased_bytes = plan.lower_aliased_tensor_bytes,
             .core_decode_aliased_bytes = plan.core_aliased_tensor_bytes,
             .dec_embed_bf16_lossless_eligible = plan.dec_embed_bf16_lossless_eligible,
+            .dec_embed_is_bf16 = plan.dec_embed_is_bf16,
+            .bf16_embed_bytes_saved = plan.bf16_embed_bytes_saved,
             .linear_fp32_bytes = plan.lower_builder.linear_fp32_bytes + plan.core_builder.linear_fp32_bytes,
             .linear_quantized_bytes = plan.lower_builder.linear_quantized_bytes + plan.core_builder.linear_quantized_bytes,
             .quantized_matrix_count = plan.lower_builder.quantized_matrix_count + plan.core_builder.quantized_matrix_count,
@@ -2593,7 +2736,10 @@ pub const MetalPhotonWeights = struct {
         const d_model = cfg.d_model;
         const precision = options.precision;
 
-        var plan = try LayoutPlan.initForReaderWithOptions(allocator, &cfg, precision, reader, options.dedup_identical_layers);
+        var plan = try LayoutPlan.initForReaderWithLayoutOptions(allocator, &cfg, precision, reader, .{
+            .dedup_identical_layers = options.dedup_identical_layers,
+            .pack_lossless_bf16_embed = options.pack_lossless_bf16_embed,
+        });
         errdefer plan.deinit(allocator);
 
         const start_latent_omit = if (cfg.start_latent_mode == .zeros) try checkedBytes(d_model) else 0;
@@ -2681,6 +2827,8 @@ pub const MetalPhotonWeights = struct {
             .lower_encoder_aliased_bytes = plan.lower_aliased_tensor_bytes,
             .core_decode_aliased_bytes = plan.core_aliased_tensor_bytes,
             .dec_embed_bf16_lossless_eligible = plan.dec_embed_bf16_lossless_eligible,
+            .dec_embed_is_bf16 = plan.dec_embed_is_bf16,
+            .bf16_embed_bytes_saved = plan.bf16_embed_bytes_saved,
             .linear_fp32_bytes = plan.lower_builder.linear_fp32_bytes + plan.core_builder.linear_fp32_bytes,
             .linear_quantized_bytes = plan.lower_builder.linear_quantized_bytes + plan.core_builder.linear_quantized_bytes,
             .quantized_matrix_count = plan.lower_builder.quantized_matrix_count + plan.core_builder.quantized_matrix_count,
