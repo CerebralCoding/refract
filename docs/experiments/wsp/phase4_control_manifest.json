@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "gate": "P4-G0a",
+  "created_utc": "2026-12-15T15:32:00Z",
+  "platform": {
+    "os": "macOS 27.3",
+    "build_version": "26C62",
+    "sdk_version": "27.3",
+    "hardware": "Apple M5 Max (18-core CPU, 128 GiB UMA)",
+    "zig_version": "0.17.1"
+  },
+  "git": {
+    "branch": "exp/wsp",
+    "upstream_main_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
+    "phase4_base_sha": "dcde24b5092539b2fc50e940b213ea22630d6735",
+    "ahead_behind_main": [7, 0]
+  },
+  "build": {
+    "optimize": "ReleaseFast",
+    "refract_bin_sha256": "23f1df3cde14f6e4fbef0a9d5a559374c9f0e2740294cbfb51fe336c563e4efa",
+    "autorelease_pool_scoping": "window/trial/task/repeat/layer-scoped refract_metal_autorelease_pool_push/pop on same OS thread (LIFO defer)"
+  },
+  "regression_suites": {
+    "AWSP": { "passed": 14, "total": 14, "includes": "AWSP-P4-G0a lifecycle/leak regression" },
+    "wsp": { "passed": 18, "total": 18 },
+    "HETERO": { "passed": 15, "total": 15 },
+    "QWEN4-6": { "passed": 1, "total": 1 },
+    "QWEN4-24": { "passed": 1, "total": 1 }
+  },
+  "immutable_controls": {
+    "native_p3_256k": {
+      "path": "zig-out/models/qwen38-27b-p3-256k-hint8.rfrt",
+      "file_sha256": "241408526471775de2623712fac47170254e2a317bd7b3c804d5efd5d7a10f46",
+      "manifest_sha256": "3f8a849bd53392d0027a2f116ff6b3b037776a3139fe06118c1879fba47a5551"
+    },
+    "dec56_256k": {
+      "path": "zig-out/models/exp-wsp-p3-qwen38-27b-dec56-256k-hint8pc.rfrt",
+      "file_sha256": "0436487aeaca241a800045c8ba3e5e6d706fd30af14e3a3aa8302f529e42baa0",
+      "manifest_sha256": "6aa9b0a81514f7fde8946c837c19f3f5e35bc0d81daa3d99d6fb171e456df076"
+    },
+    "q35_0.8b_native": {
+      "path": "zig-out/models/qwen35-0.8b-hint8.rfrt",
+      "file_sha256": "5dcb73f77f59bb0c539ace06821e1d2a90b05fb13fa53088cc8f6b7978ddb569"
+    },
+    "q35_0.8b_dec23_256k": {
+      "path": "zig-out/models/exp-wsp-p3-qwen35-0.8b-dec23-256k-hint8pc.rfrt",
+      "file_sha256": "76ed603eb3a89f2d8bec6a7715dc6c43c587840caf0fbbf13e7794151eadb92c",
+      "manifest_sha256": "2fe0df3fd816c83361c1dc624de0c66fb284145ee156951efe95374df77504e6"
+    },
+    "full_dec1_p1": {
+      "path": "zig-out/models/exp-wsp-qwen38-27b-c44-fulldec1-nobos-recgen-hint8pc.rfrt",
+      "manifest_sha256": "f307b1dd3a6b186cd4b54bc5c4fb992328219b16737f2cee6a55f093d0aaf5b7"
+    }
+  },
+  "post_fix_measured_baselines": {
+    "0.8b_wt2_1k_2w": {
+      "run_id": "p4_g0a_0.8b_wt2_1k",
+      "native_ppl": 11.3066,
+      "dec23_ppl": 13.0161,
+      "native_dec_tok_s": 239.46,
+      "dec23_dec_tok_s": 228.28
+    },
+    "27b_native_wt2_1k_5x": {
+      "run_id": "p4_g0a_27b_native_1k_5x",
+      "ppl": 4.5355,
+      "dec_med_tok_s": 17.26,
+      "dec_range_tok_s": [16.95, 17.39],
+      "prefill_med_ms": 98.4,
+      "ord_p50_ms": 55.71,
+      "ord_p95_ms": 67.42,
+      "phys_gib": 26.99,
+      "drv_gib": 26.59
+    },
+    "27b_dec56_op1_wt2_1k_5x": {
+      "run_id": "p4_g0a_27b_dec56_op1_1k_5x",
+      "ppl": 4.6995,
+      "dec_med_tok_s": 17.66,
+      "dec_range_tok_s": [17.58, 17.71],
+      "prefill_med_ms": 341.0,
+      "ord_p50_ms": 47.57,
+      "bnd_p50_ms": 51.38,
+      "lower_enc_disp": 0,
+      "phys_gib": 35.05,
+      "trk_gib": 34.74,
+      "drv_gib": 34.74
+    },
+    "27b_fulldec1_op1_wt2_1k_1w": {
+      "run_id": "p4_g0a_27b_fulldec1_wt2_1k",
+      "ppl": 4.6951,
+      "dec_tok_s": 15.37,
+      "prefill_ms": 591.0,
+      "lower_enc_disp": 0,
+      "phys_gib": 37.91,
+      "drv_gib": 37.60
+    },
+    "27b_native_fwdev_4k_2w": {
+      "run_id": "p4_g0a_27b_native_fwdev_4k",
+      "window_sha": "79e32b0415994e1a",
+      "ppl": 5.9308,
+      "dec_tok_s": 17.26,
+      "prefill_ms": 3528.8,
+      "phys_gib": 27.59,
+      "drv_gib": 27.20
+    },
+    "27b_dec56_op3_fwdev_4k_2w": {
+      "run_id": "p4_g0a_27b_dec56_op3_fwdev_4k",
+      "window_sha": "79e32b0415994e1a",
+      "ppl": 6.9473,
+      "rel_ppl_delta": 0.171393,
+      "dec_tok_s": 15.77,
+      "prefill_ms": 12212.2,
+      "lower_enc_disp": 0,
+      "phys_gib": 34.92,
+      "drv_gib": 34.56
+    },
+    "27b_native_fwdev_16k_1w": {
+      "run_id": "p4_g0a_27b_native_fwdev_16k",
+      "window_sha": "a8deee2eed337aac",
+      "ppl": 8.0203,
+      "dec_tok_s": 14.25,
+      "prefill_ms": 49875.1,
+      "phys_gib": 28.91,
+      "drv_gib": 28.60
+    },
+    "27b_dec56_op3_fwdev_16k_1w": {
+      "run_id": "p4_g0a_27b_dec56_op3_fwdev_16k",
+      "window_sha": "a8deee2eed337aac",
+      "ppl": 9.4201,
+      "rel_ppl_delta": 0.174532,
+      "dec_tok_s": 13.90,
+      "prefill_ms": 58747.1,
+      "lower_enc_disp": 0,
+      "phys_gib": 35.02,
+      "drv_gib": 34.66
+    }
+  }
+}

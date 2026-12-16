@@ -291,7 +291,7 @@ fn runNativeStreamingDetailed(
     };
 }
 
-fn uploadWspToEngine(
+pub fn uploadWspToEngine(
     allocator: std.mem.Allocator,
     io: Io,
     engine: *metal_distill.MetalDistillEngine,
@@ -359,7 +359,7 @@ fn uploadWspToEngine(
     try engine.uploadStreamingFromSafetensors(io, backbone_spec, stream_adapters);
 }
 
-fn compileRecGenOnDisjointVal(
+pub fn compileRecGenOnDisjointVal(
     allocator: std.mem.Allocator,
     engine: *metal_distill.MetalDistillEngine,
     adapters: *const wsp.WspAdapterInitReport,

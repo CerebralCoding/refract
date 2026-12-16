@@ -2154,3 +2154,789 @@ test "AWSP-P3-128K: decoupled checkpoint max_seq_len validation, 128K halo unpac
         try testing.expect(step_err.max_abs_err < 1e-3);
     }
 }
+
+test "AWSP-P4-G0a: Metal lifecycle/leak regression (create->prefill->decode->reset->deinit, large->small, pool drain, repeated capture/solve)" {
+    const allocator = testing.allocator;
+    const metal = refract.metal;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    var pk = try metal.PhotonKernelLib.init(&device);
+    defer pk.deinit();
+
+    // Build tiny heterogeneous 2-level PHOTON model (GDN + full-attn, C1=4, C2=4, W=16, K=2, bg=mean).
+    var rng = reference.DeterministicRng.init(2026_0400);
+    const mask_l0 = photon.PhotonConfig.periodicGdnMask(2, 2);
+    const pcfg = try photon.PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 1, 1 }, .{
+        .vocab_size = 32,
+        .d_0_enc = 4,
+        .d_model = 16,
+        .d_ff = 32,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .enc_layers = &.{ 2, 2 },
+        .dec_layers = &.{ 2, 2 },
+        .local_swa_window = 16,
+        .lightning_indexer_dim = 16,
+        .lightning_indexer_heads = 2,
+        .sparse_recall_top_k = 2,
+        .has_qk_norm = true,
+        .has_gdn_layers = true,
+        .enc_gdn_mask = &.{ mask_l0, mask_l0 },
+        .dec_gdn_mask = &.{ mask_l0, mask_l0 },
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 2,
+        .linear_key_head_dim = 4,
+        .linear_value_head_dim = 4,
+        .linear_conv_kernel_dim = 4,
+    });
+
+    var pw = try photon.PhotonWeights.allocZeroed(allocator, pcfg);
+    defer pw.deinit();
+    pw.is_synthetic_fixture = true;
+    for (try pw.enc_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.2);
+    for (try pw.dec_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.2);
+    for (try pw.lm_head.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    if (pw.start_latent) |*sl| {
+        for (try sl.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.2);
+    }
+    for (pw.levels) |*lv| {
+        switch (lv.chunker) {
+            .rmsnorm_linear => |*cw| {
+                @memset(try cw.norm_weight.asSliceMut(f32), 1.0);
+                for (try cw.proj_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                for (try cw.proj_bias.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.03);
+            },
+            else => {},
+        }
+        for (try lv.converter.weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+        for (try lv.converter.bias.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.03);
+        for ([_]*photon.TransformerStackWeights{ &lv.encoder, &lv.decoder }) |st| {
+            @memset(try st.final_norm.asSliceMut(f32), 1.0);
+            for (st.layers) |*layer| {
+                @memset(try layer.attn_norm.asSliceMut(f32), 1.0);
+                @memset(try layer.ffn_norm.asSliceMut(f32), 1.0);
+                for (try layer.w_gate.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                for (try layer.w_up.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                for (try layer.w_down.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                if (layer.layer_kind == .linear_attention) {
+                    const g = &layer.gdn.?;
+                    for (try g.in_proj_qkv.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try g.in_proj_z.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try g.in_proj_b.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try g.in_proj_a.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try g.conv1d_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+                    for (try g.a_log.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+                    for (try g.dt_bias.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                    @memset(try g.norm_weight.asSliceMut(f32), 1.0);
+                    for (try g.out_proj.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                } else {
+                    for (try layer.w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try layer.w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try layer.w_v.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try layer.w_o.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    @memset(try layer.q_norm.?.asSliceMut(f32), 1.0);
+                    @memset(try layer.k_norm.?.asSliceMut(f32), 1.0);
+                }
+            }
+        }
+    }
+
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{});
+    defer gpu_w.deinit();
+
+    // Error-path LIFO autoreleasepool safety check.
+    {
+        const err_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(err_pool);
+        gpu_w.checkpoint_max_seq_len = 256;
+        try testing.expectError(
+            error.ContextLengthExceeded,
+            metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+                .mode = .rec_gen,
+                .max_context_tokens = 512,
+            }),
+        );
+        gpu_w.checkpoint_max_seq_len = 0;
+    }
+
+    const base_live_bufs = device.accounting.live_buffer_count;
+    const base_tracked_bytes = device.accounting.totalAllocatedBytes();
+
+    var prompt_large: [131]u32 = undefined; // non-aligned to B=16 and C1=4 (131 % 4 == 3)
+    var prompt_small: [17]u32 = undefined; // partial chunk (17 % 4 == 1)
+    for (&prompt_large, 0..) |*t, i| t.* = @intCast((i * 5 + 1) % pcfg.vocab_size);
+    for (&prompt_small, 0..) |*t, i| t.* = @intCast((i * 11 + 3) % pcfg.vocab_size);
+
+    const ref_small_logits = try allocator.alloc(f32, pcfg.vocab_size);
+    defer allocator.free(ref_small_logits);
+    const ref_large_logits = try allocator.alloc(f32, pcfg.vocab_size);
+    defer allocator.free(ref_large_logits);
+
+    var post_cycle1_drv: u64 = 0;
+    var post_cycle4_drv: u64 = 0;
+
+    // 1. Repeated create -> prefill(large) -> decode -> reset via prefill(small) -> decode -> deinit cycles.
+    for (0..4) |cycle| {
+        {
+            const cyc_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(cyc_pool);
+
+            var sess = try metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+                .mode = .rec_gen,
+                .max_context_tokens = 256,
+                .sampling = .{ .mode = .greedy },
+                .sparse_recall_top_k_override = 2,
+                .sparse_router_mode = .mean_key_q,
+                .router_refresh_interval = 4,
+                .one_softmax_bg_mode = .mean,
+            });
+            defer sess.deinit();
+
+            // Large non-aligned prompt + 9 decode steps (crosses two C1=4 boundaries)
+            try sess.prefill(&prompt_large);
+            for (0..9) |s| {
+                _ = try sess.stepForcedToken(@intCast((s * 3 + 7) % pcfg.vocab_size));
+            }
+            const lg_large = try sess.nextLogits();
+            if (cycle == 0) {
+                @memcpy(ref_large_logits, lg_large);
+            } else {
+                const err = awsp.computeTensorErrorsF32(ref_large_logits, lg_large);
+                try testing.expect(err.max_abs_err < 1e-5);
+            }
+
+            // Large -> small reset on the same session: must have zero stale state!
+            try sess.prefill(&prompt_small);
+            for (0..5) |s| {
+                _ = try sess.stepForcedToken(@intCast((s * 7 + 2) % pcfg.vocab_size));
+            }
+            const lg_small = try sess.nextLogits();
+            if (cycle == 0) {
+                @memcpy(ref_small_logits, lg_small);
+            } else {
+                const err = awsp.computeTensorErrorsF32(ref_small_logits, lg_small);
+                try testing.expect(err.max_abs_err < 1e-5);
+            }
+        }
+
+        // After session deinit + pool pop, tracked buffer counts & bytes must return exactly to baseline.
+        try testing.expectEqual(base_live_bufs, device.accounting.live_buffer_count);
+        try testing.expectEqual(base_tracked_bytes, device.accounting.totalAllocatedBytes());
+        const drv_now = device.driverCurrentAllocatedBytes();
+        if (cycle == 1) post_cycle1_drv = drv_now;
+        if (cycle == 3) post_cycle4_drv = drv_now;
+    }
+
+    // Driver steady-state memory must stabilize across repeated cycles (no monotonic leak).
+    try testing.expect(post_cycle4_drv <= post_cycle1_drv + 4 * 1024 * 1024);
+
+    // 2. Repeated activation-capture + prior-centered ridge solve cycles under scoped pools.
+    const n_tr: usize = 64;
+    const n_va: usize = 16;
+    const d_ff: usize = 32;
+    const d_m: usize = 16;
+    const phi_tr = try allocator.alloc(f32, n_tr * d_ff);
+    defer allocator.free(phi_tr);
+    const h_pre_tr = try allocator.alloc(f32, n_tr * d_m);
+    defer allocator.free(h_pre_tr);
+    const y_tr = try allocator.alloc(f32, n_tr * d_m);
+    defer allocator.free(y_tr);
+    const phi_va = try allocator.alloc(f32, n_va * d_ff);
+    defer allocator.free(phi_va);
+    const h_pre_va = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(h_pre_va);
+    const y_va = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(y_va);
+    const w0 = try allocator.alloc(f32, d_m * d_ff);
+    defer allocator.free(w0);
+    const w_out = try allocator.alloc(f32, d_m * d_ff);
+    defer allocator.free(w_out);
+
+    for (phi_tr) |*v| v.* = rng.nextNormal(0.5);
+    for (h_pre_tr) |*v| v.* = rng.nextNormal(0.5);
+    for (y_tr) |*v| v.* = rng.nextNormal(0.5);
+    for (phi_va) |*v| v.* = rng.nextNormal(0.5);
+    for (h_pre_va) |*v| v.* = rng.nextNormal(0.5);
+    for (y_va) |*v| v.* = rng.nextNormal(0.5);
+    for (w0) |*v| v.* = rng.nextNormal(0.1);
+
+    const lam_grid = [_]f64{ 0.1, 1.0, 10.0 };
+    var ref_comm_after: f64 = 0.0;
+    for (0..4) |c| {
+        const solve_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(solve_pool);
+
+        const fit = try refract.conversion.block_compile.fitWDownDualRidgeFastEx(
+            allocator,
+            phi_tr,
+            h_pre_tr,
+            y_tr,
+            phi_va,
+            h_pre_va,
+            y_va,
+            w0,
+            n_tr,
+            n_va,
+            d_ff,
+            d_m,
+            &lam_grid,
+            true,
+            w_out,
+            null,
+            null,
+        );
+        if (c == 0) {
+            ref_comm_after = fit.comm_val_after;
+        } else {
+            try testing.expectApproxEqAbs(ref_comm_after, fit.comm_val_after, 1e-12);
+        }
+    }
+    try testing.expectEqual(base_live_bufs, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_tracked_bytes, device.accounting.totalAllocatedBytes());
+}
+
+test "AWSP-P4-G0: deterministic group partitioning, exact+URL+MinHash near-dup rejection, and fail-closed manifest guard" {
+    const allocator = testing.allocator;
+    const p4c = refract.conversion.phase4_corpus;
+
+    // 1. Deterministic group-based partitioning (consistent per group, balanced ~65/18/17)
+    var counts: [3]usize = @splat(0);
+    for (0..1000) |gi| {
+        var gbuf: [64]u8 = undefined;
+        const gid = try std.fmt.bufPrint(&gbuf, "org/repo-{d}", .{gi});
+        const p1 = p4c.assignPartition(.code, gid);
+        const p2 = p4c.assignPartition(.code, gid);
+        try testing.expectEqual(p1, p2);
+        counts[@intFromEnum(p1)] += 1;
+    }
+    try testing.expect(counts[0] > 550 and counts[0] < 750);
+    try testing.expect(counts[1] > 120 and counts[1] < 240);
+    try testing.expect(counts[2] > 110 and counts[2] < 230);
+
+    // 2. Exact hash, canonical URL, and MinHash 5-token shingle near-duplicate rejection
+    var idx = p4c.MinHashIndex.init(allocator);
+    defer idx.deinit();
+
+    var toks_a: [64]u32 = undefined;
+    var toks_near: [64]u32 = undefined;
+    var toks_b: [64]u32 = undefined;
+    for (0..64) |i| {
+        toks_a[i] = @intCast(100 + i * 3);
+        toks_near[i] = toks_a[i];
+        toks_b[i] = @intCast(5000 + i * 17);
+    }
+    toks_near[30] = 99999; // tiny 1-token edit -> high shingle Jaccard!
+
+    const h_a = p4c.normalizeTextHash("Hello   World\nThis is document A.");
+    const h_a_ws = p4c.normalizeTextHash("hello world this is document a.");
+    const h_near = p4c.normalizeTextHash("Hello World This is document A edited.");
+    const h_b = p4c.normalizeTextHash("Completely unrelated document B with different text.");
+
+    const u_a = p4c.canonicalUrlHash("https://www.Example.COM/doc/1/?utm_source=x#top");
+    const u_a_dup = p4c.canonicalUrlHash("http://example.com/doc/1");
+    try testing.expect(u_a != null and u_a_dup != null);
+    try testing.expectEqualSlices(u8, &u_a.?, &u_a_dup.?);
+
+    // First insert accepted
+    try testing.expect(!(try idx.checkAndInsert(h_a, u_a, &toks_a, 0.65)));
+    // Whitespace/case exact duplicate rejected
+    try testing.expect(try idx.checkAndInsert(h_a_ws, null, &toks_b, 0.65));
+    // Canonical URL duplicate rejected even with different text/tokens
+    try testing.expect(try idx.checkAndInsert(h_b, u_a_dup, &toks_b, 0.65));
+    // Near-duplicate MinHash shingle rejected even with new text hash & no URL
+    try testing.expect(try idx.checkAndInsert(h_near, null, &toks_near, 0.65));
+    // Truly distinct document accepted
+    try testing.expect(!(try idx.checkAndInsert(h_b, null, &toks_b, 0.65)));
+}
+
+test "AWSP-P4-G1: Streaming primal vs dual exact numerical parity, weighted & rank-deficient solves, supervised subspace, and memory planner" {
+    const allocator = testing.allocator;
+    const p4s = refract.conversion.phase4_solver;
+    const bc = refract.conversion.block_compile;
+
+    var rng = reference.DeterministicRng.init(2026_0401);
+    const n_tr: usize = 96;
+    const n_va: usize = 32;
+    const f: usize = 48;
+    const d: usize = 24;
+
+    const phi_tr = try allocator.alloc(f32, n_tr * f);
+    defer allocator.free(phi_tr);
+    const h_pre_tr = try allocator.alloc(f32, n_tr * d);
+    defer allocator.free(h_pre_tr);
+    const y_tr = try allocator.alloc(f32, n_tr * d);
+    defer allocator.free(y_tr);
+    const phi_va = try allocator.alloc(f32, n_va * f);
+    defer allocator.free(phi_va);
+    const h_pre_va = try allocator.alloc(f32, n_va * d);
+    defer allocator.free(h_pre_va);
+    const y_va = try allocator.alloc(f32, n_va * d);
+    defer allocator.free(y_va);
+    const w0 = try allocator.alloc(f32, d * f);
+    defer allocator.free(w0);
+    const w_true_delta = try allocator.alloc(f32, d * f);
+    defer allocator.free(w_true_delta);
+
+    for (phi_tr) |*v| v.* = rng.nextNormal(0.6);
+    for (h_pre_tr) |*v| v.* = rng.nextNormal(0.4);
+    for (phi_va) |*v| v.* = rng.nextNormal(0.6);
+    for (h_pre_va) |*v| v.* = rng.nextNormal(0.4);
+    for (w0) |*v| v.* = rng.nextNormal(0.15);
+    for (w_true_delta) |*v| v.* = rng.nextNormal(0.08);
+
+    // Synthesize ground-truth linear + small noise targets so ridge genuinely improves validation MSE!
+    const w_tot = try allocator.alloc(f32, d * f);
+    defer allocator.free(w_tot);
+    for (0..d * f) |i| w_tot[i] = w0[i] + w_true_delta[i];
+    refract.conversion.teacher.linearForwardParallel(phi_tr, w_tot, null, n_tr, f, d, y_tr, 2);
+    refract.conversion.teacher.linearForwardParallel(phi_va, w_tot, null, n_va, f, d, y_va, 2);
+    for (0..n_tr * d) |i| y_tr[i] += h_pre_tr[i] + rng.nextNormal(0.05);
+    for (0..n_va * d) |i| y_va[i] += h_pre_va[i] + rng.nextNormal(0.05);
+
+    const lam_grid = [_]f64{ 0.1, 1.0, 10.0, 100.0 };
+    const w_dual = try allocator.alloc(f32, d * f);
+    defer allocator.free(w_dual);
+    const w_primal = try allocator.alloc(f32, d * f);
+    defer allocator.free(w_primal);
+
+    // 1. Exact Dual vs Streaming Primal parity (uniform lambda AND per-channel lambda!)
+    for ([_]bool{ false, true }) |per_ch| {
+        const dual_rep = try bc.fitWDownDualRidgeFastEx(
+            allocator,
+            phi_tr,
+            h_pre_tr,
+            y_tr,
+            phi_va,
+            h_pre_va,
+            y_va,
+            w0,
+            n_tr,
+            n_va,
+            f,
+            d,
+            &lam_grid,
+            per_ch,
+            w_dual,
+            null,
+            null,
+        );
+
+        // Stream training in 3 uneven micro-batches (29 + 37 + 30 = 96) and validation in 2 batches (13 + 19 = 32)!
+        var acc = try p4s.StreamingPrimalAccumulator.init(allocator, f, d);
+        defer acc.deinit();
+        const tr_splits = [_]usize{ 0, 29, 66, n_tr };
+        for (0..3) |bi| {
+            const s = tr_splits[bi];
+            const e = tr_splits[bi + 1];
+            try acc.addBatch(phi_tr[s * f .. e * f], h_pre_tr[s * d .. e * d], y_tr[s * d .. e * d], w0, null, e - s, false);
+        }
+        const va_splits = [_]usize{ 0, 13, n_va };
+        for (0..2) |bi| {
+            const s = va_splits[bi];
+            const e = va_splits[bi + 1];
+            try acc.addBatch(phi_va[s * f .. e * f], h_pre_va[s * d .. e * d], y_va[s * d .. e * d], w0, null, e - s, true);
+        }
+
+        const prim_rep = try acc.solve(w0, &lam_grid, per_ch, w_primal);
+        try testing.expect(!dual_rep.kept_prior and !prim_rep.kept_prior);
+        try testing.expectApproxEqAbs(dual_rep.comm_val_before, prim_rep.comm_val_before, 1e-6);
+        try testing.expectApproxEqAbs(dual_rep.comm_val_after, prim_rep.comm_val_after, 1e-5);
+
+        const err = awsp.computeTensorErrorsF32(w_dual, w_primal);
+        try testing.expect(err.max_abs_err < 1e-4);
+        try testing.expect(err.rel_l2_err < 1e-4);
+    }
+
+    // 2. Weighted + rank-deficient X stability & supervised subspace U^T U = I check
+    {
+        const phi_sing = try allocator.dupe(f32, phi_tr);
+        defer allocator.free(phi_sing);
+        // Zero out columns 10..15 and duplicate col 0 into col 1 to make X strictly rank-deficient!
+        for (0..n_tr) |r| {
+            phi_sing[r * f + 1] = phi_sing[r * f + 0];
+            for (10..16) |k| phi_sing[r * f + k] = 0.0;
+        }
+        const weights = try allocator.alloc(f64, n_tr);
+        defer allocator.free(weights);
+        for (weights, 0..) |*wv, i| wv.* = if (i % 2 == 0) 1.5 else 0.5;
+
+        var acc_w = try p4s.StreamingPrimalAccumulator.init(allocator, f, d);
+        defer acc_w.deinit();
+        try acc_w.addBatch(phi_sing, h_pre_tr, y_tr, w0, weights, n_tr, false);
+        try acc_w.addBatch(phi_va, h_pre_va, y_va, w0, null, n_va, true);
+
+        const w_sub = try allocator.alloc(f32, d * f);
+        defer allocator.free(w_sub);
+        const sub_rep = try p4s.solveSubspaceFromPrimalStats(allocator, &acc_w, w0, 16, 2026_0401, &lam_grid, true, w_sub);
+        try testing.expect(std.math.isFinite(sub_rep.comm_val_after));
+        try testing.expect(sub_rep.comm_val_after < sub_rep.comm_val_before);
+        for (w_sub) |v| try testing.expect(std.math.isFinite(v));
+
+        // Verify orthonormality U^T U == I_r
+        const u = try p4s.buildSupervisedSubspaceBasis(allocator, acc_w.c_tr, f, d, 12, 2026_0401);
+        defer allocator.free(u);
+        for (0..12) |a| {
+            for (0..12) |b| {
+                var dot: f64 = 0.0;
+                for (0..f) |k| dot += u[k * 12 + a] * u[k * 12 + b];
+                const expected: f64 = if (a == b) 1.0 else 0.0;
+                try testing.expectApproxEqAbs(expected, dot, 1e-11);
+            }
+        }
+    }
+
+    // 3. Memory planner check on 27B dimensions (d=5120, f=17408) at N=32,768 and N=131,072
+    const plan_32k = p4s.MemoryPlan.estimate(32_768 + 4_096, 1024, 5120, 17408, .primal_exact, 1024, 90 * 1024 * 1024 * 1024);
+    try plan_32k.check();
+    try testing.expect(plan_32k.total_estimated_bytes < 20 * 1024 * 1024 * 1024);
+
+    const plan_131k = p4s.MemoryPlan.estimate(131_072 + 4_096, 1024, 5120, 17408, .primal_exact, 1024, 90 * 1024 * 1024 * 1024);
+    try plan_131k.check();
+    try testing.expect(plan_131k.total_estimated_bytes < 25 * 1024 * 1024 * 1024);
+
+    const plan_too_tight = p4s.MemoryPlan.estimate(32_768 + 4_096, 1024, 5120, 17408, .primal_exact, 1024, 1 * 1024 * 1024 * 1024);
+    try testing.expectError(error.MemoryBudgetExceeded, plan_too_tight.check());
+}
+
+test "AWSP-P4-G3: exact K/V oracle, fixed-trace replay, halo sweep, dense Mode E, and bounded-cap INT8 historical KV store" {
+    const allocator = testing.allocator;
+    const rt = refract.metal.photon_runtime;
+
+    // 1. Pure-Zig unit checks for CompressedKvBlockIndex (sink pinning, recency ring, eviction & reset)
+    {
+        var idx = try rt.CompressedKvBlockIndex.init(allocator, 4);
+        defer idx.deinit();
+        try testing.expectEqual(@as(?u32, null), idx.lookupSlot(0));
+        try testing.expectEqual(@as(usize, 0), idx.assignSlot(0)); // sink block 0 -> slot 0
+        try testing.expectEqual(@as(usize, 1), idx.assignSlot(1));
+        try testing.expectEqual(@as(usize, 2), idx.assignSlot(2));
+        try testing.expectEqual(@as(usize, 3), idx.assignSlot(3));
+        try testing.expectEqual(@as(?u32, 0), idx.lookupSlot(0));
+        try testing.expectEqual(@as(?u32, 1), idx.lookupSlot(1));
+        // Block 4 evicts block 1 (slot 1), while sink block 0 remains pinned!
+        try testing.expectEqual(@as(usize, 1), idx.assignSlot(4));
+        try testing.expectEqual(@as(?u32, 0), idx.lookupSlot(0));
+        try testing.expectEqual(@as(?u32, null), idx.lookupSlot(1));
+        try testing.expectEqual(@as(?u32, 1), idx.lookupSlot(4));
+        idx.reset();
+        try testing.expectEqual(@as(?u32, null), idx.lookupSlot(0));
+        try testing.expectEqual(@as(?u32, null), idx.lookupSlot(4));
+    }
+
+    // 2. Fixed-trace selector must reproduce exact provided valid IDs without extra padding
+    {
+        var out_sel: [8]u32 = @splat(0);
+        const trace = [_]u32{ 5, 1, 99, 1 };
+        const n = rt.selectBlocksNonQuery(.fixed_trace, 10, 4, 0, 0, &trace, &out_sel);
+        try testing.expectEqual(@as(usize, 2), n);
+        try testing.expectEqual(@as(u32, 1), out_sel[0]);
+        try testing.expectEqual(@as(u32, 5), out_sel[1]);
+    }
+
+    // 3. End-to-end Metal GPU verification on tiny GDN+Full-Attention PHOTON model
+    var device = refract.metal.Device.initDefault() catch return;
+    defer device.deinit();
+    var pk = try refract.metal.PhotonKernelLib.init(&device);
+    defer pk.deinit();
+
+    var rng = reference.DeterministicRng.init(2026_0403);
+    const mask_l0 = photon.PhotonConfig.periodicGdnMask(2, 2);
+    const pcfg = try photon.PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 1 }, .{
+        .vocab_size = 64,
+        .d_0_enc = 8,
+        .d_model = 32,
+        .d_ff = 64,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .enc_layers = &.{ 1, 1 },
+        .dec_layers = &.{ 2, 1 },
+        .local_swa_window = 32,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 16,
+        .lightning_indexer_heads = 2,
+        .has_gdn_layers = true,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 2,
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+        .enc_gdn_mask = &.{ 0, 0 },
+        .dec_gdn_mask = &.{ mask_l0, 0 },
+    });
+    var pw = try photon.PhotonWeights.allocZeroed(allocator, pcfg);
+    defer pw.deinit();
+    pw.is_synthetic_fixture = true;
+    for (try pw.dec_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    for (try pw.enc_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    for (try pw.lm_head.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    if (pw.start_latent) |*sl| {
+        for (try sl.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    }
+    for (pw.levels) |*lvl| {
+        switch (lvl.chunker) {
+            .rmsnorm_linear => |*cw| {
+                @memset(try cw.norm_weight.asSliceMut(f32), 1.0);
+                for (try cw.proj_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+            },
+            else => {},
+        }
+        for (try lvl.converter.weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for ([_]*photon.TransformerStackWeights{ &lvl.encoder, &lvl.decoder }) |st| {
+            @memset(try st.final_norm.asSliceMut(f32), 1.0);
+            for (st.layers) |*layer| {
+                @memset(try layer.attn_norm.asSliceMut(f32), 1.0);
+                @memset(try layer.ffn_norm.asSliceMut(f32), 1.0);
+                for (try layer.w_gate.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                for (try layer.w_up.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                for (try layer.w_down.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                if (layer.layer_kind == .full_attention) {
+                    for (try layer.w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                    for (try layer.w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                    for (try layer.w_v.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                    for (try layer.w_o.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                } else if (layer.gdn) |*gw| {
+                    for (try gw.in_proj_qkv.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                    for (try gw.in_proj_z.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                    for (try gw.in_proj_a.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                    for (try gw.in_proj_b.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                    for (try gw.conv1d_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    for (try gw.out_proj.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                    @memset(try gw.norm_weight.asSliceMut(f32), 1.0);
+                }
+            }
+        }
+    }
+    var gpu_w = try refract.metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{});
+    defer gpu_w.deinit();
+
+    var prompt: [112]u32 = undefined; // 7 meta-blocks of 16 -> elig = 4 blocks outside W=32
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % pcfg.vocab_size);
+
+    // Exact K/V oracle (Mode C with fixed trace [0, 2]) must achieve K_cos == 1.0 & V_cos == 1.0!
+    const fixed_ids = [_]u32{ 0, 2 };
+    var sess_exact = try refract.metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = 256,
+        .sparse_recall_top_k_override = 2,
+        .sparse_router_mode = .fixed_trace,
+        .fixed_recall_blocks = &fixed_ids,
+        .recall_repr_mode = .exact_kv_oracle,
+        .one_softmax_bg_mode = .mean,
+    });
+    defer sess_exact.deinit();
+    try sess_exact.prefill(&prompt);
+    const fid_exact = try sess_exact.measureRecallKvFidelityVsExactOracle(allocator);
+    try testing.expect(fid_exact.n_layers_measured == 1);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), fid_exact.mean_k_cos, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), fid_exact.mean_v_cos, 1e-6);
+    try testing.expect(fid_exact.mean_k_rel_l2 < 1e-6);
+
+    // Deployable `.compressed_kv_int8` on exact same blocks must get >0.999 K/V cosine, 100% cache hits, and 0 lower enc dispatches!
+    var sess_ckv = try refract.metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = 256,
+        .sparse_recall_top_k_override = 2,
+        .sparse_router_mode = .fixed_trace,
+        .fixed_recall_blocks = &fixed_ids,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_kv_cache_cap_mib = 16,
+        .one_softmax_bg_mode = .mean,
+        .capture_exact_kv_diagnostic = true,
+    });
+    defer sess_ckv.deinit();
+    try sess_ckv.prefill(&prompt);
+    const fid_ckv = try sess_ckv.measureRecallKvFidelityVsExactOracle(allocator);
+    try testing.expect(fid_ckv.mean_k_cos > 0.999);
+    try testing.expect(fid_ckv.mean_v_cos > 0.999);
+    try testing.expect(sess_ckv.gpu_stats.compressed_kv_hits >= 2);
+    try testing.expectEqual(@as(u64, 0), sess_ckv.gpu_stats.compressed_kv_misses);
+    _ = try sess_ckv.stepForcedToken(5);
+    try testing.expectEqual(@as(u64, 0), sess_ckv.gpu_stats.lower_encoder_decode_dispatches);
+
+    // Dense Mode E & Extended Halo H=32 must produce finite logits with zero lower-encoder dispatches
+    var sess_dense = try refract.metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = 256,
+        .sparse_recall_top_k_override = 2,
+        .sparse_router_mode = .mean_key_q,
+        .recall_repr_mode = .dense_exact_kv_oracle,
+        .one_softmax_bg_mode = .none,
+    });
+    defer sess_dense.deinit();
+    try sess_dense.prefill(&prompt);
+    for (try sess_dense.nextLogits()) |v| try testing.expect(std.math.isFinite(v));
+
+    var sess_halo = try refract.metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = 256,
+        .sparse_recall_top_k_override = 2,
+        .sparse_router_mode = .fixed_trace,
+        .fixed_recall_blocks = &fixed_ids,
+        .recall_repr_mode = .stateless_halo,
+        .recall_halo_blocks = 2,
+        .one_softmax_bg_mode = .none,
+    });
+    defer sess_halo.deinit();
+    try sess_halo.prefill(&prompt);
+    try testing.expect(sess_halo.gpu_stats.recall_replayed_tokens >= 16 + 48); // blk 0 (16) + blk 2 with H=32 (48)
+    for (try sess_halo.nextLogits()) |v| try testing.expect(std.math.isFinite(v));
+}
+
+test "AWSP-P4-G4: disjoint hierarchical background tree conservation, adaptive top-M, and GPU indexed parity" {
+    const allocator = testing.allocator;
+    const rt = refract.metal.photon_runtime;
+
+    const meta_size: usize = 16;
+    const l1_base: usize = 1024;
+    const l2_base: usize = 1024 + 64;
+    var node_ids: [1024]u32 = @splat(0);
+    var log_ws: [1024]f32 = @splat(0);
+
+    // 1. Exact token conservation across arbitrary partial & full eligible block counts and all tree modes!
+    const elig_cases = [_]usize{ 1, 4, 15, 16, 17, 63, 64, 255, 256, 257, 520 };
+    const refined = [_]u32{ 0, 17, 256 };
+    var scores: [520]f32 = undefined;
+    for (&scores, 0..) |*s, i| s.* = @floatFromInt((i * 37) % 100);
+
+    for (elig_cases) |elig| {
+        var ref_in_elig: usize = 0;
+        for (refined) |rb| if (rb < elig) {
+            ref_in_elig += 1;
+        };
+        const expected_bg_toks = (elig - ref_in_elig) * meta_size;
+
+        for ([_]refract.generation.OneSoftmaxBgMode{ .hier_l1, .hier_l2, .hier_adaptive }) |mode| {
+            const fsum = rt.buildDisjointBgFrontier(
+                mode,
+                elig,
+                &refined,
+                &scores,
+                16,
+                l1_base,
+                l2_base,
+                meta_size,
+                0.0,
+                &node_ids,
+                &log_ws,
+            );
+            try testing.expectEqual(expected_bg_toks, fsum.covered_tokens);
+            // Verify zero duplicate node IDs and exact sum of exp(log_w) == expected_bg_toks!
+            var weight_tok_sum: f64 = 0.0;
+            for (0..fsum.frontier_len) |i| {
+                weight_tok_sum += @exp(@as(f64, log_ws[i]));
+                for (i + 1..fsum.frontier_len) |j| {
+                    try testing.expect(node_ids[i] != node_ids[j]);
+                }
+            }
+            try testing.expectApproxEqRel(@as(f64, @floatFromInt(expected_bg_toks)), weight_tok_sum, 1e-4);
+        }
+    }
+
+    // 2. All-refined parity: when every eligible block is refined, frontier must be empty (0 tokens)!
+    const all_ref = [_]u32{ 0, 1, 2, 3 };
+    const f_empty = rt.buildDisjointBgFrontier(.hier_l2, 4, &all_ref, null, 0, l1_base, l2_base, meta_size, 0.0, &node_ids, &log_ws);
+    try testing.expectEqual(@as(usize, 0), f_empty.frontier_len);
+    try testing.expectEqual(@as(usize, 0), f_empty.covered_tokens);
+
+    // 3. Verify exact analytical frontier compression at elig=520 (82 nodes vs 517 flat) and 128K (elig=8184 -> ~111 nodes, >70x compression!)
+    const f_l2 = rt.buildDisjointBgFrontier(.hier_l2, 520, &refined, null, 0, l1_base, l2_base, meta_size, 0.0, &node_ids, &log_ws);
+    try testing.expectEqual(@as(usize, 82), f_l2.frontier_len);
+    const f_l2_128k = rt.buildDisjointBgFrontier(.hier_l2, 8184, &refined, null, 0, 8192, 8192 + 512, meta_size, 0.0, &node_ids, &log_ws);
+    try testing.expectEqual((8184 - 3) * meta_size, f_l2_128k.covered_tokens);
+    try testing.expect(f_l2_128k.frontier_len < 150);
+
+    // 4. End-to-end Metal GPU parity: when elig < 16 (no L1 parent yet), `.hier_l1` and flat `.mean` must be IDENTICAL!
+    var device = refract.metal.Device.initDefault() catch return;
+    defer device.deinit();
+    var pk = try refract.metal.PhotonKernelLib.init(&device);
+    defer pk.deinit();
+
+    var rng = reference.DeterministicRng.init(2026_0404);
+    const pcfg = try photon.PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 1 }, .{
+        .vocab_size = 64,
+        .d_0_enc = 8,
+        .d_model = 32,
+        .d_ff = 64,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .enc_layers = &.{ 1, 1 },
+        .dec_layers = &.{ 2, 1 },
+        .local_swa_window = 32,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 16,
+        .lightning_indexer_heads = 2,
+    });
+    var pw = try photon.PhotonWeights.allocZeroed(allocator, pcfg);
+    defer pw.deinit();
+    pw.is_synthetic_fixture = true;
+    for (try pw.dec_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    for (try pw.enc_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    for (try pw.lm_head.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    if (pw.start_latent) |*sl| {
+        for (try sl.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    }
+    for (pw.levels) |*lvl| {
+        switch (lvl.chunker) {
+            .rmsnorm_linear => |*cw| {
+                @memset(try cw.norm_weight.asSliceMut(f32), 1.0);
+                for (try cw.proj_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+            },
+            else => {},
+        }
+        for (try lvl.converter.weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for ([_]*photon.TransformerStackWeights{ &lvl.encoder, &lvl.decoder }) |st| {
+            @memset(try st.final_norm.asSliceMut(f32), 1.0);
+            for (st.layers) |*layer| {
+                @memset(try layer.attn_norm.asSliceMut(f32), 1.0);
+                @memset(try layer.ffn_norm.asSliceMut(f32), 1.0);
+                for (try layer.w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                for (try layer.w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                for (try layer.w_v.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                for (try layer.w_o.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                for (try layer.w_gate.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                for (try layer.w_up.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+                for (try layer.w_down.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+            }
+        }
+    }
+    var gpu_w = try refract.metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{});
+    defer gpu_w.deinit();
+
+    // Short prompt (elig = 4 < 16): `.hier_l1` has only L0 leaves, so logits MUST match flat `.mean` to < 1e-5!
+    var prompt_short: [112]u32 = undefined;
+    for (&prompt_short, 0..) |*t, i| t.* = @intCast((i * 5 + 1) % pcfg.vocab_size);
+    var sess_flat = try refract.metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = 1024,
+        .sparse_recall_top_k_override = 2,
+        .sparse_router_mode = .mean_key_q,
+        .one_softmax_bg_mode = .mean,
+    });
+    defer sess_flat.deinit();
+    var sess_h1 = try refract.metal.MetalSession.init(allocator, &device, &pk, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = 1024,
+        .sparse_recall_top_k_override = 2,
+        .sparse_router_mode = .mean_key_q,
+        .one_softmax_bg_mode = .hier_l1,
+    });
+    defer sess_h1.deinit();
+    try sess_flat.prefill(&prompt_short);
+    try sess_h1.prefill(&prompt_short);
+    const err_short = awsp.computeTensorErrorsF32(try sess_flat.nextLogits(), try sess_h1.nextLogits());
+    try testing.expect(err_short.max_abs_err < 1e-5);
+
+    // Longer prompt (864 toks -> elig = 51 >= 48, three full L1 groups): by pigeonhole with K=2, >=1 L1 group collapses!
+    var prompt_long: [864]u32 = undefined;
+    for (&prompt_long, 0..) |*t, i| t.* = @intCast((i * 11 + 2) % pcfg.vocab_size);
+    try sess_flat.prefill(&prompt_long);
+    try sess_h1.prefill(&prompt_long);
+    const flat_chunks = sess_flat.gpu_stats.one_softmax_bg_chunks_attended;
+    const h1_chunks = sess_h1.gpu_stats.one_softmax_bg_chunks_attended;
+    try testing.expect(h1_chunks < flat_chunks);
+    for (try sess_h1.nextLogits()) |v| try testing.expect(std.math.isFinite(v));
+}

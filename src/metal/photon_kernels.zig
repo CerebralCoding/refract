@@ -332,6 +332,24 @@ pub const SoftmaxAccumBlocksParams = extern struct {
     _pad2: f32 = 0.0,
 };
 
+pub const QuantizeKvBlocksI8Params = extern struct {
+    start_tok_pos: u32,
+    num_blocks: u32,
+    block_size: u32,
+    ring_cap: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const DequantizeKvBlocksI8Params = extern struct {
+    num_blocks: u32,
+    block_size: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+};
+
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
 pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 
@@ -509,6 +527,9 @@ pub const PhotonKernelLib = struct {
     score_blocks_query_raw_f32: Pipeline,
     softmax_head_block_scores_f32: Pipeline,
     accum_block_probs_f32: Pipeline,
+    causal_sdpa_swa_recall_bg_indexed_f32: Pipeline,
+    quantize_kv_blocks_i8_f32: Pipeline,
+    dequantize_kv_blocks_i8_to_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -663,6 +684,15 @@ pub const PhotonKernelLib = struct {
         var accum_block_probs_f32 = try library.createPipeline("accum_block_probs_f32");
         errdefer accum_block_probs_f32.deinit();
 
+        var causal_sdpa_swa_recall_bg_indexed_f32 = try library.createPipeline("causal_sdpa_swa_recall_bg_indexed_f32");
+        errdefer causal_sdpa_swa_recall_bg_indexed_f32.deinit();
+
+        var quantize_kv_blocks_i8_f32 = try library.createPipeline("quantize_kv_blocks_i8_f32");
+        errdefer quantize_kv_blocks_i8_f32.deinit();
+
+        var dequantize_kv_blocks_i8_to_f32 = try library.createPipeline("dequantize_kv_blocks_i8_to_f32");
+        errdefer dequantize_kv_blocks_i8_to_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -715,10 +745,16 @@ pub const PhotonKernelLib = struct {
             .score_blocks_query_raw_f32 = score_blocks_query_raw_f32,
             .softmax_head_block_scores_f32 = softmax_head_block_scores_f32,
             .accum_block_probs_f32 = accum_block_probs_f32,
+            .causal_sdpa_swa_recall_bg_indexed_f32 = causal_sdpa_swa_recall_bg_indexed_f32,
+            .quantize_kv_blocks_i8_f32 = quantize_kv_blocks_i8_f32,
+            .dequantize_kv_blocks_i8_to_f32 = dequantize_kv_blocks_i8_to_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.dequantize_kv_blocks_i8_to_f32.deinit();
+        self.quantize_kv_blocks_i8_f32.deinit();
+        self.causal_sdpa_swa_recall_bg_indexed_f32.deinit();
         self.accum_block_probs_f32.deinit();
         self.softmax_head_block_scores_f32.deinit();
         self.score_blocks_query_raw_f32.deinit();
@@ -3611,5 +3647,165 @@ pub const PhotonKernelLib = struct {
             &.{BytesBinding.fromValue(SoftmaxAccumBlocksParams, &sm_params, 2)},
         );
         enc.memoryBarrier();
+    }
+
+    /// Phase IV (P4-G4): Indexed 4-region One-Softmax Split-Attention SDPA over a disjoint hierarchical tree frontier.
+    pub fn encodeCausalSdpaSwaRecallBgIndexed(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_recall: BufferSlice,
+        v_recall: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_bg: BufferSlice,
+        v_bg: BufferSlice,
+        bg_log_w: BufferSlice,
+        bg_node_ids: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        recall_len: usize,
+        bg_count: usize,
+        chunk_size: usize,
+        swa_window: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaSwaRecallBgParams{
+            .q_len = try checkedU32(q_len),
+            .prefix_len = try checkedU32(prefix_len),
+            .recall_len = try checkedU32(recall_len),
+            .bg_count = try checkedU32(bg_count),
+            .chunk_size = try checkedU32(chunk_size),
+            .swa_window = try checkedU32(swa_window),
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = scale,
+        };
+        const tg_x: u64 = if (q_len == 1) 256 else 128;
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_swa_recall_bg_indexed_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                q.binding(0),
+                k_pref.binding(1),
+                v_pref.binding(2),
+                k_recall.binding(3),
+                v_recall.binding(4),
+                k_ring.binding(5),
+                v_ring.binding(6),
+                k_bg.binding(7),
+                v_bg.binding(8),
+                bg_log_w.binding(9),
+                bg_node_ids.binding(10),
+                out.binding(11),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSwaRecallBgParams, &params, 12)},
+        );
+    }
+
+    /// Phase IV (P4-G3): Quantize `num_blocks` post-RoPE KV blocks to per-head-token INT8 at `dst_slots[b]`.
+    pub fn encodeQuantizeKvBlocksI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_src: BufferSlice,
+        v_src: BufferSlice,
+        dst_slots: BufferSlice,
+        k_i8: BufferSlice,
+        v_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        start_tok_pos: usize,
+        num_blocks: usize,
+        block_size: usize,
+        ring_cap: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (num_blocks == 0 or block_size == 0) return;
+        const params = QuantizeKvBlocksI8Params{
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_size = try checkedU32(block_size),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+        };
+        try enc.dispatchThreadgroups(
+            &self.quantize_kv_blocks_i8_f32,
+            .{ @intCast(n_kv_heads), @intCast(num_blocks * block_size), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                k_src.binding(0),
+                v_src.binding(1),
+                dst_slots.binding(2),
+                k_i8.binding(3),
+                v_i8.binding(4),
+                k_scales.binding(5),
+                v_scales.binding(6),
+            },
+            &.{BytesBinding.fromValue(QuantizeKvBlocksI8Params, &params, 7)},
+        );
+    }
+
+    /// Phase IV (P4-G3): Dequantize `num_blocks` selected INT8 KV blocks from `src_slots` to `dst_slots` in FP32 `recall_kv`.
+    pub fn encodeDequantizeKvBlocksI8ToF32(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_i8: BufferSlice,
+        v_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        src_slots: BufferSlice,
+        dst_slots: BufferSlice,
+        k_dst: BufferSlice,
+        v_dst: BufferSlice,
+        num_blocks: usize,
+        block_size: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (num_blocks == 0 or block_size == 0) return;
+        const kv_stride = n_kv_heads * head_dim;
+        const total_rows = num_blocks * block_size;
+        const params = DequantizeKvBlocksI8Params{
+            .num_blocks = try checkedU32(num_blocks),
+            .block_size = try checkedU32(block_size),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_stride)), 128);
+        const tg_y: u64 = @min(@as(u64, @intCast(total_rows)), 2);
+        try enc.dispatchThreads(
+            &self.dequantize_kv_blocks_i8_to_f32,
+            .{ @intCast(kv_stride), @intCast(total_rows), 1 },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                k_i8.binding(0),
+                v_i8.binding(1),
+                k_scales.binding(2),
+                v_scales.binding(3),
+                src_slots.binding(4),
+                dst_slots.binding(5),
+                k_dst.binding(6),
+                v_dst.binding(7),
+            },
+            &.{BytesBinding.fromValue(DequantizeKvBlocksI8Params, &params, 8)},
+        );
     }
 };

@@ -185,6 +185,29 @@ const CliOptions = struct {
     phase3_bench_repeats: usize = 5,
     phase3_run_capabilities: bool = false,
     phase3_model_label: []const u8 = "photon_cand",
+    // Experimental Phase IV strictly gradient-free multi-domain compiler & strict manifest eval (`exp/wsp`)
+    phase4_mode: ?conversion.phase4_pipeline.Phase4Mode = null,
+    phase4_base_dir: []const u8 = "zig-out/hf-cache/refract-phase4",
+    phase4_manifest_path: ?[]const u8 = null,
+    phase4_suite_name: []const u8 = "1k",
+    phase4_fit_tier: []const u8 = "diverse_32768",
+    phase4_val_tier: []const u8 = "dev_act_val_4096",
+    phase4_solver_backend: conversion.phase4_solver.SolverBackend = .primal_exact,
+    phase4_subspace_rank: usize = 1024,
+    phase4_uniform_lambda: bool = false,
+    phase4_domain_balanced_weights: bool = false,
+    phase4_memory_budget_gib: u64 = 90,
+    phase4_eval_limit: usize = 0,
+    phase4_per_domain_limit: usize = 0,
+    phase4_expected_manifest_sha: ?[]const u8 = null,
+    phase4_recall_repr: generation.RecallRepresentationMode = .stateless_halo,
+    phase4_halo_blocks: u32 = 1,
+    phase4_kv_cap_mib: u32 = 256,
+    phase4_bg_top_m: u32 = 32,
+    phase4_native_kv_i8: bool = false,
+    phase4_native_prefill_chunk: usize = 0,
+    phase4_needle_skip_dense_e: bool = false,
+    phase4_needle_skip_halo_sweep: bool = false,
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -671,13 +694,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
         } else if (std.mem.eql(u8, arg, "--one-softmax-bg")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
-            if (std.mem.eql(u8, args[i], "none")) {
-                opts.phase2_one_softmax_bg = .none;
-            } else if (std.mem.eql(u8, args[i], "mean")) {
-                opts.phase2_one_softmax_bg = .mean;
-            } else {
-                return error.InvalidArguments;
-            }
+            opts.phase2_one_softmax_bg = generation.OneSoftmaxBgMode.parse(args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--phase3-mode")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -748,6 +765,84 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase3_model_label = args[i];
+        } else if (std.mem.eql(u8, arg, "--phase4-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_mode = conversion.phase4_pipeline.Phase4Mode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p4-base-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_base_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p4-manifest")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_manifest_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p4-suite")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_suite_name = args[i];
+        } else if (std.mem.eql(u8, arg, "--p4-fit-tier")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_fit_tier = args[i];
+        } else if (std.mem.eql(u8, arg, "--p4-val-tier")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_val_tier = args[i];
+        } else if (std.mem.eql(u8, arg, "--p4-solver")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_solver_backend = conversion.phase4_solver.SolverBackend.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p4-subspace-rank")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_subspace_rank = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-uniform-lambda")) {
+            opts.phase4_uniform_lambda = true;
+        } else if (std.mem.eql(u8, arg, "--p4-domain-weights")) {
+            opts.phase4_domain_balanced_weights = true;
+        } else if (std.mem.eql(u8, arg, "--p4-mem-budget-gib")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_memory_budget_gib = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-eval-limit")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_eval_limit = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-per-domain-limit")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_per_domain_limit = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-expected-manifest-sha")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_expected_manifest_sha = args[i];
+        } else if (std.mem.eql(u8, arg, "--p4-recall-repr")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_recall_repr = generation.RecallRepresentationMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p4-halo-blocks")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_halo_blocks = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-kv-cap-mib")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_kv_cap_mib = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-bg-top-m")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_bg_top_m = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-native-kv-i8")) {
+            opts.phase4_native_kv_i8 = true;
+        } else if (std.mem.eql(u8, arg, "--p4-native-prefill-chunk")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase4_native_prefill_chunk = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p4-skip-dense-e")) {
+            opts.phase4_needle_skip_dense_e = true;
+        } else if (std.mem.eql(u8, arg, "--p4-skip-halo-sweep")) {
+            opts.phase4_needle_skip_halo_sweep = true;
         } else {
             return error.InvalidArguments;
         }
@@ -1388,6 +1483,60 @@ pub fn main(init: std.process.Init) !void {
             formatSec(nowNs() -| t0),
         });
         try out.flush();
+        return;
+    }
+
+    // Experimental Phase IV strictly gradient-free multi-domain compiler & strict manifest eval (`exp/wsp`)
+    if (opts.phase4_mode) |p4_mode| {
+        try conversion.phase4_pipeline.runPhase4Pipeline(gpa, io, .{
+            .mode = p4_mode,
+            .hf_dir = opts.hf_dir,
+            .p4_base_dir = opts.phase4_base_dir,
+            .p3_fw_dir = opts.corpus_dir,
+            .p3_wt2_dir = opts.phase3_wt2_dir,
+            .manifest_path = opts.phase4_manifest_path,
+            .suite_name = opts.phase4_suite_name,
+            .fit_tier = opts.phase4_fit_tier,
+            .val_tier = opts.phase4_val_tier,
+            .prune_layers_csv = opts.phase2_prune_layers_csv,
+            .compile_mode = opts.phase2_compile_mode,
+            .solver_backend = opts.phase4_solver_backend,
+            .subspace_rank = opts.phase4_subspace_rank,
+            .per_channel_lambda = !opts.phase4_uniform_lambda,
+            .domain_balanced_weights = opts.phase4_domain_balanced_weights,
+            .memory_budget_gib = opts.phase4_memory_budget_gib,
+            .compile_recgen = opts.compile_recgen,
+            .export_rfrt_path = opts.export_rfrt_path,
+            .photon_rfrt_path = opts.phase2_rfrt_path,
+            .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+            .ledger_out_path = opts.ledger_out_path orelse "docs/experiments/wsp/phase4_ledger.jsonl",
+            .run_id = opts.phase2_run_id,
+            .model_label = opts.phase3_model_label,
+            .max_context_tokens = opts.phase2_max_context,
+            .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+            .bg_mode = opts.phase2_one_softmax_bg,
+            .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+            .router_mode = opts.phase3_router_mode,
+            .router_refresh_interval = opts.phase3_router_refresh,
+            .router_inv_temp = opts.phase3_router_inv_temp,
+            .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+            .use_fused_hint8_decode = opts.phase3_fused_hint8,
+            .recall_repr_mode = opts.phase4_recall_repr,
+            .recall_halo_blocks = opts.phase4_halo_blocks,
+            .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+            .bg_adaptive_top_m = opts.phase4_bg_top_m,
+            .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+            .native_prefill_chunk = opts.phase4_native_prefill_chunk,
+            .needle_prompt_len = opts.phase3_prompt_len,
+            .needle_trials = opts.phase3_needle_trials,
+            .needle_skip_dense_e = opts.phase4_needle_skip_dense_e,
+            .needle_skip_halo_sweep = opts.phase4_needle_skip_halo_sweep,
+            .eval_windows_limit = opts.phase4_eval_limit,
+            .per_domain_limit = opts.phase4_per_domain_limit,
+            .allow_confirmation = opts.phase3_allow_confirmation,
+            .expected_manifest_sha256 = opts.phase4_expected_manifest_sha,
+            .seed = opts.seed,
+        }, out);
         return;
     }
 

@@ -675,6 +675,8 @@ pub fn profileLayerCompilability(
     var nb: [192]u8 = undefined;
 
     for (0..n_layers) |li| {
+        const layer_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(layer_pool);
         try gpu_layer.loadLayerFromStream(stream, prefix, li);
         // Capture `h_mid` and `ffn_hidden` for `li` into temporary buffers after computing `li`'s fit against `li-1`
         const cur_h_mid = try allocator.alloc(f32, n_tot_rows * d);
@@ -837,6 +839,8 @@ pub fn compileReducedBackbone(
     var just_had_removal = false;
 
     for (kept_layers, 0..) |p_layer, ki| {
+        const layer_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(layer_pool);
         const next_kept: usize = if (ki + 1 < kept_layers.len) kept_layers[ki + 1] else n_layers;
         const span_has_removed = (next_kept > p_layer + 1);
 

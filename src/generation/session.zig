@@ -37,10 +37,55 @@ pub const GenerationMode = enum(u8) {
     rec_gen = 2,
 };
 
-/// Opt-in One-Softmax Coarse Background mode for `dec[1]` split-region attention (Phase II P2-G6).
+/// Opt-in One-Softmax Coarse Background mode for `dec[1]` split-region attention (Phase II P2-G6 & Phase IV P4-G4).
 pub const OneSoftmaxBgMode = enum(u8) {
     none = 0,
     mean = 1,
+    /// Disjoint hierarchical tree at Level 1 (256-tok parents) + exact L0 descent around recalled blocks/tail.
+    hier_l1 = 2,
+    /// Disjoint hierarchical tree at Level 2 (4096-tok grandparents) + exact L1/L0 descent around recalled blocks/tail.
+    hier_l2 = 3,
+    /// Adaptive disjoint tree: top-M highest-score unrefined leaves kept at L0 resolution + residual L1/L2 parents for all remaining history.
+    hier_adaptive = 4,
+
+    pub fn parse(s: []const u8) ?OneSoftmaxBgMode {
+        if (std.mem.eql(u8, s, "none")) return .none;
+        if (std.mem.eql(u8, s, "mean")) return .mean;
+        if (std.mem.eql(u8, s, "hier_l1")) return .hier_l1;
+        if (std.mem.eql(u8, s, "hier_l2")) return .hier_l2;
+        if (std.mem.eql(u8, s, "hier_adaptive")) return .hier_adaptive;
+        return null;
+    }
+
+    pub fn isHierarchical(self: OneSoftmaxBgMode) bool {
+        return self == .hier_l1 or self == .hier_l2 or self == .hier_adaptive;
+    }
+};
+
+/// Opt-in Phase IV recall representation policy (P4-G3).
+/// Default `.stateless_halo` preserves 100% canonical Phase III behavior.
+pub const RecallRepresentationMode = enum(u8) {
+    /// Canonical stateless GDN rematerialization with causal halo (`H = recall_halo_blocks * B`).
+    stateless_halo = 0,
+    /// Diagnostic ONLY (P4-G3 Modes C/D): copy exact stored candidate post-RoPE K & V from causal forward.
+    exact_kv_oracle = 1,
+    /// Diagnostic ONLY (P4-G3 Mode E): dense exact candidate post-RoPE K & V over ALL eligible historical tokens.
+    dense_exact_kv_oracle = 2,
+    /// Deployable causal state-aware recall: bounded-cap per-head-token INT8 quantized historical K/V cache
+    /// with deterministic sink+recency retention and transparent `.stateless_halo` fallback on cache miss.
+    compressed_kv_int8 = 3,
+
+    pub fn parse(s: []const u8) ?RecallRepresentationMode {
+        if (std.mem.eql(u8, s, "stateless_halo")) return .stateless_halo;
+        if (std.mem.eql(u8, s, "exact_kv_oracle")) return .exact_kv_oracle;
+        if (std.mem.eql(u8, s, "dense_exact_kv_oracle")) return .dense_exact_kv_oracle;
+        if (std.mem.eql(u8, s, "compressed_kv_int8")) return .compressed_kv_int8;
+        return null;
+    }
+
+    pub fn isDiagnosticOracle(self: RecallRepresentationMode) bool {
+        return self == .exact_kv_oracle or self == .dense_exact_kv_oracle;
+    }
 };
 
 /// Opt-in sparse fine-block router policy for Phase III (P3-G1 diagnostics & P3-G2 causal query-aware routing).
@@ -62,6 +107,8 @@ pub const SparseRouterMode = enum(u8) {
     quest_hybrid = 6,
     /// Diagnostic ONLY (P3-G1): exact candidate-mass oracle `logsumexp_{i in B_m} (q^T k_i / sqrt(d))` over retained exact fine keys.
     candidate_exact_mass_oracle = 7,
+    /// Diagnostic ONLY (P4-G3 Mode C): replays exact externally provided `fixed_recall_blocks` trace without altering selection IDs.
+    fixed_trace = 8,
 
     pub fn parse(s: []const u8) ?SparseRouterMode {
         if (std.mem.eql(u8, s, "lightning_indexer")) return .lightning_indexer;
@@ -72,6 +119,7 @@ pub const SparseRouterMode = enum(u8) {
         if (std.mem.eql(u8, s, "quest_minmax")) return .quest_minmax;
         if (std.mem.eql(u8, s, "quest_hybrid")) return .quest_hybrid;
         if (std.mem.eql(u8, s, "candidate_exact_mass_oracle")) return .candidate_exact_mass_oracle;
+        if (std.mem.eql(u8, s, "fixed_trace")) return .fixed_trace;
         return null;
     }
 
@@ -80,7 +128,7 @@ pub const SparseRouterMode = enum(u8) {
     }
 
     pub fn isDiagnosticOracle(self: SparseRouterMode) bool {
-        return self == .needle_oracle or self == .candidate_exact_mass_oracle;
+        return self == .needle_oracle or self == .candidate_exact_mass_oracle or self == .fixed_trace;
     }
 };
 
@@ -189,6 +237,18 @@ pub const SessionConfig = struct {
     oracle_target_blocks: []const u32 = &.{},
     /// Opt-in Phase III P3-G4 fused HINT8-PC decode path (pre-rotated x_rot + fused SwiGLU + fused AddResidual + stacked projections).
     use_fused_hint8_decode: bool = false,
+    /// Opt-in Phase IV (P4-G3) recall representation mode (default `.stateless_halo`).
+    recall_repr_mode: RecallRepresentationMode = .stateless_halo,
+    /// Number of preceding causal halo blocks (`H = recall_halo_blocks * B`, default `1` -> `H = 16`).
+    recall_halo_blocks: u32 = 1,
+    /// Explicit per-session byte cap in MiB for `.compressed_kv_int8` historical KV store (e.g. `64`, `256`, `512`, `1024`).
+    recall_kv_cache_cap_mib: u32 = 256,
+    /// Diagnostic ONLY (P4-G3 Mode C): fixed recalled block IDs replayed under `.fixed_trace` router mode.
+    fixed_recall_blocks: []const u32 = &.{},
+    /// Number of highest-router-score unrefined leaf blocks kept at L0 resolution in `.hier_adaptive` background mode.
+    bg_adaptive_top_m: u32 = 32,
+    /// Diagnostic ONLY (P4-G3): capture exact causal candidate K/V even in stateless/compressed modes to measure K/V fidelity.
+    capture_exact_kv_diagnostic: bool = false,
 };
 
 pub const SessionReleaseReport = struct {

@@ -36,9 +36,32 @@ pub fn hashBytesHex(bytes: []const u8) [64]u8 {
 }
 
 pub fn hashFileHex(allocator: std.mem.Allocator, io: Io, path: []const u8) ![64]u8 {
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
-    defer allocator.free(bytes);
-    return hashBytesHex(bytes);
+    _ = allocator;
+    var file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const size: usize = @intCast(stat.size);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    if (size > 0) {
+        const mapped = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+        defer std.posix.munmap(mapped);
+        const chunk: usize = 64 * 1024 * 1024;
+        var off: usize = 0;
+        while (off < size) {
+            const end = @min(off + chunk, size);
+            hasher.update(mapped[off..end]);
+            off = end;
+        }
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const digits = "0123456789abcdef";
+    var hex: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        hex[i * 2] = digits[b >> 4];
+        hex[i * 2 + 1] = digits[b & 0x0f];
+    }
+    return hex;
 }
 
 fn splitMix64(x_in: u64) u64 {
@@ -433,6 +456,10 @@ pub const MultiWindowEvalResult = struct {
     recall_blocks_materialized: u64 = 0,
     recall_blocks_reused: u64 = 0,
     one_softmax_bg_dispatches: u64 = 0,
+    one_softmax_bg_chunks_attended: u64 = 0,
+    recall_replayed_tokens: u64 = 0,
+    compressed_kv_hits: u64 = 0,
+    compressed_kv_misses: u64 = 0,
     host_phys_footprint_bytes: u64 = 0,
     metal_tracked_bytes: u64 = 0,
     metal_driver_bytes: u64 = 0,
@@ -453,6 +480,21 @@ pub fn evalMultiWindowNative(
     prompt_len: usize,
     cont_len: usize,
 ) !MultiWindowEvalResult {
+    return evalMultiWindowNativeWithOpts(allocator, io, device, photon_kernels, rfrt_path, win_set, prompt_len, cont_len, .f32, 0);
+}
+
+pub fn evalMultiWindowNativeWithOpts(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    rfrt_path: []const u8,
+    win_set: *const DocumentWindowSet,
+    prompt_len: usize,
+    cont_len: usize,
+    kv_precision: metal.KvPrecision,
+    max_prefill_chunk_override: usize,
+) !MultiWindowEvalResult {
     var q38_kernels = try qwen38.Qwen38KernelLib.init(device);
     defer q38_kernels.deinit();
     var int8_kernels = try Int8KernelLib.init(device);
@@ -467,7 +509,7 @@ pub fn evalMultiWindowNative(
     });
     defer loaded.deinit();
 
-    return evalMultiWindowNativeLoaded(allocator, device, photon_kernels, &q38_kernels, &int8_kernels, &loaded.weights, win_set, prompt_len, cont_len);
+    return evalMultiWindowNativeLoadedWithOpts(allocator, device, photon_kernels, &q38_kernels, &int8_kernels, &loaded.weights, win_set, prompt_len, cont_len, kv_precision, max_prefill_chunk_override);
 }
 
 pub fn evalMultiWindowNativeLoaded(
@@ -481,12 +523,34 @@ pub fn evalMultiWindowNativeLoaded(
     prompt_len: usize,
     cont_len: usize,
 ) !MultiWindowEvalResult {
+    return evalMultiWindowNativeLoadedWithOpts(allocator, device, photon_kernels, q38_kernels, int8_kernels, weights, win_set, prompt_len, cont_len, .f32, 0);
+}
+
+pub fn evalMultiWindowNativeLoadedWithOpts(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    q38_kernels: *const qwen38.Qwen38KernelLib,
+    int8_kernels: *const Int8KernelLib,
+    weights: *const qwen38.Qwen38MetalWeights,
+    win_set: *const DocumentWindowSet,
+    prompt_len: usize,
+    cont_len: usize,
+    kv_precision: metal.KvPrecision,
+    max_prefill_chunk_override: usize,
+) !MultiWindowEvalResult {
     const t0 = nowNs();
     const max_seq = prompt_len + cont_len + 64;
+    const pref_chunk: usize = if (max_prefill_chunk_override > 0)
+        max_prefill_chunk_override
+    else if (prompt_len >= 512)
+        512
+    else
+        64;
     var sess = try qwen38.Qwen38MetalSession.init(allocator, device, photon_kernels, q38_kernels, int8_kernels, weights, .{
         .max_seq = max_seq,
-        .max_prefill_chunk = if (prompt_len >= 512) 512 else 64,
-        .kv_precision = .f32,
+        .max_prefill_chunk = pref_chunk,
+        .kv_precision = kv_precision,
         .use_wy_prefill = true,
         .max_verify_tokens = 1,
     });
@@ -511,6 +575,8 @@ pub fn evalMultiWindowNativeLoaded(
     var worst_nll: f64 = -std.math.inf(f64);
 
     for (win_set.windows, 0..) |w, wi| {
+        const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(win_pool);
         if (w.tokens.len < prompt_len + cont_len) return error.WindowTooShort;
         const prompt = w.tokens[0..prompt_len];
         const cont = w.tokens[prompt_len .. prompt_len + cont_len];
@@ -600,6 +666,11 @@ pub const PhotonEvalConfig = struct {
     router_min_layer_frac: f32 = 0.5,
     use_fused_hint8_decode: bool = false,
     max_context_tokens: usize = 4096,
+    recall_repr_mode: generation.RecallRepresentationMode = .stateless_halo,
+    recall_halo_blocks: u32 = 1,
+    recall_kv_cache_cap_mib: u32 = 256,
+    bg_adaptive_top_m: u32 = 32,
+    capture_exact_kv_diagnostic: bool = false,
 };
 
 pub fn evalMultiWindowPhoton(
@@ -630,6 +701,11 @@ pub fn evalMultiWindowPhoton(
         .router_hybrid_alpha = eval_cfg.router_hybrid_alpha,
         .router_min_layer_frac = eval_cfg.router_min_layer_frac,
         .use_fused_hint8_decode = eval_cfg.use_fused_hint8_decode,
+        .recall_repr_mode = eval_cfg.recall_repr_mode,
+        .recall_halo_blocks = eval_cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = eval_cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = eval_cfg.bg_adaptive_top_m,
+        .capture_exact_kv_diagnostic = eval_cfg.capture_exact_kv_diagnostic,
     });
     defer sess.deinit();
 
@@ -655,8 +731,14 @@ pub fn evalMultiWindowPhoton(
     var mat_blks: u64 = 0;
     var reuse_blks: u64 = 0;
     var bg_disp: u64 = 0;
+    var bg_chunks: u64 = 0;
+    var rep_toks: u64 = 0;
+    var ckv_hits: u64 = 0;
+    var ckv_misses: u64 = 0;
 
     for (win_set.windows, 0..) |w, wi| {
+        const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(win_pool);
         if (w.tokens.len < prompt_len + cont_len) return error.WindowTooShort;
         const prompt = w.tokens[0..prompt_len];
         const cont = w.tokens[prompt_len .. prompt_len + cont_len];
@@ -698,6 +780,10 @@ pub fn evalMultiWindowPhoton(
         mat_blks += sess.gpu_stats.recall_blocks_materialized;
         reuse_blks += sess.gpu_stats.recall_blocks_reused;
         bg_disp += sess.gpu_stats.one_softmax_bg_dispatches;
+        bg_chunks += sess.gpu_stats.one_softmax_bg_chunks_attended;
+        rep_toks += sess.gpu_stats.recall_replayed_tokens;
+        ckv_hits += sess.gpu_stats.compressed_kv_hits;
+        ckv_misses += sess.gpu_stats.compressed_kv_misses;
     }
 
     var dig: [32]u8 = undefined;
@@ -739,6 +825,10 @@ pub fn evalMultiWindowPhoton(
         .recall_blocks_materialized = mat_blks,
         .recall_blocks_reused = reuse_blks,
         .one_softmax_bg_dispatches = bg_disp,
+        .one_softmax_bg_chunks_attended = bg_chunks,
+        .recall_replayed_tokens = rep_toks,
+        .compressed_kv_hits = ckv_hits,
+        .compressed_kv_misses = ckv_misses,
         .host_phys_footprint_bytes = Device.hostPhysFootprintBytes(),
         .metal_tracked_bytes = device.accounting.totalAllocatedBytes(),
         .metal_driver_bytes = device.driverCurrentAllocatedBytes(),
@@ -1012,7 +1102,7 @@ fn greedyArgmax(logits: []const f32) u32 {
     return @intCast(best_i);
 }
 
-fn checkNeedleAnswer(text: []const u8, trial: *const NeedleTrial) bool {
+pub fn checkNeedleAnswer(text: []const u8, trial: *const NeedleTrial) bool {
     for (0..trial.num_codes) |ci| {
         if (std.mem.indexOf(u8, text, trial.expected_codes[ci]) == null) return false;
     }
@@ -1092,6 +1182,8 @@ pub fn runNeedleSuiteNative(
     defer allocator.free(gen_toks);
 
     for (trials, 0..) |*tr, idx| {
+        const trial_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(trial_pool);
         sess.reset();
         const tp = nowNs();
         var lg = try sess.prefill(tr.prompt_tokens);
@@ -1182,6 +1274,11 @@ pub fn runNeedleSuitePhoton(
         .router_hybrid_alpha = eval_cfg.router_hybrid_alpha,
         .router_min_layer_frac = eval_cfg.router_min_layer_frac,
         .use_fused_hint8_decode = eval_cfg.use_fused_hint8_decode,
+        .recall_repr_mode = eval_cfg.recall_repr_mode,
+        .recall_halo_blocks = eval_cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = eval_cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = eval_cfg.bg_adaptive_top_m,
+        .capture_exact_kv_diagnostic = eval_cfg.capture_exact_kv_diagnostic,
     });
     defer sess.deinit();
 
@@ -1199,6 +1296,8 @@ pub fn runNeedleSuitePhoton(
     var total_lower: u64 = 0;
 
     for (trials, 0..) |*tr, idx| {
+        const trial_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(trial_pool);
         // Only `.needle_oracle` diagnostic mode receives target block annotations!
         if (eval_cfg.router_mode == .needle_oracle) {
             sess.config.oracle_target_blocks = tr.target_blocks[0..tr.num_target_blocks];
@@ -1460,6 +1559,8 @@ fn generateNativeText(
     prompt: []const u8,
     max_new_tokens: usize,
 ) ![]u8 {
+    const task_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+    defer metal.c_abi.refract_metal_autorelease_pool_pop(task_pool);
     const p_ids = try bpe.encode(allocator, prompt);
     defer allocator.free(p_ids);
     sess.reset();
@@ -1481,6 +1582,8 @@ fn generatePhotonText(
     prompt: []const u8,
     max_new_tokens: usize,
 ) !struct { text: []u8, lower_disp: u64 } {
+    const task_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+    defer metal.c_abi.refract_metal_autorelease_pool_pop(task_pool);
     const p_ids = try bpe.encode(allocator, prompt);
     defer allocator.free(p_ids);
     try sess.prefill(p_ids);
@@ -1588,6 +1691,11 @@ pub fn runCapabilitySuitePhoton(
         .router_hybrid_alpha = eval_cfg.router_hybrid_alpha,
         .router_min_layer_frac = eval_cfg.router_min_layer_frac,
         .use_fused_hint8_decode = eval_cfg.use_fused_hint8_decode,
+        .recall_repr_mode = eval_cfg.recall_repr_mode,
+        .recall_halo_blocks = eval_cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = eval_cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = eval_cfg.bg_adaptive_top_m,
+        .capture_exact_kv_diagnostic = eval_cfg.capture_exact_kv_diagnostic,
     });
     defer sess.deinit();
 

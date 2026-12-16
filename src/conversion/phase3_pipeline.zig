@@ -702,6 +702,8 @@ fn runG4Bench(
         var last_ord95: f64 = 0.0;
 
         for (0..reps) |ri| {
+            const rep_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(rep_pool);
             var r = try phase3_eval.evalMultiWindowNativeLoaded(allocator, device, photon_kernels, &q38_kernels, &int8_kernels, &loaded_nat.weights, &win_set, cfg.prompt_len, cfg.cont_len);
             defer r.deinit();
             tps_arr[ri] = r.decode_tok_s;
@@ -747,6 +749,8 @@ fn runG4Bench(
         var last_low: u64 = 0;
 
         for (0..reps) |ri| {
+            const rep_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(rep_pool);
             var r = try phase3_eval.evalMultiWindowPhoton(allocator, device, photon_kernels, &loaded.weights, &win_set, cfg.prompt_len, cfg.cont_len, .{
                 .mode = .rec_gen,
                 .recall_k = cfg.recall_k,

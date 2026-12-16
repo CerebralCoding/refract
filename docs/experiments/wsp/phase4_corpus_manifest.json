@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "split_seed": "refract-phase4-split-v1-20260401",
+  "chat_template": "qwen3_chatml_im_start_im_end_v1",
+  "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "tokens_bin_sha256": "7dcb6909b3c19512eb766c2e0788c24bc8617bc6d30b1b8c0ef137da2586d630",
+  "fit_manifest_sha256": "919c3b5c304dc2f8adfce4245452aac682c134ff4567fd8bbb1fd8190cdf40eb",
+  "dev_manifest_sha256": "9e625b89ccaf162529780b3400ac51982202b9d996ed5bd9626e0b70dc7414c7",
+  "confirm_manifest_sha256": "3729f44179c1c618aebc0b383daa005ac05fdd64194b9d7c8b64bcdae8886de4",
+  "phase3_excluded_docs": 18007,
+  "total_docs_accepted": 6760,
+  "total_dups_rejected": 72,
+  "total_tokens_stored": 13498762,
+  "sources": [
+    {"domain":"fineweb_edu","repo":"HuggingFaceFW/fineweb-edu","config":"sample-10BT","revision":"87f09149ef4734204d70ed1d046ddc9ca3f2b8f9","license":"odc-by","target_share":0.30,"cal_tokens":747589,"dev_tokens":250751,"confirm_tokens":162519},
+    {"domain":"dolma_prose","repo":"allenai/dolma","config":"v1_6-sample(gutenberg,s2,wiki,c4,cc)","revision":"7f48140530a023e9ea4c5cfb141160922727d4d3","license":"odc-by","target_share":0.25,"cal_tokens":4446389,"dev_tokens":1848026,"confirm_tokens":1193444},
+    {"domain":"code","repo":"bigcode/the-stack-v2-dedup","config":"permissive(C,C++,JS,Py,Rust,TS,Zig)+SWH-S3","revision":"611ef38fbfab78b65b38be47e870e4b3d70de038","license":"permissive_spdx","target_share":0.20,"cal_tokens":1046571,"dev_tokens":333691,"confirm_tokens":349684},
+    {"domain":"math","repo":"HuggingFaceTB/finemath","config":"finemath-4plus","revision":"e92b25a616738fe95dc186b64dfb19f9c8525594","license":"odc-by","target_share":0.10,"cal_tokens":598428,"dev_tokens":168556,"confirm_tokens":211899},
+    {"domain":"chat","repo":"OpenAssistant/oasst1","config":"ready_trees_qwen3_chatml","revision":"fdf72ae0827c1cda404aff25b6603abec9e3399b","license":"apache-2.0","target_share":0.10,"cal_tokens":393366,"dev_tokens":99361,"confirm_tokens":98949},
+    {"domain":"multilingual","repo":"HuggingFaceFW/fineweb-2","config":"deu_Latn,fra_Latn,spa_Latn,cmn_Hani,dan_Latn","revision":"af9c13333eb981300149d5ca60a8e9d659b276b9","license":"odc-by","target_share":0.05,"cal_tokens":505995,"dev_tokens":124842,"confirm_tokens":109358}
+  ],
+  "eval_counts": {
+    "dev": {"1k":36,"4k":12,"16k":8,"32k":8,"128k":2},
+    "confirm": {"1k":36,"4k":12,"16k":8,"32k":8,"128k":4}
+  },
+  "fit_tier_windows": {
+    "diverse_131072": 256,
+    "fw_only_32768": 64,
+    "diverse_32768_longhist": 64,
+    "dev_act_val_4096": 8
+  }
+}

@@ -388,6 +388,7 @@ pub fn build(b: *std.Build) void {
     refract_mod.linkLibrary(image_io_lib);
     refract_mod.linkFramework("Metal", .{});
     refract_mod.linkFramework("Foundation", .{});
+    refract_mod.linkFramework("Accelerate", .{});
     refract_mod.linkFramework("ImageIO", .{});
     refract_mod.linkFramework("CoreGraphics", .{});
     refract_mod.linkFramework("CoreFoundation", .{});

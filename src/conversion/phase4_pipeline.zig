@@ -1,0 +1,1194 @@
+const std = @import("std");
+const Io = std.Io;
+const core = @import("../core/mod.zig");
+const model = @import("../model/mod.zig");
+const photon = @import("../photon/mod.zig");
+const metal = @import("../metal/mod.zig");
+const generation = @import("../generation/mod.zig");
+const teacher = @import("teacher.zig");
+const conv_init = @import("init.zig");
+const calibrate = @import("calibrate.zig");
+const metal_distill = @import("metal_distill.zig");
+const wsp = @import("wsp.zig");
+const block_compile = @import("block_compile.zig");
+const phase2_pipeline = @import("phase2_pipeline.zig");
+const phase3_eval = @import("phase3_eval.zig");
+const phase4_corpus = @import("phase4_corpus.zig");
+const phase4_solver = @import("phase4_solver.zig");
+
+const Device = metal.Device;
+const PhotonKernelLib = metal.PhotonKernelLib;
+const TrainKernelLib = metal.TrainKernelLib;
+const GdnKernelLib = metal.GdnKernelLib;
+const TeacherConfig = teacher.TeacherConfig;
+const StreamingSafetensors = wsp.StreamingSafetensors;
+
+pub const Phase4Mode = enum {
+    g0_acquire_freeze,
+    g1_compile,
+    g2_eval,
+    g3_recall_oracle,
+    g5_nested_recgen,
+    g6_capabilities,
+
+    pub fn parse(s: []const u8) ?Phase4Mode {
+        if (std.mem.eql(u8, s, "g0_acquire_freeze")) return .g0_acquire_freeze;
+        if (std.mem.eql(u8, s, "g1_compile")) return .g1_compile;
+        if (std.mem.eql(u8, s, "g2_eval")) return .g2_eval;
+        if (std.mem.eql(u8, s, "g3_recall_oracle")) return .g3_recall_oracle;
+        if (std.mem.eql(u8, s, "g5_nested_recgen")) return .g5_nested_recgen;
+        if (std.mem.eql(u8, s, "g6_capabilities")) return .g6_capabilities;
+        return null;
+    }
+};
+
+pub const Phase4Config = struct {
+    mode: Phase4Mode = .g2_eval,
+    hf_dir: []const u8 = "zig-out/hf-cache/Qwen3.8-27B",
+    p4_base_dir: []const u8 = "zig-out/hf-cache/refract-phase4",
+    p3_fw_dir: []const u8 = "zig-out/hf-cache/fineweb-edu-qwen38",
+    p3_wt2_dir: []const u8 = "zig-out/hf-cache/wikitext2-full",
+    manifest_path: ?[]const u8 = null,
+    suite_name: []const u8 = "1k",
+    fit_tier: []const u8 = "diverse_32768",
+    val_tier: []const u8 = "dev_act_val_4096",
+    prune_layers_csv: ?[]const u8 = null,
+    compile_mode: block_compile.CompileMode = .absorb_prev_wdown,
+    solver_backend: phase4_solver.SolverBackend = .primal_exact,
+    subspace_rank: usize = 1024,
+    per_channel_lambda: bool = true,
+    domain_balanced_weights: bool = false,
+    memory_budget_gib: u64 = 90,
+    compile_recgen: bool = true,
+    export_rfrt_path: ?[]const u8 = null,
+    photon_rfrt_path: ?[]const u8 = null,
+    native_hint8_rfrt_path: ?[]const u8 = null,
+    ledger_out_path: []const u8 = "docs/experiments/wsp/phase4_ledger.jsonl",
+    run_id: []const u8 = "p4_run",
+    model_label: []const u8 = "p4_cand",
+    // Eval / runtime knobs
+    max_context_tokens: usize = 4096,
+    recall_k: u32 = 16,
+    bg_mode: generation.OneSoftmaxBgMode = .none,
+    bg_log_w_bias: f32 = 0.0,
+    router_mode: generation.SparseRouterMode = .lightning_indexer,
+    router_refresh_interval: u32 = 16,
+    router_inv_temp: f32 = 4.0,
+    router_min_layer_frac: f32 = 0.35,
+    use_fused_hint8_decode: bool = true,
+    recall_repr_mode: generation.RecallRepresentationMode = .stateless_halo,
+    recall_halo_blocks: u32 = 1,
+    recall_kv_cache_cap_mib: u32 = 256,
+    bg_adaptive_top_m: u32 = 32,
+    native_kv_precision: metal.KvPrecision = .f32,
+    native_prefill_chunk: usize = 0,
+    needle_prompt_len: usize = 1024,
+    needle_trials: usize = 20,
+    needle_skip_dense_e: bool = false,
+    needle_skip_halo_sweep: bool = false,
+    eval_windows_limit: usize = 0, // 0 = all frozen windows in suite (REQUIRED for confirmation!)
+    per_domain_limit: usize = 0, // dev-only balanced subset (e.g. 2 per domain = 12 windows); forbidden on confirmation!
+    // Strict confirmation guard
+    allow_confirmation: bool = false,
+    expected_manifest_sha256: ?[]const u8 = null,
+    seed: u64 = 2026_0401,
+};
+
+fn utcNowIso8601(buf: *[32]u8) []const u8 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+    const secs: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const epoch = std.time.epoch.EpochSeconds{ .secs = secs };
+    const day = epoch.getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = epoch.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch "1970-01-01T00:00:00Z";
+}
+
+fn appendLedgerLine(allocator: std.mem.Allocator, io: Io, path: []const u8, line: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        try Io.Dir.cwd().createDirPath(io, parent);
+    }
+    const existing = Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => try allocator.alloc(u8, 0),
+        else => return err,
+    };
+    defer allocator.free(existing);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, existing);
+    if (existing.len > 0 and existing[existing.len - 1] != '\n') try out.append(allocator, '\n');
+    try out.appendSlice(allocator, line);
+    try out.append(allocator, '\n');
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+}
+
+fn parseUsizeCsv(allocator: std.mem.Allocator, csv: []const u8) ![]usize {
+    var list: std.ArrayList(usize) = .empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |tok| {
+        const trimmed = std.mem.trim(u8, tok, " \t");
+        if (trimmed.len == 0) continue;
+        try list.append(allocator, try std.fmt.parseInt(usize, trimmed, 10));
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn loadPhotonWeights(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *Device,
+    rfrt_path: []const u8,
+) !struct { weights: metal.MetalPhotonWeights, manifest_sha: [64]u8 } {
+    var file = try Io.Dir.cwd().openFile(io, rfrt_path, .{ .mode = .read_only });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const map_len: usize = @intCast(stat.size);
+    const raw_map = try std.posix.mmap(
+        null,
+        map_len,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        0,
+    );
+    defer std.posix.munmap(raw_map);
+
+    var reader = try model.CheckpointReader.openBorrowed(allocator, raw_map);
+    defer reader.deinit();
+    var msha: [64]u8 = undefined;
+    const digits = "0123456789abcdef";
+    for (reader.validated.sha256, 0..) |b, i| {
+        msha[i * 2] = digits[b >> 4];
+        msha[i * 2 + 1] = digits[b & 0x0f];
+    }
+    const w = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, device, &reader, .{
+        .storage_mode = .shared,
+    });
+    return .{ .weights = w, .manifest_sha = msha };
+}
+
+pub fn runPhase4Pipeline(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cfg: Phase4Config,
+    out: *Io.Writer,
+) !void {
+    var ts_buf: [32]u8 = undefined;
+    const ts_str = utcNowIso8601(&ts_buf);
+
+    std.debug.print("\n=== REFRACT Phase IV Pipeline | mode={s} | run_id={s} ===\n", .{ @tagName(cfg.mode), cfg.run_id });
+
+    switch (cfg.mode) {
+        .g0_acquire_freeze => {
+            try phase4_corpus.acquirePhase4RawSources(allocator, io, cfg.p4_base_dir);
+            const rep = try phase4_corpus.buildAndFreezePhase4Corpus(
+                allocator,
+                io,
+                cfg.hf_dir,
+                cfg.p4_base_dir,
+                cfg.p3_fw_dir,
+                cfg.p3_wt2_dir,
+            );
+            const rec = try std.fmt.allocPrint(
+                allocator,
+                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G0\",\"utc\":\"{s}\",\"tokenizer_sha\":\"{s}\",\"tokens_bin_sha\":\"{s}\",\"fit_manifest_sha\":\"{s}\",\"dev_manifest_sha\":\"{s}\",\"confirm_manifest_sha\":\"{s}\",\"p3_excluded\":{d},\"docs_accepted\":{d},\"dups_rejected\":{d},\"total_tokens\":{d},\"status\":\"PASS\"}}",
+                .{ cfg.run_id, ts_str, rep.tokenizer_sha256, rep.tokens_bin_sha256, rep.fit_manifest_sha256, rep.dev_manifest_sha256, rep.confirm_manifest_sha256, rep.p3_excluded_docs, rep.total_docs_accepted, rep.total_dups_rejected, rep.total_tokens },
+            );
+            defer allocator.free(rec);
+            try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+        },
+        .g1_compile => try runG1Compile(allocator, io, ts_str, cfg, out),
+        .g2_eval => try runG2Eval(allocator, io, ts_str, cfg),
+        .g3_recall_oracle => try runG3RecallOracle(allocator, io, ts_str, cfg),
+        .g5_nested_recgen => try runG5NestedRecGen(allocator, io, ts_str, cfg),
+        .g6_capabilities => try runG6Capabilities(allocator, io, ts_str, cfg),
+    }
+}
+
+fn runG1Compile(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ts_str: []const u8,
+    cfg: Phase4Config,
+    out: *Io.Writer,
+) !void {
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
+    defer allocator.free(tok_path);
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
+    defer allocator.free(tok_bytes);
+    const tok_sha = phase3_eval.hashBytesHex(tok_bytes);
+
+    const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{cfg.hf_dir});
+    defer allocator.free(cfg_path);
+    const cfg_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .unlimited);
+    defer allocator.free(cfg_bytes);
+    var t_cfg = try TeacherConfig.parseConfigJson(allocator, cfg_bytes);
+
+    var stream = try StreamingSafetensors.openDirPath(allocator, io, cfg.hf_dir);
+    defer stream.deinit();
+    const prefix = stream.detectModelPrefix();
+    t_cfg.resolveOptionalAttentionFromStore(&stream);
+
+    const fit_man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/fit_manifest.json", .{cfg.p4_base_dir});
+    defer if (cfg.manifest_path == null) allocator.free(fit_man_path);
+
+    var fit_tier = try phase4_corpus.loadFrozenFitTier(allocator, io, fit_man_path, cfg.fit_tier, &tok_sha);
+    defer fit_tier.deinit();
+    var val_tier = try phase4_corpus.loadFrozenFitTier(allocator, io, fit_man_path, cfg.val_tier, &tok_sha);
+    defer val_tier.deinit();
+
+    std.debug.print("  [P4-G1] Loaded fit tier '{s}': {d}w ({d} fit rows, {d} fwd toks) | val tier '{s}': {d}w ({d} rows)\n", .{
+        fit_tier.tier_name, fit_tier.windows.len, fit_tier.total_fit_rows, fit_tier.total_forward_tokens,
+        val_tier.tier_name, val_tier.windows.len, val_tier.total_fit_rows,
+    });
+
+    var remove_mask = try allocator.alloc(bool, t_cfg.n_layers);
+    defer allocator.free(remove_mask);
+    @memset(remove_mask, false);
+    var n_removed: usize = 0;
+    if (cfg.prune_layers_csv) |csv| {
+        const list = try parseUsizeCsv(allocator, csv);
+        defer allocator.free(list);
+        for (list) |li| {
+            if (li >= 1 and li < t_cfg.n_layers and !remove_mask[li]) {
+                remove_mask[li] = true;
+                n_removed += 1;
+            }
+        }
+    }
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var train_kernels = try TrainKernelLib.init(&device);
+    defer train_kernels.deinit();
+    var photon_kernels = try PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var gdn_kernels = try GdnKernelLib.init(&device);
+    defer gdn_kernels.deinit();
+    const prec = metal_distill.TrainPrecision.resolve(.bf16_nax, &train_kernels);
+
+    // Optional backbone compilation when pruning layers > 0
+    var compiled_opt: ?phase4_solver.StreamingCompiledResult = null;
+    defer if (compiled_opt) |*c| c.deinit();
+    if (n_removed > 0) {
+        compiled_opt = try phase4_solver.compileReducedBackboneStreaming(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &gdn_kernels,
+            &stream,
+            t_cfg,
+            prefix,
+            fit_tier.windows,
+            val_tier.windows,
+            remove_mask,
+            .{
+                .mode = cfg.compile_mode,
+                .backend = cfg.solver_backend,
+                .subspace_rank = cfg.subspace_rank,
+                .per_channel_lambda = cfg.per_channel_lambda,
+                .domain_balanced_weights = cfg.domain_balanced_weights,
+                .memory_budget_bytes = cfg.memory_budget_gib * 1024 * 1024 * 1024,
+                .precision = prec,
+                .seed = cfg.seed,
+            },
+        );
+        const c = &compiled_opt.?;
+        std.debug.print("  [P4-G1 Compiled] dec1={d}/{d} | mode={s} | backend={s} | final_val_comm={d:.5} cos={d:.5} | peak_phys={d:.2} GiB | wall={d:.1}s\n", .{
+            c.kept_layers.len,
+            t_cfg.n_layers,
+            c.mode.name(),
+            @tagName(c.backend),
+            c.final_val_comm_err,
+            c.final_val_cos,
+            @as(f64, @floatFromInt(c.peak_phys_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            c.wall_ms / 1000.0,
+        });
+    }
+
+    // Build PHOTON adapters on the calibration windows (first 8 windows of 512 tokens for adapter ridge init;
+    // note adapters are linear chunkers/converters and fit cleanly on diverse multi-domain windows!)
+    const n_ad_w: usize = @min(fit_tier.windows.len, 8);
+    const ad_wins = try allocator.alloc([]const u32, n_ad_w);
+    defer allocator.free(ad_wins);
+    for (0..n_ad_w) |i| {
+        const w = fit_tier.windows[i];
+        ad_wins[i] = w.tokens[w.fit_row_start .. w.fit_row_start + @min(w.fit_row_count, 512)];
+    }
+
+    const n_val_w: usize = @min(val_tier.windows.len, 4);
+    const val_slices = try allocator.alloc([]const u32, n_val_w);
+    defer allocator.free(val_slices);
+    for (0..n_val_w) |i| {
+        const w = val_tier.windows[i];
+        val_slices[i] = w.tokens[w.fit_row_start .. w.fit_row_start + @min(w.fit_row_count, 512)];
+    }
+
+    const overrides: conv_init.AsymmetricOverrides = if (compiled_opt) |*c| .{
+        .dec1_layers = c.kept_layers.len,
+        .chunk_sizes = .{ 4, 4 },
+        .prefix_lens = .{ 2, 2 },
+        .custom_dec1_layers = c.kept_layers,
+    } else .{
+        .chunk_sizes = .{ 4, 4 },
+        .prefix_lens = .{ 2, 2 },
+    };
+
+    var adapters = try wsp.runStreamingWspAdaptersOnly(allocator, io, &device, &train_kernels, &photon_kernels, &gdn_kernels, cfg.hf_dir, ad_wins, .{
+        .preset = .auto,
+        .layer_map_mode = if (n_removed > 0) .asymmetric else .full_dec1,
+        .overrides = overrides,
+        .swa_window = 128,
+        .sparse_recall_k = 16,
+        .indexer_dim = 128,
+        .indexer_heads = 4,
+        .lambda_rel = 0.01,
+        .bos_sink_conv1 = false,
+        .bos_token_id = t_cfg.bos_token_id,
+        .seed = cfg.seed,
+        .num_threads = 8,
+        .precision = prec,
+        .max_cal_tokens = n_ad_w * 512,
+    }, out);
+    defer adapters.deinit();
+
+    const zero_mask = calibrate.TrainableMask{};
+    var engine = try metal_distill.MetalDistillEngine.initWithPrecisionAndMask(allocator, &device, &train_kernels, &photon_kernels, null, adapters.target_cfg, prec, &zero_mask);
+    defer engine.deinit();
+    try phase2_pipeline.uploadWspToEngine(allocator, io, &engine, &adapters, cfg.hf_dir);
+
+    if (compiled_opt) |*c| {
+        for (c.w_down_overrides, 0..) |w_opt, ki| {
+            if (w_opt) |w_new| {
+                try engine.updateDec1LayerWDown(ki, w_new);
+            }
+        }
+    }
+
+    var rec_applied = false;
+    var post_rec_ppl: f64 = 0.0;
+    if (cfg.compile_recgen) {
+        const val_base = try engine.evalWindowsMetalDetailed(val_slices, .{ .alpha = 0.25, .stop_grad_target = true }, @min(val_slices.len, 2), false, 16, null, null);
+        const rg = try phase2_pipeline.compileRecGenOnDisjointVal(allocator, &engine, &adapters, ad_wins, val_slices, 512, val_base.perplexity);
+        rec_applied = rg.applied;
+        post_rec_ppl = rg.post_val_ppl;
+        std.debug.print("  [P4-G1 RecGen] E_rec={e:.3} -> closed_loop={e:.3} | applied={} | dev_val_ppl={d:.3}\n", .{
+            rg.e_rec_before, rg.e_rec_after_closed_loop, rg.applied, rg.post_val_ppl,
+        });
+    }
+
+    var exp_sha: [64]u8 = @splat('0');
+    var exp_bytes: u64 = 0;
+    if (cfg.export_rfrt_path) |rfrt_path| {
+        if (std.fs.path.dirname(rfrt_path)) |dname| try Io.Dir.cwd().createDirPath(io, dname);
+        const export_max_seq_len: u32 = @intCast(t_cfg.max_position_embeddings);
+        const exp = try engine.exportHint8PcStreaming(allocator, io, rfrt_path, cfg.seed, export_max_seq_len, core.quant.HINT8_DEFAULT_SEED);
+        exp_sha = phase4_corpus.digestToHex(exp.sha256);
+        exp_bytes = exp.byte_size;
+        std.debug.print("  [P4-G1 Export] {s} ({d:.2} GiB, max_seq_len={d}, manifest_sha={s})\n", .{
+            rfrt_path,
+            @as(f64, @floatFromInt(exp.byte_size)) / (1024.0 * 1024.0 * 1024.0),
+            export_max_seq_len,
+            exp_sha[0..16],
+        });
+    }
+
+    const fin_comm = if (compiled_opt) |*c| c.final_val_comm_err else 0.0;
+    const pk_phys = if (compiled_opt) |*c| c.peak_phys_bytes else Device.hostPhysFootprintBytes();
+    const rec = try std.fmt.allocPrint(
+        allocator,
+        "{{\"run_id\":\"{s}\",\"gate\":\"P4-G1\",\"utc\":\"{s}\",\"model\":\"{s}\",\"fit_tier\":\"{s}\",\"fit_rows\":{d},\"fwd_tokens\":{d},\"compile_mode\":\"{s}\",\"backend\":\"{s}\",\"subspace_rank\":{d},\"dec1\":{d},\"final_val_comm\":{d:.6},\"recgen_applied\":{},\"dev_val_ppl\":{d:.4},\"export_path\":\"{s}\",\"manifest_sha\":\"{s}\",\"export_bytes\":{d},\"peak_phys_bytes\":{d},\"status\":\"PASS\"}}",
+        .{
+            cfg.run_id,
+            ts_str,
+            cfg.model_label,
+            fit_tier.tier_name,
+            fit_tier.total_fit_rows,
+            fit_tier.total_forward_tokens,
+            cfg.compile_mode.name(),
+            @tagName(cfg.solver_backend),
+            cfg.subspace_rank,
+            t_cfg.n_layers - n_removed,
+            fin_comm,
+            rec_applied,
+            post_rec_ppl,
+            cfg.export_rfrt_path orelse "",
+            exp_sha,
+            exp_bytes,
+            pk_phys,
+        },
+    );
+    defer allocator.free(rec);
+    try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+}
+
+/// Strict Fail-Closed Frozen-Manifest Evaluation with Per-Domain Breakdown & Paired 95% Bootstrap CI!
+fn runG2Eval(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ts_str: []const u8,
+    cfg: Phase4Config,
+) !void {
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
+    defer allocator.free(tok_path);
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
+    defer allocator.free(tok_bytes);
+    const tok_sha = phase3_eval.hashBytesHex(tok_bytes);
+
+    const man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/dev_manifest.json", .{cfg.p4_base_dir});
+    defer if (cfg.manifest_path == null) allocator.free(man_path);
+
+    // If confirmation, enforce complete suite (no unreported subset!) and read-only checkpoint identity
+    var ckpt_sha_buf: [64]u8 = @splat('0');
+    var ckpt_sha_opt: ?[]const u8 = null;
+    if (cfg.photon_rfrt_path) |pp| {
+        if (cfg.allow_confirmation) {
+            ckpt_sha_buf = try phase3_eval.hashFileHex(allocator, io, pp);
+            ckpt_sha_opt = &ckpt_sha_buf;
+        }
+    } else if (cfg.native_hint8_rfrt_path) |np| {
+        if (cfg.allow_confirmation) {
+            ckpt_sha_buf = try phase3_eval.hashFileHex(allocator, io, np);
+            ckpt_sha_opt = &ckpt_sha_buf;
+        }
+    }
+
+    var suite = try phase4_corpus.loadFrozenEvalSuite(allocator, io, man_path, cfg.suite_name, &tok_sha, .{
+        .allow_confirmation = cfg.allow_confirmation,
+        .expected_manifest_sha256 = cfg.expected_manifest_sha256,
+        .readonly_checkpoint_sha256 = ckpt_sha_opt,
+    });
+    defer suite.deinit();
+
+    if (suite.partition == .confirmation and ((cfg.eval_windows_limit != 0 and cfg.eval_windows_limit < suite.windows.len) or cfg.per_domain_limit != 0)) {
+        return error.IncompleteConfirmationSubsetForbidden;
+    }
+
+    // Build filtered indices (either full suite, per-domain balanced dev subset, or prefix limit)
+    var sel_indices: std.ArrayList(usize) = .empty;
+    defer sel_indices.deinit(allocator);
+    if (cfg.per_domain_limit > 0) {
+        var dom_taken: [phase4_corpus.DomainKind.ALL.len]usize = @splat(0);
+        for (suite.windows, 0..) |w, wi| {
+            const di = w.domain.idx();
+            if (dom_taken[di] < cfg.per_domain_limit) {
+                try sel_indices.append(allocator, wi);
+                dom_taken[di] += 1;
+            }
+        }
+    } else {
+        const n_lim = if (cfg.eval_windows_limit > 0 and cfg.eval_windows_limit < suite.windows.len)
+            cfg.eval_windows_limit
+        else
+            suite.windows.len;
+        for (0..n_lim) |wi| try sel_indices.append(allocator, wi);
+    }
+    const n_eval = sel_indices.items.len;
+
+    // Build DocumentWindowSet view over the exact verified frozen windows
+    var full_ws = try suite.toDocumentWindowSet(allocator);
+    defer full_ws.deinit();
+    const sel_doc_wins = try allocator.alloc(phase3_eval.DocumentWindow, n_eval);
+    defer allocator.free(sel_doc_wins);
+    const sel_eval_wins = try allocator.alloc(phase4_corpus.LoadedEvalWindow, n_eval);
+    defer allocator.free(sel_eval_wins);
+    for (sel_indices.items, 0..) |src_i, dst_i| {
+        sel_doc_wins[dst_i] = full_ws.windows[src_i];
+        sel_eval_wins[dst_i] = suite.windows[src_i];
+    }
+    const sub_ws = phase3_eval.DocumentWindowSet{
+        .allocator = allocator,
+        .partition = full_ws.partition,
+        .corpus_dir = full_ws.corpus_dir,
+        .windows = sel_doc_wins,
+        .combined_sha256 = full_ws.combined_sha256,
+        .files_scanned = 1,
+    };
+
+    const prompt_len = suite.windows[0].prompt_len;
+    const cont_len = suite.windows[0].cont_len;
+    std.debug.print("  [P4-G2 Frozen Eval] partition={s} suite={s} ({d}/{d} wins, {d} targets) | manifest_sha={s} | tgt_sha={s}\n", .{
+        @tagName(suite.partition), suite.suite_name, n_eval, suite.windows.len, n_eval * cont_len, suite.manifest_sha256[0..16], suite.combined_target_sha256[0..16],
+    });
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var photon_kernels = try PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    const printPerDomain = struct {
+        fn run(wins: []const phase4_corpus.LoadedEvalWindow, per_nll: []const f64, tag: []const u8) void {
+            var sums: [phase4_corpus.DomainKind.ALL.len]f64 = @splat(0.0);
+            var cnts: [phase4_corpus.DomainKind.ALL.len]usize = @splat(0);
+            for (wins, per_nll) |w, nll| {
+                sums[w.domain.idx()] += nll;
+                cnts[w.domain.idx()] += 1;
+            }
+            std.debug.print("    [{s} per-domain PPL]", .{tag});
+            for (phase4_corpus.DomainKind.ALL) |dom| {
+                if (cnts[dom.idx()] > 0) {
+                    const m = sums[dom.idx()] / @as(f64, @floatFromInt(cnts[dom.idx()]));
+                    std.debug.print(" {s}={d:.3}(n={d})", .{ @tagName(dom), @exp(m), cnts[dom.idx()] });
+                }
+            }
+            std.debug.print("\n", .{});
+        }
+    }.run;
+
+    var native_res: ?phase3_eval.MultiWindowEvalResult = null;
+    defer if (native_res) |*nr| nr.deinit();
+
+    if (cfg.native_hint8_rfrt_path) |npath| {
+        native_res = try phase3_eval.evalMultiWindowNativeWithOpts(
+            allocator,
+            io,
+            &device,
+            &photon_kernels,
+            npath,
+            &sub_ws,
+            prompt_len,
+            cont_len,
+            cfg.native_kv_precision,
+            cfg.native_prefill_chunk,
+        );
+        const nr = &native_res.?;
+        std.debug.print("  [Native HINT8 kv={s} chunk={d}] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s | phys={d:.2} GiB drv={d:.2} GiB\n", .{
+            cfg.native_kv_precision.name(), cfg.native_prefill_chunk, nr.ppl, nr.worst_window_ppl, nr.prefill_ms_median, nr.decode_tok_s,
+            @as(f64, @floatFromInt(nr.host_phys_footprint_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(nr.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        });
+        printPerDomain(sel_eval_wins, nr.per_window_nll, "Native");
+
+        var per_w_json: std.ArrayList(u8) = .empty;
+        defer per_w_json.deinit(allocator);
+        try per_w_json.append(allocator, '[');
+        for (nr.per_window_nll, 0..) |wn, wi| {
+            try per_w_json.print(allocator, "{s}{d:.6}", .{ if (wi > 0) "," else "", wn });
+        }
+        try per_w_json.append(allocator, ']');
+
+        const rec = try std.fmt.allocPrint(
+            allocator,
+            "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"native_hint8\",\"kv_prec\":\"{s}\",\"pref_chunk\":{d},\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}}}",
+            .{ cfg.run_id, ts_str, cfg.native_kv_precision.name(), cfg.native_prefill_chunk, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, n_eval, prompt_len, cont_len, nr.total_targets, nr.target_hash, nr.ppl, nr.worst_window_ppl, per_w_json.items, nr.prefill_ms_median, nr.decode_tok_s, nr.ordinary_p50_ms, nr.ordinary_p95_ms, nr.host_phys_footprint_bytes, nr.metal_tracked_bytes, nr.metal_driver_bytes },
+        );
+        defer allocator.free(rec);
+        try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+    }
+
+    if (cfg.photon_rfrt_path) |ppath| {
+        var loaded = try loadPhotonWeights(allocator, io, &device, ppath);
+        defer loaded.weights.deinit();
+
+        var cand = try phase3_eval.evalMultiWindowPhoton(allocator, &device, &photon_kernels, &loaded.weights, &sub_ws, prompt_len, cont_len, .{
+            .mode = .rec_gen,
+            .recall_k = cfg.recall_k,
+            .bg_mode = cfg.bg_mode,
+            .bg_log_w_bias = cfg.bg_log_w_bias,
+            .router_mode = cfg.router_mode,
+            .router_refresh_interval = cfg.router_refresh_interval,
+            .router_inv_temp = cfg.router_inv_temp,
+            .router_min_layer_frac = cfg.router_min_layer_frac,
+            .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+            .max_context_tokens = @max(cfg.max_context_tokens, prompt_len + cont_len + 64),
+            .recall_repr_mode = cfg.recall_repr_mode,
+            .recall_halo_blocks = cfg.recall_halo_blocks,
+            .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+            .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+        }, cfg.model_label);
+        defer cand.deinit();
+
+        var per_w_json: std.ArrayList(u8) = .empty;
+        defer per_w_json.deinit(allocator);
+        try per_w_json.append(allocator, '[');
+        for (cand.per_window_nll, 0..) |wn, wi| {
+            try per_w_json.print(allocator, "{s}{d:.6}", .{ if (wi > 0) "," else "", wn });
+        }
+        try per_w_json.append(allocator, ']');
+
+        const avg_bg_nodes: f64 = if (cand.one_softmax_bg_dispatches > 0)
+            @as(f64, @floatFromInt(cand.one_softmax_bg_chunks_attended)) / @as(f64, @floatFromInt(cand.one_softmax_bg_dispatches))
+        else
+            0.0;
+
+        if (native_res) |*nr| {
+            if (nr.total_targets != cand.total_targets or !std.mem.eql(u8, &nr.target_hash, &cand.target_hash)) {
+                return error.TargetSequenceMismatch;
+            }
+            const ci = try phase3_eval.computePairedBootstrapCi(allocator, nr.per_window_nll, cand.per_window_nll, 2000, cfg.seed);
+            std.debug.print("  [PHOTON {s} repr={s} bg={s}(avg_nodes={d:.1})] PPL={d:.4} (delta={d:.2}% 95%CI [{d:.2}%, {d:.2}%]) | prefill={d:.1}ms | dec={d:.2} tok/s (p50={d:.1}ms p95={d:.1}ms) | ckv={d}/{d} | low_enc={d} | phys={d:.2} GiB drv={d:.2} GiB\n", .{
+                cfg.model_label, @tagName(cfg.recall_repr_mode), @tagName(cfg.bg_mode), avg_bg_nodes, cand.ppl, ci.rel_ppl_delta * 100.0, ci.rel_ppl_delta_ci_lo * 100.0, ci.rel_ppl_delta_ci_hi * 100.0,
+                cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.compressed_kv_hits, cand.compressed_kv_hits + cand.compressed_kv_misses, cand.lower_enc_decode_dispatches,
+                @as(f64, @floatFromInt(cand.host_phys_footprint_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(cand.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            });
+            printPerDomain(sel_eval_wins, cand.per_window_nll, cfg.model_label);
+
+            var rec_buf: std.ArrayList(u8) = .empty;
+            defer rec_buf.deinit(allocator);
+            try rec_buf.print(
+                allocator,
+                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d}",
+                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses },
+            );
+            try rec_buf.print(
+                allocator,
+                ",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"rel_ppl_delta\":{d:.6},\"rel_ppl_ci_lo\":{d:.6},\"rel_ppl_ci_hi\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"bnd_p50_ms\":{d:.3},\"lower_enc_disp\":{d},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}}}",
+                .{ n_eval, prompt_len, cont_len, cand.total_targets, cand.target_hash, cand.ppl, cand.worst_window_ppl, ci.rel_ppl_delta, ci.rel_ppl_delta_ci_lo, ci.rel_ppl_delta_ci_hi, per_w_json.items, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.boundary_p50_ms, cand.lower_enc_decode_dispatches, cand.host_phys_footprint_bytes, cand.metal_tracked_bytes, cand.metal_driver_bytes },
+            );
+            try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec_buf.items);
+        } else {
+            std.debug.print("  [PHOTON {s} repr={s} bg={s}(avg_nodes={d:.1})] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s (p50={d:.1}ms p95={d:.1}ms) | ckv={d}/{d} | low_enc={d} | phys={d:.2} GiB drv={d:.2} GiB\n", .{
+                cfg.model_label, @tagName(cfg.recall_repr_mode), @tagName(cfg.bg_mode), avg_bg_nodes, cand.ppl, cand.worst_window_ppl, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.compressed_kv_hits, cand.compressed_kv_hits + cand.compressed_kv_misses, cand.lower_enc_decode_dispatches,
+                @as(f64, @floatFromInt(cand.host_phys_footprint_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                @as(f64, @floatFromInt(cand.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            });
+            printPerDomain(sel_eval_wins, cand.per_window_nll, cfg.model_label);
+
+            var rec_buf: std.ArrayList(u8) = .empty;
+            defer rec_buf.deinit(allocator);
+            try rec_buf.print(
+                allocator,
+                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d}",
+                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses },
+            );
+            try rec_buf.print(
+                allocator,
+                ",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"bnd_p50_ms\":{d:.3},\"lower_enc_disp\":{d},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}}}",
+                .{ n_eval, prompt_len, cont_len, cand.total_targets, cand.target_hash, cand.ppl, cand.worst_window_ppl, per_w_json.items, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.boundary_p50_ms, cand.lower_enc_decode_dispatches, cand.host_phys_footprint_bytes, cand.metal_tracked_bytes, cand.metal_driver_bytes },
+            );
+            try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec_buf.items);
+        }
+    }
+}
+
+/// Phase IV (P4-G3): Matched A–F Exact Candidate K/V Oracle, Halo Sweep, and Bounded-Memory INT8 KV Evaluation!
+/// Isolates block selection vs historical representation on identical needle trials and fixed Mode-A selection traces.
+fn runG3RecallOracle(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ts_str: []const u8,
+    cfg: Phase4Config,
+) !void {
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
+    defer allocator.free(tok_path);
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
+    defer allocator.free(tok_bytes);
+
+    var bpe = try model.BpeTokenizer.initFromJsonBytes(allocator, tok_bytes);
+    defer bpe.deinit();
+
+    const min_filler_sents: usize = if (cfg.needle_prompt_len >= 12288)
+        640
+    else if (cfg.needle_prompt_len >= 3072)
+        145
+    else
+        32;
+    const needle_seed: u64 = if (cfg.allow_confirmation) cfg.seed +% 0xC0FF_EE00 else cfg.seed;
+    const part_tag: []const u8 = if (cfg.allow_confirmation) "confirmation" else "development";
+
+    const trials = try phase3_eval.buildNeedleTrials(
+        allocator,
+        &bpe,
+        cfg.needle_trials,
+        min_filler_sents,
+        128,
+        16,
+        needle_seed,
+        true,
+    );
+    defer {
+        for (trials) |*t| t.deinit(allocator);
+        allocator.free(trials);
+    }
+
+    std.debug.print("  [P4-G3 Recall Oracle] partition={s} trials={d} target_prompt_len={d} (filler_sents={d}) K={d} bg={s}\n", .{
+        part_tag, trials.len, cfg.needle_prompt_len, min_filler_sents, cfg.recall_k, @tagName(cfg.bg_mode),
+    });
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var photon_kernels = try PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    // Mode F: Native HINT8 reference (when provided)
+    if (cfg.native_hint8_rfrt_path) |npath| {
+        var nat = try phase3_eval.runNeedleSuiteNative(allocator, io, &device, &photon_kernels, npath, &bpe, trials, 24);
+        defer nat.deinit();
+        std.debug.print("  [Mode F: Native HINT8] ans={d}/{d} ({d:.1}%) | pref={d:.1}ms | dec={d:.2} tok/s\n", .{
+            nat.answer_pass, nat.n_trials, nat.answer_acc * 100.0, nat.mean_prefill_ms, nat.mean_decode_tok_s,
+        });
+        const rec = try std.fmt.allocPrint(
+            allocator,
+            "{{\"run_id\":\"{s}\",\"gate\":\"P4-G3\",\"utc\":\"{s}\",\"mode\":\"F_native\",\"model\":\"native_hint8\",\"partition\":\"{s}\",\"prompt_len\":{d},\"n_trials\":{d},\"ans_pass\":{d},\"ans_acc\":{d:.4},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3}}}",
+            .{ cfg.run_id, ts_str, part_tag, cfg.needle_prompt_len, nat.n_trials, nat.answer_pass, nat.answer_acc, nat.mean_prefill_ms, nat.mean_decode_tok_s },
+        );
+        defer allocator.free(rec);
+        try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+    }
+
+    const ppath = cfg.photon_rfrt_path orelse return;
+    var loaded = try loadPhotonWeights(allocator, io, &device, ppath);
+    defer loaded.weights.deinit();
+
+    // Record exact selected blocks per trial from Mode A so Mode C replays the IDENTICAL fixed trace!
+    const mode_a_sel = try allocator.alloc([photon.MAX_SPARSE_RECALL_K]u32, trials.len);
+    defer allocator.free(mode_a_sel);
+    const mode_a_cnt = try allocator.alloc(usize, trials.len);
+    defer allocator.free(mode_a_cnt);
+    for (mode_a_sel) |*arr| arr.* = @splat(0);
+    @memset(mode_a_cnt, 0);
+
+    const ModeSpec = struct {
+        tag: []const u8,
+        router: generation.SparseRouterMode,
+        repr: generation.RecallRepresentationMode,
+        bg: generation.OneSoftmaxBgMode,
+        halo_blks: u32,
+        kv_cap_mib: u32,
+        measure_kv_fid: bool,
+        record_sel_trace: bool,
+        use_mode_a_trace: bool,
+    };
+
+    const specs = [_]ModeSpec{
+        .{ .tag = "A_mean_key_q_stateless_H16", .router = .mean_key_q, .repr = .stateless_halo, .bg = cfg.bg_mode, .halo_blks = 1, .kv_cap_mib = 0, .measure_kv_fid = true, .record_sel_trace = true, .use_mode_a_trace = false },
+        .{ .tag = "B_needle_oracle_stateless_H16", .router = .needle_oracle, .repr = .stateless_halo, .bg = cfg.bg_mode, .halo_blks = 1, .kv_cap_mib = 0, .measure_kv_fid = false, .record_sel_trace = false, .use_mode_a_trace = false },
+        .{ .tag = "C_fixedA_exact_kv_oracle", .router = .fixed_trace, .repr = .exact_kv_oracle, .bg = cfg.bg_mode, .halo_blks = 1, .kv_cap_mib = 0, .measure_kv_fid = false, .record_sel_trace = false, .use_mode_a_trace = true },
+        .{ .tag = "D_needle_oracle_exact_kv_oracle", .router = .needle_oracle, .repr = .exact_kv_oracle, .bg = cfg.bg_mode, .halo_blks = 1, .kv_cap_mib = 0, .measure_kv_fid = false, .record_sel_trace = false, .use_mode_a_trace = false },
+        .{ .tag = "E_dense_exact_kv_oracle", .router = .mean_key_q, .repr = .dense_exact_kv_oracle, .bg = .none, .halo_blks = 1, .kv_cap_mib = 0, .measure_kv_fid = false, .record_sel_trace = false, .use_mode_a_trace = false },
+        .{ .tag = "H_halo_H64_stateless", .router = .mean_key_q, .repr = .stateless_halo, .bg = cfg.bg_mode, .halo_blks = 4, .kv_cap_mib = 0, .measure_kv_fid = true, .record_sel_trace = false, .use_mode_a_trace = false },
+        .{ .tag = "H_halo_H128_stateless", .router = .mean_key_q, .repr = .stateless_halo, .bg = cfg.bg_mode, .halo_blks = 8, .kv_cap_mib = 0, .measure_kv_fid = false, .record_sel_trace = false, .use_mode_a_trace = false },
+        .{ .tag = "S_compressed_kv_i8_256MiB", .router = .mean_key_q, .repr = .compressed_kv_int8, .bg = cfg.bg_mode, .halo_blks = 1, .kv_cap_mib = 256, .measure_kv_fid = true, .record_sel_trace = false, .use_mode_a_trace = false },
+        .{ .tag = "S_compressed_kv_i8_512MiB", .router = .mean_key_q, .repr = .compressed_kv_int8, .bg = cfg.bg_mode, .halo_blks = 1, .kv_cap_mib = 512, .measure_kv_fid = false, .record_sel_trace = false, .use_mode_a_trace = false },
+    };
+
+    var max_p: usize = 0;
+    for (trials) |t| if (t.prompt_tokens.len > max_p) {
+        max_p = t.prompt_tokens.len;
+    };
+    const max_ctx = @max(cfg.max_context_tokens, max_p + 96);
+
+    for (specs) |sp| {
+        if (sp.repr == .dense_exact_kv_oracle and cfg.needle_skip_dense_e) continue;
+        if (cfg.needle_skip_halo_sweep and sp.halo_blks > 1) continue;
+        // On confirmation partition, run only deployable production modes (A baseline + S compressed INT8 KV) — never oracles!
+        if (cfg.allow_confirmation and (sp.repr.isDiagnosticOracle() or sp.router == .needle_oracle or sp.router == .fixed_trace or sp.halo_blks > 1)) continue;
+        // Skip duplicate 512 MiB cap when 256 MiB already fits 100% of context (<= 4K)!
+        if (sp.kv_cap_mib == 512 and cfg.needle_prompt_len <= 4096) continue;
+        // Avoid allocating full 16K exact oracle buffer during fidelity probe if huge; only probe on <= 4K or explicit oracle modes
+        const do_fid = sp.measure_kv_fid and (cfg.needle_prompt_len <= 4096);
+
+        var sess = try metal.MetalSession.init(allocator, &device, &photon_kernels, &loaded.weights, .{
+            .mode = .rec_gen,
+            .max_context_tokens = max_ctx,
+            .sampling = .{ .mode = .greedy },
+            .sparse_recall_top_k_override = cfg.recall_k,
+            .one_softmax_bg_mode = sp.bg,
+            .bg_log_w_bias = cfg.bg_log_w_bias,
+            .sparse_router_mode = sp.router,
+            .router_refresh_interval = cfg.router_refresh_interval,
+            .router_inv_temp = cfg.router_inv_temp,
+            .router_min_layer_frac = cfg.router_min_layer_frac,
+            .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+            .recall_repr_mode = sp.repr,
+            .recall_halo_blocks = sp.halo_blks,
+            .recall_kv_cache_cap_mib = sp.kv_cap_mib,
+            .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+            .capture_exact_kv_diagnostic = do_fid,
+        });
+        defer sess.deinit();
+
+        var pass_cnt: usize = 0;
+        var sum_rec: f64 = 0.0;
+        var hit_cnt: usize = 0;
+        var all_hit_cnt: usize = 0;
+        var sum_pref: f64 = 0.0;
+        var sum_tps: f64 = 0.0;
+        var sum_kcos: f64 = 0.0;
+        var sum_vcos: f64 = 0.0;
+        var sum_kl2: f64 = 0.0;
+        var sum_vl2: f64 = 0.0;
+        var fid_cnt: usize = 0;
+        var total_low: u64 = 0;
+        var total_hits: u64 = 0;
+        var total_misses: u64 = 0;
+
+        for (trials, 0..) |*tr, ti| {
+            const trial_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(trial_pool);
+
+            if (sp.router == .needle_oracle) {
+                sess.config.oracle_target_blocks = tr.target_blocks[0..tr.num_target_blocks];
+            } else {
+                sess.config.oracle_target_blocks = &.{};
+            }
+            if (sp.use_mode_a_trace) {
+                sess.config.fixed_recall_blocks = mode_a_sel[ti][0..mode_a_cnt[ti]];
+            } else {
+                sess.config.fixed_recall_blocks = &.{};
+            }
+
+            var ts0: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+            const t_p0 = @as(i128, ts0.sec) * std.time.ns_per_s + @as(i128, ts0.nsec);
+            try sess.prefill(tr.prompt_tokens);
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+            const t_p1 = @as(i128, ts0.sec) * std.time.ns_per_s + @as(i128, ts0.nsec);
+            sum_pref += @as(f64, @floatFromInt(t_p1 -| t_p0)) / 1_000_000.0;
+            _ = sess.releaseLowerEncoders();
+
+            const sel_blks = sess.activeRecallBlocks();
+            if (sp.record_sel_trace) {
+                const n_copy = @min(sel_blks.len, photon.MAX_SPARSE_RECALL_K);
+                @memcpy(mode_a_sel[ti][0..n_copy], sel_blks[0..n_copy]);
+                mode_a_cnt[ti] = n_copy;
+            }
+            if (do_fid and ti < 4 and sel_blks.len > 0) {
+                const fid = try sess.measureRecallKvFidelityVsExactOracle(allocator);
+                if (fid.n_layers_measured > 0) {
+                    sum_kcos += fid.mean_k_cos;
+                    sum_vcos += fid.mean_v_cos;
+                    sum_kl2 += fid.mean_k_rel_l2;
+                    sum_vl2 += fid.mean_v_rel_l2;
+                    fid_cnt += 1;
+                }
+            }
+
+            var hits: usize = 0;
+            if (sp.repr == .dense_exact_kv_oracle) {
+                hits = tr.num_target_blocks;
+            } else {
+                for (tr.target_blocks[0..tr.num_target_blocks]) |tb| {
+                    for (sel_blks) |sb| {
+                        if (sb == tb) {
+                            hits += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            const rec_ratio = if (tr.num_target_blocks > 0) @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(tr.num_target_blocks)) else 0.0;
+            sum_rec += rec_ratio;
+            if (hits > 0) hit_cnt += 1;
+            if (hits == tr.num_target_blocks and tr.num_target_blocks > 0) all_hit_cnt += 1;
+
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+            const t_d0 = @as(i128, ts0.sec) * std.time.ns_per_s + @as(i128, ts0.nsec);
+            var gen = try sess.generate(allocator, .{ .max_new_tokens = 24 });
+            defer gen.deinit();
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
+            const t_d1 = @as(i128, ts0.sec) * std.time.ns_per_s + @as(i128, ts0.nsec);
+            const d_ms = @as(f64, @floatFromInt(t_d1 -| t_d0)) / 1_000_000.0;
+            if (d_ms > 0.0) sum_tps += (@as(f64, @floatFromInt(gen.tokens.len)) * 1000.0) / d_ms;
+
+            const text = try bpe.decode(allocator, gen.tokens);
+            defer allocator.free(text);
+            if (phase3_eval.checkNeedleAnswer(text, tr)) pass_cnt += 1;
+
+            total_low += sess.gpu_stats.lower_encoder_decode_dispatches;
+            total_hits += sess.gpu_stats.compressed_kv_hits;
+            total_misses += sess.gpu_stats.compressed_kv_misses;
+        }
+
+        const nf: f64 = @floatFromInt(@max(trials.len, 1));
+        const mrep = sess.memoryReport();
+        const kcos = if (fid_cnt > 0) sum_kcos / @as(f64, @floatFromInt(fid_cnt)) else -1.0;
+        const vcos = if (fid_cnt > 0) sum_vcos / @as(f64, @floatFromInt(fid_cnt)) else -1.0;
+        const kl2 = if (fid_cnt > 0) sum_kl2 / @as(f64, @floatFromInt(fid_cnt)) else -1.0;
+        const vl2 = if (fid_cnt > 0) sum_vl2 / @as(f64, @floatFromInt(fid_cnt)) else -1.0;
+
+        std.debug.print("  [{s: <32}] ans={d: >2}/{d} ({d: >5.1}%) | RecBlk={d: >5.1}% AllReq={d: >5.1}% | Kcos={d:.4} Vcos={d:.4} | dec={d: >5.2} tok/s | ckv={d}/{d} ({d:.1} MiB) | low={d}\n", .{
+            sp.tag, pass_cnt, trials.len, (@as(f64, @floatFromInt(pass_cnt)) / nf) * 100.0,
+            (sum_rec / nf) * 100.0, (@as(f64, @floatFromInt(all_hit_cnt)) / nf) * 100.0,
+            kcos, vcos, sum_tps / nf, total_hits, total_hits + total_misses,
+            @as(f64, @floatFromInt(mrep.compressed_kv_allocated_bytes)) / (1024.0 * 1024.0), total_low,
+        });
+
+        const rec = try std.fmt.allocPrint(
+            allocator,
+            "{{\"run_id\":\"{s}\",\"gate\":\"P4-G3\",\"utc\":\"{s}\",\"mode\":\"{s}\",\"model\":\"{s}\",\"partition\":\"{s}\",\"prompt_len\":{d},\"k\":{d},\"bg\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"n_trials\":{d},\"ans_pass\":{d},\"ans_acc\":{d:.4},\"rec_blk\":{d:.4},\"hit_any\":{d:.4},\"all_req\":{d:.4},\"k_cos\":{d:.5},\"v_cos\":{d:.5},\"k_rel_l2\":{d:.5},\"v_rel_l2\":{d:.5},\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bytes\":{d},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"lower_enc_disp\":{d},\"phys_bytes\":{d}}}",
+            .{
+                cfg.run_id, ts_str, sp.tag, cfg.model_label, part_tag, cfg.needle_prompt_len, cfg.recall_k, @tagName(sp.bg), sp.halo_blks, sp.kv_cap_mib,
+                trials.len, pass_cnt, @as(f64, @floatFromInt(pass_cnt)) / nf, sum_rec / nf, @as(f64, @floatFromInt(hit_cnt)) / nf, @as(f64, @floatFromInt(all_hit_cnt)) / nf,
+                kcos, vcos, kl2, vl2, total_hits, total_misses, mrep.compressed_kv_allocated_bytes, sum_pref / nf, sum_tps / nf, total_low, Device.hostPhysFootprintBytes(),
+            },
+        );
+        defer allocator.free(rec);
+        try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+    }
+}
+
+/// P4-G5: Nested-horizon closed-loop RecGen vs HierGen stability across multiple independent frozen windows!
+/// Evaluates nested prefixes H=64, 256, 512, 1024 (from the EXACT SAME continuation trajectory per window!)
+/// so horizon changes never confound with window selection!
+fn runG5NestedRecGen(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ts_str: []const u8,
+    cfg: Phase4Config,
+) !void {
+    const ppath = cfg.photon_rfrt_path orelse return error.InvalidArguments;
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
+    defer allocator.free(tok_path);
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
+    defer allocator.free(tok_bytes);
+    const tok_sha = phase3_eval.hashBytesHex(tok_bytes);
+
+    const man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/dev_manifest.json", .{cfg.p4_base_dir});
+    defer if (cfg.manifest_path == null) allocator.free(man_path);
+
+    var suite = try phase4_corpus.loadFrozenEvalSuite(allocator, io, man_path, cfg.suite_name, &tok_sha, .{
+        .allow_confirmation = cfg.allow_confirmation,
+        .expected_manifest_sha256 = cfg.expected_manifest_sha256,
+    });
+    defer suite.deinit();
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var photon_kernels = try PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var loaded = try loadPhotonWeights(allocator, io, &device, ppath);
+    defer loaded.weights.deinit();
+
+    const n_wins = if (cfg.eval_windows_limit > 0 and cfg.eval_windows_limit < suite.windows.len)
+        cfg.eval_windows_limit
+    else
+        @min(suite.windows.len, 4);
+
+    const max_h = suite.windows[0].cont_len;
+    const p_len = suite.windows[0].prompt_len;
+    const max_ctx = @max(cfg.max_context_tokens, p_len + max_h + 64);
+
+    const horizons_all = [_]usize{ 64, 256, 512, 1024, 2048, 4096 };
+    var hier_nll_sum: [horizons_all.len]f64 = @splat(0.0);
+    var rec_nll_sum: [horizons_all.len]f64 = @splat(0.0);
+    var kl_sum: [horizons_all.len]f64 = @splat(0.0);
+    var max_kl_h: [horizons_all.len]f64 = @splat(0.0);
+    var top1_hits: [horizons_all.len]usize = @splat(0);
+    var total_toks: [horizons_all.len]usize = @splat(0);
+    var worst_win_rel_delta: [horizons_all.len]f64 = @splat(-1.0);
+    var total_low_enc: u64 = 0;
+
+    var sess_hier = try metal.MetalSession.init(allocator, &device, &photon_kernels, &loaded.weights, .{
+        .mode = .hier_gen,
+        .max_context_tokens = max_ctx,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = cfg.recall_k,
+        .one_softmax_bg_mode = cfg.bg_mode,
+        .bg_log_w_bias = cfg.bg_log_w_bias,
+        .sparse_router_mode = cfg.router_mode,
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp = cfg.router_inv_temp,
+        .router_min_layer_frac = cfg.router_min_layer_frac,
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .recall_repr_mode = cfg.recall_repr_mode,
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+    });
+    defer sess_hier.deinit();
+
+    var sess_rec = try metal.MetalSession.init(allocator, &device, &photon_kernels, &loaded.weights, .{
+        .mode = .rec_gen,
+        .max_context_tokens = max_ctx,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = cfg.recall_k,
+        .one_softmax_bg_mode = cfg.bg_mode,
+        .bg_log_w_bias = cfg.bg_log_w_bias,
+        .sparse_router_mode = cfg.router_mode,
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp = cfg.router_inv_temp,
+        .router_min_layer_frac = cfg.router_min_layer_frac,
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .recall_repr_mode = cfg.recall_repr_mode,
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+    });
+    defer sess_rec.deinit();
+
+    const stepKlAndNll = struct {
+        fn f(p_lg: []const f32, q_lg: []const f32, target: u32) struct { p_nll: f64, q_nll: f64, kl: f64, top1_eq: bool } {
+            var mp: f64 = -std.math.inf(f64);
+            var mq: f64 = -std.math.inf(f64);
+            var ap: usize = 0;
+            var aq: usize = 0;
+            for (p_lg, q_lg, 0..) |pv, qv, i| {
+                if (@as(f64, pv) > mp) {
+                    mp = pv;
+                    ap = i;
+                }
+                if (@as(f64, qv) > mq) {
+                    mq = qv;
+                    aq = i;
+                }
+            }
+            var sep: f64 = 0.0;
+            var seq: f64 = 0.0;
+            for (p_lg) |pv| sep += @exp(@as(f64, pv) - mp);
+            for (q_lg) |qv| seq += @exp(@as(f64, qv) - mq);
+            const lsep = mp + @log(sep);
+            const lseq = mq + @log(seq);
+            var kl: f64 = 0.0;
+            for (p_lg, q_lg) |pv, qv| {
+                const lp = @as(f64, pv) - lsep;
+                const lq = @as(f64, qv) - lseq;
+                const pr = @exp(lp);
+                kl += pr * (lp - lq);
+            }
+            return .{
+                .p_nll = -(@as(f64, p_lg[@intCast(target)]) - lsep),
+                .q_nll = -(@as(f64, q_lg[@intCast(target)]) - lseq),
+                .kl = @max(0.0, kl),
+                .top1_eq = (ap == aq),
+            };
+        }
+    }.f;
+
+    for (suite.windows[0..n_wins]) |w| {
+        const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(win_pool);
+
+        const prompt = w.tokens[0..w.prompt_len];
+        const cont = w.tokens[w.prompt_len .. w.prompt_len + w.cont_len];
+        try sess_hier.prefill(prompt);
+        try sess_rec.prefill(prompt);
+        _ = sess_rec.releaseLowerEncoders();
+
+        var w_hnll: f64 = 0.0;
+        var w_rnll: f64 = 0.0;
+        var w_kl: f64 = 0.0;
+        var w_max_kl: f64 = 0.0;
+        var w_top1: usize = 0;
+
+        for (0..cont.len) |step| {
+            const hl = try sess_hier.nextLogits();
+            const rl = try sess_rec.nextLogits();
+            const m = stepKlAndNll(hl, rl, cont[step]);
+            if (!std.math.isFinite(m.p_nll) or !std.math.isFinite(m.q_nll)) return error.NonFiniteLogits;
+            w_hnll += m.p_nll;
+            w_rnll += m.q_nll;
+            w_kl += m.kl;
+            if (m.kl > w_max_kl) w_max_kl = m.kl;
+            if (m.top1_eq) w_top1 += 1;
+
+            const h_cur = step + 1;
+            for (horizons_all, 0..) |h_val, hi| {
+                if (h_cur == h_val) {
+                    hier_nll_sum[hi] += w_hnll;
+                    rec_nll_sum[hi] += w_rnll;
+                    kl_sum[hi] += w_kl;
+                    if (w_max_kl > max_kl_h[hi]) max_kl_h[hi] = w_max_kl;
+                    top1_hits[hi] += w_top1;
+                    total_toks[hi] += h_cur;
+                    const w_rel = @exp((w_rnll - w_hnll) / @as(f64, @floatFromInt(h_cur))) - 1.0;
+                    if (w_rel > worst_win_rel_delta[hi]) worst_win_rel_delta[hi] = w_rel;
+                }
+            }
+            if (step + 1 < cont.len) {
+                _ = try sess_hier.stepForcedToken(cont[step]);
+                _ = try sess_rec.stepForcedToken(cont[step]);
+            }
+        }
+        total_low_enc += sess_rec.gpu_stats.lower_encoder_decode_dispatches;
+    }
+
+    for (horizons_all, 0..) |h_val, hi| {
+        if (total_toks[hi] == 0) continue;
+        const nf: f64 = @floatFromInt(total_toks[hi]);
+        const hppl = @exp(hier_nll_sum[hi] / nf);
+        const rppl = @exp(rec_nll_sum[hi] / nf);
+        const rel = (rppl / hppl) - 1.0;
+        const mkl = kl_sum[hi] / nf;
+        const t1 = @as(f64, @floatFromInt(top1_hits[hi])) / nf;
+        const pass = (total_low_enc == 0) and (rel <= 0.01);
+        std.debug.print("  [P4-G5 Nested H={d: >4} ({d}w, p={d})] HierPPL={d:.4} RecPPL={d:.4} (delta={d:.3}%, worst_w={d:.3}%) | KL={d:.5} max={d:.4} | top1={d:.2}% | low_enc={d} | {s}\n", .{
+            h_val, n_wins, p_len, hppl, rppl, rel * 100.0, worst_win_rel_delta[hi] * 100.0, mkl, max_kl_h[hi], t1 * 100.0, total_low_enc, if (pass) "PASS" else "FAIL",
+        });
+        const rec = try std.fmt.allocPrint(
+            allocator,
+            "{{\"run_id\":\"{s}\",\"gate\":\"P4-G5\",\"utc\":\"{s}\",\"model\":\"{s}\",\"suite\":\"{s}\",\"n_windows\":{d},\"prompt_len\":{d},\"horizon\":{d},\"k\":{d},\"router\":\"{s}\",\"bg\":\"{s}\",\"hier_ppl\":{d:.6},\"rec_ppl\":{d:.6},\"rel_delta\":{d:.6},\"worst_win_rel_delta\":{d:.6},\"mean_kl\":{d:.6},\"max_kl\":{d:.6},\"top1\":{d:.4},\"lower_enc_disp\":{d},\"status\":\"{s}\"}}",
+            .{ cfg.run_id, ts_str, cfg.model_label, suite.suite_name, n_wins, p_len, h_val, cfg.recall_k, @tagName(cfg.router_mode), @tagName(cfg.bg_mode), hppl, rppl, rel, worst_win_rel_delta[hi], mkl, max_kl_h[hi], t1, total_low_enc, if (pass) "PASS" else "FAIL" },
+        );
+        defer allocator.free(rec);
+        try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+    }
+}
+
+/// P4-G6: Run the 42-task native capability suite (math, IFEval, code, factual) on Native HINT8 and/or Phase IV PHOTON checkpoints.
+fn runG6Capabilities(
+    allocator: std.mem.Allocator,
+    io: Io,
+    ts_str: []const u8,
+    cfg: Phase4Config,
+) !void {
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
+    defer allocator.free(tok_path);
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
+    defer allocator.free(tok_bytes);
+    var bpe = try model.BpeTokenizer.initFromJsonBytes(allocator, tok_bytes);
+    defer bpe.deinit();
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var photon_kernels = try PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    if (cfg.native_hint8_rfrt_path) |npath| {
+        const cap = try phase3_eval.runCapabilitySuiteNative(allocator, io, &device, &photon_kernels, npath, &bpe);
+        std.debug.print("  [P4-G6 Cap Native HINT8] total={d}/{d} | math={d}/{d} ifeval={d}/{d} code={d}/{d} factual={d}/{d}\n", .{
+            cap.totalPass(), cap.totalTasks(), cap.math_pass, cap.math_total, cap.ifeval_pass, cap.ifeval_total, cap.code_pass, cap.code_total, cap.factual_pass, cap.factual_total,
+        });
+        const rec = try std.fmt.allocPrint(
+            allocator,
+            "{{\"run_id\":\"{s}\",\"gate\":\"P4-G6\",\"kind\":\"capability\",\"utc\":\"{s}\",\"model\":\"native_hint8\",\"total_pass\":{d},\"total_tasks\":{d},\"math\":{d},\"ifeval\":{d},\"code\":{d},\"factual\":{d}}}",
+            .{ cfg.run_id, ts_str, cap.totalPass(), cap.totalTasks(), cap.math_pass, cap.ifeval_pass, cap.code_pass, cap.factual_pass },
+        );
+        defer allocator.free(rec);
+        try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+    }
+
+    if (cfg.photon_rfrt_path) |ppath| {
+        var loaded = try loadPhotonWeights(allocator, io, &device, ppath);
+        defer loaded.weights.deinit();
+        const cap = try phase3_eval.runCapabilitySuitePhoton(allocator, &device, &photon_kernels, &loaded.weights, &bpe, .{
+            .mode = .rec_gen,
+            .recall_k = cfg.recall_k,
+            .bg_mode = cfg.bg_mode,
+            .bg_log_w_bias = cfg.bg_log_w_bias,
+            .router_mode = cfg.router_mode,
+            .router_refresh_interval = cfg.router_refresh_interval,
+            .router_inv_temp = cfg.router_inv_temp,
+            .router_min_layer_frac = cfg.router_min_layer_frac,
+            .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+            .max_context_tokens = @max(cfg.max_context_tokens, 2048),
+            .recall_repr_mode = cfg.recall_repr_mode,
+            .recall_halo_blocks = cfg.recall_halo_blocks,
+            .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+            .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+        }, cfg.model_label);
+        std.debug.print("  [P4-G6 Cap PHOTON {s}] total={d}/{d} | math={d}/{d} ifeval={d}/{d} code={d}/{d} factual={d}/{d} | low_enc={d}\n", .{
+            cfg.model_label, cap.totalPass(), cap.totalTasks(), cap.math_pass, cap.math_total, cap.ifeval_pass, cap.ifeval_total, cap.code_pass, cap.code_total, cap.factual_pass, cap.factual_total, cap.total_lower_enc_dispatches,
+        });
+        const rec = try std.fmt.allocPrint(
+            allocator,
+            "{{\"run_id\":\"{s}\",\"gate\":\"P4-G6\",\"kind\":\"capability\",\"utc\":\"{s}\",\"model\":\"{s}\",\"manifest_sha\":\"{s}\",\"repr\":\"{s}\",\"bg\":\"{s}\",\"k\":{d},\"total_pass\":{d},\"total_tasks\":{d},\"math\":{d},\"ifeval\":{d},\"code\":{d},\"factual\":{d},\"lower_enc_disp\":{d}}}",
+            .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(cfg.recall_repr_mode), @tagName(cfg.bg_mode), cfg.recall_k, cap.totalPass(), cap.totalTasks(), cap.math_pass, cap.ifeval_pass, cap.code_pass, cap.factual_pass, cap.total_lower_enc_dispatches },
+        );
+        defer allocator.free(rec);
+        try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec);
+    }
+}

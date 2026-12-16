@@ -2360,6 +2360,8 @@ pub const StreamingQwen38LayerGpu = struct {
         seq_len: usize,
         capture_ffn: bool,
     ) (core.MetalError || std.mem.Allocator.Error)!Qwen38LayerBatchOut {
+        const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
         const cfg = &self.cfg;
         const d = cfg.d_model;
         const ff = cfg.d_ff;
