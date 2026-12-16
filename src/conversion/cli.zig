@@ -221,17 +221,31 @@ const CliOptions = struct {
     phase5_prior_p4_docs_path: ?[]const u8 = null,
     phase5_include_assistant_eos: bool = false,
     phase5_chat_max_window_tokens: usize = 1024,
+    // P5-G3.3 (g3_needles) & P5-G6 (g6_recgen) options
+    phase5_promotion_lock_path: ?[]const u8 = null,
+    phase5_needle_trials: usize = conversion.phase5_retrieval.DEFAULT_DEV_TRIALS,
+    phase5_needle_prompt_len: usize = 2048,
+    phase5_needle_max_new: usize = 24,
+    phase5_needle_repr_ablation: conversion.phase5_retrieval.ReprAblationSuite = .single_op,
+    phase5_needle_controlled_trace: bool = true,
+    phase5_recgen_horizons_csv: []const u8 = "64,256,512,1024,2048",
+    phase5_free_greedy_max_new: usize = 256,
+    phase5_free_greedy_windows: usize = 4,
 };
 
 const CliPhase5Mode = enum {
     g1_oracle,
     build_chat_sanity,
     chat_sanity_eval,
+    g3_needles,
+    g6_recgen,
 
     fn parse(s: []const u8) ?CliPhase5Mode {
         if (conversion.phase5_oracle.Phase5Mode.parse(s) != null) return .g1_oracle;
         if (std.mem.eql(u8, s, "build_chat_sanity")) return .build_chat_sanity;
         if (std.mem.eql(u8, s, "chat_sanity_eval")) return .chat_sanity_eval;
+        if (std.mem.eql(u8, s, "g3_needles")) return .g3_needles;
+        if (std.mem.eql(u8, s, "g6_recgen")) return .g6_recgen;
         return null;
     }
 };
@@ -909,6 +923,40 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase5_chat_max_window_tokens = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-promotion-lock")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_promotion_lock_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-needle-trials")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_needle_trials = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-needle-prompt-len")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_needle_prompt_len = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-needle-max-new")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_needle_max_new = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-repr-ablation")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_needle_repr_ablation = conversion.phase5_retrieval.ReprAblationSuite.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-no-controlled-trace")) {
+            opts.phase5_needle_controlled_trace = false;
+        } else if (std.mem.eql(u8, arg, "--p5-recgen-horizons")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_recgen_horizons_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--p5-free-greedy-max-new")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_free_greedy_max_new = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-free-greedy-windows")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase5_free_greedy_windows = try std.fmt.parseInt(usize, args[i], 10);
         } else {
             return error.InvalidArguments;
         }
@@ -1479,6 +1527,14 @@ pub fn main(init: std.process.Init) !void {
             \\  --threads <K>                  CPU worker threads (default: auto up to 16)
             \\  --seed <S>                     Deterministic RNG seed (default: 42)
             \\  --prompt <text>                Primary evaluation prompt (default: "The history of science is")
+            \\  --phase5-mode <g1_oracle|build_chat_sanity|chat_sanity_eval|g3_needles|g6_recgen>  Phase V evaluation harness modes
+            \\  --p5-promotion-lock <path>     Sealed phase5_promotion_lock.json required for confirmation runs
+            \\  --p5-needle-trials <N>         P5-G3.3 needle trials per context (20-40 dev; >=100 confirmation)
+            \\  --p5-needle-prompt-len <T>     P5-G3.3 target needle prompt length in tokens (default: 2048)
+            \\  --p5-repr-ablation <single_op|all_controlled|exact_kv|int8_cached|summary_only>  P5-G3.3 controlled representation ablation
+            \\  --p5-recgen-horizons <csv>     P5-G6 nested horizons CSV (default: 64,256,512,1024,2048)
+            \\  --p5-free-greedy-max-new <N>   P5-G6 closed-loop free-greedy max new tokens (default: 256)
+            \\  --p5-free-greedy-windows <N>   P5-G6 number of free-greedy windows (default: 4)
             \\
         );
         try out.flush();
@@ -1643,6 +1699,89 @@ pub fn main(init: std.process.Init) !void {
                     .recall_repr_mode = opts.phase4_recall_repr,
                     .recall_halo_blocks = opts.phase4_halo_blocks,
                     .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+                    .bootstrap_replicates = if (opts.phase5_bootstrap_resamples_explicit)
+                        opts.phase5_bootstrap_resamples
+                    else
+                        conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
+                    .seed = opts.seed,
+                    .load_drafter = false,
+                }, out);
+            },
+            // --- P5-G3.3 (g3_needles) & P5-G6 (g6_recgen) dispatch block ---
+            .g3_needles => {
+                try conversion.phase5_retrieval.runG3NeedlesCli(gpa, io, .{
+                    .hf_dir = opts.hf_dir,
+                    .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+                    .photon_rfrt_path = opts.phase2_rfrt_path,
+                    .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_retrieval.DEFAULT_PHASE5_LEDGER_PATH,
+                    .run_id = opts.phase2_run_id,
+                    .model_label = opts.phase3_model_label,
+                    .partition = if (opts.phase3_allow_confirmation) .confirmation else .development,
+                    .promotion_lock_path = opts.phase5_promotion_lock_path,
+                    .haystack_manifest_path = opts.phase4_manifest_path,
+                    .haystack_suite_name = opts.phase4_suite_name,
+                    .n_trials = opts.phase5_needle_trials,
+                    .target_prompt_tokens = opts.phase5_needle_prompt_len,
+                    .max_new_tokens = opts.phase5_needle_max_new,
+                    .max_context_tokens = opts.phase2_max_context,
+                    .swa_window = opts.swa_window,
+                    .block_size = 16,
+                    .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+                    .bg_mode = opts.phase2_one_softmax_bg,
+                    .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+                    .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                    .router_mode = opts.phase3_router_mode,
+                    .router_refresh_interval = opts.phase3_router_refresh,
+                    .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+                    .use_fused_hint8_decode = opts.phase3_fused_hint8,
+                    .recall_repr_mode = opts.phase4_recall_repr,
+                    .recall_halo_blocks = opts.phase4_halo_blocks,
+                    .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+                    .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+                    .native_prefill_chunk = opts.phase4_native_prefill_chunk,
+                    .repr_ablation = opts.phase5_needle_repr_ablation,
+                    .controlled_route_trace = opts.phase5_needle_controlled_trace,
+                    .bootstrap_replicates = if (opts.phase5_bootstrap_resamples_explicit)
+                        opts.phase5_bootstrap_resamples
+                    else
+                        conversion.phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
+                    .seed = opts.seed,
+                    .load_drafter = false,
+                }, out);
+            },
+            .g6_recgen => {
+                try conversion.phase5_recgen.runG6RecGenCli(gpa, io, .{
+                    .hf_dir = opts.hf_dir,
+                    .manifest_path = opts.phase4_manifest_path,
+                    .p4_base_dir = opts.phase4_base_dir,
+                    .suite_name = opts.phase4_suite_name,
+                    .partition = if (opts.phase3_allow_confirmation) .confirmation else .development,
+                    .promotion_lock_path = opts.phase5_promotion_lock_path,
+                    .photon_rfrt_path = opts.phase2_rfrt_path,
+                    .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
+                    .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_recgen.DEFAULT_PHASE5_LEDGER_PATH,
+                    .run_id = opts.phase2_run_id,
+                    .model_label = opts.phase3_model_label,
+                    .horizons_csv = opts.phase5_recgen_horizons_csv,
+                    .free_greedy_max_new = opts.phase5_free_greedy_max_new,
+                    .free_greedy_windows = opts.phase5_free_greedy_windows,
+                    .eval_windows_limit = opts.phase4_eval_limit,
+                    .max_context_tokens = opts.phase2_max_context,
+                    .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
+                    .bg_mode = opts.phase2_one_softmax_bg,
+                    .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+                    .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                    .router_mode = opts.phase3_router_mode,
+                    .router_refresh_interval = opts.phase3_router_refresh,
+                    .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+                    .use_fused_hint8_decode = opts.phase3_fused_hint8,
+                    .recall_repr_mode = opts.phase4_recall_repr,
+                    .recall_halo_blocks = opts.phase4_halo_blocks,
+                    .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+                    .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+                    .native_prefill_chunk = opts.phase4_native_prefill_chunk,
                     .bootstrap_replicates = if (opts.phase5_bootstrap_resamples_explicit)
                         opts.phase5_bootstrap_resamples
                     else

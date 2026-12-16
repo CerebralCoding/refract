@@ -21,6 +21,8 @@ pub const phase5_corpus = @import("phase5_corpus.zig");
 pub const phase5_oracle = @import("phase5_oracle.zig");
 pub const phase5_stats = @import("phase5_stats.zig");
 pub const phase5_chat_eval = @import("phase5_chat_eval.zig");
+pub const phase5_retrieval = @import("phase5_retrieval.zig");
+pub const phase5_recgen = @import("phase5_recgen.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;

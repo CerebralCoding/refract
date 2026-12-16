@@ -1,0 +1,1882 @@
+const std = @import("std");
+const Io = std.Io;
+const model = @import("../model/mod.zig");
+const metal = @import("../metal/mod.zig");
+const generation = @import("../generation/mod.zig");
+const qwen38 = @import("../qwen38/mod.zig");
+const serve = @import("../serve/mod.zig");
+const phase2_eval = @import("phase2_eval.zig");
+const phase3_eval = @import("phase3_eval.zig");
+const phase4_corpus = @import("phase4_corpus.zig");
+const phase5_corpus = @import("phase5_corpus.zig");
+const phase5_lock = @import("phase5_lock.zig");
+const phase5_stats = @import("phase5_stats.zig");
+
+const Device = metal.Device;
+const PhotonKernelLib = metal.PhotonKernelLib;
+const Int8KernelLib = metal.int8_kernels.Int8KernelLib;
+const MetalPhotonWeights = metal.MetalPhotonWeights;
+const MetalSession = metal.MetalSession;
+
+pub const DEFAULT_PHASE5_LEDGER_PATH: []const u8 = "docs/experiments/wsp/phase5_ledger.jsonl";
+pub const DEFAULT_NESTED_HORIZONS = [_]usize{ 64, 256, 512, 1024, 2048 };
+pub const DEFAULT_RECGEN_SEED: u64 = 2026_1216_0600;
+
+pub const RecGenError = error{
+    Phase4LedgerProtected,
+    DrafterMustBeDisabled,
+    ConfirmationRequiresPromotionLock,
+    SilentTruncationForbidden,
+    NonFiniteLogits,
+    VocabSizeMismatch,
+    EmptyLogits,
+    InvalidTargetToken,
+    LowerEncoderDispatchedInRecGen,
+    EmptyWindowSet,
+    EmptyHorizons,
+    HorizonsNotStrictlyIncreasing,
+    HorizonExceedsTrajectory,
+    WindowTrajectoryMismatch,
+    NoModelConfigured,
+    InvalidHorizonCsv,
+};
+
+fn utcNowIso8601(buf: *[32]u8) []const u8 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+    const secs: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const epoch = std.time.epoch.EpochSeconds{ .secs = secs };
+    const day = epoch.getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = epoch.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch "1970-01-01T00:00:00Z";
+}
+
+fn nowNs() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+}
+
+fn elapsedMs(t0: i128) f64 {
+    return @as(f64, @floatFromInt(nowNs() -| t0)) / 1_000_000.0;
+}
+
+pub fn validatePhase5LedgerPath(path: []const u8) RecGenError!void {
+    if (std.mem.endsWith(u8, path, "phase4_ledger.jsonl") or
+        std.mem.endsWith(u8, path, "phase3_ledger.jsonl") or
+        std.mem.endsWith(u8, path, "phase2_ledger.jsonl"))
+    {
+        return error.Phase4LedgerProtected;
+    }
+}
+
+// ============================================================================
+// 1. Prompt Buckets, No-Silent-Truncation Guard & Nested Horizon Parsing (§8)
+// ============================================================================
+
+pub const PromptBucket = enum {
+    p64,
+    p1k,
+    p3k_4k,
+    p15k_16k,
+    p31k_32k,
+    p128k,
+    custom,
+
+    pub fn classify(prompt_len: usize) PromptBucket {
+        if (prompt_len <= 128) return .p64;
+        if (prompt_len <= 1536) return .p1k;
+        if (prompt_len <= 4608) return .p3k_4k;
+        if (prompt_len <= 18432) return .p15k_16k;
+        if (prompt_len <= 36864) return .p31k_32k;
+        if (prompt_len >= 120000) return .p128k;
+        return .custom;
+    }
+
+    pub fn name(self: PromptBucket) []const u8 {
+        return switch (self) {
+            .p64 => "64",
+            .p1k => "1K",
+            .p3k_4k => "3K_4K",
+            .p15k_16k => "15K_16K",
+            .p31k_32k => "31K_32K",
+            .p128k => "128K",
+            .custom => "custom",
+        };
+    }
+};
+
+/// Rejects silent truncation unconditionally if `prompt_len + max_horizon` exceeds
+/// either the window's available tokens or the configured `max_context_tokens`.
+pub fn validateNoSilentTruncation(
+    prompt_len: usize,
+    max_horizon: usize,
+    available_window_len: usize,
+    max_context_tokens: usize,
+) RecGenError!void {
+    if (prompt_len == 0 or max_horizon == 0) return error.SilentTruncationForbidden;
+    const needed = std.math.add(usize, prompt_len, max_horizon) catch return error.SilentTruncationForbidden;
+    if (needed > available_window_len) return error.SilentTruncationForbidden;
+    if (needed > max_context_tokens) return error.SilentTruncationForbidden;
+}
+
+/// Parses a comma-separated list of nested horizons (e.g. `"64,256,512,1024,2048"`),
+/// requiring positive strictly-increasing integers.
+pub fn parseNestedHorizonsCsv(allocator: std.mem.Allocator, csv: []const u8) ![]usize {
+    var list: std.ArrayList(usize) = .empty;
+    errdefer list.deinit(allocator);
+
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) continue;
+        const h = std.fmt.parseInt(usize, s, 10) catch return error.InvalidHorizonCsv;
+        if (h == 0) return error.InvalidHorizonCsv;
+        if (list.items.len > 0 and h <= list.items[list.items.len - 1]) {
+            return error.HorizonsNotStrictlyIncreasing;
+        }
+        try list.append(allocator, h);
+    }
+    if (list.items.len == 0) return error.EmptyHorizons;
+    return list.toOwnedSlice(allocator);
+}
+
+// ============================================================================
+// 2. Exact Numerically Stable Log-Softmax, NLL & D_KL(p_Hier || q_Rec)
+// ============================================================================
+
+pub const StepDistributionMetrics = struct {
+    hier_nll: f64,
+    rec_nll: f64,
+    kl_hier_rec: f64,
+    max_abs_logit_diff: f64,
+    hier_top1: u32,
+    rec_top1: u32,
+    top1_agree: bool,
+};
+
+pub const PairKlMetrics = struct {
+    kl_hier_rec: f64,
+    max_abs_logit_diff: f64,
+    hier_top1: u32,
+    rec_top1: u32,
+    top1_agree: bool,
+};
+
+/// Exact FP64 log-sum-exp stabilized `D_KL(p_Hier || q_Rec)` without a ground-truth target token.
+/// Rejects ANY NaN or Inf in either logit vector (`error.NonFiniteLogits`), returns exact `0.0`
+/// on identical logits, and stays finite and non-negative even on extreme logits (`[-1e4, +1e4]`).
+pub fn computeExactStableKlOnly(
+    p_hier_logits: []const f32,
+    q_rec_logits: []const f32,
+) RecGenError!PairKlMetrics {
+    if (p_hier_logits.len == 0) return error.EmptyLogits;
+    if (p_hier_logits.len != q_rec_logits.len) return error.VocabSizeMismatch;
+
+    var mp: f64 = -std.math.inf(f64);
+    var mq: f64 = -std.math.inf(f64);
+    var ap: usize = 0;
+    var aq: usize = 0;
+    var max_diff: f64 = 0.0;
+
+    for (p_hier_logits, q_rec_logits, 0..) |pv_f32, qv_f32, i| {
+        if (!std.math.isFinite(pv_f32) or !std.math.isFinite(qv_f32)) {
+            return error.NonFiniteLogits;
+        }
+        const pv: f64 = pv_f32;
+        const qv: f64 = qv_f32;
+        if (pv > mp) {
+            mp = pv;
+            ap = i;
+        }
+        if (qv > mq) {
+            mq = qv;
+            aq = i;
+        }
+        const ad = @abs(pv - qv);
+        if (ad > max_diff) max_diff = ad;
+    }
+
+    var sep: f64 = 0.0;
+    var seq: f64 = 0.0;
+    for (p_hier_logits) |pv| sep += @exp(@as(f64, pv) - mp);
+    for (q_rec_logits) |qv| seq += @exp(@as(f64, qv) - mq);
+    if (!std.math.isFinite(sep) or !std.math.isFinite(seq) or sep <= 0.0 or seq <= 0.0) {
+        return error.NonFiniteLogits;
+    }
+
+    const lsep = mp + @log(sep);
+    const lseq = mq + @log(seq);
+
+    var kl: f64 = 0.0;
+    for (p_hier_logits, q_rec_logits) |pv, qv| {
+        const lp = @as(f64, pv) - lsep;
+        const lq = @as(f64, qv) - lseq;
+        const pr = @exp(lp);
+        if (pr > 0.0) {
+            kl += pr * (lp - lq);
+        }
+    }
+    if (!std.math.isFinite(kl)) return error.NonFiniteLogits;
+
+    return .{
+        .kl_hier_rec = if (kl < 0.0) 0.0 else kl,
+        .max_abs_logit_diff = max_diff,
+        .hier_top1 = @intCast(ap),
+        .rec_top1 = @intCast(aq),
+        .top1_agree = (ap == aq),
+    };
+}
+
+/// Exact FP64 log-sum-exp stabilized NLLs, `D_KL(p_Hier || q_Rec)`, max abs logit diff,
+/// and top-1 agreement for a single teacher-forced step. Fails closed on ANY NaN/Inf.
+pub fn computeExactStableKlAndNll(
+    p_hier_logits: []const f32,
+    q_rec_logits: []const f32,
+    target_token: u32,
+) RecGenError!StepDistributionMetrics {
+    if (p_hier_logits.len == 0) return error.EmptyLogits;
+    if (p_hier_logits.len != q_rec_logits.len) return error.VocabSizeMismatch;
+    if (target_token >= p_hier_logits.len) return error.InvalidTargetToken;
+
+    var mp: f64 = -std.math.inf(f64);
+    var mq: f64 = -std.math.inf(f64);
+    var ap: usize = 0;
+    var aq: usize = 0;
+    var max_diff: f64 = 0.0;
+
+    for (p_hier_logits, q_rec_logits, 0..) |pv_f32, qv_f32, i| {
+        if (!std.math.isFinite(pv_f32) or !std.math.isFinite(qv_f32)) {
+            return error.NonFiniteLogits;
+        }
+        const pv: f64 = pv_f32;
+        const qv: f64 = qv_f32;
+        if (pv > mp) {
+            mp = pv;
+            ap = i;
+        }
+        if (qv > mq) {
+            mq = qv;
+            aq = i;
+        }
+        const ad = @abs(pv - qv);
+        if (ad > max_diff) max_diff = ad;
+    }
+
+    var sep: f64 = 0.0;
+    var seq: f64 = 0.0;
+    for (p_hier_logits) |pv| sep += @exp(@as(f64, pv) - mp);
+    for (q_rec_logits) |qv| seq += @exp(@as(f64, qv) - mq);
+    if (!std.math.isFinite(sep) or !std.math.isFinite(seq) or sep <= 0.0 or seq <= 0.0) {
+        return error.NonFiniteLogits;
+    }
+
+    const lsep = mp + @log(sep);
+    const lseq = mq + @log(seq);
+
+    var kl: f64 = 0.0;
+    for (p_hier_logits, q_rec_logits) |pv, qv| {
+        const lp = @as(f64, pv) - lsep;
+        const lq = @as(f64, qv) - lseq;
+        const pr = @exp(lp);
+        if (pr > 0.0) {
+            kl += pr * (lp - lq);
+        }
+    }
+    const hier_nll = -(@as(f64, p_hier_logits[@intCast(target_token)]) - lsep);
+    const rec_nll = -(@as(f64, q_rec_logits[@intCast(target_token)]) - lseq);
+    if (!std.math.isFinite(kl) or !std.math.isFinite(hier_nll) or !std.math.isFinite(rec_nll)) {
+        return error.NonFiniteLogits;
+    }
+
+    return .{
+        .hier_nll = hier_nll,
+        .rec_nll = rec_nll,
+        .kl_hier_rec = if (kl < 0.0) 0.0 else kl,
+        .max_abs_logit_diff = max_diff,
+        .hier_top1 = @intCast(ap),
+        .rec_top1 = @intCast(aq),
+        .top1_agree = (ap == aq),
+    };
+}
+
+fn nllFromLogitsChecked(logits: []const f32, target: u32) RecGenError!f64 {
+    if (logits.len == 0) return error.EmptyLogits;
+    if (target >= logits.len) return error.InvalidTargetToken;
+    var m: f64 = -std.math.inf(f64);
+    for (logits) |lv| {
+        if (!std.math.isFinite(lv)) return error.NonFiniteLogits;
+        if (@as(f64, lv) > m) m = lv;
+    }
+    var se: f64 = 0.0;
+    for (logits) |lv| se += @exp(@as(f64, lv) - m);
+    const nll = -(@as(f64, logits[@intCast(target)]) - (m + @log(se)));
+    if (!std.math.isFinite(nll)) return error.NonFiniteLogits;
+    return nll;
+}
+
+fn greedyArgmaxChecked(logits: []const f32) RecGenError!u32 {
+    if (logits.len == 0) return error.EmptyLogits;
+    var best_i: usize = 0;
+    var best_v: f32 = -std.math.inf(f32);
+    for (logits, 0..) |v, i| {
+        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    return @intCast(best_i);
+}
+
+// ============================================================================
+// 3. Teacher-Forced Nested-Horizon RecGen vs HierGen Evaluator (§8 & §9.3)
+// ============================================================================
+
+pub const WindowNestedTrajectory = struct {
+    window_id: []const u8,
+    /// Independent cluster ID (document/repo/conversation) for `phase5_stats` bootstrap.
+    group_id: []const u8,
+    domain: phase4_corpus.DomainKind = .fineweb_edu,
+    prompt_len: usize,
+    /// Full continuation targets `[0..cont_len)`; all nested horizons share exact prefixes of this slice!
+    target_tokens: []const u32,
+    hier_step_nlls: []const f64,
+    rec_step_nlls: []const f64,
+    native_step_nlls: ?[]const f64 = null,
+    step_kls: []const f64,
+    step_top1_agree: []const bool,
+    /// Step-0 (first target immediately after prefill) diagnostics.
+    first_target_kl: f64,
+    first_target_max_abs_logit_diff: f64,
+    first_target_top1_agree: bool,
+    first_target_hier_nll: f64,
+    first_target_rec_nll: f64,
+    /// MUST be strictly 0 for RecGen!
+    lower_enc_decode_dispatches: u64 = 0,
+    non_finite_count: usize = 0,
+};
+
+pub const NestedRecGenThresholds = struct {
+    /// Aggregate relative PPL guard (`<= +1.0%` point AND upper 95% CI `<= +1.0%`).
+    max_agg_rel_ppl_pct: f64 = 1.0,
+    /// Worst single-window relative PPL guard (`<= +3.0%`).
+    max_worst_window_rel_ppl_pct: f64 = 3.0,
+    /// Exact mean `D_KL(p_Hier || q_Rec)` guard (`<= 0.01`).
+    max_mean_kl: f64 = 0.01,
+    /// Minimum top-1 agreement (`>= 0.98`, i.e., 98%).
+    min_top1_agreement: f64 = 0.98,
+    /// When true, `lower_enc_decode_dispatches > 0` returns `error.LowerEncoderDispatchedInRecGen` immediately.
+    /// When false, records `lower_enc_passed = false` and fails the intersection-union gate.
+    fail_closed_on_lower_enc_disp: bool = true,
+    fail_on_underpowered: bool = false,
+};
+
+pub const NestedHorizonReport = struct {
+    horizon: usize,
+    n_windows: usize,
+    total_tokens: usize,
+    prefix_target_sha256: [64]u8,
+    /// Paired `RecGen - HierGen` NLL/RelPPL & cluster-bootstrap 95% CI (`native_nll := hier_nll`, `candidate_nll := rec_nll`).
+    paired_rec_vs_hier: phase5_stats.PairedNllGateReport,
+    /// Optional paired `RecGen - Native` and `HierGen - Native` reports.
+    paired_rec_vs_native: ?phase5_stats.PairedNllGateReport,
+    paired_hier_vs_native: ?phase5_stats.PairedNllGateReport,
+    mean_kl: f64,
+    p95_kl: f64,
+    max_kl: f64,
+    top1_agreement: f64,
+    hier_nll_p50: f64,
+    hier_nll_p95: f64,
+    hier_nll_p99: f64,
+    hier_nll_max: f64,
+    rec_nll_p50: f64,
+    rec_nll_p95: f64,
+    rec_nll_p99: f64,
+    rec_nll_max: f64,
+    delta_nll_p95: f64,
+    delta_nll_p99: f64,
+    delta_nll_max: f64,
+    worst_window_rel_ppl_pct: f64,
+    passes_point_1pct: bool,
+    passes_ci95_hi_1pct: bool,
+    passes_worst_window_3pct: bool,
+    passes_mean_kl: bool,
+    passes_top1: bool,
+    horizon_passed: bool,
+};
+
+pub const NestedRecGenReport = struct {
+    allocator: std.mem.Allocator,
+    prompt_len: usize,
+    prompt_bucket: PromptBucket,
+    n_windows: usize,
+    horizons: []NestedHorizonReport,
+    /// Prefix-sharing invariant verified: every `H_k` is strictly a prefix of `H_{k+1}` on every window.
+    nested_prefix_verified: bool,
+    first_target_mean_kl: f64,
+    first_target_max_kl: f64,
+    first_target_max_abs_logit_diff: f64,
+    first_target_top1_agreement: f64,
+    total_lower_enc_decode_dispatches: u64,
+    total_non_finite_count: usize,
+    lower_enc_passed: bool,
+    non_finite_passed: bool,
+    all_horizons_passed: bool,
+    first_failed_horizon: ?usize,
+    gate: phase5_stats.IntersectionUnionGateResult,
+
+    pub fn deinit(self: *NestedRecGenReport) void {
+        self.allocator.free(self.horizons);
+        self.horizons = &.{};
+    }
+};
+
+/// Evaluates nested horizons `H_0 < H_1 < ... < H_{m-1}` strictly over the SAME recorded
+/// continuation history per window, computing per-horizon paired NLL delta, RelPPL%,
+/// group-cluster-bootstrap 95% CIs via `phase5_stats`, worst-window RelPPL (`<= +3%`),
+/// exact `D_KL` (mean/p95/max; guard `<= 0.01`), top-1 agreement (`>= 98%`), token NLL tails,
+/// first-target post-prefill diagnostics, and an intersection-union gate across ALL horizons
+/// so NO intermediate horizon failure (e.g. H256/H512) can ever be masked by H1024!
+pub fn evaluateNestedRecGenTrajectories(
+    allocator: std.mem.Allocator,
+    trajectories: []const WindowNestedTrajectory,
+    horizons: []const usize,
+    max_context_tokens: usize,
+    thresholds: NestedRecGenThresholds,
+    boot_cfg: phase5_stats.BootstrapConfig,
+) !NestedRecGenReport {
+    if (trajectories.len == 0) return error.EmptyWindowSet;
+    if (horizons.len == 0) return error.EmptyHorizons;
+
+    for (horizons, 0..) |h, hi| {
+        if (h == 0) return error.EmptyHorizons;
+        if (hi > 0 and h <= horizons[hi - 1]) return error.HorizonsNotStrictlyIncreasing;
+    }
+    const max_h = horizons[horizons.len - 1];
+    const prompt_len = trajectories[0].prompt_len;
+
+    var total_low_enc: u64 = 0;
+    var total_non_finite: usize = 0;
+    var has_all_native = true;
+
+    var ft_kl_sum: f64 = 0.0;
+    var ft_kl_max: f64 = 0.0;
+    var ft_ldiff_max: f64 = 0.0;
+    var ft_top1_hits: usize = 0;
+
+    for (trajectories) |tr| {
+        if (tr.prompt_len != prompt_len) return error.WindowTrajectoryMismatch;
+        const cont_len = tr.target_tokens.len;
+        if (tr.hier_step_nlls.len != cont_len or
+            tr.rec_step_nlls.len != cont_len or
+            tr.step_kls.len != cont_len or
+            tr.step_top1_agree.len != cont_len)
+        {
+            return error.WindowTrajectoryMismatch;
+        }
+        if (tr.native_step_nlls) |ns| {
+            if (ns.len != cont_len) return error.WindowTrajectoryMismatch;
+        } else {
+            has_all_native = false;
+        }
+        try validateNoSilentTruncation(tr.prompt_len, max_h, tr.prompt_len + cont_len, max_context_tokens);
+
+        total_low_enc += tr.lower_enc_decode_dispatches;
+        total_non_finite += tr.non_finite_count;
+
+        if (!std.math.isFinite(tr.first_target_kl) or
+            !std.math.isFinite(tr.first_target_max_abs_logit_diff) or
+            !std.math.isFinite(tr.first_target_hier_nll) or
+            !std.math.isFinite(tr.first_target_rec_nll))
+        {
+            return error.NonFiniteLogits;
+        }
+        ft_kl_sum += tr.first_target_kl;
+        if (tr.first_target_kl > ft_kl_max) ft_kl_max = tr.first_target_kl;
+        if (tr.first_target_max_abs_logit_diff > ft_ldiff_max) ft_ldiff_max = tr.first_target_max_abs_logit_diff;
+        if (tr.first_target_top1_agree) ft_top1_hits += 1;
+    }
+
+    if (thresholds.fail_closed_on_lower_enc_disp and total_low_enc > 0) {
+        return error.LowerEncoderDispatchedInRecGen;
+    }
+    if (total_non_finite > 0) return error.NonFiniteLogits;
+
+    const h_reports = try allocator.alloc(NestedHorizonReport, horizons.len);
+    errdefer allocator.free(h_reports);
+
+    // Every horizon gets 5 required gate components + 2 global components (lower_enc_disp, non_finite).
+    var gate_comps: std.ArrayList(phase5_stats.GateComponent) = .empty;
+    defer gate_comps.deinit(allocator);
+
+    const obs_buf = try allocator.alloc(phase5_stats.PairedWindowObservation, trajectories.len);
+    defer allocator.free(obs_buf);
+    const nat_rec_obs = try allocator.alloc(phase5_stats.PairedWindowObservation, trajectories.len);
+    defer allocator.free(nat_rec_obs);
+    const nat_hier_obs = try allocator.alloc(phase5_stats.PairedWindowObservation, trajectories.len);
+    defer allocator.free(nat_hier_obs);
+
+    var all_horizons_ok = true;
+    var first_failed_h: ?usize = null;
+
+    for (horizons, 0..) |h_val, hi| {
+        const total_toks = trajectories.len * h_val;
+        const all_kls = try allocator.alloc(f64, total_toks);
+        defer allocator.free(all_kls);
+        const all_hnlls = try allocator.alloc(f64, total_toks);
+        defer allocator.free(all_hnlls);
+        const all_rnlls = try allocator.alloc(f64, total_toks);
+        defer allocator.free(all_rnlls);
+        const all_dnlls = try allocator.alloc(f64, total_toks);
+        defer allocator.free(all_dnlls);
+
+        var kl_sum: f64 = 0.0;
+        var max_kl: f64 = 0.0;
+        var top1_cnt: usize = 0;
+        var flat_i: usize = 0;
+        var pfx_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+        for (trajectories, 0..) |tr, wi| {
+            // Strictly slice prefix [0..h_val) of the SAME recorded trajectory!
+            const t_pfx = tr.target_tokens[0..h_val];
+            const t_sha = phase2_eval.hashTokenSliceHex(t_pfx);
+            pfx_hasher.update(&t_sha);
+
+            var w_hsum: f64 = 0.0;
+            var w_rsum: f64 = 0.0;
+            var w_nsum: f64 = 0.0;
+            for (0..h_val) |s| {
+                const hn = tr.hier_step_nlls[s];
+                const rn = tr.rec_step_nlls[s];
+                const kv = tr.step_kls[s];
+                if (!std.math.isFinite(hn) or !std.math.isFinite(rn) or !std.math.isFinite(kv)) {
+                    return error.NonFiniteLogits;
+                }
+                w_hsum += hn;
+                w_rsum += rn;
+                if (has_all_native) {
+                    const nn = tr.native_step_nlls.?[s];
+                    if (!std.math.isFinite(nn)) return error.NonFiniteLogits;
+                    w_nsum += nn;
+                }
+                kl_sum += kv;
+                if (kv > max_kl) max_kl = kv;
+                if (tr.step_top1_agree[s]) top1_cnt += 1;
+
+                all_kls[flat_i] = kv;
+                all_hnlls[flat_i] = hn;
+                all_rnlls[flat_i] = rn;
+                all_dnlls[flat_i] = rn - hn;
+                flat_i += 1;
+            }
+
+            const hf: f64 = @floatFromInt(h_val);
+            obs_buf[wi] = .{
+                .window_id = tr.window_id,
+                .group_id = tr.group_id,
+                .domain = tr.domain,
+                .native_nll = w_hsum / hf,
+                .candidate_nll = w_rsum / hf,
+                .target_tokens = h_val,
+            };
+            if (has_all_native) {
+                nat_rec_obs[wi] = .{
+                    .window_id = tr.window_id,
+                    .group_id = tr.group_id,
+                    .domain = tr.domain,
+                    .native_nll = w_nsum / hf,
+                    .candidate_nll = w_rsum / hf,
+                    .target_tokens = h_val,
+                };
+                nat_hier_obs[wi] = .{
+                    .window_id = tr.window_id,
+                    .group_id = tr.group_id,
+                    .domain = tr.domain,
+                    .native_nll = w_nsum / hf,
+                    .candidate_nll = w_hsum / hf,
+                    .target_tokens = h_val,
+                };
+            }
+        }
+
+        const paired_rh = try phase5_stats.evaluatePairedNll(allocator, obs_buf, boot_cfg);
+        const paired_rn: ?phase5_stats.PairedNllGateReport = if (has_all_native)
+            try phase5_stats.evaluatePairedNll(allocator, nat_rec_obs, boot_cfg)
+        else
+            null;
+        const paired_hn: ?phase5_stats.PairedNllGateReport = if (has_all_native)
+            try phase5_stats.evaluatePairedNll(allocator, nat_hier_obs, boot_cfg)
+        else
+            null;
+
+        std.mem.sort(f64, all_kls, {}, std.sort.asc(f64));
+        std.mem.sort(f64, all_hnlls, {}, std.sort.asc(f64));
+        std.mem.sort(f64, all_rnlls, {}, std.sort.asc(f64));
+        std.mem.sort(f64, all_dnlls, {}, std.sort.asc(f64));
+
+        const tf: f64 = @floatFromInt(total_toks);
+        const mean_kl = kl_sum / tf;
+        const top1_agree = @as(f64, @floatFromInt(top1_cnt)) / tf;
+        const worst_rel = paired_rh.worst_window_delta_rel_ppl_pct;
+
+        const pass_pt = paired_rh.micro.rel_ppl_pct <= thresholds.max_agg_rel_ppl_pct;
+        const pass_ci = paired_rh.micro.ci95_hi_rel_ppl_pct <= thresholds.max_agg_rel_ppl_pct;
+        const pass_ww = worst_rel <= thresholds.max_worst_window_rel_ppl_pct;
+        const pass_kl = mean_kl <= thresholds.max_mean_kl;
+        const pass_t1 = top1_agree >= thresholds.min_top1_agreement;
+        const h_ok = pass_pt and pass_ci and pass_ww and pass_kl and pass_t1;
+
+        if (!h_ok) {
+            all_horizons_ok = false;
+            if (first_failed_h == null) first_failed_h = h_val;
+        }
+
+        var pfx_dig: [32]u8 = undefined;
+        pfx_hasher.final(&pfx_dig);
+
+        h_reports[hi] = .{
+            .horizon = h_val,
+            .n_windows = trajectories.len,
+            .total_tokens = total_toks,
+            .prefix_target_sha256 = phase4_corpus.digestToHex(pfx_dig),
+            .paired_rec_vs_hier = paired_rh,
+            .paired_rec_vs_native = paired_rn,
+            .paired_hier_vs_native = paired_hn,
+            .mean_kl = mean_kl,
+            .p95_kl = phase5_stats.quantileSorted(all_kls, 0.95),
+            .max_kl = max_kl,
+            .top1_agreement = top1_agree,
+            .hier_nll_p50 = phase5_stats.quantileSorted(all_hnlls, 0.50),
+            .hier_nll_p95 = phase5_stats.quantileSorted(all_hnlls, 0.95),
+            .hier_nll_p99 = phase5_stats.quantileSorted(all_hnlls, 0.99),
+            .hier_nll_max = all_hnlls[all_hnlls.len - 1],
+            .rec_nll_p50 = phase5_stats.quantileSorted(all_rnlls, 0.50),
+            .rec_nll_p95 = phase5_stats.quantileSorted(all_rnlls, 0.95),
+            .rec_nll_p99 = phase5_stats.quantileSorted(all_rnlls, 0.99),
+            .rec_nll_max = all_rnlls[all_rnlls.len - 1],
+            .delta_nll_p95 = phase5_stats.quantileSorted(all_dnlls, 0.95),
+            .delta_nll_p99 = phase5_stats.quantileSorted(all_dnlls, 0.99),
+            .delta_nll_max = all_dnlls[all_dnlls.len - 1],
+            .worst_window_rel_ppl_pct = worst_rel,
+            .passes_point_1pct = pass_pt,
+            .passes_ci95_hi_1pct = pass_ci,
+            .passes_worst_window_3pct = pass_ww,
+            .passes_mean_kl = pass_kl,
+            .passes_top1 = pass_t1,
+            .horizon_passed = h_ok,
+        };
+
+        // Add per-horizon components directly into the intersection-union gate so NO
+        // intermediate horizon failure can EVER be hidden by a later horizon!
+        try gate_comps.append(allocator, .{
+            .name = "horizon_rel_ppl_point_and_ci",
+            .kind = .nll_non_inferiority,
+            .passed = pass_pt and pass_ci,
+            .observed_value = paired_rh.micro.rel_ppl_pct,
+            .threshold_value = thresholds.max_agg_rel_ppl_pct,
+            .ci_bound = paired_rh.micro.ci95_hi_rel_ppl_pct,
+            .underpowered = paired_rh.underpowered_overall,
+            .required = true,
+        });
+        try gate_comps.append(allocator, .{
+            .name = "horizon_worst_window_rel_ppl",
+            .kind = .tail_nll_guard,
+            .passed = pass_ww,
+            .observed_value = worst_rel,
+            .threshold_value = thresholds.max_worst_window_rel_ppl_pct,
+            .ci_bound = worst_rel,
+            .underpowered = false,
+            .required = true,
+        });
+        try gate_comps.append(allocator, .{
+            .name = "horizon_mean_kl",
+            .kind = .custom,
+            .passed = pass_kl,
+            .observed_value = mean_kl,
+            .threshold_value = thresholds.max_mean_kl,
+            .ci_bound = mean_kl,
+            .underpowered = false,
+            .required = true,
+        });
+        try gate_comps.append(allocator, .{
+            .name = "horizon_top1_agreement",
+            .kind = .custom,
+            .passed = pass_t1,
+            .observed_value = top1_agree,
+            .threshold_value = thresholds.min_top1_agreement,
+            .ci_bound = top1_agree,
+            .underpowered = false,
+            .required = true,
+        });
+    }
+
+    const low_enc_ok = (total_low_enc == 0);
+    const non_fin_ok = (total_non_finite == 0);
+    try gate_comps.append(allocator, .{
+        .name = "recgen_zero_lower_enc_disp",
+        .kind = .custom,
+        .passed = low_enc_ok,
+        .observed_value = @floatFromInt(total_low_enc),
+        .threshold_value = 0.0,
+        .ci_bound = 0.0,
+        .underpowered = false,
+        .required = true,
+    });
+    try gate_comps.append(allocator, .{
+        .name = "recgen_zero_non_finite",
+        .kind = .custom,
+        .passed = non_fin_ok,
+        .observed_value = @floatFromInt(total_non_finite),
+        .threshold_value = 0.0,
+        .ci_bound = 0.0,
+        .underpowered = false,
+        .required = true,
+    });
+
+    const gate_res = try phase5_stats.evaluateIntersectionUnionGate(gate_comps.items, .{
+        .fail_on_underpowered = thresholds.fail_on_underpowered,
+    });
+
+    const nwf: f64 = @floatFromInt(trajectories.len);
+    return .{
+        .allocator = allocator,
+        .prompt_len = prompt_len,
+        .prompt_bucket = PromptBucket.classify(prompt_len),
+        .n_windows = trajectories.len,
+        .horizons = h_reports,
+        .nested_prefix_verified = true,
+        .first_target_mean_kl = ft_kl_sum / nwf,
+        .first_target_max_kl = ft_kl_max,
+        .first_target_max_abs_logit_diff = ft_ldiff_max,
+        .first_target_top1_agreement = @as(f64, @floatFromInt(ft_top1_hits)) / nwf,
+        .total_lower_enc_decode_dispatches = total_low_enc,
+        .total_non_finite_count = total_non_finite,
+        .lower_enc_passed = low_enc_ok,
+        .non_finite_passed = non_fin_ok,
+        .all_horizons_passed = all_horizons_ok,
+        .first_failed_horizon = first_failed_h,
+        .gate = gate_res,
+    };
+}
+
+// ============================================================================
+// 4. Closed-Loop Free-Running Greedy Stability & Repetition Detector (§8)
+// ============================================================================
+
+pub const RepetitionConfig = struct {
+    min_ngram: usize = 1,
+    max_ngram: usize = 16,
+    /// Consecutive repeats of a single token (1-gram) that trigger stall detection.
+    min_single_token_repeats: usize = 8,
+    /// Consecutive repeats of an n-gram (`n >= 2`) that trigger loop detection.
+    min_ngram_repeats: usize = 3,
+};
+
+pub const RepetitionReport = struct {
+    detected: bool = false,
+    ngram_len: usize = 0,
+    repeat_count: usize = 0,
+    loop_start_step: ?usize = null,
+};
+
+/// Deterministic n-gram repetition/stall detector for closed-loop free-running greedy outputs.
+/// Flags consecutive cyclic loops of length `n in [min_ngram .. max_ngram]` repeating at least
+/// `min_single_token_repeats` (for `n == 1`) or `min_ngram_repeats` (for `n >= 2`) times.
+pub fn detectRepetitionLoop(tokens: []const u32, cfg: RepetitionConfig) RepetitionReport {
+    if (tokens.len < 2 or cfg.min_ngram == 0 or cfg.max_ngram < cfg.min_ngram) return .{};
+
+    const max_n = @min(cfg.max_ngram, tokens.len / 2);
+    var n: usize = cfg.min_ngram;
+    while (n <= max_n) : (n += 1) {
+        const req_reps: usize = if (n == 1) cfg.min_single_token_repeats else cfg.min_ngram_repeats;
+        if (req_reps < 2 or tokens.len < n * req_reps) continue;
+
+        var start: usize = 0;
+        while (start + n * req_reps <= tokens.len) : (start += 1) {
+            const pat = tokens[start .. start + n];
+            var reps: usize = 1;
+            var pos = start + n;
+            while (pos + n <= tokens.len and std.mem.eql(u32, pat, tokens[pos .. pos + n])) {
+                reps += 1;
+                pos += n;
+            }
+            if (reps >= req_reps) {
+                return .{
+                    .detected = true,
+                    .ngram_len = n,
+                    .repeat_count = reps,
+                    .loop_start_step = start,
+                };
+            }
+        }
+    }
+    return .{};
+}
+
+pub const FreeGreedyStopReason = enum {
+    eos,
+    max_new_tokens,
+    repetition_stall,
+    non_finite,
+
+    pub fn name(self: FreeGreedyStopReason) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const FreeGreedyRunTrace = struct {
+    tokens: []const u32,
+    stop_reason: FreeGreedyStopReason,
+    first_token_latency_ms: f64,
+    total_decode_ms: f64,
+    step_latencies_ms: []const f64,
+    lower_enc_decode_dispatches: u64 = 0,
+};
+
+pub const FreeGreedyPairReport = struct {
+    window_id: []const u8,
+    prompt_len: usize,
+    exact_matched_prefix_len: usize,
+    /// `null` if HierGen and RecGen emitted identical token sequences; else first step index where they differ.
+    first_divergence_step: ?usize,
+    hier_emitted_tokens: usize,
+    rec_emitted_tokens: usize,
+    native_emitted_tokens: usize = 0,
+    native_direct_tok_s: f64 = 0.0,
+    native_first_token_ms: f64 = 0.0,
+    native_matched_prefix_vs_rec: usize = 0,
+    hier_stop_reason: FreeGreedyStopReason,
+    rec_stop_reason: FreeGreedyStopReason,
+    hier_repetition: RepetitionReport,
+    rec_repetition: RepetitionReport,
+    /// Direct tokens/sec computed from ACTUAL emitted tokens (NEVER teacher-forced!).
+    hier_direct_tok_s: f64,
+    rec_direct_tok_s: f64,
+    hier_first_token_ms: f64,
+    rec_first_token_ms: f64,
+    hier_step_p50_ms: f64,
+    hier_step_p95_ms: f64,
+    rec_step_p50_ms: f64,
+    rec_step_p95_ms: f64,
+    /// Pre-divergence-only KL stats (NEVER includes any step `t > first_divergence_step`!).
+    pre_div_kl_steps: usize,
+    pre_div_mean_kl: f64,
+    pre_div_p95_kl: f64,
+    pre_div_max_kl: f64,
+    rec_lower_enc_decode_dispatches: u64,
+    lower_enc_passed: bool,
+};
+
+fn computePercentiles(allocator: std.mem.Allocator, values: []const f64) !struct { p50: f64, p95: f64 } {
+    if (values.len == 0) return .{ .p50 = 0.0, .p95 = 0.0 };
+    const tmp = try allocator.dupe(f64, values);
+    defer allocator.free(tmp);
+    std.mem.sort(f64, tmp, {}, std.sort.asc(f64));
+    return .{
+        .p50 = phase5_stats.quantileSorted(tmp, 0.50),
+        .p95 = phase5_stats.quantileSorted(tmp, 0.95),
+    };
+}
+
+/// Analyzes a matched closed-loop free-running greedy rollout pair (`.hier_gen` vs `.rec_gen`),
+/// computing exact matched prefix length, first divergence step, repetition/stall flags,
+/// direct emitted-token `tok/s`, p50/p95 decode step latency, and **pre-divergence-only** KL
+/// (strictly ignoring any logits or KL samples for `step > first_divergence_step` where the
+/// two rollouts no longer share a causal prefix!).
+pub fn analyzeFreeGreedyPair(
+    allocator: std.mem.Allocator,
+    window_id: []const u8,
+    prompt_len: usize,
+    hier: FreeGreedyRunTrace,
+    rec: FreeGreedyRunTrace,
+    /// Optional per-step logits for CPU testing or live analysis; only steps `<= first_divergence_step` are ever compared!
+    hier_step_logits_opt: ?[]const []const f32,
+    rec_step_logits_opt: ?[]const []const f32,
+    /// Optional pre-computed pre-divergence KL slice (indexed by step `0..`).
+    precomputed_step_kls_opt: ?[]const f64,
+    rep_cfg: RepetitionConfig,
+    fail_closed_on_lower_enc_disp: bool,
+) !FreeGreedyPairReport {
+    if (fail_closed_on_lower_enc_disp and rec.lower_enc_decode_dispatches > 0) {
+        return error.LowerEncoderDispatchedInRecGen;
+    }
+
+    const min_len = @min(hier.tokens.len, rec.tokens.len);
+    var matched: usize = 0;
+    while (matched < min_len and hier.tokens[matched] == rec.tokens[matched]) : (matched += 1) {}
+
+    const first_div: ?usize = if (matched == hier.tokens.len and matched == rec.tokens.len)
+        null
+    else
+        matched;
+
+    // Shared-history step count:
+    // - For steps `0..matched-1`, both models had identical prefix AND picked the same token.
+    // - At step `d = matched` (if both models emitted a token at step `d`), both models STILL had
+    //   the exact same causal prefix `prompt ++ y[0..d-1]`, so their next-token distributions are
+    //   strictly comparable!
+    // - For ALL steps `t > d`, histories differ -> NEVER compare distributions!
+    const shared_history_steps: usize = if (first_div) |d|
+        (if (d < min_len) d + 1 else d)
+    else
+        matched;
+
+    var kl_buf: std.ArrayList(f64) = .empty;
+    defer kl_buf.deinit(allocator);
+
+    if (hier_step_logits_opt != null and rec_step_logits_opt != null) {
+        const hl = hier_step_logits_opt.?;
+        const rl = rec_step_logits_opt.?;
+        const n_cmp = @min(shared_history_steps, @min(hl.len, rl.len));
+        try kl_buf.ensureTotalCapacity(allocator, n_cmp);
+        for (0..n_cmp) |s| {
+            const km = try computeExactStableKlOnly(hl[s], rl[s]);
+            kl_buf.appendAssumeCapacity(km.kl_hier_rec);
+        }
+    } else if (precomputed_step_kls_opt) |pkls| {
+        const n_cmp = @min(shared_history_steps, pkls.len);
+        try kl_buf.ensureTotalCapacity(allocator, n_cmp);
+        for (0..n_cmp) |s| {
+            if (!std.math.isFinite(pkls[s])) return error.NonFiniteLogits;
+            kl_buf.appendAssumeCapacity(@max(0.0, pkls[s]));
+        }
+    }
+
+    var pre_mean_kl: f64 = 0.0;
+    var pre_p95_kl: f64 = 0.0;
+    var pre_max_kl: f64 = 0.0;
+    if (kl_buf.items.len > 0) {
+        var ks: f64 = 0.0;
+        for (kl_buf.items) |kv| {
+            ks += kv;
+            if (kv > pre_max_kl) pre_max_kl = kv;
+        }
+        pre_mean_kl = ks / @as(f64, @floatFromInt(kl_buf.items.len));
+        std.mem.sort(f64, kl_buf.items, {}, std.sort.asc(f64));
+        pre_p95_kl = phase5_stats.quantileSorted(kl_buf.items, 0.95);
+    }
+
+    const h_lat = try computePercentiles(allocator, hier.step_latencies_ms);
+    const r_lat = try computePercentiles(allocator, rec.step_latencies_ms);
+
+    const h_tps = if (hier.total_decode_ms > 0.0)
+        (@as(f64, @floatFromInt(hier.tokens.len)) * 1000.0) / hier.total_decode_ms
+    else
+        0.0;
+    const r_tps = if (rec.total_decode_ms > 0.0)
+        (@as(f64, @floatFromInt(rec.tokens.len)) * 1000.0) / rec.total_decode_ms
+    else
+        0.0;
+
+    return .{
+        .window_id = window_id,
+        .prompt_len = prompt_len,
+        .exact_matched_prefix_len = matched,
+        .first_divergence_step = first_div,
+        .hier_emitted_tokens = hier.tokens.len,
+        .rec_emitted_tokens = rec.tokens.len,
+        .hier_stop_reason = hier.stop_reason,
+        .rec_stop_reason = rec.stop_reason,
+        .hier_repetition = detectRepetitionLoop(hier.tokens, rep_cfg),
+        .rec_repetition = detectRepetitionLoop(rec.tokens, rep_cfg),
+        .hier_direct_tok_s = h_tps,
+        .rec_direct_tok_s = r_tps,
+        .hier_first_token_ms = hier.first_token_latency_ms,
+        .rec_first_token_ms = rec.first_token_latency_ms,
+        .hier_step_p50_ms = h_lat.p50,
+        .hier_step_p95_ms = h_lat.p95,
+        .rec_step_p50_ms = r_lat.p50,
+        .rec_step_p95_ms = r_lat.p95,
+        .pre_div_kl_steps = kl_buf.items.len,
+        .pre_div_mean_kl = pre_mean_kl,
+        .pre_div_p95_kl = pre_p95_kl,
+        .pre_div_max_kl = pre_max_kl,
+        .rec_lower_enc_decode_dispatches = rec.lower_enc_decode_dispatches,
+        .lower_enc_passed = (rec.lower_enc_decode_dispatches == 0),
+    };
+}
+
+// ============================================================================
+// 5. Atomic Phase V Ledger Formatting (P5-G6)
+// ============================================================================
+
+pub fn formatRecGenLedgerRecord(
+    allocator: std.mem.Allocator,
+    run_id: []const u8,
+    utc: []const u8,
+    model_label: []const u8,
+    partition: phase4_corpus.PartitionKind,
+    suite_name: []const u8,
+    manifest_sha: [64]u8,
+    ckpt_manifest_sha: [64]u8,
+    recall_k: u32,
+    router_mode: generation.SparseRouterMode,
+    bg_mode: generation.OneSoftmaxBgMode,
+    repr_mode: generation.RecallRepresentationMode,
+    lock_sha_opt: ?[64]u8,
+    tf_report: *const NestedRecGenReport,
+    free_pairs: []const FreeGreedyPairReport,
+) ![]u8 {
+    var rec: std.ArrayList(u8) = .empty;
+    errdefer rec.deinit(allocator);
+
+    try rec.appendSlice(allocator, "{\"run_id\":");
+    try serve.template.appendJsonQuotedString(&rec, allocator, run_id);
+    try rec.appendSlice(allocator, ",\"gate\":\"P5-G6\",\"record_kind\":\"nested_recgen_stability\",\"utc\":");
+    try serve.template.appendJsonQuotedString(&rec, allocator, utc);
+    try rec.appendSlice(allocator, ",\"model\":");
+    try serve.template.appendJsonQuotedString(&rec, allocator, model_label);
+    try rec.appendSlice(allocator, ",\"partition\":");
+    try serve.template.appendJsonQuotedString(&rec, allocator, @tagName(partition));
+    try rec.appendSlice(allocator, ",\"suite\":");
+    try serve.template.appendJsonQuotedString(&rec, allocator, suite_name);
+    try rec.print(
+        allocator,
+        ",\"manifest_sha\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"load_drafter\":false,\"prompt_len\":{d},\"prompt_bucket\":\"{s}\",\"n_windows\":{d},\"recall_k\":{d},\"router\":\"{s}\",\"bg\":\"{s}\",\"repr\":\"{s}\"",
+        .{
+            manifest_sha,
+            ckpt_manifest_sha,
+            tf_report.prompt_len,
+            tf_report.prompt_bucket.name(),
+            tf_report.n_windows,
+            recall_k,
+            @tagName(router_mode),
+            @tagName(bg_mode),
+            @tagName(repr_mode),
+        },
+    );
+    if (lock_sha_opt) |lsha| {
+        try rec.print(allocator, ",\"promotion_lock_sha256\":\"{s}\"", .{lsha});
+    }
+
+    try rec.print(
+        allocator,
+        ",\"lower_enc_disp\":{d},\"non_finite_count\":{d},\"nested_prefix_verified\":{},\"first_target\":{{\"mean_kl\":{d:.6},\"max_kl\":{d:.6},\"max_abs_logit_diff\":{d:.6},\"top1_agree\":{d:.4}}},\"horizons\":[",
+        .{
+            tf_report.total_lower_enc_decode_dispatches,
+            tf_report.total_non_finite_count,
+            tf_report.nested_prefix_verified,
+            tf_report.first_target_mean_kl,
+            tf_report.first_target_max_kl,
+            tf_report.first_target_max_abs_logit_diff,
+            tf_report.first_target_top1_agreement,
+        },
+    );
+    for (tf_report.horizons, 0..) |hr, i| {
+        if (i > 0) try rec.append(allocator, ',');
+        const m = hr.paired_rec_vs_hier.micro;
+        try rec.print(
+            allocator,
+            "{{\"h\":{d},\"prefix_target_sha\":\"{s}\",\"hier_nll\":{d:.6},\"rec_nll\":{d:.6},\"d_bar_nats\":{d:.6},\"rel_ppl_pct\":{d:.4},\"ci95_lo_rel_ppl_pct\":{d:.4},\"ci95_hi_rel_ppl_pct\":{d:.4},\"worst_win_rel_ppl_pct\":{d:.4},\"mean_kl\":{d:.6},\"p95_kl\":{d:.6},\"max_kl\":{d:.6},\"top1\":{d:.4},\"rec_nll_p95\":{d:.4},\"rec_nll_p99\":{d:.4},\"rec_nll_max\":{d:.4},\"delta_nll_p95\":{d:.4},\"passed\":{}}}",
+            .{
+                hr.horizon,
+                hr.prefix_target_sha256,
+                m.native_nll,
+                m.candidate_nll,
+                m.d_bar_nats,
+                m.rel_ppl_pct,
+                m.ci95_lo_rel_ppl_pct,
+                m.ci95_hi_rel_ppl_pct,
+                hr.worst_window_rel_ppl_pct,
+                hr.mean_kl,
+                hr.p95_kl,
+                hr.max_kl,
+                hr.top1_agreement,
+                hr.rec_nll_p95,
+                hr.rec_nll_p99,
+                hr.rec_nll_max,
+                hr.delta_nll_p95,
+                hr.horizon_passed,
+            },
+        );
+    }
+    try rec.appendSlice(allocator, "],\"free_greedy\":[");
+    for (free_pairs, 0..) |fp, i| {
+        if (i > 0) try rec.append(allocator, ',');
+        try rec.appendSlice(allocator, "{\"window_id\":");
+        try serve.template.appendJsonQuotedString(&rec, allocator, fp.window_id);
+        try rec.print(
+            allocator,
+            ",\"matched_prefix\":{d},\"first_div_step\":",
+            .{fp.exact_matched_prefix_len},
+        );
+        if (fp.first_divergence_step) |d| {
+            try rec.print(allocator, "{d}", .{d});
+        } else {
+            try rec.appendSlice(allocator, "null");
+        }
+        try rec.print(
+            allocator,
+            ",\"hier_emitted\":{d},\"rec_emitted\":{d},\"hier_stop\":\"{s}\",\"rec_stop\":\"{s}\",\"hier_rep_loop\":{},\"rec_rep_loop\":{},\"hier_tok_s\":{d:.3},\"rec_tok_s\":{d:.3},\"hier_ttft_ms\":{d:.2},\"rec_ttft_ms\":{d:.2},\"rec_p50_ms\":{d:.3},\"rec_p95_ms\":{d:.3},\"pre_div_kl_steps\":{d},\"pre_div_mean_kl\":{d:.6},\"pre_div_max_kl\":{d:.6},\"lower_enc_disp\":{d}}}",
+            .{
+                fp.hier_emitted_tokens,
+                fp.rec_emitted_tokens,
+                fp.hier_stop_reason.name(),
+                fp.rec_stop_reason.name(),
+                fp.hier_repetition.detected,
+                fp.rec_repetition.detected,
+                fp.hier_direct_tok_s,
+                fp.rec_direct_tok_s,
+                fp.hier_first_token_ms,
+                fp.rec_first_token_ms,
+                fp.rec_step_p50_ms,
+                fp.rec_step_p95_ms,
+                fp.pre_div_kl_steps,
+                fp.pre_div_mean_kl,
+                fp.pre_div_max_kl,
+                fp.rec_lower_enc_decode_dispatches,
+            },
+        );
+    }
+    try rec.print(
+        allocator,
+        "],\"gate_passed\":{},\"status\":\"{s}\"}}",
+        .{ tf_report.gate.overall_passed, if (tf_report.gate.overall_passed) "PASS" else "FAIL" },
+    );
+
+    return rec.toOwnedSlice(allocator);
+}
+
+// ============================================================================
+// 6. Metal GPU Runner (`--phase5-mode g6_recgen`)
+// ============================================================================
+
+pub const G6RecGenCliConfig = struct {
+    hf_dir: []const u8 = "zig-out/hf-cache/Qwen3.8-27B",
+    manifest_path: ?[]const u8 = null,
+    p4_base_dir: []const u8 = "zig-out/hf-cache/refract-phase4",
+    suite_name: []const u8 = "1k",
+    partition: phase4_corpus.PartitionKind = .development,
+    promotion_lock_path: ?[]const u8 = null,
+    photon_rfrt_path: ?[]const u8 = null,
+    native_hint8_rfrt_path: ?[]const u8 = null,
+    ledger_out_path: []const u8 = DEFAULT_PHASE5_LEDGER_PATH,
+    run_id: []const u8 = "p5_g6_recgen",
+    model_label: []const u8 = "p5_photon",
+    horizons_csv: []const u8 = "64,256,512,1024,2048",
+    free_greedy_max_new: usize = 256,
+    free_greedy_windows: usize = 4,
+    eval_windows_limit: usize = 0,
+    max_context_tokens: usize = 4096,
+    recall_k: u32 = 16,
+    bg_mode: generation.OneSoftmaxBgMode = .hier_adaptive,
+    bg_log_w_bias: f32 = 0.0,
+    bg_adaptive_top_m: u32 = 32,
+    router_mode: generation.SparseRouterMode = .mean_key_q,
+    router_refresh_interval: u32 = 16,
+    router_inv_temp: f32 = 4.0,
+    router_min_layer_frac: f32 = 0.35,
+    use_fused_hint8_decode: bool = true,
+    recall_repr_mode: generation.RecallRepresentationMode = .compressed_kv_int8,
+    recall_halo_blocks: u32 = 1,
+    recall_kv_cache_cap_mib: u32 = 256,
+    native_kv_precision: metal.KvPrecision = .f32,
+    native_prefill_chunk: usize = 0,
+    bootstrap_replicates: usize = phase5_stats.DEFAULT_BOOTSTRAP_REPLICATES,
+    seed: u64 = DEFAULT_RECGEN_SEED,
+    thresholds: NestedRecGenThresholds = .{},
+    rep_cfg: RepetitionConfig = .{},
+    load_drafter: bool = false,
+};
+
+fn findAddedTokenId(bpe: *const model.BpeTokenizer, content: []const u8) ?u32 {
+    for (bpe.added_tokens) |at| {
+        if (std.mem.eql(u8, at.content, content)) return at.id;
+    }
+    return null;
+}
+
+fn isStopToken(tok: u32, eos_opt: ?u32, im_end_opt: ?u32) bool {
+    if (eos_opt) |e| if (tok == e) return true;
+    if (im_end_opt) |ie| if (tok == ie) return true;
+    return false;
+}
+
+const SimpleWindow = struct {
+    window_id: []u8,
+    group_id: []u8,
+    domain: phase4_corpus.DomainKind,
+    tokens: []u32,
+    prompt_len: usize,
+    cont_len: usize,
+
+    fn deinit(self: *SimpleWindow, allocator: std.mem.Allocator) void {
+        allocator.free(self.window_id);
+        allocator.free(self.group_id);
+        allocator.free(self.tokens);
+    }
+};
+
+/// Validates G6 confirmation policy before GPU work starts.
+pub fn validateG6RunPolicy(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cfg: G6RecGenCliConfig,
+    assets_opt: ?phase5_corpus.ChatAssetHashes,
+) !?[64]u8 {
+    if (cfg.load_drafter) return error.DrafterMustBeDisabled;
+    try validatePhase5LedgerPath(cfg.ledger_out_path);
+
+    if (cfg.partition == .confirmation) {
+        const lock_path = cfg.promotion_lock_path orelse return error.ConfirmationRequiresPromotionLock;
+        var lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
+        defer lock.deinit();
+
+        if (lock.spec.op.load_drafter) return error.DrafterMustBeDisabled;
+        if (!std.mem.eql(u8, lock.spec.expected_ledger_path, cfg.ledger_out_path)) {
+            return error.LedgerPathMismatch;
+        }
+        if (try phase5_lock.ledgerContainsRunId(allocator, io, cfg.ledger_out_path, cfg.run_id)) {
+            return error.DuplicateLedgerRunId;
+        }
+        if (assets_opt) |assets| {
+            if (!std.mem.eql(u8, &lock.spec.tokenizer_sha256, &assets.tokenizer_sha256)) return error.TokenizerHashMismatch;
+            if (!std.mem.eql(u8, &lock.spec.tokenizer_config_sha256, &assets.tokenizer_config_sha256)) return error.TokenizerConfigHashMismatch;
+            if (!std.mem.eql(u8, &lock.spec.chat_template_sha256, &assets.chat_template_sha256)) return error.ChatTemplateHashMismatch;
+        }
+        if (cfg.photon_rfrt_path) |ppath| {
+            const pid = try phase5_lock.computeRfrtIdentity(allocator, io, ppath);
+            if (!std.mem.eql(u8, &lock.spec.candidate_rfrt_full_sha256, &pid.full_sha256)) return error.CandidateCheckpointFullShaMismatch;
+            if (!std.mem.eql(u8, &lock.spec.candidate_rfrt_manifest_sha256, &pid.manifest_sha256)) return error.CandidateCheckpointManifestShaMismatch;
+        }
+        if (cfg.native_hint8_rfrt_path) |npath| {
+            const nid = try phase5_lock.computeRfrtIdentity(allocator, io, npath);
+            if (!std.mem.eql(u8, &lock.spec.native_rfrt_full_sha256, &nid.full_sha256)) return error.NativeCheckpointFullShaMismatch;
+            if (!std.mem.eql(u8, &lock.spec.native_rfrt_manifest_sha256, &nid.manifest_sha256)) return error.NativeCheckpointManifestShaMismatch;
+        }
+        return lock.canonical_sha256;
+    }
+    return null;
+}
+
+/// CLI entrypoint for `--phase5-mode g6_recgen` (P5-G6 Nested RecGen vs HierGen & Free-Greedy Stability).
+pub fn runG6RecGenCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    cfg: G6RecGenCliConfig,
+    out: *Io.Writer,
+) !void {
+    const ppath = cfg.photon_rfrt_path orelse return error.NoModelConfigured;
+    const assets = try phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
+    const lock_sha_opt = try validateG6RunPolicy(allocator, io, cfg, assets);
+
+    var loaded_lock_opt: ?phase5_lock.LoadedPromotionLock = null;
+    defer if (loaded_lock_opt) |*lk| lk.deinit();
+    var confirm_ticket_opt: ?phase5_lock.VerifiedConfirmationTicket = null;
+    if (cfg.partition == .confirmation) {
+        if (cfg.eval_windows_limit != 0) return error.IncompleteConfirmationSubsetForbidden;
+        const lock_path = cfg.promotion_lock_path orelse return error.ConfirmationRequiresPromotionLock;
+        loaded_lock_opt = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
+        const lk = &loaded_lock_opt.?;
+        const bound = lk.findSuite(cfg.suite_name) orelse return error.SuiteNotBoundInLock;
+        confirm_ticket_opt = .{
+            .lock_canonical_sha256 = lk.canonical_sha256,
+            .confirm_manifest_sha256 = lk.spec.confirm_manifest_sha256,
+            .suite_name = bound.suite_name,
+            .window_count = bound.window_count,
+            .role_mask_sha256 = bound.role_mask_sha256,
+            .combined_window_sha256 = bound.combined_window_sha256,
+            .combined_prompt_sha256 = bound.combined_prompt_sha256,
+            .combined_target_sha256 = bound.combined_target_sha256,
+            .run_id = lk.spec.expected_run_id,
+        };
+    }
+
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});
+    defer allocator.free(tok_path);
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
+    defer allocator.free(tok_bytes);
+    var bpe = try model.BpeTokenizer.initFromJsonBytes(allocator, tok_bytes);
+    defer bpe.deinit();
+    const eos_opt = bpe.eosId();
+    const im_end_opt = findAddedTokenId(&bpe, "<|im_end|>");
+
+    const man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/dev_manifest.json", .{cfg.p4_base_dir});
+    defer if (cfg.manifest_path == null) allocator.free(man_path);
+
+    // Load suite (Schema v3 Phase V manifest first, falling back to Phase IV frozen manifest on dev).
+    var wins: std.ArrayList(SimpleWindow) = .empty;
+    defer {
+        for (wins.items) |*w| w.deinit(allocator);
+        wins.deinit(allocator);
+    }
+    var manifest_sha: [64]u8 = @splat('0');
+
+    const p5_try = phase5_corpus.loadPhase5EvalSuite(
+        allocator,
+        io,
+        man_path,
+        cfg.suite_name,
+        assets,
+        if (cfg.partition == .confirmation) .confirmation_eval else .dev_tuning,
+        if (confirm_ticket_opt) |*tk| tk else null,
+    );
+    if (p5_try) |s_val| {
+        var suite = s_val;
+        defer suite.deinit();
+        manifest_sha = suite.manifest_sha256;
+        for (suite.windows) |w| {
+            try wins.append(allocator, .{
+                .window_id = try allocator.dupe(u8, w.window_id),
+                .group_id = try allocator.dupe(u8, w.window_id),
+                .domain = w.domain,
+                .tokens = try allocator.dupe(u32, w.tokens),
+                .prompt_len = w.prompt_len,
+                .cont_len = w.cont_len,
+            });
+        }
+    } else |_| {
+        if (cfg.partition == .confirmation) return error.ConfirmationRequiresPromotionLock;
+        var suite4 = try phase4_corpus.loadFrozenEvalSuite(allocator, io, man_path, cfg.suite_name, &assets.tokenizer_sha256, .{
+            .allow_confirmation = false,
+        });
+        defer suite4.deinit();
+        manifest_sha = suite4.manifest_sha256;
+        for (suite4.windows) |w| {
+            try wins.append(allocator, .{
+                .window_id = try allocator.dupe(u8, w.window_id),
+                .group_id = try allocator.dupe(u8, w.window_id),
+                .domain = w.domain,
+                .tokens = try allocator.dupe(u32, w.tokens),
+                .prompt_len = w.prompt_len,
+                .cont_len = w.cont_len,
+            });
+        }
+    }
+
+    if (wins.items.len == 0) return error.EmptyWindowSet;
+    const n_wins = if (cfg.eval_windows_limit > 0 and cfg.eval_windows_limit < wins.items.len and cfg.partition != .confirmation)
+        cfg.eval_windows_limit
+    else
+        wins.items.len;
+
+    const req_horizons = try parseNestedHorizonsCsv(allocator, cfg.horizons_csv);
+    defer allocator.free(req_horizons);
+
+    // Select active horizons <= cont_len and strictly forbid silent truncation if p + max_H > max_ctx!
+    var active_h: std.ArrayList(usize) = .empty;
+    defer active_h.deinit(allocator);
+    const cont_len = wins.items[0].cont_len;
+    const p_len = wins.items[0].prompt_len;
+    for (req_horizons) |h| {
+        if (h <= cont_len) try active_h.append(allocator, h);
+    }
+    if (active_h.items.len == 0) return error.SilentTruncationForbidden;
+    const max_h = active_h.items[active_h.items.len - 1];
+
+    // Explicitly validate no silent truncation on EVERY window!
+    for (wins.items[0..n_wins]) |w| {
+        try validateNoSilentTruncation(w.prompt_len, max_h, w.tokens.len, cfg.max_context_tokens);
+        if (cfg.free_greedy_max_new > 0) {
+            if (w.prompt_len + cfg.free_greedy_max_new > cfg.max_context_tokens) {
+                return error.SilentTruncationForbidden;
+            }
+        }
+    }
+
+    var ts_buf: [32]u8 = undefined;
+    const utc = utcNowIso8601(&ts_buf);
+
+    try out.print(
+        "\n=== REFRACT Phase V P5-G6 Nested RecGen vs HierGen & Free-Greedy Stability | run_id={s} | suite={s} ({d}w, p={d} bucket={s}, max_H={d}, free_new={d}, load_drafter=false) ===\n",
+        .{ cfg.run_id, cfg.suite_name, n_wins, p_len, PromptBucket.classify(p_len).name(), max_h, cfg.free_greedy_max_new },
+    );
+    try out.flush();
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var photon_kernels = try PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var file = try Io.Dir.cwd().openFile(io, ppath, .{ .mode = .read_only });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const raw_map = try std.posix.mmap(null, @intCast(stat.size), .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+    defer std.posix.munmap(raw_map);
+
+    var reader = try model.CheckpointReader.openBorrowed(allocator, raw_map);
+    defer reader.deinit();
+    const ckpt_manifest_sha = phase4_corpus.digestToHex(reader.validated.sha256);
+    var gpu_w = try MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &reader, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    var sess_hier = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
+        .mode = .hier_gen,
+        .max_context_tokens = cfg.max_context_tokens,
+        .eos_token_id = im_end_opt orelse eos_opt,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = cfg.recall_k,
+        .one_softmax_bg_mode = cfg.bg_mode,
+        .bg_log_w_bias = cfg.bg_log_w_bias,
+        .sparse_router_mode = cfg.router_mode,
+        .router_seed = cfg.seed,
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp = cfg.router_inv_temp,
+        .router_min_layer_frac = cfg.router_min_layer_frac,
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .recall_repr_mode = cfg.recall_repr_mode,
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+    });
+    defer sess_hier.deinit();
+
+    var sess_rec = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
+        .mode = .rec_gen,
+        .max_context_tokens = cfg.max_context_tokens,
+        .eos_token_id = im_end_opt orelse eos_opt,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = cfg.recall_k,
+        .one_softmax_bg_mode = cfg.bg_mode,
+        .bg_log_w_bias = cfg.bg_log_w_bias,
+        .sparse_router_mode = cfg.router_mode,
+        .router_seed = cfg.seed,
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp = cfg.router_inv_temp,
+        .router_min_layer_frac = cfg.router_min_layer_frac,
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .recall_repr_mode = cfg.recall_repr_mode,
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+    });
+    defer sess_rec.deinit();
+
+    // Optional Native reference on identical trajectories (Part A teacher-forced + Part B free-greedy,
+    // executed before uploading PHOTON weights so UMA stays bounded!).
+    const NativeFreeRec = struct {
+        tokens: []u32,
+        direct_tok_s: f64,
+        ttft_ms: f64,
+    };
+    var native_step_nlls_all: ?[][]f64 = null;
+    defer if (native_step_nlls_all) |arr| {
+        for (arr) |s| allocator.free(s);
+        allocator.free(arr);
+    };
+    var native_free_all: ?[]NativeFreeRec = null;
+    defer if (native_free_all) |arr| {
+        for (arr) |r| allocator.free(r.tokens);
+        allocator.free(arr);
+    };
+    if (cfg.native_hint8_rfrt_path) |npath| {
+        var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_kernels.deinit();
+        var int8_kernels = try Int8KernelLib.init(&device);
+        defer int8_kernels.deinit();
+        var loaded_nat = try qwen38.loadQ38pToMetal(allocator, io, &device, npath, .{
+            .verify_checksum = false,
+            .load_hybrid_coarse = false,
+            .load_mtp = false,
+            .load_vision = false,
+            .load_drafter = false,
+        });
+        defer loaded_nat.deinit();
+        const pref_chunk: usize = if (cfg.native_prefill_chunk > 0) cfg.native_prefill_chunk else 512;
+        var sess_nat = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &q38_kernels, &int8_kernels, &loaded_nat.weights, .{
+            .max_seq = cfg.max_context_tokens,
+            .max_prefill_chunk = pref_chunk,
+            .kv_precision = cfg.native_kv_precision,
+            .use_wy_prefill = true,
+            .max_verify_tokens = 1,
+        });
+        defer sess_nat.deinit();
+
+        const nat_arr = try allocator.alloc([]f64, n_wins);
+        var ni_init: usize = 0;
+        errdefer {
+            for (nat_arr[0..ni_init]) |s| allocator.free(s);
+            allocator.free(nat_arr);
+        }
+        for (wins.items[0..n_wins], 0..) |w, wi| {
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+            sess_nat.reset();
+            var lg = try sess_nat.prefill(w.tokens[0..w.prompt_len]);
+            const cont = w.tokens[w.prompt_len .. w.prompt_len + max_h];
+            nat_arr[wi] = try allocator.alloc(f64, max_h);
+            ni_init += 1;
+            for (0..max_h) |s| {
+                nat_arr[wi][s] = try nllFromLogitsChecked(lg, cont[s]);
+                if (s + 1 < max_h) lg = try sess_nat.decodeStep(cont[s]);
+            }
+        }
+        native_step_nlls_all = nat_arr;
+
+        const n_free_nat = @min(n_wins, cfg.free_greedy_windows);
+        if (cfg.free_greedy_max_new > 0 and n_free_nat > 0) {
+            const nf_arr = try allocator.alloc(NativeFreeRec, n_free_nat);
+            var nf_init: usize = 0;
+            errdefer {
+                for (nf_arr[0..nf_init]) |r| allocator.free(r.tokens);
+                allocator.free(nf_arr);
+            }
+            for (wins.items[0..n_free_nat], 0..) |w, wi| {
+                const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+                defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+                sess_nat.reset();
+                const tp0 = nowNs();
+                var lg = try sess_nat.prefill(w.tokens[0..w.prompt_len]);
+                const pref_ms = elapsedMs(tp0);
+                var n_toks: std.ArrayList(u32) = .empty;
+                errdefer n_toks.deinit(allocator);
+                var ttft_ms = pref_ms;
+                const td0 = nowNs();
+                for (0..cfg.free_greedy_max_new) |s| {
+                    const tok = try greedyArgmaxChecked(lg);
+                    if (s == 0) ttft_ms = pref_ms + elapsedMs(td0);
+                    if (isStopToken(tok, eos_opt, im_end_opt)) break;
+                    try n_toks.append(allocator, tok);
+                    if (s + 1 < cfg.free_greedy_max_new) lg = try sess_nat.decodeStep(tok);
+                }
+                const dec_ms = elapsedMs(td0);
+                const tps = if (dec_ms > 0.0) (@as(f64, @floatFromInt(n_toks.items.len)) * 1000.0) / dec_ms else 0.0;
+                nf_arr[wi] = .{
+                    .tokens = try n_toks.toOwnedSlice(allocator),
+                    .direct_tok_s = tps,
+                    .ttft_ms = ttft_ms,
+                };
+                nf_init += 1;
+            }
+            native_free_all = nf_arr;
+        }
+    }
+
+    // Part A: Teacher-forced nested horizons on IDENTICAL histories per window
+    const trajs = try allocator.alloc(WindowNestedTrajectory, n_wins);
+    defer allocator.free(trajs);
+    const h_nll_bufs = try allocator.alloc([]f64, n_wins);
+    const r_nll_bufs = try allocator.alloc([]f64, n_wins);
+    const kl_bufs = try allocator.alloc([]f64, n_wins);
+    const t1_bufs = try allocator.alloc([]bool, n_wins);
+    var t_init: usize = 0;
+    defer {
+        for (0..t_init) |i| {
+            allocator.free(h_nll_bufs[i]);
+            allocator.free(r_nll_bufs[i]);
+            allocator.free(kl_bufs[i]);
+            allocator.free(t1_bufs[i]);
+        }
+        allocator.free(h_nll_bufs);
+        allocator.free(r_nll_bufs);
+        allocator.free(kl_bufs);
+        allocator.free(t1_bufs);
+    }
+
+    for (wins.items[0..n_wins], 0..) |w, wi| {
+        const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+
+        const prompt = w.tokens[0..w.prompt_len];
+        const cont = w.tokens[w.prompt_len .. w.prompt_len + max_h];
+
+        sess_hier.gpu_stats.reset();
+        sess_rec.gpu_stats.reset();
+
+        try sess_hier.prefill(prompt);
+        try sess_rec.prefill(prompt);
+        _ = sess_rec.releaseLowerEncoders();
+        const low_before = sess_rec.gpu_stats.lower_encoder_decode_dispatches;
+
+        h_nll_bufs[wi] = try allocator.alloc(f64, max_h);
+        r_nll_bufs[wi] = try allocator.alloc(f64, max_h);
+        kl_bufs[wi] = try allocator.alloc(f64, max_h);
+        t1_bufs[wi] = try allocator.alloc(bool, max_h);
+        t_init += 1;
+
+        var ft_m: StepDistributionMetrics = undefined;
+        for (0..max_h) |s| {
+            const hl = try sess_hier.nextLogits();
+            const rl = try sess_rec.nextLogits();
+            const sm = try computeExactStableKlAndNll(hl, rl, cont[s]);
+            if (s == 0) ft_m = sm;
+            h_nll_bufs[wi][s] = sm.hier_nll;
+            r_nll_bufs[wi][s] = sm.rec_nll;
+            kl_bufs[wi][s] = sm.kl_hier_rec;
+            t1_bufs[wi][s] = sm.top1_agree;
+            if (s + 1 < max_h) {
+                _ = try sess_hier.stepForcedToken(cont[s]);
+                _ = try sess_rec.stepForcedToken(cont[s]);
+            }
+        }
+
+        const low_delta = sess_rec.gpu_stats.lower_encoder_decode_dispatches -| low_before;
+        trajs[wi] = .{
+            .window_id = w.window_id,
+            .group_id = w.group_id,
+            .domain = w.domain,
+            .prompt_len = w.prompt_len,
+            .target_tokens = cont,
+            .hier_step_nlls = h_nll_bufs[wi],
+            .rec_step_nlls = r_nll_bufs[wi],
+            .native_step_nlls = if (native_step_nlls_all) |na| na[wi] else null,
+            .step_kls = kl_bufs[wi],
+            .step_top1_agree = t1_bufs[wi],
+            .first_target_kl = ft_m.kl_hier_rec,
+            .first_target_max_abs_logit_diff = ft_m.max_abs_logit_diff,
+            .first_target_top1_agree = ft_m.top1_agree,
+            .first_target_hier_nll = ft_m.hier_nll,
+            .first_target_rec_nll = ft_m.rec_nll,
+            .lower_enc_decode_dispatches = low_delta,
+        };
+    }
+
+    var tf_report = try evaluateNestedRecGenTrajectories(
+        allocator,
+        trajs,
+        active_h.items,
+        cfg.max_context_tokens,
+        cfg.thresholds,
+        .{
+            .replicates = cfg.bootstrap_replicates,
+            .seed = cfg.seed,
+        },
+    );
+    defer tf_report.deinit();
+
+    for (tf_report.horizons) |hr| {
+        const m = hr.paired_rec_vs_hier.micro;
+        try out.print(
+            "  [TF H={d: >4}] HierNLL={d:.5} RecNLL={d:.5} RelPPL={d:.3}% [95%CI {d:.3}..{d:.3}%] worst_w={d:.3}% | KL={d:.5} (p95={d:.5} max={d:.4}) | top1={d:.2}% | {s}\n",
+            .{
+                hr.horizon,
+                m.native_nll,
+                m.candidate_nll,
+                m.rel_ppl_pct,
+                m.ci95_lo_rel_ppl_pct,
+                m.ci95_hi_rel_ppl_pct,
+                hr.worst_window_rel_ppl_pct,
+                hr.mean_kl,
+                hr.p95_kl,
+                hr.max_kl,
+                hr.top1_agreement * 100.0,
+                if (hr.horizon_passed) "PASS" else "FAIL",
+            },
+        );
+    }
+
+    // Part B: Closed-loop free-running greedy generation (NO teacher forcing!)
+    const n_free = @min(n_wins, cfg.free_greedy_windows);
+    var free_reports: std.ArrayList(FreeGreedyPairReport) = .empty;
+    defer free_reports.deinit(allocator);
+
+    if (cfg.free_greedy_max_new > 0 and n_free > 0) {
+        const h_toks = try allocator.alloc(u32, cfg.free_greedy_max_new);
+        defer allocator.free(h_toks);
+        const r_toks = try allocator.alloc(u32, cfg.free_greedy_max_new);
+        defer allocator.free(r_toks);
+        const h_lats = try allocator.alloc(f64, cfg.free_greedy_max_new);
+        defer allocator.free(h_lats);
+        const r_lats = try allocator.alloc(f64, cfg.free_greedy_max_new);
+        defer allocator.free(r_lats);
+        const pre_kls = try allocator.alloc(f64, cfg.free_greedy_max_new);
+        defer allocator.free(pre_kls);
+
+        for (wins.items[0..n_free], 0..) |w, fwi| {
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+
+            const prompt = w.tokens[0..w.prompt_len];
+            sess_hier.gpu_stats.reset();
+            sess_rec.gpu_stats.reset();
+
+            const th_p0 = nowNs();
+            try sess_hier.prefill(prompt);
+            const h_pref_ms = elapsedMs(th_p0);
+
+            const tr_p0 = nowNs();
+            try sess_rec.prefill(prompt);
+            _ = sess_rec.releaseLowerEncoders();
+            const r_pref_ms = elapsedMs(tr_p0);
+            const low_before = sess_rec.gpu_stats.lower_encoder_decode_dispatches;
+
+            var h_done = false;
+            var r_done = false;
+            var h_cnt: usize = 0;
+            var r_cnt: usize = 0;
+            var h_stop: FreeGreedyStopReason = .max_new_tokens;
+            var r_stop: FreeGreedyStopReason = .max_new_tokens;
+            var h_ttft_ms: f64 = h_pref_ms;
+            var r_ttft_ms: f64 = r_pref_ms;
+            var h_dec_ms: f64 = 0.0;
+            var r_dec_ms: f64 = 0.0;
+            var still_aligned = true;
+            var pre_kl_cnt: usize = 0;
+
+            for (0..cfg.free_greedy_max_new) |step| {
+                if (h_done and r_done) break;
+
+                var hl_opt: ?[]const f32 = null;
+                var rl_opt: ?[]const f32 = null;
+                var h_tok: u32 = 0;
+                var r_tok: u32 = 0;
+
+                if (!h_done) {
+                    const t0 = nowNs();
+                    const hl = try sess_hier.nextLogits();
+                    hl_opt = hl;
+                    h_tok = try greedyArgmaxChecked(hl);
+                    const dt = elapsedMs(t0);
+                    if (step == 0) h_ttft_ms = h_pref_ms + dt;
+                    h_lats[h_cnt] = dt;
+                    h_dec_ms += dt;
+                }
+                if (!r_done) {
+                    const t0 = nowNs();
+                    const rl = try sess_rec.nextLogits();
+                    rl_opt = rl;
+                    r_tok = try greedyArgmaxChecked(rl);
+                    const dt = elapsedMs(t0);
+                    if (step == 0) r_ttft_ms = r_pref_ms + dt;
+                    r_lats[r_cnt] = dt;
+                    r_dec_ms += dt;
+                }
+
+                // Compute pre-divergence-only KL STRICTLY while histories are identical!
+                if (still_aligned and hl_opt != null and rl_opt != null) {
+                    const km = try computeExactStableKlOnly(hl_opt.?, rl_opt.?);
+                    pre_kls[pre_kl_cnt] = km.kl_hier_rec;
+                    pre_kl_cnt += 1;
+                    if (h_tok != r_tok) still_aligned = false;
+                } else {
+                    still_aligned = false;
+                }
+
+                // Advance each model independently using its OWN greedy token (closed-loop, NO forcing!).
+                if (!h_done) {
+                    if (isStopToken(h_tok, eos_opt, im_end_opt)) {
+                        h_stop = .eos;
+                        h_done = true;
+                    } else {
+                        h_toks[h_cnt] = h_tok;
+                        h_cnt += 1;
+                        if (step + 1 < cfg.free_greedy_max_new) {
+                            const t0 = nowNs();
+                            _ = try sess_hier.stepForcedToken(h_tok);
+                            const dt = elapsedMs(t0);
+                            h_lats[h_cnt - 1] += dt;
+                            h_dec_ms += dt;
+                        }
+                    }
+                }
+                if (!r_done) {
+                    if (isStopToken(r_tok, eos_opt, im_end_opt)) {
+                        r_stop = .eos;
+                        r_done = true;
+                    } else {
+                        r_toks[r_cnt] = r_tok;
+                        r_cnt += 1;
+                        if (step + 1 < cfg.free_greedy_max_new) {
+                            const t0 = nowNs();
+                            _ = try sess_rec.stepForcedToken(r_tok);
+                            const dt = elapsedMs(t0);
+                            r_lats[r_cnt - 1] += dt;
+                            r_dec_ms += dt;
+                        }
+                    }
+                }
+            }
+
+            const low_delta = sess_rec.gpu_stats.lower_encoder_decode_dispatches -| low_before;
+            var pair_rep = try analyzeFreeGreedyPair(
+                allocator,
+                w.window_id,
+                w.prompt_len,
+                .{
+                    .tokens = h_toks[0..h_cnt],
+                    .stop_reason = h_stop,
+                    .first_token_latency_ms = h_ttft_ms,
+                    .total_decode_ms = h_dec_ms,
+                    .step_latencies_ms = h_lats[0..h_cnt],
+                },
+                .{
+                    .tokens = r_toks[0..r_cnt],
+                    .stop_reason = r_stop,
+                    .first_token_latency_ms = r_ttft_ms,
+                    .total_decode_ms = r_dec_ms,
+                    .step_latencies_ms = r_lats[0..r_cnt],
+                    .lower_enc_decode_dispatches = low_delta,
+                },
+                null,
+                null,
+                pre_kls[0..pre_kl_cnt],
+                cfg.rep_cfg,
+                cfg.thresholds.fail_closed_on_lower_enc_disp,
+            );
+            if (native_free_all) |nfa| {
+                const nf_rec = nfa[fwi];
+                pair_rep.native_emitted_tokens = nf_rec.tokens.len;
+                pair_rep.native_direct_tok_s = nf_rec.direct_tok_s;
+                pair_rep.native_first_token_ms = nf_rec.ttft_ms;
+                const mn_len = @min(nf_rec.tokens.len, r_cnt);
+                var nm: usize = 0;
+                while (nm < mn_len and nf_rec.tokens[nm] == r_toks[nm]) : (nm += 1) {}
+                pair_rep.native_matched_prefix_vs_rec = nm;
+            }
+            try free_reports.append(allocator, pair_rep);
+
+            try out.print(
+                "  [Free-Greedy {s}] matched_pfx={d} first_div={any} | emitted H={d} R={d} | rep_loop R={} | direct_tok/s R={d:.2} | ttft={d:.1}ms p50={d:.2}ms p95={d:.2}ms | pre_div_KL={d:.5} ({d} steps) | low_enc={d}\n",
+                .{
+                    pair_rep.window_id,
+                    pair_rep.exact_matched_prefix_len,
+                    pair_rep.first_divergence_step,
+                    pair_rep.hier_emitted_tokens,
+                    pair_rep.rec_emitted_tokens,
+                    pair_rep.rec_repetition.detected,
+                    pair_rep.rec_direct_tok_s,
+                    pair_rep.rec_first_token_ms,
+                    pair_rep.rec_step_p50_ms,
+                    pair_rep.rec_step_p95_ms,
+                    pair_rep.pre_div_mean_kl,
+                    pair_rep.pre_div_kl_steps,
+                    pair_rep.rec_lower_enc_decode_dispatches,
+                },
+            );
+        }
+    }
+
+    const line = try formatRecGenLedgerRecord(
+        allocator,
+        cfg.run_id,
+        utc,
+        cfg.model_label,
+        cfg.partition,
+        cfg.suite_name,
+        manifest_sha,
+        ckpt_manifest_sha,
+        cfg.recall_k,
+        cfg.router_mode,
+        cfg.bg_mode,
+        cfg.recall_repr_mode,
+        lock_sha_opt,
+        &tf_report,
+        free_reports.items,
+    );
+    defer allocator.free(line);
+
+    try phase5_lock.appendLedgerLineAtomic(
+        allocator,
+        io,
+        cfg.ledger_out_path,
+        line,
+        cfg.partition == .confirmation,
+    );
+
+    try out.print("  [P5-G6 Overall] gate={s} | lower_enc_disp={d} | ledger={s}\n", .{
+        if (tf_report.gate.overall_passed) "PASS" else "FAIL",
+        tf_report.total_lower_enc_decode_dispatches,
+        cfg.ledger_out_path,
+    });
+    try out.flush();
+}
