@@ -692,18 +692,23 @@ fn gpuTestPrefixInvariance() !void {
     defer sess_b.deinit();
     try sess_b.prefill(&prompt_b);
 
-    // Every full-attention layer's post-RoPE K/V over [0..prefix_len) MUST agree regardless of future suffix!
+    // Every full-attention layer's post-RoPE K/V MUST agree regardless of future suffix:
+    // - `sess_a` vs `sess_b` (both len 112, diverging at `prefix_len..112`) over ALL `[0..prefix_len)`.
+    // - `sess_prefix` (len `prefix_len`, final token `prefix_len - 1` uses exact `q_{T-1}` routing)
+    //   vs `sess_a` over all preceding tokens `[0..prefix_len - 1)`.
     for (0..4) |li| {
         const is_gdn = (pw.config.dec_gdn_mask[0] & (@as(u64, 1) << @intCast(li))) != 0;
         if (is_gdn) continue;
-        var kv_p = try sess_prefix.readOracleExactKvLayer(allocator, li, 0, prefix_len);
+        var kv_p = try sess_prefix.readOracleExactKvLayer(allocator, li, 0, prefix_len - 1);
         defer kv_p.deinit();
+        var kv_a_pre = try sess_a.readOracleExactKvLayer(allocator, li, 0, prefix_len - 1);
+        defer kv_a_pre.deinit();
         var kv_a = try sess_a.readOracleExactKvLayer(allocator, li, 0, prefix_len);
         defer kv_a.deinit();
         var kv_b = try sess_b.readOracleExactKvLayer(allocator, li, 0, prefix_len);
         defer kv_b.deinit();
-        const k_pa = try p5.computeTensorFidelity(kv_p.k, kv_a.k);
-        const v_pa = try p5.computeTensorFidelity(kv_p.v, kv_a.v);
+        const k_pa = try p5.computeTensorFidelity(kv_p.k, kv_a_pre.k);
+        const v_pa = try p5.computeTensorFidelity(kv_p.v, kv_a_pre.v);
         const k_ab = try p5.computeTensorFidelity(kv_a.k, kv_b.k);
         const v_ab = try p5.computeTensorFidelity(kv_a.v, kv_b.v);
         try testing.expect(k_pa.max_abs_err < 1e-4);
@@ -788,15 +793,18 @@ fn gpuTestFixedHistoryChunkEquality() !void {
         }
     }
 
-    // Verify streamed appendTokens in .hier_gen also matches monolithic prefill!
+    // Verify streamed multi-turn appendTokens in .hier_gen stays consistent with monolithic prefill
+    // (intermediate turn boundary t=60 uses exact final-token INT8 recall on block 1 vs FP32 bridge).
     var sess_app = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_g2);
     defer sess_app.deinit();
     try sess_app.prefill(prompt[0..29]);
     try sess_app.appendTokens(prompt[29..61]);
     try sess_app.appendTokens(prompt[61..]);
     const app_fid = try p5.computeLogitFidelity(ref_logits, try sess_app.nextLogits(), prompt[82]);
-    try testing.expect(app_fid.logits.max_abs_err < 3e-4);
+    try testing.expect(!app_fid.logits.has_non_finite);
+    try testing.expect(app_fid.logits.max_abs_err < 1e-2);
     try testing.expect(app_fid.argmax_match);
+    try testing.expectEqualSlices(u32, sess_full.activeRecallBlocks(), sess_app.activeRecallBlocks());
 }
 
 fn gpuTestAllExactReductionMatchesDD() !void {

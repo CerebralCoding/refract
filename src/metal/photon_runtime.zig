@@ -1628,6 +1628,46 @@ pub fn selectCausalGroupExactBlocks(
     return cnt;
 }
 
+/// Deterministic multi-layer consensus top-K block selection by vote count across full-attention layers
+/// (pins `[0 .. pin_sink_blocks)`, breaks vote ties by smaller `blk_id`, and returns sorted ascending IDs).
+pub fn selectConsensusBlocksByVotes(
+    votes: []const u32,
+    elig_blocks: usize,
+    target_k: usize,
+    pin_sink_blocks: usize,
+    out_blocks: []u32,
+) usize {
+    const cap_k = @min(@min(target_k, elig_blocks), out_blocks.len);
+    if (cap_k == 0 or elig_blocks == 0) return 0;
+    const n_elig = @min(elig_blocks, votes.len);
+    var n_sel: usize = 0;
+    const pin_n = @min(pin_sink_blocks, cap_k);
+    for (0..pin_n) |pi| {
+        out_blocks[n_sel] = @intCast(pi);
+        n_sel += 1;
+    }
+    while (n_sel < cap_k) {
+        var best_b: ?usize = null;
+        var best_v: u32 = 0;
+        for (0..n_elig) |b| {
+            const bu: u32 = @intCast(b);
+            if (sliceContainsU32(out_blocks[0..n_sel], bu)) continue;
+            if (votes[b] == 0) continue;
+            if (best_b == null or votes[b] > best_v) {
+                best_b = b;
+                best_v = votes[b];
+            }
+        }
+        const pick = best_b orelse break;
+        out_blocks[n_sel] = @intCast(pick);
+        n_sel += 1;
+    }
+    if (n_sel > 1) {
+        std.mem.sort(u32, out_blocks[0..n_sel], {}, std.sort.asc(u32));
+    }
+    return n_sel;
+}
+
 /// Phase V (P5-G2): Exact CPU FP64 online-softmax reference matching `causal_sdpa_group_frontier_f32`.
 /// Computes ONE global softmax normalization across:
 ///   `[ephemeral prefix | exact historical recalls | disjoint bg summaries (with log_w) | bridge + in-group [h, t]]`.
@@ -9742,16 +9782,19 @@ pub const MetalSession = struct {
         cond_l1_buf: BufferSlice,
         cond_chunk_base: usize,
         is_final_subspan: bool,
+        exact_token_route: bool,
     ) RuntimeError!void {
         const m = tokens.len;
         if (m == 0) return;
+        if (exact_token_route) std.debug.assert(m == 1);
 
         const cfg = &self.weights.config;
         const Q: usize = @intCast(self.effective_prefill_group_q);
         std.debug.assert(Q >= 1);
-        const group_id = span_start / Q;
-        const a_group = group_id * Q;
-        const b_group = a_group + Q;
+        const eff_q: usize = if (exact_token_route) 1 else Q;
+        const group_id = span_start / eff_q;
+        const a_group = group_id * eff_q;
+        const b_group = a_group + eff_q;
         const span_end = span_start + m;
         std.debug.assert(span_start >= a_group and span_end <= b_group);
         std.debug.assert(span_start == self.swa_tokens_written);
@@ -9770,7 +9813,7 @@ pub const MetalSession = struct {
         const stack = self.weights.decoder(0);
         const dec0_layers = stack.layers.len;
 
-        const bounds = computeCausalGroupBounds(span_start, span_end, Q, W, B);
+        const bounds = computeCausalGroupBounds(span_start, span_end, eff_q, W, B);
         const h = bounds.hist_boundary;
         const elig_blocks = @min(bounds.elig_blocks, if (self.bg_summary_kv != null) self.bg_blocks_written else bounds.elig_blocks);
 
@@ -9876,8 +9919,62 @@ pub const MetalSession = struct {
         const ckv_stride = self.p5_layer_ckv_stride;
         const k_blk: usize = @intCast(self.effective_sparse_recall_k);
 
+        // When `exact_token_route == true`, allocate isolated per-layer frontier buffers for this single
+        // 1-token step so mid-group `self.causal_group_routes` and `self.p5_layer_bg_*` stay intact
+        // for any subsequent `appendTokens` continuation inside the same microgroup!
+        var n_full_layers: usize = 0;
+        for (0..dec0_layers) |li| {
+            if (stack.layerWeights(li).layer_kind != .linear_attention) n_full_layers += 1;
+        }
+        const use_isolated_bg = exact_token_route and elig_blocks > 0 and n_full_layers > 0 and
+            self.config.one_softmax_bg_mode != .none and
+            self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null;
+        const active_bg_stride: usize = if (use_isolated_bg) @max(elig_blocks, 1) else bg_stride;
+        var exact_bg_ids_buf: ?Buffer = if (use_isolated_bg)
+            try self.device.allocShared(n_full_layers * active_bg_stride * @sizeOf(u32))
+        else
+            null;
+        defer if (exact_bg_ids_buf) |*b| b.deinit();
+        var exact_bg_lw_buf: ?Buffer = if (use_isolated_bg)
+            try self.device.allocShared(n_full_layers * active_bg_stride * @sizeOf(f32))
+        else
+            null;
+        defer if (exact_bg_lw_buf) |*b| b.deinit();
+        if (exact_bg_ids_buf) |*b| @memset(try b.asSliceMut(u32), 0);
+        if (exact_bg_lw_buf) |*b| @memset(try b.asSliceMut(f32), -1.0e30);
+        const active_bg_ids_ptr: ?*Buffer = if (exact_bg_ids_buf) |*b| b else if (self.p5_layer_bg_node_ids) |*b| b else null;
+        const active_bg_lw_ptr: ?*Buffer = if (exact_bg_lw_buf) |*b| b else if (self.p5_layer_bg_log_w) |*b| b else null;
+
+        // Multi-layer consensus accumulators for final prompt token `T - 1` (`activeRecallBlocks()` + decode seed).
+        const min_router_layer = self.minRouterLayerIdx();
+        const rmode_cfg = self.config.sparse_router_mode;
+        const track_consensus = is_final_subspan and elig_blocks > 0 and k_blk > 0;
+        const use_p5_consensus = track_consensus and self.p5RouterActive();
+        const use_qscore_consensus = track_consensus and !self.p5RouterActive() and isQueryAwareRouter(rmode_cfg);
+
+        var consensus_scores_min: ?[]f32 = if (use_qscore_consensus) try self.allocator.alloc(f32, elig_blocks) else null;
+        defer if (consensus_scores_min) |s| self.allocator.free(s);
+        if (consensus_scores_min) |s| @memset(s, 0.0);
+        var consensus_scores_all: ?[]f32 = if (use_qscore_consensus) try self.allocator.alloc(f32, elig_blocks) else null;
+        defer if (consensus_scores_all) |s| self.allocator.free(s);
+        if (consensus_scores_all) |s| @memset(s, 0.0);
+        var qscore_min_layers: usize = 0;
+        var qscore_all_layers: usize = 0;
+
+        var consensus_votes_min: ?[]u32 = if (use_p5_consensus) try self.allocator.alloc(u32, elig_blocks) else null;
+        defer if (consensus_votes_min) |v| self.allocator.free(v);
+        if (consensus_votes_min) |v| @memset(v, 0);
+        var consensus_votes_all: ?[]u32 = if (use_p5_consensus) try self.allocator.alloc(u32, elig_blocks) else null;
+        defer if (consensus_votes_all) |v| self.allocator.free(v);
+        if (consensus_votes_all) |v| @memset(v, 0);
+        var p5_min_max_k: usize = 0;
+        var p5_all_max_k: usize = 0;
+        var p5_min_layers: usize = 0;
+        var p5_all_layers: usize = 0;
+
         var full_layer_ord: usize = 0;
         var last_full_layer_idx: ?usize = null;
+        var last_final_route: CausalGroupLayerRoute = .{};
 
         for (0..dec0_layers) |layer_idx| {
             const lw = stack.layerWeights(layer_idx);
@@ -10102,8 +10199,13 @@ pub const MetalSession = struct {
             }
             enc.memoryBarrier();
 
-            // 3. Strictly causal per-layer routing at group start `a_group` (reused verbatim on sub-group continuations).
-            const route = &self.causal_group_routes[layer_idx];
+            // 3. Strictly causal per-layer routing at group start `a_group` (reused verbatim on sub-group continuations),
+            //    or exact 1-token routing on `q_{T-1}` when `exact_token_route == true`.
+            var exact_local_route = CausalGroupLayerRoute{};
+            const route: *CausalGroupLayerRoute = if (exact_token_route)
+                &exact_local_route
+            else
+                &self.causal_group_routes[layer_idx];
             if (self.p5RouterActive() and span_start == a_group and self.p5_q_readback != null and self.p5_query_pools[layer_idx] != null) {
                 // Copy ONLY row 0 of `q_tok` (`q_a`, NEVER rows a+1..b-1!) to shared readback and warm causal query pool.
                 const q_dst_off = @as(u64, @intCast(cur_full_ord * q_dim)) * @sizeOf(f32);
@@ -10128,9 +10230,9 @@ pub const MetalSession = struct {
                         .elig_blocks = elig_blocks,
                     };
                     const eff_k_max = self.p5EffectiveAdaptiveKMax();
-                    const want_bg = (self.config.one_softmax_bg_mode != .none and self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null);
-                    const layer_ids_opt: ?[]u32 = if (want_bg) (try self.p5_layer_bg_node_ids.?.asSliceMut(u32))[cur_full_ord * bg_stride ..][0..bg_stride] else null;
-                    const layer_lw_opt: ?[]f32 = if (want_bg) (try self.p5_layer_bg_log_w.?.asSliceMut(f32))[cur_full_ord * bg_stride ..][0..bg_stride] else null;
+                    const want_bg = (self.config.one_softmax_bg_mode != .none and active_bg_ids_ptr != null and active_bg_lw_ptr != null);
+                    const layer_ids_opt: ?[]u32 = if (want_bg) (try active_bg_ids_ptr.?.asSliceMut(u32))[cur_full_ord * active_bg_stride ..][0..active_bg_stride] else null;
+                    const layer_lw_opt: ?[]f32 = if (want_bg) (try active_bg_lw_ptr.?.asSliceMut(f32))[cur_full_ord * active_bg_stride ..][0..active_bg_stride] else null;
                     const p5_r = try self.runP5ExtremaRouteForLayer(
                         layer_idx,
                         @intCast(a_group),
@@ -10147,6 +10249,20 @@ pub const MetalSession = struct {
                     route.bg_unrefined = @intCast(p5_r.bg_count);
                     route.bg_use_indexed = (p5_r.bg_count > 0);
                     self.gpu_stats.p5_causal_prefill_route_evals += 1;
+                    if (use_p5_consensus) {
+                        for (route.exact_blocks[0..route.exact_count]) |blk| {
+                            if (blk < elig_blocks) consensus_votes_all.?[blk] += 1;
+                        }
+                        if (route.exact_count > p5_all_max_k) p5_all_max_k = route.exact_count;
+                        p5_all_layers += 1;
+                        if (layer_idx >= min_router_layer) {
+                            for (route.exact_blocks[0..route.exact_count]) |blk| {
+                                if (blk < elig_blocks) consensus_votes_min.?[blk] += 1;
+                            }
+                            if (route.exact_count > p5_min_max_k) p5_min_max_k = route.exact_count;
+                            p5_min_layers += 1;
+                        }
+                    }
                 }
             } else if (elig_blocks > 0 and route.group_id != group_id) {
                 std.debug.assert(span_start == a_group);
@@ -10207,6 +10323,14 @@ pub const MetalSession = struct {
                                 rbs[bi] += gamma * rbs[bi - 1];
                             }
                         }
+                        if (use_qscore_consensus) {
+                            for (0..elig_blocks) |bi| consensus_scores_all.?[bi] += rbs[bi];
+                            qscore_all_layers += 1;
+                            if (layer_idx >= min_router_layer) {
+                                for (0..elig_blocks) |bi| consensus_scores_min.?[bi] += rbs[bi];
+                                qscore_min_layers += 1;
+                            }
+                        }
                         scores_opt = rbs[0..elig_blocks];
                         route.exact_count = selectCausalGroupExactBlocks(
                             elig_blocks,
@@ -10255,11 +10379,11 @@ pub const MetalSession = struct {
                 }
 
                 // Build disjoint background summary frontier covering `[0, elig_blocks) \ exact_blocks` STRICTLY ONCE.
-                if (self.config.one_softmax_bg_mode != .none and self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null) {
-                    const all_ids = try self.p5_layer_bg_node_ids.?.asSliceMut(u32);
-                    const all_lw = try self.p5_layer_bg_log_w.?.asSliceMut(f32);
-                    const layer_ids = all_ids[cur_full_ord * bg_stride ..][0..bg_stride];
-                    const layer_lw = all_lw[cur_full_ord * bg_stride ..][0..bg_stride];
+                if (self.config.one_softmax_bg_mode != .none and active_bg_ids_ptr != null and active_bg_lw_ptr != null) {
+                    const all_ids = try active_bg_ids_ptr.?.asSliceMut(u32);
+                    const all_lw = try active_bg_lw_ptr.?.asSliceMut(f32);
+                    const layer_ids = all_ids[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                    const layer_lw = all_lw[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
                     const fsum = try buildDisjointBgFrontierChecked(
                         self.config.one_softmax_bg_mode,
                         elig_blocks,
@@ -10310,13 +10434,13 @@ pub const MetalSession = struct {
                     );
                     @memcpy(route.exact_blocks[0..fres.resident_count], filtered_exact[0..fres.resident_count]);
                     route.exact_count = fres.resident_count;
-                    if (fres.missed_count > 0 and self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null) {
-                        const all_ids = try self.p5_layer_bg_node_ids.?.asSliceMut(u32);
-                        const all_lw = try self.p5_layer_bg_log_w.?.asSliceMut(f32);
-                        const layer_ids = all_ids[cur_full_ord * bg_stride ..][0..bg_stride];
-                        const layer_lw = all_lw[cur_full_ord * bg_stride ..][0..bg_stride];
+                    if (fres.missed_count > 0 and active_bg_ids_ptr != null and active_bg_lw_ptr != null) {
+                        const all_ids = try active_bg_ids_ptr.?.asSliceMut(u32);
+                        const all_lw = try active_bg_lw_ptr.?.asSliceMut(f32);
+                        const layer_ids = all_ids[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                        const layer_lw = all_lw[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
                         const log_l0: f32 = @as(f32, @floatCast(@log(@as(f64, @floatFromInt(B))))) + self.config.bg_log_w_bias;
-                        if (route.bg_count + fres.missed_count > bg_stride) return error.BufferTooSmall;
+                        if (route.bg_count + fres.missed_count > active_bg_stride) return error.BufferTooSmall;
                         for (missed_buf[0..fres.missed_count]) |blk| {
                             layer_ids[route.bg_count] = blk;
                             layer_lw[route.bg_count] = log_l0;
@@ -10326,6 +10450,9 @@ pub const MetalSession = struct {
                         route.bg_use_indexed = (route.bg_count > 0);
                     }
                 }
+            }
+            if (is_final_subspan) {
+                last_final_route = route.*;
             }
 
             // 4. Materialize THIS layer's exact historical recalls into `recall_kv[layer_idx]`.
@@ -10464,8 +10591,8 @@ pub const MetalSession = struct {
             const rkv_k = if (recall_len_layer > 0) (try self.recall_kv.?.layerBuffers(layer_idx)).k_cache else ring_bufs.k_cache;
             const rkv_v = if (recall_len_layer > 0) (try self.recall_kv.?.layerBuffers(layer_idx)).v_cache else ring_bufs.v_cache;
             const bg_cnt_layer: usize = if (elig_blocks > 0) route.bg_count else 0;
-            const layer_lw_slice = BufferSlice.at(&self.p5_layer_bg_log_w.?, @as(u64, @intCast(cur_full_ord * bg_stride)) * @sizeOf(f32));
-            const layer_ids_slice = BufferSlice.at(&self.p5_layer_bg_node_ids.?, @as(u64, @intCast(cur_full_ord * bg_stride)) * @sizeOf(u32));
+            const layer_lw_slice = BufferSlice.at(active_bg_lw_ptr.?, @as(u64, @intCast(cur_full_ord * active_bg_stride)) * @sizeOf(f32));
+            const layer_ids_slice = BufferSlice.at(active_bg_ids_ptr.?, @as(u64, @intCast(cur_full_ord * active_bg_stride)) * @sizeOf(u32));
 
             try self.kernels.encodeCausalSdpaGroupFrontier(
                 &enc,
@@ -10705,21 +10832,71 @@ pub const MetalSession = struct {
         }
 
         if (is_final_subspan) {
-            if (last_full_layer_idx) |lfi| {
-                const lr = self.causal_group_routes[lfi];
-                if (lr.group_id == group_id) {
-                    self.last_used_recall_blocks = lr.exact_blocks;
-                    self.last_used_recall_count = lr.exact_count;
-                    self.last_eligible_blocks = lr.elig_blocks;
-                    if (!self.isDenseExactDecode()) {
-                        self.pending_recall_blocks = lr.exact_blocks;
-                        self.pending_recall_count = lr.exact_count;
-                        self.resident_recall_count = 0;
-                        self.recall_kv_dirty = (lr.exact_count > 0);
+            if (last_full_layer_idx != null and elig_blocks > 0) {
+                var final_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                var final_count: usize = 0;
+                if (use_qscore_consensus and (qscore_min_layers > 0 or qscore_all_layers > 0)) {
+                    const c_scores = if (qscore_min_layers > 0) consensus_scores_min.? else consensus_scores_all.?;
+                    final_count = selectCausalGroupExactBlocks(
+                        elig_blocks,
+                        k_blk,
+                        @intCast(self.config.p5_pin_sink_blocks),
+                        c_scores,
+                        &final_blocks,
+                    );
+                } else if (use_p5_consensus and (p5_min_layers > 0 or p5_all_layers > 0)) {
+                    const c_votes = if (p5_min_layers > 0) consensus_votes_min.? else consensus_votes_all.?;
+                    const target_k = @min(
+                        if (p5_min_layers > 0) p5_min_max_k else p5_all_max_k,
+                        @min(self.p5EffectiveAdaptiveKMax(), elig_blocks),
+                    );
+                    final_count = selectConsensusBlocksByVotes(
+                        c_votes,
+                        elig_blocks,
+                        target_k,
+                        @intCast(self.config.p5_pin_sink_blocks),
+                        &final_blocks,
+                    );
+                } else if (last_final_route.group_id == group_id) {
+                    final_blocks = last_final_route.exact_blocks;
+                    final_count = last_final_route.exact_count;
+                }
+
+                // Pure residency filter (zero extra stats increments) so `activeRecallBlocks()`
+                // never reports evicted blocks as exact KV under `.demote_to_bg_summary`.
+                if (self.shouldDemoteCompressedKvMisses() and final_count > 0) {
+                    var res_cnt: usize = 0;
+                    for (final_blocks[0..final_count]) |blk| {
+                        const is_res = if (self.p5_cache_dir) |*dir|
+                            dir.lookup(blk).hit
+                        else if (self.compressed_kv_index) |*idx|
+                            idx.lookupSlot(blk) != null
+                        else
+                            false;
+                        if (is_res) {
+                            final_blocks[res_cnt] = blk;
+                            res_cnt += 1;
+                        }
                     }
-                } else {
-                    self.last_used_recall_count = 0;
-                    self.last_eligible_blocks = 0;
+                    final_count = res_cnt;
+                }
+
+                self.last_used_recall_blocks = final_blocks;
+                self.last_used_recall_count = final_count;
+                self.last_eligible_blocks = elig_blocks;
+                if (!self.isDenseExactDecode()) {
+                    self.pending_recall_blocks = final_blocks;
+                    self.pending_recall_count = final_count;
+                    self.resident_recall_count = 0;
+                    self.recall_kv_dirty = (final_count > 0);
+                }
+            } else {
+                self.last_used_recall_count = 0;
+                self.last_eligible_blocks = 0;
+                if (!self.isDenseExactDecode()) {
+                    self.pending_recall_count = 0;
+                    self.resident_recall_count = 0;
+                    self.recall_kv_dirty = false;
                 }
             }
         }
@@ -10834,20 +11011,33 @@ pub const MetalSession = struct {
             self.recordCommandTiming(end_sample, phase == .prefill, 1);
         }
 
-        // 2. Run `dec[0]` in strictly causal absolute microgroup subspans `[cur, min(pos1, (cur/Q + 1)*Q))`.
+        // 2. Run `dec[0]` in strictly causal absolute microgroup subspans `[cur, min(body_end, (cur/Q + 1)*Q))`,
+        //    then run the final token `pos1 - 1` as a 1-token exact-query causal step when `finalize_logits == true`.
+        const body_end: usize = if (finalize_logits) pos1 - 1 else pos1;
         var cur = pos0;
-        while (cur < pos1) {
+        while (cur < body_end) {
             const g_end = ((cur / Q) + 1) * Q;
-            const sub_end = @min(pos1, g_end);
-            const is_last_sub = finalize_logits and (sub_end == pos1);
+            const sub_end = @min(body_end, g_end);
             try self.runCausalHierDec0Subspan(
                 tokens[cur - pos0 .. sub_end - pos0],
                 cur,
                 BufferSlice.whole(&span_cond_buf),
                 c_start,
-                is_last_sub,
+                false,
+                false,
             );
             cur = sub_end;
+        }
+        if (finalize_logits) {
+            const last_pos = pos1 - 1;
+            try self.runCausalHierDec0Subspan(
+                tokens[last_pos - pos0 .. pos1 - pos0],
+                last_pos,
+                BufferSlice.whole(&span_cond_buf),
+                c_start,
+                true,
+                true,
+            );
         }
 
         // 3. If finalizing on an exact `c_1` boundary, preload next chunk's `dec_kv[0]` prefix.
@@ -13161,17 +13351,30 @@ pub const MetalSession = struct {
                 cmd.deinit();
 
                 const group_q: usize = @intCast(self.effective_prefill_group_q);
+                const body_end: usize = if (active_prompt.len >= 2) active_prompt.len - 1 else 0;
                 var g_cur: usize = 0;
-                while (g_cur < active_prompt.len) {
-                    const g_next = @min(active_prompt.len, g_cur + group_q);
+                while (g_cur < body_end) {
+                    const g_next = @min(body_end, g_cur + group_q);
                     try self.runCausalHierDec0Subspan(
                         active_prompt[g_cur..g_next],
                         g_cur,
                         cond_l1,
                         0,
-                        g_next == active_prompt.len,
+                        false,
+                        false,
                     );
                     g_cur = g_next;
+                }
+                if (active_prompt.len >= 1) {
+                    const last_pos = active_prompt.len - 1;
+                    try self.runCausalHierDec0Subspan(
+                        active_prompt[last_pos .. last_pos + 1],
+                        last_pos,
+                        cond_l1,
+                        0,
+                        true,
+                        true,
+                    );
                 }
 
                 cmd = try self.device.beginCommandBuffer();

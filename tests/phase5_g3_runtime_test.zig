@@ -338,6 +338,7 @@ test "AWSP-P5-G3-RUNTIME-CPU: stratified and causal_salience cache policies pres
     _ = &gpuTestAdaptiveKAndQueryPoolOnMetalSession;
     _ = &gpuTestCacheRetentionPoliciesOnMetalSession;
     _ = &gpuTestMissDemotionOnMetalSession;
+    _ = &gpuTestFinalTokenExactRoutingQ64;
 }
 
 fn verifyDisjointCoverStrictOnce(
@@ -626,6 +627,56 @@ test "AWSP-P5-G3-MISS-DEMOTE-CPU: filterResidentForBgDemotion, strictly-once dis
     try testing.expectEqual(@as(u64, 0), stats_strat.compressed_kv_bg_demoted_misses);
 }
 
+test "AWSP-P5-G3-FINAL-ROUTE-CPU: T-1 exact bounds match decode & multi-layer consensus overrides single-layer dissent" {
+    // 1. At T=2048 (T-1=2047, Q=64, W=512, B=16), group start a=1984 has elig=92,
+    //    while 1-token exact step at T-1=2047 has elig=95 == eligibleRecallBlockCount(2047/16, 16, 512)!
+    const grp_b = rt.computeCausalGroupBounds(2047, 2048, 64, 512, 16);
+    const tok_b = rt.computeCausalGroupBounds(2047, 2048, 1, 512, 16);
+    const dec_elig = photon.ops.eligibleRecallBlockCount(2047 / 16, 16, 512);
+    try testing.expectEqual(@as(usize, 92), grp_b.elig_blocks);
+    try testing.expectEqual(@as(usize, 95), tok_b.elig_blocks);
+    try testing.expectEqual(dec_elig, tok_b.elig_blocks);
+    try testing.expectEqual(@as(usize, 1520), tok_b.hist_boundary);
+
+    // 2. Multi-layer consensus by summed scores: 15 layers strongly prefer needle block 17,
+    //    while final layer 15 alone prefers distractor block 5 -> consensus MUST select 17!
+    var layer_sum: [32]f32 = @splat(0.0);
+    for (0..15) |_| {
+        layer_sum[17] += 2.0;
+        layer_sum[9] += 1.2;
+        layer_sum[5] += 0.1;
+    }
+    // Single dissenting final layer strongly favors block 5
+    layer_sum[5] += 10.0;
+    var score_sel: [4]u32 = @splat(0);
+    const n_sc = rt.selectCausalGroupExactBlocks(32, 3, 1, &layer_sum, &score_sel);
+    try testing.expectEqual(@as(usize, 3), n_sc);
+    try testing.expectEqualSlices(u32, &.{ 0, 9, 17 }, score_sel[0..n_sc]);
+
+    // 3. Multi-layer consensus by votes: 15 layers vote for block 17 & 9, final layer alone votes for 5 & 22!
+    var votes: [32]u32 = @splat(0);
+    votes[0] = 16;
+    votes[17] = 15;
+    votes[9] = 12;
+    votes[5] = 1;
+    votes[22] = 1;
+    var vote_sel: [4]u32 = @splat(0);
+    const n_vt = rt.selectConsensusBlocksByVotes(&votes, 32, 3, 1, &vote_sel);
+    try testing.expectEqual(@as(usize, 3), n_vt);
+    try testing.expectEqualSlices(u32, &.{ 0, 9, 17 }, vote_sel[0..n_vt]);
+
+    // Tie-break by smaller blk_id + empty edge cases
+    var tie_votes: [8]u32 = @splat(0);
+    tie_votes[4] = 5;
+    tie_votes[2] = 5;
+    tie_votes[6] = 5;
+    const n_tie = rt.selectConsensusBlocksByVotes(&tie_votes, 8, 2, 1, &vote_sel);
+    try testing.expectEqual(@as(usize, 2), n_tie);
+    try testing.expectEqualSlices(u32, &.{ 0, 2 }, vote_sel[0..n_tie]);
+    try testing.expectEqual(@as(usize, 0), rt.selectConsensusBlocksByVotes(&tie_votes, 0, 2, 1, &vote_sel));
+    try testing.expectEqual(@as(usize, 0), rt.selectConsensusBlocksByVotes(&tie_votes, 8, 0, 1, &vote_sel));
+}
+
 // ============================================================================
 // GPU Acceptance Tests (AWSP-P5-G3-RUNTIME-GPU)
 // ============================================================================
@@ -873,6 +924,112 @@ test "AWSP-P5-G3-RUNTIME-GPU: stratified and causal_salience cache retention pol
     try gpuTestCacheRetentionPoliciesOnMetalSession();
 }
 
+fn gpuTestFinalTokenExactRoutingQ64() !void {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    var pw = try buildSyntheticHybridPhotonG3(allocator, 2026_5306, 16, 4);
+    defer pw.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    // T=120 with Q=64, W=16, B=16:
+    // - Final group starts at a=64 (elig=3), while T-1=119 has elig=6!
+    // - Tokens 0..104 are identical filler (including a=64!), and 104..120 differ as two distinct queries.
+    const split_pos: usize = 104;
+    var prompt_a: [120]u32 = undefined;
+    var prompt_b: [120]u32 = undefined;
+    for (0..split_pos) |i| {
+        const tok: u32 = @intCast((i * 11 + 3) % 64);
+        prompt_a[i] = tok;
+        prompt_b[i] = tok;
+    }
+    for (split_pos..prompt_a.len) |i| {
+        prompt_a[i] = @intCast((i * 5 + 7) % 64);
+        prompt_b[i] = @intCast((63 - (i * 13) % 64));
+    }
+
+    const cfg_q64 = generation.SessionConfig{
+        .mode = .hier_gen,
+        .max_context_tokens = 256,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = 2,
+        .one_softmax_bg_mode = .hier_adaptive,
+        .sparse_router_mode = .mean_key_q,
+        .recall_repr_mode = .compressed_kv_int8,
+        .phase5_prefill_mode = .causal_group_frontier,
+        .prefill_group_q = 64,
+        .capture_exact_kv_diagnostic = true,
+    };
+
+    var sess_a = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q64);
+    defer sess_a.deinit();
+    try sess_a.prefill(&prompt_a);
+
+    var sess_b = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q64);
+    defer sess_b.deinit();
+    try sess_b.prefill(&prompt_b);
+
+    // 1. T-1=119 routed with exact T-1 eligibility (6 blocks == eligibleRecallBlockCount(119/16, 16, 16)), NOT a=64's 3!
+    const expected_elig = photon.ops.eligibleRecallBlockCount(119 / 16, 16, 16);
+    try testing.expectEqual(expected_elig, sess_a.last_eligible_blocks);
+    try testing.expectEqual(expected_elig, sess_b.last_eligible_blocks);
+
+    // 2. Changing the question at 104..119 changes nextLogits() while preserving strict prefix invariance on 0..104!
+    const lg_a = try sess_a.nextLogits();
+    const lg_b = try sess_b.nextLogits();
+    var max_logit_diff: f32 = 0.0;
+    for (lg_a, lg_b) |va, vb| {
+        try testing.expect(std.math.isFinite(va) and std.math.isFinite(vb));
+        max_logit_diff = @max(max_logit_diff, @abs(va - vb));
+    }
+    try testing.expect(max_logit_diff > 1e-3);
+
+    for (0..4) |li| {
+        const is_gdn = (pw.config.dec_gdn_mask[0] & (@as(u64, 1) << @intCast(li))) != 0;
+        if (is_gdn) continue;
+        var kv_a = try sess_a.readOracleExactKvLayer(allocator, li, 0, split_pos);
+        defer kv_a.deinit();
+        var kv_b = try sess_b.readOracleExactKvLayer(allocator, li, 0, split_pos);
+        defer kv_b.deinit();
+        const kf = try p5.computeTensorFidelity(kv_a.k, kv_b.k);
+        const vf = try p5.computeTensorFidelity(kv_a.v, kv_b.v);
+        try testing.expect(kf.max_abs_err < 1e-5);
+        try testing.expect(vf.max_abs_err < 1e-5);
+    }
+
+    // 3. Chunked prefill matches monolithic prefill bit-for-bit on logits AND activeRecallBlocks()!
+    var sess_chunk = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q64);
+    defer sess_chunk.deinit();
+    try sess_chunk.beginChunkedPrefill(&prompt_a, null, 0, null);
+    while (!(try sess_chunk.stepPrefillChunk(16))) {}
+    const cf = try p5.computeLogitFidelity(lg_a, try sess_chunk.nextLogits(), prompt_a[119]);
+    try testing.expect(cf.logits.max_abs_err < 3e-4);
+    try testing.expect(cf.argmax_match);
+    try testing.expectEqualSlices(u32, sess_a.activeRecallBlocks(), sess_chunk.activeRecallBlocks());
+
+    // 4. Edge cases: prompt.len == 1 and Q=1 (.causal_row_reference) both succeed cleanly!
+    var sess_one = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q64);
+    defer sess_one.deinit();
+    try sess_one.prefill(prompt_a[0..1]);
+    for (try sess_one.nextLogits()) |lv| try testing.expect(std.math.isFinite(lv));
+
+    var cfg_q1 = cfg_q64;
+    cfg_q1.phase5_prefill_mode = .causal_row_reference;
+    cfg_q1.prefill_group_q = 1;
+    var sess_q1 = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q1);
+    defer sess_q1.deinit();
+    try sess_q1.prefill(prompt_a[0..40]);
+    for (try sess_q1.nextLogits()) |lv| try testing.expect(std.math.isFinite(lv));
+}
+
 test "AWSP-P5-G3-MISS-DEMOTE-GPU: tight C=2 cap causal_group_frontier demotes misses with zero stateless-halo fallbacks" {
     try gpuTestMissDemotionOnMetalSession();
+}
+
+test "AWSP-P5-G3-FINAL-ROUTE-GPU: Q=64 final prompt token T-1 routes on q_{T-1} with multi-layer consensus & prefix invariance" {
+    try gpuTestFinalTokenExactRoutingQ64();
 }
