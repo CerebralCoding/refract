@@ -671,6 +671,18 @@ pub const PhotonEvalConfig = struct {
     recall_kv_cache_cap_mib: u32 = 256,
     bg_adaptive_top_m: u32 = 32,
     capture_exact_kv_diagnostic: bool = false,
+    phase5_prefill_mode: generation.session.Phase5PrefillMode = .legacy_swa,
+    prefill_group_q: u32 = 32,
+    local_swa_window_override: ?u32 = null,
+    p5_pin_sink_blocks: u32 = 1,
+    p5_router_mode: generation.session.Phase5RouterMode = .legacy,
+    p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_max_visited_nodes: u32 = 256,
+    p5_adaptive_k_min: u32 = 0,
+    p5_adaptive_k_max: u32 = 0,
+    p5_adaptive_mass_thresh: f32 = 0.0,
+    p5_query_pool_len: u32 = 8,
+    p5_max_bg_nodes: u32 = 64,
 };
 
 pub fn evalMultiWindowPhoton(
@@ -706,6 +718,18 @@ pub fn evalMultiWindowPhoton(
         .recall_kv_cache_cap_mib = eval_cfg.recall_kv_cache_cap_mib,
         .bg_adaptive_top_m = eval_cfg.bg_adaptive_top_m,
         .capture_exact_kv_diagnostic = eval_cfg.capture_exact_kv_diagnostic,
+        .phase5_prefill_mode = eval_cfg.phase5_prefill_mode,
+        .prefill_group_q = eval_cfg.prefill_group_q,
+        .local_swa_window_override = eval_cfg.local_swa_window_override,
+        .p5_pin_sink_blocks = eval_cfg.p5_pin_sink_blocks,
+        .p5_router_mode = eval_cfg.p5_router_mode,
+        .p5_cache_policy = eval_cfg.p5_cache_policy,
+        .p5_max_visited_nodes = eval_cfg.p5_max_visited_nodes,
+        .p5_adaptive_k_min = eval_cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = eval_cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = eval_cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = eval_cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = eval_cfg.p5_max_bg_nodes,
     });
     defer sess.deinit();
 
@@ -1279,6 +1303,18 @@ pub fn runNeedleSuitePhoton(
         .recall_kv_cache_cap_mib = eval_cfg.recall_kv_cache_cap_mib,
         .bg_adaptive_top_m = eval_cfg.bg_adaptive_top_m,
         .capture_exact_kv_diagnostic = eval_cfg.capture_exact_kv_diagnostic,
+        .phase5_prefill_mode = eval_cfg.phase5_prefill_mode,
+        .prefill_group_q = eval_cfg.prefill_group_q,
+        .local_swa_window_override = eval_cfg.local_swa_window_override,
+        .p5_pin_sink_blocks = eval_cfg.p5_pin_sink_blocks,
+        .p5_router_mode = eval_cfg.p5_router_mode,
+        .p5_cache_policy = eval_cfg.p5_cache_policy,
+        .p5_max_visited_nodes = eval_cfg.p5_max_visited_nodes,
+        .p5_adaptive_k_min = eval_cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = eval_cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = eval_cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = eval_cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = eval_cfg.p5_max_bg_nodes,
     });
     defer sess.deinit();
 
@@ -1696,6 +1732,18 @@ pub fn runCapabilitySuitePhoton(
         .recall_kv_cache_cap_mib = eval_cfg.recall_kv_cache_cap_mib,
         .bg_adaptive_top_m = eval_cfg.bg_adaptive_top_m,
         .capture_exact_kv_diagnostic = eval_cfg.capture_exact_kv_diagnostic,
+        .phase5_prefill_mode = eval_cfg.phase5_prefill_mode,
+        .prefill_group_q = eval_cfg.prefill_group_q,
+        .local_swa_window_override = eval_cfg.local_swa_window_override,
+        .p5_pin_sink_blocks = eval_cfg.p5_pin_sink_blocks,
+        .p5_router_mode = eval_cfg.p5_router_mode,
+        .p5_cache_policy = eval_cfg.p5_cache_policy,
+        .p5_max_visited_nodes = eval_cfg.p5_max_visited_nodes,
+        .p5_adaptive_k_min = eval_cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = eval_cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = eval_cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = eval_cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = eval_cfg.p5_max_bg_nodes,
     });
     defer sess.deinit();
 

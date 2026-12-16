@@ -13,6 +13,8 @@ const int8_kernels = @import("int8_kernels.zig");
 const vision_kernels = @import("vision_kernels.zig");
 const vision_weights = @import("vision_weights.zig");
 const photon_weights = @import("photon_weights.zig");
+pub const router_p5 = @import("photon_router_p5.zig");
+pub const cache_p5 = @import("photon_cache_policy_p5.zig");
 
 const CommandBuffer = pipeline_mod.CommandBuffer;
 const ComputeEncoder = pipeline_mod.ComputeEncoder;
@@ -46,6 +48,8 @@ pub const SessionConfig = generation.SessionConfig;
 pub const SparseRouterMode = generation.SparseRouterMode;
 pub const Phase5OracleMode = generation.session.Phase5OracleMode;
 pub const Phase5PrefillMode = generation.session.Phase5PrefillMode;
+pub const Phase5RouterMode = generation.session.Phase5RouterMode;
+pub const Phase5CachePolicy = generation.session.Phase5CachePolicy;
 pub const StopReason = generation.StopReason;
 pub const StepResult = generation.StepResult;
 pub const GenerateOptions = generation.GenerateOptions;
@@ -58,6 +62,8 @@ pub const RuntimeError = generation.GenerationError ||
     core.MetalError ||
     core.CoreError ||
     photon.Error ||
+    router_p5.RouterError ||
+    cache_p5.CachePolicyError ||
     std.mem.Allocator.Error;
 
 pub const SLICE_ALIGN: u64 = 16;
@@ -890,6 +896,14 @@ pub const MetalGpuStats = struct {
     p5_causal_prefill_groups: u64 = 0,
     p5_causal_prefill_route_evals: u64 = 0,
     p5_causal_prefill_bg_dispatches: u64 = 0,
+    /// P5-G3 extrema upper-bound router & bounded cache retention telemetry.
+    p5_router_calls: u64 = 0,
+    p5_router_visited_nodes: u64 = 0,
+    p5_router_selected_blocks_total: u64 = 0,
+    p5_router_bg_nodes_total: u64 = 0,
+    p5_router_adaptive_stops: u64 = 0,
+    p5_cache_promotions: u64 = 0,
+    p5_cache_salience_admissions: u64 = 0,
     total_gpu_ns: u64 = 0,
     total_host_encode_ns: u64 = 0,
     total_host_submit_to_complete_ns: u64 = 0,
@@ -941,8 +955,56 @@ pub const MetalMemoryReport = struct {
     compressed_kv_pinned_bytes: u64 = 0,
     compressed_kv_pinned_reserved_bytes: u64 = 0,
     compressed_kv_cap_rejected: bool = false,
+    /// P5-G3 extrema summary tree, causal query pool, and bounded cache directory host/GPU bytes (0 when disabled).
+    p5_extrema_tree_bytes: u64 = 0,
+    p5_query_pool_bytes: u64 = 0,
+    p5_cache_directory_bytes: u64 = 0,
     recall_subsystem_total_allocated_bytes: u64 = 0,
 };
+
+pub fn p5RouterScoringPolicy(mode: Phase5RouterMode) router_p5.ScoringPolicy {
+    return switch (mode) {
+        .legacy => .mean_key_centroid,
+        .extrema => .single_query_extrema,
+        .pool_max_extrema => .pool_max_extrema,
+        .pool_lse_extrema => .pool_lse_extrema,
+        .two_stage_rerank => .two_stage_rerank,
+    };
+}
+
+pub fn p5CacheRetentionPolicy(policy: Phase5CachePolicy) cache_p5.RetentionPolicy {
+    return switch (policy) {
+        .recency_ring => .recency_ring,
+        .stratified_coverage => .stratified_coverage,
+        .causal_salience_coverage => .causal_salience_coverage,
+    };
+}
+
+/// Maps a `router_p5.BgFrontierNode(level, node_index)` (fanout = `BG_TREE_FANOUT = 16`)
+/// onto the flat slot index inside `bg_summary_kv` (`L0`, `L1`, `L2`, `L3`).
+pub fn p5NodeToBgSlot(level: u8, node_index: u32, l1_base: usize, l2_base: usize, l3_base: usize) ?u32 {
+    return switch (level) {
+        0 => node_index,
+        1 => if (l1_base > 0) @intCast(l1_base + node_index) else null,
+        2 => if (l2_base > 0) @intCast(l2_base + node_index) else null,
+        3 => if (l3_base > 0) @intCast(l3_base + node_index) else null,
+        else => null,
+    };
+}
+
+pub fn p5ExtremaTreeMemoryBytes(tree: *const router_p5.ExtremaSummaryTree) u64 {
+    var total: u64 = 0;
+    for (tree.levels.items) |*lvl| {
+        const nodes: u64 = @intCast(lvl.count);
+        // 4 FP32 arrays (`k_min`, `k_max`, `mu_k`, `mu_v`) + 5 u32 metadata arrays per node
+        total += nodes * (@as(u64, @intCast(tree.kv_dim)) * 4 * @sizeOf(f32) + 5 * @sizeOf(u32));
+    }
+    return total;
+}
+
+pub fn p5QueryPoolMemoryBytes(pool: *const router_p5.CausalQueryPool) u64 {
+    return @as(u64, @intCast(pool.data.len)) * @sizeOf(f32) + @as(u64, @intCast(pool.step_ids.len)) * @sizeOf(u64);
+}
 
 fn isQueryAwareRouter(mode: SparseRouterMode) bool {
     return switch (mode) {
@@ -5150,6 +5212,20 @@ pub const MetalSession = struct {
     p5_layer_ckv_dst_slots: ?Buffer = null,
     p5_layer_bg_stride: usize = 0,
     p5_layer_ckv_stride: usize = 0,
+    // P5-G3: Extrema upper-bound summary trees, causal query pools, readback staging, and bounded cache policy directory (0 bytes when disabled).
+    p5_extrema_trees: []?router_p5.ExtremaSummaryTree = &.{},
+    p5_query_pools: []?router_p5.CausalQueryPool = &.{},
+    p5_q_readback: ?Buffer = null,
+    p5_blk_readback_k: ?Buffer = null,
+    p5_blk_readback_v: ?Buffer = null,
+    p5_blk_readback_cap: usize = 0,
+    p5_decode_pending_step: ?u64 = null,
+    p5_decode_pending_blk_commit: ?usize = null,
+    p5_cache_dir: ?cache_p5.HistoricalCacheDirectory = null,
+    p5_cache_single_slot_buf: ?Buffer = null,
+    p5_pending_salience_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    p5_pending_salience_rkv_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    p5_pending_salience_count: usize = 0,
     compressed_kv_plan: CompressedKvSubsystemPlan = .{},
     compressed_kv_i8: ?MetalKvCache = null,
     compressed_kv_index: ?CompressedKvBlockIndex = null,
@@ -5321,6 +5397,15 @@ pub const MetalSession = struct {
         if (config.phase5_oracle_mode.usesSparseHierDecode() and config.recall_repr_mode.isDiagnosticOracle()) {
             return error.InvalidSessionConfig;
         }
+        if (config.p5_router_mode.isExtrema()) {
+            if (effective_swa_window == 0) return error.UnsupportedMode;
+            if (config.p5_adaptive_k_max > photon.MAX_SPARSE_RECALL_K) return error.InvalidSessionConfig;
+            if (config.p5_adaptive_k_max > 0 and config.p5_adaptive_k_min > config.p5_adaptive_k_max) return error.InvalidSessionConfig;
+            if (config.p5_query_pool_len == 0 or config.p5_max_visited_nodes == 0) return error.InvalidSessionConfig;
+            if (std.math.isNan(config.p5_adaptive_mass_thresh) or config.p5_adaptive_mass_thresh < 0.0 or config.p5_adaptive_mass_thresh >= 1.0) {
+                return error.InvalidSessionConfig;
+            }
+        }
 
         var owned_int8: ?Int8KernelLib = if ((weights.precision.isQuantizedI8() or weights.has_hint8_weights) and borrowed_int8_kernels == null)
             try Int8KernelLib.init(device)
@@ -5460,13 +5545,14 @@ pub const MetalSession = struct {
         const dense_decode_oracle = config.recall_repr_mode == .dense_exact_kv_oracle or
             config.phase5_oracle_mode.usesDenseExactDecode();
         const need_sparse_hier = !dense_decode_oracle or causal_hier_prefill;
+        const p5_extrema_active = config.p5_router_mode.isExtrema() and need_sparse_hier and effective_swa_window > 0;
         const q_aware_router = (effective_sparse_recall_k > 0) and isQueryAwareRouter(config.sparse_router_mode) and need_sparse_hier;
-        const need_bg_summary = need_sparse_hier and (config.one_softmax_bg_mode != .none or q_aware_router or causal_hier_prefill) and effective_swa_window > 0;
+        const need_bg_summary = need_sparse_hier and (config.one_softmax_bg_mode != .none or q_aware_router or causal_hier_prefill or p5_extrema_active) and effective_swa_window > 0;
         const bg_cap: usize = if (need_bg_summary)
             (config.max_context_tokens / @max(meta_size, 1)) + 2
         else
             0;
-        const bg_is_hier = (config.one_softmax_bg_mode.isHierarchical() or causal_hier_prefill) and bg_cap > 0;
+        const bg_is_hier = (config.one_softmax_bg_mode.isHierarchical() or causal_hier_prefill or p5_extrema_active) and bg_cap > 0;
         const bg_l1_cap: usize = if (bg_is_hier) (bg_cap + BG_TREE_FANOUT - 1) / BG_TREE_FANOUT + 1 else 0;
         const bg_l2_cap: usize = if (bg_is_hier) (bg_l1_cap + BG_TREE_FANOUT - 1) / BG_TREE_FANOUT + 1 else 0;
         const bg_l3_cap: usize = if (bg_is_hier) (bg_l2_cap + BG_TREE_FANOUT - 1) / BG_TREE_FANOUT + 1 else 0;
@@ -5497,7 +5583,7 @@ pub const MetalSession = struct {
             null;
         errdefer if (oracle_exact_k) |*ok| ok.deinit();
 
-        var bg_log_w_buf: ?Buffer = if (((need_sparse_hier and config.one_softmax_bg_mode != .none) or causal_hier_prefill) and bg_cap > 0)
+        var bg_log_w_buf: ?Buffer = if (((need_sparse_hier and config.one_softmax_bg_mode != .none) or causal_hier_prefill or p5_extrema_active) and bg_cap > 0)
             try device.allocShared(bg_cap * @sizeOf(f32))
         else
             null;
@@ -5552,6 +5638,69 @@ pub const MetalSession = struct {
             null;
         errdefer if (p5_layer_ckv_dst_slots) |*b| b.deinit();
         if (p5_layer_ckv_dst_slots) |*b| @memset(try b.asSliceMut(u32), 0);
+
+        // P5-G3: Per-full-attention-layer extrema summary trees, causal query pools, and readback staging (0 bytes when `.legacy`).
+        const p5_extrema_trees: []?router_p5.ExtremaSummaryTree = if (p5_extrema_active and n_full_dec0_layers > 0 and meta_size > 0) blk: {
+            const arr = try allocator.alloc(?router_p5.ExtremaSummaryTree, cfg.decLayersAt(0));
+            @memset(arr, null);
+            break :blk arr;
+        } else &.{};
+        errdefer {
+            for (p5_extrema_trees) |*t| {
+                if (t.*) |*tree| tree.deinit();
+            }
+            if (p5_extrema_trees.len > 0) allocator.free(p5_extrema_trees);
+        }
+        const p5_query_pools: []?router_p5.CausalQueryPool = if (p5_extrema_active and n_full_dec0_layers > 0 and meta_size > 0) blk: {
+            const arr = try allocator.alloc(?router_p5.CausalQueryPool, cfg.decLayersAt(0));
+            @memset(arr, null);
+            break :blk arr;
+        } else &.{};
+        errdefer {
+            for (p5_query_pools) |*p| {
+                if (p.*) |*pool| pool.deinit();
+            }
+            if (p5_query_pools.len > 0) allocator.free(p5_query_pools);
+        }
+        if (p5_extrema_trees.len > 0) {
+            const pool_cap: usize = @max(@as(usize, config.p5_query_pool_len), 1);
+            for (0..cfg.decLayersAt(0)) |li| {
+                const is_full = (dec0_gdn_mask == 0 or li >= 64 or ((dec0_gdn_mask & (@as(u64, 1) << @intCast(li))) == 0));
+                if (!is_full) continue;
+                p5_extrema_trees[li] = try router_p5.ExtremaSummaryTree.init(
+                    allocator,
+                    BG_TREE_FANOUT,
+                    meta_size,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                );
+                p5_query_pools[li] = try router_p5.CausalQueryPool.init(
+                    allocator,
+                    pool_cap,
+                    cfg.n_heads,
+                    cfg.head_dim,
+                );
+            }
+        }
+        const p5_blk_readback_cap: usize = if (p5_extrema_trees.len > 0)
+            @max((@as(usize, @max(effective_prefill_group_q, 16)) / @max(meta_size, 1)) + 2, 16)
+        else
+            0;
+        var p5_q_readback: ?Buffer = if (p5_extrema_trees.len > 0)
+            try device.allocShared(n_full_dec0_layers * cfg.n_heads * cfg.head_dim * @sizeOf(f32))
+        else
+            null;
+        errdefer if (p5_q_readback) |*b| b.deinit();
+        var p5_blk_readback_k: ?Buffer = if (p5_extrema_trees.len > 0)
+            try device.allocShared(n_full_dec0_layers * p5_blk_readback_cap * meta_size * cfg.n_kv_heads * cfg.head_dim * @sizeOf(f32))
+        else
+            null;
+        errdefer if (p5_blk_readback_k) |*b| b.deinit();
+        var p5_blk_readback_v: ?Buffer = if (p5_extrema_trees.len > 0)
+            try device.allocShared(n_full_dec0_layers * p5_blk_readback_cap * meta_size * cfg.n_kv_heads * cfg.head_dim * @sizeOf(f32))
+        else
+            null;
+        errdefer if (p5_blk_readback_v) |*b| b.deinit();
 
         // Phase IV/V: Bounded-cap per-head-token INT8 historical KV block store sized via ONE checked planner.
         const cap_bytes_requested: u64 = if (compressed_kv_cap_bytes_override) |ov|
@@ -5618,6 +5767,30 @@ pub const MetalSession = struct {
                     return error.BufferAllocationFailed;
                 }
             }
+        }
+
+        // P5-G3: Opt-in bounded historical cache retention directory under matched slot/byte cap (0 bytes when `.recency_ring`).
+        var p5_cache_dir: ?cache_p5.HistoricalCacheDirectory = null;
+        errdefer if (p5_cache_dir) |*d| d.deinit();
+        var p5_cache_single_slot_buf: ?Buffer = null;
+        errdefer if (p5_cache_single_slot_buf) |*b| b.deinit();
+        if (config.p5_cache_policy != .recency_ring and compressed_kv_i8 != null and compressed_kv_plan.slot_cap > 0) {
+            const ret_pol = p5CacheRetentionPolicy(config.p5_cache_policy);
+            const swa_blks = @max(@as(usize, effective_swa_window) / @max(meta_size, 1), 1);
+            const pin_req = @max(@as(usize, config.p5_pin_sink_blocks), 1);
+            const budget = cache_p5.CacheBudget.autoPartition(
+                ret_pol,
+                compressed_kv_plan.slot_cap,
+                pin_req,
+                swa_blks,
+                compressed_kv_plan.one_block_payload_raw_bytes,
+            );
+            p5_cache_dir = try cache_p5.HistoricalCacheDirectory.init(allocator, .{
+                .policy = ret_pol,
+                .budget = budget,
+            });
+            p5_cache_single_slot_buf = try device.allocShared(@sizeOf(u32));
+            (try p5_cache_single_slot_buf.?.asSliceMut(u32))[0] = 0;
         }
 
         var router_raw_scores: ?Buffer = if (q_aware_router and bg_cap > 0)
@@ -5752,6 +5925,16 @@ pub const MetalSession = struct {
             .p5_layer_ckv_dst_slots = p5_layer_ckv_dst_slots,
             .p5_layer_bg_stride = p5_layer_bg_stride,
             .p5_layer_ckv_stride = p5_layer_ckv_stride,
+            .p5_extrema_trees = p5_extrema_trees,
+            .p5_query_pools = p5_query_pools,
+            .p5_q_readback = p5_q_readback,
+            .p5_blk_readback_k = p5_blk_readback_k,
+            .p5_blk_readback_v = p5_blk_readback_v,
+            .p5_blk_readback_cap = p5_blk_readback_cap,
+            .p5_decode_pending_step = null,
+            .p5_decode_pending_blk_commit = null,
+            .p5_cache_dir = p5_cache_dir,
+            .p5_cache_single_slot_buf = p5_cache_single_slot_buf,
             .compressed_kv_plan = compressed_kv_plan,
             .compressed_kv_i8 = compressed_kv_i8,
             .compressed_kv_index = compressed_kv_index,
@@ -5824,6 +6007,19 @@ pub const MetalSession = struct {
         if (self.p5_layer_bg_node_ids) |*b| b.deinit();
         if (self.p5_layer_ckv_src_slots) |*b| b.deinit();
         if (self.p5_layer_ckv_dst_slots) |*b| b.deinit();
+        for (self.p5_extrema_trees) |*t| {
+            if (t.*) |*tree| tree.deinit();
+        }
+        if (self.p5_extrema_trees.len > 0) self.allocator.free(self.p5_extrema_trees);
+        for (self.p5_query_pools) |*p| {
+            if (p.*) |*pool| pool.deinit();
+        }
+        if (self.p5_query_pools.len > 0) self.allocator.free(self.p5_query_pools);
+        if (self.p5_q_readback) |*b| b.deinit();
+        if (self.p5_blk_readback_k) |*b| b.deinit();
+        if (self.p5_blk_readback_v) |*b| b.deinit();
+        if (self.p5_cache_dir) |*d| d.deinit();
+        if (self.p5_cache_single_slot_buf) |*b| b.deinit();
         if (self.compressed_kv_i8) |*ckv| ckv.deinit();
         if (self.compressed_kv_index) |*idx| idx.deinit();
         if (self.compressed_kv_src_slots) |*b| b.deinit();
@@ -6091,6 +6287,16 @@ pub const MetalSession = struct {
         if (self.compressed_kv_index) |*idx| idx.reset();
         self.bg_blocks_written = 0;
         for (self.causal_group_routes) |*r| r.* = .{};
+        for (self.p5_extrema_trees) |*t| {
+            if (t.*) |*tree| tree.reset();
+        }
+        for (self.p5_query_pools) |*p| {
+            if (p.*) |*pool| pool.reset();
+        }
+        self.p5_decode_pending_step = null;
+        self.p5_decode_pending_blk_commit = null;
+        if (self.p5_cache_dir) |*d| d.reset();
+        self.p5_pending_salience_count = 0;
         self.router_scores_pending_elig = 0;
         self.router_refresh_events = 0;
         self.last_eligible_blocks = 0;
@@ -6171,6 +6377,16 @@ pub const MetalSession = struct {
         if (self.compressed_kv_index) |*idx| idx.reset();
         self.bg_blocks_written = 0;
         for (self.causal_group_routes) |*r| r.* = .{};
+        for (self.p5_extrema_trees) |*t| {
+            if (t.*) |*tree| tree.reset();
+        }
+        for (self.p5_query_pools) |*p| {
+            if (p.*) |*pool| pool.reset();
+        }
+        self.p5_decode_pending_step = null;
+        self.p5_decode_pending_blk_commit = null;
+        if (self.p5_cache_dir) |*d| d.reset();
+        self.p5_pending_salience_count = 0;
         self.router_scores_pending_elig = 0;
         self.last_eligible_blocks = 0;
         self.history_tokens.clearAndFree(self.allocator);
@@ -6497,12 +6713,562 @@ pub const MetalSession = struct {
         return self.effective_prefill_group_q;
     }
 
+    pub fn p5RouterActive(self: *const MetalSession) bool {
+        return self.p5_extrema_trees.len > 0;
+    }
+
+    pub fn p5ExtremaTree(self: *const MetalSession, layer_idx: usize) ?*const router_p5.ExtremaSummaryTree {
+        if (layer_idx >= self.p5_extrema_trees.len) return null;
+        return if (self.p5_extrema_trees[layer_idx]) |*t| t else null;
+    }
+
+    pub fn p5CacheDirectory(self: *const MetalSession) ?*const cache_p5.HistoricalCacheDirectory {
+        return if (self.p5_cache_dir) |*d| d else null;
+    }
+
+    fn p5EffectiveAdaptiveKMax(self: *const MetalSession) usize {
+        const base_k: usize = @intCast(self.effective_sparse_recall_k);
+        if (self.config.p5_adaptive_k_max > 0) {
+            return @min(@as(usize, self.config.p5_adaptive_k_max), photon.MAX_SPARSE_RECALL_K);
+        }
+        return base_k;
+    }
+
+    fn p5FullLayerOrdinal(self: *const MetalSession, layer_idx: usize) usize {
+        const cfg = &self.weights.config;
+        const mask: u64 = if (cfg.has_gdn_layers) cfg.dec_gdn_mask[0] else 0;
+        var ord: usize = 0;
+        for (0..layer_idx) |li| {
+            if (mask == 0 or li >= 64 or ((mask & (@as(u64, 1) << @intCast(li))) == 0)) ord += 1;
+        }
+        return ord;
+    }
+
+    /// GPU-to-GPU blit copy of one compressed INT8 KV slot (`src_slot -> dst_slot`) across all
+    /// active full-attention layers when `HistoricalCacheDirectory` promotes a displaced recent block
+    /// into the stratified coverage or causal salience tier.
+    fn runBlitPromoteCompressedKvSlot(self: *MetalSession, src_slot: u32, dst_slot: u32) RuntimeError!void {
+        if (src_slot == dst_slot) return;
+        const ckv = if (self.compressed_kv_i8) |*c| c else return;
+        const cfg = &self.weights.config;
+        const B = self.cum_strides[cfg.num_levels];
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const i8_blk_bytes: u64 = @intCast(B * kv_dim);
+        const scale_blk_bytes: u64 = @intCast(B * cfg.n_kv_heads * @sizeOf(f32));
+        const src_i8_off = @as(u64, src_slot) * i8_blk_bytes;
+        const dst_i8_off = @as(u64, dst_slot) * i8_blk_bytes;
+        const src_sc_off = @as(u64, src_slot) * scale_blk_bytes;
+        const dst_sc_off = @as(u64, dst_slot) * scale_blk_bytes;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        for (0..cfg.decLayersAt(0)) |li| {
+            if (!ckv.hasLayer(li)) continue;
+            const bufs = try ckv.layerBuffers(li);
+            try cmd.encodeBlitCopy(bufs.k_cache.buffer, bufs.k_cache.offset + src_i8_off, bufs.k_cache.buffer, bufs.k_cache.offset + dst_i8_off, i8_blk_bytes);
+            try cmd.encodeBlitCopy(bufs.v_cache.buffer, bufs.v_cache.offset + src_i8_off, bufs.v_cache.buffer, bufs.v_cache.offset + dst_i8_off, i8_blk_bytes);
+            if (bufs.k_scales) |ks| {
+                try cmd.encodeBlitCopy(ks.buffer, ks.offset + src_sc_off, ks.buffer, ks.offset + dst_sc_off, scale_blk_bytes);
+            }
+            if (bufs.v_scales) |vs| {
+                try cmd.encodeBlitCopy(vs.buffer, vs.offset + src_sc_off, vs.buffer, vs.offset + dst_sc_off, scale_blk_bytes);
+            }
+        }
+        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g3_cache_promote_blit");
+        self.recordCommandTiming(sample, false, 1);
+    }
+
+    /// Ingests one newly completed block `blk_id` into `p5_cache_dir`, executing a GPU blit promotion
+    /// BEFORE returning the target write slot whenever a displaced recent block is promoted to
+    /// coverage or salience. Returns the destination slot to quantize `blk_id` into (or `null` if skipped).
+    fn planP5CacheSingleBlockIngest(
+        self: *MetalSession,
+        blk_id: usize,
+        step_id: u64,
+    ) RuntimeError!?u32 {
+        const dir = if (self.p5_cache_dir) |*d| d else return null;
+        const cfg = &self.weights.config;
+        const B = self.cum_strides[cfg.num_levels];
+
+        // Snapshot the recent-ring slot that may be displaced so we can detect recent -> coverage/salience promotion.
+        const rec_cap = dir.rec_end - dir.pin_end;
+        var pre_rec_slot: ?u32 = null;
+        var pre_displaced_blk: ?usize = null;
+        if (rec_cap > 0 and blk_id >= dir.pin_end and dir.lookup(blk_id).hit == false) {
+            const rs: u32 = @intCast(dir.pin_end + (dir.recent_cursor % rec_cap));
+            pre_rec_slot = rs;
+            if (dir.slots[rs].blk_id >= 0) {
+                pre_displaced_blk = @intCast(dir.slots[rs].blk_id);
+            }
+        }
+
+        const res = try dir.ingestBlock(blk_id, step_id);
+        if (pre_displaced_blk) |old_blk| {
+            if (pre_rec_slot) |old_slot| {
+                const after = dir.lookup(old_blk);
+                if (after.hit and after.slot != null and after.slot.? != old_slot) {
+                    try self.runBlitPromoteCompressedKvSlot(old_slot, after.slot.?);
+                    self.gpu_stats.p5_cache_promotions += 1;
+                }
+            }
+        }
+
+        if (res.reason == .already_resident) {
+            self.gpu_stats.compressed_kv_writes_skipped_dedup += 1;
+            return null;
+        }
+        if (!res.admitted or res.slot == null) {
+            self.gpu_stats.compressed_kv_writes_skipped_cap += 1;
+            return null;
+        }
+        self.gpu_stats.compressed_kv_writes_committed += 1;
+        if (res.evicted_blk_id != null) {
+            self.gpu_stats.compressed_kv_evictions += 1;
+        }
+        if (self.compressed_kv_i8) |*ckv| {
+            ckv.len = dir.used_slots * B;
+        }
+        return res.slot.?;
+    }
+
+    /// Quantizes ONE freshly materialized block from `recall_kv` (`src_tok_offset`) or `swa_kv` ring
+    /// directly into `compressed_kv_i8[dst_slot]` across all active full-attention layers.
+    fn quantizeSingleBlockToCompressedKvSlot(
+        self: *MetalSession,
+        src_kv: *const MetalKvCache,
+        src_tok_offset: usize,
+        ring_cap: usize,
+        dst_slot: u32,
+    ) RuntimeError!void {
+        const ckv = if (self.compressed_kv_i8) |*c| c else return;
+        const slot_buf = if (self.p5_cache_single_slot_buf) |*b| b else return;
+        const cfg = &self.weights.config;
+        const B = self.cum_strides[cfg.num_levels];
+        const slot_cap = ckv.capacity / @max(B, 1);
+        if (slot_cap == 0 or dst_slot >= slot_cap) return;
+
+        (try slot_buf.asSliceMut(u32))[0] = dst_slot;
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            for (0..cfg.decLayersAt(0)) |li| {
+                if (!ckv.hasLayer(li) or !src_kv.hasLayer(li)) continue;
+                const src_bufs = try src_kv.layerBuffers(li);
+                const ckv_bufs = try ckv.layerBuffers(li);
+                try self.kernels.encodeQuantizeKvBlocksI8Checked(
+                    &enc,
+                    src_bufs.k_cache,
+                    src_bufs.v_cache,
+                    BufferSlice.whole(slot_buf),
+                    ckv_bufs.k_cache,
+                    ckv_bufs.v_cache,
+                    ckv_bufs.k_scales.?,
+                    ckv_bufs.v_scales.?,
+                    src_tok_offset,
+                    1,
+                    B,
+                    ring_cap,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    slot_cap,
+                );
+            }
+            enc.memoryBarrier();
+            enc.end();
+        }
+        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g3_cache_quantize_blk");
+        self.recordCommandTiming(sample, false, 1);
+    }
+
+    /// Appends `n_blks` completed post-RoPE K/V blocks per full-attention layer from `p5_blk_readback_{k,v}`
+    /// into each layer's `ExtremaSummaryTree`.
+    fn commitP5ExtremaBlocksFromStaging(self: *MetalSession, n_blks: usize) RuntimeError!void {
+        if (n_blks == 0 or self.p5_extrema_trees.len == 0) return;
+        const cfg = &self.weights.config;
+        const B = self.cum_strides[cfg.num_levels];
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const blk_floats = B * kv_dim;
+        const layer_stride = self.p5_blk_readback_cap * blk_floats;
+        const k_all = try self.p5_blk_readback_k.?.asSliceConst(f32);
+        const v_all = try self.p5_blk_readback_v.?.asSliceConst(f32);
+
+        var full_ord: usize = 0;
+        for (0..cfg.decLayersAt(0)) |li| {
+            const tree_ptr = if (self.p5_extrema_trees[li]) |*t| t else continue;
+            const base = full_ord * layer_stride;
+            for (0..n_blks) |bi| {
+                const off = base + bi * blk_floats;
+                _ = try tree_ptr.appendBlock(k_all[off .. off + blk_floats], v_all[off .. off + blk_floats], B);
+            }
+            full_ord += 1;
+        }
+    }
+
+    /// Runs `router_p5.refineDisjointFrontier` on layer `layer_idx`'s `ExtremaSummaryTree` + `CausalQueryPool`
+    /// over `[0, elig_blocks)` strictly causally at `step_id`, writing sorted exact block IDs (`out_exact`)
+    /// and translated disjoint background frontier slots/log-weights (`out_bg_ids`, `out_bg_lw`).
+    fn runP5ExtremaRouteForLayer(
+        self: *MetalSession,
+        layer_idx: usize,
+        step_id: u64,
+        elig_blocks: usize,
+        k_budget: usize,
+        pin_sink_blocks: usize,
+        out_exact: []u32,
+        out_bg_ids: ?[]u32,
+        out_bg_lw: ?[]f32,
+    ) RuntimeError!struct { exact_count: usize, bg_count: usize, result: router_p5.RefinementResult } {
+        const tree = &(self.p5_extrema_trees[layer_idx] orelse return error.InvalidSessionConfig);
+        const pool = &(self.p5_query_pools[layer_idx] orelse return error.InvalidSessionConfig);
+        const eff_elig = @min(elig_blocks, tree.leafCount());
+        if (eff_elig == 0) {
+            return .{ .exact_count = 0, .bg_count = 0, .result = .{} };
+        }
+
+        const cap_k = @min(@min(k_budget, eff_elig), out_exact.len);
+        const pin_n = @min(pin_sink_blocks, cap_k);
+        var pinned: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+        for (0..pin_n) |pi| pinned[pi] = @intCast(pi);
+
+        const k_max_rem = cap_k - pin_n;
+        const k_min_rem = @min(@as(usize, self.config.p5_adaptive_k_min), k_max_rem);
+
+        var ref_exact_buf: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+        const bg_node_cap: usize = if (out_bg_ids) |ids| @max(ids.len, 1) else @max(eff_elig, 1);
+        const bg_nodes = try self.allocator.alloc(router_p5.BgFrontierNode, bg_node_cap);
+        defer self.allocator.free(bg_nodes);
+
+        const ref_cfg = router_p5.RefinementConfig{
+            .policy = p5RouterScoringPolicy(self.config.p5_router_mode),
+            .priority_metric = .score,
+            .head_agg = .max_head,
+            .v_max = @max(@as(usize, self.config.p5_max_visited_nodes), 1),
+            .k_min = k_min_rem,
+            .k_max = k_max_rem,
+            .m_max = @max(@as(usize, self.config.p5_max_bg_nodes), 1),
+            .adaptive_mass_threshold = @as(f64, self.config.p5_adaptive_mass_thresh),
+            .max_query_step = step_id,
+            .bg_log_w_bias = self.config.bg_log_w_bias,
+        };
+
+        const res = try router_p5.refineDisjointFrontier(
+            self.allocator,
+            tree,
+            pool,
+            eff_elig,
+            pinned[0..pin_n],
+            ref_cfg,
+            ref_exact_buf[0..k_max_rem],
+            bg_nodes,
+        );
+
+        // Merge pinned sink + refined exact blocks and sort strictly ascending.
+        var total_exact: usize = 0;
+        for (0..pin_n) |pi| {
+            out_exact[total_exact] = pinned[pi];
+            total_exact += 1;
+        }
+        for (0..res.selected_exact_blocks) |ri| {
+            if (total_exact < out_exact.len) {
+                out_exact[total_exact] = ref_exact_buf[ri];
+                total_exact += 1;
+            }
+        }
+        if (total_exact > 1) {
+            std.mem.sort(u32, out_exact[0..total_exact], {}, std.sort.asc(u32));
+        }
+
+        // Translate emitted disjoint `BgFrontierNode`s to `bg_summary_kv` slot indices.
+        var bg_count: usize = 0;
+        if (out_bg_ids != null and out_bg_lw != null) {
+            const dst_ids = out_bg_ids.?;
+            const dst_lw = out_bg_lw.?;
+            const lim = @min(dst_ids.len, dst_lw.len);
+            if (res.emitted_bg_nodes > lim) return error.BufferTooSmall;
+            for (bg_nodes[0..res.emitted_bg_nodes]) |bn| {
+                const slot = p5NodeToBgSlot(bn.level, bn.node_index, self.bg_tree_l1_base, self.bg_tree_l2_base, self.bg_tree_l3_base) orelse
+                    return error.BufferTooSmall;
+                dst_ids[bg_count] = slot;
+                dst_lw[bg_count] = bn.log_weight;
+                bg_count += 1;
+            }
+        }
+
+        self.gpu_stats.p5_router_calls += 1;
+        self.gpu_stats.p5_router_visited_nodes += @intCast(res.visited_nodes);
+        self.gpu_stats.p5_router_selected_blocks_total += @intCast(total_exact);
+        self.gpu_stats.p5_router_bg_nodes_total += @intCast(res.emitted_bg_nodes);
+        if (res.budget_hit_reason == .adaptive_threshold) {
+            self.gpu_stats.p5_router_adaptive_stops += 1;
+        }
+
+        return .{ .exact_count = total_exact, .bg_count = bg_count, .result = res };
+    }
+
+    /// Runs P5-G3 extrema upper-bound routing across active decode layers (`>= minRouterLayerIdx`)
+    /// to select `self.pending_recall_blocks[0..n_sel]` with adaptive-K support.
+    fn runP5ExtremaDecodeSelection(self: *MetalSession, step_id: u64, elig_blocks: usize) RuntimeError!void {
+        const cfg = &self.weights.config;
+        const k_budget = self.p5EffectiveAdaptiveKMax();
+        if (elig_blocks == 0 or k_budget == 0) {
+            self.pending_recall_count = 0;
+            self.recall_kv_dirty = false;
+            self.resident_recall_count = 0;
+            if (self.recall_kv) |*rkv| rkv.len = 0;
+            return;
+        }
+
+        const min_l = self.minRouterLayerIdx();
+        const votes = try self.allocator.alloc(u32, elig_blocks);
+        defer self.allocator.free(votes);
+        @memset(votes, 0);
+
+        var max_layer_k: usize = 0;
+        var any_layer_routed = false;
+        var tmp_exact: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+
+        for (0..cfg.decLayersAt(0)) |li| {
+            if (li < min_l) continue;
+            if (self.p5_extrema_trees[li] == null or self.p5_query_pools[li] == null) continue;
+            if (self.p5_query_pools[li].?.activeCount(step_id) == 0) continue;
+            const r = try self.runP5ExtremaRouteForLayer(
+                li,
+                step_id,
+                elig_blocks,
+                k_budget,
+                @intCast(self.config.p5_pin_sink_blocks),
+                &tmp_exact,
+                null,
+                null,
+            );
+            any_layer_routed = true;
+            if (r.exact_count > max_layer_k) max_layer_k = r.exact_count;
+            for (tmp_exact[0..r.exact_count]) |blk| {
+                if (blk < elig_blocks) votes[blk] += 1;
+            }
+        }
+
+        // If minRouterLayerIdx excluded all full-attn layers on tiny test configs, fall back to all full-attn layers.
+        if (!any_layer_routed) {
+            for (0..cfg.decLayersAt(0)) |li| {
+                if (self.p5_extrema_trees[li] == null or self.p5_query_pools[li] == null) continue;
+                if (self.p5_query_pools[li].?.activeCount(step_id) == 0) continue;
+                const r = try self.runP5ExtremaRouteForLayer(
+                    li,
+                    step_id,
+                    elig_blocks,
+                    k_budget,
+                    @intCast(self.config.p5_pin_sink_blocks),
+                    &tmp_exact,
+                    null,
+                    null,
+                );
+                if (r.exact_count > max_layer_k) max_layer_k = r.exact_count;
+                for (tmp_exact[0..r.exact_count]) |blk| {
+                    if (blk < elig_blocks) votes[blk] += 1;
+                }
+            }
+        }
+
+        // Select top `target_k = max_layer_k` blocks by deterministic vote count (tie-broken by smaller blk_id).
+        const target_k = @min(max_layer_k, @min(k_budget, elig_blocks));
+        const used = try self.allocator.alloc(bool, elig_blocks);
+        defer self.allocator.free(used);
+        @memset(used, false);
+
+        var n_sel: usize = 0;
+        const pin_n = @min(@as(usize, self.config.p5_pin_sink_blocks), target_k);
+        for (0..pin_n) |pi| {
+            self.pending_recall_blocks[n_sel] = @intCast(pi);
+            used[pi] = true;
+            n_sel += 1;
+        }
+        while (n_sel < target_k) {
+            var best_b: ?usize = null;
+            var best_v: u32 = 0;
+            for (0..elig_blocks) |b| {
+                if (used[b] or votes[b] == 0) continue;
+                if (best_b == null or votes[b] > best_v) {
+                    best_b = b;
+                    best_v = votes[b];
+                }
+            }
+            const pick = best_b orelse break;
+            used[pick] = true;
+            self.pending_recall_blocks[n_sel] = @intCast(pick);
+            n_sel += 1;
+        }
+        if (n_sel > 1) {
+            std.mem.sort(u32, self.pending_recall_blocks[0..n_sel], {}, std.sort.asc(u32));
+        }
+
+        self.pending_recall_count = n_sel;
+        self.recall_kv_dirty = (n_sel > 0);
+        self.last_eligible_blocks = elig_blocks;
+        self.router_refresh_events += 1;
+        if (n_sel == 0) {
+            self.resident_recall_count = 0;
+            if (self.recall_kv) |*rkv| rkv.len = 0;
+        }
+    }
+
+    /// Builds an extrema-refined disjoint background summary frontier for decode step `step_id`
+    /// covering `[0, elig_blocks) \ refined` STRICTLY ONCE.
+    fn buildP5ExtremaDecodeBgFrontier(
+        self: *MetalSession,
+        step_id: u64,
+        elig_blocks: usize,
+        refined: []const u32,
+        out_node_ids: []u32,
+        out_log_w: []f32,
+    ) RuntimeError!BgFrontierSummary {
+        const cfg = &self.weights.config;
+        // Pick the deepest full-attention layer whose query pool has an active causal query.
+        var rep_layer: ?usize = null;
+        for (0..cfg.decLayersAt(0)) |li| {
+            if (self.p5_extrema_trees[li] != null and self.p5_query_pools[li] != null) {
+                if (self.p5_query_pools[li].?.activeCount(step_id) > 0 and self.p5_extrema_trees[li].?.leafCount() >= elig_blocks) {
+                    rep_layer = li;
+                }
+            }
+        }
+        const li = rep_layer orelse {
+            return try buildDisjointBgFrontierChecked(
+                self.config.one_softmax_bg_mode,
+                elig_blocks,
+                refined,
+                null,
+                @intCast(self.config.bg_adaptive_top_m),
+                self.bg_tree_l1_base,
+                self.bg_tree_l2_base,
+                self.cum_strides[cfg.num_levels],
+                self.config.bg_log_w_bias,
+                out_node_ids,
+                out_log_w,
+            );
+        };
+        const tree = &self.p5_extrema_trees[li].?;
+        const pool = &self.p5_query_pools[li].?;
+        const lim = @min(out_node_ids.len, out_log_w.len);
+        const bg_nodes = try self.allocator.alloc(router_p5.BgFrontierNode, @max(lim, 1));
+        defer self.allocator.free(bg_nodes);
+
+        const res = try router_p5.refineDisjointFrontier(
+            self.allocator,
+            tree,
+            pool,
+            elig_blocks,
+            refined,
+            .{
+                .policy = p5RouterScoringPolicy(self.config.p5_router_mode),
+                .priority_metric = .score,
+                .head_agg = .max_head,
+                .v_max = @max(@as(usize, self.config.p5_max_visited_nodes), 1),
+                .k_min = 0,
+                .k_max = 0,
+                .m_max = @max(@as(usize, self.config.p5_max_bg_nodes), 1),
+                .adaptive_mass_threshold = 0.0,
+                .max_query_step = step_id,
+                .bg_log_w_bias = self.config.bg_log_w_bias,
+                .refine_bg_after_k_max = true,
+            },
+            &.{},
+            bg_nodes,
+        );
+        if (res.emitted_bg_nodes > lim) return error.BufferTooSmall;
+        var summary = BgFrontierSummary{
+            .frontier_len = res.emitted_bg_nodes,
+            .required_len = res.emitted_bg_nodes,
+            .covered_tokens = res.covered_eligible_tokens,
+            .truncated = false,
+        };
+        for (bg_nodes[0..res.emitted_bg_nodes], 0..) |bn, idx| {
+            const slot = p5NodeToBgSlot(bn.level, bn.node_index, self.bg_tree_l1_base, self.bg_tree_l2_base, self.bg_tree_l3_base) orelse
+                return error.BufferTooSmall;
+            out_node_ids[idx] = slot;
+            out_log_w[idx] = bn.log_weight;
+            switch (bn.level) {
+                0 => summary.l0_nodes += 1,
+                1 => summary.l1_nodes += 1,
+                else => summary.l2_nodes += 1,
+            }
+        }
+        return summary;
+    }
+
     pub fn attachStateProbe(self: *MetalSession, probe: ?*MetalStateProbe) void {
         self.state_probe = probe;
     }
 
     fn finishDecodeStepPostSubmit(self: *MetalSession) RuntimeError!void {
         self.commitPendingCompressedKvWrites();
+        const cfg = &self.weights.config;
+        const meta_size = self.cum_strides[cfg.num_levels];
+
+        // P5-G3: Commit newly completed decode block to extrema trees & bounded cache directory (with GPU promotion blit).
+        if (self.p5_decode_pending_blk_commit) |blk_id| {
+            self.p5_decode_pending_blk_commit = null;
+            if (self.p5RouterActive()) {
+                try self.commitP5ExtremaBlocksFromStaging(1);
+            }
+            if (self.p5_cache_dir != null) {
+                const step_for_blk: u64 = self.p5_decode_pending_step orelse @intCast(if (self.swa_tokens_written > 0) self.swa_tokens_written - 1 else 0);
+                if (try self.planP5CacheSingleBlockIngest(blk_id, step_for_blk)) |dst_slot| {
+                    try self.quantizeSingleBlockToCompressedKvSlot(&self.swa_kv, blk_id * meta_size, self.swa_kv.capacity, dst_slot);
+                }
+            }
+        }
+
+        // P5-G3: Quantize any miss-admitted causal salience blocks directly from `recall_kv` into `compressed_kv_i8`.
+        if (self.p5_pending_salience_count > 0) {
+            const cnt = self.p5_pending_salience_count;
+            self.p5_pending_salience_count = 0;
+            if (self.p5_cache_dir) |*dir| {
+                if (dir.config.policy == .causal_salience_coverage and self.recall_kv != null) {
+                    const step_id: u64 = self.p5_decode_pending_step orelse @intCast(if (self.swa_tokens_written > 0) self.swa_tokens_written - 1 else 0);
+                    for (0..cnt) |si| {
+                        const blk: usize = self.p5_pending_salience_blocks[si];
+                        const rkv_slot: usize = self.p5_pending_salience_rkv_slots[si];
+                        const sres = dir.recordCausalSalience(step_id, blk, 1.0, true) catch continue;
+                        if (sres.admitted_on_miss and sres.slot != null) {
+                            try self.quantizeSingleBlockToCompressedKvSlot(&self.recall_kv.?, rkv_slot * meta_size, 0, sres.slot.?);
+                            self.gpu_stats.p5_cache_salience_admissions += 1;
+                            if (self.compressed_kv_i8) |*ckv| ckv.len = dir.used_slots * meta_size;
+                        }
+                    }
+                }
+            }
+        }
+
+        // P5-G3: Push live post-RoPE decode queries into per-layer causal query pools and run extrema router if due.
+        const pending_p5_step = self.p5_decode_pending_step;
+        self.p5_decode_pending_step = null;
+        if (self.p5RouterActive() and pending_p5_step != null and self.p5_q_readback != null) {
+            const step_id = pending_p5_step.?;
+            const q_dim = cfg.n_heads * cfg.head_dim;
+            const q_all = try self.p5_q_readback.?.asSliceConst(f32);
+            var full_ord: usize = 0;
+            for (0..cfg.decLayersAt(0)) |li| {
+                const pool_ptr = if (self.p5_query_pools[li]) |*pl| pl else continue;
+                const off = full_ord * q_dim;
+                try pool_ptr.push(step_id, q_all[off .. off + q_dim]);
+                full_ord += 1;
+            }
+            if (!self.isDenseExactDecode() and self.effective_sparse_recall_k > 0 and self.bg_blocks_written > 0) {
+                self.recall_scores_pending_meta_g = 0;
+                self.router_scores_pending_elig = 0;
+                const elig_raw = photon.ops.eligibleRecallBlockCount(self.swa_tokens_written / meta_size, meta_size, self.effective_swa_window);
+                const elig = @min(elig_raw, self.bg_blocks_written);
+                const interval: usize = @max(@as(usize, self.config.router_refresh_interval), 1);
+                if (elig > 0 and (self.resident_recall_count == 0 or (self.swa_tokens_written % interval == 0))) {
+                    try self.runP5ExtremaDecodeSelection(step_id, elig);
+                }
+                return;
+            }
+        }
+
         if (self.isDenseExactDecode()) {
             self.recall_scores_pending_meta_g = 0;
             self.router_scores_pending_elig = 0;
@@ -6510,8 +7276,6 @@ pub const MetalSession = struct {
             return;
         }
         if (self.effective_sparse_recall_k == 0) return;
-        const cfg = &self.weights.config;
-        const meta_size = self.cum_strides[cfg.num_levels];
         const k_blk: usize = @intCast(self.effective_sparse_recall_k);
         const mode = self.config.sparse_router_mode;
 
@@ -6776,14 +7540,25 @@ pub const MetalSession = struct {
                 var fallback_dst_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
                 var n_fallback: usize = 0;
 
-                if (repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null and self.compressed_kv_index != null) {
+                if (repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null and (self.p5_cache_dir != null or self.compressed_kv_index != null)) {
                     const src_slots = try self.compressed_kv_src_slots.?.asSliceMut(u32);
                     const dst_slots_i8 = try self.compressed_kv_dst_slots.?.asSliceMut(u32);
                     var n_hits: usize = 0;
+                    const cur_blk = self.swa_tokens_written / @max(meta_size, 1);
+                    const cur_step_u64: u64 = @intCast(self.swa_tokens_written);
                     for (0..n_sel) |dst_slot| {
                         if (reuse_src_slot[dst_slot] != null) continue;
                         const blk = self.pending_recall_blocks[dst_slot];
-                        if (self.compressed_kv_index.?.lookupSlot(blk)) |cslot| {
+                        const hit_slot_opt: ?u32 = if (self.p5_cache_dir) |*dir| blk_l: {
+                            const lres = dir.recordLookup(blk, cur_blk, true);
+                            if (lres.hit and lres.slot != null) {
+                                _ = dir.recordCausalSalience(cur_step_u64, blk, 1.0, false) catch {};
+                                break :blk_l lres.slot.?;
+                            }
+                            break :blk_l null;
+                        } else self.compressed_kv_index.?.lookupSlot(blk);
+
+                        if (hit_slot_opt) |cslot| {
                             src_slots[n_hits] = cslot;
                             dst_slots_i8[n_hits] = @intCast(dst_slot);
                             n_hits += 1;
@@ -6794,6 +7569,11 @@ pub const MetalSession = struct {
                             n_fallback += 1;
                             self.gpu_stats.compressed_kv_misses += 1;
                             self.gpu_stats.compressed_kv_fallback_blocks += 1;
+                            if (self.p5_cache_dir != null and self.p5_pending_salience_count < photon.MAX_SPARSE_RECALL_K) {
+                                self.p5_pending_salience_blocks[self.p5_pending_salience_count] = blk;
+                                self.p5_pending_salience_rkv_slots[self.p5_pending_salience_count] = @intCast(dst_slot);
+                                self.p5_pending_salience_count += 1;
+                            }
                         }
                     }
                     if (n_hits > 0) {
@@ -7115,8 +7895,16 @@ pub const MetalSession = struct {
         if (!disable_recall_and_bg) {
             const meta_stride = self.cum_strides[cfg.num_levels];
             if (meta_stride > 0 and skv.capacity >= meta_stride and ((p + 1) % meta_stride == 0)) {
-                step_ckv_slot_slice = try self.stageCompressedKvSingleBlockWrite(p / meta_stride);
+                if (self.p5_cache_dir != null or self.p5RouterActive()) {
+                    self.p5_decode_pending_blk_commit = p / meta_stride;
+                }
+                if (self.p5_cache_dir == null) {
+                    step_ckv_slot_slice = try self.stageCompressedKvSingleBlockWrite(p / meta_stride);
+                }
             }
+        }
+        if (!disable_recall_and_bg and self.p5RouterActive()) {
+            self.p5_decode_pending_step = @intCast(p);
         }
 
         if (score_query_elig > 0 and self.router_block_scores != null) {
@@ -7137,19 +7925,22 @@ pub const MetalSession = struct {
                     const node_ids = try self.bg_frontier_ids.?.asSliceMut(u32);
                     const refined: []const u32 = if (recall_len > 0) self.resident_recall_blocks[0..self.resident_recall_count] else &.{};
                     const rscores: ?[]const f32 = if (self.router_block_scores) |*rb| try rb.asSliceConst(f32) else null;
-                    const fsum = try buildDisjointBgFrontierChecked(
-                        self.config.one_softmax_bg_mode,
-                        bg_cnt,
-                        refined,
-                        rscores,
-                        @intCast(self.config.bg_adaptive_top_m),
-                        self.bg_tree_l1_base,
-                        self.bg_tree_l2_base,
-                        meta_stride,
-                        self.config.bg_log_w_bias,
-                        node_ids,
-                        lw_slice,
-                    );
+                    const fsum = if (self.p5RouterActive())
+                        try self.buildP5ExtremaDecodeBgFrontier(@intCast(p), bg_cnt, refined, node_ids, lw_slice)
+                    else
+                        try buildDisjointBgFrontierChecked(
+                            self.config.one_softmax_bg_mode,
+                            bg_cnt,
+                            refined,
+                            rscores,
+                            @intCast(self.config.bg_adaptive_top_m),
+                            self.bg_tree_l1_base,
+                            self.bg_tree_l2_base,
+                            meta_stride,
+                            self.config.bg_log_w_bias,
+                            node_ids,
+                            lw_slice,
+                        );
                     if (fsum.frontier_len > 0) {
                         bg_count_step = fsum.frontier_len;
                         bg_unrefined_step = @intCast(fsum.frontier_len);
@@ -7510,7 +8301,29 @@ pub const MetalSession = struct {
                 }
             }
 
-            // 5. Query-aware router scoring, oracle K capture, and block summary for token row r_1
+            // 5. Query-aware router scoring, P5-G3 query/block staging, oracle K capture, and block summary for token row r_1
+            if ((!disable_recall_and_bg or score_query_elig > 0) and self.p5RouterActive() and self.p5_q_readback != null) {
+                const ord = self.p5FullLayerOrdinal(layer_idx);
+                const q_dst_off = @as(u64, @intCast(ord * q_dim)) * @sizeOf(f32);
+                try encodeCopyFloats(self.kernels, enc, q_tok, BufferSlice.at(&self.p5_q_readback.?, q_dst_off), 1, q_dim);
+                const meta_stride = self.cum_strides[cfg.num_levels];
+                if (!disable_recall_and_bg and meta_stride > 0 and ((p + 1) % meta_stride == 0) and self.p5_blk_readback_k != null and self.p5_blk_readback_v != null) {
+                    const blk_id = p / meta_stride;
+                    const dst_off = @as(u64, @intCast(ord * self.p5_blk_readback_cap * meta_stride * kv_dim)) * @sizeOf(f32);
+                    try self.kernels.encodeKvRingUnpackHalo(
+                        enc,
+                        ring_bufs.k_cache,
+                        ring_bufs.v_cache,
+                        BufferSlice.at(&self.p5_blk_readback_k.?, dst_off),
+                        BufferSlice.at(&self.p5_blk_readback_v.?, dst_off),
+                        meta_stride,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        blk_id * meta_stride,
+                        skv.capacity,
+                    );
+                }
+            }
             if (score_query_elig > 0 and layer_idx >= min_router_layer and self.router_raw_scores != null and self.router_block_scores != null and self.bg_summary_kv != null) {
                 const mode = self.config.sparse_router_mode;
                 const mode_code = routerScoreModeCode(mode);
@@ -7729,8 +8542,16 @@ pub const MetalSession = struct {
         if (!disable_recall_and_bg and m == 1) {
             const meta_stride = self.cum_strides[cfg.num_levels];
             if (meta_stride > 0 and skv.capacity >= meta_stride and ((p + 1) % meta_stride == 0)) {
-                step_ckv_slot_slice = try self.stageCompressedKvSingleBlockWrite(p / meta_stride);
+                if (self.p5_cache_dir != null or self.p5RouterActive()) {
+                    self.p5_decode_pending_blk_commit = p / meta_stride;
+                }
+                if (self.p5_cache_dir == null) {
+                    step_ckv_slot_slice = try self.stageCompressedKvSingleBlockWrite(p / meta_stride);
+                }
             }
+        }
+        if (!disable_recall_and_bg and m == 1 and self.p5RouterActive()) {
+            self.p5_decode_pending_step = @intCast(p);
         }
 
         // P2-G6 / P3-G3 / P4-G4: Populate flat or disjoint hierarchical background frontier once per decode step.
@@ -7747,19 +8568,22 @@ pub const MetalSession = struct {
                     const node_ids = try self.bg_frontier_ids.?.asSliceMut(u32);
                     const refined: []const u32 = if (recall_len > 0) self.resident_recall_blocks[0..self.resident_recall_count] else &.{};
                     const rscores: ?[]const f32 = if (self.router_block_scores) |*rb| try rb.asSliceConst(f32) else null;
-                    const fsum = try buildDisjointBgFrontierChecked(
-                        self.config.one_softmax_bg_mode,
-                        bg_cnt,
-                        refined,
-                        rscores,
-                        @intCast(self.config.bg_adaptive_top_m),
-                        self.bg_tree_l1_base,
-                        self.bg_tree_l2_base,
-                        meta_stride,
-                        self.config.bg_log_w_bias,
-                        node_ids,
-                        lw_slice,
-                    );
+                    const fsum = if (self.p5RouterActive())
+                        try self.buildP5ExtremaDecodeBgFrontier(@intCast(p), bg_cnt, refined, node_ids, lw_slice)
+                    else
+                        try buildDisjointBgFrontierChecked(
+                            self.config.one_softmax_bg_mode,
+                            bg_cnt,
+                            refined,
+                            rscores,
+                            @intCast(self.config.bg_adaptive_top_m),
+                            self.bg_tree_l1_base,
+                            self.bg_tree_l2_base,
+                            meta_stride,
+                            self.config.bg_log_w_bias,
+                            node_ids,
+                            lw_slice,
+                        );
                     if (fsum.frontier_len > 0) {
                         bg_count_step = fsum.frontier_len;
                         bg_unrefined_step = @intCast(fsum.frontier_len);
@@ -7917,7 +8741,31 @@ pub const MetalSession = struct {
                     }
                 }
             }
-            // P3-G2: Query-aware candidate-space block scoring using live post-RoPE `scratch.q`.
+            // P3-G2 / P5-G3: Query-aware candidate-space block scoring & P5-G3 query/block staging using live post-RoPE `scratch.q`.
+            if ((!disable_recall_and_bg or score_query_elig > 0) and m == 1 and self.p5RouterActive() and self.p5_q_readback != null) {
+                const q_dim_s = cfg.n_heads * cfg.head_dim;
+                const kv_dim_s = cfg.n_kv_heads * cfg.head_dim;
+                const ord = self.p5FullLayerOrdinal(layer_idx);
+                const q_dst_off = @as(u64, @intCast(ord * q_dim_s)) * @sizeOf(f32);
+                try encodeCopyFloats(self.kernels, enc, scratch.q, BufferSlice.at(&self.p5_q_readback.?, q_dst_off), 1, q_dim_s);
+                const meta_stride = self.cum_strides[cfg.num_levels];
+                if (!disable_recall_and_bg and meta_stride > 0 and ((p + 1) % meta_stride == 0) and self.p5_blk_readback_k != null and self.p5_blk_readback_v != null) {
+                    const blk_id = p / meta_stride;
+                    const dst_off = @as(u64, @intCast(ord * self.p5_blk_readback_cap * meta_stride * kv_dim_s)) * @sizeOf(f32);
+                    try self.kernels.encodeKvRingUnpackHalo(
+                        enc,
+                        ring_bufs.k_cache,
+                        ring_bufs.v_cache,
+                        BufferSlice.at(&self.p5_blk_readback_k.?, dst_off),
+                        BufferSlice.at(&self.p5_blk_readback_v.?, dst_off),
+                        meta_stride,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        blk_id * meta_stride,
+                        skv.capacity,
+                    );
+                }
+            }
             if (score_query_elig > 0 and m == 1 and layer_idx >= min_router_layer and self.router_raw_scores != null and self.router_block_scores != null and self.bg_summary_kv != null) {
                 const mode = self.config.sparse_router_mode;
                 const mode_code = routerScoreModeCode(mode);
@@ -8664,9 +9512,9 @@ pub const MetalSession = struct {
         const use_tok_nax_f16 = !has_gate and (stack.precision == .i8_row_f16) and !stack.has_hint8 and sub_lin.useNaxF16(m);
 
         // Stage compressed-KV slot allocations for newly completed blocks ONCE before the layer loop.
-        // Every layer reads `[0, h)` BEFORE writing `[blk_begin, blk_end)` and commits only post-CB.
+        // When `p5_cache_dir` is active, promotion blits & quantization run cleanly post-CB from intact `swa_kv`.
         errdefer self.discardPendingCompressedKvWrites();
-        const span_ckv_write_slots: ?BufferSlice = if (n_new_blks > 0)
+        const span_ckv_write_slots: ?BufferSlice = if (n_new_blks > 0 and self.p5_cache_dir == null)
             try self.stageCompressedKvTileWrites(blk_begin, n_new_blks)
         else
             null;
@@ -8927,7 +9775,50 @@ pub const MetalSession = struct {
 
             // 3. Strictly causal per-layer routing at group start `a_group` (reused verbatim on sub-group continuations).
             const route = &self.causal_group_routes[layer_idx];
-            if (elig_blocks > 0 and route.group_id != group_id) {
+            if (self.p5RouterActive() and span_start == a_group and self.p5_q_readback != null and self.p5_query_pools[layer_idx] != null) {
+                // Copy ONLY row 0 of `q_tok` (`q_a`, NEVER rows a+1..b-1!) to shared readback and warm causal query pool.
+                const q_dst_off = @as(u64, @intCast(cur_full_ord * q_dim)) * @sizeOf(f32);
+                try encodeCopyFloats(self.kernels, &enc, q_tok, BufferSlice.at(&self.p5_q_readback.?, q_dst_off), 1, q_dim);
+                enc.end();
+                enc_active = false;
+                const q_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g3_group_q_readback");
+                self.recordCommandTiming(q_sample, true, 1);
+                cmd.deinit();
+                cmd = try self.device.beginCommandBuffer();
+                enc = try cmd.beginComputeEncoderConcurrent();
+                enc_active = true;
+
+                const q_all = try self.p5_q_readback.?.asSliceConst(f32);
+                const q_a_slice = q_all[cur_full_ord * q_dim ..][0..q_dim];
+                try self.p5_query_pools[layer_idx].?.push(@intCast(a_group), q_a_slice);
+
+                if (elig_blocks > 0 and route.group_id != group_id) {
+                    route.* = .{
+                        .group_id = group_id,
+                        .hist_boundary = h,
+                        .elig_blocks = elig_blocks,
+                    };
+                    const eff_k_max = self.p5EffectiveAdaptiveKMax();
+                    const want_bg = (self.config.one_softmax_bg_mode != .none and self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null);
+                    const layer_ids_opt: ?[]u32 = if (want_bg) (try self.p5_layer_bg_node_ids.?.asSliceMut(u32))[cur_full_ord * bg_stride ..][0..bg_stride] else null;
+                    const layer_lw_opt: ?[]f32 = if (want_bg) (try self.p5_layer_bg_log_w.?.asSliceMut(f32))[cur_full_ord * bg_stride ..][0..bg_stride] else null;
+                    const p5_r = try self.runP5ExtremaRouteForLayer(
+                        layer_idx,
+                        @intCast(a_group),
+                        elig_blocks,
+                        eff_k_max,
+                        @intCast(self.config.p5_pin_sink_blocks),
+                        &route.exact_blocks,
+                        layer_ids_opt,
+                        layer_lw_opt,
+                    );
+                    route.exact_count = p5_r.exact_count;
+                    route.bg_count = p5_r.bg_count;
+                    route.bg_unrefined = @intCast(p5_r.bg_count);
+                    route.bg_use_indexed = (p5_r.bg_count > 0);
+                    self.gpu_stats.p5_causal_prefill_route_evals += 1;
+                }
+            } else if (elig_blocks > 0 and route.group_id != group_id) {
                 std.debug.assert(span_start == a_group);
                 route.* = .{
                     .group_id = group_id,
@@ -9066,15 +9957,26 @@ pub const MetalSession = struct {
                     var fallback_dst_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
                     var n_fallback: usize = 0;
 
-                    if (repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null and self.compressed_kv_index != null and self.p5_layer_ckv_src_slots != null and self.p5_layer_ckv_dst_slots != null) {
+                    if (repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null and (self.p5_cache_dir != null or self.compressed_kv_index != null) and self.p5_layer_ckv_src_slots != null and self.p5_layer_ckv_dst_slots != null) {
                         const all_src = try self.p5_layer_ckv_src_slots.?.asSliceMut(u32);
                         const all_dst = try self.p5_layer_ckv_dst_slots.?.asSliceMut(u32);
                         const src_slots = all_src[cur_full_ord * ckv_stride ..][0..ckv_stride];
                         const dst_slots_i8 = all_dst[cur_full_ord * ckv_stride ..][0..ckv_stride];
                         var n_hits: usize = 0;
+                        const cur_blk = span_start / @max(B, 1);
+                        const cur_step_u64: u64 = @intCast(span_start);
                         for (0..n_exact) |dst_slot| {
                             const blk = route.exact_blocks[dst_slot];
-                            if (self.compressed_kv_index.?.lookupSlot(blk)) |cslot| {
+                            const hit_slot_opt: ?u32 = if (self.p5_cache_dir) |*dir| blk_l: {
+                                const lres = dir.recordLookup(blk, cur_blk, true);
+                                if (lres.hit and lres.slot != null) {
+                                    _ = dir.recordCausalSalience(cur_step_u64, blk, 1.0, false) catch {};
+                                    break :blk_l lres.slot.?;
+                                }
+                                break :blk_l null;
+                            } else self.compressed_kv_index.?.lookupSlot(blk);
+
+                            if (hit_slot_opt) |cslot| {
                                 src_slots[n_hits] = cslot;
                                 dst_slots_i8[n_hits] = @intCast(dst_slot);
                                 n_hits += 1;
@@ -9131,6 +10033,28 @@ pub const MetalSession = struct {
                         enc = try cmd.beginComputeEncoderConcurrent();
                         enc_active = true;
                         try self.encodeStatelessHaloFallbackBlocks(&enc, fallback_blocks[0..n_fallback], fallback_dst_slots[0..n_fallback]);
+                        // P5-G3: If causal salience policy is active, admit missed blocks after materialization!
+                        if (self.p5_cache_dir) |*dir| {
+                            if (dir.config.policy == .causal_salience_coverage and self.compressed_kv_i8 != null) {
+                                enc.end();
+                                enc_active = false;
+                                const fbm_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g3_fb_salience_sync");
+                                self.recordCommandTiming(fbm_sample, true, 1);
+                                cmd.deinit();
+                                const cur_step_u64: u64 = @intCast(span_start);
+                                for (0..n_fallback) |fi| {
+                                    const sres = dir.recordCausalSalience(cur_step_u64, fallback_blocks[fi], 1.0, true) catch continue;
+                                    if (sres.admitted_on_miss and sres.slot != null) {
+                                        try self.quantizeSingleBlockToCompressedKvSlot(&self.recall_kv.?, @as(usize, fallback_dst_slots[fi]) * B, 0, sres.slot.?);
+                                        self.gpu_stats.p5_cache_salience_admissions += 1;
+                                        self.compressed_kv_i8.?.len = dir.used_slots * B;
+                                    }
+                                }
+                                cmd = try self.device.beginCommandBuffer();
+                                enc = try cmd.beginComputeEncoderConcurrent();
+                                enc_active = true;
+                            }
+                        }
                     }
                 }
             }
@@ -9311,6 +10235,22 @@ pub const MetalSession = struct {
                     );
                     enc.memoryBarrier();
                 }
+                if (self.p5RouterActive() and self.p5_blk_readback_k != null and self.p5_blk_readback_v != null and n_new_blks <= self.p5_blk_readback_cap) {
+                    const dst_off = @as(u64, @intCast(cur_full_ord * self.p5_blk_readback_cap * B * kv_dim)) * @sizeOf(f32);
+                    try self.kernels.encodeKvRingUnpackHalo(
+                        &enc,
+                        ring_bufs.k_cache,
+                        ring_bufs.v_cache,
+                        BufferSlice.at(&self.p5_blk_readback_k.?, dst_off),
+                        BufferSlice.at(&self.p5_blk_readback_v.?, dst_off),
+                        n_new_blks * B,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        blk_begin * B,
+                        ring_cap,
+                    );
+                    enc.memoryBarrier();
+                }
             }
         }
 
@@ -9334,6 +10274,21 @@ pub const MetalSession = struct {
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g2_causal_group");
         self.recordCommandTiming(sample, true, 1);
         self.commitPendingCompressedKvWrites();
+
+        // P5-G3: Commit newly completed post-RoPE blocks into per-layer extrema trees & bounded cache policy directory.
+        if (n_new_blks > 0) {
+            if (self.p5RouterActive() and n_new_blks <= self.p5_blk_readback_cap) {
+                try self.commitP5ExtremaBlocksFromStaging(n_new_blks);
+            }
+            if (self.p5_cache_dir != null) {
+                for (blk_begin..blk_end) |blk_id| {
+                    const blk_step: u64 = @intCast((blk_id + 1) * B - 1);
+                    if (try self.planP5CacheSingleBlockIngest(blk_id, blk_step)) |dst_slot| {
+                        try self.quantizeSingleBlockToCompressedKvSlot(&self.swa_kv, blk_id * B, ring_cap, dst_slot);
+                    }
+                }
+            }
+        }
 
         self.swa_tokens_written = span_end;
         skv.len = @min(span_end, W + 1);
@@ -10975,16 +11930,24 @@ pub const MetalSession = struct {
 
         const use_swa_prefill = active_prompt.len > 0;
         const meta_size = self.cum_strides[num_levels];
-        const swa_tile_cap: usize = if (meta_size > 0 and meta_size <= SWA_PREFILL_TILE_TOKENS)
+        const base_swa_tile_cap: usize = if (meta_size > 0 and meta_size <= SWA_PREFILL_TILE_TOKENS)
             (SWA_PREFILL_TILE_TOKENS / meta_size) * meta_size
         else
             @max(meta_size, SWA_PREFILL_TILE_TOKENS);
+        const p5_legacy_needs_ring_sync = !self.isCausalHierPrefill() and (self.p5RouterActive() or self.p5_cache_dir != null);
+        const swa_tile_cap: usize = if (p5_legacy_needs_ring_sync and meta_size > 0) blk_tc: {
+            var cap_t = @min(base_swa_tile_cap, @max((@as(usize, self.effective_swa_window) / meta_size) * meta_size, meta_size));
+            if (self.p5RouterActive() and self.p5_blk_readback_cap > 0) {
+                cap_t = @min(cap_t, self.p5_blk_readback_cap * meta_size);
+            }
+            break :blk_tc cap_t;
+        } else base_swa_tile_cap;
         const p5_mode = self.config.phase5_oracle_mode;
         const causal_hier_prefill = self.isCausalHierPrefill();
         const dense_prefill_oracle = p5_mode.usesDenseExactPrefill();
         const dense_decode_oracle = self.isDenseExactDecode();
         const router_mode = self.config.sparse_router_mode;
-        const q_aware_mode = (self.effective_sparse_recall_k > 0) and isQueryAwareRouter(router_mode) and !dense_decode_oracle;
+        const q_aware_mode = (self.effective_sparse_recall_k > 0) and (isQueryAwareRouter(router_mode) or self.p5RouterActive()) and !dense_decode_oracle;
         const prefill_num_metas: usize = if (use_swa_prefill) ((active_prompt.len - 1) / meta_size) + 1 else 0;
         const prefill_g_next: usize = if (use_swa_prefill) active_prompt.len / meta_size else 0;
         const elig_last_tok: usize = if (use_swa_prefill and self.effective_sparse_recall_k > 0)
@@ -11990,13 +12953,18 @@ pub const MetalSession = struct {
                 enc.memoryBarrier();
 
                 var tile_ckv_slots: ?BufferSlice = null;
+                var tile_blk_base: usize = 0;
+                var tile_n_blks: usize = 0;
                 if (meta_size > 0) {
                     const t_start_pos = tail_tok_start + tile_tok_off;
                     if (t_start_pos % meta_size == 0) {
                         const n_blks_tile = tile_len / meta_size;
                         if (n_blks_tile > 0) {
-                            const blk_base = t_start_pos / meta_size;
-                            tile_ckv_slots = try self.stageCompressedKvTileWrites(blk_base, n_blks_tile);
+                            tile_blk_base = t_start_pos / meta_size;
+                            tile_n_blks = n_blks_tile;
+                            if (self.p5_cache_dir == null) {
+                                tile_ckv_slots = try self.stageCompressedKvTileWrites(tile_blk_base, n_blks_tile);
+                            }
                         }
                     }
                 }
@@ -12041,13 +13009,49 @@ pub const MetalSession = struct {
                 last_tile_n_chunks = tile_n_chunks;
                 tile_tok_off += tile_len;
 
-                if (!is_last_tile) {
+                if (!is_last_tile or (p5_legacy_needs_ring_sync and tile_n_blks > 0)) {
+                    if (self.p5RouterActive() and tile_n_blks > 0 and tile_n_blks <= self.p5_blk_readback_cap and self.p5_blk_readback_k != null and self.p5_blk_readback_v != null) {
+                        const kv_dim_t = cfg.n_kv_heads * cfg.head_dim;
+                        var ord_t: usize = 0;
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            if (!skv.hasLayer(li)) continue;
+                            const rbufs = try skv.layerBuffers(li);
+                            const dst_off = @as(u64, @intCast(ord_t * self.p5_blk_readback_cap * meta_size * kv_dim_t)) * @sizeOf(f32);
+                            try self.kernels.encodeKvRingUnpackHalo(
+                                &enc,
+                                rbufs.k_cache,
+                                rbufs.v_cache,
+                                BufferSlice.at(&self.p5_blk_readback_k.?, dst_off),
+                                BufferSlice.at(&self.p5_blk_readback_v.?, dst_off),
+                                tile_n_blks * meta_size,
+                                cfg.n_kv_heads,
+                                cfg.head_dim,
+                                tile_blk_base * meta_size,
+                                skv.capacity,
+                            );
+                            ord_t += 1;
+                        }
+                        enc.memoryBarrier();
+                    }
                     enc.end();
                     enc_active = false;
                     const tile_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_swa_tile");
                     self.recordCommandTiming(tile_sample, true, 1);
                     self.commitPendingCompressedKvWrites();
                     cmd.deinit();
+
+                    if (self.p5RouterActive() and tile_n_blks > 0 and tile_n_blks <= self.p5_blk_readback_cap) {
+                        try self.commitP5ExtremaBlocksFromStaging(tile_n_blks);
+                    }
+                    if (self.p5_cache_dir != null and tile_n_blks > 0) {
+                        for (tile_blk_base .. tile_blk_base + tile_n_blks) |blk_id| {
+                            const blk_step: u64 = @intCast((blk_id + 1) * meta_size - 1);
+                            if (try self.planP5CacheSingleBlockIngest(blk_id, blk_step)) |dst_slot| {
+                                try self.quantizeSingleBlockToCompressedKvSlot(skv, blk_id * meta_size, skv.capacity, dst_slot);
+                            }
+                        }
+                    }
+
                     cmd = try self.device.beginCommandBuffer();
                     enc = try cmd.beginComputeEncoderConcurrent();
                     enc_active = true;
@@ -12086,7 +13090,7 @@ pub const MetalSession = struct {
                 var gdn_backup_buf: ?Buffer = null;
                 defer if (gdn_backup_buf) |*gb| gb.deinit();
 
-                if (!dense_decode_oracle and q_aware_mode and elig_probe > 0 and self.router_block_scores != null) {
+                if (!dense_decode_oracle and q_aware_mode and elig_probe > 0 and (self.p5RouterActive() or self.router_block_scores != null)) {
                     // Stage 2: Causal query probe on final prompt token `T_p - 1` (preserves pre-`T_p-1` GDN state).
                     cmd = try self.device.beginCommandBuffer();
                     if (self.swa_gdn.buf) |*sgb| {
@@ -12112,22 +13116,36 @@ pub const MetalSession = struct {
                     self.recordCommandTiming(s2_sample, true, 1);
                     cmd.deinit();
 
-                    const k_blk: usize = @intCast(self.effective_sparse_recall_k);
-                    const rbs = try self.router_block_scores.?.asSliceMut(f32);
-                    const n_sel = try self.selectTopKQueryAware(
-                        router_mode,
-                        rbs,
-                        elig_probe,
-                        k_blk,
-                        &self.pending_recall_blocks,
-                    );
-                    self.pending_recall_count = n_sel;
-                    self.recall_kv_dirty = (n_sel > 0);
-                    self.last_eligible_blocks = elig_probe;
-                    self.router_refresh_events += 1;
-                    if (n_sel == 0) {
-                        self.resident_recall_count = 0;
-                        if (self.recall_kv) |*rkv| rkv.len = 0;
+                    if (self.p5RouterActive() and self.p5_q_readback != null) {
+                        const q_dim_p = cfg.n_heads * cfg.head_dim;
+                        const q_all = try self.p5_q_readback.?.asSliceConst(f32);
+                        const probe_step: u64 = @intCast(active_prompt.len - 1);
+                        var ord_p: usize = 0;
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            const pool_ptr = if (self.p5_query_pools[li]) |*pl| pl else continue;
+                            const off = ord_p * q_dim_p;
+                            try pool_ptr.push(probe_step, q_all[off .. off + q_dim_p]);
+                            ord_p += 1;
+                        }
+                        try self.runP5ExtremaDecodeSelection(probe_step, elig_probe);
+                    } else {
+                        const k_blk: usize = @intCast(self.effective_sparse_recall_k);
+                        const rbs = try self.router_block_scores.?.asSliceMut(f32);
+                        const n_sel = try self.selectTopKQueryAware(
+                            router_mode,
+                            rbs,
+                            elig_probe,
+                            k_blk,
+                            &self.pending_recall_blocks,
+                        );
+                        self.pending_recall_count = n_sel;
+                        self.recall_kv_dirty = (n_sel > 0);
+                        self.last_eligible_blocks = elig_probe;
+                        self.router_refresh_events += 1;
+                        if (n_sel == 0) {
+                            self.resident_recall_count = 0;
+                            if (self.recall_kv) |*rkv| rkv.len = 0;
+                        }
                     }
                 } else if (!dense_decode_oracle and self.effective_sparse_recall_k > 0 and elig_probe > 0) {
                     const k_blk: usize = @intCast(self.effective_sparse_recall_k);
@@ -12344,6 +13362,21 @@ pub const MetalSession = struct {
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill");
         self.recordCommandTiming(sample, true, if (use_recall_prefill) 2 else 1);
         self.commitPendingCompressedKvWrites();
+        // P5-G3: Commit any final-token block/salience updates staged by Stage 3 of legacy two-stage prefill.
+        if (self.p5_decode_pending_blk_commit) |blk_id| {
+            self.p5_decode_pending_blk_commit = null;
+            if (self.p5RouterActive()) {
+                try self.commitP5ExtremaBlocksFromStaging(1);
+            }
+            if (self.p5_cache_dir != null) {
+                const blk_step: u64 = @intCast(if (active_prompt.len > 0) active_prompt.len - 1 else 0);
+                if (try self.planP5CacheSingleBlockIngest(blk_id, blk_step)) |dst_slot| {
+                    try self.quantizeSingleBlockToCompressedKvSlot(&self.swa_kv, blk_id * meta_size, self.swa_kv.capacity, dst_slot);
+                }
+            }
+        }
+        self.p5_decode_pending_step = null;
+        self.p5_pending_salience_count = 0;
 
         if (capture_out) |out_slot| {
             if (out_slot.*) |*old| old.deinit();
@@ -12811,10 +13844,18 @@ pub const MetalSession = struct {
         }
 
         const use_swa_prefill = active_prompt.len > 0;
-        const swa_tile_cap: usize = if (meta_size > 0 and meta_size <= SWA_PREFILL_TILE_TOKENS)
+        const base_swa_tile_cap: usize = if (meta_size > 0 and meta_size <= SWA_PREFILL_TILE_TOKENS)
             (SWA_PREFILL_TILE_TOKENS / meta_size) * meta_size
         else
             @max(meta_size, SWA_PREFILL_TILE_TOKENS);
+        const p5_legacy_needs_ring_sync = self.p5RouterActive() or self.p5_cache_dir != null;
+        const swa_tile_cap: usize = if (p5_legacy_needs_ring_sync and meta_size > 0) blk_tc: {
+            var cap_t = @min(base_swa_tile_cap, @max((@as(usize, self.effective_swa_window) / meta_size) * meta_size, meta_size));
+            if (self.p5RouterActive() and self.p5_blk_readback_cap > 0) {
+                cap_t = @min(cap_t, self.p5_blk_readback_cap * meta_size);
+            }
+            break :blk_tc cap_t;
+        } else base_swa_tile_cap;
         const prefill_num_metas: usize = if (use_swa_prefill) ((active_prompt.len - 1) / meta_size) + 1 else 0;
         const prefill_g_next: usize = if (use_swa_prefill) active_prompt.len / meta_size else 0;
         const prefill_max_elig: usize = if (use_swa_prefill and self.effective_sparse_recall_k > 0 and q_counts[num_levels] > 0)
@@ -13660,13 +14701,18 @@ pub const MetalSession = struct {
                 enc.memoryBarrier();
 
                 var tile_ckv_slots: ?BufferSlice = null;
+                var tile_blk_base: usize = 0;
+                var tile_n_blks: usize = 0;
                 if (meta_size > 0) {
                     const t_start_pos = tail_tok_start + tile_tok_off;
                     if (t_start_pos % meta_size == 0) {
                         const n_blks_tile = tile_len / meta_size;
                         if (n_blks_tile > 0) {
-                            const blk_base = t_start_pos / meta_size;
-                            tile_ckv_slots = try self.stageCompressedKvTileWrites(blk_base, n_blks_tile);
+                            tile_blk_base = t_start_pos / meta_size;
+                            tile_n_blks = n_blks_tile;
+                            if (self.p5_cache_dir == null) {
+                                tile_ckv_slots = try self.stageCompressedKvTileWrites(tile_blk_base, n_blks_tile);
+                            }
                         }
                     }
                 }
@@ -13711,13 +14757,49 @@ pub const MetalSession = struct {
                 last_tile_n_chunks = tile_n_chunks;
                 tile_tok_off += tile_len;
 
-                if (!is_last_tile) {
+                if (!is_last_tile or (p5_legacy_needs_ring_sync and tile_n_blks > 0)) {
+                    if (self.p5RouterActive() and tile_n_blks > 0 and tile_n_blks <= self.p5_blk_readback_cap and self.p5_blk_readback_k != null and self.p5_blk_readback_v != null) {
+                        const kv_dim_t = cfg.n_kv_heads * cfg.head_dim;
+                        var ord_t: usize = 0;
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            if (!skv.hasLayer(li)) continue;
+                            const rbufs = try skv.layerBuffers(li);
+                            const dst_off = @as(u64, @intCast(ord_t * self.p5_blk_readback_cap * meta_size * kv_dim_t)) * @sizeOf(f32);
+                            try self.kernels.encodeKvRingUnpackHalo(
+                                &enc,
+                                rbufs.k_cache,
+                                rbufs.v_cache,
+                                BufferSlice.at(&self.p5_blk_readback_k.?, dst_off),
+                                BufferSlice.at(&self.p5_blk_readback_v.?, dst_off),
+                                tile_n_blks * meta_size,
+                                cfg.n_kv_heads,
+                                cfg.head_dim,
+                                tile_blk_base * meta_size,
+                                skv.capacity,
+                            );
+                            ord_t += 1;
+                        }
+                        enc.memoryBarrier();
+                    }
                     enc.end();
                     enc_active = false;
                     const tile_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_swa_tile");
                     self.recordCommandTiming(tile_sample, true, 1);
                     self.commitPendingCompressedKvWrites();
                     cmd.deinit();
+
+                    if (self.p5RouterActive() and tile_n_blks > 0 and tile_n_blks <= self.p5_blk_readback_cap) {
+                        try self.commitP5ExtremaBlocksFromStaging(tile_n_blks);
+                    }
+                    if (self.p5_cache_dir != null and tile_n_blks > 0) {
+                        for (tile_blk_base .. tile_blk_base + tile_n_blks) |blk_id| {
+                            const blk_step: u64 = @intCast((blk_id + 1) * meta_size - 1);
+                            if (try self.planP5CacheSingleBlockIngest(blk_id, blk_step)) |dst_slot| {
+                                try self.quantizeSingleBlockToCompressedKvSlot(skv, blk_id * meta_size, skv.capacity, dst_slot);
+                            }
+                        }
+                    }
+
                     cmd = try self.device.beginCommandBuffer();
                     enc = try cmd.beginComputeEncoderConcurrent();
                     enc_active = true;
@@ -15371,7 +16453,22 @@ pub const MetalSession = struct {
         const ckv_pinned_res = if (self.compressed_kv_index) |*idx| idx.pinned_resident else false;
         const ckv_pinned_bytes: u64 = if (ckv_pinned_res) self.compressed_kv_plan.one_block_payload_raw_bytes else 0;
         const ckv_pinned_reserved: u64 = if (ckv_slot_cap > 0) self.compressed_kv_plan.one_block_payload_raw_bytes else 0;
-        const recall_sub_total = recall_kv_alloc + bg_alloc + bg_mm_alloc + router_scratch_alloc + indexer_k_alloc + ckv_sub_alloc;
+        var p5_extrema_bytes: u64 = 0;
+        for (self.p5_extrema_trees) |*t_opt| {
+            if (t_opt.*) |*t| p5_extrema_bytes += p5ExtremaTreeMemoryBytes(t);
+        }
+        if (self.p5_blk_readback_k) |*b| p5_extrema_bytes += b.allocated_bytes;
+        if (self.p5_blk_readback_v) |*b| p5_extrema_bytes += b.allocated_bytes;
+
+        var p5_qpool_bytes: u64 = 0;
+        for (self.p5_query_pools) |*p_opt| {
+            if (p_opt.*) |*p| p5_qpool_bytes += p5QueryPoolMemoryBytes(p);
+        }
+        if (self.p5_q_readback) |*b| p5_qpool_bytes += b.allocated_bytes;
+
+        const p5_cache_dir_bytes: u64 = (if (self.p5_cache_dir) |*d| d.directoryBytes() else 0) +
+            (if (self.p5_cache_single_slot_buf) |*b| b.allocated_bytes else 0);
+        const recall_sub_total = recall_kv_alloc + bg_alloc + bg_mm_alloc + router_scratch_alloc + indexer_k_alloc + ckv_sub_alloc + p5_extrema_bytes + p5_qpool_bytes + p5_cache_dir_bytes;
 
         return .{
             .enc_kv_logical_bytes = self.totalEncoderKvLogicalBytes(),
@@ -15413,6 +16510,9 @@ pub const MetalSession = struct {
             .compressed_kv_pinned_bytes = ckv_pinned_bytes,
             .compressed_kv_pinned_reserved_bytes = ckv_pinned_reserved,
             .compressed_kv_cap_rejected = self.compressed_kv_plan.cap_rejected,
+            .p5_extrema_tree_bytes = p5_extrema_bytes,
+            .p5_query_pool_bytes = p5_qpool_bytes,
+            .p5_cache_directory_bytes = p5_cache_dir_bytes,
             .recall_subsystem_total_allocated_bytes = recall_sub_total,
         };
     }

@@ -233,17 +233,37 @@ const CliOptions = struct {
     phase5_recgen_horizons_explicit: bool = false,
     phase5_free_greedy_max_new: usize = 256,
     phase5_free_greedy_windows: usize = 4,
+    // Phase V G2/G3 causal prefill, extrema router & bounded cache retention CLI controls
+    p5_prefill_mode: generation.session.Phase5PrefillMode = .legacy_swa,
+    p5_group_q: u32 = 32,
+    p5_swa_w: ?u32 = null,
+    p5_pin_sink_blocks: u32 = 1,
+    p5_include_g2: bool = false,
+    p5_router_mode: generation.session.Phase5RouterMode = .legacy,
+    p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_max_visits: u32 = 256,
+    p5_adaptive_k_min: u32 = 0,
+    p5_adaptive_k_max: u32 = 0,
+    p5_adaptive_mass_thresh: f32 = 0.0,
+    p5_query_pool_len: u32 = 8,
+    p5_max_bg_nodes: u32 = 64,
 };
 
 const CliPhase5Mode = enum {
     g1_oracle,
+    g2_oracle,
     build_chat_sanity,
     chat_sanity_eval,
     g3_needles,
     g6_recgen,
 
     fn parse(s: []const u8) ?CliPhase5Mode {
-        if (conversion.phase5_oracle.Phase5Mode.parse(s) != null) return .g1_oracle;
+        if (conversion.phase5_oracle.Phase5Mode.parse(s)) |om| {
+            return switch (om) {
+                .g1_oracle => .g1_oracle,
+                .g2_oracle => .g2_oracle,
+            };
+        }
         if (std.mem.eql(u8, s, "build_chat_sanity")) return .build_chat_sanity;
         if (std.mem.eql(u8, s, "chat_sanity_eval")) return .chat_sanity_eval;
         if (std.mem.eql(u8, s, "g3_needles")) return .g3_needles;
@@ -961,6 +981,63 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase5_free_greedy_windows = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-prefill-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_prefill_mode = generation.session.Phase5PrefillMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-group-q")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            const q_val = try std.fmt.parseInt(u32, args[i], 10);
+            if (!generation.session.Phase5PrefillMode.isValidGroupQ(q_val)) return error.InvalidArguments;
+            opts.p5_group_q = q_val;
+        } else if (std.mem.eql(u8, arg, "--p5-swa-w")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            const w_val = try std.fmt.parseInt(u32, args[i], 10);
+            if (w_val == 0) return error.InvalidArguments;
+            opts.p5_swa_w = w_val;
+        } else if (std.mem.eql(u8, arg, "--p5-pin-sink-blocks")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_pin_sink_blocks = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-include-g2")) {
+            opts.p5_include_g2 = true;
+        } else if (std.mem.eql(u8, arg, "--p5-router-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_router_mode = generation.session.Phase5RouterMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-cache-policy")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_cache_policy = generation.session.Phase5CachePolicy.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-max-visits")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_max_visits = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p5_max_visits == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-adaptive-k-min")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_adaptive_k_min = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-adaptive-k-max")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_adaptive_k_max = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p5-adaptive-mass-thresh")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_adaptive_mass_thresh = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--p5-query-pool-len")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_query_pool_len = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p5_query_pool_len == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-max-bg-nodes")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_max_bg_nodes = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p5_max_bg_nodes == 0) return error.InvalidArguments;
         } else {
             return error.InvalidArguments;
         }
@@ -1615,9 +1692,9 @@ pub fn main(init: std.process.Init) !void {
     // Experimental Phase V modes (`g1_oracle`, `build_chat_sanity`, `chat_sanity_eval`) (`exp/wsp`)
     if (opts.phase5_mode) |p5_mode| {
         switch (p5_mode) {
-            .g1_oracle => {
+            .g1_oracle, .g2_oracle => {
                 try conversion.phase5_oracle.runPhase5OraclePipeline(gpa, io, .{
-                    .mode = .g1_oracle,
+                    .mode = if (p5_mode == .g2_oracle) .g2_oracle else .g1_oracle,
                     .hf_dir = opts.hf_dir,
                     .p4_base_dir = opts.phase4_base_dir,
                     .manifest_path = opts.phase4_manifest_path,
@@ -1651,6 +1728,19 @@ pub fn main(init: std.process.Init) !void {
                     .probe_layers_csv = opts.phase5_probe_layers_csv,
                     .seed = opts.seed,
                     .load_drafter = false,
+                    .prefill_mode = opts.p5_prefill_mode,
+                    .prefill_group_q = opts.p5_group_q,
+                    .local_swa_window_override = opts.p5_swa_w,
+                    .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+                    .include_g2_cells = opts.p5_include_g2,
+                    .p5_router_mode = opts.p5_router_mode,
+                    .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_max_visited_nodes = opts.p5_max_visits,
+                    .p5_adaptive_k_min = opts.p5_adaptive_k_min,
+                    .p5_adaptive_k_max = opts.p5_adaptive_k_max,
+                    .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
+                    .p5_query_pool_len = opts.p5_query_pool_len,
+                    .p5_max_bg_nodes = opts.p5_max_bg_nodes,
                 }, out);
             },
             .build_chat_sanity => {
@@ -1851,6 +1941,18 @@ pub fn main(init: std.process.Init) !void {
             .allow_confirmation = opts.phase3_allow_confirmation,
             .expected_manifest_sha256 = opts.phase4_expected_manifest_sha,
             .seed = opts.seed,
+            .p5_prefill_mode = opts.p5_prefill_mode,
+            .p5_group_q = opts.p5_group_q,
+            .p5_swa_w_override = opts.p5_swa_w,
+            .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+            .p5_router_mode = opts.p5_router_mode,
+            .p5_cache_policy = opts.p5_cache_policy,
+            .p5_max_visited_nodes = opts.p5_max_visits,
+            .p5_adaptive_k_min = opts.p5_adaptive_k_min,
+            .p5_adaptive_k_max = opts.p5_adaptive_k_max,
+            .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
+            .p5_query_pool_len = opts.p5_query_pool_len,
+            .p5_max_bg_nodes = opts.p5_max_bg_nodes,
         }, out);
         return;
     }

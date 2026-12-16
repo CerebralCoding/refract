@@ -104,6 +104,19 @@ pub const Phase4Config = struct {
     measurement_mode: []const u8 = "direct_monotonic",
     load_drafter: bool = false,
     seed: u64 = 2026_0401,
+    // Phase V G2/G3 opt-in runtime ablation knobs (defaults preserve exact Phase IV behavior)
+    p5_prefill_mode: generation.session.Phase5PrefillMode = .legacy_swa,
+    p5_group_q: u32 = 32,
+    p5_swa_w_override: ?u32 = null,
+    p5_pin_sink_blocks: u32 = 1,
+    p5_router_mode: generation.session.Phase5RouterMode = .legacy,
+    p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_max_visited_nodes: u32 = 256,
+    p5_adaptive_k_min: u32 = 0,
+    p5_adaptive_k_max: u32 = 0,
+    p5_adaptive_mass_thresh: f32 = 0.0,
+    p5_query_pool_len: u32 = 8,
+    p5_max_bg_nodes: u32 = 64,
 };
 
 fn utcNowIso8601(buf: *[32]u8) []const u8 {
@@ -779,6 +792,18 @@ fn runG2Eval(
             .recall_halo_blocks = cfg.recall_halo_blocks,
             .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
             .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+            .phase5_prefill_mode = cfg.p5_prefill_mode,
+            .prefill_group_q = cfg.p5_group_q,
+            .local_swa_window_override = cfg.p5_swa_w_override,
+            .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+            .p5_router_mode = cfg.p5_router_mode,
+            .p5_cache_policy = cfg.p5_cache_policy,
+            .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
+            .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
+            .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
+            .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
+            .p5_query_pool_len = cfg.p5_query_pool_len,
+            .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
         }, cfg.model_label);
         defer cand.deinit();
 
@@ -1369,6 +1394,18 @@ fn runG6Capabilities(
             .recall_halo_blocks = cfg.recall_halo_blocks,
             .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
             .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+            .phase5_prefill_mode = cfg.p5_prefill_mode,
+            .prefill_group_q = cfg.p5_group_q,
+            .local_swa_window_override = cfg.p5_swa_w_override,
+            .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+            .p5_router_mode = cfg.p5_router_mode,
+            .p5_cache_policy = cfg.p5_cache_policy,
+            .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
+            .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
+            .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
+            .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
+            .p5_query_pool_len = cfg.p5_query_pool_len,
+            .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
         }, cfg.model_label);
         std.debug.print("  [P4-G6 Cap PHOTON {s}] total={d}/{d} | math={d}/{d} ifeval={d}/{d} code={d}/{d} factual={d}/{d} | low_enc={d}\n", .{
             cfg.model_label, cap.totalPass(), cap.totalTasks(), cap.math_pass, cap.math_total, cap.ifeval_pass, cap.ifeval_total, cap.code_pass, cap.code_total, cap.factual_pass, cap.factual_total, cap.total_lower_enc_dispatches,

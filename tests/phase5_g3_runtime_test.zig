@@ -1,0 +1,521 @@
+const std = @import("std");
+const testing = std.testing;
+const refract = @import("refract");
+
+const photon = refract.photon;
+const metal = refract.metal;
+const rt = metal.photon_runtime;
+const router_p5 = metal.photon_router_p5;
+const cache_p5 = metal.photon_cache_policy_p5;
+const generation = refract.generation;
+const reference = refract.reference;
+const p5 = refract.conversion.phase5_oracle;
+const Phase5RouterMode = generation.session.Phase5RouterMode;
+const Phase5CachePolicy = generation.session.Phase5CachePolicy;
+
+fn buildSyntheticHybridPhotonG3(
+    allocator: std.mem.Allocator,
+    seed: u64,
+    swa_window: u32,
+    dec0_layers: usize,
+) !photon.PhotonWeights {
+    var rng = reference.DeterministicRng.init(seed);
+    const mask_l0: u64 = photon.PhotonConfig.periodicGdnMask(dec0_layers, 2);
+    const pcfg = try photon.PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 1 }, .{
+        .vocab_size = 64,
+        .d_0_enc = 8,
+        .d_model = 32,
+        .d_ff = 64,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .enc_layers = &.{ 1, 1 },
+        .dec_layers = &.{ dec0_layers, 1 },
+        .local_swa_window = swa_window,
+        .sparse_recall_top_k = 4,
+        .lightning_indexer_dim = 16,
+        .lightning_indexer_heads = 2,
+        .has_gdn_layers = true,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 2,
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+        .enc_gdn_mask = &.{ 0, 0 },
+        .dec_gdn_mask = &.{ mask_l0, 0 },
+    });
+
+    var pw = try photon.PhotonWeights.allocZeroed(allocator, pcfg);
+    errdefer pw.deinit();
+    pw.is_synthetic_fixture = true;
+
+    for (try pw.dec_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.20);
+    for (try pw.enc_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.20);
+    for (try pw.lm_head.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.18);
+    if (pw.start_latent) |*sl| {
+        for (try sl.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    }
+    for (try pw.indexer_w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+    for (try pw.indexer_w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+    for (try pw.indexer_w_head.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+
+    for (pw.levels) |*lvl| {
+        switch (lvl.chunker) {
+            .rmsnorm_linear => |*cw| {
+                @memset(try cw.norm_weight.asSliceMut(f32), 1.0);
+                for (try cw.proj_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+            },
+            else => {},
+        }
+        for (try lvl.converter.weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+        for ([_]*photon.TransformerStackWeights{ &lvl.encoder, &lvl.decoder }) |st| {
+            @memset(try st.final_norm.asSliceMut(f32), 1.0);
+            for (st.layers) |*layer| {
+                @memset(try layer.attn_norm.asSliceMut(f32), 1.0);
+                @memset(try layer.ffn_norm.asSliceMut(f32), 1.0);
+                for (try layer.w_gate.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                for (try layer.w_up.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                for (try layer.w_down.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.10);
+                if (layer.layer_kind == .full_attention) {
+                    for (try layer.w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.14);
+                    for (try layer.w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.14);
+                    for (try layer.w_v.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.14);
+                    for (try layer.w_o.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.14);
+                } else if (layer.gdn) |*gw| {
+                    for (try gw.in_proj_qkv.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try gw.in_proj_z.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try gw.in_proj_a.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try gw.in_proj_b.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try gw.conv1d_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.14);
+                    for (try gw.a_log.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.25);
+                    for (try gw.dt_bias.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.20);
+                    for (try gw.out_proj.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    @memset(try gw.norm_weight.asSliceMut(f32), 1.0);
+                }
+            }
+        }
+    }
+    return pw;
+}
+
+// ============================================================================
+// CPU Acceptance Tests (AWSP-P5-G3-RUNTIME-CPU)
+// ============================================================================
+
+test "AWSP-P5-G3-RUNTIME-CPU: config enums, slot mapping, and memory accounting helpers" {
+    try testing.expectEqual(Phase5RouterMode.legacy, Phase5RouterMode.parse("legacy").?);
+    try testing.expectEqual(Phase5RouterMode.extrema, Phase5RouterMode.parse("extrema").?);
+    try testing.expectEqual(Phase5RouterMode.pool_max_extrema, Phase5RouterMode.parse("pool_max_extrema").?);
+    try testing.expectEqual(Phase5RouterMode.pool_lse_extrema, Phase5RouterMode.parse("pool_lse_extrema").?);
+    try testing.expectEqual(Phase5RouterMode.two_stage_rerank, Phase5RouterMode.parse("two_stage_rerank").?);
+    try testing.expect(Phase5RouterMode.parse("invalid") == null);
+    try testing.expect(!Phase5RouterMode.legacy.isExtrema());
+    try testing.expect(Phase5RouterMode.extrema.isExtrema());
+
+    try testing.expectEqual(Phase5CachePolicy.recency_ring, Phase5CachePolicy.parse("recency_ring").?);
+    try testing.expectEqual(Phase5CachePolicy.stratified_coverage, Phase5CachePolicy.parse("stratified_coverage").?);
+    try testing.expectEqual(Phase5CachePolicy.causal_salience_coverage, Phase5CachePolicy.parse("causal_salience_coverage").?);
+    try testing.expect(Phase5CachePolicy.parse("invalid") == null);
+
+    try testing.expectEqual(router_p5.ScoringPolicy.single_query_extrema, rt.p5RouterScoringPolicy(.extrema));
+    try testing.expectEqual(router_p5.ScoringPolicy.pool_max_extrema, rt.p5RouterScoringPolicy(.pool_max_extrema));
+    try testing.expectEqual(router_p5.ScoringPolicy.pool_lse_extrema, rt.p5RouterScoringPolicy(.pool_lse_extrema));
+    try testing.expectEqual(router_p5.ScoringPolicy.two_stage_rerank, rt.p5RouterScoringPolicy(.two_stage_rerank));
+    try testing.expectEqual(cache_p5.RetentionPolicy.stratified_coverage, rt.p5CacheRetentionPolicy(.stratified_coverage));
+    try testing.expectEqual(cache_p5.RetentionPolicy.causal_salience_coverage, rt.p5CacheRetentionPolicy(.causal_salience_coverage));
+
+    // Bg summary slot translation across levels 0..3 + fail-closed on unsupported level
+    try testing.expectEqual(@as(?u32, 7), rt.p5NodeToBgSlot(0, 7, 100, 110, 115));
+    try testing.expectEqual(@as(?u32, 102), rt.p5NodeToBgSlot(1, 2, 100, 110, 115));
+    try testing.expectEqual(@as(?u32, 111), rt.p5NodeToBgSlot(2, 1, 100, 110, 115));
+    try testing.expectEqual(@as(?u32, 115), rt.p5NodeToBgSlot(3, 0, 100, 110, 115));
+    try testing.expectEqual(@as(?u32, null), rt.p5NodeToBgSlot(4, 0, 100, 110, 115));
+    try testing.expectEqual(@as(?u32, null), rt.p5NodeToBgSlot(1, 0, 0, 0, 0));
+}
+
+test "AWSP-P5-G3-RUNTIME-CPU: extrema tree upper bound, adaptive K stopping, and zero future leakage" {
+    const allocator = testing.allocator;
+    var rng = reference.DeterministicRng.init(2026_5301);
+
+    const B: usize = 16;
+    const n_heads: usize = 4;
+    const n_kv_heads: usize = 2;
+    const head_dim: usize = 8;
+    const kv_dim = n_kv_heads * head_dim;
+    const q_dim = n_heads * head_dim;
+    const elig_blks: usize = 20;
+
+    var tree = try router_p5.ExtremaSummaryTree.init(allocator, rt.BG_TREE_FANOUT, B, n_kv_heads, head_dim);
+    defer tree.deinit();
+    var pool = try router_p5.CausalQueryPool.init(allocator, 8, n_heads, head_dim);
+    defer pool.deinit();
+
+    // Synthesize 20 post-RoPE blocks with a strong needle embedded in block 5!
+    const all_k = try allocator.alloc(f32, elig_blks * B * kv_dim);
+    defer allocator.free(all_k);
+    const all_v = try allocator.alloc(f32, elig_blks * B * kv_dim);
+    defer allocator.free(all_v);
+    for (all_k) |*v| v.* = rng.nextNormal(0.35);
+    for (all_v) |*v| v.* = rng.nextNormal(0.35);
+
+    var q_needle: [q_dim]f32 = undefined;
+    for (&q_needle) |*v| v.* = rng.nextNormal(1.2);
+    // Embed needle span in block 5 strongly aligned with head 0 of q_needle so its
+    // conservative Jensen lower bound Z_E dominates the remaining frontier upper bound Z_F_ub.
+    for (4..10) |slot| {
+        const needle_tok = 5 * B + slot;
+        for (0..head_dim) |c| {
+            all_k[needle_tok * kv_dim + c] = q_needle[c] * 8.0;
+        }
+    }
+
+    for (0..elig_blks) |b| {
+        const off = b * B * kv_dim;
+        _ = try tree.appendBlock(all_k[off .. off + B * kv_dim], all_v[off .. off + B * kv_dim], B);
+    }
+    try pool.push(320, &q_needle);
+
+    try testing.expect(rt.p5ExtremaTreeMemoryBytes(&tree) > 0);
+    try testing.expect(rt.p5QueryPoolMemoryBytes(&pool) > 0);
+
+    // 1. Strict upper-bound check across EVERY node at EVERY level of the tree!
+    const scale = router_p5.attentionScale(head_dim);
+    const gsize = n_heads / n_kv_heads;
+    for (0..tree.height()) |lvl| {
+        for (0..tree.levelCount(lvl)) |ni| {
+            const view = tree.nodeView(.{ .level = @intCast(lvl), .index = @intCast(ni) });
+            const nb = router_p5.scoreNodeGqa(view, &q_needle, n_heads, n_kv_heads, head_dim, .max_head, 1.0, .{});
+            var exact_max: f64 = -std.math.inf(f64);
+            for (view.tok_start..view.tok_end) |t| {
+                for (0..n_heads) |hi| {
+                    const kh = hi / gsize;
+                    var dot: f64 = 0.0;
+                    for (0..head_dim) |c| {
+                        dot += @as(f64, q_needle[hi * head_dim + c]) * @as(f64, all_k[(t * n_kv_heads + kh) * head_dim + c]);
+                    }
+                    exact_max = @max(exact_max, dot * scale);
+                }
+            }
+            try testing.expect(nb.upper_logit + 1e-6 >= exact_max);
+        }
+    }
+
+    // 2. Adaptive K stopping: strong needle in block 5 makes Z_E dominate Z_F_ub after K=1 -> early stop!
+    var out_exact_adapt: [8]u32 = @splat(0);
+    var out_bg_adapt: [64]router_p5.BgFrontierNode = undefined;
+    const pinned = [_]u32{0};
+    const res_adapt = try router_p5.refineDisjointFrontier(
+        allocator,
+        &tree,
+        &pool,
+        elig_blks,
+        &pinned,
+        .{
+            .policy = .single_query_extrema,
+            .v_max = 256,
+            .k_min = 1,
+            .k_max = 8,
+            .m_max = 64,
+            .adaptive_mass_threshold = 0.25,
+            .max_query_step = 320,
+        },
+        &out_exact_adapt,
+        &out_bg_adapt,
+    );
+    try testing.expect(res_adapt.selected_exact_blocks >= 1);
+    try testing.expect(res_adapt.selected_exact_blocks < 8);
+    try testing.expectEqual(router_p5.BudgetHitReason.adaptive_threshold, res_adapt.budget_hit_reason);
+    // Needle block 5 MUST be selected!
+    var found_needle = false;
+    for (out_exact_adapt[0..res_adapt.selected_exact_blocks]) |b| {
+        if (b == 5) found_needle = true;
+    }
+    try testing.expect(found_needle);
+
+    // 3. Zero future leakage: append 12 future blocks AND push a future query at step 999 ->
+    //    re-running refineDisjointFrontier(elig_blks=20, max_query_step=320) MUST be 100% BIT-IDENTICAL!
+    for (0..12) |_| {
+        var fk: [B * kv_dim]f32 = undefined;
+        var fv: [B * kv_dim]f32 = undefined;
+        for (&fk) |*v| v.* = rng.nextNormal(25.0);
+        for (&fv) |*v| v.* = rng.nextNormal(25.0);
+        _ = try tree.appendBlock(&fk, &fv, B);
+    }
+    var q_future: [q_dim]f32 = undefined;
+    for (&q_future) |*v| v.* = -q_needle[0] * 100.0;
+    try pool.push(999, &q_future);
+
+    var out_exact_after: [8]u32 = @splat(0);
+    var out_bg_after: [64]router_p5.BgFrontierNode = undefined;
+    const res_after = try router_p5.refineDisjointFrontier(
+        allocator,
+        &tree,
+        &pool,
+        elig_blks,
+        &pinned,
+        .{
+            .policy = .single_query_extrema,
+            .v_max = 256,
+            .k_min = 1,
+            .k_max = 8,
+            .m_max = 64,
+            .adaptive_mass_threshold = 0.25,
+            .max_query_step = 320,
+        },
+        &out_exact_after,
+        &out_bg_after,
+    );
+    try testing.expectEqual(res_adapt.selected_exact_blocks, res_after.selected_exact_blocks);
+    try testing.expectEqual(res_adapt.emitted_bg_nodes, res_after.emitted_bg_nodes);
+    try testing.expectEqualSlices(u32, out_exact_adapt[0..res_adapt.selected_exact_blocks], out_exact_after[0..res_after.selected_exact_blocks]);
+    for (0..res_adapt.emitted_bg_nodes) |i| {
+        try testing.expectEqual(out_bg_adapt[i].level, out_bg_after[i].level);
+        try testing.expectEqual(out_bg_adapt[i].node_index, out_bg_after[i].node_index);
+        try testing.expectEqual(out_bg_adapt[i].log_weight, out_bg_after[i].log_weight);
+    }
+}
+
+test "AWSP-P5-G3-RUNTIME-CPU: stratified and causal_salience cache policies preserve distant blocks vs recency_ring" {
+    const allocator = testing.allocator;
+    const total_slots: usize = 12;
+    const total_blks: usize = 64;
+    const bytes_per_slot: u64 = 532_480;
+
+    var dir_rec = try cache_p5.HistoricalCacheDirectory.init(allocator, .{
+        .policy = .recency_ring,
+        .budget = cache_p5.CacheBudget.autoPartition(.recency_ring, total_slots, 1, 8, bytes_per_slot),
+    });
+    defer dir_rec.deinit();
+
+    var dir_strat = try cache_p5.HistoricalCacheDirectory.init(allocator, .{
+        .policy = .stratified_coverage,
+        .budget = cache_p5.CacheBudget.autoPartition(.stratified_coverage, total_slots, 1, 8, bytes_per_slot),
+    });
+    defer dir_strat.deinit();
+
+    var dir_sal = try cache_p5.HistoricalCacheDirectory.init(allocator, .{
+        .policy = .causal_salience_coverage,
+        .budget = cache_p5.CacheBudget.autoPartition(.causal_salience_coverage, total_slots, 1, 8, bytes_per_slot),
+    });
+    defer dir_sal.deinit();
+
+    // All three policies operate under identical slot and byte caps!
+    try testing.expectEqual(try dir_rec.config.budget.historicalPayloadBytes(), try dir_strat.config.budget.historicalPayloadBytes());
+    try testing.expectEqual(try dir_rec.config.budget.historicalPayloadBytes(), try dir_sal.config.budget.historicalPayloadBytes());
+
+    // Stream 64 blocks, with causal salience accesses on distant block 3 at steps 6, 24, and 48.
+    for (0..total_blks) |b| {
+        const step: u64 = @intCast(b);
+        _ = try dir_rec.ingestBlock(b, step);
+        _ = try dir_strat.ingestBlock(b, step);
+        _ = try dir_sal.ingestBlock(b, step);
+        if (b == 6 or b == 24 or b == 48) {
+            _ = try dir_sal.recordCausalSalience(step, 3, 2.5, true);
+        }
+    }
+
+    // Count distant non-sink resident blocks `b in [1 .. 45)` (far older than recent ring window [57..64)!).
+    var dist_rec: usize = 0;
+    var dist_strat: usize = 0;
+    var dist_sal: usize = 0;
+    for (1..45) |b| {
+        if (dir_rec.lookup(b).hit) dist_rec += 1;
+        if (dir_strat.lookup(b).hit) dist_strat += 1;
+        if (dir_sal.lookup(b).hit) dist_sal += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), dist_rec);
+    try testing.expect(dist_strat >= 2);
+    try testing.expect(dist_sal >= 2);
+    try testing.expect(dir_sal.lookup(3).hit);
+    // Sink block 0 is pinned in all three policies.
+    try testing.expect(dir_rec.lookup(0).hit);
+    try testing.expect(dir_strat.lookup(0).hit);
+    try testing.expect(dir_sal.lookup(0).hit);
+
+    // Compile-time semantic type-check of all GPU tests (zero GPU execution in CPU test!).
+    _ = &gpuTestExtremaTreeUpperBoundOnGpuKeys;
+    _ = &gpuTestAdaptiveKAndQueryPoolOnMetalSession;
+    _ = &gpuTestCacheRetentionPoliciesOnMetalSession;
+}
+
+// ============================================================================
+// GPU Acceptance Tests (AWSP-P5-G3-RUNTIME-GPU)
+// ============================================================================
+
+fn gpuTestExtremaTreeUpperBoundOnGpuKeys() !void {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    var pw = try buildSyntheticHybridPhotonG3(allocator, 2026_5302, 16, 4);
+    defer pw.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    var prompt: [80]u32 = undefined;
+    for (&prompt, 0..) |*tok, i| tok.* = @intCast((i * 11 + 5) % 64);
+
+    var sess = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, .{
+        .mode = .hier_gen,
+        .max_context_tokens = 256,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = 2,
+        .one_softmax_bg_mode = .hier_adaptive,
+        .recall_repr_mode = .compressed_kv_int8,
+        .phase5_prefill_mode = .causal_group_frontier,
+        .prefill_group_q = 32,
+        .p5_router_mode = .extrema,
+        .p5_max_visited_nodes = 128,
+        .capture_exact_kv_diagnostic = true,
+    });
+    defer sess.deinit();
+    try sess.prefill(&prompt);
+
+    try testing.expect(sess.p5RouterActive());
+    try testing.expect(sess.gpu_stats.p5_router_calls > 0);
+    try testing.expect(sess.gpu_stats.p5_router_visited_nodes > 0);
+    const mem = sess.memoryReport();
+    try testing.expect(mem.p5_extrema_tree_bytes > 0);
+    try testing.expect(mem.p5_query_pool_bytes > 0);
+
+    // Verify extrema tree upper bound holds strictly against real GPU-produced post-RoPE keys!
+    const n_heads = pw.config.n_heads;
+    const n_kv_heads = pw.config.n_kv_heads;
+    const head_dim = pw.config.head_dim;
+    const gsize = n_heads / n_kv_heads;
+    const scale = router_p5.attentionScale(head_dim);
+    var rng = reference.DeterministicRng.init(9991);
+    const q_probe = try allocator.alloc(f32, n_heads * head_dim);
+    defer allocator.free(q_probe);
+    for (q_probe) |*v| v.* = rng.nextNormal(1.0);
+
+    for (0..4) |li| {
+        const tree = sess.p5ExtremaTree(li) orelse continue;
+        try testing.expectEqual(@as(usize, 5), tree.leafCount()); // 80 / 16 = 5 blocks
+        var exact_kv = try sess.readOracleExactKvLayer(allocator, li, 0, prompt.len);
+        defer exact_kv.deinit();
+
+        for (0..tree.height()) |lvl| {
+            for (0..tree.levelCount(lvl)) |ni| {
+                const view = tree.nodeView(.{ .level = @intCast(lvl), .index = @intCast(ni) });
+                const nb = router_p5.scoreNodeGqa(view, q_probe, n_heads, n_kv_heads, head_dim, .max_head, 1.0, .{});
+                var exact_max: f64 = -std.math.inf(f64);
+                for (view.tok_start..view.tok_end) |t| {
+                    for (0..n_heads) |hi| {
+                        const kh = hi / gsize;
+                        var dot: f64 = 0.0;
+                        for (0..head_dim) |c| {
+                            dot += @as(f64, q_probe[hi * head_dim + c]) * @as(f64, exact_kv.k[(t * n_kv_heads + kh) * head_dim + c]);
+                        }
+                        exact_max = @max(exact_max, dot * scale);
+                    }
+                }
+                try testing.expect(nb.upper_logit + 1e-5 >= exact_max);
+            }
+        }
+    }
+}
+
+fn gpuTestAdaptiveKAndQueryPoolOnMetalSession() !void {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    var pw = try buildSyntheticHybridPhotonG3(allocator, 2026_5303, 16, 4);
+    defer pw.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    var prompt: [80]u32 = undefined;
+    for (&prompt, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % 64);
+
+    for ([_]Phase5RouterMode{ .pool_max_extrema, .pool_lse_extrema, .two_stage_rerank }) |rmode| {
+        var sess = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, .{
+            .mode = .rec_gen,
+            .max_context_tokens = 256,
+            .sampling = .{ .mode = .greedy },
+            .sparse_recall_top_k_override = 4,
+            .one_softmax_bg_mode = .hier_adaptive,
+            .recall_repr_mode = .compressed_kv_int8,
+            .phase5_oracle_mode = .hs,
+            .prefill_group_q = 32,
+            .p5_router_mode = rmode,
+            .p5_max_visited_nodes = 128,
+            .p5_adaptive_k_min = 1,
+            .p5_adaptive_k_max = 4,
+            .p5_adaptive_mass_thresh = 0.5,
+            .p5_query_pool_len = 4,
+        });
+        defer sess.deinit();
+        try sess.prefill(&prompt);
+        for (0..8) |si| {
+            _ = try sess.stepForcedToken(@intCast((si * 3 + 2) % 64));
+        }
+        try testing.expectEqual(@as(u64, 0), sess.gpu_stats.lower_encoder_decode_dispatches);
+        try testing.expect(sess.gpu_stats.p5_router_calls > 0);
+        for (try sess.nextLogits()) |lv| {
+            try testing.expect(std.math.isFinite(lv));
+        }
+    }
+}
+
+fn gpuTestCacheRetentionPoliciesOnMetalSession() !void {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    var pw = try buildSyntheticHybridPhotonG3(allocator, 2026_5304, 16, 4);
+    defer pw.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    // 160 tokens = 10 blocks of B=16; cap compressed KV to ~64 KiB so only ~4-6 slots fit (forced evictions!).
+    var prompt: [160]u32 = undefined;
+    for (&prompt, 0..) |*tok, i| tok.* = @intCast((i * 13 + 7) % 64);
+    const tight_cap_bytes: u64 = 128 * 1024;
+
+    for ([_]Phase5CachePolicy{ .recency_ring, .stratified_coverage, .causal_salience_coverage }) |pol| {
+        var sess = try metal.MetalSession.initWithCompressedKvByteCap(allocator, &device, &kernels, &gpu_w, .{
+            .mode = .hier_gen,
+            .max_context_tokens = 256,
+            .sampling = .{ .mode = .greedy },
+            .sparse_recall_top_k_override = 2,
+            .one_softmax_bg_mode = .hier_adaptive,
+            .recall_repr_mode = .compressed_kv_int8,
+            .phase5_prefill_mode = .causal_group_frontier,
+            .prefill_group_q = 32,
+            .p5_router_mode = .extrema,
+            .p5_cache_policy = pol,
+        }, tight_cap_bytes);
+        defer sess.deinit();
+        try sess.prefill(&prompt);
+        for (0..8) |si| {
+            _ = try sess.stepForcedToken(@intCast((si * 7 + 1) % 64));
+        }
+        for (try sess.nextLogits()) |lv| {
+            try testing.expect(std.math.isFinite(lv));
+        }
+        if (pol != .recency_ring) {
+            try testing.expect(sess.p5CacheDirectory() != null);
+            try testing.expect(sess.memoryReport().p5_cache_directory_bytes > 0);
+        }
+    }
+}
+
+test "AWSP-P5-G3-RUNTIME-GPU: extrema tree upper bound on real GPU post-RoPE keys" {
+    try gpuTestExtremaTreeUpperBoundOnGpuKeys();
+}
+
+test "AWSP-P5-G3-RUNTIME-GPU: adaptive K and causal query pool modes on MetalSession" {
+    try gpuTestAdaptiveKAndQueryPoolOnMetalSession();
+}
+
+test "AWSP-P5-G3-RUNTIME-GPU: stratified and causal_salience cache retention policies under tight byte cap" {
+    try gpuTestCacheRetentionPoliciesOnMetalSession();
+}

@@ -190,6 +190,44 @@ pub const Phase5PrefillMode = enum(u8) {
     }
 };
 
+/// Opt-in Phase V (P5-G3) hierarchical extrema upper-bound router policy.
+/// Default `.legacy` keeps existing Phase III/IV `sparse_router_mode` with zero P5 extrema overhead.
+pub const Phase5RouterMode = enum(u8) {
+    legacy = 0,
+    extrema = 1,
+    pool_max_extrema = 2,
+    pool_lse_extrema = 3,
+    two_stage_rerank = 4,
+
+    pub fn parse(s: []const u8) ?Phase5RouterMode {
+        if (std.mem.eql(u8, s, "legacy")) return .legacy;
+        if (std.mem.eql(u8, s, "extrema")) return .extrema;
+        if (std.mem.eql(u8, s, "pool_max_extrema")) return .pool_max_extrema;
+        if (std.mem.eql(u8, s, "pool_lse_extrema")) return .pool_lse_extrema;
+        if (std.mem.eql(u8, s, "two_stage_rerank")) return .two_stage_rerank;
+        return null;
+    }
+
+    pub fn isExtrema(self: Phase5RouterMode) bool {
+        return self != .legacy;
+    }
+};
+
+/// Opt-in Phase V (P5-G3) bounded compressed-KV historical cache retention policy under matched slot/byte cap.
+/// Default `.recency_ring` preserves Phase IV sink+recency ring behavior.
+pub const Phase5CachePolicy = enum(u8) {
+    recency_ring = 0,
+    stratified_coverage = 1,
+    causal_salience_coverage = 2,
+
+    pub fn parse(s: []const u8) ?Phase5CachePolicy {
+        if (std.mem.eql(u8, s, "recency_ring")) return .recency_ring;
+        if (std.mem.eql(u8, s, "stratified_coverage")) return .stratified_coverage;
+        if (std.mem.eql(u8, s, "causal_salience_coverage")) return .causal_salience_coverage;
+        return null;
+    }
+};
+
 /// Opt-in sparse fine-block router policy for Phase III (P3-G1 diagnostics & P3-G2 causal query-aware routing).
 /// Default `.lightning_indexer` preserves 100% canonical ADR-0007 behavior.
 pub const SparseRouterMode = enum(u8) {
@@ -365,6 +403,22 @@ pub const SessionConfig = struct {
     local_swa_window_override: ?u32 = null,
     /// Number of initial sink blocks pinned as exact recalls in causal hierarchical prefill (`[0 .. pin)`).
     p5_pin_sink_blocks: u32 = 1,
+    /// Opt-in Phase V (P5-G3) hierarchical extrema upper-bound router policy (default `.legacy` = Phase IV router).
+    p5_router_mode: Phase5RouterMode = .legacy,
+    /// Opt-in Phase V (P5-G3) bounded compressed-KV retention policy under matched slot/byte cap.
+    p5_cache_policy: Phase5CachePolicy = .recency_ring,
+    /// Hard budget `V_max` on visited/scored tree nodes per P5-G3 extrema refinement call.
+    p5_max_visited_nodes: u32 = 256,
+    /// Minimum exact recalled blocks before conservative adaptive-K early stopping may trigger.
+    p5_adaptive_k_min: u32 = 0,
+    /// Optional upper bound `K_max` on exact recalled blocks for adaptive-K (`0` = use `effective_sparse_recall_k`).
+    p5_adaptive_k_max: u32 = 0,
+    /// Conservative upper-mass-fraction stopping threshold `Z_F_ub / (Z_E + Z_F_ub)` in `(0, 1)`; `<= 0` disables early stop.
+    p5_adaptive_mass_thresh: f32 = 0.0,
+    /// Rolling causal query pool length `|Q_t|` for `.pool_max_extrema` / `.pool_lse_extrema` / `.two_stage_rerank`.
+    p5_query_pool_len: u32 = 8,
+    /// Hard budget `M_max` on emitted disjoint background summary frontier nodes for P5-G3 extrema routing.
+    p5_max_bg_nodes: u32 = 64,
 };
 
 pub const SessionReleaseReport = struct {

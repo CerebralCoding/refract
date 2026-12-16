@@ -16,6 +16,8 @@ const MetalSession = metal.MetalSession;
 const MetalStateProbe = metal.photon_runtime.MetalStateProbe;
 pub const Phase5OracleMode = generation.session.Phase5OracleMode;
 pub const Phase5PrefillMode = generation.session.Phase5PrefillMode;
+pub const Phase5RouterMode = generation.session.Phase5RouterMode;
+pub const Phase5CachePolicy = generation.session.Phase5CachePolicy;
 
 pub const DEFAULT_PHASE5_LEDGER_PATH: []const u8 = "docs/experiments/wsp/phase5_ledger.jsonl";
 pub const DECOMPOSITION_IDENTITY_TOL: f64 = 1e-12;
@@ -1217,6 +1219,15 @@ pub const Phase5OracleConfig = struct {
     local_swa_window_override: ?u32 = null,
     p5_pin_sink_blocks: u32 = 1,
     include_g2_cells: bool = false,
+    // Phase V G3 extrema upper-bound router & bounded cache retention controls
+    p5_router_mode: Phase5RouterMode = .legacy,
+    p5_cache_policy: Phase5CachePolicy = .recency_ring,
+    p5_max_visited_nodes: u32 = 256,
+    p5_adaptive_k_min: u32 = 0,
+    p5_adaptive_k_max: u32 = 0,
+    p5_adaptive_mass_thresh: f32 = 0.0,
+    p5_query_pool_len: u32 = 8,
+    p5_max_bg_nodes: u32 = 64,
 };
 
 fn utcNowIso8601(buf: *[32]u8) []const u8 {
@@ -1367,6 +1378,14 @@ pub fn evalOracleCell(
         .prefill_group_q = cfg.prefill_group_q,
         .local_swa_window_override = cfg.local_swa_window_override,
         .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+        .p5_router_mode = cfg.p5_router_mode,
+        .p5_cache_policy = cfg.p5_cache_policy,
+        .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
+        .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
+        .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
+        .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
+        .p5_query_pool_len = cfg.p5_query_pool_len,
+        .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
     });
     defer sess.deinit();
 
@@ -1508,6 +1527,14 @@ pub fn runStateFidelitySweep(
                 .prefill_group_q = c.prefill_group_q,
                 .local_swa_window_override = c.local_swa_window_override,
                 .p5_pin_sink_blocks = c.p5_pin_sink_blocks,
+                .p5_router_mode = c.p5_router_mode,
+                .p5_cache_policy = c.p5_cache_policy,
+                .p5_max_visited_nodes = c.p5_max_visited_nodes,
+                .p5_adaptive_k_min = c.p5_adaptive_k_min,
+                .p5_adaptive_k_max = c.p5_adaptive_k_max,
+                .p5_adaptive_mass_thresh = c.p5_adaptive_mass_thresh,
+                .p5_query_pool_len = c.p5_query_pool_len,
+                .p5_max_bg_nodes = c.p5_max_bg_nodes,
             };
         }
     }.run;
