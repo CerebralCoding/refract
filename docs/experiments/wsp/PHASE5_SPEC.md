@@ -178,7 +178,7 @@ Bound in [phase5_promotion_lock.json](phase5_promotion_lock.json) (`canonical_sh
 | `--p5-state-fidelity-windows` / `--p5-probe-layers` | `usize` / CSV | `1` / auto | `G1`/`G2` fidelity probes |
 | `--p5-bootstrap-resamples` | `usize` | `2000` (oracle) / `10000` (stats) | Paired bootstrap CIs |
 | `--p5-include-assistant-eos` | bool flag | `false` | Dual role-mask scoring |
-| `--p5-needle-trials` / `--p5-needle-prompt-len` / `--p5-needle-max-new` / `--p5-repr-ablation` / `--p5-no-controlled-trace` | `usize` / `usize` / `usize` / `single_op \| full_matrix` / bool | `24` / `2048` / `24` / `single_op` / `false` | `g3_needles` |
+| `--p5-needle-trials` / `--p5-needle-prompt-len` / `--p5-needle-max-new` / `--p5-repr-ablation` / `--p5-no-controlled-trace` | `usize` / `usize` / `usize` / `single_op \| all_controlled \| exact_kv \| int8_cached \| summary_only` / bool | `24` / `2048` / `24` / `single_op` / `false` | `g3_needles` |
 | `--p5-recgen-horizons` / `--p5-free-greedy-max-new` / `--p5-free-greedy-windows` | CSV / `usize` / `usize` | `64,256,512,1024,2048` / `256` / `4` | `g6_recgen` |
 | `--p5-confirm-out-dir` / `--p5-confirm-fresh-acq-dir` / `--p5-confirm-acquire-fresh` / `--p5-confirm-inventory-only` / `--p5-confirm-no-seal` | path / path / bool / bool / bool | `zig-out/phase5-confirm` / `null` / `false` / `false` / `false` | `build_confirm_corpus` |
 | `--p5-promotion-lock` / `--p5-lock-out` / `--p5-binary-path` / `--p5-build-git-sha` / `--p5-build-flags` / `--p5-dev-criterion` / `--p5-source-manifest` / `--tokenizer-json` / `--p5-chat-template` / `--p5-required-suites` / `--p5-measurement-mode` | path / string | — (`direct_monotonic`) | Lock generation & strict G7 verification |
@@ -268,6 +268,7 @@ zig-out/bin/refract-convert-p5-final --phase5-mode generate_promotion_lock \
   --p5-binary-path zig-out/bin/refract-convert-p5-final \
   --p5-build-git-sha 9d5c8d072f667158ac510cc5ba192cee0e69b4b1 \
   --p5-build-flags "-Doptimize=ReleaseFast" \
+  --p5-dev-criterion "OP-P5-Bal selected strictly on dev (4K +0.44%, 16K +4.03%, 32K +3.83%, 128K +3.37%, needles 70/72 97.2%, RecGen PASS 1K/4K/16K, 128K memory < Native i8)" \
   --native-hint8-rfrt zig-out/models/qwen38-27b-p3-256k-hint8.rfrt \
   --phase2-rfrt zig-out/models/exp-wsp-p4-qwen38-27b-fulldec1-div-256k-hint8pc.rfrt \
   --p5-prefill-mode causal_group_frontier --p5-group-q 64 --p5-swa-w 512 \
@@ -281,10 +282,12 @@ zig-out/bin/refract-convert-p5-final --phase5-mode generate_promotion_lock \
 zig-out/bin/refract-convert-p5-final --phase4-mode g2_eval \
   --hf-dir zig-out/hf-cache/Qwen3.8-27B --p4-base-dir zig-out/phase5-confirm \
   --p4-manifest zig-out/phase5-confirm/confirm_manifest.json --allow-confirmation \
+  --p5-source-manifest zig-out/phase5-confirm/sources.json \
   --p5-promotion-lock docs/experiments/wsp/phase5_promotion_lock.json \
   --p5-binary-path zig-out/bin/refract-convert-p5-final \
   --p5-build-git-sha 9d5c8d072f667158ac510cc5ba192cee0e69b4b1 \
   --p5-build-flags "-Doptimize=ReleaseFast" \
+  --p5-dev-criterion "OP-P5-Bal selected strictly on dev (4K +0.44%, 16K +4.03%, 32K +3.83%, 128K +3.37%, needles 70/72 97.2%, RecGen PASS 1K/4K/16K, 128K memory < Native i8)" \
   --p4-suite 16k --max-context 16384 \
   --native-hint8-rfrt zig-out/models/qwen38-27b-p3-256k-hint8.rfrt \
   --phase2-rfrt zig-out/models/exp-wsp-p4-qwen38-27b-fulldec1-div-256k-hint8pc.rfrt \
