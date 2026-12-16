@@ -58,10 +58,19 @@ pub const RuntimeError = generation.GenerationError ||
     photon.Error ||
     std.mem.Allocator.Error;
 
-const SLICE_ALIGN: u64 = 16;
+pub const SLICE_ALIGN: u64 = 16;
+pub const METAL_BUFFER_PAGE_BYTES: u64 = 16 * 1024;
+pub const SWA_PREFILL_TILE_TOKENS: usize = 2048;
 
 fn alignUp(val: u64, alignment: u64) u64 {
     return (val + alignment - 1) & ~(alignment - 1);
+}
+
+pub fn checkedAlignUp(val: u64, alignment: u64) RuntimeError!u64 {
+    std.debug.assert(alignment > 0 and (alignment & (alignment - 1)) == 0);
+    if (val == 0) return 0;
+    const added = std.math.add(u64, val, alignment - 1) catch return error.ByteSizeOverflow;
+    return added & ~(alignment - 1);
 }
 
 fn checkedFloatBytes(elems: usize) RuntimeError!u64 {
@@ -242,6 +251,260 @@ const TransformerScratchLayout = struct {
     }
 };
 
+/// Checked layout for a `MetalKvCache` buffer, shared identically by both capacity planners
+/// and `MetalKvCache.initCompactWithPrecision`.
+pub const MetalKvCacheLayout = struct {
+    active_layers: usize = 0,
+    n_kv_heads: usize = 0,
+    head_dim: usize = 0,
+    capacity: usize = 0,
+    precision: KvPrecision = .f32,
+    raw_logical_bytes: u64 = 0,
+    layer_bytes: u64 = 0,
+    v_base_offset: u64 = 0,
+    scale_layer_bytes: u64 = 0,
+    k_scales_offset: u64 = 0,
+    v_scales_offset: u64 = 0,
+    total_logical_capacity_bytes: u64 = 0,
+    estimated_allocated_bytes: u64 = 0,
+
+    pub fn compute(
+        active_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        precision: KvPrecision,
+    ) RuntimeError!MetalKvCacheLayout {
+        const kv_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.ShapeOverflow;
+        const per_layer_elems = std.math.mul(usize, capacity, kv_dim) catch return error.ShapeOverflow;
+
+        if (active_layers == 0 or capacity == 0 or n_kv_heads == 0 or head_dim == 0) {
+            return .{
+                .active_layers = active_layers,
+                .n_kv_heads = n_kv_heads,
+                .head_dim = head_dim,
+                .capacity = capacity,
+                .precision = precision,
+            };
+        }
+
+        const active_layers_u64: u64 = @intCast(active_layers);
+        if (precision == .f32) {
+            const layer_bytes = try checkedFloatBytes(per_layer_elems);
+            const k_total_bytes = std.math.mul(u64, active_layers_u64, layer_bytes) catch return error.ByteSizeOverflow;
+            const v_base_offset = try checkedAlignUp(k_total_bytes, SLICE_ALIGN);
+            const total_logical = std.math.add(u64, v_base_offset, k_total_bytes) catch return error.ByteSizeOverflow;
+            const raw_logical = std.math.mul(u64, 2, k_total_bytes) catch return error.ByteSizeOverflow;
+            const est_alloc = try checkedAlignUp(total_logical, METAL_BUFFER_PAGE_BYTES);
+            return .{
+                .active_layers = active_layers,
+                .n_kv_heads = n_kv_heads,
+                .head_dim = head_dim,
+                .capacity = capacity,
+                .precision = .f32,
+                .raw_logical_bytes = raw_logical,
+                .layer_bytes = layer_bytes,
+                .v_base_offset = v_base_offset,
+                .scale_layer_bytes = 0,
+                .k_scales_offset = 0,
+                .v_scales_offset = 0,
+                .total_logical_capacity_bytes = total_logical,
+                .estimated_allocated_bytes = est_alloc,
+            };
+        }
+
+        // Symmetric per-token-per-head INT8:
+        // `[active_layers, capacity, n_kv_heads, head_dim]` i8 + `[active_layers, capacity, n_kv_heads]` f32 scales.
+        // Raw unaligned bytes: `M_i8 = 2 * L_a * capacity * H_kv * (d_h + 4)`.
+        const raw_q_layer_bytes: u64 = @intCast(per_layer_elems);
+        const layer_bytes = try checkedAlignUp(raw_q_layer_bytes, SLICE_ALIGN);
+        const k_total_bytes = std.math.mul(u64, active_layers_u64, layer_bytes) catch return error.ByteSizeOverflow;
+        const v_base_offset = try checkedAlignUp(k_total_bytes, SLICE_ALIGN);
+        const kv_end = std.math.add(u64, v_base_offset, k_total_bytes) catch return error.ByteSizeOverflow;
+        const k_scales_offset = try checkedAlignUp(kv_end, SLICE_ALIGN);
+
+        const scale_elems = std.math.mul(usize, capacity, n_kv_heads) catch return error.ShapeOverflow;
+        const raw_scale_bytes = try checkedFloatBytes(scale_elems);
+        const scale_layer_bytes = try checkedAlignUp(raw_scale_bytes, SLICE_ALIGN);
+        const scales_total = std.math.mul(u64, active_layers_u64, scale_layer_bytes) catch return error.ByteSizeOverflow;
+        const k_scales_end = std.math.add(u64, k_scales_offset, scales_total) catch return error.ByteSizeOverflow;
+        const v_scales_offset = try checkedAlignUp(k_scales_end, SLICE_ALIGN);
+        const total_logical = std.math.add(u64, v_scales_offset, scales_total) catch return error.ByteSizeOverflow;
+
+        const raw_q_total = std.math.mul(u64, active_layers_u64, raw_q_layer_bytes) catch return error.ByteSizeOverflow;
+        const raw_s_total = std.math.mul(u64, active_layers_u64, raw_scale_bytes) catch return error.ByteSizeOverflow;
+        const raw_half = std.math.add(u64, raw_q_total, raw_s_total) catch return error.ByteSizeOverflow;
+        const raw_logical = std.math.mul(u64, 2, raw_half) catch return error.ByteSizeOverflow;
+        const est_alloc = try checkedAlignUp(total_logical, METAL_BUFFER_PAGE_BYTES);
+
+        return .{
+            .active_layers = active_layers,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .capacity = capacity,
+            .precision = .i8,
+            .raw_logical_bytes = raw_logical,
+            .layer_bytes = layer_bytes,
+            .v_base_offset = v_base_offset,
+            .scale_layer_bytes = scale_layer_bytes,
+            .k_scales_offset = k_scales_offset,
+            .v_scales_offset = v_scales_offset,
+            .total_logical_capacity_bytes = total_logical,
+            .estimated_allocated_bytes = est_alloc,
+        };
+    }
+};
+
+/// Input specification for planning the bounded `.compressed_kv_int8` subsystem against a byte cap.
+pub const CompressedKvCapSpec = struct {
+    active_layers: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    block_size: usize,
+    max_ctx_blks: usize,
+    max_k_slots: usize,
+    max_write_slots: usize,
+    cap_bytes: u64,
+    max_buffer_length: u64 = std.math.maxInt(u64),
+};
+
+/// Complete checked capacity plan for `.compressed_kv_int8` (payload + GPU slot buffers + host directory).
+/// Both `MetalSession.init` and capacity tests use this single source of truth.
+pub const CompressedKvSubsystemPlan = struct {
+    cap_bytes: u64 = 0,
+    slot_cap: usize = 0,
+    tokens_cap: usize = 0,
+    cap_rejected: bool = false,
+    kv_layout: MetalKvCacheLayout = .{},
+    payload_raw_bytes: u64 = 0,
+    payload_logical_bytes: u64 = 0,
+    payload_allocated_bytes: u64 = 0,
+    src_slots_logical_bytes: u64 = 0,
+    dst_slots_logical_bytes: u64 = 0,
+    write_slots_logical_bytes: u64 = 0,
+    aux_logical_bytes: u64 = 0,
+    aux_allocated_bytes: u64 = 0,
+    directory_bytes: u64 = 0,
+    subsystem_logical_bytes: u64 = 0,
+    subsystem_gpu_allocated_bytes: u64 = 0,
+    subsystem_allocated_bytes: u64 = 0,
+    one_block_payload_raw_bytes: u64 = 0,
+    one_block_subsystem_bytes: u64 = 0,
+};
+
+pub fn planCompressedKvForSlots(spec: CompressedKvCapSpec, slot_cap: usize) RuntimeError!CompressedKvSubsystemPlan {
+    if (slot_cap == 0 or spec.active_layers == 0 or spec.block_size == 0 or spec.n_kv_heads == 0 or spec.head_dim == 0) {
+        return .{ .cap_bytes = spec.cap_bytes };
+    }
+    const tokens_cap = std.math.mul(usize, slot_cap, spec.block_size) catch return error.ShapeOverflow;
+    const kv_layout = try MetalKvCacheLayout.compute(
+        spec.active_layers,
+        spec.n_kv_heads,
+        spec.head_dim,
+        tokens_cap,
+        .i8,
+    );
+    const max_k_slots = @max(spec.max_k_slots, 1);
+    const max_write_slots = @max(spec.max_write_slots, 1);
+    const src_logical = std.math.mul(u64, @intCast(max_k_slots), @sizeOf(u32)) catch return error.ByteSizeOverflow;
+    const dst_logical = std.math.mul(u64, @intCast(max_k_slots), @sizeOf(u32)) catch return error.ByteSizeOverflow;
+    const write_logical = std.math.mul(u64, @intCast(max_write_slots), @sizeOf(u32)) catch return error.ByteSizeOverflow;
+    const src_alloc = try checkedAlignUp(src_logical, METAL_BUFFER_PAGE_BYTES);
+    const dst_alloc = try checkedAlignUp(dst_logical, METAL_BUFFER_PAGE_BYTES);
+    const write_alloc = try checkedAlignUp(write_logical, METAL_BUFFER_PAGE_BYTES);
+
+    const aux_logical_ab = std.math.add(u64, src_logical, dst_logical) catch return error.ByteSizeOverflow;
+    const aux_logical = std.math.add(u64, aux_logical_ab, write_logical) catch return error.ByteSizeOverflow;
+    const aux_alloc_ab = std.math.add(u64, src_alloc, dst_alloc) catch return error.ByteSizeOverflow;
+    const aux_alloc = std.math.add(u64, aux_alloc_ab, write_alloc) catch return error.ByteSizeOverflow;
+
+    const dir_bytes = try CompressedKvBlockIndex.directoryBytesForSlots(slot_cap);
+    const sub_logical_gpu = std.math.add(u64, kv_layout.total_logical_capacity_bytes, aux_logical) catch return error.ByteSizeOverflow;
+    const sub_logical = std.math.add(u64, sub_logical_gpu, dir_bytes) catch return error.ByteSizeOverflow;
+    const sub_gpu_alloc = std.math.add(u64, kv_layout.estimated_allocated_bytes, aux_alloc) catch return error.ByteSizeOverflow;
+    const sub_alloc = std.math.add(u64, sub_gpu_alloc, dir_bytes) catch return error.ByteSizeOverflow;
+
+    return .{
+        .cap_bytes = spec.cap_bytes,
+        .slot_cap = slot_cap,
+        .tokens_cap = tokens_cap,
+        .cap_rejected = false,
+        .kv_layout = kv_layout,
+        .payload_raw_bytes = kv_layout.raw_logical_bytes,
+        .payload_logical_bytes = kv_layout.total_logical_capacity_bytes,
+        .payload_allocated_bytes = kv_layout.estimated_allocated_bytes,
+        .src_slots_logical_bytes = src_logical,
+        .dst_slots_logical_bytes = dst_logical,
+        .write_slots_logical_bytes = write_logical,
+        .aux_logical_bytes = aux_logical,
+        .aux_allocated_bytes = aux_alloc,
+        .directory_bytes = dir_bytes,
+        .subsystem_logical_bytes = sub_logical,
+        .subsystem_gpu_allocated_bytes = sub_gpu_alloc,
+        .subsystem_allocated_bytes = sub_alloc,
+    };
+}
+
+/// Sizes compressed-KV block capacity `C in [0, spec.max_ctx_blks]` via exact monotonic binary search.
+/// Fail-closed: if `cap_bytes == 0` or `C = 1` does not fit within `cap_bytes` (including alignment,
+/// 16 KiB Metal page rounding, slot buffers, and directory), returns `slot_cap = 0` with zero bytes allocated.
+pub fn planCompressedKvSubsystem(spec: CompressedKvCapSpec) CompressedKvSubsystemPlan {
+    var empty = CompressedKvSubsystemPlan{ .cap_bytes = spec.cap_bytes };
+    if (spec.active_layers == 0 or spec.block_size == 0 or spec.n_kv_heads == 0 or spec.head_dim == 0 or spec.max_ctx_blks == 0) {
+        return empty;
+    }
+
+    const one_plan = planCompressedKvForSlots(spec, 1) catch {
+        empty.cap_rejected = (spec.cap_bytes > 0);
+        return empty;
+    };
+    empty.one_block_payload_raw_bytes = one_plan.payload_raw_bytes;
+    empty.one_block_subsystem_bytes = one_plan.subsystem_allocated_bytes;
+
+    if (spec.cap_bytes == 0) {
+        return empty;
+    }
+
+    const fits = struct {
+        fn check(s: CompressedKvCapSpec, c: usize) bool {
+            const p = planCompressedKvForSlots(s, c) catch return false;
+            if (p.payload_logical_bytes > s.max_buffer_length) return false;
+            if (p.src_slots_logical_bytes > s.max_buffer_length or
+                p.dst_slots_logical_bytes > s.max_buffer_length or
+                p.write_slots_logical_bytes > s.max_buffer_length)
+            {
+                return false;
+            }
+            return p.subsystem_allocated_bytes <= s.cap_bytes;
+        }
+    }.check;
+
+    if (!fits(spec, 1)) {
+        empty.cap_rejected = true;
+        return empty;
+    }
+
+    var lo: usize = 1;
+    var hi: usize = spec.max_ctx_blks;
+    if (fits(spec, hi)) {
+        lo = hi;
+    } else {
+        while (lo < hi) {
+            const mid = lo + (hi - lo + 1) / 2;
+            if (fits(spec, mid)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+
+    var best = planCompressedKvForSlots(spec, lo) catch unreachable;
+    best.one_block_payload_raw_bytes = one_plan.payload_raw_bytes;
+    best.one_block_subsystem_bytes = one_plan.subsystem_allocated_bytes;
+    return best;
+}
+
 /// Private GPU KV cache for one PHOTON Transformer stack (`[active_layers, capacity, n_kv_heads, head_dim]`).
 /// Tracks active logical length `len <= capacity` and reports logical vs allocated GPU bytes separately.
 /// Supports exact FP32 (`.f32`, default), symmetric per-token-per-head INT8 (`.i8`, ADR-0003),
@@ -320,56 +583,7 @@ pub const MetalKvCache = struct {
             }
         }
 
-        const kv_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.ShapeOverflow;
-        const per_layer_elems = std.math.mul(usize, capacity, kv_dim) catch return error.ShapeOverflow;
-
-        if (precision == .f32) {
-            const layer_bytes = try checkedFloatBytes(per_layer_elems);
-            const k_total_bytes = std.math.mul(u64, @intCast(active_layers), layer_bytes) catch return error.ByteSizeOverflow;
-            const v_base_offset = alignUp(k_total_bytes, SLICE_ALIGN);
-            const total_logical = if (active_layers == 0 or capacity == 0)
-                0
-            else
-                std.math.add(u64, v_base_offset, k_total_bytes) catch return error.ByteSizeOverflow;
-
-            var cache = MetalKvCache{
-                .n_layers = n_layers,
-                .active_layers = active_layers,
-                .is_compact = is_compact,
-                .layer_slot = layer_slot,
-                .n_kv_heads = n_kv_heads,
-                .head_dim = head_dim,
-                .capacity = capacity,
-                .len = 0,
-                .precision = .f32,
-                .layer_bytes = layer_bytes,
-                .v_base_offset = v_base_offset,
-                .scale_layer_bytes = 0,
-                .k_scales_offset = 0,
-                .v_scales_offset = 0,
-                .total_logical_capacity_bytes = total_logical,
-                .buf = null,
-            };
-            try cache.ensureAllocated(device);
-            return cache;
-        }
-
-        // Symmetric per-token-per-head INT8: `[active_layers, capacity, n_kv_heads, head_dim]` i8 + `[active_layers, capacity, n_kv_heads]` f32 scales
-        const raw_q_layer_bytes: u64 = @intCast(per_layer_elems);
-        const layer_bytes = if (capacity == 0) 0 else alignUp(raw_q_layer_bytes, SLICE_ALIGN);
-        const k_total_bytes = std.math.mul(u64, @intCast(active_layers), layer_bytes) catch return error.ByteSizeOverflow;
-        const v_base_offset = alignUp(k_total_bytes, SLICE_ALIGN);
-        const k_scales_offset = alignUp(std.math.add(u64, v_base_offset, k_total_bytes) catch return error.ByteSizeOverflow, SLICE_ALIGN);
-
-        const scale_elems = std.math.mul(usize, capacity, n_kv_heads) catch return error.ShapeOverflow;
-        const raw_scale_bytes = try checkedFloatBytes(scale_elems);
-        const scale_layer_bytes = if (capacity == 0) 0 else alignUp(raw_scale_bytes, SLICE_ALIGN);
-        const scales_total = std.math.mul(u64, @intCast(active_layers), scale_layer_bytes) catch return error.ByteSizeOverflow;
-        const v_scales_offset = alignUp(std.math.add(u64, k_scales_offset, scales_total) catch return error.ByteSizeOverflow, SLICE_ALIGN);
-        const total_logical = if (active_layers == 0 or capacity == 0)
-            0
-        else
-            std.math.add(u64, v_scales_offset, scales_total) catch return error.ByteSizeOverflow;
+        const layout = try MetalKvCacheLayout.compute(active_layers, n_kv_heads, head_dim, capacity, precision);
 
         var cache = MetalKvCache{
             .n_layers = n_layers,
@@ -380,13 +594,13 @@ pub const MetalKvCache = struct {
             .head_dim = head_dim,
             .capacity = capacity,
             .len = 0,
-            .precision = .i8,
-            .layer_bytes = layer_bytes,
-            .v_base_offset = v_base_offset,
-            .scale_layer_bytes = scale_layer_bytes,
-            .k_scales_offset = k_scales_offset,
-            .v_scales_offset = v_scales_offset,
-            .total_logical_capacity_bytes = total_logical,
+            .precision = precision,
+            .layer_bytes = layout.layer_bytes,
+            .v_base_offset = layout.v_base_offset,
+            .scale_layer_bytes = layout.scale_layer_bytes,
+            .k_scales_offset = layout.k_scales_offset,
+            .v_scales_offset = layout.v_scales_offset,
+            .total_logical_capacity_bytes = layout.total_logical_capacity_bytes,
             .buf = null,
         };
         try cache.ensureAllocated(device);
@@ -665,6 +879,11 @@ pub const MetalGpuStats = struct {
     recall_replayed_tokens: u64 = 0,
     compressed_kv_hits: u64 = 0,
     compressed_kv_misses: u64 = 0,
+    compressed_kv_fallback_blocks: u64 = 0,
+    compressed_kv_evictions: u64 = 0,
+    compressed_kv_writes_committed: u64 = 0,
+    compressed_kv_writes_skipped_dedup: u64 = 0,
+    compressed_kv_writes_skipped_cap: u64 = 0,
     total_gpu_ns: u64 = 0,
     total_host_encode_ns: u64 = 0,
     total_host_submit_to_complete_ns: u64 = 0,
@@ -700,6 +919,23 @@ pub const MetalMemoryReport = struct {
     swa_gdn_allocated_bytes: u64 = 0,
     history_tokens_bytes: u64 = 0,
     compressed_kv_allocated_bytes: u64 = 0,
+    compressed_kv_cap_bytes: u64 = 0,
+    compressed_kv_planned_payload_logical_bytes: u64 = 0,
+    compressed_kv_planned_payload_allocated_bytes: u64 = 0,
+    compressed_kv_planned_subsystem_bytes: u64 = 0,
+    compressed_kv_logical_bytes: u64 = 0,
+    compressed_kv_buffer_logical_bytes: u64 = 0,
+    compressed_kv_aux_logical_bytes: u64 = 0,
+    compressed_kv_aux_allocated_bytes: u64 = 0,
+    compressed_kv_directory_bytes: u64 = 0,
+    compressed_kv_subsystem_allocated_bytes: u64 = 0,
+    compressed_kv_slot_cap: usize = 0,
+    compressed_kv_used_slots: usize = 0,
+    compressed_kv_residency_blocks: usize = 0,
+    compressed_kv_pinned_bytes: u64 = 0,
+    compressed_kv_pinned_reserved_bytes: u64 = 0,
+    compressed_kv_cap_rejected: bool = false,
+    recall_subsystem_total_allocated_bytes: u64 = 0,
 };
 
 fn isQueryAwareRouter(mode: SparseRouterMode) bool {
@@ -983,49 +1219,271 @@ pub fn buildDisjointBgFrontier(
     return summary;
 }
 
-/// Phase IV (P4-G3): Deterministic O(1) slot directory for bounded-memory INT8 historical KV cache.
-/// Pins sink block 0 in slot 0 and retains the most recent `slot_cap - 1` completed blocks in a ring,
-/// returning `null` on evicted blocks so recall falls back transparently to causal halo rematerialization.
+/// Phase IV/V: Deterministic O(1) slot directory for bounded-memory INT8 historical KV cache.
+/// - `slot_cap == 0`: fail-closed empty cache; no block maps to any slot and every lookup is a miss.
+/// - `slot_cap == 1`: pins ONLY sink block 0 in slot 0; blocks `b > 0` NEVER overwrite slot 0.
+/// - `slot_cap >= 2`: pins sink block 0 in slot 0 and maps `b > 0` to `1 + ((b - 1) mod (slot_cap - 1))`.
+/// Tracks per-slot generation and directory epoch so pending GPU writes commit ONLY after command completion
+/// and stale writes from reset/cancelled/rolled-back epochs are ignored.
 pub const CompressedKvBlockIndex = struct {
+    pub const INVALID_SLOT: usize = std.math.maxInt(usize);
+    pub const SKIP_SLOT_U32: u32 = std.math.maxInt(u32);
+    pub const DIRECTORY_BYTES_PER_SLOT: u64 = @sizeOf(i64) + @sizeOf(u64);
+
+    pub const PendingWrite = struct {
+        blk_id: usize,
+        slot: u32,
+        epoch: u64,
+    };
+
+    pub const TileWritePlan = struct {
+        writes: usize = 0,
+        skipped_dedup: u64 = 0,
+        skipped_cap: u64 = 0,
+    };
+
+    pub const Snapshot = struct {
+        allocator: std.mem.Allocator,
+        slot_cap: usize,
+        epoch: u64,
+        generation: u64,
+        used_slots: usize,
+        pinned_resident: bool,
+        eviction_count: u64,
+        slot_block_id: []i64,
+        slot_generation: []u64,
+
+        pub fn deinit(self: *Snapshot) void {
+            if (self.slot_block_id.len > 0) self.allocator.free(self.slot_block_id);
+            if (self.slot_generation.len > 0) self.allocator.free(self.slot_generation);
+            self.slot_block_id = &.{};
+            self.slot_generation = &.{};
+            self.slot_cap = 0;
+        }
+    };
+
     allocator: std.mem.Allocator,
     slot_cap: usize,
+    epoch: u64 = 1,
+    generation: u64 = 0,
+    used_slots: usize = 0,
+    pinned_resident: bool = false,
+    eviction_count: u64 = 0,
     slot_block_id: []i64,
+    slot_generation: []u64,
+
+    pub fn directoryBytesForSlots(slot_cap: usize) RuntimeError!u64 {
+        if (slot_cap == 0) return 0;
+        return std.math.mul(u64, @intCast(slot_cap), DIRECTORY_BYTES_PER_SLOT) catch return error.ByteSizeOverflow;
+    }
 
     pub fn init(allocator: std.mem.Allocator, slot_cap: usize) !CompressedKvBlockIndex {
+        if (slot_cap == 0) {
+            return .{
+                .allocator = allocator,
+                .slot_cap = 0,
+                .slot_block_id = &.{},
+                .slot_generation = &.{},
+            };
+        }
         const ids = try allocator.alloc(i64, slot_cap);
+        errdefer allocator.free(ids);
+        const gens = try allocator.alloc(u64, slot_cap);
         @memset(ids, -1);
-        return .{ .allocator = allocator, .slot_cap = slot_cap, .slot_block_id = ids };
+        @memset(gens, 0);
+        return .{
+            .allocator = allocator,
+            .slot_cap = slot_cap,
+            .slot_block_id = ids,
+            .slot_generation = gens,
+        };
     }
 
     pub fn deinit(self: *CompressedKvBlockIndex) void {
         if (self.slot_block_id.len > 0) self.allocator.free(self.slot_block_id);
+        if (self.slot_generation.len > 0) self.allocator.free(self.slot_generation);
         self.slot_block_id = &.{};
+        self.slot_generation = &.{};
         self.slot_cap = 0;
+        self.used_slots = 0;
+        self.pinned_resident = false;
+    }
+
+    pub fn directoryBytes(self: *const CompressedKvBlockIndex) u64 {
+        return @as(u64, @intCast(self.slot_block_id.len)) * DIRECTORY_BYTES_PER_SLOT;
     }
 
     pub fn reset(self: *CompressedKvBlockIndex) void {
-        @memset(self.slot_block_id, -1);
+        if (self.slot_block_id.len > 0) @memset(self.slot_block_id, -1);
+        if (self.slot_generation.len > 0) @memset(self.slot_generation, 0);
+        self.epoch +%= 1;
+        if (self.epoch == 0) self.epoch = 1;
+        self.used_slots = 0;
+        self.pinned_resident = false;
+        self.eviction_count = 0;
+    }
+
+    pub fn trySlotForBlock(self: *const CompressedKvBlockIndex, blk_id: usize) ?u32 {
+        if (self.slot_cap == 0) return null;
+        if (blk_id == 0) return 0;
+        if (self.slot_cap == 1) return null;
+        return @intCast(1 + ((blk_id - 1) % (self.slot_cap - 1)));
     }
 
     pub fn slotForBlock(self: *const CompressedKvBlockIndex, blk_id: usize) usize {
-        if (self.slot_cap <= 1 or blk_id == 0) return 0;
-        return 1 + ((blk_id - 1) % (self.slot_cap - 1));
+        return if (self.trySlotForBlock(blk_id)) |s| @as(usize, s) else INVALID_SLOT;
     }
 
-    pub fn assignSlot(self: *CompressedKvBlockIndex, blk_id: usize) usize {
-        std.debug.assert(self.slot_cap > 0);
-        const s = self.slotForBlock(blk_id);
-        self.slot_block_id[s] = @intCast(blk_id);
+    pub fn commitSlot(self: *CompressedKvBlockIndex, slot: u32, blk_id: usize) bool {
+        const expected = self.trySlotForBlock(blk_id) orelse return false;
+        std.debug.assert(expected == slot and slot < self.slot_cap);
+        const prev = self.slot_block_id[slot];
+        const blk_i64: i64 = @intCast(blk_id);
+        var evicted = false;
+        if (prev < 0) {
+            self.used_slots += 1;
+        } else if (prev != blk_i64) {
+            self.eviction_count += 1;
+            evicted = true;
+        }
+        self.generation += 1;
+        self.slot_block_id[slot] = blk_i64;
+        self.slot_generation[slot] = self.generation;
+        if (slot == 0 and blk_id == 0) {
+            self.pinned_resident = true;
+        }
+        return evicted;
+    }
+
+    pub fn commitPending(self: *CompressedKvBlockIndex, pw: PendingWrite) bool {
+        if (pw.epoch != self.epoch) return false;
+        return self.commitSlot(pw.slot, pw.blk_id);
+    }
+
+    pub fn tryAssignSlot(self: *CompressedKvBlockIndex, blk_id: usize) ?u32 {
+        const s = self.trySlotForBlock(blk_id) orelse return null;
+        _ = self.commitSlot(s, blk_id);
         return s;
     }
 
+    pub fn assignSlot(self: *CompressedKvBlockIndex, blk_id: usize) usize {
+        return if (self.tryAssignSlot(blk_id)) |s| @as(usize, s) else INVALID_SLOT;
+    }
+
     pub fn lookupSlot(self: *const CompressedKvBlockIndex, blk_id: usize) ?u32 {
-        if (self.slot_cap == 0) return null;
-        const s = self.slotForBlock(blk_id);
+        const s = self.trySlotForBlock(blk_id) orelse return null;
         if (self.slot_block_id[s] == @as(i64, @intCast(blk_id))) {
-            return @intCast(s);
+            return s;
         }
         return null;
+    }
+
+    pub fn slotGeneration(self: *const CompressedKvBlockIndex, slot: u32) u64 {
+        if (slot >= self.slot_cap) return 0;
+        return self.slot_generation[slot];
+    }
+
+    /// Plans unique, race-free destination slot writes for a contiguous tile `[blk_base, blk_base + n_blks)`.
+    /// Writes `SKIP_SLOT_U32` for any block outside ring capacity (e.g. `C == 0`, or `C == 1` with `b > 0`)
+    /// or superseded by a later block in the SAME tile mapping to the same slot.
+    /// Does NOT mutate the directory; appends surviving writes to `out_pending` for post-submit commit.
+    pub fn planTileWrites(
+        self: *const CompressedKvBlockIndex,
+        blk_base: usize,
+        n_blks: usize,
+        out_dst_slots: []u32,
+        out_pending: *std.ArrayList(PendingWrite),
+        allocator: std.mem.Allocator,
+    ) !TileWritePlan {
+        std.debug.assert(out_dst_slots.len >= n_blks);
+        var plan = TileWritePlan{};
+        if (n_blks == 0) return plan;
+
+        @memset(out_dst_slots[0..n_blks], SKIP_SLOT_U32);
+        if (self.slot_cap == 0) {
+            plan.skipped_cap = @intCast(n_blks);
+            return plan;
+        }
+
+        const blk_end = blk_base + n_blks;
+        if (self.slot_cap == 1) {
+            for (0..n_blks) |bi| {
+                const b = blk_base + bi;
+                if (b == 0) {
+                    out_dst_slots[bi] = 0;
+                    try out_pending.append(allocator, .{ .blk_id = 0, .slot = 0, .epoch = self.epoch });
+                    plan.writes += 1;
+                } else {
+                    plan.skipped_cap += 1;
+                }
+            }
+            return plan;
+        }
+
+        const ring_cap = self.slot_cap - 1;
+        for (0..n_blks) |bi| {
+            const b = blk_base + bi;
+            if (b == 0) {
+                out_dst_slots[bi] = 0;
+                try out_pending.append(allocator, .{ .blk_id = 0, .slot = 0, .epoch = self.epoch });
+                plan.writes += 1;
+                continue;
+            }
+            // Positive block `b` is superseded within `[blk_base, blk_end)` iff `b + ring_cap < blk_end`.
+            if (blk_end - b > ring_cap) {
+                plan.skipped_dedup += 1;
+                continue;
+            }
+            const slot: u32 = @intCast(1 + ((b - 1) % ring_cap));
+            out_dst_slots[bi] = slot;
+            try out_pending.append(allocator, .{ .blk_id = b, .slot = slot, .epoch = self.epoch });
+            plan.writes += 1;
+        }
+        return plan;
+    }
+
+    pub fn captureSnapshot(self: *const CompressedKvBlockIndex, allocator: std.mem.Allocator) !Snapshot {
+        if (self.slot_cap == 0) {
+            return .{
+                .allocator = allocator,
+                .slot_cap = 0,
+                .epoch = self.epoch,
+                .generation = self.generation,
+                .used_slots = 0,
+                .pinned_resident = false,
+                .eviction_count = self.eviction_count,
+                .slot_block_id = &.{},
+                .slot_generation = &.{},
+            };
+        }
+        const ids = try allocator.dupe(i64, self.slot_block_id);
+        errdefer allocator.free(ids);
+        const gens = try allocator.dupe(u64, self.slot_generation);
+        return .{
+            .allocator = allocator,
+            .slot_cap = self.slot_cap,
+            .epoch = self.epoch,
+            .generation = self.generation,
+            .used_slots = self.used_slots,
+            .pinned_resident = self.pinned_resident,
+            .eviction_count = self.eviction_count,
+            .slot_block_id = ids,
+            .slot_generation = gens,
+        };
+    }
+
+    pub fn restoreSnapshot(self: *CompressedKvBlockIndex, snap: *const Snapshot) RuntimeError!void {
+        if (snap.slot_cap != self.slot_cap) return error.InvalidSessionConfig;
+        if (self.slot_cap > 0) {
+            @memcpy(self.slot_block_id, snap.slot_block_id);
+            @memcpy(self.slot_generation, snap.slot_generation);
+        }
+        self.epoch +%= 1;
+        if (self.epoch == 0) self.epoch = 1;
+        self.generation = snap.generation;
+        self.used_slots = snap.used_slots;
+        self.pinned_resident = snap.pinned_resident;
+        self.eviction_count = snap.eviction_count;
     }
 };
 
@@ -1038,6 +1496,9 @@ pub const RecallKvFidelityReport = struct {
     mean_v_rel_l2: f64 = 0.0,
     min_k_cos: f64 = 1.0,
     min_v_cos: f64 = 1.0,
+    max_k_rel_l2: f64 = 0.0,
+    max_v_rel_l2: f64 = 0.0,
+    has_non_finite: bool = false,
 };
 
 pub const MetalSessionReleaseReport = struct {
@@ -3713,9 +4174,10 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffsetTiled(
             if (capture_compressed_kv) |ckv| {
                 if (bg_block_size > 0 and (start_tok_pos % bg_block_size == 0) and capture_compressed_dst_slots != null) {
                     const n_blks = num_tokens / bg_block_size;
-                    if (n_blks > 0) {
+                    const slot_cap = ckv.capacity / bg_block_size;
+                    if (n_blks > 0 and slot_cap > 0) {
                         const ckv_bufs = try ckv.layerBuffers(layer_idx);
-                        try kernels.encodeQuantizeKvBlocksI8(
+                        try kernels.encodeQuantizeKvBlocksI8Checked(
                             enc,
                             k_tok_cur,
                             v_tok_cur,
@@ -3730,6 +4192,7 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffsetTiled(
                             0,
                             cfg.n_kv_heads,
                             cfg.head_dim,
+                            slot_cap,
                         );
                         enc.memoryBarrier();
                     }
@@ -4135,11 +4598,14 @@ pub const MetalSession = struct {
     bg_tree_l1_base: usize = 0,
     bg_tree_l2_base: usize = 0,
     bg_blocks_written: usize = 0,
+    compressed_kv_plan: CompressedKvSubsystemPlan = .{},
     compressed_kv_i8: ?MetalKvCache = null,
     compressed_kv_index: ?CompressedKvBlockIndex = null,
     compressed_kv_src_slots: ?Buffer = null,
     compressed_kv_dst_slots: ?Buffer = null,
     compressed_kv_write_slots: ?Buffer = null,
+    compressed_kv_write_cursor: usize = 0,
+    compressed_kv_pending_commits: std.ArrayList(CompressedKvBlockIndex.PendingWrite) = .empty,
     router_raw_scores: ?Buffer = null,
     router_block_scores: ?Buffer = null,
     router_scores_pending_elig: usize = 0,
@@ -4221,6 +4687,17 @@ pub const MetalSession = struct {
         return initWithKvPrecision(allocator, device, kernels, borrowed_int8_kernels, weights, config, .f32);
     }
 
+    pub fn initWithCompressedKvByteCap(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        kernels: *const PhotonKernelLib,
+        weights: *const MetalPhotonWeights,
+        config: SessionConfig,
+        cap_bytes: u64,
+    ) RuntimeError!MetalSession {
+        return initWithKvPrecisionAndCapBytes(allocator, device, kernels, null, weights, config, .f32, cap_bytes);
+    }
+
     pub fn initWithKvPrecision(
         allocator: std.mem.Allocator,
         device: *Device,
@@ -4229,6 +4706,19 @@ pub const MetalSession = struct {
         weights: *const MetalPhotonWeights,
         config: SessionConfig,
         kv_precision: KvPrecision,
+    ) RuntimeError!MetalSession {
+        return initWithKvPrecisionAndCapBytes(allocator, device, kernels, borrowed_int8_kernels, weights, config, kv_precision, null);
+    }
+
+    pub fn initWithKvPrecisionAndCapBytes(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        kernels: *const PhotonKernelLib,
+        borrowed_int8_kernels: ?*const Int8KernelLib,
+        weights: *const MetalPhotonWeights,
+        config: SessionConfig,
+        kv_precision: KvPrecision,
+        compressed_kv_cap_bytes_override: ?u64,
     ) RuntimeError!MetalSession {
         const cfg = &weights.config;
         try cfg.validate();
@@ -4432,7 +4922,13 @@ pub const MetalSession = struct {
         errdefer if (bg_frontier_ids) |*b| b.deinit();
         if (bg_frontier_ids) |*b| @memset(try b.asSliceMut(u32), 0);
 
-        // Phase IV (P4-G3): Bounded-cap per-head-token INT8 historical KV block store.
+        // Phase IV/V: Bounded-cap per-head-token INT8 historical KV block store sized via ONE checked planner.
+        const cap_bytes_requested: u64 = if (compressed_kv_cap_bytes_override) |ov|
+            ov
+        else
+            std.math.mul(u64, @as(u64, config.recall_kv_cache_cap_mib), 1024 * 1024) catch return error.ByteSizeOverflow;
+
+        var compressed_kv_plan = CompressedKvSubsystemPlan{};
         var compressed_kv_i8: ?MetalKvCache = null;
         errdefer if (compressed_kv_i8) |*ckv| ckv.deinit();
         var compressed_kv_index: ?CompressedKvBlockIndex = null;
@@ -4443,23 +4939,57 @@ pub const MetalSession = struct {
         errdefer if (compressed_kv_dst_slots) |*b| b.deinit();
         var compressed_kv_write_slots: ?Buffer = null;
         errdefer if (compressed_kv_write_slots) |*b| b.deinit();
-        if (config.recall_repr_mode == .compressed_kv_int8 and cfg.local_swa_window > 0 and meta_size > 0 and config.recall_kv_cache_cap_mib > 0) {
+
+        if (config.recall_repr_mode == .compressed_kv_int8 and cfg.local_swa_window > 0 and meta_size > 0) {
             var n_full_l: usize = 0;
             for (0..cfg.decLayersAt(0)) |li| {
                 if (dec0_gdn_mask == 0 or li >= 64 or ((dec0_gdn_mask & (@as(u64, 1) << @intCast(li))) == 0)) n_full_l += 1;
             }
-            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-            const bytes_per_blk: u64 = @as(u64, @intCast(@max(n_full_l, 1))) * 2 * @as(u64, @intCast(meta_size)) * (@as(u64, @intCast(kv_dim)) + @as(u64, @intCast(cfg.n_kv_heads)) * 4);
-            const cap_bytes: u64 = @as(u64, config.recall_kv_cache_cap_mib) * 1024 * 1024;
             const max_ctx_blks: usize = (config.max_context_tokens / meta_size) + 2;
-            const cap_blks: usize = @intCast(@min(@as(u64, @intCast(max_ctx_blks)), @max(cap_bytes / @max(bytes_per_blk, 1), 1)));
-            compressed_kv_i8 = try MetalKvCache.initCompactWithPrecision(device, cfg.decLayersAt(0), dec0_gdn_mask, cfg.n_kv_heads, cfg.head_dim, cap_blks * meta_size, .i8);
-            compressed_kv_index = try CompressedKvBlockIndex.init(allocator, cap_blks);
-            const max_k_slots = @max(@as(usize, effective_sparse_recall_k), 1);
-            compressed_kv_src_slots = try device.allocShared(max_k_slots * @sizeOf(u32));
-            compressed_kv_dst_slots = try device.allocShared(max_k_slots * @sizeOf(u32));
-            const max_tile_blks = @max((@as(usize, 2048) / meta_size) + 2, 16);
-            compressed_kv_write_slots = try device.allocShared(max_tile_blks * @sizeOf(u32));
+            const max_k_slots: usize = @max(@as(usize, effective_sparse_recall_k), 1);
+            const swa_tile_cap: usize = if (meta_size <= SWA_PREFILL_TILE_TOKENS)
+                (SWA_PREFILL_TILE_TOKENS / meta_size) * meta_size
+            else
+                meta_size;
+            const max_write_slots: usize = @max((swa_tile_cap / meta_size) + 16, 32);
+
+            const spec = CompressedKvCapSpec{
+                .active_layers = n_full_l,
+                .n_kv_heads = cfg.n_kv_heads,
+                .head_dim = cfg.head_dim,
+                .block_size = meta_size,
+                .max_ctx_blks = max_ctx_blks,
+                .max_k_slots = max_k_slots,
+                .max_write_slots = max_write_slots,
+                .cap_bytes = cap_bytes_requested,
+                .max_buffer_length = device.info.max_buffer_length,
+            };
+            compressed_kv_plan = planCompressedKvSubsystem(spec);
+
+            if (compressed_kv_plan.slot_cap > 0) {
+                compressed_kv_i8 = try MetalKvCache.initCompactWithPrecision(
+                    device,
+                    cfg.decLayersAt(0),
+                    dec0_gdn_mask,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    compressed_kv_plan.tokens_cap,
+                    .i8,
+                );
+                compressed_kv_index = try CompressedKvBlockIndex.init(allocator, compressed_kv_plan.slot_cap);
+                compressed_kv_src_slots = try device.allocShared(@intCast(compressed_kv_plan.src_slots_logical_bytes));
+                compressed_kv_dst_slots = try device.allocShared(@intCast(compressed_kv_plan.dst_slots_logical_bytes));
+                compressed_kv_write_slots = try device.allocShared(@intCast(compressed_kv_plan.write_slots_logical_bytes));
+
+                const actual_sub_alloc = compressed_kv_i8.?.allocatedBytes() +
+                    compressed_kv_src_slots.?.allocated_bytes +
+                    compressed_kv_dst_slots.?.allocated_bytes +
+                    compressed_kv_write_slots.?.allocated_bytes +
+                    compressed_kv_index.?.directoryBytes();
+                if (actual_sub_alloc > compressed_kv_plan.cap_bytes) {
+                    return error.BufferAllocationFailed;
+                }
+            }
         }
 
         var router_raw_scores: ?Buffer = if (q_aware_router and bg_cap > 0)
@@ -4583,11 +5113,14 @@ pub const MetalSession = struct {
             .bg_tree_l1_base = bg_tree_l1_base,
             .bg_tree_l2_base = bg_tree_l2_base,
             .bg_blocks_written = 0,
+            .compressed_kv_plan = compressed_kv_plan,
             .compressed_kv_i8 = compressed_kv_i8,
             .compressed_kv_index = compressed_kv_index,
             .compressed_kv_src_slots = compressed_kv_src_slots,
             .compressed_kv_dst_slots = compressed_kv_dst_slots,
             .compressed_kv_write_slots = compressed_kv_write_slots,
+            .compressed_kv_write_cursor = 0,
+            .compressed_kv_pending_commits = .empty,
             .router_raw_scores = router_raw_scores,
             .router_block_scores = router_block_scores,
             .router_scores_pending_elig = 0,
@@ -4652,6 +5185,7 @@ pub const MetalSession = struct {
         if (self.compressed_kv_src_slots) |*b| b.deinit();
         if (self.compressed_kv_dst_slots) |*b| b.deinit();
         if (self.compressed_kv_write_slots) |*b| b.deinit();
+        self.compressed_kv_pending_commits.deinit(self.allocator);
         if (self.router_raw_scores) |*b| b.deinit();
         if (self.router_block_scores) |*b| b.deinit();
         self.history_tokens.deinit(self.allocator);
@@ -4905,6 +5439,7 @@ pub const MetalSession = struct {
             try ok.ensureAllocated(self.device);
             ok.reset();
         }
+        self.discardPendingCompressedKvWrites();
         if (self.compressed_kv_i8) |*ckv| {
             try ckv.ensureAllocated(self.device);
             ckv.reset();
@@ -4986,6 +5521,7 @@ pub const MetalSession = struct {
         if (self.bg_summary_kv) |*bkv| bkv.release();
         if (self.bg_k_minmax) |*mm| mm.release();
         if (self.oracle_exact_k) |*ok| ok.release();
+        self.discardPendingCompressedKvWrites();
         if (self.compressed_kv_i8) |*ckv| ckv.release();
         if (self.compressed_kv_index) |*idx| idx.reset();
         self.bg_blocks_written = 0;
@@ -5224,7 +5760,74 @@ pub const MetalSession = struct {
         return photon.ops.selectTopKRecallBlocks(scores_mut[0..elig], elig, k_blk, out_blocks);
     }
 
+    fn stageCompressedKvTileWrites(
+        self: *MetalSession,
+        blk_base: usize,
+        n_blks: usize,
+    ) RuntimeError!?BufferSlice {
+        if (n_blks == 0) return null;
+        if (self.compressed_kv_i8 == null or self.compressed_kv_index == null or self.compressed_kv_write_slots == null) {
+            if (self.config.recall_repr_mode == .compressed_kv_int8) {
+                self.gpu_stats.compressed_kv_writes_skipped_cap += @intCast(n_blks);
+            }
+            return null;
+        }
+        const idx = &self.compressed_kv_index.?;
+        const ws = try self.compressed_kv_write_slots.?.asSliceMut(u32);
+        if (self.compressed_kv_write_cursor + n_blks > ws.len) {
+            return error.BufferTooSmall;
+        }
+        const start_cursor = self.compressed_kv_write_cursor;
+        const plan = try idx.planTileWrites(
+            blk_base,
+            n_blks,
+            ws[start_cursor .. start_cursor + n_blks],
+            &self.compressed_kv_pending_commits,
+            self.allocator,
+        );
+        self.gpu_stats.compressed_kv_writes_skipped_dedup += plan.skipped_dedup;
+        self.gpu_stats.compressed_kv_writes_skipped_cap += plan.skipped_cap;
+        if (plan.writes == 0) return null;
+        self.compressed_kv_write_cursor = start_cursor + n_blks;
+        return BufferSlice.at(&self.compressed_kv_write_slots.?, @as(u64, @intCast(start_cursor)) * @sizeOf(u32));
+    }
+
+    fn stageCompressedKvSingleBlockWrite(self: *MetalSession, blk_id: usize) RuntimeError!?BufferSlice {
+        return self.stageCompressedKvTileWrites(blk_id, 1);
+    }
+
+    fn commitPendingCompressedKvWrites(self: *MetalSession) void {
+        if (self.compressed_kv_index) |*idx| {
+            const meta_size = self.cum_strides[self.weights.config.num_levels];
+            for (self.compressed_kv_pending_commits.items) |pw| {
+                if (pw.epoch != idx.epoch) continue;
+                const evicted = idx.commitPending(pw);
+                self.gpu_stats.compressed_kv_writes_committed += 1;
+                if (evicted) self.gpu_stats.compressed_kv_evictions += 1;
+            }
+            if (self.compressed_kv_i8) |*ckv| {
+                ckv.len = idx.used_slots * meta_size;
+            }
+        }
+        self.compressed_kv_pending_commits.clearRetainingCapacity();
+        self.compressed_kv_write_cursor = 0;
+    }
+
+    fn discardPendingCompressedKvWrites(self: *MetalSession) void {
+        self.compressed_kv_pending_commits.clearRetainingCapacity();
+        self.compressed_kv_write_cursor = 0;
+    }
+
+    pub fn compressedKvDirectory(self: *const MetalSession) ?*const CompressedKvBlockIndex {
+        return if (self.compressed_kv_index) |*idx| idx else null;
+    }
+
+    pub fn compressedKvPlan(self: *const MetalSession) CompressedKvSubsystemPlan {
+        return self.compressed_kv_plan;
+    }
+
     fn finishDecodeStepPostSubmit(self: *MetalSession) RuntimeError!void {
+        self.commitPendingCompressedKvWrites();
         if (self.effective_sparse_recall_k == 0) return;
         const cfg = &self.weights.config;
         const meta_size = self.cum_strides[cfg.num_levels];
@@ -5509,6 +6112,7 @@ pub const MetalSession = struct {
                             fallback_dst_slots[n_fallback] = @intCast(dst_slot);
                             n_fallback += 1;
                             self.gpu_stats.compressed_kv_misses += 1;
+                            self.gpu_stats.compressed_kv_fallback_blocks += 1;
                         }
                     }
                     if (n_hits > 0) {
@@ -5541,6 +6145,10 @@ pub const MetalSession = struct {
                         fallback_blocks[n_fallback] = self.pending_recall_blocks[dst_slot];
                         fallback_dst_slots[n_fallback] = @intCast(dst_slot);
                         n_fallback += 1;
+                        if (repr_mode == .compressed_kv_int8) {
+                            self.gpu_stats.compressed_kv_misses += 1;
+                            self.gpu_stats.compressed_kv_fallback_blocks += 1;
+                        }
                     }
                 }
 
@@ -5822,6 +6430,14 @@ pub const MetalSession = struct {
 
         const dec0_layers = stack.layers.len;
         const min_router_layer = self.minRouterLayerIdx();
+
+        var step_ckv_slot_slice: ?BufferSlice = null;
+        if (!disable_recall_and_bg) {
+            const meta_stride = self.cum_strides[cfg.num_levels];
+            if (meta_stride > 0 and skv.capacity >= meta_stride and ((p + 1) % meta_stride == 0)) {
+                step_ckv_slot_slice = try self.stageCompressedKvSingleBlockWrite(p / meta_stride);
+            }
+        }
 
         if (score_query_elig > 0 and self.router_block_scores != null) {
             const rbs = try self.router_block_scores.?.asSliceMut(f32);
@@ -6251,40 +6867,32 @@ pub const MetalSession = struct {
                     }
                 }
             }
-            if (!disable_recall_and_bg and self.compressed_kv_i8 != null and self.compressed_kv_index != null and self.compressed_kv_write_slots != null) {
+            if (step_ckv_slot_slice) |slot_slice| {
                 const meta_stride = self.cum_strides[cfg.num_levels];
-                if (meta_stride > 0 and ((p + 1) % meta_stride == 0)) {
-                    const blk_id = p / meta_stride;
-                    const ws = try self.compressed_kv_write_slots.?.asSliceMut(u32);
-                    ws[0] = @intCast(self.compressed_kv_index.?.slotForBlock(blk_id));
-                    const ckv_bufs = try self.compressed_kv_i8.?.layerBuffers(layer_idx);
-                    try self.kernels.encodeQuantizeKvBlocksI8(
-                        enc,
-                        ring_bufs.k_cache,
-                        ring_bufs.v_cache,
-                        BufferSlice.whole(&self.compressed_kv_write_slots.?),
-                        ckv_bufs.k_cache,
-                        ckv_bufs.v_cache,
-                        ckv_bufs.k_scales.?,
-                        ckv_bufs.v_scales.?,
-                        blk_id * meta_stride,
-                        1,
-                        meta_stride,
-                        skv.capacity,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                    );
-                    enc.memoryBarrier();
-                }
+                const blk_id = p / meta_stride;
+                const ckv = &self.compressed_kv_i8.?;
+                const ckv_bufs = try ckv.layerBuffers(layer_idx);
+                try self.kernels.encodeQuantizeKvBlocksI8Checked(
+                    enc,
+                    ring_bufs.k_cache,
+                    ring_bufs.v_cache,
+                    slot_slice,
+                    ckv_bufs.k_cache,
+                    ckv_bufs.v_cache,
+                    ckv_bufs.k_scales.?,
+                    ckv_bufs.v_scales.?,
+                    blk_id * meta_stride,
+                    1,
+                    meta_stride,
+                    skv.capacity,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    self.compressed_kv_index.?.slot_cap,
+                );
+                enc.memoryBarrier();
             }
         }
 
-        if (!disable_recall_and_bg and self.compressed_kv_index != null) {
-            const meta_stride = self.cum_strides[cfg.num_levels];
-            if (meta_stride > 0 and ((p + 1) % meta_stride == 0)) {
-                _ = self.compressed_kv_index.?.assignSlot(p / meta_stride);
-            }
-        }
         if (!disable_recall_and_bg and self.bg_summary_kv != null) {
             const meta_stride = self.cum_strides[cfg.num_levels];
             if (meta_stride > 0 and ((p + 1) % meta_stride == 0)) {
@@ -6400,6 +7008,14 @@ pub const MetalSession = struct {
         if (score_query_elig > 0 and self.router_block_scores != null) {
             const rbs = try self.router_block_scores.?.asSliceMut(f32);
             @memset(rbs[0..score_query_elig], 0.0);
+        }
+
+        var step_ckv_slot_slice: ?BufferSlice = null;
+        if (!disable_recall_and_bg and m == 1) {
+            const meta_stride = self.cum_strides[cfg.num_levels];
+            if (meta_stride > 0 and skv.capacity >= meta_stride and ((p + 1) % meta_stride == 0)) {
+                step_ckv_slot_slice = try self.stageCompressedKvSingleBlockWrite(p / meta_stride);
+            }
         }
 
         // P2-G6 / P3-G3 / P4-G4: Populate flat or disjoint hierarchical background frontier once per decode step.
@@ -6675,37 +7291,29 @@ pub const MetalSession = struct {
                     }
                 }
             }
-            if (!disable_recall_and_bg and m == 1 and self.compressed_kv_i8 != null and self.compressed_kv_index != null and self.compressed_kv_write_slots != null) {
+            if (step_ckv_slot_slice) |slot_slice| {
                 const meta_stride = self.cum_strides[cfg.num_levels];
-                if (meta_stride > 0 and ((p + 1) % meta_stride == 0)) {
-                    const blk_id = p / meta_stride;
-                    const ws = try self.compressed_kv_write_slots.?.asSliceMut(u32);
-                    ws[0] = @intCast(self.compressed_kv_index.?.slotForBlock(blk_id));
-                    const ckv_bufs = try self.compressed_kv_i8.?.layerBuffers(layer_idx);
-                    try self.kernels.encodeQuantizeKvBlocksI8(
-                        enc,
-                        ring_bufs.k_cache,
-                        ring_bufs.v_cache,
-                        BufferSlice.whole(&self.compressed_kv_write_slots.?),
-                        ckv_bufs.k_cache,
-                        ckv_bufs.v_cache,
-                        ckv_bufs.k_scales.?,
-                        ckv_bufs.v_scales.?,
-                        blk_id * meta_stride,
-                        1,
-                        meta_stride,
-                        skv.capacity,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                    );
-                    enc.memoryBarrier();
-                }
-            }
-        }
-        if (!disable_recall_and_bg and m == 1 and self.compressed_kv_index != null) {
-            const meta_stride = self.cum_strides[cfg.num_levels];
-            if (meta_stride > 0 and ((p + 1) % meta_stride == 0)) {
-                _ = self.compressed_kv_index.?.assignSlot(p / meta_stride);
+                const blk_id = p / meta_stride;
+                const ckv = &self.compressed_kv_i8.?;
+                const ckv_bufs = try ckv.layerBuffers(layer_idx);
+                try self.kernels.encodeQuantizeKvBlocksI8Checked(
+                    enc,
+                    ring_bufs.k_cache,
+                    ring_bufs.v_cache,
+                    slot_slice,
+                    ckv_bufs.k_cache,
+                    ckv_bufs.v_cache,
+                    ckv_bufs.k_scales.?,
+                    ckv_bufs.v_scales.?,
+                    blk_id * meta_stride,
+                    1,
+                    meta_stride,
+                    skv.capacity,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    self.compressed_kv_index.?.slot_cap,
+                );
+                enc.memoryBarrier();
             }
         }
         if (!disable_recall_and_bg and m == 1 and self.bg_summary_kv != null) {
@@ -8133,6 +8741,7 @@ pub const MetalSession = struct {
 
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_multimodal");
         self.recordCommandTiming(sample, true, 1);
+        self.commitPendingCompressedKvWrites();
         self.gpu_stats.vision_prefill_dispatches += vision_dispatches;
 
         // Post-prefill RecGen lower-encoder release unless retained for explicit multi-turn / combined release
@@ -8209,6 +8818,7 @@ pub const MetalSession = struct {
         const active_prompt = prompt_copy orelse prompt;
 
         try self.reset();
+        errdefer self.discardPendingCompressedKvWrites();
         if (active_prompt.len > 0) {
             try self.penalty_state.recordPromptTokens(self.allocator, active_prompt);
         }
@@ -8252,7 +8862,6 @@ pub const MetalSession = struct {
         var prefill_enc_offs: [MAX_LEVELS]u64 = @splat(0);
 
         const ENC_PREFILL_CHUNK_ROWS: usize = 2048;
-        const SWA_PREFILL_TILE_TOKENS: usize = 2048;
         const RECALL_MAT_BATCH_BLOCKS: usize = 64;
 
         const use_swa_prefill = active_prompt.len > 0;
@@ -8306,7 +8915,7 @@ pub const MetalSession = struct {
             // offset `S <= T - (N * W + 1)`.
             const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             const dec0_has_gdn = cfg.has_gdn_layers and cfg.dec_gdn_mask[0] != 0;
-            tail_meta_start = if (!dec0_has_gdn and self.bg_summary_kv == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
+            tail_meta_start = if (!dec0_has_gdn and self.bg_summary_kv == null and self.compressed_kv_i8 == null and self.oracle_exact_k == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
                 0;
@@ -9206,17 +9815,13 @@ pub const MetalSession = struct {
                 enc.memoryBarrier();
 
                 var tile_ckv_slots: ?BufferSlice = null;
-                if (self.compressed_kv_i8 != null and self.compressed_kv_index != null and self.compressed_kv_write_slots != null and meta_size > 0) {
+                if (meta_size > 0) {
                     const t_start_pos = tail_tok_start + tile_tok_off;
                     if (t_start_pos % meta_size == 0) {
                         const n_blks_tile = tile_len / meta_size;
                         if (n_blks_tile > 0) {
-                            const ws = try self.compressed_kv_write_slots.?.asSliceMut(u32);
                             const blk_base = t_start_pos / meta_size;
-                            for (0..n_blks_tile) |bi| {
-                                ws[bi] = @intCast(self.compressed_kv_index.?.assignSlot(blk_base + bi));
-                            }
-                            tile_ckv_slots = BufferSlice.whole(&self.compressed_kv_write_slots.?);
+                            tile_ckv_slots = try self.stageCompressedKvTileWrites(blk_base, n_blks_tile);
                         }
                     }
                 }
@@ -9246,7 +9851,7 @@ pub const MetalSession = struct {
                     if (self.bg_summary_kv != null) &self.bg_summary_kv.? else null,
                     if (self.bg_k_minmax != null) &self.bg_k_minmax.? else null,
                     if (self.oracle_exact_k != null) &self.oracle_exact_k.? else null,
-                    if (self.compressed_kv_i8 != null) &self.compressed_kv_i8.? else null,
+                    if (tile_ckv_slots != null) &self.compressed_kv_i8.? else null,
                     tile_ckv_slots,
                     self.bg_tree_l1_base,
                     self.bg_tree_l2_base,
@@ -9264,6 +9869,7 @@ pub const MetalSession = struct {
                     enc_active = false;
                     const tile_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_swa_tile");
                     self.recordCommandTiming(tile_sample, true, 1);
+                    self.commitPendingCompressedKvWrites();
                     cmd.deinit();
                     cmd = try self.device.beginCommandBuffer();
                     enc = try cmd.beginComputeEncoderConcurrent();
@@ -9295,6 +9901,7 @@ pub const MetalSession = struct {
                 enc_active = false;
                 const s1_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_qa_stage1");
                 self.recordCommandTiming(s1_sample, true, 1);
+                self.commitPendingCompressedKvWrites();
                 cmd.deinit();
 
                 const last_tok_emb = e_dec_slice;
@@ -9538,6 +10145,7 @@ pub const MetalSession = struct {
 
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill");
         self.recordCommandTiming(sample, true, if (use_recall_prefill) 2 else 1);
+        self.commitPendingCompressedKvWrites();
 
         if (capture_out) |out_slot| {
             if (out_slot.*) |*old| old.deinit();
@@ -9922,7 +10530,6 @@ pub const MetalSession = struct {
         }
 
         const use_swa_prefill = active_prompt.len > 0;
-        const SWA_PREFILL_TILE_TOKENS: usize = 2048;
         const swa_tile_cap: usize = if (meta_size > 0 and meta_size <= SWA_PREFILL_TILE_TOKENS)
             (SWA_PREFILL_TILE_TOKENS / meta_size) * meta_size
         else
@@ -9949,7 +10556,7 @@ pub const MetalSession = struct {
             }
             const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             const dec0_has_gdn = cfg.has_gdn_layers and cfg.dec_gdn_mask[0] != 0;
-            tail_meta_start = if (!dec0_has_gdn and self.bg_summary_kv == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
+            tail_meta_start = if (!dec0_has_gdn and self.bg_summary_kv == null and self.compressed_kv_i8 == null and self.oracle_exact_k == null and self.config.one_softmax_bg_mode == .none and active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
                 0;
@@ -10107,6 +10714,7 @@ pub const MetalSession = struct {
         defer if (prefill_unique_blocks.len > 0) self.allocator.free(prefill_unique_blocks);
         var prefill_pending_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
 
+        errdefer self.discardPendingCompressedKvWrites();
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
@@ -10771,6 +11379,18 @@ pub const MetalSession = struct {
                 );
                 enc.memoryBarrier();
 
+                var tile_ckv_slots: ?BufferSlice = null;
+                if (meta_size > 0) {
+                    const t_start_pos = tail_tok_start + tile_tok_off;
+                    if (t_start_pos % meta_size == 0) {
+                        const n_blks_tile = tile_len / meta_size;
+                        if (n_blks_tile > 0) {
+                            const blk_base = t_start_pos / meta_size;
+                            tile_ckv_slots = try self.stageCompressedKvTileWrites(blk_base, n_blks_tile);
+                        }
+                    }
+                }
+
                 try encodeSwaDecoderStackBatchedWithRecallAtOffsetTiled(
                     prefill_lin,
                     &enc,
@@ -10796,8 +11416,8 @@ pub const MetalSession = struct {
                     if (self.bg_summary_kv != null) &self.bg_summary_kv.? else null,
                     if (self.bg_k_minmax != null) &self.bg_k_minmax.? else null,
                     if (self.oracle_exact_k != null) &self.oracle_exact_k.? else null,
-                    null,
-                    null,
+                    if (tile_ckv_slots != null) &self.compressed_kv_i8.? else null,
+                    tile_ckv_slots,
                     self.bg_tree_l1_base,
                     self.bg_tree_l2_base,
                     meta_size,
@@ -10814,6 +11434,7 @@ pub const MetalSession = struct {
                     enc_active = false;
                     const tile_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_swa_tile");
                     self.recordCommandTiming(tile_sample, true, 1);
+                    self.commitPendingCompressedKvWrites();
                     cmd.deinit();
                     cmd = try self.device.beginCommandBuffer();
                     enc = try cmd.beginComputeEncoderConcurrent();
@@ -10943,6 +11564,7 @@ pub const MetalSession = struct {
 
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_chunk_final");
         self.recordCommandTiming(sample, true, if (use_recall_prefill) 2 else 1);
+        self.commitPendingCompressedKvWrites();
 
         if (st.capture_prefix_out) |out_slot| {
             if (out_slot.*) |*old| old.deinit();
@@ -11886,6 +12508,7 @@ pub const MetalSession = struct {
         const prepared = try self.beginDecodeStep();
         if (!prepared.needs_gpu) return prepared.result;
 
+        errdefer self.discardPendingCompressedKvWrites();
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var label: []const u8 = "decode_step";
@@ -11924,6 +12547,7 @@ pub const MetalSession = struct {
             .needs_gpu = true,
         };
 
+        errdefer self.discardPendingCompressedKvWrites();
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var label: []const u8 = "decode_step";
@@ -12238,6 +12862,7 @@ pub const MetalSession = struct {
 
         const use_fused_greedy = (self.config.mode == .rec_gen) and
             (!cfg.hasAnyGdnLayer()) and
+            (self.compressed_kv_i8 == null) and
             (self.config.sparse_router_mode == .lightning_indexer) and
             self.canUseGpuArgmax() and
             (!options.capture_pre_sample_logits) and
@@ -12429,6 +13054,31 @@ pub const MetalSession = struct {
     pub fn memoryReport(self: *const MetalSession) MetalMemoryReport {
         const enc_alloc = self.totalEncoderKvAllocatedBytes();
         const lower_alloc = self.lowerEncoderAllocatedKvBytes();
+        const bg_alloc = if (self.bg_summary_kv) |*bkv| bkv.allocatedBytes() else 0;
+        const bg_mm_alloc = if (self.bg_k_minmax) |*mm| mm.allocatedBytes() else 0;
+        const router_scratch_alloc = (if (self.router_raw_scores) |*b| b.allocated_bytes else 0) +
+            (if (self.router_block_scores) |*b| b.allocated_bytes else 0);
+        const recall_kv_alloc = if (self.recall_kv) |*rkv| rkv.allocatedBytes() else 0;
+        const indexer_k_alloc = if (self.indexer_k_buf) |*ib| ib.allocated_bytes else 0;
+
+        const ckv_alloc = if (self.compressed_kv_i8) |*ckv| ckv.allocatedBytes() else 0;
+        const ckv_logical = if (self.compressed_kv_i8) |*ckv| ckv.logicalBytes() else 0;
+        const ckv_buf_logical = if (self.compressed_kv_i8) |*ckv| ckv.bufferLogicalBytes() else 0;
+        const ckv_aux_logical = (if (self.compressed_kv_src_slots) |*b| b.logical_bytes else 0) +
+            (if (self.compressed_kv_dst_slots) |*b| b.logical_bytes else 0) +
+            (if (self.compressed_kv_write_slots) |*b| b.logical_bytes else 0);
+        const ckv_aux_alloc = (if (self.compressed_kv_src_slots) |*b| b.allocated_bytes else 0) +
+            (if (self.compressed_kv_dst_slots) |*b| b.allocated_bytes else 0) +
+            (if (self.compressed_kv_write_slots) |*b| b.allocated_bytes else 0);
+        const ckv_dir_bytes = if (self.compressed_kv_index) |*idx| idx.directoryBytes() else 0;
+        const ckv_sub_alloc = ckv_alloc + ckv_aux_alloc + ckv_dir_bytes;
+        const ckv_slot_cap = if (self.compressed_kv_index) |*idx| idx.slot_cap else 0;
+        const ckv_used_slots = if (self.compressed_kv_index) |*idx| idx.used_slots else 0;
+        const ckv_pinned_res = if (self.compressed_kv_index) |*idx| idx.pinned_resident else false;
+        const ckv_pinned_bytes: u64 = if (ckv_pinned_res) self.compressed_kv_plan.one_block_payload_raw_bytes else 0;
+        const ckv_pinned_reserved: u64 = if (ckv_slot_cap > 0) self.compressed_kv_plan.one_block_payload_raw_bytes else 0;
+        const recall_sub_total = recall_kv_alloc + bg_alloc + bg_mm_alloc + router_scratch_alloc + indexer_k_alloc + ckv_sub_alloc;
+
         return .{
             .enc_kv_logical_bytes = self.totalEncoderKvLogicalBytes(),
             .enc_kv_allocated_bytes = enc_alloc,
@@ -12443,17 +13093,33 @@ pub const MetalSession = struct {
             .device_live_buffers = self.device.accounting.live_buffer_count,
             .driver_current_allocated_bytes = self.device.driverCurrentAllocatedBytes(),
             .bg_summary_kv_logical_bytes = if (self.bg_summary_kv) |*bkv| bkv.logicalBytes() else 0,
-            .bg_summary_kv_allocated_bytes = if (self.bg_summary_kv) |*bkv| bkv.allocatedBytes() else 0,
-            .bg_k_minmax_allocated_bytes = if (self.bg_k_minmax) |*mm| mm.allocatedBytes() else 0,
+            .bg_summary_kv_allocated_bytes = bg_alloc,
+            .bg_k_minmax_allocated_bytes = bg_mm_alloc,
             .oracle_exact_k_allocated_bytes = if (self.oracle_exact_k) |*ok| ok.allocatedBytes() else 0,
-            .router_scratch_allocated_bytes = (if (self.router_raw_scores) |*b| b.allocated_bytes else 0) +
-                (if (self.router_block_scores) |*b| b.allocated_bytes else 0),
+            .router_scratch_allocated_bytes = router_scratch_alloc,
             .swa_kv_allocated_bytes = self.swa_kv.allocatedBytes(),
-            .recall_kv_allocated_bytes = if (self.recall_kv) |*rkv| rkv.allocatedBytes() else 0,
-            .indexer_k_allocated_bytes = if (self.indexer_k_buf) |*ib| ib.allocated_bytes else 0,
+            .recall_kv_allocated_bytes = recall_kv_alloc,
+            .indexer_k_allocated_bytes = indexer_k_alloc,
             .swa_gdn_allocated_bytes = self.swa_gdn.allocatedBytes(),
             .history_tokens_bytes = @as(u64, @intCast(self.history_tokens.items.len)) * @sizeOf(u32),
-            .compressed_kv_allocated_bytes = if (self.compressed_kv_i8) |*ckv| ckv.allocatedBytes() else 0,
+            .compressed_kv_allocated_bytes = ckv_alloc,
+            .compressed_kv_cap_bytes = self.compressed_kv_plan.cap_bytes,
+            .compressed_kv_planned_payload_logical_bytes = self.compressed_kv_plan.payload_logical_bytes,
+            .compressed_kv_planned_payload_allocated_bytes = self.compressed_kv_plan.payload_allocated_bytes,
+            .compressed_kv_planned_subsystem_bytes = self.compressed_kv_plan.subsystem_allocated_bytes,
+            .compressed_kv_logical_bytes = ckv_logical,
+            .compressed_kv_buffer_logical_bytes = ckv_buf_logical,
+            .compressed_kv_aux_logical_bytes = ckv_aux_logical,
+            .compressed_kv_aux_allocated_bytes = ckv_aux_alloc,
+            .compressed_kv_directory_bytes = ckv_dir_bytes,
+            .compressed_kv_subsystem_allocated_bytes = ckv_sub_alloc,
+            .compressed_kv_slot_cap = ckv_slot_cap,
+            .compressed_kv_used_slots = ckv_used_slots,
+            .compressed_kv_residency_blocks = ckv_used_slots,
+            .compressed_kv_pinned_bytes = ckv_pinned_bytes,
+            .compressed_kv_pinned_reserved_bytes = ckv_pinned_reserved,
+            .compressed_kv_cap_rejected = self.compressed_kv_plan.cap_rejected,
+            .recall_subsystem_total_allocated_bytes = recall_sub_total,
         };
     }
 
@@ -12516,14 +13182,17 @@ pub const MetalSession = struct {
                 for (0..blk_elems) |i| {
                     const rkf: f64 = rk[i];
                     const okf: f64 = ok[i];
+                    const rvf: f64 = rv[i];
+                    const ovf: f64 = ov[i];
+                    if (!std.math.isFinite(rkf) or !std.math.isFinite(okf) or !std.math.isFinite(rvf) or !std.math.isFinite(ovf)) {
+                        rep.has_non_finite = true;
+                    }
                     const dk = rkf - okf;
                     l_k_dot += rkf * okf;
                     l_k_rn += rkf * rkf;
                     l_k_on += okf * okf;
                     l_k_diff += dk * dk;
 
-                    const rvf: f64 = rv[i];
-                    const ovf: f64 = ov[i];
                     const dv = rvf - ovf;
                     l_v_dot += rvf * ovf;
                     l_v_rn += rvf * rvf;
@@ -12535,12 +13204,17 @@ pub const MetalSession = struct {
             const vc = l_v_dot / @max(@sqrt(l_v_rn * l_v_on), 1e-12);
             const kl2 = @sqrt(l_k_diff / @max(l_k_on, 1e-12));
             const vl2 = @sqrt(l_v_diff / @max(l_v_on, 1e-12));
+            if (!std.math.isFinite(kc) or !std.math.isFinite(vc) or !std.math.isFinite(kl2) or !std.math.isFinite(vl2)) {
+                rep.has_non_finite = true;
+            }
             sum_kc += kc;
             sum_vc += vc;
             sum_kl2 += kl2;
             sum_vl2 += vl2;
             if (kc < rep.min_k_cos) rep.min_k_cos = kc;
             if (vc < rep.min_v_cos) rep.min_v_cos = vc;
+            if (kl2 > rep.max_k_rel_l2) rep.max_k_rel_l2 = kl2;
+            if (vl2 > rep.max_v_rel_l2) rep.max_v_rel_l2 = vl2;
             rep.n_layers_measured += 1;
         }
         if (rep.n_layers_measured > 0) {

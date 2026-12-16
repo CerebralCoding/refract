@@ -339,7 +339,7 @@ pub const QuantizeKvBlocksI8Params = extern struct {
     ring_cap: u32,
     n_kv_heads: u32,
     head_dim: u32,
-    _pad0: u32 = 0,
+    dst_slot_cap: u32 = 0,
     _pad1: u32 = 0,
 };
 
@@ -3737,6 +3737,44 @@ pub const PhotonKernelLib = struct {
         n_kv_heads: usize,
         head_dim: usize,
     ) MetalError!void {
+        return self.encodeQuantizeKvBlocksI8Checked(
+            enc,
+            k_src,
+            v_src,
+            dst_slots,
+            k_i8,
+            v_i8,
+            k_scales,
+            v_scales,
+            start_tok_pos,
+            num_blocks,
+            block_size,
+            ring_cap,
+            n_kv_heads,
+            head_dim,
+            0,
+        );
+    }
+
+    /// Bounds-checked variant: skips sentinel `0xFFFFFFFF` entries and any `dst_slot >= dst_slot_cap` when `dst_slot_cap > 0`.
+    pub fn encodeQuantizeKvBlocksI8Checked(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_src: BufferSlice,
+        v_src: BufferSlice,
+        dst_slots: BufferSlice,
+        k_i8: BufferSlice,
+        v_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        start_tok_pos: usize,
+        num_blocks: usize,
+        block_size: usize,
+        ring_cap: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        dst_slot_cap: usize,
+    ) MetalError!void {
         if (num_blocks == 0 or block_size == 0) return;
         const params = QuantizeKvBlocksI8Params{
             .start_tok_pos = try checkedU32(start_tok_pos),
@@ -3745,6 +3783,7 @@ pub const PhotonKernelLib = struct {
             .ring_cap = try checkedU32(ring_cap),
             .n_kv_heads = try checkedU32(n_kv_heads),
             .head_dim = try checkedU32(head_dim),
+            .dst_slot_cap = try checkedU32(dst_slot_cap),
         };
         try enc.dispatchThreadgroups(
             &self.quantize_kv_blocks_i8_f32,

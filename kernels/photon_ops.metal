@@ -300,7 +300,7 @@ struct QuantizeKvBlocksI8Params {
     uint ring_cap; // 0 => contiguous [start_tok_pos + b*B + s], >0 => ring % ring_cap
     uint n_kv_heads;
     uint head_dim;
-    uint _pad0;
+    uint dst_slot_cap; // 0 => unchecked upper bound; >0 => skip dst_slot >= dst_slot_cap
     uint _pad1;
 };
 
@@ -5392,6 +5392,9 @@ kernel void quantize_kv_blocks_i8_f32(
     const uint src_pos = params.start_tok_pos + row_idx;
     const uint src_slot = (params.ring_cap == 0u) ? src_pos : (src_pos % params.ring_cap);
     const uint dst_slot = dst_slots[blk];
+    if (dst_slot == 0xFFFFFFFFu || (params.dst_slot_cap != 0u && dst_slot >= params.dst_slot_cap)) {
+        return;
+    }
     const uint dst_row = dst_slot * params.block_size + sub;
 
     const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;

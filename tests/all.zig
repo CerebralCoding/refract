@@ -55,4 +55,5 @@ comptime {
     _ = @import("qwen38_photon_wsp_test.zig");
     _ = @import("analytical_wsp_gates_test.zig");
     _ = @import("phase5_solver_test.zig");
+    _ = @import("compressed_kv_p5_g0_test.zig");
 }
