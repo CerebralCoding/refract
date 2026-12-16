@@ -18,6 +18,7 @@ pub const Phase5OracleMode = generation.session.Phase5OracleMode;
 pub const Phase5PrefillMode = generation.session.Phase5PrefillMode;
 pub const Phase5RouterMode = generation.session.Phase5RouterMode;
 pub const Phase5CachePolicy = generation.session.Phase5CachePolicy;
+pub const CompressedKvMissPolicy = generation.session.CompressedKvMissPolicy;
 
 pub const DEFAULT_PHASE5_LEDGER_PATH: []const u8 = "docs/experiments/wsp/phase5_ledger.jsonl";
 pub const DECOMPOSITION_IDENTITY_TOL: f64 = 1e-12;
@@ -1222,6 +1223,7 @@ pub const Phase5OracleConfig = struct {
     // Phase V G3 extrema upper-bound router & bounded cache retention controls
     p5_router_mode: Phase5RouterMode = .legacy,
     p5_cache_policy: Phase5CachePolicy = .recency_ring,
+    p5_miss_policy: ?CompressedKvMissPolicy = null,
     p5_max_visited_nodes: u32 = 256,
     p5_adaptive_k_min: u32 = 0,
     p5_adaptive_k_max: u32 = 0,
@@ -1332,6 +1334,7 @@ pub const OracleCellEvalResult = struct {
     one_softmax_bg_dispatches: u64,
     compressed_kv_hits: u64,
     compressed_kv_misses: u64,
+    compressed_kv_bg_demoted_misses: u64 = 0,
     host_phys_footprint_bytes: u64,
     metal_driver_bytes: u64,
 
@@ -1380,6 +1383,7 @@ pub fn evalOracleCell(
         .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
         .p5_router_mode = cfg.p5_router_mode,
         .p5_cache_policy = cfg.p5_cache_policy,
+        .compressed_kv_miss_policy = cfg.p5_miss_policy,
         .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
         .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
         .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
@@ -1406,6 +1410,7 @@ pub fn evalOracleCell(
     var bg_disp: u64 = 0;
     var ckv_hits: u64 = 0;
     var ckv_misses: u64 = 0;
+    var ckv_bg_demoted: u64 = 0;
 
     for (windows, 0..) |toks, wi| {
         const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
@@ -1443,6 +1448,7 @@ pub fn evalOracleCell(
         bg_disp += sess.gpu_stats.one_softmax_bg_dispatches;
         ckv_hits += sess.gpu_stats.compressed_kv_hits;
         ckv_misses += sess.gpu_stats.compressed_kv_misses;
+        ckv_bg_demoted += sess.gpu_stats.compressed_kv_bg_demoted_misses;
     }
 
     var dig: [32]u8 = undefined;
@@ -1470,6 +1476,7 @@ pub fn evalOracleCell(
         .one_softmax_bg_dispatches = bg_disp,
         .compressed_kv_hits = ckv_hits,
         .compressed_kv_misses = ckv_misses,
+        .compressed_kv_bg_demoted_misses = ckv_bg_demoted,
         .host_phys_footprint_bytes = Device.hostPhysFootprintBytes(),
         .metal_driver_bytes = device.driverCurrentAllocatedBytes(),
     };
@@ -1529,6 +1536,7 @@ pub fn runStateFidelitySweep(
                 .p5_pin_sink_blocks = c.p5_pin_sink_blocks,
                 .p5_router_mode = c.p5_router_mode,
                 .p5_cache_policy = c.p5_cache_policy,
+                .compressed_kv_miss_policy = c.p5_miss_policy,
                 .p5_max_visited_nodes = c.p5_max_visited_nodes,
                 .p5_adaptive_k_min = c.p5_adaptive_k_min,
                 .p5_adaptive_k_max = c.p5_adaptive_k_max,

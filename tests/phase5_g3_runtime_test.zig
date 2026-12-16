@@ -12,6 +12,7 @@ const reference = refract.reference;
 const p5 = refract.conversion.phase5_oracle;
 const Phase5RouterMode = generation.session.Phase5RouterMode;
 const Phase5CachePolicy = generation.session.Phase5CachePolicy;
+const CompressedKvMissPolicy = generation.session.CompressedKvMissPolicy;
 
 fn buildSyntheticHybridPhotonG3(
     allocator: std.mem.Allocator,
@@ -336,6 +337,293 @@ test "AWSP-P5-G3-RUNTIME-CPU: stratified and causal_salience cache policies pres
     _ = &gpuTestExtremaTreeUpperBoundOnGpuKeys;
     _ = &gpuTestAdaptiveKAndQueryPoolOnMetalSession;
     _ = &gpuTestCacheRetentionPoliciesOnMetalSession;
+    _ = &gpuTestMissDemotionOnMetalSession;
+}
+
+fn verifyDisjointCoverStrictOnce(
+    elig_blocks: usize,
+    resident_exact: []const u32,
+    frontier_ids: []const u32,
+    l1_base: usize,
+    l2_base: usize,
+    allocator: std.mem.Allocator,
+) !void {
+    const cover = try allocator.alloc(u32, elig_blocks);
+    defer allocator.free(cover);
+    @memset(cover, 0);
+
+    for (resident_exact) |b| {
+        try testing.expect(b < elig_blocks);
+        cover[b] += 1;
+    }
+    for (frontier_ids) |nid| {
+        if (nid < l1_base) {
+            try testing.expect(nid < elig_blocks);
+            cover[nid] += 1;
+        } else if (nid < l2_base) {
+            const p = nid - l1_base;
+            const lo = p * rt.BG_TREE_FANOUT;
+            const hi = lo + rt.BG_TREE_FANOUT;
+            try testing.expect(hi <= elig_blocks);
+            for (lo..hi) |b| cover[b] += 1;
+        } else {
+            const gp = nid - l2_base;
+            const span = rt.BG_TREE_FANOUT * rt.BG_TREE_FANOUT;
+            const lo = gp * span;
+            const hi = lo + span;
+            try testing.expect(hi <= elig_blocks);
+            for (lo..hi) |b| cover[b] += 1;
+        }
+    }
+    for (cover) |cnt| {
+        try testing.expectEqual(@as(u32, 1), cnt);
+    }
+}
+
+test "AWSP-P5-G3-MISS-DEMOTE-CPU: filterResidentForBgDemotion, strictly-once disjoint bg cover & cache policy contrast" {
+    const allocator = testing.allocator;
+
+    // 1. Enum parsing & SessionConfig auto-default policy rules (P5 -> demote_to_bg_summary, legacy P4/G0 -> stateless_halo_fallback).
+    try testing.expectEqual(CompressedKvMissPolicy.demote_to_bg_summary, CompressedKvMissPolicy.parse("demote_to_bg").?);
+    try testing.expectEqual(CompressedKvMissPolicy.demote_to_bg_summary, CompressedKvMissPolicy.parse("demote_to_bg_summary").?);
+    try testing.expectEqual(CompressedKvMissPolicy.stateless_halo_fallback, CompressedKvMissPolicy.parse("stateless_halo").?);
+    try testing.expectEqual(CompressedKvMissPolicy.stateless_halo_fallback, CompressedKvMissPolicy.parse("stateless_halo_fallback").?);
+    try testing.expect(CompressedKvMissPolicy.parse("unknown") == null);
+
+    const legacy_cfg = generation.SessionConfig{
+        .recall_repr_mode = .compressed_kv_int8,
+        .one_softmax_bg_mode = .mean,
+    };
+    try testing.expectEqual(CompressedKvMissPolicy.stateless_halo_fallback, legacy_cfg.effectiveCompressedKvMissPolicy());
+
+    const p5_prefill_cfg = generation.SessionConfig{
+        .recall_repr_mode = .compressed_kv_int8,
+        .one_softmax_bg_mode = .hier_adaptive,
+        .phase5_prefill_mode = .causal_group_frontier,
+    };
+    try testing.expectEqual(CompressedKvMissPolicy.demote_to_bg_summary, p5_prefill_cfg.effectiveCompressedKvMissPolicy());
+
+    const p5_router_cfg = generation.SessionConfig{
+        .recall_repr_mode = .compressed_kv_int8,
+        .p5_router_mode = .extrema,
+    };
+    try testing.expectEqual(CompressedKvMissPolicy.demote_to_bg_summary, p5_router_cfg.effectiveCompressedKvMissPolicy());
+
+    const p5_cache_cfg = generation.SessionConfig{
+        .recall_repr_mode = .compressed_kv_int8,
+        .p5_cache_policy = .stratified_coverage,
+    };
+    try testing.expectEqual(CompressedKvMissPolicy.demote_to_bg_summary, p5_cache_cfg.effectiveCompressedKvMissPolicy());
+
+    const explicit_override_cfg = generation.SessionConfig{
+        .recall_repr_mode = .compressed_kv_int8,
+        .phase5_prefill_mode = .causal_group_frontier,
+        .compressed_kv_miss_policy = .stateless_halo_fallback,
+    };
+    try testing.expectEqual(CompressedKvMissPolicy.stateless_halo_fallback, explicit_override_cfg.effectiveCompressedKvMissPolicy());
+
+    // 2. Tight caps (C=2, C=4) with 36 ingested blocks: verify filterResidentForBgDemotion + strictly-once cover across all bg modes.
+    const elig_blocks: usize = 36;
+    const B: usize = 16;
+    const l1_base: usize = 64;
+    const l2_base: usize = 80;
+    var router_scores: [elig_blocks]f32 = undefined;
+    for (0..elig_blocks) |b| {
+        router_scores[b] = @as(f32, @floatFromInt((b * 13 + 7) % elig_blocks));
+    }
+
+    for ([_]usize{ 2, 4 }) |cap_c| {
+        var idx = try rt.CompressedKvBlockIndex.init(allocator, cap_c);
+        defer idx.deinit();
+        for (0..elig_blocks) |b| {
+            _ = idx.tryAssignSlot(b);
+        }
+
+        // Routed candidates mix pinned sink (0), evicted middle blocks (3, 10, 20), and recent resident block (35).
+        const cands = [_]u32{ 0, 3, 10, 20, 35 };
+        var res_blks: [8]u32 = @splat(0);
+        var res_slots: [8]u32 = @splat(0);
+        var missed_blks: [8]u32 = @splat(0);
+        var stats = rt.MetalGpuStats{};
+
+        const fres = rt.filterResidentForBgDemotion(
+            &cands,
+            null,
+            &idx,
+            elig_blocks,
+            &res_blks,
+            &res_slots,
+            &missed_blks,
+            &stats,
+        );
+        try testing.expectEqual(@as(usize, 2), fres.resident_count);
+        try testing.expectEqual(@as(usize, 3), fres.missed_count);
+        try testing.expectEqualSlices(u32, &.{ 0, 35 }, res_blks[0..fres.resident_count]);
+        try testing.expectEqualSlices(u32, &.{ 3, 10, 20 }, missed_blks[0..fres.missed_count]);
+        try testing.expectEqual(@as(u64, 3), stats.compressed_kv_misses);
+        try testing.expectEqual(@as(u64, 3), stats.compressed_kv_bg_demoted_misses);
+        try testing.expectEqual(@as(u64, 0), stats.compressed_kv_fallback_blocks);
+        for (0..fres.resident_count) |ri| {
+            try testing.expectEqual(idx.lookupSlot(res_blks[ri]).?, res_slots[ri]);
+        }
+
+        // Verify strictly-once token partition `[0, elig_blocks * B) = resident_exact U bg_frontier` across ALL bg modes!
+        var out_ids: [128]u32 = undefined;
+        var out_lw: [128]f32 = undefined;
+        for ([_]generation.OneSoftmaxBgMode{ .mean, .hier_l1, .hier_l2, .hier_adaptive }) |bg_mode| {
+            const fsum = try rt.buildDisjointBgFrontierChecked(
+                bg_mode,
+                elig_blocks,
+                res_blks[0..fres.resident_count],
+                &router_scores,
+                8,
+                l1_base,
+                l2_base,
+                B,
+                0.0,
+                &out_ids,
+                &out_lw,
+            );
+            try testing.expectEqual((elig_blocks - fres.resident_count) * B, fsum.covered_tokens);
+            try verifyDisjointCoverStrictOnce(
+                elig_blocks,
+                res_blks[0..fres.resident_count],
+                out_ids[0..fsum.frontier_len],
+                l1_base,
+                l2_base,
+                allocator,
+            );
+        }
+
+        // 3. Edge case: `resident_exact.len == 0` (all routed candidates evicted, plus disabled C=0 cache!).
+        const all_evicted = [_]u32{ 3, 10, 20 };
+        var zero_stats = rt.MetalGpuStats{};
+        const fres_zero = rt.filterResidentForBgDemotion(
+            &all_evicted,
+            null,
+            &idx,
+            elig_blocks,
+            &res_blks,
+            &res_slots,
+            &missed_blks,
+            &zero_stats,
+        );
+        try testing.expectEqual(@as(usize, 0), fres_zero.resident_count);
+        try testing.expectEqual(@as(usize, 3), fres_zero.missed_count);
+        try testing.expectEqual(@as(u64, 3), zero_stats.compressed_kv_misses);
+        try testing.expectEqual(@as(u64, 3), zero_stats.compressed_kv_bg_demoted_misses);
+        try testing.expectEqual(@as(u64, 0), zero_stats.compressed_kv_fallback_blocks);
+
+        // Disabled cache (both directories null) also yields resident_count == 0 cleanly.
+        var null_stats = rt.MetalGpuStats{};
+        const fres_null = rt.filterResidentForBgDemotion(
+            &cands,
+            null,
+            null,
+            elig_blocks,
+            &res_blks,
+            null,
+            &missed_blks,
+            &null_stats,
+        );
+        try testing.expectEqual(@as(usize, 0), fres_null.resident_count);
+        try testing.expectEqual(cands.len, fres_null.missed_count);
+        try testing.expectEqual(@as(u64, cands.len), null_stats.compressed_kv_bg_demoted_misses);
+
+        for ([_]generation.OneSoftmaxBgMode{ .mean, .hier_l1, .hier_l2, .hier_adaptive }) |bg_mode| {
+            const fsum_zero = try rt.buildDisjointBgFrontierChecked(
+                bg_mode,
+                elig_blocks,
+                &.{},
+                &router_scores,
+                8,
+                l1_base,
+                l2_base,
+                B,
+                0.0,
+                &out_ids,
+                &out_lw,
+            );
+            try testing.expectEqual(elig_blocks * B, fsum_zero.covered_tokens);
+            try verifyDisjointCoverStrictOnce(
+                elig_blocks,
+                &.{},
+                out_ids[0..fsum_zero.frontier_len],
+                l1_base,
+                l2_base,
+                allocator,
+            );
+        }
+    }
+
+    // 4. Policy contrast under matched cap: distant blocks stay hits under `stratified_coverage`
+    //    while the exact same distant blocks are demoted misses under `recency_ring`!
+    const total_slots: usize = 12;
+    const total_blks: usize = 64;
+    const bytes_per_slot: u64 = 532_480;
+
+    var dir_rec = try cache_p5.HistoricalCacheDirectory.init(allocator, .{
+        .policy = .recency_ring,
+        .budget = cache_p5.CacheBudget.autoPartition(.recency_ring, total_slots, 1, 8, bytes_per_slot),
+    });
+    defer dir_rec.deinit();
+
+    var dir_strat = try cache_p5.HistoricalCacheDirectory.init(allocator, .{
+        .policy = .stratified_coverage,
+        .budget = cache_p5.CacheBudget.autoPartition(.stratified_coverage, total_slots, 1, 8, bytes_per_slot),
+    });
+    defer dir_strat.deinit();
+
+    for (0..total_blks) |b| {
+        const step: u64 = @intCast(b);
+        _ = try dir_rec.ingestBlock(b, step);
+        _ = try dir_strat.ingestBlock(b, step);
+    }
+
+    // Collect distant blocks `[1..45)` that `stratified_coverage` kept resident.
+    var distant_probe: [16]u32 = @splat(0);
+    var n_probe: usize = 0;
+    for (1..45) |b| {
+        if (dir_strat.lookup(b).hit and n_probe < distant_probe.len) {
+            distant_probe[n_probe] = @intCast(b);
+            n_probe += 1;
+        }
+    }
+    try testing.expect(n_probe >= 2);
+
+    var out_rec_res: [16]u32 = @splat(0);
+    var out_strat_res: [16]u32 = @splat(0);
+    var stats_rec = rt.MetalGpuStats{};
+    var stats_strat = rt.MetalGpuStats{};
+
+    const f_rec = rt.filterResidentForBgDemotion(
+        distant_probe[0..n_probe],
+        &dir_rec,
+        null,
+        total_blks,
+        &out_rec_res,
+        null,
+        null,
+        &stats_rec,
+    );
+    const f_strat = rt.filterResidentForBgDemotion(
+        distant_probe[0..n_probe],
+        &dir_strat,
+        null,
+        total_blks,
+        &out_strat_res,
+        null,
+        null,
+        &stats_strat,
+    );
+
+    try testing.expectEqual(@as(usize, 0), f_rec.resident_count);
+    try testing.expectEqual(n_probe, f_rec.missed_count);
+    try testing.expectEqual(@as(u64, n_probe), stats_rec.compressed_kv_bg_demoted_misses);
+
+    try testing.expectEqual(n_probe, f_strat.resident_count);
+    try testing.expectEqual(@as(usize, 0), f_strat.missed_count);
+    try testing.expectEqual(@as(u64, 0), stats_strat.compressed_kv_bg_demoted_misses);
 }
 
 // ============================================================================
@@ -508,6 +796,71 @@ fn gpuTestCacheRetentionPoliciesOnMetalSession() !void {
     }
 }
 
+fn gpuTestMissDemotionOnMetalSession() !void {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    var pw = try buildSyntheticHybridPhotonG3(allocator, 2026_5305, 16, 4);
+    defer pw.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    const B: usize = 16;
+    const cap_spec = rt.CompressedKvCapSpec{
+        .active_layers = 2,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .block_size = B,
+        .max_ctx_blks = (256 / B) + 2,
+        .max_k_slots = 4,
+        .max_write_slots = @max((rt.SWA_PREFILL_TILE_TOKENS / B) + 16, 32),
+        .cap_bytes = 0,
+        .max_buffer_length = device.info.max_buffer_length,
+    };
+    const p2 = try rt.planCompressedKvForSlots(cap_spec, 2);
+
+    // 160 tokens = 10 blocks > C=2 cap -> forces evictions during both prefill and decode!
+    var prompt: [160]u32 = undefined;
+    for (&prompt, 0..) |*tok, i| tok.* = @intCast((i * 19 + 5) % 64);
+
+    for ([_]Phase5RouterMode{ .legacy, .extrema }) |p5_rmode| {
+        var sess = try metal.MetalSession.initWithCompressedKvByteCap(allocator, &device, &kernels, &gpu_w, .{
+            .mode = .rec_gen,
+            .max_context_tokens = 256,
+            .sampling = .{ .mode = .greedy },
+            .sparse_recall_top_k_override = 4,
+            .sparse_router_mode = .mean_key_q,
+            .one_softmax_bg_mode = .hier_adaptive,
+            .recall_repr_mode = .compressed_kv_int8,
+            .phase5_prefill_mode = .causal_group_frontier,
+            .prefill_group_q = 32,
+            .p5_router_mode = p5_rmode,
+            .p5_cache_policy = .recency_ring,
+            .compressed_kv_miss_policy = .demote_to_bg_summary,
+        }, p2.subsystem_allocated_bytes);
+        defer sess.deinit();
+
+        try testing.expect(sess.shouldDemoteCompressedKvMisses());
+        try sess.prefill(&prompt);
+        _ = sess.releaseLowerEncoders();
+        const low_before = sess.gpu_stats.lower_encoder_decode_dispatches;
+        for (0..8) |si| {
+            _ = try sess.stepForcedToken(@intCast((si * 5 + 3) % 64));
+        }
+
+        try testing.expect(sess.gpu_stats.compressed_kv_bg_demoted_misses > 0);
+        try testing.expectEqual(sess.gpu_stats.compressed_kv_misses, sess.gpu_stats.compressed_kv_bg_demoted_misses);
+        try testing.expectEqual(@as(u64, 0), sess.gpu_stats.compressed_kv_fallback_blocks);
+        try testing.expectEqual(@as(u64, 0), sess.gpu_stats.lower_encoder_decode_dispatches -| low_before);
+        for (try sess.nextLogits()) |lv| {
+            try testing.expect(std.math.isFinite(lv));
+        }
+    }
+}
+
 test "AWSP-P5-G3-RUNTIME-GPU: extrema tree upper bound on real GPU post-RoPE keys" {
     try gpuTestExtremaTreeUpperBoundOnGpuKeys();
 }
@@ -518,4 +871,8 @@ test "AWSP-P5-G3-RUNTIME-GPU: adaptive K and causal query pool modes on MetalSes
 
 test "AWSP-P5-G3-RUNTIME-GPU: stratified and causal_salience cache retention policies under tight byte cap" {
     try gpuTestCacheRetentionPoliciesOnMetalSession();
+}
+
+test "AWSP-P5-G3-MISS-DEMOTE-GPU: tight C=2 cap causal_group_frontier demotes misses with zero stateless-halo fallbacks" {
+    try gpuTestMissDemotionOnMetalSession();
 }

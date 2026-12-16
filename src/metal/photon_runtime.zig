@@ -980,6 +980,7 @@ pub const MetalGpuStats = struct {
     recall_replayed_tokens: u64 = 0,
     compressed_kv_hits: u64 = 0,
     compressed_kv_misses: u64 = 0,
+    compressed_kv_bg_demoted_misses: u64 = 0,
     compressed_kv_fallback_blocks: u64 = 0,
     compressed_kv_evictions: u64 = 0,
     compressed_kv_writes_committed: u64 = 0,
@@ -1254,6 +1255,62 @@ pub const BgFrontierSummary = struct {
     required_len: usize = 0,
     truncated: bool = false,
 };
+
+pub const BgDemotionFilterResult = struct {
+    resident_count: usize = 0,
+    missed_count: usize = 0,
+};
+
+/// Partitions routed candidate block IDs `cand_blocks` into currently resident exact blocks
+/// (`out_resident_blocks[0..resident_count]` with optional matching cache slots in `out_resident_slots`)
+/// and evicted/unresident blocks (`out_missed_blocks[0..missed_count]`) demoted to background summaries.
+/// Preserves the order of `cand_blocks`. When `stats` is non-null, increments `compressed_kv_misses`
+/// and `compressed_kv_bg_demoted_misses` for every missed block.
+pub fn filterResidentForBgDemotion(
+    cand_blocks: []const u32,
+    p5_cache_dir: ?*cache_p5.HistoricalCacheDirectory,
+    ckv_index: ?*const CompressedKvBlockIndex,
+    cur_blk: usize,
+    out_resident_blocks: []u32,
+    out_resident_slots: ?[]u32,
+    out_missed_blocks: ?[]u32,
+    stats: ?*MetalGpuStats,
+) BgDemotionFilterResult {
+    var n_res: usize = 0;
+    var n_miss: usize = 0;
+    for (cand_blocks) |blk| {
+        const hit_slot_opt: ?u32 = if (p5_cache_dir) |dir| blk_l: {
+            const lres = dir.recordLookup(blk, cur_blk, true);
+            break :blk_l if (lres.hit and lres.slot != null) lres.slot.? else null;
+        } else if (ckv_index) |idx|
+            idx.lookupSlot(blk)
+        else
+            null;
+
+        if (hit_slot_opt) |slot| {
+            if (n_res < out_resident_blocks.len) {
+                out_resident_blocks[n_res] = blk;
+                if (out_resident_slots) |slots| {
+                    if (n_res < slots.len) slots[n_res] = slot;
+                }
+                n_res += 1;
+            }
+        } else {
+            if (out_missed_blocks) |missed| {
+                if (n_miss < missed.len) missed[n_miss] = blk;
+            }
+            n_miss += 1;
+            if (stats) |s| {
+                s.compressed_kv_misses += 1;
+                s.compressed_kv_bg_demoted_misses += 1;
+            }
+        }
+    }
+    return .{
+        .resident_count = n_res,
+        .missed_count = n_miss,
+    };
+}
 
 fn sliceContainsU32(haystack: []const u32, needle: u32) bool {
     for (haystack) |v| {
@@ -7044,6 +7101,16 @@ pub const MetalSession = struct {
         }
     }
 
+    /// Returns true when `compressed_kv_int8` cache misses should be demoted strictly once to
+    /// already-resident background summary nodes instead of invoking 64-layer stateless-halo replay.
+    pub fn shouldDemoteCompressedKvMisses(self: *const MetalSession) bool {
+        if (self.config.recall_repr_mode != .compressed_kv_int8) return false;
+        if (self.config.effectiveCompressedKvMissPolicy() != .demote_to_bg_summary) return false;
+        if (self.config.one_softmax_bg_mode == .none) return false;
+        if (self.bg_summary_kv == null) return false;
+        return true;
+    }
+
     /// Runs `router_p5.refineDisjointFrontier` on layer `layer_idx`'s `ExtremaSummaryTree` + `CausalQueryPool`
     /// over `[0, elig_blocks)` strictly causally at `step_id`, writing sorted exact block IDs (`out_exact`)
     /// and translated disjoint background frontier slots/log-weights (`out_bg_ids`, `out_bg_lw`).
@@ -7057,6 +7124,7 @@ pub const MetalSession = struct {
         out_exact: []u32,
         out_bg_ids: ?[]u32,
         out_bg_lw: ?[]f32,
+        demote_misses: bool,
     ) RuntimeError!struct { exact_count: usize, bg_count: usize, result: router_p5.RefinementResult } {
         const tree = &(self.p5_extrema_trees[layer_idx] orelse return error.InvalidSessionConfig);
         const pool = &(self.p5_query_pools[layer_idx] orelse return error.InvalidSessionConfig);
@@ -7103,28 +7171,54 @@ pub const MetalSession = struct {
         );
 
         // Merge pinned sink + refined exact blocks and sort strictly ascending.
-        var total_exact: usize = 0;
+        var cand_exact: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+        var cand_count: usize = 0;
         for (0..pin_n) |pi| {
-            out_exact[total_exact] = pinned[pi];
-            total_exact += 1;
+            cand_exact[cand_count] = pinned[pi];
+            cand_count += 1;
         }
         for (0..res.selected_exact_blocks) |ri| {
-            if (total_exact < out_exact.len) {
-                out_exact[total_exact] = ref_exact_buf[ri];
-                total_exact += 1;
+            if (cand_count < cand_exact.len and cand_count < out_exact.len) {
+                cand_exact[cand_count] = ref_exact_buf[ri];
+                cand_count += 1;
             }
         }
-        if (total_exact > 1) {
-            std.mem.sort(u32, out_exact[0..total_exact], {}, std.sort.asc(u32));
+        if (cand_count > 1) {
+            std.mem.sort(u32, cand_exact[0..cand_count], {}, std.sort.asc(u32));
         }
 
-        // Translate emitted disjoint `BgFrontierNode`s to `bg_summary_kv` slot indices.
+        var total_exact: usize = 0;
+        var missed_buf: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+        var n_missed: usize = 0;
+        if (demote_misses) {
+            const meta_size = self.cum_strides[self.weights.config.num_levels];
+            const cur_blk = @as(usize, @intCast(step_id)) / @max(meta_size, 1);
+            const fres = filterResidentForBgDemotion(
+                cand_exact[0..cand_count],
+                if (self.p5_cache_dir) |*dir| dir else null,
+                if (self.compressed_kv_index) |*idx| idx else null,
+                cur_blk,
+                out_exact,
+                null,
+                &missed_buf,
+                &self.gpu_stats,
+            );
+            total_exact = fres.resident_count;
+            n_missed = fres.missed_count;
+        } else {
+            @memcpy(out_exact[0..cand_count], cand_exact[0..cand_count]);
+            total_exact = cand_count;
+        }
+
+        // Translate emitted disjoint `BgFrontierNode`s to `bg_summary_kv` slot indices,
+        // and append L0 summary nodes for any demoted cache-miss blocks so `[0, eff_elig)`
+        // remains partitioned STRICTLY ONCE across `resident_exact U bg_frontier`.
         var bg_count: usize = 0;
         if (out_bg_ids != null and out_bg_lw != null) {
             const dst_ids = out_bg_ids.?;
             const dst_lw = out_bg_lw.?;
             const lim = @min(dst_ids.len, dst_lw.len);
-            if (res.emitted_bg_nodes > lim) return error.BufferTooSmall;
+            if (res.emitted_bg_nodes + n_missed > lim) return error.BufferTooSmall;
             for (bg_nodes[0..res.emitted_bg_nodes]) |bn| {
                 const slot = p5NodeToBgSlot(bn.level, bn.node_index, self.bg_tree_l1_base, self.bg_tree_l2_base, self.bg_tree_l3_base) orelse
                     return error.BufferTooSmall;
@@ -7132,12 +7226,21 @@ pub const MetalSession = struct {
                 dst_lw[bg_count] = bn.log_weight;
                 bg_count += 1;
             }
+            for (missed_buf[0..n_missed]) |blk| {
+                const slot = p5NodeToBgSlot(0, blk, self.bg_tree_l1_base, self.bg_tree_l2_base, self.bg_tree_l3_base) orelse
+                    return error.BufferTooSmall;
+                const tok_cnt = tree.nodeView(.{ .level = 0, .index = blk }).token_count;
+                const log_w: f32 = @as(f32, @floatCast(@log(@as(f64, @floatFromInt(@max(tok_cnt, 1)))))) + self.config.bg_log_w_bias;
+                dst_ids[bg_count] = slot;
+                dst_lw[bg_count] = log_w;
+                bg_count += 1;
+            }
         }
 
         self.gpu_stats.p5_router_calls += 1;
         self.gpu_stats.p5_router_visited_nodes += @intCast(res.visited_nodes);
         self.gpu_stats.p5_router_selected_blocks_total += @intCast(total_exact);
-        self.gpu_stats.p5_router_bg_nodes_total += @intCast(res.emitted_bg_nodes);
+        self.gpu_stats.p5_router_bg_nodes_total += @intCast(if (out_bg_ids != null) bg_count else res.emitted_bg_nodes);
         if (res.budget_hit_reason == .adaptive_threshold) {
             self.gpu_stats.p5_router_adaptive_stops += 1;
         }
@@ -7180,6 +7283,7 @@ pub const MetalSession = struct {
                 &tmp_exact,
                 null,
                 null,
+                false,
             );
             any_layer_routed = true;
             if (r.exact_count > max_layer_k) max_layer_k = r.exact_count;
@@ -7202,6 +7306,7 @@ pub const MetalSession = struct {
                     &tmp_exact,
                     null,
                     null,
+                    false,
                 );
                 if (r.exact_count > max_layer_k) max_layer_k = r.exact_count;
                 for (tmp_exact[0..r.exact_count]) |blk| {
@@ -7400,7 +7505,7 @@ pub const MetalSession = struct {
                 const elig_raw = photon.ops.eligibleRecallBlockCount(self.swa_tokens_written / meta_size, meta_size, self.effective_swa_window);
                 const elig = @min(elig_raw, self.bg_blocks_written);
                 const interval: usize = @max(@as(usize, self.config.router_refresh_interval), 1);
-                if (elig > 0 and (self.resident_recall_count == 0 or (self.swa_tokens_written % interval == 0))) {
+                if (elig > 0 and ((self.resident_recall_count == 0 and self.router_refresh_events == 0) or (self.swa_tokens_written % interval == 0))) {
                     try self.runP5ExtremaDecodeSelection(step_id, elig);
                 }
                 return;
@@ -7455,7 +7560,7 @@ pub const MetalSession = struct {
                 return;
             }
             const interval: usize = @max(@as(usize, self.config.router_refresh_interval), 1);
-            if (self.resident_recall_count == 0 or (self.swa_tokens_written % interval == 0)) {
+            if ((self.resident_recall_count == 0 and self.router_refresh_events == 0) or (self.swa_tokens_written % interval == 0)) {
                 const targets_slice = if (mode == .fixed_trace) self.config.fixed_recall_blocks else self.config.oracle_target_blocks;
                 const n_sel = selectBlocksNonQuery(
                     mode,
@@ -7521,7 +7626,7 @@ pub const MetalSession = struct {
         self.recall_kv_dirty = false;
 
         const rkv = if (self.recall_kv) |*r| r else return;
-        const n_sel = self.pending_recall_count;
+        var n_sel = self.pending_recall_count;
         if (n_sel == 0) {
             rkv.len = 0;
             self.resident_recall_count = 0;
@@ -7532,7 +7637,6 @@ pub const MetalSession = struct {
         const meta_size = self.cum_strides[cfg.num_levels];
         const r_1 = cfg.prefix_lens[0];
         const d_0_dec = cfg.d0Dec();
-        const total_rows = n_sel * meta_size;
 
         // Incremental Recall-Slot Dedup Cache: identify which pending blocks are already
         // resident in `recall_kv` slots `0..resident_recall_count-1`, preserve exact
@@ -7541,6 +7645,73 @@ pub const MetalSession = struct {
         const can_reuse = self.recall_dedup_enabled and
             self.resident_recall_count > 0 and
             rkv.len == self.resident_recall_count * meta_size;
+
+        // Under `.demote_to_bg_summary`, check residency BEFORE materialization and BEFORE the caller
+        // builds the disjoint background frontier so evicted blocks stay covered strictly once in
+        // `bg_summary_kv` with ZERO stateless-halo 64-layer replays!
+        const demote_misses = self.shouldDemoteCompressedKvMisses();
+        var prefetched_ckv_slots: [photon.MAX_SPARSE_RECALL_K]?u32 = @splat(null);
+        if (demote_misses) {
+            var exact_fast_match = can_reuse and n_sel == self.resident_recall_count;
+            if (exact_fast_match) {
+                for (0..n_sel) |si| {
+                    if (self.pending_recall_blocks[si] != self.resident_recall_blocks[si]) {
+                        exact_fast_match = false;
+                        break;
+                    }
+                }
+            }
+            if (!exact_fast_match) {
+                var kept_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                var n_kept: usize = 0;
+                const cur_blk = self.swa_tokens_written / @max(meta_size, 1);
+                for (0..n_sel) |pi| {
+                    const blk = self.pending_recall_blocks[pi];
+                    var already_in_rkv = false;
+                    if (can_reuse) {
+                        for (0..self.resident_recall_count) |old_slot| {
+                            if (self.resident_recall_blocks[old_slot] == blk) {
+                                already_in_rkv = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (already_in_rkv) {
+                        kept_blocks[n_kept] = blk;
+                        prefetched_ckv_slots[n_kept] = null;
+                        n_kept += 1;
+                    } else {
+                        var one_cand = [_]u32{blk};
+                        var one_res: [1]u32 = undefined;
+                        var one_slot: [1]u32 = undefined;
+                        const fres = filterResidentForBgDemotion(
+                            &one_cand,
+                            if (self.p5_cache_dir) |*dir| dir else null,
+                            if (self.compressed_kv_index) |*idx| idx else null,
+                            cur_blk,
+                            &one_res,
+                            &one_slot,
+                            null,
+                            &self.gpu_stats,
+                        );
+                        if (fres.resident_count == 1) {
+                            kept_blocks[n_kept] = one_res[0];
+                            prefetched_ckv_slots[n_kept] = one_slot[0];
+                            n_kept += 1;
+                        }
+                    }
+                }
+                @memcpy(self.pending_recall_blocks[0..n_kept], kept_blocks[0..n_kept]);
+                self.pending_recall_count = n_kept;
+                n_sel = n_kept;
+                if (n_sel == 0) {
+                    rkv.len = 0;
+                    self.resident_recall_count = 0;
+                    return;
+                }
+            }
+        }
+        const total_rows = n_sel * meta_size;
 
         var reuse_src_slot: [photon.MAX_SPARSE_RECALL_K]?usize = @splat(null);
         var reused_count: usize = 0;
@@ -7717,7 +7888,15 @@ pub const MetalSession = struct {
                     for (0..n_sel) |dst_slot| {
                         if (reuse_src_slot[dst_slot] != null) continue;
                         const blk = self.pending_recall_blocks[dst_slot];
-                        const hit_slot_opt: ?u32 = if (self.p5_cache_dir) |*dir| blk_l: {
+                        const hit_slot_opt: ?u32 = if (demote_misses) blk_d: {
+                            if (prefetched_ckv_slots[dst_slot]) |pslot| {
+                                if (self.p5_cache_dir) |*dir| {
+                                    _ = dir.recordCausalSalience(cur_step_u64, blk, 1.0, false) catch {};
+                                }
+                                break :blk_d pslot;
+                            }
+                            break :blk_d null;
+                        } else if (self.p5_cache_dir) |*dir| blk_l: {
                             const lres = dir.recordLookup(blk, cur_blk, true);
                             if (lres.hit and lres.slot != null) {
                                 _ = dir.recordCausalSalience(cur_step_u64, blk, 1.0, false) catch {};
@@ -7731,7 +7910,7 @@ pub const MetalSession = struct {
                             dst_slots_i8[n_hits] = @intCast(dst_slot);
                             n_hits += 1;
                             self.gpu_stats.compressed_kv_hits += 1;
-                        } else {
+                        } else if (!demote_misses) {
                             fallback_blocks[n_fallback] = blk;
                             fallback_dst_slots[n_fallback] = @intCast(dst_slot);
                             n_fallback += 1;
@@ -7768,7 +7947,7 @@ pub const MetalSession = struct {
                         }
                         enc.memoryBarrier();
                     }
-                } else {
+                } else if (!demote_misses) {
                     for (0..n_sel) |dst_slot| {
                         if (reuse_src_slot[dst_slot] != null) continue;
                         fallback_blocks[n_fallback] = self.pending_recall_blocks[dst_slot];
@@ -9961,6 +10140,7 @@ pub const MetalSession = struct {
                         &route.exact_blocks,
                         layer_ids_opt,
                         layer_lw_opt,
+                        self.shouldDemoteCompressedKvMisses(),
                     );
                     route.exact_count = p5_r.exact_count;
                     route.bg_count = p5_r.bg_count;
@@ -10054,6 +10234,26 @@ pub const MetalSession = struct {
                     }
                 }
 
+                // Under `.demote_to_bg_summary`, filter routed candidates to resident exact blocks BEFORE
+                // building the disjoint background frontier so every evicted block is covered strictly once
+                // by its resident summary in `bg_summary_kv` with ZERO stateless-halo replays!
+                if (self.shouldDemoteCompressedKvMisses() and route.exact_count > 0) {
+                    var filtered_exact: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                    const cur_blk = span_start / @max(B, 1);
+                    const fres = filterResidentForBgDemotion(
+                        route.exact_blocks[0..route.exact_count],
+                        if (self.p5_cache_dir) |*dir| dir else null,
+                        if (self.compressed_kv_index) |*idx| idx else null,
+                        cur_blk,
+                        &filtered_exact,
+                        null,
+                        null,
+                        &self.gpu_stats,
+                    );
+                    @memcpy(route.exact_blocks[0..fres.resident_count], filtered_exact[0..fres.resident_count]);
+                    route.exact_count = fres.resident_count;
+                }
+
                 // Build disjoint background summary frontier covering `[0, elig_blocks) \ exact_blocks` STRICTLY ONCE.
                 if (self.config.one_softmax_bg_mode != .none and self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null) {
                     const all_ids = try self.p5_layer_bg_node_ids.?.asSliceMut(u32);
@@ -10078,6 +10278,54 @@ pub const MetalSession = struct {
                     route.bg_use_indexed = (fsum.frontier_len > 0);
                 }
                 self.gpu_stats.p5_causal_prefill_route_evals += 1;
+            } else if (self.shouldDemoteCompressedKvMisses() and elig_blocks > 0 and route.group_id == group_id and route.exact_count > 0) {
+                // Sub-group continuation guard: if a mid-group block commit evicted any block in
+                // `route.exact_blocks`, demote it strictly once into this layer's bg frontier.
+                var any_evicted = false;
+                for (route.exact_blocks[0..route.exact_count]) |blk| {
+                    const still_res = if (self.p5_cache_dir) |*dir|
+                        dir.lookup(blk).hit
+                    else if (self.compressed_kv_index) |*idx|
+                        idx.lookupSlot(blk) != null
+                    else
+                        false;
+                    if (!still_res) {
+                        any_evicted = true;
+                        break;
+                    }
+                }
+                if (any_evicted) {
+                    var filtered_exact: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                    var missed_buf: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                    const cur_blk = span_start / @max(B, 1);
+                    const fres = filterResidentForBgDemotion(
+                        route.exact_blocks[0..route.exact_count],
+                        if (self.p5_cache_dir) |*dir| dir else null,
+                        if (self.compressed_kv_index) |*idx| idx else null,
+                        cur_blk,
+                        &filtered_exact,
+                        null,
+                        &missed_buf,
+                        &self.gpu_stats,
+                    );
+                    @memcpy(route.exact_blocks[0..fres.resident_count], filtered_exact[0..fres.resident_count]);
+                    route.exact_count = fres.resident_count;
+                    if (fres.missed_count > 0 and self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null) {
+                        const all_ids = try self.p5_layer_bg_node_ids.?.asSliceMut(u32);
+                        const all_lw = try self.p5_layer_bg_log_w.?.asSliceMut(f32);
+                        const layer_ids = all_ids[cur_full_ord * bg_stride ..][0..bg_stride];
+                        const layer_lw = all_lw[cur_full_ord * bg_stride ..][0..bg_stride];
+                        const log_l0: f32 = @as(f32, @floatCast(@log(@as(f64, @floatFromInt(B))))) + self.config.bg_log_w_bias;
+                        if (route.bg_count + fres.missed_count > bg_stride) return error.BufferTooSmall;
+                        for (missed_buf[0..fres.missed_count]) |blk| {
+                            layer_ids[route.bg_count] = blk;
+                            layer_lw[route.bg_count] = log_l0;
+                            route.bg_count += 1;
+                        }
+                        route.bg_unrefined = @intCast(route.bg_count);
+                        route.bg_use_indexed = (route.bg_count > 0);
+                    }
+                }
             }
 
             // 4. Materialize THIS layer's exact historical recalls into `recall_kv[layer_idx]`.
@@ -10107,6 +10355,7 @@ pub const MetalSession = struct {
                     var fallback_dst_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
                     var n_fallback: usize = 0;
 
+                    const demote_mode = self.shouldDemoteCompressedKvMisses();
                     if (repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null and (self.p5_cache_dir != null or self.compressed_kv_index != null) and self.p5_layer_ckv_src_slots != null and self.p5_layer_ckv_dst_slots != null) {
                         const all_src = try self.p5_layer_ckv_src_slots.?.asSliceMut(u32);
                         const all_dst = try self.p5_layer_ckv_dst_slots.?.asSliceMut(u32);
@@ -10118,7 +10367,8 @@ pub const MetalSession = struct {
                         for (0..n_exact) |dst_slot| {
                             const blk = route.exact_blocks[dst_slot];
                             const hit_slot_opt: ?u32 = if (self.p5_cache_dir) |*dir| blk_l: {
-                                const lres = dir.recordLookup(blk, cur_blk, true);
+                                // Under demote_mode, residency lookup was already recorded in Step 3.
+                                const lres = if (demote_mode) dir.lookup(blk) else dir.recordLookup(blk, cur_blk, true);
                                 if (lres.hit and lres.slot != null) {
                                     _ = dir.recordCausalSalience(cur_step_u64, blk, 1.0, false) catch {};
                                     break :blk_l lres.slot.?;
@@ -10131,7 +10381,7 @@ pub const MetalSession = struct {
                                 dst_slots_i8[n_hits] = @intCast(dst_slot);
                                 n_hits += 1;
                                 self.gpu_stats.compressed_kv_hits += 1;
-                            } else {
+                            } else if (!demote_mode) {
                                 fallback_blocks[n_fallback] = blk;
                                 fallback_dst_slots[n_fallback] = @intCast(dst_slot);
                                 n_fallback += 1;
@@ -10160,7 +10410,7 @@ pub const MetalSession = struct {
                             );
                             enc.memoryBarrier();
                         }
-                    } else {
+                    } else if (!demote_mode) {
                         for (0..n_exact) |dst_slot| {
                             fallback_blocks[n_fallback] = route.exact_blocks[dst_slot];
                             fallback_dst_slots[n_fallback] = @intCast(dst_slot);

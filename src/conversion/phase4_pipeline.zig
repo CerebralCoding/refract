@@ -111,6 +111,7 @@ pub const Phase4Config = struct {
     p5_pin_sink_blocks: u32 = 1,
     p5_router_mode: generation.session.Phase5RouterMode = .legacy,
     p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_miss_policy: ?generation.session.CompressedKvMissPolicy = null,
     p5_max_visited_nodes: u32 = 256,
     p5_adaptive_k_min: u32 = 0,
     p5_adaptive_k_max: u32 = 0,
@@ -678,6 +679,7 @@ pub fn buildG2EvalPhotonConfig(
         .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
         .p5_router_mode = cfg.p5_router_mode,
         .p5_cache_policy = cfg.p5_cache_policy,
+        .p5_miss_policy = cfg.p5_miss_policy,
         .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
         .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
         .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
@@ -847,9 +849,9 @@ fn runG2Eval(
                 return error.TargetSequenceMismatch;
             }
             const ci = try phase3_eval.computePairedBootstrapCi(allocator, nr.per_window_nll, cand.per_window_nll, 2000, cfg.seed);
-            std.debug.print("  [PHOTON {s} repr={s} bg={s}(avg_nodes={d:.1})] PPL={d:.4} (delta={d:.2}% 95%CI [{d:.2}%, {d:.2}%]) | prefill={d:.1}ms | dec={d:.2} tok/s (p50={d:.1}ms p95={d:.1}ms) | ckv={d}/{d} | low_enc={d} | phys={d:.2} GiB drv={d:.2} GiB\n", .{
+            std.debug.print("  [PHOTON {s} repr={s} bg={s}(avg_nodes={d:.1})] PPL={d:.4} (delta={d:.2}% 95%CI [{d:.2}%, {d:.2}%]) | prefill={d:.1}ms | dec={d:.2} tok/s (p50={d:.1}ms p95={d:.1}ms) | ckv={d}/{d} (demote={d} fb={d}) | low_enc={d} | phys={d:.2} GiB drv={d:.2} GiB\n", .{
                 cfg.model_label, @tagName(cfg.recall_repr_mode), @tagName(cfg.bg_mode), avg_bg_nodes, cand.ppl, ci.rel_ppl_delta * 100.0, ci.rel_ppl_delta_ci_lo * 100.0, ci.rel_ppl_delta_ci_hi * 100.0,
-                cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.compressed_kv_hits, cand.compressed_kv_hits + cand.compressed_kv_misses, cand.lower_enc_decode_dispatches,
+                cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.compressed_kv_hits, cand.compressed_kv_hits + cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks, cand.lower_enc_decode_dispatches,
                 @as(f64, @floatFromInt(cand.host_phys_footprint_bytes)) / (1024.0 * 1024.0 * 1024.0),
                 @as(f64, @floatFromInt(cand.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
             });
@@ -859,8 +861,8 @@ fn runG2Eval(
             defer rec_buf.deinit(allocator);
             try rec_buf.print(
                 allocator,
-                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d}",
-                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses },
+                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bg_demoted_misses\":{d},\"ckv_fallback_blocks\":{d}",
+                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks },
             );
             try rec_buf.print(
                 allocator,
@@ -869,8 +871,8 @@ fn runG2Eval(
             );
             try appendLedgerLine(allocator, io, cfg.ledger_out_path, rec_buf.items);
         } else {
-            std.debug.print("  [PHOTON {s} repr={s} bg={s}(avg_nodes={d:.1})] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s (p50={d:.1}ms p95={d:.1}ms) | ckv={d}/{d} | low_enc={d} | phys={d:.2} GiB drv={d:.2} GiB\n", .{
-                cfg.model_label, @tagName(cfg.recall_repr_mode), @tagName(cfg.bg_mode), avg_bg_nodes, cand.ppl, cand.worst_window_ppl, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.compressed_kv_hits, cand.compressed_kv_hits + cand.compressed_kv_misses, cand.lower_enc_decode_dispatches,
+            std.debug.print("  [PHOTON {s} repr={s} bg={s}(avg_nodes={d:.1})] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s (p50={d:.1}ms p95={d:.1}ms) | ckv={d}/{d} (demote={d} fb={d}) | low_enc={d} | phys={d:.2} GiB drv={d:.2} GiB\n", .{
+                cfg.model_label, @tagName(cfg.recall_repr_mode), @tagName(cfg.bg_mode), avg_bg_nodes, cand.ppl, cand.worst_window_ppl, cand.prefill_ms_median, cand.decode_tok_s, cand.ordinary_p50_ms, cand.ordinary_p95_ms, cand.compressed_kv_hits, cand.compressed_kv_hits + cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks, cand.lower_enc_decode_dispatches,
                 @as(f64, @floatFromInt(cand.host_phys_footprint_bytes)) / (1024.0 * 1024.0 * 1024.0),
                 @as(f64, @floatFromInt(cand.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
             });
@@ -880,8 +882,8 @@ fn runG2Eval(
             defer rec_buf.deinit(allocator);
             try rec_buf.print(
                 allocator,
-                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d}",
-                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses },
+                "{{\"run_id\":\"{s}\",\"gate\":\"P4-G2\",\"utc\":\"{s}\",\"model\":\"{s}\",\"ckpt_manifest_sha\":\"{s}\",\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"router\":\"{s}\",\"k\":{d},\"bg\":\"{s}\",\"repr\":\"{s}\",\"halo_blks\":{d},\"kv_cap_mib\":{d},\"avg_bg_nodes\":{d:.2},\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bg_demoted_misses\":{d},\"ckv_fallback_blocks\":{d}",
+                .{ cfg.run_id, ts_str, cfg.model_label, loaded.manifest_sha, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, @tagName(cfg.router_mode), cfg.recall_k, @tagName(cfg.bg_mode), @tagName(cfg.recall_repr_mode), cfg.recall_halo_blocks, cfg.recall_kv_cache_cap_mib, avg_bg_nodes, cand.compressed_kv_hits, cand.compressed_kv_misses, cand.compressed_kv_bg_demoted_misses, cand.compressed_kv_fallback_blocks },
             );
             try rec_buf.print(
                 allocator,
@@ -1422,6 +1424,7 @@ fn runG6Capabilities(
             .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
             .p5_router_mode = cfg.p5_router_mode,
             .p5_cache_policy = cfg.p5_cache_policy,
+        .p5_miss_policy = cfg.p5_miss_policy,
             .p5_max_visited_nodes = cfg.p5_max_visited_nodes,
             .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
             .p5_adaptive_k_max = cfg.p5_adaptive_k_max,

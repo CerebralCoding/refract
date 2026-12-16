@@ -883,6 +883,7 @@ pub const CandidateTrialOutcome = struct {
     selected_blocks: []const u32,
     ckv_hits: u64 = 0,
     ckv_misses: u64 = 0,
+    ckv_bg_demoted_misses: u64 = 0,
     ckv_evictions: u64 = 0,
     ckv_fallback_blocks: u64 = 0,
     recall_blocks_materialized: u64 = 0,
@@ -936,6 +937,7 @@ pub const SliceBreakdown = struct {
 pub const CacheTelemetryTotals = struct {
     ckv_hits: u64 = 0,
     ckv_misses: u64 = 0,
+    ckv_bg_demoted_misses: u64 = 0,
     ckv_evictions: u64 = 0,
     ckv_fallback_blocks: u64 = 0,
     recall_blocks_materialized: u64 = 0,
@@ -1075,6 +1077,7 @@ pub fn evaluateNeedleOutcomes(
 
         cache.ckv_hits += co.ckv_hits;
         cache.ckv_misses += co.ckv_misses;
+        cache.ckv_bg_demoted_misses += co.ckv_bg_demoted_misses;
         cache.ckv_evictions += co.ckv_evictions;
         cache.ckv_fallback_blocks += co.ckv_fallback_blocks;
         cache.recall_blocks_materialized += co.recall_blocks_materialized;
@@ -1338,10 +1341,11 @@ pub fn formatRetrievalLedgerRecord(
 
     try rec.print(
         allocator,
-        ",\"cache\":{{\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_evictions\":{d},\"ckv_fallback_blocks\":{d},\"ckv_hit_rate\":{d:.6},\"recall_mat\":{d},\"recall_reuse\":{d}}},\"lower_enc_disp\":{d},\"mean_prefill_ms\":{d:.2},\"mean_decode_tok_s\":{d:.3}",
+        ",\"cache\":{{\"ckv_hits\":{d},\"ckv_misses\":{d},\"ckv_bg_demoted_misses\":{d},\"ckv_evictions\":{d},\"ckv_fallback_blocks\":{d},\"ckv_hit_rate\":{d:.6},\"recall_mat\":{d},\"recall_reuse\":{d}}},\"lower_enc_disp\":{d},\"mean_prefill_ms\":{d:.2},\"mean_decode_tok_s\":{d:.3}",
         .{
             report.cache.ckv_hits,
             report.cache.ckv_misses,
+            report.cache.ckv_bg_demoted_misses,
             report.cache.ckv_evictions,
             report.cache.ckv_fallback_blocks,
             report.cache.ckvHitRate(),
@@ -1431,6 +1435,7 @@ pub const G3NeedleCliConfig = struct {
     p5_pin_sink_blocks: u32 = 1,
     p5_router_mode: generation.session.Phase5RouterMode = .legacy,
     p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_miss_policy: ?generation.session.CompressedKvMissPolicy = null,
     p5_max_visits: u32 = 256,
     p5_adaptive_k_min: u32 = 0,
     p5_adaptive_k_max: u32 = 0,
@@ -1717,6 +1722,7 @@ fn runCandidateNeedlesMetal(
         .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
         .p5_router_mode = if (fixed_trace_opt != null or eff_k == 0) .legacy else cfg.p5_router_mode,
         .p5_cache_policy = cfg.p5_cache_policy,
+        .compressed_kv_miss_policy = cfg.p5_miss_policy,
         .p5_max_visited_nodes = cfg.p5_max_visits,
         .p5_adaptive_k_min = cfg.p5_adaptive_k_min,
         .p5_adaptive_k_max = cfg.p5_adaptive_k_max,
@@ -1803,6 +1809,7 @@ fn runCandidateNeedlesMetal(
             .selected_blocks = sel_bufs[i],
             .ckv_hits = sess.gpu_stats.compressed_kv_hits,
             .ckv_misses = sess.gpu_stats.compressed_kv_misses,
+            .ckv_bg_demoted_misses = sess.gpu_stats.compressed_kv_bg_demoted_misses,
             .ckv_evictions = sess.gpu_stats.compressed_kv_evictions,
             .ckv_fallback_blocks = sess.gpu_stats.compressed_kv_fallback_blocks,
             .recall_blocks_materialized = sess.gpu_stats.recall_blocks_materialized,

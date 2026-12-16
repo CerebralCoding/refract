@@ -460,6 +460,8 @@ pub const MultiWindowEvalResult = struct {
     recall_replayed_tokens: u64 = 0,
     compressed_kv_hits: u64 = 0,
     compressed_kv_misses: u64 = 0,
+    compressed_kv_bg_demoted_misses: u64 = 0,
+    compressed_kv_fallback_blocks: u64 = 0,
     host_phys_footprint_bytes: u64 = 0,
     metal_tracked_bytes: u64 = 0,
     metal_driver_bytes: u64 = 0,
@@ -677,6 +679,7 @@ pub const PhotonEvalConfig = struct {
     p5_pin_sink_blocks: u32 = 1,
     p5_router_mode: generation.session.Phase5RouterMode = .legacy,
     p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_miss_policy: ?generation.session.CompressedKvMissPolicy = null,
     p5_max_visited_nodes: u32 = 256,
     p5_adaptive_k_min: u32 = 0,
     p5_adaptive_k_max: u32 = 0,
@@ -726,6 +729,7 @@ pub fn evalMultiWindowPhoton(
         .p5_pin_sink_blocks = eval_cfg.p5_pin_sink_blocks,
         .p5_router_mode = eval_cfg.p5_router_mode,
         .p5_cache_policy = eval_cfg.p5_cache_policy,
+        .compressed_kv_miss_policy = eval_cfg.p5_miss_policy,
         .p5_max_visited_nodes = eval_cfg.p5_max_visited_nodes,
         .p5_adaptive_k_min = eval_cfg.p5_adaptive_k_min,
         .p5_adaptive_k_max = eval_cfg.p5_adaptive_k_max,
@@ -761,6 +765,8 @@ pub fn evalMultiWindowPhoton(
     var rep_toks: u64 = 0;
     var ckv_hits: u64 = 0;
     var ckv_misses: u64 = 0;
+    var ckv_bg_demoted: u64 = 0;
+    var ckv_fb_blks: u64 = 0;
 
     for (win_set.windows, 0..) |w, wi| {
         const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
@@ -818,6 +824,8 @@ pub fn evalMultiWindowPhoton(
         rep_toks += sess.gpu_stats.recall_replayed_tokens;
         ckv_hits += sess.gpu_stats.compressed_kv_hits;
         ckv_misses += sess.gpu_stats.compressed_kv_misses;
+        ckv_bg_demoted += sess.gpu_stats.compressed_kv_bg_demoted_misses;
+        ckv_fb_blks += sess.gpu_stats.compressed_kv_fallback_blocks;
     }
 
     var dig: [32]u8 = undefined;
@@ -863,6 +871,8 @@ pub fn evalMultiWindowPhoton(
         .recall_replayed_tokens = rep_toks,
         .compressed_kv_hits = ckv_hits,
         .compressed_kv_misses = ckv_misses,
+        .compressed_kv_bg_demoted_misses = ckv_bg_demoted,
+        .compressed_kv_fallback_blocks = ckv_fb_blks,
         .host_phys_footprint_bytes = Device.hostPhysFootprintBytes(),
         .metal_tracked_bytes = device.accounting.totalAllocatedBytes(),
         .metal_driver_bytes = device.driverCurrentAllocatedBytes(),
@@ -1319,6 +1329,7 @@ pub fn runNeedleSuitePhoton(
         .p5_pin_sink_blocks = eval_cfg.p5_pin_sink_blocks,
         .p5_router_mode = eval_cfg.p5_router_mode,
         .p5_cache_policy = eval_cfg.p5_cache_policy,
+        .compressed_kv_miss_policy = eval_cfg.p5_miss_policy,
         .p5_max_visited_nodes = eval_cfg.p5_max_visited_nodes,
         .p5_adaptive_k_min = eval_cfg.p5_adaptive_k_min,
         .p5_adaptive_k_max = eval_cfg.p5_adaptive_k_max,
@@ -1756,6 +1767,7 @@ pub fn runCapabilitySuitePhoton(
         .p5_pin_sink_blocks = eval_cfg.p5_pin_sink_blocks,
         .p5_router_mode = eval_cfg.p5_router_mode,
         .p5_cache_policy = eval_cfg.p5_cache_policy,
+        .compressed_kv_miss_policy = eval_cfg.p5_miss_policy,
         .p5_max_visited_nodes = eval_cfg.p5_max_visited_nodes,
         .p5_adaptive_k_min = eval_cfg.p5_adaptive_k_min,
         .p5_adaptive_k_max = eval_cfg.p5_adaptive_k_max,

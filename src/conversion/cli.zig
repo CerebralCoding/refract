@@ -241,6 +241,7 @@ const CliOptions = struct {
     p5_include_g2: bool = false,
     p5_router_mode: generation.session.Phase5RouterMode = .legacy,
     p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_miss_policy: ?generation.session.CompressedKvMissPolicy = null,
     p5_max_visits: u32 = 256,
     p5_adaptive_k_min: u32 = 0,
     p5_adaptive_k_max: u32 = 0,
@@ -1024,6 +1025,10 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p5_cache_policy = generation.session.Phase5CachePolicy.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p5-miss-policy")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p5_miss_policy = generation.session.CompressedKvMissPolicy.parse(args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--p5-max-visits")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1658,6 +1663,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --p5-free-greedy-max-new <N>   P5-G6 closed-loop free-greedy max new tokens (default: 256)
             \\  --p5-free-greedy-windows <N>   P5-G6 number of free-greedy windows (default: 4)
             \\  --p5-release-lower-enc-weights Release lower-encoder GPU weight buffer (enc_embed) after final RecGen prefill
+            \\  --p5-miss-policy <demote_to_bg|stateless_halo>  compressed_kv_int8 cache-miss policy (default: demote_to_bg for P5 modes)
             \\
         );
         try out.flush();
@@ -1777,6 +1783,7 @@ pub fn main(init: std.process.Init) !void {
                     .include_g2_cells = opts.p5_include_g2,
                     .p5_router_mode = opts.p5_router_mode,
                     .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_miss_policy = opts.p5_miss_policy,
                     .p5_max_visited_nodes = opts.p5_max_visits,
                     .p5_adaptive_k_min = opts.p5_adaptive_k_min,
                     .p5_adaptive_k_max = opts.p5_adaptive_k_max,
@@ -1892,6 +1899,7 @@ pub fn main(init: std.process.Init) !void {
                     .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
                     .p5_router_mode = opts.p5_router_mode,
                     .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_miss_policy = opts.p5_miss_policy,
                     .p5_max_visits = opts.p5_max_visits,
                     .p5_adaptive_k_min = opts.p5_adaptive_k_min,
                     .p5_adaptive_k_max = opts.p5_adaptive_k_max,
@@ -1946,6 +1954,7 @@ pub fn main(init: std.process.Init) !void {
                     .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
                     .p5_router_mode = opts.p5_router_mode,
                     .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_miss_policy = opts.p5_miss_policy,
                     .p5_max_visits = opts.p5_max_visits,
                     .p5_adaptive_k_min = opts.p5_adaptive_k_min,
                     .p5_adaptive_k_max = opts.p5_adaptive_k_max,
@@ -2003,6 +2012,7 @@ pub fn main(init: std.process.Init) !void {
                     .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
                     .p5_router_mode = opts.p5_router_mode,
                     .p5_cache_policy = opts.p5_cache_policy,
+                    .p5_miss_policy = opts.p5_miss_policy,
                     .p5_max_visits = opts.p5_max_visits,
                     .p5_adaptive_k_min = opts.p5_adaptive_k_min,
                     .p5_adaptive_k_max = opts.p5_adaptive_k_max,
@@ -2077,6 +2087,7 @@ pub fn main(init: std.process.Init) !void {
             .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
             .p5_router_mode = opts.p5_router_mode,
             .p5_cache_policy = opts.p5_cache_policy,
+            .p5_miss_policy = opts.p5_miss_policy,
             .p5_max_visited_nodes = opts.p5_max_visits,
             .p5_adaptive_k_min = opts.p5_adaptive_k_min,
             .p5_adaptive_k_max = opts.p5_adaptive_k_max,

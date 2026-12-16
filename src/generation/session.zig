@@ -228,6 +228,23 @@ pub const Phase5CachePolicy = enum(u8) {
     }
 };
 
+/// Policy when a routed exact-recall block is evicted/missing from the bounded `compressed_kv_int8` store.
+/// Directive §5.2: never misrepresent approximate stateless K/V as captured exact KV; retain background
+/// summary coverage on miss when background summaries are enabled.
+pub const CompressedKvMissPolicy = enum(u8) {
+    /// Zero-cost strictly-once background demotion: exclude ONLY resident exact blocks from the disjoint
+    /// background summary frontier so evicted blocks stay covered strictly once in `bg_summary_kv`.
+    demote_to_bg_summary = 0,
+    /// Legacy Phase IV stateless-halo fallback: re-materialize missed blocks via causal halo replay.
+    stateless_halo_fallback = 1,
+
+    pub fn parse(s: []const u8) ?CompressedKvMissPolicy {
+        if (std.mem.eql(u8, s, "demote_to_bg") or std.mem.eql(u8, s, "demote_to_bg_summary")) return .demote_to_bg_summary;
+        if (std.mem.eql(u8, s, "stateless_halo") or std.mem.eql(u8, s, "stateless_halo_fallback")) return .stateless_halo_fallback;
+        return null;
+    }
+};
+
 /// Opt-in sparse fine-block router policy for Phase III (P3-G1 diagnostics & P3-G2 causal query-aware routing).
 /// Default `.lightning_indexer` preserves 100% canonical ADR-0007 behavior.
 pub const SparseRouterMode = enum(u8) {
@@ -419,6 +436,23 @@ pub const SessionConfig = struct {
     p5_query_pool_len: u32 = 8,
     /// Hard budget `M_max` on emitted disjoint background summary frontier nodes for P5-G3 extrema routing.
     p5_max_bg_nodes: u32 = 64,
+    /// Policy on `compressed_kv_int8` cache miss. `null` auto-selects `.demote_to_bg_summary` for all
+    /// Phase V modes (`phase5_prefill_mode != .legacy_swa`, `phase5_oracle_mode.usesCausalHierPrefill()`,
+    /// `p5_router_mode != .legacy`, or `p5_cache_policy != .recency_ring`) and preserves
+    /// `.stateless_halo_fallback` for legacy Phase IV / P5-G0 regression tests.
+    compressed_kv_miss_policy: ?CompressedKvMissPolicy = null,
+
+    pub fn effectiveCompressedKvMissPolicy(self: SessionConfig) CompressedKvMissPolicy {
+        if (self.compressed_kv_miss_policy) |pol| return pol;
+        if (self.phase5_prefill_mode != .legacy_swa or
+            self.phase5_oracle_mode.usesCausalHierPrefill() or
+            self.p5_router_mode != .legacy or
+            self.p5_cache_policy != .recency_ring)
+        {
+            return .demote_to_bg_summary;
+        }
+        return .stateless_halo_fallback;
+    }
 };
 
 pub const SessionReleaseReport = struct {
