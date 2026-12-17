@@ -248,6 +248,7 @@ const CliOptions = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    p5_profile_prefill: bool = false,
     // P5-G7 Fresh Sealed Confirmation Corpus Builder & Capability Suite options
     p5_confirm_out_dir: []const u8 = conversion.phase5_confirm_builder.DEFAULT_CONFIRM_OUT_DIR,
     p5_confirm_fresh_acq_dir: ?[]const u8 = null,
@@ -1012,6 +1013,8 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p5_prefill_mode = generation.session.Phase5PrefillMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--profile-prefill")) {
+            opts.p5_profile_prefill = true;
         } else if (std.mem.eql(u8, arg, "--p5-group-q")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1941,6 +1944,7 @@ pub fn main(init: std.process.Init) !void {
                     .router_mode = opts.phase3_router_mode,
                     .router_refresh_interval = opts.phase3_router_refresh,
                     .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_hybrid_alpha = opts.phase3_router_hybrid_alpha,
                     .router_min_layer_frac = opts.phase3_router_min_layer_frac,
                     .use_fused_hint8_decode = opts.phase3_fused_hint8,
                     .recall_repr_mode = opts.phase4_recall_repr,
@@ -1969,6 +1973,11 @@ pub fn main(init: std.process.Init) !void {
                     .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
                     .p5_query_pool_len = opts.p5_query_pool_len,
                     .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .include_assistant_eos = opts.phase5_include_assistant_eos,
+                    .measurement_mode = opts.p5_measurement_mode,
+                    .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
+                    .build_flags = if (opts.p5_build_flags.len > 0) opts.p5_build_flags else null,
+                    .binary_path = opts.p5_binary_path,
                     .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                 }, out);
             },
@@ -1998,6 +2007,7 @@ pub fn main(init: std.process.Init) !void {
                     .router_mode = opts.phase3_router_mode,
                     .router_refresh_interval = opts.phase3_router_refresh,
                     .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_hybrid_alpha = opts.phase3_router_hybrid_alpha,
                     .router_min_layer_frac = opts.phase3_router_min_layer_frac,
                     .use_fused_hint8_decode = opts.phase3_fused_hint8,
                     .recall_repr_mode = opts.phase4_recall_repr,
@@ -2024,6 +2034,11 @@ pub fn main(init: std.process.Init) !void {
                     .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
                     .p5_query_pool_len = opts.p5_query_pool_len,
                     .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .include_assistant_eos = opts.phase5_include_assistant_eos,
+                    .measurement_mode = opts.p5_measurement_mode,
+                    .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
+                    .build_flags = if (opts.p5_build_flags.len > 0) opts.p5_build_flags else null,
+                    .binary_path = opts.p5_binary_path,
                     .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                 }, out);
             },
@@ -2051,6 +2066,13 @@ pub fn main(init: std.process.Init) !void {
                     opts.p5_cache_policy,
                     opts.p5_miss_policy,
                 );
+                const eff_mass_milli = try conversion.phase5_lock.encodeAdaptiveMassThresholdMilli(opts.p5_adaptive_mass_thresh);
+                const eff_adaptive_policy = try conversion.phase5_lock.resolveAdaptivePolicyName(
+                    @tagName(opts.p5_router_mode),
+                    opts.p5_adaptive_k_min,
+                    opts.p5_adaptive_k_max,
+                    eff_mass_milli,
+                );
                 _ = try conversion.phase5_confirm_builder.runGeneratePromotionLockCli(gpa, io, .{
                     .hf_dir = opts.hf_dir,
                     .confirm_manifest_path = opts.phase4_manifest_path,
@@ -2071,18 +2093,23 @@ pub fn main(init: std.process.Init) !void {
                         .swa_window = eff_swa,
                         .block_size = 16,
                         .recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 16,
-                        .adaptive_policy = "fixed",
+                        .adaptive_policy = eff_adaptive_policy,
+                        .adaptive_k_min = opts.p5_adaptive_k_min,
+                        .adaptive_k_max = opts.p5_adaptive_k_max,
+                        .adaptive_mass_threshold_milli = eff_mass_milli,
                         .router_mode = @tagName(opts.phase3_router_mode),
                         .router_refresh_interval = opts.phase3_router_refresh,
-                        .router_inv_temp_milli = @intFromFloat(@round(@as(f64, opts.phase3_router_inv_temp) * 1000.0)),
-                        .router_min_layer_frac_milli = @intFromFloat(@round(@as(f64, opts.phase3_router_min_layer_frac) * 1000.0)),
+                        .router_inv_temp_milli = try conversion.phase5_lock.roundMilliChecked(opts.phase3_router_inv_temp),
+                        .router_hybrid_alpha_milli = try conversion.phase5_lock.roundMilliChecked(opts.phase3_router_hybrid_alpha),
+                        .router_min_layer_frac_milli = try conversion.phase5_lock.roundMilliChecked(opts.phase3_router_min_layer_frac),
                         .bg_mode = @tagName(opts.phase2_one_softmax_bg),
                         .bg_adaptive_top_m = opts.phase4_bg_top_m,
-                        .bg_log_w_bias_milli = @intFromFloat(@round(@as(f64, opts.phase3_bg_log_w_bias) * 1000.0)),
+                        .bg_log_w_bias_milli = try conversion.phase5_lock.roundMilliChecked(opts.phase3_bg_log_w_bias),
                         .recall_repr_mode = @tagName(opts.phase4_recall_repr),
                         .recall_halo_blocks = opts.phase4_halo_blocks,
                         .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
                         .native_kv_precision = if (opts.phase4_native_kv_i8) "i8" else "f32",
+                        .native_prefill_chunk = std.math.cast(u32, opts.phase4_native_prefill_chunk) orelse return error.InvalidArguments,
                         .weight_quantization = "hint8_pc",
                         .use_fused_hint8_decode = opts.phase3_fused_hint8,
                         .recgen_cadence = 4,
@@ -2093,6 +2120,12 @@ pub fn main(init: std.process.Init) !void {
                         .p5_router_mode = @tagName(opts.p5_router_mode),
                         .p5_cache_policy = @tagName(opts.p5_cache_policy),
                         .p5_miss_policy = eff_miss,
+                        .pinned_sink_blocks = opts.p5_pin_sink_blocks,
+                        .max_visited_nodes = opts.p5_max_visits,
+                        .max_bg_nodes = opts.p5_max_bg_nodes,
+                        .query_pool_len = opts.p5_query_pool_len,
+                        .phase5_oracle_mode = "none",
+                        .include_assistant_eos = opts.phase5_include_assistant_eos,
                         .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                     },
                     .expected_run_id = opts.phase2_run_id,
@@ -2118,6 +2151,7 @@ pub fn main(init: std.process.Init) !void {
                     .router_mode = opts.phase3_router_mode,
                     .router_refresh_interval = opts.phase3_router_refresh,
                     .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_hybrid_alpha = opts.phase3_router_hybrid_alpha,
                     .router_min_layer_frac = opts.phase3_router_min_layer_frac,
                     .use_fused_hint8_decode = opts.phase3_fused_hint8,
                     .recall_repr_mode = opts.phase4_recall_repr,
@@ -2138,6 +2172,11 @@ pub fn main(init: std.process.Init) !void {
                     .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
                     .p5_query_pool_len = opts.p5_query_pool_len,
                     .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .include_assistant_eos = opts.phase5_include_assistant_eos,
+                    .measurement_mode = opts.p5_measurement_mode,
+                    .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
+                    .build_flags = if (opts.p5_build_flags.len > 0) opts.p5_build_flags else null,
+                    .binary_path = opts.p5_binary_path,
                     .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                     .bootstrap_replicates = if (opts.phase5_bootstrap_resamples_explicit)
                         opts.phase5_bootstrap_resamples
@@ -2187,6 +2226,7 @@ pub fn main(init: std.process.Init) !void {
             .router_mode = opts.phase3_router_mode,
             .router_refresh_interval = opts.phase3_router_refresh,
             .router_inv_temp = opts.phase3_router_inv_temp,
+            .router_hybrid_alpha = opts.phase3_router_hybrid_alpha,
             .router_min_layer_frac = opts.phase3_router_min_layer_frac,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .recall_repr_mode = opts.phase4_recall_repr,
@@ -2227,6 +2267,7 @@ pub fn main(init: std.process.Init) !void {
             .p5_max_bg_nodes = opts.p5_max_bg_nodes,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
+            .profile_prefill = opts.p5_profile_prefill,
             .tokenizer_json_path = opts.tokenizer_json_path,
             .chat_template_path = opts.p5_chat_template_path,
         }, out);

@@ -88,6 +88,7 @@ pub const Phase4Config = struct {
     router_mode: generation.SparseRouterMode = .lightning_indexer,
     router_refresh_interval: u32 = 16,
     router_inv_temp: f32 = 4.0,
+    router_hybrid_alpha: f32 = 0.5,
     router_min_layer_frac: f32 = 0.35,
     use_fused_hint8_decode: bool = true,
     recall_repr_mode: generation.RecallRepresentationMode = .stateless_halo,
@@ -132,6 +133,7 @@ pub const Phase4Config = struct {
     p5_max_bg_nodes: u32 = 64,
     release_lower_enc_weights: bool = false,
     include_assistant_eos: bool = false,
+    profile_prefill: bool = false,
     tokenizer_json_path: ?[]const u8 = null,
     chat_template_path: ?[]const u8 = null,
 };
@@ -605,6 +607,8 @@ pub fn verifyAndLoadG2EvalSuite(
             nat_op.load_drafter = cfg.load_drafter;
             nat_op.seed = cfg.seed;
             nat_op.measurement_mode = cfg.measurement_mode;
+            nat_op.native_prefill_chunk = std.math.cast(u32, cfg.native_prefill_chunk) orelse return error.InvalidPromotionLock;
+            nat_op.include_assistant_eos = cfg.include_assistant_eos;
             break :blk_nat nat_op;
         } else blk_cand: {
             const eff_swa: u32 = cfg.p5_swa_w_override orelse 128;
@@ -614,24 +618,36 @@ pub fn verifyAndLoadG2EvalSuite(
                 cfg.p5_cache_policy,
                 cfg.p5_miss_policy,
             );
+            const eff_mass_milli = try phase5_lock.encodeAdaptiveMassThresholdMilli(cfg.p5_adaptive_mass_thresh);
+            const eff_adaptive_policy = try phase5_lock.resolveAdaptivePolicyName(
+                @tagName(cfg.p5_router_mode),
+                cfg.p5_adaptive_k_min,
+                cfg.p5_adaptive_k_max,
+                eff_mass_milli,
+            );
             break :blk_cand .{
                 .prefill_mode = @tagName(cfg.p5_prefill_mode),
                 .decode_mode = "rec_gen",
                 .swa_window = eff_swa,
                 .block_size = 16,
                 .recall_k = cfg.recall_k,
-                .adaptive_policy = "fixed",
+                .adaptive_policy = eff_adaptive_policy,
+                .adaptive_k_min = cfg.p5_adaptive_k_min,
+                .adaptive_k_max = cfg.p5_adaptive_k_max,
+                .adaptive_mass_threshold_milli = eff_mass_milli,
                 .router_mode = @tagName(cfg.router_mode),
                 .router_refresh_interval = cfg.router_refresh_interval,
-                .router_inv_temp_milli = @intFromFloat(@round(cfg.router_inv_temp * 1000.0)),
-                .router_min_layer_frac_milli = @intFromFloat(@round(cfg.router_min_layer_frac * 1000.0)),
+                .router_inv_temp_milli = try phase5_lock.roundMilliChecked(cfg.router_inv_temp),
+                .router_hybrid_alpha_milli = try phase5_lock.roundMilliChecked(cfg.router_hybrid_alpha),
+                .router_min_layer_frac_milli = try phase5_lock.roundMilliChecked(cfg.router_min_layer_frac),
                 .bg_mode = @tagName(cfg.bg_mode),
                 .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
-                .bg_log_w_bias_milli = @intFromFloat(@round(cfg.bg_log_w_bias * 1000.0)),
+                .bg_log_w_bias_milli = try phase5_lock.roundMilliChecked(cfg.bg_log_w_bias),
                 .recall_repr_mode = @tagName(cfg.recall_repr_mode),
                 .recall_halo_blocks = cfg.recall_halo_blocks,
                 .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
                 .native_kv_precision = cfg.native_kv_precision.name(),
+                .native_prefill_chunk = std.math.cast(u32, cfg.native_prefill_chunk) orelse return error.InvalidPromotionLock,
                 .weight_quantization = "hint8_pc",
                 .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
                 .recgen_cadence = 4,
@@ -642,6 +658,12 @@ pub fn verifyAndLoadG2EvalSuite(
                 .p5_router_mode = @tagName(cfg.p5_router_mode),
                 .p5_cache_policy = @tagName(cfg.p5_cache_policy),
                 .p5_miss_policy = eff_miss,
+                .pinned_sink_blocks = cfg.p5_pin_sink_blocks,
+                .max_visited_nodes = cfg.p5_max_visited_nodes,
+                .max_bg_nodes = cfg.p5_max_bg_nodes,
+                .query_pool_len = cfg.p5_query_pool_len,
+                .phase5_oracle_mode = "none",
+                .include_assistant_eos = cfg.include_assistant_eos,
                 .release_lower_enc_weights = cfg.release_lower_enc_weights,
             };
         };
@@ -769,6 +791,7 @@ pub fn buildG2EvalPhotonConfig(
         .router_mode = cfg.router_mode,
         .router_refresh_interval = cfg.router_refresh_interval,
         .router_inv_temp = cfg.router_inv_temp,
+        .router_hybrid_alpha = cfg.router_hybrid_alpha,
         .router_min_layer_frac = cfg.router_min_layer_frac,
         .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
         .max_context_tokens = @max(cfg.max_context_tokens, prompt_len + cont_len + 64),
@@ -792,6 +815,7 @@ pub fn buildG2EvalPhotonConfig(
         .release_lower_enc_weights = cfg.release_lower_enc_weights,
         .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
         .include_assistant_eos = cfg.include_assistant_eos,
+        // NOTE: forward `cfg.profile_prefill` into `phase3_eval.PhotonEvalConfig` once Finding 2 profiler lands.
     };
 }
 
@@ -1618,6 +1642,7 @@ fn runG6Capabilities(
             .router_mode = cfg.router_mode,
             .router_refresh_interval = cfg.router_refresh_interval,
             .router_inv_temp = cfg.router_inv_temp,
+            .router_hybrid_alpha = cfg.router_hybrid_alpha,
             .router_min_layer_frac = cfg.router_min_layer_frac,
             .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
             .max_context_tokens = @max(cfg.max_context_tokens, 2048),

@@ -52,7 +52,7 @@ fn makeValidLockSpec(
         .role_masks_bin_sha256 = fillHex('9'),
         .required_suites = suites,
         .op = .{
-            .prefill_mode = "wy_chunked_512",
+            .prefill_mode = "causal_group_frontier",
             .decode_mode = "rec_gen_single_token",
             .swa_window = 128,
             .block_size = 16,
@@ -1457,6 +1457,47 @@ test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema 
         c.ledger_out_path = "docs/experiments/wsp/phase4_ledger.jsonl";
         try testing.expectError(error.Phase4LedgerProtected, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
     }
+    // 2f-v2. Newly bound schema_version=2 OP parameters MUST fail closed through phase4_pipeline!
+    {
+        var c = base_cfg;
+        c.p5_pin_sink_blocks = 2;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.p5_max_visited_nodes = 128;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.p5_max_bg_nodes = 32;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.p5_query_pool_len = 4;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.router_hybrid_alpha = 0.75;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.include_assistant_eos = true;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.native_prefill_chunk = 512;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
+    {
+        var c = base_cfg;
+        c.p5_adaptive_mass_thresh = 0.05; // non-zero adaptive thresh while p5_router_mode == .legacy!
+        try testing.expectError(error.AdaptivePolicyMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, c));
+    }
     // 2g. Native-only f32 and i8 controls pass locked confirmation without photon_rfrt_path,
     //     while tampered native RFRT still fails closed!
     {
@@ -1518,5 +1559,478 @@ test "AWSP-P5-G0-CORPUS-LOCK-4: phase4_pipeline.verifyAndLoadG2EvalSuite Schema 
         // All-separator/padding continuation MUST fail closed!
         const all_pad_roles = [_]u8{ p3e.ROLE_ORDINARY_CONTENT, p3e.ROLE_SEPARATOR, p3e.ROLE_PADDING };
         try testing.expectError(error.EmptyScoredTargetMask, p3e.scoreWindowStepNllsWithRoleMask(&.{ 1.0, 2.0 }, &all_pad_roles, 1, false));
+    }
+}
+
+test "AWSP-P5-LOCK-V2: schema_version=2 full OP bindings, single-parameter mutation rejection, adaptive_policy fail-closed invariants, prefill_mode separation, G3/G6/G7 unified verification, and historical v1 audit" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const p5ret = refract.conversion.phase5_retrieval;
+    const p5rec = refract.conversion.phase5_recgen;
+    const p5cap = refract.conversion.phase5_capability;
+
+    const tmp_dir = "zig-out/test-tmp-phase5-lock-v2";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/lock_v2.json", .{tmp_dir});
+    defer allocator.free(lock_path);
+    const lock_bex_path = try std.fmt.allocPrint(allocator, "{s}/lock_v2_bex.json", .{tmp_dir});
+    defer allocator.free(lock_bex_path);
+    const ledger_path = try std.fmt.allocPrint(allocator, "{s}/phase5_ledger.jsonl", .{tmp_dir});
+    defer allocator.free(ledger_path);
+
+    const suite = p5l.SuiteLockEntry{
+        .suite_name = "4k",
+        .window_count = 36,
+        .prompt_len = 3072,
+        .cont_len = 1024,
+        .role_mask_sha256 = fillHex('a'),
+        .combined_window_sha256 = fillHex('b'),
+        .combined_prompt_sha256 = fillHex('c'),
+        .combined_target_sha256 = fillHex('d'),
+        .require_full_suite = true,
+    };
+
+    // 1. Construct a schema_version=2 lock with extrema router + active adaptive-K + non-default v2 knobs.
+    var spec = makeValidLockSpec(&.{suite}, ledger_path);
+    try testing.expectEqual(@as(u32, 2), spec.schema_version);
+    spec.op.prefill_mode = "causal_group_frontier";
+    spec.op.decode_mode = "rec_gen";
+    spec.op.swa_window = 512;
+    spec.op.block_size = 16;
+    spec.op.recall_k = 32;
+    spec.op.p5_router_mode = "extrema";
+    spec.op.adaptive_k_min = 4;
+    spec.op.adaptive_k_max = 32;
+    spec.op.adaptive_mass_threshold_milli = 50;
+    spec.op.adaptive_policy = try p5l.resolveAdaptivePolicyName(
+        spec.op.p5_router_mode,
+        spec.op.adaptive_k_min,
+        spec.op.adaptive_k_max,
+        spec.op.adaptive_mass_threshold_milli,
+    );
+    try testing.expectEqualStrings(p5l.ADAPTIVE_POLICY_MASS_UB, spec.op.adaptive_policy);
+    spec.op.max_visited_nodes = 192;
+    spec.op.max_bg_nodes = 48;
+    spec.op.query_pool_len = 12;
+    spec.op.pinned_sink_blocks = 2;
+    spec.op.router_hybrid_alpha_milli = 650;
+    spec.op.include_assistant_eos = true;
+    spec.op.native_prefill_chunk = 512;
+    spec.op.phase5_oracle_mode = "none";
+    spec.op.measurement_mode = "direct_monotonic";
+
+    const written_sha = try p5l.writePromotionLockFile(allocator, io, lock_path, &spec);
+    var lock = try p5l.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
+    defer lock.deinit();
+    try testing.expectEqual(@as(u32, 2), lock.spec.schema_version);
+    try testing.expect(!lock.is_historical_v1);
+    try testing.expectEqualStrings(&written_sha, &lock.canonical_sha256);
+    try testing.expectEqual(@as(u32, 4), lock.spec.op.adaptive_k_min);
+    try testing.expectEqual(@as(u32, 32), lock.spec.op.adaptive_k_max);
+    try testing.expectEqual(@as(i32, 50), lock.spec.op.adaptive_mass_threshold_milli);
+    try testing.expectEqual(@as(u32, 192), lock.spec.op.max_visited_nodes);
+    try testing.expectEqual(@as(u32, 48), lock.spec.op.max_bg_nodes);
+    try testing.expectEqual(@as(u32, 12), lock.spec.op.query_pool_len);
+    try testing.expectEqual(@as(u32, 2), lock.spec.op.pinned_sink_blocks);
+    try testing.expectEqual(@as(i32, 650), lock.spec.op.router_hybrid_alpha_milli);
+    try testing.expect(lock.spec.op.include_assistant_eos);
+    try testing.expectEqual(@as(u32, 512), lock.spec.op.native_prefill_chunk);
+    try testing.expectEqualStrings("none", lock.spec.op.phase5_oracle_mode);
+
+    const base_ctx = makeMatchingRuntimeCtx(&spec, suite);
+    _ = try p5l.verifyConfirmationRuntime(allocator, io, &lock, &base_ctx);
+
+    // 2. Mutating ANY SINGLE newly bound schema v2 parameter MUST cause verification to reject!
+    {
+        var c = base_ctx;
+        c.op.adaptive_k_min = 6;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.adaptive_k_max = 24;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.adaptive_mass_threshold_milli = 75;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.max_visited_nodes = 256;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.max_bg_nodes = 64;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.query_pool_len = 8;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.pinned_sink_blocks = 1;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.router_hybrid_alpha_milli = 500;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.include_assistant_eos = false;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.native_prefill_chunk = 256;
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.phase5_oracle_mode = "hs";
+        try testing.expectError(error.OracleModeForbiddenInLock, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+
+    // 3. Prefill mode strict ("causal_group_frontier") vs boundary-exact ("causal_group_frontier_boundary_exact")
+    //    separation: cross-mode verification MUST fail closed, while boundary_exact round-trips cleanly!
+    {
+        var c = base_ctx;
+        c.op.prefill_mode = "causal_group_frontier_boundary_exact";
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var c = base_ctx;
+        c.op.prefill_mode = "unknown_prefill_mode";
+        try testing.expectError(error.InvalidPrefillMode, p5l.verifyConfirmationRuntime(allocator, io, &lock, &c));
+    }
+    {
+        var spec_bex = spec;
+        spec_bex.op.prefill_mode = "causal_group_frontier_boundary_exact";
+        _ = try p5l.writePromotionLockFile(allocator, io, lock_bex_path, &spec_bex);
+        var lock_bex = try p5l.loadAndVerifyPromotionLockFile(allocator, io, lock_bex_path);
+        defer lock_bex.deinit();
+        try testing.expectEqualStrings("causal_group_frontier_boundary_exact", lock_bex.spec.op.prefill_mode);
+
+        const ctx_bex = makeMatchingRuntimeCtx(&spec_bex, suite);
+        _ = try p5l.verifyConfirmationRuntime(allocator, io, &lock_bex, &ctx_bex);
+
+        var ctx_strict = ctx_bex;
+        ctx_strict.op.prefill_mode = "causal_group_frontier";
+        try testing.expectError(error.OperatingPointMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock_bex, &ctx_strict));
+    }
+
+    // 4. adaptive_policy fail-closed contradiction checks (both lock generation & runtime verification!)
+    {
+        // Adaptive K enabled with adaptive_policy="fixed" MUST fail closed!
+        var bad_spec = spec;
+        bad_spec.op.adaptive_policy = "fixed";
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeCanonicalSpecJson(allocator, &bad_spec));
+        var bad_ctx = base_ctx;
+        bad_ctx.op.adaptive_policy = "fixed";
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.verifyConfirmationRuntime(allocator, io, &lock, &bad_ctx));
+    }
+    {
+        // Adaptive K disabled with adaptive_policy="adaptive_mass_ub" MUST fail closed!
+        var bad_spec = makeValidLockSpec(&.{suite}, ledger_path);
+        bad_spec.op.adaptive_policy = p5l.ADAPTIVE_POLICY_MASS_UB;
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeCanonicalSpecJson(allocator, &bad_spec));
+    }
+    {
+        // Non-zero adaptive-K knobs while p5_router_mode="legacy" MUST fail closed!
+        var bad_spec = makeValidLockSpec(&.{suite}, ledger_path);
+        bad_spec.op.p5_router_mode = "legacy";
+        bad_spec.op.adaptive_k_min = 4;
+        bad_spec.op.adaptive_policy = p5l.ADAPTIVE_POLICY_K_BOUNDS;
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeCanonicalSpecJson(allocator, &bad_spec));
+    }
+    {
+        // adaptive_k_min > adaptive_k_max MUST fail closed!
+        var bad_spec = spec;
+        bad_spec.op.adaptive_k_min = 24;
+        bad_spec.op.adaptive_k_max = 16;
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeCanonicalSpecJson(allocator, &bad_spec));
+    }
+    {
+        // Out-of-range adaptive_mass_threshold_milli MUST fail closed!
+        var bad_spec = spec;
+        bad_spec.op.adaptive_mass_threshold_milli = 1000;
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeCanonicalSpecJson(allocator, &bad_spec));
+        bad_spec.op.adaptive_mass_threshold_milli = -5;
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeCanonicalSpecJson(allocator, &bad_spec));
+    }
+    {
+        // adaptive_k_bounds (non-zero k_min/k_max with mass_threshold==0 under extrema) resolves cleanly & rejects "fixed"
+        const pol = try p5l.resolveAdaptivePolicyName("extrema", 4, 24, 0);
+        try testing.expectEqualStrings(p5l.ADAPTIVE_POLICY_K_BOUNDS, pol);
+        try testing.expectEqual(@as(i32, 0), try p5l.encodeAdaptiveMassThresholdMilli(0.0));
+        try testing.expectEqual(@as(i32, 50), try p5l.encodeAdaptiveMassThresholdMilli(0.05));
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeAdaptiveMassThresholdMilli(0.0001));
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeAdaptiveMassThresholdMilli(-0.01));
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeAdaptiveMassThresholdMilli(1.0));
+        try testing.expectError(error.AdaptivePolicyMismatch, p5l.encodeAdaptiveMassThresholdMilli(std.math.nan(f32)));
+    }
+
+    // 5. Raw JSON tamper on a v2 field MUST fail canonical hash verification!
+    {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, lock_path, allocator, .unlimited);
+        defer allocator.free(raw);
+        const tampered = try allocator.dupe(u8, raw);
+        defer allocator.free(tampered);
+        const idx = std.mem.indexOf(u8, tampered, "\"pinned_sink_blocks\":2").?;
+        tampered[idx + 21] = '3';
+        try testing.expectError(error.LockCanonicalHashMismatch, p5l.parseAndVerifyPromotionLockBytes(allocator, tampered));
+    }
+
+    // 6. Unified G3, G6, and G7 confirmation policy verifiers reject mutations on ALL newly bound v2 fields!
+    {
+        const g3_ok = p5ret.G3NeedleCliConfig{
+            .partition = .confirmation,
+            .promotion_lock_path = lock_path,
+            .ledger_out_path = ledger_path,
+            .run_id = "p5_confirm_run_001:g3_v2",
+            .n_trials = 100,
+            .swa_window = 512,
+            .block_size = 16,
+            .recall_k = 32,
+            .router_mode = .mean_key_q,
+            .router_refresh_interval = 16,
+            .router_inv_temp = 4.0,
+            .router_hybrid_alpha = 0.65,
+            .router_min_layer_frac = 0.35,
+            .bg_mode = .hier_adaptive,
+            .bg_adaptive_top_m = 32,
+            .bg_log_w_bias = 0.0,
+            .recall_repr_mode = .compressed_kv_int8,
+            .recall_halo_blocks = 1,
+            .recall_kv_cache_cap_mib = 256,
+            .native_kv_precision = .f32,
+            .native_prefill_chunk = 512,
+            .use_fused_hint8_decode = true,
+            .seed = spec.op.seed,
+            .load_drafter = false,
+            .p5_prefill_mode = .causal_group_frontier,
+            .p5_group_q = 64,
+            .p5_swa_w = 512,
+            .p5_pin_sink_blocks = 2,
+            .p5_router_mode = .extrema,
+            .p5_cache_policy = .stratified_coverage,
+            .p5_miss_policy = .demote_to_bg_summary,
+            .p5_max_visits = 192,
+            .p5_adaptive_k_min = 4,
+            .p5_adaptive_k_max = 32,
+            .p5_adaptive_mass_thresh = 0.05,
+            .p5_query_pool_len = 12,
+            .p5_max_bg_nodes = 48,
+            .include_assistant_eos = true,
+            .measurement_mode = "direct_monotonic",
+            .build_git_sha = spec.build_git_sha,
+            .build_flags = spec.build_flags,
+            .release_lower_enc_weights = true,
+        };
+        _ = try p5ret.validateG3RunPolicy(allocator, io, g3_ok, null);
+        var g3_bad = g3_ok;
+        g3_bad.p5_pin_sink_blocks = 1;
+        try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad, null));
+        g3_bad = g3_ok;
+        g3_bad.p5_max_visits = 256;
+        try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad, null));
+        g3_bad = g3_ok;
+        g3_bad.p5_adaptive_k_min = 8;
+        try testing.expectError(error.OperatingPointMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad, null));
+        g3_bad = g3_ok;
+        g3_bad.build_git_sha = "0000000000000000";
+        try testing.expectError(error.BuildIdentityMismatch, p5ret.validateG3RunPolicy(allocator, io, g3_bad, null));
+
+        const g6_ok = p5rec.G6RecGenCliConfig{
+            .partition = .confirmation,
+            .promotion_lock_path = lock_path,
+            .ledger_out_path = ledger_path,
+            .run_id = "p5_confirm_run_001:g6_v2",
+            .eval_windows_limit = 0,
+            .recall_k = 32,
+            .router_mode = .mean_key_q,
+            .router_refresh_interval = 16,
+            .router_inv_temp = 4.0,
+            .router_hybrid_alpha = 0.65,
+            .router_min_layer_frac = 0.35,
+            .bg_mode = .hier_adaptive,
+            .bg_adaptive_top_m = 32,
+            .bg_log_w_bias = 0.0,
+            .recall_repr_mode = .compressed_kv_int8,
+            .recall_halo_blocks = 1,
+            .recall_kv_cache_cap_mib = 256,
+            .native_kv_precision = .f32,
+            .native_prefill_chunk = 512,
+            .use_fused_hint8_decode = true,
+            .seed = spec.op.seed,
+            .load_drafter = false,
+            .p5_prefill_mode = .causal_group_frontier,
+            .p5_group_q = 64,
+            .p5_swa_w = 512,
+            .p5_pin_sink_blocks = 2,
+            .p5_router_mode = .extrema,
+            .p5_cache_policy = .stratified_coverage,
+            .p5_miss_policy = .demote_to_bg_summary,
+            .p5_max_visits = 192,
+            .p5_adaptive_k_min = 4,
+            .p5_adaptive_k_max = 32,
+            .p5_adaptive_mass_thresh = 0.05,
+            .p5_query_pool_len = 12,
+            .p5_max_bg_nodes = 48,
+            .include_assistant_eos = true,
+            .measurement_mode = "direct_monotonic",
+            .release_lower_enc_weights = true,
+        };
+        _ = try p5rec.validateG6RunPolicy(allocator, io, g6_ok, null);
+        var g6_bad = g6_ok;
+        g6_bad.p5_max_bg_nodes = 64;
+        try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad, null));
+        g6_bad = g6_ok;
+        g6_bad.p5_query_pool_len = 8;
+        try testing.expectError(error.OperatingPointMismatch, p5rec.validateG6RunPolicy(allocator, io, g6_bad, null));
+
+        const g7_ok = p5cap.G7CapabilityCliConfig{
+            .partition = .confirmation,
+            .promotion_lock_path = lock_path,
+            .ledger_out_path = ledger_path,
+            .run_id = "p5_confirm_run_001:g7_v2",
+            .eval_limit = 0,
+            .recall_k = 32,
+            .router_mode = .mean_key_q,
+            .router_refresh_interval = 16,
+            .router_inv_temp = 4.0,
+            .router_hybrid_alpha = 0.65,
+            .router_min_layer_frac = 0.35,
+            .bg_mode = .hier_adaptive,
+            .bg_adaptive_top_m = 32,
+            .bg_log_w_bias = 0.0,
+            .recall_repr_mode = .compressed_kv_int8,
+            .recall_halo_blocks = 1,
+            .recall_kv_cache_cap_mib = 256,
+            .native_kv_precision = .f32,
+            .native_prefill_chunk = 512,
+            .use_fused_hint8_decode = true,
+            .seed = spec.op.seed,
+            .load_drafter = false,
+            .p5_prefill_mode = .causal_group_frontier,
+            .p5_group_q = 64,
+            .p5_swa_w = 512,
+            .p5_pin_sink_blocks = 2,
+            .p5_router_mode = .extrema,
+            .p5_cache_policy = .stratified_coverage,
+            .p5_miss_policy = .demote_to_bg_summary,
+            .p5_max_visits = 192,
+            .p5_adaptive_k_min = 4,
+            .p5_adaptive_k_max = 32,
+            .p5_adaptive_mass_thresh = 0.05,
+            .p5_query_pool_len = 12,
+            .p5_max_bg_nodes = 48,
+            .include_assistant_eos = true,
+            .measurement_mode = "direct_monotonic",
+            .release_lower_enc_weights = true,
+        };
+        _ = try p5cap.validateG7CapabilityPolicy(allocator, io, g7_ok, null);
+        var g7_bad = g7_ok;
+        g7_bad.p5_adaptive_mass_thresh = 0.08;
+        try testing.expectError(error.OperatingPointMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, g7_bad, null));
+        g7_bad = g7_ok;
+        g7_bad.router_hybrid_alpha = 0.5;
+        try testing.expectError(error.OperatingPointMismatch, p5cap.validateG7CapabilityPolicy(allocator, io, g7_bad, null));
+    }
+
+    // 7. Historical schema_version=1 lock: strictly rejected by confirmation loader, cleanly auditable via audit loader!
+    {
+        const v1_spec_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"binary_sha256\":\"{s}\",\"build_flags\":\"-Doptimize=ReleaseFast\",\"build_git_sha\":\"9d5c8d072f667158ac510cc5ba192cee0e69b4b1\",\"candidate_rfrt_full_sha256\":\"{s}\",\"candidate_rfrt_manifest_sha256\":\"{s}\",\"chat_format_version\":\"{s}\",\"chat_template_sha256\":\"{s}\",\"confirm_manifest_sha256\":\"{s}\",\"dev_selection_criterion\":\"dev_op\",\"expected_ledger_path\":\"{s}\",\"expected_run_id\":\"p5_hist_v1\",\"native_rfrt_full_sha256\":\"{s}\",\"native_rfrt_manifest_sha256\":\"{s}\",\"op\":{{\"adaptive_policy\":\"fixed\",\"bg_adaptive_top_m\":64,\"bg_log_w_bias_milli\":0,\"bg_mode\":\"hier_adaptive\",\"block_size\":16,\"decode_mode\":\"rec_gen\",\"load_drafter\":false,\"measurement_mode\":\"direct_monotonic\",\"native_kv_precision\":\"f32\",\"p5_cache_policy\":\"stratified_coverage\",\"p5_group_q\":64,\"p5_miss_policy\":\"demote_to_bg_summary\",\"p5_router_mode\":\"legacy\",\"prefill_mode\":\"causal_group_frontier\",\"recall_halo_blocks\":1,\"recall_k\":32,\"recall_kv_cache_cap_mib\":1024,\"recall_repr_mode\":\"compressed_kv_int8\",\"recgen_cadence\":4,\"release_lower_enc_weights\":true,\"router_inv_temp_milli\":1000,\"router_min_layer_frac_milli\":500,\"router_mode\":\"mean_key_q\",\"router_refresh_interval\":1,\"seed\":42,\"swa_window\":512,\"use_fused_hint8_decode\":true,\"weight_quantization\":\"hint8_pc\"}},\"required_suites\":[{{\"combined_prompt_sha256\":\"{s}\",\"combined_target_sha256\":\"{s}\",\"combined_window_sha256\":\"{s}\",\"cont_len\":1024,\"prompt_len\":3072,\"require_full_suite\":true,\"role_mask_sha256\":\"{s}\",\"suite_name\":\"4k\",\"window_count\":36}}],\"role_masks_bin_sha256\":\"{s}\",\"schema_version\":1,\"source_manifest_sha256\":\"{s}\",\"tokenizer_config_sha256\":\"{s}\",\"tokenizer_sha256\":\"{s}\",\"tokens_bin_sha256\":\"{s}\"}}",
+            .{
+                fillHex('1'),
+                fillHex('4'),
+                fillHex('5'),
+                p5c.QWEN38_CHAT_FORMAT_VERSION,
+                p5c.QWEN38_CHAT_TEMPLATE_SHA256,
+                fillHex('7'),
+                ledger_path,
+                fillHex('2'),
+                fillHex('3'),
+                suite.combined_prompt_sha256,
+                suite.combined_target_sha256,
+                suite.combined_window_sha256,
+                suite.role_mask_sha256,
+                fillHex('9'),
+                fillHex('6'),
+                p5c.QWEN38_TOKENIZER_CONFIG_SHA256,
+                p5c.QWEN38_TOKENIZER_SHA256,
+                fillHex('8'),
+            },
+        );
+        defer allocator.free(v1_spec_json);
+        const v1_sha = p3e.hashBytesHex(v1_spec_json);
+        const v1_doc = try std.fmt.allocPrint(
+            allocator,
+            "{{\"canonical_sha256\":\"{s}\",\"schema_version\":1,\"spec\":{s}}}\n",
+            .{ v1_sha, v1_spec_json },
+        );
+        defer allocator.free(v1_doc);
+
+        // Strict confirmation loader MUST reject schema_version=1!
+        try testing.expectError(
+            error.UnsupportedPromotionLockSchemaVersion,
+            p5l.parseAndVerifyPromotionLockBytes(allocator, v1_doc),
+        );
+
+        // Audit loader cleanly verifies historical v1 canonical SHA and populates documented defaults.
+        var v1_audit = try p5l.parseAndVerifyPromotionLockBytesForAudit(allocator, v1_doc);
+        defer v1_audit.deinit();
+        try testing.expect(v1_audit.is_historical_v1);
+        try testing.expectEqual(@as(u32, 1), v1_audit.spec.schema_version);
+        try testing.expectEqualStrings(&v1_sha, &v1_audit.canonical_sha256);
+        try testing.expectEqual(@as(u32, 1), v1_audit.spec.op.pinned_sink_blocks);
+        try testing.expectEqual(@as(u32, 256), v1_audit.spec.op.max_visited_nodes);
+        try testing.expectEqual(@as(u32, 64), v1_audit.spec.op.max_bg_nodes);
+        try testing.expectEqual(@as(u32, 8), v1_audit.spec.op.query_pool_len);
+        try testing.expectEqual(@as(u32, 0), v1_audit.spec.op.adaptive_k_min);
+        try testing.expectEqual(@as(u32, 0), v1_audit.spec.op.adaptive_k_max);
+        try testing.expectEqual(@as(i32, 0), v1_audit.spec.op.adaptive_mass_threshold_milli);
+        try testing.expectEqual(@as(i32, 500), v1_audit.spec.op.router_hybrid_alpha_milli);
+        try testing.expect(!v1_audit.spec.op.include_assistant_eos);
+        try testing.expectEqual(@as(u32, 0), v1_audit.spec.op.native_prefill_chunk);
+        try testing.expectEqualStrings("none", v1_audit.spec.op.phase5_oracle_mode);
+
+        // Passing a historical v1 audit lock into verifyConfirmationRuntime MUST fail closed!
+        const v1_ctx = makeMatchingRuntimeCtx(&v1_audit.spec, suite);
+        try testing.expectError(
+            error.UnsupportedPromotionLockSchemaVersion,
+            p5l.verifyConfirmationRuntime(allocator, io, &v1_audit, &v1_ctx),
+        );
+
+        // If the immutable repo historical v1 lock file is present, verify read-only audit works on it too!
+        const repo_v1_opt: ?p5l.LoadedPromotionLock = p5l.loadAndVerifyPromotionLockFileForAudit(
+            allocator,
+            io,
+            "docs/experiments/wsp/phase5_promotion_lock.json",
+        ) catch |err| switch (err) {
+            error.PromotionLockMissing => null,
+            else => return err,
+        };
+        if (repo_v1_opt) |repo_v1_val| {
+            var repo_v1 = repo_v1_val;
+            defer repo_v1.deinit();
+            try testing.expect(repo_v1.is_historical_v1);
+            try testing.expectEqual(@as(u32, 1), repo_v1.spec.schema_version);
+            try testing.expectError(
+                error.UnsupportedPromotionLockSchemaVersion,
+                p5l.loadAndVerifyPromotionLockFile(allocator, io, "docs/experiments/wsp/phase5_promotion_lock.json"),
+            );
+        }
     }
 }

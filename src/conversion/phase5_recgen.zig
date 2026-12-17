@@ -1213,6 +1213,7 @@ pub const G6RecGenCliConfig = struct {
     router_mode: generation.SparseRouterMode = .mean_key_q,
     router_refresh_interval: u32 = 16,
     router_inv_temp: f32 = 4.0,
+    router_hybrid_alpha: f32 = 0.5,
     router_min_layer_frac: f32 = 0.35,
     use_fused_hint8_decode: bool = true,
     recall_repr_mode: generation.RecallRepresentationMode = .compressed_kv_int8,
@@ -1238,6 +1239,11 @@ pub const G6RecGenCliConfig = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    include_assistant_eos: bool = false,
+    measurement_mode: []const u8 = "direct_monotonic",
+    build_git_sha: ?[]const u8 = null,
+    build_flags: ?[]const u8 = null,
+    binary_path: ?[]const u8 = null,
     release_lower_enc_weights: bool = false,
 };
 
@@ -1269,10 +1275,6 @@ const SimpleWindow = struct {
     }
 };
 
-fn roundMilli(val: f32) i32 {
-    return @intFromFloat(@round(@as(f64, val) * 1000.0));
-}
-
 fn verifyG6OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G6RecGenCliConfig) !void {
     if (op.load_drafter or cfg.load_drafter) return error.DrafterMustBeDisabled;
     const eff_swa: u32 = cfg.p5_swa_w orelse 128;
@@ -1282,30 +1284,55 @@ fn verifyG6OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G6
         cfg.p5_cache_policy,
         cfg.p5_miss_policy,
     );
-    if (!std.mem.eql(u8, op.prefill_mode, @tagName(cfg.p5_prefill_mode)) or
-        op.swa_window != eff_swa or
-        op.recall_k != cfg.recall_k or
-        !std.mem.eql(u8, op.router_mode, @tagName(cfg.router_mode)) or
-        op.router_refresh_interval != cfg.router_refresh_interval or
-        op.router_inv_temp_milli != roundMilli(cfg.router_inv_temp) or
-        op.router_min_layer_frac_milli != roundMilli(cfg.router_min_layer_frac) or
-        !std.mem.eql(u8, op.bg_mode, @tagName(cfg.bg_mode)) or
-        op.bg_adaptive_top_m != cfg.bg_adaptive_top_m or
-        op.bg_log_w_bias_milli != roundMilli(cfg.bg_log_w_bias) or
-        !std.mem.eql(u8, op.recall_repr_mode, @tagName(cfg.recall_repr_mode)) or
-        op.recall_halo_blocks != cfg.recall_halo_blocks or
-        op.recall_kv_cache_cap_mib != cfg.recall_kv_cache_cap_mib or
-        !std.mem.eql(u8, op.native_kv_precision, @tagName(cfg.native_kv_precision)) or
-        op.use_fused_hint8_decode != cfg.use_fused_hint8_decode or
-        op.seed != cfg.seed or
-        op.p5_group_q != cfg.p5_group_q or
-        !std.mem.eql(u8, op.p5_router_mode, @tagName(cfg.p5_router_mode)) or
-        !std.mem.eql(u8, op.p5_cache_policy, @tagName(cfg.p5_cache_policy)) or
-        !std.mem.eql(u8, op.p5_miss_policy, eff_miss) or
-        op.release_lower_enc_weights != cfg.release_lower_enc_weights)
-    {
-        return error.OperatingPointMismatch;
-    }
+    const eff_mass_milli = try phase5_lock.encodeAdaptiveMassThresholdMilli(cfg.p5_adaptive_mass_thresh);
+    const eff_adaptive_policy = try phase5_lock.resolveAdaptivePolicyName(
+        @tagName(cfg.p5_router_mode),
+        cfg.p5_adaptive_k_min,
+        cfg.p5_adaptive_k_max,
+        eff_mass_milli,
+    );
+    const rt_op = phase5_lock.OperatingPointLock{
+        .prefill_mode = @tagName(cfg.p5_prefill_mode),
+        .decode_mode = "rec_gen",
+        .swa_window = eff_swa,
+        .block_size = 16,
+        .recall_k = cfg.recall_k,
+        .adaptive_policy = eff_adaptive_policy,
+        .adaptive_k_min = cfg.p5_adaptive_k_min,
+        .adaptive_k_max = cfg.p5_adaptive_k_max,
+        .adaptive_mass_threshold_milli = eff_mass_milli,
+        .router_mode = @tagName(cfg.router_mode),
+        .router_refresh_interval = cfg.router_refresh_interval,
+        .router_inv_temp_milli = try phase5_lock.roundMilliChecked(cfg.router_inv_temp),
+        .router_hybrid_alpha_milli = try phase5_lock.roundMilliChecked(cfg.router_hybrid_alpha),
+        .router_min_layer_frac_milli = try phase5_lock.roundMilliChecked(cfg.router_min_layer_frac),
+        .bg_mode = @tagName(cfg.bg_mode),
+        .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+        .bg_log_w_bias_milli = try phase5_lock.roundMilliChecked(cfg.bg_log_w_bias),
+        .recall_repr_mode = @tagName(cfg.recall_repr_mode),
+        .recall_halo_blocks = cfg.recall_halo_blocks,
+        .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+        .native_kv_precision = @tagName(cfg.native_kv_precision),
+        .native_prefill_chunk = std.math.cast(u32, cfg.native_prefill_chunk) orelse return error.InvalidPromotionLock,
+        .weight_quantization = "hint8_pc",
+        .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+        .recgen_cadence = 4,
+        .seed = cfg.seed,
+        .measurement_mode = cfg.measurement_mode,
+        .load_drafter = cfg.load_drafter,
+        .p5_group_q = cfg.p5_group_q,
+        .p5_router_mode = @tagName(cfg.p5_router_mode),
+        .p5_cache_policy = @tagName(cfg.p5_cache_policy),
+        .p5_miss_policy = eff_miss,
+        .pinned_sink_blocks = cfg.p5_pin_sink_blocks,
+        .max_visited_nodes = cfg.p5_max_visits,
+        .max_bg_nodes = cfg.p5_max_bg_nodes,
+        .query_pool_len = cfg.p5_query_pool_len,
+        .phase5_oracle_mode = "none",
+        .include_assistant_eos = cfg.include_assistant_eos,
+        .release_lower_enc_weights = cfg.release_lower_enc_weights,
+    };
+    return phase5_lock.verifyOperatingPointMatchesLock(op, rt_op);
 }
 
 /// Validates G6 confirmation policy before GPU work starts.
@@ -1324,6 +1351,7 @@ pub fn validateG6RunPolicy(
         var lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
         defer lock.deinit();
 
+        try phase5_lock.verifyOptionalBuildIdentity(allocator, io, &lock.spec, cfg.build_git_sha, cfg.build_flags, cfg.binary_path);
         try verifyG6OperatingPointMatchesLock(lock.spec.op, cfg);
         if (!phase5_lock.matchesExpectedRunId(lock.spec.expected_run_id, cfg.run_id)) {
             return error.RunIdMismatch;
@@ -1622,6 +1650,7 @@ pub fn runG6RecGenCli(
         .router_seed = cfg.seed,
         .router_refresh_interval = cfg.router_refresh_interval,
         .router_inv_temp = cfg.router_inv_temp,
+        .router_hybrid_alpha = cfg.router_hybrid_alpha,
         .router_min_layer_frac = cfg.router_min_layer_frac,
         .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
         .recall_repr_mode = cfg.recall_repr_mode,
@@ -1656,6 +1685,7 @@ pub fn runG6RecGenCli(
         .router_seed = cfg.seed,
         .router_refresh_interval = cfg.router_refresh_interval,
         .router_inv_temp = cfg.router_inv_temp,
+        .router_hybrid_alpha = cfg.router_hybrid_alpha,
         .router_min_layer_frac = cfg.router_min_layer_frac,
         .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
         .recall_repr_mode = cfg.recall_repr_mode,
