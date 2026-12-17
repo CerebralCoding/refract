@@ -571,6 +571,62 @@ pub fn aggregateMaskedWindowScores(window_scores: []const RoleMaskedWindowScore)
     };
 }
 
+pub const PrefillProfileCounters = metal.photon_runtime.PrefillProfileCounters;
+
+/// Formats a single-line prefill synchronization & timing breakdown for diagnostic profiling.
+pub fn formatPrefillProfileLine(
+    allocator: std.mem.Allocator,
+    label: []const u8,
+    prompt_len: usize,
+    window_idx: ?usize,
+    p: PrefillProfileCounters,
+) ![]u8 {
+    const total_ms = @as(f64, @floatFromInt(p.total_prefill_ns)) / 1_000_000.0;
+    const wait_ms = @as(f64, @floatFromInt(p.gpu_wait_ns)) / 1_000_000.0;
+    const gpu_ms = @as(f64, @floatFromInt(p.gpu_kernel_ns)) / 1_000_000.0;
+    const cpu_rt_ms = @as(f64, @floatFromInt(p.cpu_routing_ns)) / 1_000_000.0;
+    const roll_ms = @as(f64, @floatFromInt(p.encoder_rollover_ns)) / 1_000_000.0;
+    const util_pct = p.gpuUtilization() * 100.0;
+    if (window_idx) |wi| {
+        return std.fmt.allocPrint(
+            allocator,
+            "[PREFILL_PROFILE] label={s} win={d} T={d} cbs={d} syncs={d} (enc_roll={d} route_rb={d} other={d}) total_ms={d:.2} gpu_wait_ms={d:.2} gpu_kernel_ms={d:.2} gpu_util_pct={d:.1} cpu_route_ms={d:.2} enc_roll_ms={d:.2}",
+            .{ label, wi, prompt_len, p.command_buffers_submitted, p.gpu_sync_waits, p.encoder_rollover_syncs, p.routing_readback_syncs, p.other_syncs, total_ms, wait_ms, gpu_ms, util_pct, cpu_rt_ms, roll_ms },
+        );
+    }
+    return std.fmt.allocPrint(
+        allocator,
+        "[PREFILL_PROFILE] label={s} T={d} cbs={d} syncs={d} (enc_roll={d} route_rb={d} other={d}) total_ms={d:.2} gpu_wait_ms={d:.2} gpu_kernel_ms={d:.2} gpu_util_pct={d:.1} cpu_route_ms={d:.2} enc_roll_ms={d:.2}",
+        .{ label, prompt_len, p.command_buffers_submitted, p.gpu_sync_waits, p.encoder_rollover_syncs, p.routing_readback_syncs, p.other_syncs, total_ms, wait_ms, gpu_ms, util_pct, cpu_rt_ms, roll_ms },
+    );
+}
+
+/// Prints a single-line prefill synchronization & timing breakdown to stderr.
+pub fn printPrefillProfile(
+    label: []const u8,
+    prompt_len: usize,
+    window_idx: ?usize,
+    p: PrefillProfileCounters,
+) void {
+    const total_ms = @as(f64, @floatFromInt(p.total_prefill_ns)) / 1_000_000.0;
+    const wait_ms = @as(f64, @floatFromInt(p.gpu_wait_ns)) / 1_000_000.0;
+    const gpu_ms = @as(f64, @floatFromInt(p.gpu_kernel_ns)) / 1_000_000.0;
+    const cpu_rt_ms = @as(f64, @floatFromInt(p.cpu_routing_ns)) / 1_000_000.0;
+    const roll_ms = @as(f64, @floatFromInt(p.encoder_rollover_ns)) / 1_000_000.0;
+    const util_pct = p.gpuUtilization() * 100.0;
+    if (window_idx) |wi| {
+        std.debug.print(
+            "[PREFILL_PROFILE] label={s} win={d} T={d} cbs={d} syncs={d} (enc_roll={d} route_rb={d} other={d}) total_ms={d:.2} gpu_wait_ms={d:.2} gpu_kernel_ms={d:.2} gpu_util_pct={d:.1} cpu_route_ms={d:.2} enc_roll_ms={d:.2}\n",
+            .{ label, wi, prompt_len, p.command_buffers_submitted, p.gpu_sync_waits, p.encoder_rollover_syncs, p.routing_readback_syncs, p.other_syncs, total_ms, wait_ms, gpu_ms, util_pct, cpu_rt_ms, roll_ms },
+        );
+    } else {
+        std.debug.print(
+            "[PREFILL_PROFILE] label={s} T={d} cbs={d} syncs={d} (enc_roll={d} route_rb={d} other={d}) total_ms={d:.2} gpu_wait_ms={d:.2} gpu_kernel_ms={d:.2} gpu_util_pct={d:.1} cpu_route_ms={d:.2} enc_roll_ms={d:.2}\n",
+            .{ label, prompt_len, p.command_buffers_submitted, p.gpu_sync_waits, p.encoder_rollover_syncs, p.routing_readback_syncs, p.other_syncs, total_ms, wait_ms, gpu_ms, util_pct, cpu_rt_ms, roll_ms },
+        );
+    }
+}
+
 pub const MultiWindowEvalResult = struct {
     allocator: std.mem.Allocator,
     model_label: []const u8,
@@ -610,6 +666,7 @@ pub const MultiWindowEvalResult = struct {
     host_phys_footprint_bytes: u64 = 0,
     metal_tracked_bytes: u64 = 0,
     metal_driver_bytes: u64 = 0,
+    prefill_profile: PrefillProfileCounters = .{},
     wall_ms: f64 = 0,
 
     pub fn deinit(self: *MultiWindowEvalResult) void {
@@ -915,6 +972,7 @@ pub const PhotonEvalConfig = struct {
     /// dual-masked chat assistant-only vs full-transcript NLL/PPL separately.
     role_masks: ?[]const []const u8 = null,
     include_assistant_eos: bool = false,
+    profile_prefill: bool = false,
 };
 
 pub fn evalMultiWindowPhoton(
@@ -998,6 +1056,7 @@ pub fn evalMultiWindowPhoton(
     var ckv_misses: u64 = 0;
     var ckv_bg_demoted: u64 = 0;
     var ckv_fb_blks: u64 = 0;
+    var prefill_prof = PrefillProfileCounters{};
 
     for (win_set.windows, 0..) |w, wi| {
         const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
@@ -1010,6 +1069,11 @@ pub fn evalMultiWindowPhoton(
         const tp = nowNs();
         try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
+        const win_prof = sess.prefillProfile();
+        prefill_prof.addFrom(win_prof);
+        if (eval_cfg.profile_prefill) {
+            printPrefillProfile(label, prompt_len, wi, win_prof);
+        }
         if (eval_cfg.mode == .rec_gen) {
             if ((eval_cfg.release_lower_enc_weights or nw == 1) and wi + 1 == nw) {
                 if (eval_cfg.weights_mut) |w_mut| {
@@ -1117,6 +1181,7 @@ pub fn evalMultiWindowPhoton(
         .host_phys_footprint_bytes = Device.hostPhysFootprintBytes(),
         .metal_tracked_bytes = device.accounting.totalAllocatedBytes(),
         .metal_driver_bytes = device.driverCurrentAllocatedBytes(),
+        .prefill_profile = prefill_prof,
         .wall_ms = elapsedMs(t0),
     };
 }
@@ -1606,6 +1671,9 @@ pub fn runNeedleSuitePhoton(
         const tp = nowNs();
         try sess.prefill(tr.prompt_tokens);
         const pref_ms = elapsedMs(tp);
+        if (eval_cfg.profile_prefill) {
+            printPrefillProfile(control_name, tr.prompt_tokens.len, idx, sess.prefillProfile());
+        }
         if (eval_cfg.mode == .rec_gen) {
             if ((eval_cfg.release_lower_enc_weights or trials.len == 1) and idx + 1 == trials.len) {
                 if (eval_cfg.weights_mut) |w_mut| {

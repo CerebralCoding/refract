@@ -168,21 +168,35 @@ pub const Phase5OracleMode = enum(u8) {
 pub const Phase5PrefillMode = enum(u8) {
     /// Legacy Phase I-IV SWA-only tiled prefill (default).
     legacy_swa = 0,
-    /// Causal microgroup frontier prefill (`g = [a, b)` of length `Q` on absolute position grid).
-    /// Routes once per group using strictly causal row-`a` query & already-committed `[0, h)` history.
+    /// Strict prefix- and chunk-invariant causal microgroup frontier prefill (`g = [a, b)` of length `Q`
+    /// on the absolute position grid). Every prompt token `t` — including the final prefill token `T-1` —
+    /// routes strictly on its absolute group-start frontier (`group_idx = t / Q`, anchored at `g * Q`)
+    /// with zero prompt-boundary special-casing.
     causal_group_frontier = 1,
     /// Exact decode-policy parity reference (`Q = 1` per-token causal routing).
     causal_row_reference = 2,
+    /// Boundary-aware causal microgroup frontier prefill: identical to `.causal_group_frontier` on
+    /// `[0, T-1)`, then executes the final prefill token `T-1` as an isolated 1-token exact-`q_{T-1}`
+    /// multi-layer consensus step (preserves sealed-G7 `9d5c8d07` / `e8c9b3d9` behavior; state on `T-1`
+    /// is boundary-dependent).
+    causal_group_frontier_boundary_exact = 3,
 
     pub fn parse(s: []const u8) ?Phase5PrefillMode {
         if (std.mem.eql(u8, s, "legacy_swa")) return .legacy_swa;
         if (std.mem.eql(u8, s, "causal_group_frontier")) return .causal_group_frontier;
         if (std.mem.eql(u8, s, "causal_row_reference")) return .causal_row_reference;
+        if (std.mem.eql(u8, s, "causal_group_frontier_boundary_exact")) return .causal_group_frontier_boundary_exact;
         return null;
     }
 
     pub fn isCausalHierarchical(self: Phase5PrefillMode) bool {
-        return self == .causal_group_frontier or self == .causal_row_reference;
+        return self == .causal_group_frontier or
+            self == .causal_group_frontier_boundary_exact or
+            self == .causal_row_reference;
+    }
+
+    pub fn usesBoundaryExactFinalToken(self: Phase5PrefillMode) bool {
+        return self == .causal_group_frontier_boundary_exact;
     }
 
     pub fn isValidGroupQ(q: u32) bool {
@@ -412,7 +426,8 @@ pub const SessionConfig = struct {
     /// Opt-in Phase V (P5-G2) causal hierarchical/sparse prefill policy.
     /// Default `.legacy_swa` preserves 100% P1-P4 behavior.
     phase5_prefill_mode: Phase5PrefillMode = .legacy_swa,
-    /// Microgroup length `Q` for `.causal_group_frontier` prefill (default 32; supported: 1, 16, 32, 64, 128).
+    /// Microgroup length `Q` for `.causal_group_frontier` / `.causal_group_frontier_boundary_exact` prefill
+    /// (default 32; supported: 1, 16, 32, 64, 128).
     /// Ignored when `.causal_row_reference` is selected (forces `Q = 1`).
     prefill_group_q: u32 = 32,
     /// Optional runtime override for `dec[1]` local SWA window `W` (e.g. 128, 256, 512).

@@ -274,11 +274,19 @@ test "AWSP-P5-G2-PREFILL-CPU: causal group boundary arithmetic, sink selection, 
     try testing.expectEqual(@as(usize, 6), n_all);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5 }, out_sel[0..n_all]);
 
-    // 3. Enum validation
+    // 3. Enum validation (strict .causal_group_frontier vs opt-in .causal_group_frontier_boundary_exact)
     try testing.expectEqual(Phase5PrefillMode.legacy_swa, Phase5PrefillMode.parse("legacy_swa").?);
     try testing.expectEqual(Phase5PrefillMode.causal_group_frontier, Phase5PrefillMode.parse("causal_group_frontier").?);
+    try testing.expectEqual(Phase5PrefillMode.causal_group_frontier_boundary_exact, Phase5PrefillMode.parse("causal_group_frontier_boundary_exact").?);
     try testing.expectEqual(Phase5PrefillMode.causal_row_reference, Phase5PrefillMode.parse("causal_row_reference").?);
     try testing.expect(Phase5PrefillMode.parse("bogus") == null);
+    try testing.expect(!Phase5PrefillMode.legacy_swa.isCausalHierarchical());
+    try testing.expect(Phase5PrefillMode.causal_group_frontier.isCausalHierarchical());
+    try testing.expect(Phase5PrefillMode.causal_group_frontier_boundary_exact.isCausalHierarchical());
+    try testing.expect(Phase5PrefillMode.causal_row_reference.isCausalHierarchical());
+    try testing.expect(!Phase5PrefillMode.causal_group_frontier.usesBoundaryExactFinalToken());
+    try testing.expect(Phase5PrefillMode.causal_group_frontier_boundary_exact.usesBoundaryExactFinalToken());
+    try testing.expect(!Phase5PrefillMode.causal_row_reference.usesBoundaryExactFinalToken());
     try testing.expect(Phase5PrefillMode.isValidGroupQ(1));
     try testing.expect(Phase5PrefillMode.isValidGroupQ(16));
     try testing.expect(Phase5PrefillMode.isValidGroupQ(32));
@@ -291,6 +299,32 @@ test "AWSP-P5-G2-PREFILL-CPU: causal group boundary arithmetic, sink selection, 
     try testing.expect(Phase5OracleMode.hs.usesCausalHierPrefill());
     try testing.expect(!Phase5OracleMode.dd.usesCausalHierPrefill());
     try testing.expect(!Phase5OracleMode.sd.usesCausalHierPrefill());
+
+    // 4. PrefillProfileCounters helper arithmetic and formatting
+    var prof_a = rt.PrefillProfileCounters{};
+    try testing.expectEqual(@as(f64, 0.0), prof_a.gpuUtilization());
+    prof_a.command_buffers_submitted = 5;
+    prof_a.gpu_sync_waits = 5;
+    prof_a.encoder_rollover_syncs = 1;
+    prof_a.routing_readback_syncs = 2;
+    prof_a.other_syncs = 2;
+    prof_a.total_prefill_ns = 10_000_000;
+    prof_a.gpu_wait_ns = 8_000_000;
+    prof_a.gpu_kernel_ns = 4_000_000;
+    prof_a.cpu_routing_ns = 1_500_000;
+    prof_a.encoder_rollover_ns = 500_000;
+    try testing.expectApproxEqAbs(@as(f64, 0.4), prof_a.gpuUtilization(), 1e-9);
+    var prof_sum = rt.PrefillProfileCounters{};
+    prof_sum.addFrom(prof_a);
+    prof_sum.addFrom(prof_a);
+    try testing.expectEqual(@as(u64, 10), prof_sum.gpu_sync_waits);
+    try testing.expectEqual(@as(u64, 8_000_000), prof_sum.gpu_kernel_ns);
+    const line = try refract.conversion.phase3_eval.formatPrefillProfileLine(testing.allocator, "unit", 4096, 0, prof_a);
+    defer testing.allocator.free(line);
+    try testing.expect(std.mem.indexOf(u8, line, "[PREFILL_PROFILE]") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "syncs=5") != null);
+    prof_sum.reset();
+    try testing.expectEqual(@as(u64, 0), prof_sum.gpu_sync_waits);
 }
 
 test "AWSP-P5-G2-PREFILL-CPU: online softmax parity (huge logits, -inf, singleton exact == dense, partial tails)" {
@@ -692,23 +726,19 @@ fn gpuTestPrefixInvariance() !void {
     defer sess_b.deinit();
     try sess_b.prefill(&prompt_b);
 
-    // Every full-attention layer's post-RoPE K/V MUST agree regardless of future suffix:
-    // - `sess_a` vs `sess_b` (both len 112, diverging at `prefix_len..112`) over ALL `[0..prefix_len)`.
-    // - `sess_prefix` (len `prefix_len`, final token `prefix_len - 1` uses exact `q_{T-1}` routing)
-    //   vs `sess_a` over all preceding tokens `[0..prefix_len - 1)`.
+    // Every full-attention layer's post-RoPE K/V over ALL `[0..prefix_len)` (including token `prefix_len - 1`!)
+    // MUST agree regardless of future suffix under strict `.causal_group_frontier`!
     for (0..4) |li| {
         const is_gdn = (pw.config.dec_gdn_mask[0] & (@as(u64, 1) << @intCast(li))) != 0;
         if (is_gdn) continue;
-        var kv_p = try sess_prefix.readOracleExactKvLayer(allocator, li, 0, prefix_len - 1);
+        var kv_p = try sess_prefix.readOracleExactKvLayer(allocator, li, 0, prefix_len);
         defer kv_p.deinit();
-        var kv_a_pre = try sess_a.readOracleExactKvLayer(allocator, li, 0, prefix_len - 1);
-        defer kv_a_pre.deinit();
         var kv_a = try sess_a.readOracleExactKvLayer(allocator, li, 0, prefix_len);
         defer kv_a.deinit();
         var kv_b = try sess_b.readOracleExactKvLayer(allocator, li, 0, prefix_len);
         defer kv_b.deinit();
-        const k_pa = try p5.computeTensorFidelity(kv_p.k, kv_a_pre.k);
-        const v_pa = try p5.computeTensorFidelity(kv_p.v, kv_a_pre.v);
+        const k_pa = try p5.computeTensorFidelity(kv_p.k, kv_a.k);
+        const v_pa = try p5.computeTensorFidelity(kv_p.v, kv_a.v);
         const k_ab = try p5.computeTensorFidelity(kv_a.k, kv_b.k);
         const v_ab = try p5.computeTensorFidelity(kv_a.v, kv_b.v);
         try testing.expect(k_pa.max_abs_err < 1e-4);
@@ -716,6 +746,15 @@ fn gpuTestPrefixInvariance() !void {
         try testing.expect(k_ab.max_abs_err < 1e-5);
         try testing.expect(v_ab.max_abs_err < 1e-5);
     }
+
+    const prof_p = sess_prefix.prefillProfile();
+    try testing.expect(prof_p.gpu_sync_waits > 0);
+    try testing.expectEqual(prof_p.gpu_sync_waits, prof_p.command_buffers_submitted);
+    try testing.expectEqual(
+        prof_p.gpu_sync_waits,
+        prof_p.encoder_rollover_syncs + prof_p.routing_readback_syncs + prof_p.other_syncs,
+    );
+    try testing.expect(prof_p.total_prefill_ns > 0);
 
     // Also verify prefix-only via chunked prefill stopping at prefix_len matches monolithic prefix_len exactly!
     var sess_chunk_p = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, base_cfg);
@@ -793,8 +832,7 @@ fn gpuTestFixedHistoryChunkEquality() !void {
         }
     }
 
-    // Verify streamed multi-turn appendTokens in .hier_gen stays consistent with monolithic prefill
-    // (intermediate turn boundary t=60 uses exact final-token INT8 recall on block 1 vs FP32 bridge).
+    // Verify streamed multi-turn appendTokens in .hier_gen matches monolithic prefill strictly (< 3e-4)!
     var sess_app = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_g2);
     defer sess_app.deinit();
     try sess_app.prefill(prompt[0..29]);
@@ -802,7 +840,8 @@ fn gpuTestFixedHistoryChunkEquality() !void {
     try sess_app.appendTokens(prompt[61..]);
     const app_fid = try p5.computeLogitFidelity(ref_logits, try sess_app.nextLogits(), prompt[82]);
     try testing.expect(!app_fid.logits.has_non_finite);
-    try testing.expect(app_fid.logits.max_abs_err < 1e-2);
+    try testing.expect(app_fid.logits.max_abs_err < 3e-4);
+    try testing.expect(app_fid.logits.rel_l2 < 3e-4);
     try testing.expect(app_fid.argmax_match);
     try testing.expectEqualSlices(u32, sess_full.activeRecallBlocks(), sess_app.activeRecallBlocks());
 }

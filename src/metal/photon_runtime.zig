@@ -1008,6 +1008,44 @@ pub const MetalGpuStats = struct {
     }
 };
 
+/// Lightweight prefill synchronization and timing breakdown counters on `MetalSession`.
+/// Populated during prefill (`prefill()`, `beginChunkedPrefill`/`stepPrefillChunk`, and
+/// causal-hierarchical `appendTokens`), readable via `session.prefillProfile()`, and reset on `reset()`.
+pub const PrefillProfileCounters = struct {
+    command_buffers_submitted: u64 = 0,
+    gpu_sync_waits: u64 = 0,
+    encoder_rollover_syncs: u64 = 0,
+    routing_readback_syncs: u64 = 0,
+    other_syncs: u64 = 0,
+    total_prefill_ns: u64 = 0,
+    gpu_wait_ns: u64 = 0,
+    gpu_kernel_ns: u64 = 0,
+    cpu_routing_ns: u64 = 0,
+    encoder_rollover_ns: u64 = 0,
+
+    pub fn reset(self: *PrefillProfileCounters) void {
+        self.* = .{};
+    }
+
+    pub fn addFrom(self: *PrefillProfileCounters, other: PrefillProfileCounters) void {
+        self.command_buffers_submitted += other.command_buffers_submitted;
+        self.gpu_sync_waits += other.gpu_sync_waits;
+        self.encoder_rollover_syncs += other.encoder_rollover_syncs;
+        self.routing_readback_syncs += other.routing_readback_syncs;
+        self.other_syncs += other.other_syncs;
+        self.total_prefill_ns += other.total_prefill_ns;
+        self.gpu_wait_ns += other.gpu_wait_ns;
+        self.gpu_kernel_ns += other.gpu_kernel_ns;
+        self.cpu_routing_ns += other.cpu_routing_ns;
+        self.encoder_rollover_ns += other.encoder_rollover_ns;
+    }
+
+    pub fn gpuUtilization(self: PrefillProfileCounters) f64 {
+        if (self.total_prefill_ns == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.gpu_kernel_ns)) / @as(f64, @floatFromInt(self.total_prefill_ns));
+    }
+};
+
 pub const MetalMemoryReport = struct {
     enc_kv_logical_bytes: u64,
     enc_kv_allocated_bytes: u64,
@@ -5371,6 +5409,8 @@ pub const MetalSession = struct {
     counters: GenerationCounters,
     profiler: Profiler,
     gpu_stats: MetalGpuStats,
+    prefill_profile: PrefillProfileCounters = .{},
+    in_prefill_profile_scope: bool = false,
 
     cum_strides: [MAX_LEVELS + 1]usize,
 
@@ -5605,7 +5645,7 @@ pub const MetalSession = struct {
         const effective_prefill_group_q: u32 = switch (effective_prefill_mode) {
             .legacy_swa => 0,
             .causal_row_reference => 1,
-            .causal_group_frontier => config.prefill_group_q,
+            .causal_group_frontier, .causal_group_frontier_boundary_exact => config.prefill_group_q,
         };
         if (config.phase5_oracle_mode != .none and effective_swa_window == 0) return error.UnsupportedMode;
         if (config.phase5_oracle_mode.usesSparseHierDecode() and config.recall_repr_mode.isDiagnosticOracle()) {
@@ -6366,6 +6406,39 @@ pub const MetalSession = struct {
         return BufferSlice.at(&self.state_buf, self.state_layout.active_token_rec_offset);
     }
 
+    pub fn prefillProfile(self: *const MetalSession) PrefillProfileCounters {
+        return self.prefill_profile;
+    }
+
+    fn recordPrefillSyncSample(self: *MetalSession, sample: TimingSample) void {
+        self.prefill_profile.command_buffers_submitted += 1;
+        self.prefill_profile.gpu_sync_waits += 1;
+        self.prefill_profile.gpu_wait_ns += sample.host_submit_to_complete_ns;
+        if (sample.gpu_timestamps_valid) {
+            self.prefill_profile.gpu_kernel_ns += sample.gpu_duration_ns;
+        }
+        const lbl = sample.label;
+        if (std.mem.eql(u8, lbl, "p5_g3_group_q_readback") or
+            std.mem.eql(u8, lbl, "p5_g2_layer_route") or
+            std.mem.eql(u8, lbl, "prefill_enc_scores") or
+            std.mem.eql(u8, lbl, "prefill_chunk_enc_scores") or
+            std.mem.eql(u8, lbl, "prefill_qa_probe") or
+            std.mem.eql(u8, lbl, "prefill_multimodal_enc_scores"))
+        {
+            self.prefill_profile.routing_readback_syncs += 1;
+        } else if (std.mem.eql(u8, lbl, "p5_g2_enc_roll_sync") or
+            std.mem.eql(u8, lbl, "p5_g2_enc_span") or
+            std.mem.eql(u8, lbl, "prefill_enc_chunk") or
+            std.mem.eql(u8, lbl, "prefill_chunk_enc_sub") or
+            std.mem.eql(u8, lbl, "p5_g2_prefill_enc_cond") or
+            std.mem.eql(u8, lbl, "prefill_dec_hi_chunk"))
+        {
+            self.prefill_profile.encoder_rollover_syncs += 1;
+        } else {
+            self.prefill_profile.other_syncs += 1;
+        }
+    }
+
     fn recordCommandTiming(self: *MetalSession, sample: TimingSample, is_prefill: bool, cmds_this_op: u32) void {
         if (is_prefill) {
             self.gpu_stats.prefill_command_buffers += 1;
@@ -6381,6 +6454,9 @@ pub const MetalSession = struct {
         self.gpu_stats.total_host_submit_to_complete_ns += sample.host_submit_to_complete_ns;
         if (sample.gpu_timestamps_valid) {
             self.gpu_stats.valid_gpu_timestamp_samples += 1;
+        }
+        if (self.in_prefill_profile_scope or is_prefill) {
+            self.recordPrefillSyncSample(sample);
         }
     }
 
@@ -6574,6 +6650,8 @@ pub const MetalSession = struct {
         self.sampler.reset();
         self.penalty_state.clearRetainingCapacity();
         self.counters.reset();
+        self.prefill_profile.reset();
+        self.in_prefill_profile_scope = false;
         self.last_prefill_cached_tokens = 0;
         self.is_prefilled = false;
         self.cancelled = false;
@@ -9945,10 +10023,11 @@ pub const MetalSession = struct {
         const active_bg_ids_ptr: ?*Buffer = if (exact_bg_ids_buf) |*b| b else if (self.p5_layer_bg_node_ids) |*b| b else null;
         const active_bg_lw_ptr: ?*Buffer = if (exact_bg_lw_buf) |*b| b else if (self.p5_layer_bg_log_w) |*b| b else null;
 
-        // Multi-layer consensus accumulators for final prompt token `T - 1` (`activeRecallBlocks()` + decode seed).
+        // Multi-layer consensus accumulators for boundary-exact final prompt token `T - 1` (`activeRecallBlocks()` + decode seed).
+        // Strict `.causal_group_frontier` (`exact_token_route == false`) reuses the absolute group route without boundary special-casing.
         const min_router_layer = self.minRouterLayerIdx();
         const rmode_cfg = self.config.sparse_router_mode;
-        const track_consensus = is_final_subspan and elig_blocks > 0 and k_blk > 0;
+        const track_consensus = exact_token_route and is_final_subspan and elig_blocks > 0 and k_blk > 0;
         const use_p5_consensus = track_consensus and self.p5RouterActive();
         const use_qscore_consensus = track_consensus and !self.p5RouterActive() and isQueryAwareRouter(rmode_cfg);
 
@@ -10219,6 +10298,11 @@ pub const MetalSession = struct {
                 enc = try cmd.beginComputeEncoderConcurrent();
                 enc_active = true;
 
+                const p5_cpu_t0 = profiler_mod.hostTimeNs();
+                defer if (self.in_prefill_profile_scope) {
+                    self.prefill_profile.cpu_routing_ns += profiler_mod.hostTimeNs() -| p5_cpu_t0;
+                };
+
                 const q_all = try self.p5_q_readback.?.asSliceConst(f32);
                 const q_a_slice = q_all[cur_full_ord * q_dim ..][0..q_dim];
                 try self.p5_query_pools[layer_idx].?.push(@intCast(a_group), q_a_slice);
@@ -10266,6 +10350,10 @@ pub const MetalSession = struct {
                 }
             } else if (elig_blocks > 0 and route.group_id != group_id) {
                 std.debug.assert(span_start == a_group);
+                var cpu_rt_t0 = profiler_mod.hostTimeNs();
+                defer if (self.in_prefill_profile_scope) {
+                    self.prefill_profile.cpu_routing_ns += profiler_mod.hostTimeNs() -| cpu_rt_t0;
+                };
                 route.* = .{
                     .group_id = group_id,
                     .hist_boundary = h,
@@ -10314,6 +10402,7 @@ pub const MetalSession = struct {
                         cmd = try self.device.beginCommandBuffer();
                         enc = try cmd.beginComputeEncoderConcurrent();
                         enc_active = true;
+                        cpu_rt_t0 = profiler_mod.hostTimeNs();
 
                         const rbs = try self.router_block_scores.?.asSliceMut(f32);
                         if (rmode != .candidate_exact_mass_oracle and elig_blocks > 1) {
@@ -10403,6 +10492,10 @@ pub const MetalSession = struct {
                 }
                 self.gpu_stats.p5_causal_prefill_route_evals += 1;
             } else if (self.shouldDemoteCompressedKvMisses() and elig_blocks > 0 and route.group_id == group_id and route.exact_count > 0) {
+                const ev_cpu_t0 = profiler_mod.hostTimeNs();
+                defer if (self.in_prefill_profile_scope) {
+                    self.prefill_profile.cpu_routing_ns += profiler_mod.hostTimeNs() -| ev_cpu_t0;
+                };
                 // Sub-group continuation guard: if a mid-group block commit evicted any block in
                 // `route.exact_blocks`, demote it strictly once into this layer's bg frontier.
                 var any_evicted = false;
@@ -10805,7 +10898,11 @@ pub const MetalSession = struct {
         // P5-G3: Commit newly completed post-RoPE blocks into per-layer extrema trees & bounded cache policy directory.
         if (n_new_blks > 0) {
             if (self.p5RouterActive() and n_new_blks <= self.p5_blk_readback_cap) {
+                const tree_t0 = profiler_mod.hostTimeNs();
                 try self.commitP5ExtremaBlocksFromStaging(n_new_blks);
+                if (self.in_prefill_profile_scope) {
+                    self.prefill_profile.cpu_routing_ns += profiler_mod.hostTimeNs() -| tree_t0;
+                }
             }
             if (self.p5_cache_dir != null) {
                 for (blk_begin..blk_end) |blk_id| {
@@ -10832,6 +10929,10 @@ pub const MetalSession = struct {
         }
 
         if (is_final_subspan) {
+            const fin_cpu_t0 = profiler_mod.hostTimeNs();
+            defer if (self.in_prefill_profile_scope) {
+                self.prefill_profile.cpu_routing_ns += profiler_mod.hostTimeNs() -| fin_cpu_t0;
+            };
             if (last_full_layer_idx != null and elig_blocks > 0) {
                 var final_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
                 var final_count: usize = 0;
@@ -10970,6 +11071,10 @@ pub const MetalSession = struct {
         defer span_cond_buf.deinit();
 
         {
+            const roll_t0 = profiler_mod.hostTimeNs();
+            defer if (self.in_prefill_profile_scope) {
+                self.prefill_profile.encoder_rollover_ns += profiler_mod.hostTimeNs() -| roll_t0;
+            };
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoderConcurrent();
@@ -11011,24 +11116,27 @@ pub const MetalSession = struct {
             self.recordCommandTiming(end_sample, phase == .prefill, 1);
         }
 
-        // 2. Run `dec[0]` in strictly causal absolute microgroup subspans `[cur, min(body_end, (cur/Q + 1)*Q))`,
-        //    then run the final token `pos1 - 1` as a 1-token exact-query causal step when `finalize_logits == true`.
-        const body_end: usize = if (finalize_logits) pos1 - 1 else pos1;
+        // 2. Run `dec[0]` in strictly causal absolute microgroup subspans `[cur, min(body_end, (cur/Q + 1)*Q))`.
+        //    Only `.causal_group_frontier_boundary_exact` runs token `pos1 - 1` as an isolated exact-query step;
+        //    strict `.causal_group_frontier` uses the absolute group-start frontier on every token including `T-1`.
+        const split_final_exact = finalize_logits and self.effective_prefill_mode.usesBoundaryExactFinalToken();
+        const body_end: usize = if (split_final_exact) pos1 - 1 else pos1;
         var cur = pos0;
         while (cur < body_end) {
             const g_end = ((cur / Q) + 1) * Q;
             const sub_end = @min(body_end, g_end);
+            const is_last_sub = finalize_logits and !split_final_exact and (sub_end == pos1);
             try self.runCausalHierDec0Subspan(
                 tokens[cur - pos0 .. sub_end - pos0],
                 cur,
                 BufferSlice.whole(&span_cond_buf),
                 c_start,
-                false,
+                is_last_sub,
                 false,
             );
             cur = sub_end;
         }
-        if (finalize_logits) {
+        if (split_final_exact) {
             const last_pos = pos1 - 1;
             try self.runCausalHierDec0Subspan(
                 tokens[last_pos - pos0 .. pos1 - pos0],
@@ -12466,6 +12574,12 @@ pub const MetalSession = struct {
 
         try self.reset();
         errdefer self.discardPendingCompressedKvWrites();
+        const prefill_prof_t0 = profiler_mod.hostTimeNs();
+        self.in_prefill_profile_scope = true;
+        defer {
+            self.in_prefill_profile_scope = false;
+            self.prefill_profile.total_prefill_ns += profiler_mod.hostTimeNs() -| prefill_prof_t0;
+        }
         if (active_prompt.len > 0) {
             try self.penalty_state.recordPromptTokens(self.allocator, active_prompt);
         }
@@ -12790,6 +12904,7 @@ pub const MetalSession = struct {
         errdefer if (enc_active) enc.end();
 
         // 1. Bottom-up full-chunks-only encoder prefill (l = 1 .. L), chunked at <= ENC_PREFILL_CHUNK_ROWS
+        const enc_roll_t0 = profiler_mod.hostTimeNs();
         if (q_counts[1] > 0) {
             const arena_ref = &prefill_arena.?;
             const x0_slice = BufferSlice.at(arena_ref, prefill_x0_off);
@@ -12995,6 +13110,9 @@ pub const MetalSession = struct {
                     );
                 }
             }
+        }
+        if (!causal_hier_prefill) {
+            self.prefill_profile.encoder_rollover_ns += profiler_mod.hostTimeNs() -| enc_roll_t0;
         }
 
         // If sparse recall has eligible historical blocks, submit CB1 now so CPU can select top-K
@@ -13348,10 +13466,15 @@ pub const MetalSession = struct {
                 enc_active = false;
                 const enc_cond_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g2_prefill_enc_cond");
                 self.recordCommandTiming(enc_cond_sample, true, 1);
+                self.prefill_profile.encoder_rollover_ns += profiler_mod.hostTimeNs() -| enc_roll_t0;
                 cmd.deinit();
 
                 const group_q: usize = @intCast(self.effective_prefill_group_q);
-                const body_end: usize = if (active_prompt.len >= 2) active_prompt.len - 1 else 0;
+                const split_final_exact = self.effective_prefill_mode.usesBoundaryExactFinalToken();
+                const body_end: usize = if (split_final_exact)
+                    (if (active_prompt.len >= 2) active_prompt.len - 1 else 0)
+                else
+                    active_prompt.len;
                 var g_cur: usize = 0;
                 while (g_cur < body_end) {
                     const g_next = @min(body_end, g_cur + group_q);
@@ -13360,12 +13483,12 @@ pub const MetalSession = struct {
                         g_cur,
                         cond_l1,
                         0,
-                        false,
+                        !split_final_exact and (g_next == active_prompt.len),
                         false,
                     );
                     g_cur = g_next;
                 }
-                if (active_prompt.len >= 1) {
+                if (split_final_exact and active_prompt.len >= 1) {
                     const last_pos = active_prompt.len - 1;
                     try self.runCausalHierDec0Subspan(
                         active_prompt[last_pos .. last_pos + 1],
@@ -14033,6 +14156,12 @@ pub const MetalSession = struct {
         errdefer if (prompt_owned) self.allocator.free(prompt_copy);
 
         try self.reset();
+        const begin_prof_t0 = profiler_mod.hostTimeNs();
+        self.in_prefill_profile_scope = true;
+        defer {
+            self.in_prefill_profile_scope = false;
+            self.prefill_profile.total_prefill_ns += profiler_mod.hostTimeNs() -| begin_prof_t0;
+        }
         if (prompt_copy.len > 0) {
             try self.penalty_state.recordPromptTokens(self.allocator, prompt_copy);
         }
@@ -14139,6 +14268,12 @@ pub const MetalSession = struct {
     pub fn stepPrefillChunk(self: *MetalSession, max_chunk_tokens: usize) RuntimeError!bool {
         if (self.cancelled) return error.Cancelled;
         const st = if (self.chunked_prefill) |*s| s else return error.SessionNotPrefilled;
+        const step_prof_t0 = profiler_mod.hostTimeNs();
+        self.in_prefill_profile_scope = true;
+        defer {
+            self.in_prefill_profile_scope = false;
+            self.prefill_profile.total_prefill_ns += profiler_mod.hostTimeNs() -| step_prof_t0;
+        }
 
         const cfg = &self.weights.config;
         const num_levels = cfg.num_levels;
@@ -16310,6 +16445,12 @@ pub const MetalSession = struct {
         self.counters.eos_hit = false;
         try self.penalty_state.recordPromptTokens(self.allocator, tokens);
         if (self.config.mode == .hier_gen and self.isCausalHierPrefill()) {
+            const app_prof_t0 = profiler_mod.hostTimeNs();
+            self.in_prefill_profile_scope = true;
+            defer {
+                self.in_prefill_profile_scope = false;
+                self.prefill_profile.total_prefill_ns += profiler_mod.hostTimeNs() -| app_prof_t0;
+            }
             try self.ingestCausalHierSpan(tokens, .prefill, true);
             self.counters.tokens_prefilled += @intCast(tokens.len);
             self.has_gpu_argmax_tok = self.canUseGpuArgmax();

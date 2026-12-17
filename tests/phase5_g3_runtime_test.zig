@@ -960,7 +960,7 @@ fn gpuTestFinalTokenExactRoutingQ64() !void {
         .one_softmax_bg_mode = .hier_adaptive,
         .sparse_router_mode = .mean_key_q,
         .recall_repr_mode = .compressed_kv_int8,
-        .phase5_prefill_mode = .causal_group_frontier,
+        .phase5_prefill_mode = .causal_group_frontier_boundary_exact,
         .prefill_group_q = 64,
         .capture_exact_kv_diagnostic = true,
     };
@@ -978,7 +978,9 @@ fn gpuTestFinalTokenExactRoutingQ64() !void {
     try testing.expectEqual(expected_elig, sess_a.last_eligible_blocks);
     try testing.expectEqual(expected_elig, sess_b.last_eligible_blocks);
 
-    // 2. Changing the question at 104..119 changes nextLogits() while preserving strict prefix invariance on 0..104!
+    // 2. Changing the question at 104..119 changes nextLogits() while preserving strict prefix invariance on 0..104
+    //    between same-length prompts AND prefix invariance over [0..split_pos - 1) vs prefix-only prefill
+    //    (in boundary_exact mode, token `prefix_len - 1` is boundary-dependent by design).
     const lg_a = try sess_a.nextLogits();
     const lg_b = try sess_b.nextLogits();
     var max_logit_diff: f32 = 0.0;
@@ -988,20 +990,32 @@ fn gpuTestFinalTokenExactRoutingQ64() !void {
     }
     try testing.expect(max_logit_diff > 1e-3);
 
+    var sess_prefix = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q64);
+    defer sess_prefix.deinit();
+    try sess_prefix.prefill(prompt_a[0..split_pos]);
+
     for (0..4) |li| {
         const is_gdn = (pw.config.dec_gdn_mask[0] & (@as(u64, 1) << @intCast(li))) != 0;
         if (is_gdn) continue;
+        var kv_p = try sess_prefix.readOracleExactKvLayer(allocator, li, 0, split_pos - 1);
+        defer kv_p.deinit();
+        var kv_a_pre = try sess_a.readOracleExactKvLayer(allocator, li, 0, split_pos - 1);
+        defer kv_a_pre.deinit();
         var kv_a = try sess_a.readOracleExactKvLayer(allocator, li, 0, split_pos);
         defer kv_a.deinit();
         var kv_b = try sess_b.readOracleExactKvLayer(allocator, li, 0, split_pos);
         defer kv_b.deinit();
+        const k_pa = try p5.computeTensorFidelity(kv_p.k, kv_a_pre.k);
+        const v_pa = try p5.computeTensorFidelity(kv_p.v, kv_a_pre.v);
         const kf = try p5.computeTensorFidelity(kv_a.k, kv_b.k);
         const vf = try p5.computeTensorFidelity(kv_a.v, kv_b.v);
+        try testing.expect(k_pa.max_abs_err < 1e-4);
+        try testing.expect(v_pa.max_abs_err < 1e-4);
         try testing.expect(kf.max_abs_err < 1e-5);
         try testing.expect(vf.max_abs_err < 1e-5);
     }
 
-    // 3. Chunked prefill matches monolithic prefill bit-for-bit on logits AND activeRecallBlocks()!
+    // 3. Chunked prefill matches monolithic prefill on logits AND activeRecallBlocks()!
     var sess_chunk = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q64);
     defer sess_chunk.deinit();
     try sess_chunk.beginChunkedPrefill(&prompt_a, null, 0, null);
@@ -1011,7 +1025,48 @@ fn gpuTestFinalTokenExactRoutingQ64() !void {
     try testing.expect(cf.argmax_match);
     try testing.expectEqualSlices(u32, sess_a.activeRecallBlocks(), sess_chunk.activeRecallBlocks());
 
-    // 4. Edge cases: prompt.len == 1 and Q=1 (.causal_row_reference) both succeed cleanly!
+    // 4. Explicit comparison against strict `.causal_group_frontier`:
+    //    - Strict mode routes T-1=119 on group-start a=64 (elig=3), NOT exact T-1 (elig=6).
+    //    - All interior tokens [0..119) match identically between strict and boundary_exact modes!
+    //    - Profiler counters confirm boundary_exact adds exactly L_full=2 routing syncs + 1 group sync.
+    var cfg_strict = cfg_q64;
+    cfg_strict.phase5_prefill_mode = .causal_group_frontier;
+    var sess_strict = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_strict);
+    defer sess_strict.deinit();
+    try sess_strict.prefill(&prompt_a);
+
+    const strict_expected_elig = rt.computeCausalGroupBounds(119, 120, 64, 16, 16).elig_blocks;
+    try testing.expectEqual(@as(usize, 3), strict_expected_elig);
+    try testing.expectEqual(strict_expected_elig, sess_strict.last_eligible_blocks);
+    try testing.expect(sess_a.last_eligible_blocks > sess_strict.last_eligible_blocks);
+
+    for (0..4) |li| {
+        const is_gdn = (pw.config.dec_gdn_mask[0] & (@as(u64, 1) << @intCast(li))) != 0;
+        if (is_gdn) continue;
+        var kv_be = try sess_a.readOracleExactKvLayer(allocator, li, 0, prompt_a.len - 1);
+        defer kv_be.deinit();
+        var kv_st = try sess_strict.readOracleExactKvLayer(allocator, li, 0, prompt_a.len - 1);
+        defer kv_st.deinit();
+        const k_bs = try p5.computeTensorFidelity(kv_be.k, kv_st.k);
+        const v_bs = try p5.computeTensorFidelity(kv_be.v, kv_st.v);
+        try testing.expect(k_bs.max_abs_err < 1e-4);
+        try testing.expect(v_bs.max_abs_err < 1e-4);
+    }
+
+    const prof_be = sess_a.prefillProfile();
+    const prof_st = sess_strict.prefillProfile();
+    try testing.expectEqual(
+        prof_be.gpu_sync_waits,
+        prof_be.encoder_rollover_syncs + prof_be.routing_readback_syncs + prof_be.other_syncs,
+    );
+    try testing.expectEqual(
+        prof_st.gpu_sync_waits,
+        prof_st.encoder_rollover_syncs + prof_st.routing_readback_syncs + prof_st.other_syncs,
+    );
+    try testing.expectEqual(prof_st.routing_readback_syncs + 2, prof_be.routing_readback_syncs);
+    try testing.expectEqual(prof_st.gpu_sync_waits + 3, prof_be.gpu_sync_waits);
+
+    // 5. Edge cases: prompt.len == 1 and Q=1 (.causal_row_reference) both succeed cleanly!
     var sess_one = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, cfg_q64);
     defer sess_one.deinit();
     try sess_one.prefill(prompt_a[0..1]);
@@ -1030,6 +1085,6 @@ test "AWSP-P5-G3-MISS-DEMOTE-GPU: tight C=2 cap causal_group_frontier demotes mi
     try gpuTestMissDemotionOnMetalSession();
 }
 
-test "AWSP-P5-G3-FINAL-ROUTE-GPU: Q=64 final prompt token T-1 routes on q_{T-1} with multi-layer consensus & prefix invariance" {
+test "AWSP-P5-G3-FINAL-ROUTE-GPU: Q=64 causal_group_frontier_boundary_exact routes T-1 on q_{T-1} vs strict causal_group_frontier" {
     try gpuTestFinalTokenExactRoutingQ64();
 }
