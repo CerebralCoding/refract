@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "role": "fresh_sealed_phase5_confirmation_store",
+  "split_seed": "refract-phase5-split-v1-20261216",
+  "chat_format_version": "qwen38_native_jinja_v2",
+  "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "tokenizer_config_sha256": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e",
+  "chat_template_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+  "tokens_bin_sha256": "34ea214c9819b65acce82d0732d90ac9a9ec2ef3d23bbd82b18b753a4c4ed177",
+  "role_masks_bin_sha256": "c475b393b192fe7100c58dbbb2a07f3811c68610f6e14f72a2aaf8c4535b1678",
+  "confirm_manifest_sha256": "da0ef42c7a0489cb5107b9a86bad82f764978359e2b4bbb9edbb06c0cffdf2fd",
+  "sources_manifest_sha256": "9f28244caa8b5e22e57f7e3fa61d61b9ab88286d72c923c7af1fb50620402345",
+  "sealed_readonly": true,
+  "group_disjointness_verified": true,
+  "dedupe_stats": {
+    "prior_p1_p4_docs_loaded": 24767,
+    "candidates_seen": 20084,
+    "accepted_total": 19668,
+    "accepted_calibration": 12832,
+    "accepted_development": 3578,
+    "accepted_confirmation": 3258,
+    "rejected_prior_doc_id": 0,
+    "rejected_prior_group": 172,
+    "rejected_prior_norm_hash": 0,
+    "rejected_exact_dup": 0,
+    "rejected_url_dup": 69,
+    "rejected_minhash_dup": 10,
+    "rejected_shingle_dup": 165,
+    "total_tokens_stored": 60091811
+  },
+  "zero_overlap_audit": {
+    "windows_checked": 148,
+    "prior_docs_checked": 24767,
+    "prior_shingles_indexed": 12297182,
+    "shared_doc_ids": 0,
+    "shared_group_keys": 0,
+    "shared_norm_hashes": 0,
+    "exact_shingle13_hit_windows": 0,
+    "exact_shingle13_total_hits": 0,
+    "shingle_overlap_violations": 0
+  },
+  "confirm_docs_by_domain": {
+    "fineweb_edu": 468,
+    "dolma_prose": 657,
+    "code": 617,
+    "math": 349,
+    "chat": 646,
+    "multilingual": 521
+  },
+  "suites": [
+    {"suite":"legacy_1k","prompt_len":64,"cont_len":1024,"target_windows":36,"min_required":36,"actual_windows":36,"contiguous_windows":36,"packed_windows":0,"domains_represented":6,"meets_minimum":true,"emitted_in_manifest":true,"per_domain":{"fineweb_edu":{"contiguous":6,"packed":0},"dolma_prose":{"contiguous":6,"packed":0},"code":{"contiguous":6,"packed":0},"math":{"contiguous":6,"packed":0},"chat":{"contiguous":6,"packed":0},"multilingual":{"contiguous":6,"packed":0}}},
+    {"suite":"true_1k","prompt_len":1024,"cont_len":512,"target_windows":36,"min_required":36,"actual_windows":36,"contiguous_windows":36,"packed_windows":0,"domains_represented":6,"meets_minimum":true,"emitted_in_manifest":true,"per_domain":{"fineweb_edu":{"contiguous":6,"packed":0},"dolma_prose":{"contiguous":6,"packed":0},"code":{"contiguous":6,"packed":0},"math":{"contiguous":6,"packed":0},"chat":{"contiguous":6,"packed":0},"multilingual":{"contiguous":6,"packed":0}}},
+    {"suite":"4k","prompt_len":3072,"cont_len":1024,"target_windows":36,"min_required":36,"actual_windows":36,"contiguous_windows":30,"packed_windows":6,"domains_represented":6,"meets_minimum":true,"emitted_in_manifest":true,"per_domain":{"fineweb_edu":{"contiguous":6,"packed":0},"dolma_prose":{"contiguous":6,"packed":0},"code":{"contiguous":6,"packed":0},"math":{"contiguous":6,"packed":0},"chat":{"contiguous":0,"packed":6},"multilingual":{"contiguous":6,"packed":0}}},
+    {"suite":"16k","prompt_len":15360,"cont_len":512,"target_windows":24,"min_required":12,"actual_windows":24,"contiguous_windows":24,"packed_windows":0,"domains_represented":3,"meets_minimum":true,"emitted_in_manifest":true,"per_domain":{"fineweb_edu":{"contiguous":0,"packed":0},"dolma_prose":{"contiguous":12,"packed":0},"code":{"contiguous":11,"packed":0},"math":{"contiguous":0,"packed":0},"chat":{"contiguous":0,"packed":0},"multilingual":{"contiguous":1,"packed":0}}},
+    {"suite":"32k","prompt_len":31744,"cont_len":512,"target_windows":12,"min_required":12,"actual_windows":12,"contiguous_windows":12,"packed_windows":0,"domains_represented":3,"meets_minimum":true,"emitted_in_manifest":true,"per_domain":{"fineweb_edu":{"contiguous":0,"packed":0},"dolma_prose":{"contiguous":6,"packed":0},"code":{"contiguous":5,"packed":0},"math":{"contiguous":0,"packed":0},"chat":{"contiguous":0,"packed":0},"multilingual":{"contiguous":1,"packed":0}}},
+    {"suite":"128k","prompt_len":130816,"cont_len":256,"target_windows":4,"min_required":4,"actual_windows":4,"contiguous_windows":4,"packed_windows":0,"domains_represented":1,"meets_minimum":true,"emitted_in_manifest":true,"per_domain":{"fineweb_edu":{"contiguous":0,"packed":0},"dolma_prose":{"contiguous":0,"packed":0},"code":{"contiguous":4,"packed":0},"math":{"contiguous":0,"packed":0},"chat":{"contiguous":0,"packed":0},"multilingual":{"contiguous":0,"packed":0}}}
+  ],
+  "sources": [
+    {"domain":"fineweb_edu","repo":"HuggingFaceFW/fineweb-edu","config":"sample-10BT","revision":"87f09149ef4734204d70ed1d046ddc9ca3f2b8f9","license":"odc-by","raw_sha256":"294df34c6525d049081e81374a6919bee3cdd3882a7b6812818d93376a9299a5","cal_tokens":2041963,"dev_tokens":537504,"confirm_tokens":466751},
+    {"domain":"dolma_prose","repo":"allenai/dolma","config":"v1_6-sample(gutenberg,s2,wiki,c4,cc)","revision":"7f48140530a023e9ea4c5cfb141160922727d4d3","license":"odc-by","raw_sha256":"f7d0e0a95e8aae6962f98a02e024a479fcb8bf23741b76ba9e4dbf1c4d605c2c","cal_tokens":9046770,"dev_tokens":1838741,"confirm_tokens":2320642},
+    {"domain":"code","repo":"allenai/dolma","config":"v1_6-sample(stack-dedup)","revision":"7f48140530a023e9ea4c5cfb141160922727d4d3","license":"odc-by","raw_sha256":"fc9014c80fd6bf0e66fee1a0ab6b47ba05aaaab8158d8fca7ed3d8ababe3fff7","cal_tokens":22840472,"dev_tokens":6260298,"confirm_tokens":6919494},
+    {"domain":"math","repo":"HuggingFaceTB/finemath","config":"finemath-4plus","revision":"e92b25a616738fe95dc186b64dfb19f9c8525594","license":"odc-by","raw_sha256":"00312f764e888db4c1ad6434b4ca86c849719fe3c15ffbceebe7babc66e47f86","cal_tokens":2609837,"dev_tokens":835043,"confirm_tokens":464388},
+    {"domain":"chat","repo":"OpenAssistant/oasst1","config":"ready_trees_qwen38_v2","revision":"fdf72ae0827c1cda404aff25b6603abec9e3399b","license":"apache-2.0","raw_sha256":"623b7f5de1cc1282c9502e092a6f44e6095b884fd6d74f667adc3173c5c9b1e9","cal_tokens":989070,"dev_tokens":284757,"confirm_tokens":250384},
+    {"domain":"multilingual","repo":"HuggingFaceFW/fineweb-2","config":"deu_Latn,fra_Latn,spa_Latn,cmn_Hani,dan_Latn","revision":"af9c13333eb981300149d5ca60a8e9d659b276b9","license":"odc-by","raw_sha256":"76177e75e322d82699cdc36b265f34059b2b766d9490c04d4baf26c5ac7695db","cal_tokens":1488222,"dev_tokens":413409,"confirm_tokens":459490}
+  ]
+}
