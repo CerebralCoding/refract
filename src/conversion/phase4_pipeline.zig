@@ -815,7 +815,7 @@ pub fn buildG2EvalPhotonConfig(
         .release_lower_enc_weights = cfg.release_lower_enc_weights,
         .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
         .include_assistant_eos = cfg.include_assistant_eos,
-        // NOTE: forward `cfg.profile_prefill` into `phase3_eval.PhotonEvalConfig` once Finding 2 profiler lands.
+        .profile_prefill = cfg.profile_prefill,
     };
 }
 

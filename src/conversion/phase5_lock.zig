@@ -495,12 +495,14 @@ fn appendCanonicalKvBool(out: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     try out.appendSlice(allocator, if (val) ":true" else ":false");
 }
 
+pub const CanonicalSpecJson = struct { json: []u8, sha256: [64]u8 };
+
 /// Encodes `PromotionLockSpec` (`schema_version == 2`) as strictly canonical JSON (lexicographically
 /// sorted keys, suites sorted by `suite_name`, compact RFC 8785-style representation) and returns bytes + SHA-256 hex.
 pub fn encodeCanonicalSpecJson(
     allocator: std.mem.Allocator,
     spec: *const PromotionLockSpec,
-) !struct { json: []u8, sha256: [64]u8 } {
+) !CanonicalSpecJson {
     return encodeCanonicalSpecJsonWithPolicy(allocator, spec, false);
 }
 
@@ -508,7 +510,7 @@ fn encodeCanonicalSpecJsonWithPolicy(
     allocator: std.mem.Allocator,
     spec: *const PromotionLockSpec,
     allow_historical_v1: bool,
-) !struct { json: []u8, sha256: [64]u8 } {
+) !CanonicalSpecJson {
     try validateSpecInvariantsForSchema(spec, allow_historical_v1);
     const is_v2 = (spec.schema_version >= PROMOTION_LOCK_SCHEMA_VERSION);
 
