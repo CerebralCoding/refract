@@ -243,6 +243,7 @@ const CliOptions = struct {
     p5_include_g2: bool = false,
     p5_router_mode: generation.session.Phase5RouterMode = .legacy,
     p5_cache_policy: generation.session.Phase5CachePolicy = .recency_ring,
+    p5_cache_policy_explicit: bool = false,
     p5_miss_policy: ?generation.session.CompressedKvMissPolicy = null,
     p5_max_visits: u32 = 256,
     p5_adaptive_k_min: u32 = 0,
@@ -295,6 +296,15 @@ const CliOptions = struct {
     p6_presence_penalty_milli: u32 = 0,
     p6_lock_path: ?[]const u8 = null,
     p6_strict_v3: bool = false,
+    p6_router_subblock_count: u32 = 1,
+    p6_router_shortlist_alpha: u32 = 4,
+    p6_router_submodular_tau: f32 = 0.75,
+    p6_router_adaptive_cov_thresh: f32 = 0.0,
+    p6_router_k_min: u32 = 16,
+    p6_router_evicted_slack_bias: f32 = 0.0,
+    p6_turn_trigger: bool = false,
+    p6_router_sticky_gamma: f32 = 0.85,
+    p6_router_sticky_beta: f32 = 0.0,
 };
 
 const CliPhase6Mode = enum {
@@ -1086,6 +1096,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p5_cache_policy = generation.session.Phase5CachePolicy.parse(args[i]) orelse return error.InvalidArguments;
+            opts.p5_cache_policy_explicit = true;
         } else if (std.mem.eql(u8, arg, "--p5-miss-policy")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1263,6 +1274,48 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.p6_lock_path = args[i];
         } else if (std.mem.eql(u8, arg, "--p6-strict-v3")) {
             opts.p6_strict_v3 = true;
+        } else if (std.mem.eql(u8, arg, "--p6-subblock-count")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_subblock_count = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p6_router_subblock_count != 1 and opts.p6_router_subblock_count != 2) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-shortlist-alpha")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_shortlist_alpha = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p6_router_shortlist_alpha == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-submodular-tau")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_submodular_tau = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.p6_router_submodular_tau) or opts.p6_router_submodular_tau <= 0.0 or opts.p6_router_submodular_tau > 1.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-adaptive-cov")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_adaptive_cov_thresh = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.p6_router_adaptive_cov_thresh) or opts.p6_router_adaptive_cov_thresh < 0.0 or opts.p6_router_adaptive_cov_thresh > 1.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-k-min")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_k_min = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p6_router_k_min == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-evicted-slack-bias")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_evicted_slack_bias = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.p6_router_evicted_slack_bias) or opts.p6_router_evicted_slack_bias < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-turn-trigger")) {
+            opts.p6_turn_trigger = true;
+        } else if (std.mem.eql(u8, arg, "--p6-sticky-gamma")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_sticky_gamma = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.p6_router_sticky_gamma) or opts.p6_router_sticky_gamma < 0.0 or opts.p6_router_sticky_gamma > 1.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-sticky-beta")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_sticky_beta = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.p6_router_sticky_beta) or opts.p6_router_sticky_beta < 0.0) return error.InvalidArguments;
         } else {
             return error.InvalidArguments;
         }
@@ -1858,6 +1911,12 @@ pub fn main(init: std.process.Init) !void {
             \\  --p5-free-greedy-windows <N>   P5-G6 number of free-greedy windows (default: 4)
             \\  --p5-release-lower-enc-weights Release lower-encoder GPU weight buffer (enc_embed) after final RecGen prefill
             \\  --p5-miss-policy <demote_to_bg|stateless_halo>  compressed_kv_int8 cache-miss policy (default: demote_to_bg for P5 modes)
+            \\  --p6-subblock-count <1|2>      P6-G2 Option G2-B certified INT8 extrema sub-blocks per B=16 block (default: 1)
+            \\  --p6-shortlist-alpha <N>       P6-G2 Stage-1 shortlist multiplier L = alpha*K (default: 4)
+            \\  --p6-submodular-tau <f32>      P6-G2 capped-submodular coverage cap tau in (0,1] (default: 0.75)
+            \\  --p6-adaptive-cov <f32>        P6-G2 adaptive-K coverage threshold in [0,1] (0.0 = fixed K)
+            \\  --p6-k-min <N>                 P6-G2 adaptive-K minimum blocks when adaptive-cov > 0 (default: 16)
+            \\  --p6-evicted-slack-bias <f32>  P6-G2 Stage-1 fallback bias for evicted blocks (default: 0.0)
             \\
         );
         try out.flush();
@@ -2052,6 +2111,7 @@ pub fn main(init: std.process.Init) !void {
             },
             // --- P5-G3.3 (g3_needles) & P5-G6 (g6_recgen) dispatch block ---
             .g3_needles => {
+                const turn_trig = try resolveP6TurnTriggerTokensFromOpts(gpa, io, opts);
                 try conversion.phase5_retrieval.runG3NeedlesCli(gpa, io, .{
                     .hf_dir = opts.hf_dir,
                     .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
@@ -2107,6 +2167,15 @@ pub fn main(init: std.process.Init) !void {
                     .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
                     .p5_query_pool_len = opts.p5_query_pool_len,
                     .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .p6_router_subblock_count = opts.p6_router_subblock_count,
+                    .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+                    .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+                    .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+                    .p6_router_k_min = opts.p6_router_k_min,
+                    .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+                    .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+                    .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+                    .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2116,6 +2185,7 @@ pub fn main(init: std.process.Init) !void {
                 }, out);
             },
             .g6_recgen => {
+                const turn_trig = try resolveP6TurnTriggerTokensFromOpts(gpa, io, opts);
                 try conversion.phase5_recgen.runG6RecGenCli(gpa, io, .{
                     .hf_dir = opts.hf_dir,
                     .manifest_path = opts.phase4_manifest_path,
@@ -2168,6 +2238,15 @@ pub fn main(init: std.process.Init) !void {
                     .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
                     .p5_query_pool_len = opts.p5_query_pool_len,
                     .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+                    .p6_router_subblock_count = opts.p6_router_subblock_count,
+                    .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+                    .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+                    .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+                    .p6_router_k_min = opts.p6_router_k_min,
+                    .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+                    .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+                    .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+                    .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2327,6 +2406,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Experimental Phase IV strictly gradient-free multi-domain compiler & strict manifest eval (`exp/wsp`)
     if (opts.phase4_mode) |p4_mode| {
+        const turn_trig = try resolveP6TurnTriggerTokensFromOpts(gpa, io, opts);
         try conversion.phase4_pipeline.runPhase4Pipeline(gpa, io, .{
             .mode = p4_mode,
             .hf_dir = opts.hf_dir,
@@ -2400,6 +2480,15 @@ pub fn main(init: std.process.Init) !void {
             .p5_adaptive_mass_thresh = opts.p5_adaptive_mass_thresh,
             .p5_query_pool_len = opts.p5_query_pool_len,
             .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+            .p6_router_subblock_count = opts.p6_router_subblock_count,
+            .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+            .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+            .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+            .p6_router_k_min = opts.p6_router_k_min,
+            .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+            .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+            .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+            .p6_router_sticky_beta = opts.p6_router_sticky_beta,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
             .profile_prefill = opts.p5_profile_prefill,
@@ -5002,6 +5091,56 @@ fn findAddedTokP6(bpe: *const model.BpeTokenizer, content: []const u8) ?u32 {
     return null;
 }
 
+const ResolvedTurnTriggerTokens = struct {
+    buf: [4]u32 = .{ 0, 0, 0, 0 },
+    len: usize = 0,
+
+    fn slice(self: *const ResolvedTurnTriggerTokens) []const u32 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn resolveP6TurnTriggerTokens(bpe: *const model.BpeTokenizer, enabled: bool) !ResolvedTurnTriggerTokens {
+    var resolved: ResolvedTurnTriggerTokens = .{};
+    if (!enabled) return resolved;
+    const names = [_][]const u8{ "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+    for (names) |tok_str| {
+        const tid = findAddedTokP6(bpe, tok_str) orelse continue;
+        var dup = false;
+        for (resolved.buf[0..resolved.len]) |prev| {
+            if (prev == tid) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup and resolved.len < resolved.buf.len) {
+            resolved.buf[resolved.len] = tid;
+            resolved.len += 1;
+        }
+    }
+    if (resolved.len == 0) return error.InvalidArguments;
+    std.mem.sort(u32, resolved.buf[0..resolved.len], {}, std.sort.asc(u32));
+    return resolved;
+}
+
+fn resolveP6TurnTriggerTokensFromOpts(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+) !ResolvedTurnTriggerTokens {
+    if (!opts.p6_turn_trigger) return .{};
+    if (opts.tokenizer_json_path) |tpath| {
+        const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tpath, allocator, .unlimited);
+        defer allocator.free(tok_bytes);
+        var bpe = try model.BpeTokenizer.initFromJsonBytes(allocator, tok_bytes);
+        defer bpe.deinit();
+        return try resolveP6TurnTriggerTokens(&bpe, true);
+    }
+    var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
+    defer bpe.deinit();
+    return try resolveP6TurnTriggerTokens(&bpe, true);
+}
+
 fn loadDevWindowsTokensP6(
     allocator: std.mem.Allocator,
     io: Io,
@@ -5172,6 +5311,7 @@ fn runPhase6G1OracleCli(
     const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
     const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
     const eff_max_ctx: usize = @max(opts.phase2_max_context, loaded.prompt_len + loaded.cont_len + 64);
+    const turn_trig = try resolveP6TurnTriggerTokensFromOpts(allocator, io, opts);
 
     try out.print(
         "[P6-G1] Evaluating {d} cell(s) on {d} dev window(s) (prompt={d}, cont={d}, W={d}, K={d}, Q={d}, cap={d} MiB)\n",
@@ -5224,6 +5364,16 @@ fn runPhase6G1OracleCli(
                     .cache_cap_mib = opts.phase4_kv_cap_mib,
                     .live_router_mode = opts.phase3_router_mode,
                     .live_p5_router_mode = opts.p5_router_mode,
+                    .live_cache_policy = if (opts.p5_cache_policy_explicit) opts.p5_cache_policy else .stratified_coverage,
+                    .p6_router_subblock_count = opts.p6_router_subblock_count,
+                    .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+                    .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+                    .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+                    .p6_router_k_min = opts.p6_router_k_min,
+                    .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+                    .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+                    .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+                    .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .capture_exact_kv = true,
                 },
                 win_slices,
@@ -5267,6 +5417,16 @@ fn runPhase6G1OracleCli(
                 .cache_cap_mib = opts.phase4_kv_cap_mib,
                 .live_router_mode = opts.phase3_router_mode,
                 .live_p5_router_mode = opts.p5_router_mode,
+                .live_cache_policy = if (opts.p5_cache_policy_explicit) opts.p5_cache_policy else .stratified_coverage,
+                .p6_router_subblock_count = opts.p6_router_subblock_count,
+                .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+                .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+                .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+                .p6_router_k_min = opts.p6_router_k_min,
+                .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+                .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+                .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+                .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                 .capture_exact_kv = true,
             },
             win_slices,
@@ -5608,6 +5768,93 @@ fn verifyHoldoutOperatingPointBinding(
     if (op.strict_causal_invariance and sess.effectivePrefillMode() != .causal_group_frontier) {
         return error.StrictCausalInvarianceViolation;
     }
+    const trig_enabled = sess.config.p6_causal_turn_trigger_tokens.len > 0;
+    if (trig_enabled != op.p6_causal_turn_trigger_enabled) return error.LockBindingMismatch;
+    if (!conversion.phase6_lock.tokenIdsMatchCanonicalCsv(
+        sess.config.p6_causal_turn_trigger_tokens,
+        op.p6_causal_turn_trigger_tokens_csv,
+    )) {
+        return error.LockBindingMismatch;
+    }
+    const gamma_milli = conversion.phase6_lock.roundMilliStrict(sess.config.p6_router_sticky_gamma) catch return error.LockBindingMismatch;
+    const beta_milli = conversion.phase6_lock.roundMilliStrict(sess.config.p6_router_sticky_beta) catch return error.LockBindingMismatch;
+    if (gamma_milli != op.p6_router_sticky_gamma_milli) return error.LockBindingMismatch;
+    if (beta_milli != op.p6_router_sticky_beta_milli) return error.LockBindingMismatch;
+}
+
+fn printPhase6NeedleSummary(
+    out: *Io.Writer,
+    label: []const u8,
+    sum: conversion.phase6_needles.SuiteEvalSummary,
+    has_paired: bool,
+    budget_infeasible: usize,
+    mean_prefill_ms: f64,
+    mean_decode_ms: f64,
+) !void {
+    const p6n = conversion.phase6_needles;
+    const p6s = conversion.phase6_stats;
+    const cp = try p6s.clopperPearson95Ci(sum.candidate_correct, sum.num_trials);
+    try out.print(
+        "  {s: <16} acc={d}/{d} ({d:.1}% CP95=[{d:.1}%,{d:.1}%]) pref_rec={d:.3} (k={d:.3} v={d:.3}) dec_union={d:.3} (k={d:.3} v={d:.3}) dec_min={d:.3} straddle={d}/{d} non_straddle={d}/{d} budget_infeas={d} pref_ms={d:.1} dec_ms={d:.1}\n",
+        .{
+            label,
+            sum.candidate_correct,
+            sum.num_trials,
+            cp.rate * 100.0,
+            cp.ci_lo * 100.0,
+            cp.ci_hi * 100.0,
+            sum.prefill_rec_blk_mean,
+            sum.prefill_key_rec_mean,
+            sum.prefill_val_rec_mean,
+            sum.decode_union_rec_blk_mean,
+            sum.decode_union_key_rec_mean,
+            sum.decode_union_val_rec_mean,
+            sum.decode_min_step_rec_mean,
+            sum.straddle_correct,
+            sum.straddle_total,
+            sum.non_straddle_correct,
+            sum.non_straddle_total,
+            budget_infeasible,
+            mean_prefill_ms,
+            mean_decode_ms,
+        },
+    );
+    if (has_paired and sum.num_trials > 0) {
+        const mc = p6s.exactMcNemarTest(sum.paired.n01, sum.paired.n10);
+        const nc = try p6s.newcombePairedDiff95Ci(sum.paired.n11, sum.paired.n01, sum.paired.n10, sum.paired.n00);
+        try out.print(
+            "    paired(n11={d},n10={d},n01={d},n00={d}) diff={d:.2}pp NC95=[{d:.2},{d:.2}]pp 1s95_lo={d:.2}pp McNemar_p={d:.4}\n",
+            .{
+                sum.paired.n11,
+                sum.paired.n10,
+                sum.paired.n01,
+                sum.paired.n00,
+                nc.diff_pp,
+                nc.ci95_lo_pp,
+                nc.ci95_hi_pp,
+                nc.one_sided_95_lo_pp,
+                mc.p_value_two_sided,
+            },
+        );
+    }
+    try out.print("    strata:", .{});
+    for (p6n.DistanceStratum.ALL, 0..) |st, si| {
+        try out.print(" {s}={d}/{d}", .{
+            @tagName(st),
+            sum.per_stratum_correct[si],
+            sum.per_stratum_total[si],
+        });
+    }
+    try out.print("\n    cats:", .{});
+    for (p6n.NeedleCategory.ALL, 0..) |cat, ci| {
+        try out.print(" {s}={d}/{d}", .{
+            @tagName(cat),
+            sum.per_category_correct[ci],
+            sum.per_category_total[ci],
+        });
+    }
+    try out.print("\n", .{});
+    out.flush() catch {};
 }
 
 fn runPhase6NeedlesCli(
@@ -5618,8 +5865,12 @@ fn runPhase6NeedlesCli(
 ) !void {
     const p6n = conversion.phase6_needles;
     const p6o = conversion.phase6_oracle;
-    const p6s = conversion.phase6_stats;
-    const rfrt_path = opts.phase2_rfrt_path orelse return error.InvalidArguments;
+    if (opts.native_hint8_rfrt_path == null and opts.phase2_rfrt_path == null) {
+        return error.InvalidArguments;
+    }
+    if (opts.ledger_out_path) |ledger_path| {
+        try p6o.validatePhase6LedgerPath(ledger_path);
+    }
 
     const is_holdout = (opts.p6_partition == .holdout);
     var holdout_lock: ?conversion.phase6_lock.LoadedPhase6Lock = null;
@@ -5632,6 +5883,7 @@ fn runPhase6NeedlesCli(
 
     var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
     defer bpe.deinit();
+    const turn_trig = try resolveP6TurnTriggerTokens(&bpe, opts.p6_turn_trigger);
 
     const loaded = try loadDevWindowsTokensP6(allocator, io, opts, is_holdout);
     defer {
@@ -5693,6 +5945,13 @@ fn runPhase6NeedlesCli(
             suite.suite_sha256[0..16],
         },
     );
+    out.flush() catch {};
+
+    var max_prompt_len: usize = opts.p6_needle_prompt_len;
+    for (suite.trials) |tr| {
+        if (tr.prompt_tokens.len > max_prompt_len) max_prompt_len = tr.prompt_tokens.len;
+    }
+    const eff_max_ctx: usize = @max(opts.phase2_max_context, max_prompt_len + opts.p6_needle_max_new + 128);
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -5700,92 +5959,233 @@ fn runPhase6NeedlesCli(
     defer kernels.deinit();
     var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
     defer int8_kernels.deinit();
-    var weights = try loadPhotonWeightsP6(allocator, io, &device, rfrt_path);
-    defer weights.deinit();
 
-    const eff_max_ctx: usize = @max(opts.phase2_max_context, opts.p6_needle_prompt_len + opts.p6_needle_max_new + 128);
+    var native_pass: ?[]bool = null;
+    defer if (native_pass) |np| allocator.free(np);
 
-    var it = std.mem.splitScalar(u8, opts.p6_needle_cells_csv, ',');
-    while (it.next()) |raw_cell| {
-        const trimmed = std.mem.trim(u8, raw_cell, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        const ck = parseP6CellKind(trimmed) orelse return error.InvalidArguments;
+    // 1. Paired Native evaluation (scoped so Native 27B weights are freed before loading Candidate weights)
+    if (opts.native_hint8_rfrt_path) |npath| {
+        var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_kernels.deinit();
+        var nat_loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, npath, .{
+            .verify_checksum = false,
+            .load_hybrid_coarse = false,
+            .load_mtp = false,
+            .load_vision = false,
+            .load_drafter = false,
+        });
+        defer nat_loaded.deinit();
 
-        const sess_cfg = try (p6o.G1CellConfig{
-            .cell = ck,
-            .max_context_tokens = eff_max_ctx,
-            .swa_window = eff_swa,
-            .sparse_recall_k = eff_k,
-            .frontier_group_q = opts.p5_group_q,
-            .pin_sink_blocks = opts.p5_pin_sink_blocks,
-            .bg_adaptive_top_m = opts.phase4_bg_top_m,
-            .router_refresh_interval = opts.phase3_router_refresh,
-            .router_inv_temp = opts.phase3_router_inv_temp,
-            .router_min_layer_frac = opts.phase3_router_min_layer_frac,
-            .router_seed = eff_seed,
-            .use_fused_hint8_decode = opts.phase3_fused_hint8,
-            .cache_cap_mib = opts.phase4_kv_cap_mib,
-            .live_router_mode = opts.phase3_router_mode,
-            .live_p5_router_mode = opts.p5_router_mode,
-            .capture_exact_kv = !is_holdout,
-        }).buildSessionConfig();
-
-        var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, sess_cfg);
-        defer sess.deinit();
-
+        const pref_chunk: usize = if (opts.phase4_native_prefill_chunk > 0) opts.phase4_native_prefill_chunk else 256;
         if (holdout_lock) |*lk| {
-            if (ck == .f0) return error.OracleModeForbiddenInLock;
-            try verifyHoldoutOperatingPointBinding(&lk.spec.op, &sess);
-        }
-
-        const outcomes = try allocator.alloc(p6n.CandidateNeedleOutcome, suite.trials.len);
-        defer allocator.free(outcomes);
-        var budget_infeasible_cnt: usize = 0;
-
-        if (ck == .ff or ck == .bf) {
-            for (suite.trials, 0..) |tr, ti| {
-                sess.config.oracle_required_blocks = tr.required_blocks;
-                defer sess.config.oracle_required_blocks = &.{};
-                const one = try p6n.evalCandidateHardNeedles(allocator, &sess, &bpe, suite.trials[ti .. ti + 1], opts.p6_needle_max_new, false, 1.0);
-                defer allocator.free(one);
-                outcomes[ti] = one[0];
-                if (sess.lastInterventionResult().budget_infeasible) budget_infeasible_cnt += 1;
+            const expected_comp = if (opts.phase4_native_kv_i8) lk.spec.native_i8 else lk.spec.native_f32;
+            if (opts.phase4_native_prefill_chunk == 0 or pref_chunk != expected_comp.prefill_chunk) {
+                return error.LockBindingMismatch;
             }
-        } else {
-            const all_oc = try p6n.evalCandidateHardNeedles(
-                allocator,
-                &sess,
-                &bpe,
-                suite.trials,
-                opts.p6_needle_max_new,
-                ck == .f0,
-                if (ck == .f0) 0.05 else 1.0,
-            );
-            defer allocator.free(all_oc);
-            @memcpy(outcomes, all_oc);
+        }
+        var nsess = try qwen38.Qwen38MetalSession.init(allocator, &device, &kernels, &q38_kernels, &int8_kernels, &nat_loaded.weights, .{
+            .max_seq = eff_max_ctx,
+            .max_prefill_chunk = pref_chunk,
+            .kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+            .use_wy_prefill = true,
+            .max_verify_tokens = 1,
+        });
+        defer nsess.deinit();
+
+        const nat_oc = try p6n.evalNativeHardNeedles(allocator, &nsess, &bpe, suite.trials, opts.p6_needle_max_new);
+        defer allocator.free(nat_oc);
+
+        const np = try allocator.alloc(bool, suite.trials.len);
+        native_pass = np;
+        var nat_pref_ms: f64 = 0.0;
+        var nat_dec_ms: f64 = 0.0;
+        for (nat_oc, 0..) |oc, i| {
+            np[i] = oc.correct;
+            nat_pref_ms += oc.prefill_ms;
+            nat_dec_ms += oc.decode_ms;
         }
 
-        const sum = p6n.summarizeNeedleOutcomes(suite.trials, outcomes, null);
-        const cp = try p6s.clopperPearson95Ci(sum.candidate_correct, sum.num_trials);
-        try out.print(
-            "  {s: <16} acc={d}/{d} ({d:.1}% CP95=[{d:.1}%,{d:.1}%]) pref_rec={d:.3} dec_union_rec={d:.3} dec_min_rec={d:.3} straddle={d}/{d} non_straddle={d}/{d} budget_infeas={d}\n",
-            .{
-                ck.name(),
-                sum.candidate_correct,
-                sum.num_trials,
-                cp.rate * 100.0,
-                cp.ci_lo * 100.0,
-                cp.ci_hi * 100.0,
-                sum.prefill_rec_blk_mean,
-                sum.decode_union_rec_blk_mean,
-                sum.decode_min_step_rec_mean,
-                sum.straddle_correct,
-                sum.straddle_total,
-                sum.non_straddle_correct,
-                sum.non_straddle_total,
+        const nat_inv: f64 = if (nat_oc.len > 0) 1.0 / @as(f64, @floatFromInt(nat_oc.len)) else 0.0;
+        const nat_sum = p6n.summarizeNativeOutcomes(suite.trials, nat_oc);
+        const nat_label: []const u8 = if (opts.phase4_native_kv_i8) "native_i8" else "native_f32";
+        const nat_kv: []const u8 = if (opts.phase4_native_kv_i8) "i8" else "f32";
+
+        try printPhase6NeedleSummary(out, nat_label, nat_sum, false, 0, nat_pref_ms * nat_inv, nat_dec_ms * nat_inv);
+
+        if (opts.ledger_out_path) |ledger_path| {
+            const nat_line = try p6n.formatNeedleLedgerLineJson(allocator, .{
+                .partition = @tagName(opts.p6_partition),
+                .suite_sha256 = &suite.suite_sha256,
+                .prompt_len = opts.p6_needle_prompt_len,
+                .cell = nat_label,
+                .is_native = true,
+                .router_mode = "native",
+                .cache_policy = "native",
+                .kv_precision = nat_kv,
+                .swa_window = 0,
+                .recall_k = 0,
+                .group_q = 0,
+                .subblock_count = 0,
+                .shortlist_alpha = 0,
+                .budget_infeasible = 0,
+                .mean_prefill_ms = nat_pref_ms * nat_inv,
+                .mean_decode_ms = nat_dec_ms * nat_inv,
+            }, nat_sum, np, null);
+            defer allocator.free(nat_line);
+            try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, nat_line);
+        }
+    }
+
+    // 2. Candidate PHOTON evaluation (when `--phase2-rfrt` is provided)
+    if (opts.phase2_rfrt_path) |rfrt_path| {
+        var weights = try loadPhotonWeightsP6(allocator, io, &device, rfrt_path);
+        defer weights.deinit();
+
+        var it = std.mem.splitScalar(u8, opts.p6_needle_cells_csv, ',');
+        while (it.next()) |raw_cell| {
+            const trimmed = std.mem.trim(u8, raw_cell, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(trimmed, "native")) {
+                if (opts.native_hint8_rfrt_path == null) return error.InvalidArguments;
+                continue;
+            }
+
+            const is_g2b = std.ascii.eqlIgnoreCase(trimmed, "g2b");
+            const is_g2b_bexact = std.ascii.eqlIgnoreCase(trimmed, "g2b_bexact");
+            const ck: p6o.G1CellKind = if (is_g2b)
+                .fc_closed_loop
+            else if (is_g2b_bexact)
+                .bc_closed_loop
+            else
+                parseP6CellKind(trimmed) orelse return error.InvalidArguments;
+
+            const eff_router_mode: generation.SparseRouterMode = if (is_g2b or is_g2b_bexact)
+                .p6_g2b_ckv_i8
+            else
+                opts.phase3_router_mode;
+            const eff_p5_router_mode: generation.session.Phase5RouterMode = if (is_g2b or is_g2b_bexact)
+                .legacy
+            else
+                opts.p5_router_mode;
+            const cell_label: []const u8 = if (is_g2b)
+                "g2b"
+            else if (is_g2b_bexact)
+                "g2b_bexact"
+            else
+                ck.name();
+
+            const sess_cfg = try (p6o.G1CellConfig{
+                .cell = ck,
+                .max_context_tokens = eff_max_ctx,
+                .swa_window = eff_swa,
+                .sparse_recall_k = eff_k,
+                .frontier_group_q = opts.p5_group_q,
+                .pin_sink_blocks = opts.p5_pin_sink_blocks,
+                .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                .router_refresh_interval = opts.phase3_router_refresh,
+                .router_inv_temp = opts.phase3_router_inv_temp,
+                .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+                .router_seed = eff_seed,
+                .use_fused_hint8_decode = opts.phase3_fused_hint8,
+                .cache_cap_mib = opts.phase4_kv_cap_mib,
+                .live_router_mode = eff_router_mode,
+                .live_p5_router_mode = eff_p5_router_mode,
+                .live_cache_policy = if (opts.p5_cache_policy_explicit) opts.p5_cache_policy else .stratified_coverage,
+                .p6_router_subblock_count = opts.p6_router_subblock_count,
+                .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+                .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+                .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+                .p6_router_k_min = opts.p6_router_k_min,
+                .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+                .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+                .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+                .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+                .capture_exact_kv = !is_holdout and !(is_g2b or is_g2b_bexact or ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .f0),
+            }).buildSessionConfig();
+
+            var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, sess_cfg);
+            defer sess.deinit();
+
+            if (holdout_lock) |*lk| {
+                if (ck == .f0) return error.OracleModeForbiddenInLock;
+                try verifyHoldoutOperatingPointBinding(&lk.spec.op, &sess);
+            }
+
+            const outcomes = try allocator.alloc(p6n.CandidateNeedleOutcome, suite.trials.len);
+            defer allocator.free(outcomes);
+            var budget_infeasible_cnt: usize = 0;
+
+            if (ck == .ff or ck == .bf) {
+                for (suite.trials, 0..) |tr, ti| {
+                    sess.config.oracle_required_blocks = tr.required_blocks;
+                    defer sess.config.oracle_required_blocks = &.{};
+                    const one = try p6n.evalCandidateHardNeedles(allocator, &sess, &bpe, suite.trials[ti .. ti + 1], opts.p6_needle_max_new, false, 1.0);
+                    defer allocator.free(one);
+                    outcomes[ti] = one[0];
+                    if (sess.lastInterventionResult().budget_infeasible) budget_infeasible_cnt += 1;
+                }
+            } else {
+                const all_oc = try p6n.evalCandidateHardNeedles(
+                    allocator,
+                    &sess,
+                    &bpe,
+                    suite.trials,
+                    opts.p6_needle_max_new,
+                    ck == .f0,
+                    if (ck == .f0) 0.05 else 1.0,
+                );
+                defer allocator.free(all_oc);
+                @memcpy(outcomes, all_oc);
+            }
+
+            const cand_pass = try allocator.alloc(bool, suite.trials.len);
+            defer allocator.free(cand_pass);
+            var cand_pref_ms: f64 = 0.0;
+            var cand_dec_ms: f64 = 0.0;
+            for (outcomes, 0..) |oc, i| {
+                cand_pass[i] = oc.correct;
+                cand_pref_ms += oc.prefill_ms;
+                cand_dec_ms += oc.decode_ms;
+            }
+            const cand_inv: f64 = if (outcomes.len > 0) 1.0 / @as(f64, @floatFromInt(outcomes.len)) else 0.0;
+
+            const sum = p6n.summarizeNeedleOutcomes(suite.trials, outcomes, native_pass);
+            try printPhase6NeedleSummary(
+                out,
+                cell_label,
+                sum,
+                native_pass != null,
                 budget_infeasible_cnt,
-            },
-        );
+                cand_pref_ms * cand_inv,
+                cand_dec_ms * cand_inv,
+            );
+
+            if (opts.ledger_out_path) |ledger_path| {
+                const cand_line = try p6n.formatNeedleLedgerLineJson(allocator, .{
+                    .partition = @tagName(opts.p6_partition),
+                    .suite_sha256 = &suite.suite_sha256,
+                    .prompt_len = opts.p6_needle_prompt_len,
+                    .cell = cell_label,
+                    .is_native = false,
+                    .router_mode = @tagName(sess.config.sparse_router_mode),
+                    .cache_policy = @tagName(sess.config.p5_cache_policy),
+                    .kv_precision = @tagName(sess.config.recall_repr_mode),
+                    .swa_window = sess.effectiveSwaWindow(),
+                    .recall_k = if (ck == .f0) 0 else sess.effectiveSparseRecallK(),
+                    .group_q = sess.effectivePrefillGroupQ(),
+                    .subblock_count = sess.config.p6_router_subblock_count,
+                    .shortlist_alpha = sess.config.p6_router_shortlist_alpha,
+                    .turn_trigger_enabled = sess.config.p6_causal_turn_trigger_tokens.len > 0,
+                    .sticky_gamma = sess.config.p6_router_sticky_gamma,
+                    .sticky_beta = sess.config.p6_router_sticky_beta,
+                    .budget_infeasible = budget_infeasible_cnt,
+                    .mean_prefill_ms = cand_pref_ms * cand_inv,
+                    .mean_decode_ms = cand_dec_ms * cand_inv,
+                }, sum, cand_pass, native_pass);
+                defer allocator.free(cand_line);
+                try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, cand_line);
+            }
+        }
     }
 }
 
@@ -5828,6 +6228,7 @@ fn runPhase6CapabilityCli(
 
     var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
     defer bpe.deinit();
+    const turn_trig = try resolveP6TurnTriggerTokens(&bpe, opts.p6_turn_trigger);
     const eos_opt = bpe.eosId();
     const im_end_opt = findAddedTokP6(&bpe, "<|im_end|>");
     const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
@@ -5998,6 +6399,15 @@ fn runPhase6CapabilityCli(
             .p5_router_mode = opts.p5_router_mode,
             .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
             .p5_cache_policy = opts.p5_cache_policy,
+            .p6_router_subblock_count = opts.p6_router_subblock_count,
+            .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+            .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+            .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+            .p6_router_k_min = opts.p6_router_k_min,
+            .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+            .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+            .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+            .p6_router_sticky_beta = opts.p6_router_sticky_beta,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .ignore_eos = true,
         });

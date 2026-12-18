@@ -160,7 +160,8 @@ fn isValidProductionRouterMode(s: []const u8) bool {
         std.mem.eql(u8, s, "quest_minmax") or
         std.mem.eql(u8, s, "quest_hybrid") or
         std.mem.eql(u8, s, "hybrid_mean_q_bg") or
-        std.mem.eql(u8, s, "phase6_sketch");
+        std.mem.eql(u8, s, "phase6_sketch") or
+        std.mem.eql(u8, s, "p6_g2b_ckv_i8");
 }
 
 fn isValidP5RouterMode(s: []const u8) bool {
@@ -199,6 +200,7 @@ fn isValidCachePolicy(s: []const u8) bool {
     return std.mem.eql(u8, s, "recency_ring") or
         std.mem.eql(u8, s, "stratified_coverage") or
         std.mem.eql(u8, s, "causal_salience_coverage") or
+        std.mem.eql(u8, s, "causal_salience_hybrid") or
         std.mem.eql(u8, s, "lru") or
         std.mem.eql(u8, s, "frequency_decay") or
         std.mem.eql(u8, s, "hybrid_recency_stratified");
@@ -218,6 +220,84 @@ fn isValidAdaptivePolicy(s: []const u8) bool {
     return std.mem.eql(u8, s, phase5_lock.ADAPTIVE_POLICY_FIXED) or
         std.mem.eql(u8, s, phase5_lock.ADAPTIVE_POLICY_MASS_UB) or
         std.mem.eql(u8, s, phase5_lock.ADAPTIVE_POLICY_K_BOUNDS);
+}
+
+/// Validates a canonical comma-separated list of strictly ascending base-10 `u32` token IDs
+/// (no whitespace, no leading zeros unless `"0"`, no duplicates, non-empty).
+pub fn isValidCanonicalTokenIdsCsv(csv: []const u8) bool {
+    if (csv.len == 0 or std.mem.eql(u8, csv, "none")) return false;
+    var prev: u32 = 0;
+    var has_prev = false;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    var count: usize = 0;
+    while (it.next()) |part| {
+        if (part.len == 0) return false;
+        if (part.len > 1 and part[0] == '0') return false;
+        for (part) |ch| {
+            if (ch < '0' or ch > '9') return false;
+        }
+        const val = std.fmt.parseInt(u32, part, 10) catch return false;
+        if (has_prev and val <= prev) return false;
+        prev = val;
+        has_prev = true;
+        count += 1;
+    }
+    return count > 0;
+}
+
+/// Zero-allocation exact set comparison between runtime trigger token IDs and a canonical Lock v3 CSV.
+pub fn tokenIdsMatchCanonicalCsv(ids: []const u32, csv: []const u8) bool {
+    if (ids.len == 0) return std.mem.eql(u8, csv, "none");
+    if (!isValidCanonicalTokenIdsCsv(csv)) return false;
+    var csv_count: usize = 0;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |part| {
+        const val = std.fmt.parseInt(u32, part, 10) catch return false;
+        var found = false;
+        for (ids) |id| {
+            if (id == val) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+        csv_count += 1;
+    }
+    // Every runtime token ID must also appear in the canonical CSV (prevents extra unverified tokens).
+    for (ids) |id| {
+        var found = false;
+        var it2 = std.mem.splitScalar(u8, csv, ',');
+        while (it2.next()) |part| {
+            const val = std.fmt.parseInt(u32, part, 10) catch return false;
+            if (val == id) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return csv_count > 0;
+}
+
+/// Formats runtime token IDs into a canonical strictly ascending deduplicated CSV (or `"none"` if empty).
+pub fn formatCanonicalTokenIdsCsv(allocator: std.mem.Allocator, token_ids: []const u32) ![]u8 {
+    if (token_ids.len == 0) return try allocator.dupe(u8, "none");
+    const sorted = try allocator.dupe(u32, token_ids);
+    defer allocator.free(sorted);
+    std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var last: u32 = 0;
+    var has_last = false;
+    for (sorted) |tid| {
+        if (has_last and tid == last) continue;
+        if (has_last) try buf.append(allocator, ',');
+        try buf.print(allocator, "{d}", .{tid});
+        last = tid;
+        has_last = true;
+    }
+    return try buf.toOwnedSlice(allocator);
 }
 
 // ============================================================================
@@ -320,6 +400,10 @@ pub const OperatingPointLockV3 = struct {
     p5_pin_sink_blocks: u32 = 1,
     p5_query_pool_len: u32 = 1,
     p5_router_mode: []const u8 = "legacy",
+    p6_causal_turn_trigger_enabled: bool = false,
+    p6_causal_turn_trigger_tokens_csv: []const u8 = "none",
+    p6_router_sticky_beta_milli: i32 = 0,
+    p6_router_sticky_gamma_milli: i32 = 850,
     prefill_mode: []const u8 = "causal_group_frontier",
     recall_halo_blocks: u32 = 1,
     recall_k: u32 = 32,
@@ -365,6 +449,10 @@ pub const OperatingPointLockV3 = struct {
             a.p5_pin_sink_blocks == b.p5_pin_sink_blocks and
             a.p5_query_pool_len == b.p5_query_pool_len and
             std.mem.eql(u8, a.p5_router_mode, b.p5_router_mode) and
+            a.p6_causal_turn_trigger_enabled == b.p6_causal_turn_trigger_enabled and
+            std.mem.eql(u8, a.p6_causal_turn_trigger_tokens_csv, b.p6_causal_turn_trigger_tokens_csv) and
+            a.p6_router_sticky_beta_milli == b.p6_router_sticky_beta_milli and
+            a.p6_router_sticky_gamma_milli == b.p6_router_sticky_gamma_milli and
             std.mem.eql(u8, a.prefill_mode, b.prefill_mode) and
             a.recall_halo_blocks == b.recall_halo_blocks and
             a.recall_k == b.recall_k and
@@ -394,7 +482,7 @@ comptime {
     if (CAPABILITY_V3_FIELD_COUNT != 9) @compileError("Update canonical encoder when CapabilityBindingV3 changes");
     if (NEEDLE_V3_FIELD_COUNT != 4) @compileError("Update canonical encoder when NeedleBindingV3 changes");
     if (SUITE_V3_FIELD_COUNT != 10) @compileError("Update canonical encoder when SuiteLockEntryV3 changes");
-    if (OP_V3_FIELD_COUNT != 43) @compileError("Update canonical encoder when OperatingPointLockV3 changes");
+    if (OP_V3_FIELD_COUNT != 47) @compileError("Update canonical encoder when OperatingPointLockV3 changes");
 }
 
 pub const Phase6PromotionLockSpec = struct {
@@ -495,6 +583,21 @@ pub fn validateOperatingPointV3Invariants(op: *const OperatingPointLockV3) LockV
     if (op.router_inv_temp_milli <= 0) return error.InvalidRangeOrParameter;
     if (op.router_min_layer_frac_milli < 0 or op.router_min_layer_frac_milli >= 1000) {
         return error.InvalidRangeOrParameter;
+    }
+    if (op.p6_router_sticky_gamma_milli < 0 or op.p6_router_sticky_gamma_milli > 1000) {
+        return error.InvalidRangeOrParameter;
+    }
+    if (op.p6_router_sticky_beta_milli < 0) {
+        return error.InvalidRangeOrParameter;
+    }
+    if (op.p6_causal_turn_trigger_enabled) {
+        if (!isValidCanonicalTokenIdsCsv(op.p6_causal_turn_trigger_tokens_csv)) {
+            return error.InvalidRangeOrParameter;
+        }
+    } else {
+        if (!std.mem.eql(u8, op.p6_causal_turn_trigger_tokens_csv, "none")) {
+            return error.InvalidRangeOrParameter;
+        }
     }
 
     // 5. Router sketch & artifact hash bindings (Gap #6)
@@ -661,7 +764,7 @@ pub fn encodeCanonicalSpecV3Json(allocator: std.mem.Allocator, spec: *const Phas
     try appendJsonStrField(&js, allocator, "suite_sha256", &spec.needle.suite_sha256, false);
     try js.appendSlice(allocator, "},");
 
-    // Operating point (exact 43 sorted fields)
+    // Operating point (exact 47 sorted fields)
     const op = spec.op;
     try js.appendSlice(allocator, "\"op\":{");
     try js.print(allocator, "\"adaptive_k_max\":{d},", .{op.adaptive_k_max});
@@ -687,6 +790,10 @@ pub fn encodeCanonicalSpecV3Json(allocator: std.mem.Allocator, spec: *const Phas
     try js.print(allocator, "\"p5_pin_sink_blocks\":{d},", .{op.p5_pin_sink_blocks});
     try js.print(allocator, "\"p5_query_pool_len\":{d},", .{op.p5_query_pool_len});
     try appendJsonStrField(&js, allocator, "p5_router_mode", op.p5_router_mode, true);
+    try js.print(allocator, "\"p6_causal_turn_trigger_enabled\":{},", .{op.p6_causal_turn_trigger_enabled});
+    try appendJsonStrField(&js, allocator, "p6_causal_turn_trigger_tokens_csv", op.p6_causal_turn_trigger_tokens_csv, true);
+    try js.print(allocator, "\"p6_router_sticky_beta_milli\":{d},", .{op.p6_router_sticky_beta_milli});
+    try js.print(allocator, "\"p6_router_sticky_gamma_milli\":{d},", .{op.p6_router_sticky_gamma_milli});
     try appendJsonStrField(&js, allocator, "prefill_mode", op.prefill_mode, true);
     try js.print(allocator, "\"recall_halo_blocks\":{d},", .{op.recall_halo_blocks});
     try js.print(allocator, "\"recall_k\":{d},", .{op.recall_k});
@@ -1003,6 +1110,10 @@ pub fn parseAndVerifyPhase6LockBytes(allocator: std.mem.Allocator, bytes: []cons
             .p5_pin_sink_blocks = try reqU32(op_obj, "p5_pin_sink_blocks"),
             .p5_query_pool_len = try reqU32(op_obj, "p5_query_pool_len"),
             .p5_router_mode = try a.dupe(u8, try reqStr(op_obj, "p5_router_mode")),
+            .p6_causal_turn_trigger_enabled = try reqBool(op_obj, "p6_causal_turn_trigger_enabled"),
+            .p6_causal_turn_trigger_tokens_csv = try a.dupe(u8, try reqStr(op_obj, "p6_causal_turn_trigger_tokens_csv")),
+            .p6_router_sticky_beta_milli = try reqI32(op_obj, "p6_router_sticky_beta_milli"),
+            .p6_router_sticky_gamma_milli = try reqI32(op_obj, "p6_router_sticky_gamma_milli"),
             .prefill_mode = try a.dupe(u8, try reqStr(op_obj, "prefill_mode")),
             .recall_halo_blocks = try reqU32(op_obj, "recall_halo_blocks"),
             .recall_k = try reqU32(op_obj, "recall_k"),

@@ -1034,9 +1034,19 @@ pub const G1CellConfig = struct {
     /// Optional bounded INT8 KV cache cap in MiB for `FC`/`BC` cells (default 1024 MiB production cap;
     /// can also be set to stress caps such as 64/128/256 MiB for controlled eviction studies).
     cache_cap_mib: u32 = 1024,
-    /// For `FM`/`BM`/`FC`/`BC`, optional live causal router override (defaults to `.mean_key_q` + `.legacy`).
+    /// For `FM`/`BM`/`FC`/`BC`, optional live causal router/cache overrides (defaults preserve OP-P5-Bal).
     live_router_mode: SparseRouterMode = .mean_key_q,
     live_p5_router_mode: Phase5RouterMode = .legacy,
+    live_cache_policy: Phase5CachePolicy = .stratified_coverage,
+    p6_router_subblock_count: u32 = 1,
+    p6_router_shortlist_alpha: u32 = 4,
+    p6_router_submodular_tau: f32 = 0.75,
+    p6_router_adaptive_cov_thresh: f32 = 0.0,
+    p6_router_k_min: u32 = 16,
+    p6_router_evicted_slack_bias: f32 = 0.0,
+    p6_causal_turn_trigger_tokens: []const u32 = &.{},
+    p6_router_sticky_gamma: f32 = 0.85,
+    p6_router_sticky_beta: f32 = 0.0,
     /// For `FF`/`BF`, required historical block IDs `R_i`.
     required_blocks: []const u32 = &.{},
     /// For open-loop fixed-trace cells (`FI_*`, `BI_*`, `FC_open_loop`, `FBG_*`), per-step fixed trace.
@@ -1078,7 +1088,16 @@ pub const G1CellConfig = struct {
             .prefill_group_q = self.frontier_group_q,
             .p5_router_mode = self.live_p5_router_mode,
             .p5_pin_sink_blocks = self.pin_sink_blocks,
-            .p5_cache_policy = .stratified_coverage,
+            .p5_cache_policy = self.live_cache_policy,
+            .p6_router_subblock_count = self.p6_router_subblock_count,
+            .p6_router_shortlist_alpha = self.p6_router_shortlist_alpha,
+            .p6_router_submodular_tau = self.p6_router_submodular_tau,
+            .p6_router_adaptive_cov_thresh = self.p6_router_adaptive_cov_thresh,
+            .p6_router_k_min = self.p6_router_k_min,
+            .p6_router_evicted_slack_bias = self.p6_router_evicted_slack_bias,
+            .p6_causal_turn_trigger_tokens = self.p6_causal_turn_trigger_tokens,
+            .p6_router_sticky_gamma = self.p6_router_sticky_gamma,
+            .p6_router_sticky_beta = self.p6_router_sticky_beta,
             .capture_exact_kv_diagnostic = self.capture_exact_kv,
             .phase5_oracle_mode = .none,
             .phase6_oracle_intervention = .none,

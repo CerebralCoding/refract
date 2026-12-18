@@ -539,6 +539,7 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base; c.op.max_verify_tokens = 2; try expectFail(&loaded, &c); }
     { var c = base; c.op.measurement_mode = "latch_isolated"; try expectFail(&loaded, &c); }
     { var c = base; c.op.p5_cache_policy = "lru"; try expectFail(&loaded, &c); }
+    { var c = base; c.op.p5_cache_policy = "causal_salience_hybrid"; try expectFail(&loaded, &c); }
     { var c = base; c.op.p5_group_q = 32; try expectFail(&loaded, &c); }
     { var c = base; c.op.p5_max_bg_nodes = 16; try expectFail(&loaded, &c); }
     { var c = base; c.op.p5_max_visits = 8; try expectFail(&loaded, &c); }
@@ -551,6 +552,9 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base; c.op.recall_k = 16; try expectFail(&loaded, &c); }
     { var c = base; c.op.recall_kv_cache_cap_mib = 512; try expectFail(&loaded, &c); }
     { var c = base; c.op.recall_repr_mode = "stateless_halo"; try expectFail(&loaded, &c); }
+    { var c = base; c.op.p6_causal_turn_trigger_enabled = true; c.op.p6_causal_turn_trigger_tokens_csv = "151644,151645"; try expectFail(&loaded, &c); }
+    { var c = base; c.op.p6_router_sticky_beta_milli = 250; try expectFail(&loaded, &c); }
+    { var c = base; c.op.p6_router_sticky_gamma_milli = 900; try expectFail(&loaded, &c); }
     { var c = base; c.op.recgen_cadence = 8; try expectFail(&loaded, &c); }
     { var c = base; c.op.release_lower_enc_weights = false; try expectFail(&loaded, &c); }
     { var c = base; c.op.retain_encoder_for_multiturn = true; try expectFail(&loaded, &c); }
@@ -559,6 +563,7 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base; c.op.router_inv_temp_milli = 2000; try expectFail(&loaded, &c); }
     { var c = base; c.op.router_min_layer_frac_milli = 250; try expectFail(&loaded, &c); }
     { var c = base; c.op.router_mode = "lightning_indexer"; try expectFail(&loaded, &c); }
+    { var c = base; c.op.router_mode = "p6_g2b_ckv_i8"; try expectFail(&loaded, &c); }
     { var c = base; c.op.router_refresh_interval = 4; try expectFail(&loaded, &c); }
     { var c = base; c.op.router_sketch_config = "dim=32"; try expectFail(&loaded, &c); }
     { var c = base; c.op.router_sketch_version = "p6_sketch_v1"; try expectFail(&loaded, &c); }
@@ -567,6 +572,47 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base; c.op.swa_window = 256; try expectFail(&loaded, &c); }
     { var c = base; c.op.use_fused_hint8_decode = false; try expectFail(&loaded, &c); }
     { var c = base; c.op.weight_quantization = "hint8"; try expectFail(&loaded, &c); }
+
+    // Positive + negative round-trip for Phase VI G2-B router + G3 causal_salience_hybrid + turn-trigger + sticky operating point.
+    var p6_spec = spec;
+    p6_spec.op.router_mode = "p6_g2b_ckv_i8";
+    p6_spec.op.p5_cache_policy = "causal_salience_hybrid";
+    p6_spec.op.p6_causal_turn_trigger_enabled = true;
+    p6_spec.op.p6_causal_turn_trigger_tokens_csv = "151644,151645,151667,151668";
+    p6_spec.op.p6_router_sticky_gamma_milli = 850;
+    p6_spec.op.p6_router_sticky_beta_milli = 250;
+    const enc_p6 = try p6l.encodePromotionLockV3FileBytes(allocator, &p6_spec);
+    defer allocator.free(enc_p6.bytes);
+    var loaded_p6 = try p6l.parseAndVerifyPhase6LockBytes(allocator, enc_p6.bytes);
+    defer loaded_p6.deinit();
+    const base_p6 = makeMatchingCtxV3(&loaded_p6.spec, loaded_p6.spec.required_suites[0]);
+    _ = try p6l.verifyPhase6ConfirmationRuntime(&loaded_p6, &base_p6);
+    { var c = base_p6; c.op.router_mode = "mean_key_q"; try expectFail(&loaded_p6, &c); }
+    { var c = base_p6; c.op.p5_cache_policy = "stratified_coverage"; try expectFail(&loaded_p6, &c); }
+    { var c = base_p6; c.op.p6_causal_turn_trigger_enabled = false; c.op.p6_causal_turn_trigger_tokens_csv = "none"; try expectFail(&loaded_p6, &c); }
+    { var c = base_p6; c.op.p6_causal_turn_trigger_tokens_csv = "151644,151645"; try expectFail(&loaded_p6, &c); }
+    { var c = base_p6; c.op.p6_router_sticky_gamma_milli = 800; try expectFail(&loaded_p6, &c); }
+    { var c = base_p6; c.op.p6_router_sticky_beta_milli = 0; try expectFail(&loaded_p6, &c); }
+
+    // Negative invariant validation for sticky ranges & turn-trigger token CSV formatting.
+    { var bad = p6_spec; bad.op.p6_router_sticky_gamma_milli = -1; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_router_sticky_gamma_milli = 1001; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_router_sticky_beta_milli = -1; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_causal_turn_trigger_tokens_csv = "none"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_causal_turn_trigger_tokens_csv = "151645,151644"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_causal_turn_trigger_tokens_csv = "151644,151644"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_causal_turn_trigger_tokens_csv = "0151644"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = spec; bad.op.p6_causal_turn_trigger_enabled = false; bad.op.p6_causal_turn_trigger_tokens_csv = "151644"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+
+    // Canonical token-ID CSV formatter & zero-alloc matcher.
+    const raw_ids = [_]u32{ 151668, 151644, 151645, 151667, 151644 };
+    const canon_csv = try p6l.formatCanonicalTokenIdsCsv(allocator, &raw_ids);
+    defer allocator.free(canon_csv);
+    try testing.expectEqualStrings("151644,151645,151667,151668", canon_csv);
+    try testing.expect(p6l.tokenIdsMatchCanonicalCsv(&raw_ids, canon_csv));
+    try testing.expect(!p6l.tokenIdsMatchCanonicalCsv(&[_]u32{ 151644, 151645 }, canon_csv));
+    try testing.expect(p6l.tokenIdsMatchCanonicalCsv(&.{}, "none"));
+    try testing.expect(!p6l.tokenIdsMatchCanonicalCsv(&.{}, canon_csv));
 }
 
 test "P6-LOCK-V3: unknown extra keys, duplicate keys, canonical hash tamper & v1/v2 downgrade rejection" {

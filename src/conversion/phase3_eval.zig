@@ -1046,6 +1046,15 @@ pub const PhotonEvalConfig = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    p6_router_subblock_count: u32 = 1,
+    p6_router_shortlist_alpha: u32 = 4,
+    p6_router_submodular_tau: f32 = 0.75,
+    p6_router_adaptive_cov_thresh: f32 = 0.0,
+    p6_router_k_min: u32 = 16,
+    p6_router_evicted_slack_bias: f32 = 0.0,
+    p6_causal_turn_trigger_tokens: []const u32 = &.{},
+    p6_router_sticky_gamma: f32 = 0.85,
+    p6_router_sticky_beta: f32 = 0.0,
     release_lower_enc_weights: bool = false,
     weights_mut: ?*metal.MetalPhotonWeights = null,
     /// Optional per-window Schema v3 role-mask byte slices (`ChatTokenRole` enum values).
@@ -1120,6 +1129,15 @@ pub fn evalMultiWindowPhoton(
         .p5_adaptive_mass_thresh = eval_cfg.p5_adaptive_mass_thresh,
         .p5_query_pool_len = eval_cfg.p5_query_pool_len,
         .p5_max_bg_nodes = eval_cfg.p5_max_bg_nodes,
+        .p6_router_subblock_count = eval_cfg.p6_router_subblock_count,
+        .p6_router_shortlist_alpha = eval_cfg.p6_router_shortlist_alpha,
+        .p6_router_submodular_tau = eval_cfg.p6_router_submodular_tau,
+        .p6_router_adaptive_cov_thresh = eval_cfg.p6_router_adaptive_cov_thresh,
+        .p6_router_k_min = eval_cfg.p6_router_k_min,
+        .p6_router_evicted_slack_bias = eval_cfg.p6_router_evicted_slack_bias,
+        .p6_causal_turn_trigger_tokens = eval_cfg.p6_causal_turn_trigger_tokens,
+        .p6_router_sticky_gamma = eval_cfg.p6_router_sticky_gamma,
+        .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
     });
     var sess_deinited = false;
     defer if (!sess_deinited) sess.deinit();
@@ -1771,6 +1789,15 @@ pub fn runNeedleSuitePhoton(
         .p5_adaptive_mass_thresh = eval_cfg.p5_adaptive_mass_thresh,
         .p5_query_pool_len = eval_cfg.p5_query_pool_len,
         .p5_max_bg_nodes = eval_cfg.p5_max_bg_nodes,
+        .p6_router_subblock_count = eval_cfg.p6_router_subblock_count,
+        .p6_router_shortlist_alpha = eval_cfg.p6_router_shortlist_alpha,
+        .p6_router_submodular_tau = eval_cfg.p6_router_submodular_tau,
+        .p6_router_adaptive_cov_thresh = eval_cfg.p6_router_adaptive_cov_thresh,
+        .p6_router_k_min = eval_cfg.p6_router_k_min,
+        .p6_router_evicted_slack_bias = eval_cfg.p6_router_evicted_slack_bias,
+        .p6_causal_turn_trigger_tokens = eval_cfg.p6_causal_turn_trigger_tokens,
+        .p6_router_sticky_gamma = eval_cfg.p6_router_sticky_gamma,
+        .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
     });
     defer sess.deinit();
 
@@ -2212,6 +2239,15 @@ pub fn runCapabilitySuitePhoton(
         .p5_adaptive_mass_thresh = eval_cfg.p5_adaptive_mass_thresh,
         .p5_query_pool_len = eval_cfg.p5_query_pool_len,
         .p5_max_bg_nodes = eval_cfg.p5_max_bg_nodes,
+        .p6_router_subblock_count = eval_cfg.p6_router_subblock_count,
+        .p6_router_shortlist_alpha = eval_cfg.p6_router_shortlist_alpha,
+        .p6_router_submodular_tau = eval_cfg.p6_router_submodular_tau,
+        .p6_router_adaptive_cov_thresh = eval_cfg.p6_router_adaptive_cov_thresh,
+        .p6_router_k_min = eval_cfg.p6_router_k_min,
+        .p6_router_evicted_slack_bias = eval_cfg.p6_router_evicted_slack_bias,
+        .p6_causal_turn_trigger_tokens = eval_cfg.p6_causal_turn_trigger_tokens,
+        .p6_router_sticky_gamma = eval_cfg.p6_router_sticky_gamma,
+        .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
     });
     defer sess.deinit();
 

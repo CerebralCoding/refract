@@ -13,6 +13,8 @@ pub const photon_weights = @import("photon_weights.zig");
 pub const photon_runtime = @import("photon_runtime.zig");
 pub const photon_router_p5 = @import("photon_router_p5.zig");
 pub const photon_cache_policy_p5 = @import("photon_cache_policy_p5.zig");
+pub const photon_router_p6 = @import("photon_router_p6.zig");
+pub const photon_cache_p6 = @import("photon_cache_p6.zig");
 pub const memory_telemetry = @import("memory_telemetry.zig");
 
 pub const Device = device.Device;

@@ -519,6 +519,20 @@ pub fn capturePhotonBreakdown(
         // Sketches, directories, background summaries & routing metadata GPU buffers
         if (s.bg_summary_kv) |*bkv| deduper.addOptionalBuffer(&bkv.buf, &bd.sketches_directory);
         if (s.bg_k_minmax) |*mm| deduper.addOptionalBuffer(&mm.buf, &bd.sketches_directory);
+        if (s.p6_extrema_i8) |*ext| deduper.addOptionalBuffer(&ext.buf, &bd.sketches_directory);
+        if (s.p6_router_scratch) |*p6s| {
+            deduper.addBuffer(&p6s.block_to_ckv_slot, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.shortlist_blocks, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.shortlist_slots, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.shortlist_count, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.stage2_scores, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.selected_blocks, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.selected_slots, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.router_meta, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.selected_bitset, &bd.sketches_directory);
+            deduper.addBuffer(&p6s.dummy_mask_or_w, &bd.sketches_directory);
+        }
+        deduper.addOptionalBuffer(&s.p6_sticky_scores, &bd.sketches_directory);
         deduper.addOptionalBuffer(&s.indexer_k_buf, &bd.sketches_directory);
         deduper.addOptionalBuffer(&s.bg_log_w_buf, &bd.sketches_directory);
         deduper.addOptionalBuffer(&s.bg_frontier_ids, &bd.sketches_directory);
@@ -569,6 +583,9 @@ pub fn capturePhotonBreakdown(
             }
         }
         if (s.p5_cache_dir) |*d| {
+            bd.host_allocator.sketches_directory_bytes += d.directoryBytes();
+        }
+        if (s.p6_cache_dir) |*d| {
             bd.host_allocator.sketches_directory_bytes += d.directoryBytes();
         }
         bd.host_allocator.sketches_directory_bytes +=

@@ -1,9 +1,11 @@
 const std = @import("std");
 const model = @import("../model/mod.zig");
 const metal = @import("../metal/mod.zig");
+const qwen38 = @import("../qwen38/mod.zig");
 const phase4_corpus = @import("phase4_corpus.zig");
 const phase5_corpus = @import("phase5_corpus.zig");
 const phase6_corpus = @import("phase6_corpus.zig");
+const phase6_stats = @import("phase6_stats.zig");
 
 const MetalSession = metal.MetalSession;
 
@@ -1154,6 +1156,8 @@ pub const SuiteEvalSummary = struct {
     prefill_val_rec_mean: f64,
     decode_union_rec_blk_mean: f64,
     decode_union_all_req_rate: f64,
+    decode_union_key_rec_mean: f64,
+    decode_union_val_rec_mean: f64,
     decode_min_step_rec_mean: f64,
     straddle_correct: usize,
     straddle_total: usize,
@@ -1180,6 +1184,8 @@ pub fn summarizeNeedleOutcomes(
         .prefill_val_rec_mean = 0,
         .decode_union_rec_blk_mean = 0,
         .decode_union_all_req_rate = 0,
+        .decode_union_key_rec_mean = 0,
+        .decode_union_val_rec_mean = 0,
         .decode_min_step_rec_mean = 0,
         .straddle_correct = 0,
         .straddle_total = 0,
@@ -1199,6 +1205,8 @@ pub fn summarizeNeedleOutcomes(
     var pf_val: f64 = 0;
     var du_rec: f64 = 0;
     var du_all: usize = 0;
+    var du_key: f64 = 0;
+    var du_val: f64 = 0;
     var dm_rec: f64 = 0;
 
     for (trials, 0..) |tr, i| {
@@ -1225,6 +1233,8 @@ pub fn summarizeNeedleOutcomes(
         pf_val += oc.prefill_recall.val_rec_blk;
         du_rec += oc.decode_union_recall.rec_blk;
         if (oc.decode_union_recall.all_req) du_all += 1;
+        du_key += oc.decode_union_recall.key_rec_blk;
+        du_val += oc.decode_union_recall.val_rec_blk;
         dm_rec += oc.decode_min_step_rec_blk;
 
         if (native_correct_opt) |nat| {
@@ -1247,8 +1257,257 @@ pub fn summarizeNeedleOutcomes(
     sum.prefill_val_rec_mean = pf_val / nf;
     sum.decode_union_rec_blk_mean = du_rec / nf;
     sum.decode_union_all_req_rate = @as(f64, @floatFromInt(du_all)) / nf;
+    sum.decode_union_key_rec_mean = du_key / nf;
+    sum.decode_union_val_rec_mean = du_val / nf;
     sum.decode_min_step_rec_mean = dm_rec / nf;
     return sum;
+}
+
+pub const NativeNeedleOutcome = struct {
+    trial_id: usize,
+    correct: bool,
+    prefill_ms: f64,
+    decode_ms: f64,
+    emitted_tokens: usize,
+};
+
+pub fn summarizeNativeOutcomes(
+    trials: []const HardNeedleTrial,
+    outcomes: []const NativeNeedleOutcome,
+) SuiteEvalSummary {
+    var sum: SuiteEvalSummary = .{
+        .num_trials = trials.len,
+        .candidate_correct = 0,
+        .prefill_rec_blk_mean = 1.0,
+        .prefill_all_req_rate = 1.0,
+        .prefill_key_rec_mean = 1.0,
+        .prefill_val_rec_mean = 1.0,
+        .decode_union_rec_blk_mean = 1.0,
+        .decode_union_all_req_rate = 1.0,
+        .decode_union_key_rec_mean = 1.0,
+        .decode_union_val_rec_mean = 1.0,
+        .decode_min_step_rec_mean = 1.0,
+        .straddle_correct = 0,
+        .straddle_total = 0,
+        .non_straddle_correct = 0,
+        .non_straddle_total = 0,
+        .per_category_correct = @splat(0),
+        .per_category_total = @splat(0),
+        .per_stratum_correct = @splat(0),
+        .per_stratum_total = @splat(0),
+        .paired = .{},
+    };
+    if (trials.len == 0) return sum;
+    for (trials, 0..) |tr, i| {
+        const ok = outcomes[i].correct;
+        const ci = tr.category.idx();
+        const si = tr.primary_stratum.idx();
+        sum.per_category_total[ci] += 1;
+        sum.per_stratum_total[si] += 1;
+        if (tr.any_value_straddles) {
+            sum.straddle_total += 1;
+            if (ok) sum.straddle_correct += 1;
+        } else {
+            sum.non_straddle_total += 1;
+            if (ok) sum.non_straddle_correct += 1;
+        }
+        if (ok) {
+            sum.candidate_correct += 1;
+            sum.per_category_correct[ci] += 1;
+            sum.per_stratum_correct[si] += 1;
+        }
+    }
+    return sum;
+}
+
+/// Evaluates paired Native Qwen3.8 session over the exact same `HardNeedleSuite` trials.
+pub fn evalNativeHardNeedles(
+    allocator: std.mem.Allocator,
+    nsess: *qwen38.Qwen38MetalSession,
+    bpe: *const model.BpeTokenizer,
+    trials: []const HardNeedleTrial,
+    max_new_tokens: usize,
+) ![]NativeNeedleOutcome {
+    const eos_opt = bpe.eosId();
+    const im_end_opt = findAddedTokenId(bpe, "<|im_end|>");
+
+    const outcomes = try allocator.alloc(NativeNeedleOutcome, trials.len);
+    errdefer allocator.free(outcomes);
+    const gen_toks = try allocator.alloc(u32, max_new_tokens);
+    defer allocator.free(gen_toks);
+
+    for (trials, 0..) |*tr, i| {
+        const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+
+        nsess.reset();
+        const t_p0 = nowNs();
+        var lg = try nsess.prefill(tr.prompt_tokens);
+        const pref_ms = elapsedMs(t_p0);
+
+        const t_d0 = nowNs();
+        var n_gen: usize = 0;
+        for (0..max_new_tokens) |s| {
+            const tok = try greedyArgmaxChecked(lg);
+            if ((eos_opt != null and tok == eos_opt.?) or (im_end_opt != null and tok == im_end_opt.?)) break;
+            gen_toks[s] = tok;
+            n_gen = s + 1;
+            if (s + 1 < max_new_tokens) {
+                lg = try nsess.decodeStep(tok);
+            }
+        }
+        const dec_ms = elapsedMs(t_d0);
+
+        const decoded = try bpe.decode(allocator, gen_toks[0..n_gen]);
+        defer allocator.free(decoded);
+        const ok = scoreNeedleAnswer(tr.expected_answer, decoded);
+
+        outcomes[i] = .{
+            .trial_id = tr.trial_id,
+            .correct = ok,
+            .prefill_ms = pref_ms,
+            .decode_ms = dec_ms,
+            .emitted_tokens = n_gen,
+        };
+    }
+
+    return outcomes;
+}
+
+pub const NeedleLedgerRecordMeta = struct {
+    partition: []const u8,
+    suite_sha256: []const u8,
+    prompt_len: usize,
+    cell: []const u8,
+    is_native: bool,
+    router_mode: []const u8,
+    cache_policy: []const u8,
+    kv_precision: []const u8,
+    swa_window: u32,
+    recall_k: u32,
+    group_q: u32,
+    subblock_count: u32,
+    shortlist_alpha: u32,
+    turn_trigger_enabled: bool = false,
+    sticky_gamma: f32 = 0.85,
+    sticky_beta: f32 = 0.0,
+    budget_infeasible: usize,
+    mean_prefill_ms: f64,
+    mean_decode_ms: f64,
+};
+
+/// Formats one metadata-only JSONL ledger record (hashes, metrics, counts, per-category/per-stratum,
+/// paired stats, and binary `'0'`/`'1'` pass mask — ZERO raw text, prompts, or answers).
+pub fn formatNeedleLedgerLineJson(
+    allocator: std.mem.Allocator,
+    meta: NeedleLedgerRecordMeta,
+    sum: SuiteEvalSummary,
+    pass_mask: []const bool,
+    native_pass_mask_opt: ?[]const bool,
+) ![]u8 {
+    const cp = try phase6_stats.clopperPearson95Ci(sum.candidate_correct, sum.num_trials);
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.print(
+        allocator,
+        "{{\"record_type\":\"phase6_hard_needles\",\"generator_version\":\"{s}\",\"partition\":\"{s}\",\"suite_sha256\":\"{s}\",\"prompt_len\":{d},\"num_trials\":{d},\"cell\":\"{s}\",\"is_native\":{},\"router_mode\":\"{s}\",\"cache_policy\":\"{s}\",\"kv_precision\":\"{s}\",\"swa_window\":{d},\"recall_k\":{d},\"group_q\":{d},\"subblock_count\":{d},\"shortlist_alpha\":{d},\"turn_trigger_enabled\":{},\"sticky_gamma\":{d:.4},\"sticky_beta\":{d:.4}",
+        .{
+            PHASE6_NEEDLE_GENERATOR_VERSION,
+            meta.partition,
+            meta.suite_sha256,
+            meta.prompt_len,
+            sum.num_trials,
+            meta.cell,
+            meta.is_native,
+            meta.router_mode,
+            meta.cache_policy,
+            meta.kv_precision,
+            meta.swa_window,
+            meta.recall_k,
+            meta.group_q,
+            meta.subblock_count,
+            meta.shortlist_alpha,
+            meta.turn_trigger_enabled,
+            meta.sticky_gamma,
+            meta.sticky_beta,
+        },
+    );
+    try buf.print(
+        allocator,
+        ",\"correct\":{d},\"accuracy\":{d:.6},\"cp95_lo\":{d:.6},\"cp95_hi\":{d:.6},\"prefill_rec\":{d:.6},\"prefill_all_req\":{d:.6},\"prefill_key_rec\":{d:.6},\"prefill_val_rec\":{d:.6},\"decode_union_rec\":{d:.6},\"decode_union_all_req\":{d:.6},\"decode_union_key_rec\":{d:.6},\"decode_union_val_rec\":{d:.6},\"decode_min_rec\":{d:.6},\"straddle_correct\":{d},\"straddle_total\":{d},\"non_straddle_correct\":{d},\"non_straddle_total\":{d},\"budget_infeasible\":{d},\"mean_prefill_ms\":{d:.3},\"mean_decode_ms\":{d:.3}",
+        .{
+            sum.candidate_correct,
+            cp.rate,
+            cp.ci_lo,
+            cp.ci_hi,
+            sum.prefill_rec_blk_mean,
+            sum.prefill_all_req_rate,
+            sum.prefill_key_rec_mean,
+            sum.prefill_val_rec_mean,
+            sum.decode_union_rec_blk_mean,
+            sum.decode_union_all_req_rate,
+            sum.decode_union_key_rec_mean,
+            sum.decode_union_val_rec_mean,
+            sum.decode_min_step_rec_mean,
+            sum.straddle_correct,
+            sum.straddle_total,
+            sum.non_straddle_correct,
+            sum.non_straddle_total,
+            meta.budget_infeasible,
+            meta.mean_prefill_ms,
+            meta.mean_decode_ms,
+        },
+    );
+
+    try buf.appendSlice(allocator, ",\"per_stratum\":{");
+    for (DistanceStratum.ALL, 0..) |st, si| {
+        if (si > 0) try buf.append(allocator, ',');
+        try buf.print(allocator, "\"{s}\":{{\"correct\":{d},\"total\":{d}}}", .{
+            @tagName(st),
+            sum.per_stratum_correct[si],
+            sum.per_stratum_total[si],
+        });
+    }
+    try buf.appendSlice(allocator, "},\"per_category\":{");
+    for (NeedleCategory.ALL, 0..) |cat, ci| {
+        if (ci > 0) try buf.append(allocator, ',');
+        try buf.print(allocator, "\"{s}\":{{\"correct\":{d},\"total\":{d}}}", .{
+            @tagName(cat),
+            sum.per_category_correct[ci],
+            sum.per_category_total[ci],
+        });
+    }
+    try buf.appendSlice(allocator, "},\"pass_mask\":\"");
+    for (pass_mask) |ok| try buf.append(allocator, if (ok) '1' else '0');
+    try buf.append(allocator, '"');
+
+    if (native_pass_mask_opt) |nat_mask| {
+        const mc = phase6_stats.exactMcNemarTest(sum.paired.n01, sum.paired.n10);
+        const nc = try phase6_stats.newcombePairedDiff95Ci(sum.paired.n11, sum.paired.n01, sum.paired.n10, sum.paired.n00);
+        try buf.print(
+            allocator,
+            ",\"paired\":{{\"n11\":{d},\"n10\":{d},\"n01\":{d},\"n00\":{d},\"diff_pp\":{d:.4},\"nc95_lo_pp\":{d:.4},\"nc95_hi_pp\":{d:.4},\"nc_one_sided_95_lo_pp\":{d:.4},\"mcnemar_p_two_sided\":{d:.6}}}",
+            .{
+                sum.paired.n11,
+                sum.paired.n10,
+                sum.paired.n01,
+                sum.paired.n00,
+                nc.diff_pp,
+                nc.ci95_lo_pp,
+                nc.ci95_hi_pp,
+                nc.one_sided_95_lo_pp,
+                mc.p_value_two_sided,
+            },
+        );
+        try buf.appendSlice(allocator, ",\"native_pass_mask\":\"");
+        for (nat_mask) |ok| try buf.append(allocator, if (ok) '1' else '0');
+        try buf.append(allocator, '"');
+    }
+
+    try buf.append(allocator, '}');
+    return try buf.toOwnedSlice(allocator);
 }
 
 fn greedyArgmaxChecked(logits: []const f32) NeedleError!u32 {

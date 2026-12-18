@@ -72,4 +72,6 @@ comptime {
     _ = @import("phase6_lock_test.zig");
     _ = @import("phase6_causal_stream_test.zig");
     _ = @import("phase6_recgen_test.zig");
+    _ = @import("phase6_router_test.zig");
+    _ = @import("phase6_cache_bg_test.zig");
 }

@@ -1652,6 +1652,15 @@ pub const G6RecGenCliConfig = struct {
     p5_adaptive_mass_thresh: f32 = 0.0,
     p5_query_pool_len: u32 = 8,
     p5_max_bg_nodes: u32 = 64,
+    p6_router_subblock_count: u32 = 1,
+    p6_router_shortlist_alpha: u32 = 4,
+    p6_router_submodular_tau: f32 = 0.75,
+    p6_router_adaptive_cov_thresh: f32 = 0.0,
+    p6_router_k_min: u32 = 16,
+    p6_router_evicted_slack_bias: f32 = 0.0,
+    p6_causal_turn_trigger_tokens: []const u32 = &.{},
+    p6_router_sticky_gamma: f32 = 0.85,
+    p6_router_sticky_beta: f32 = 0.0,
     include_assistant_eos: bool = false,
     measurement_mode: []const u8 = "direct_monotonic",
     build_git_sha: ?[]const u8 = null,
@@ -2098,6 +2107,15 @@ pub fn runG6RecGenCli(
         .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
         .p5_query_pool_len = cfg.p5_query_pool_len,
         .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
+        .p6_router_subblock_count = cfg.p6_router_subblock_count,
+        .p6_router_shortlist_alpha = cfg.p6_router_shortlist_alpha,
+        .p6_router_submodular_tau = cfg.p6_router_submodular_tau,
+        .p6_router_adaptive_cov_thresh = cfg.p6_router_adaptive_cov_thresh,
+        .p6_router_k_min = cfg.p6_router_k_min,
+        .p6_router_evicted_slack_bias = cfg.p6_router_evicted_slack_bias,
+        .p6_causal_turn_trigger_tokens = cfg.p6_causal_turn_trigger_tokens,
+        .p6_router_sticky_gamma = cfg.p6_router_sticky_gamma,
+        .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
     });
     defer sess_hier.deinit();
 
@@ -2133,6 +2151,15 @@ pub fn runG6RecGenCli(
         .p5_adaptive_mass_thresh = cfg.p5_adaptive_mass_thresh,
         .p5_query_pool_len = cfg.p5_query_pool_len,
         .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
+        .p6_router_subblock_count = cfg.p6_router_subblock_count,
+        .p6_router_shortlist_alpha = cfg.p6_router_shortlist_alpha,
+        .p6_router_submodular_tau = cfg.p6_router_submodular_tau,
+        .p6_router_adaptive_cov_thresh = cfg.p6_router_adaptive_cov_thresh,
+        .p6_router_k_min = cfg.p6_router_k_min,
+        .p6_router_evicted_slack_bias = cfg.p6_router_evicted_slack_bias,
+        .p6_causal_turn_trigger_tokens = cfg.p6_causal_turn_trigger_tokens,
+        .p6_router_sticky_gamma = cfg.p6_router_sticky_gamma,
+        .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
     });
     defer sess_rec.deinit();
 

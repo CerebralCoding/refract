@@ -305,11 +305,13 @@ pub const Phase5CachePolicy = enum(u8) {
     recency_ring = 0,
     stratified_coverage = 1,
     causal_salience_coverage = 2,
+    causal_salience_hybrid = 3,
 
     pub fn parse(s: []const u8) ?Phase5CachePolicy {
         if (std.mem.eql(u8, s, "recency_ring")) return .recency_ring;
         if (std.mem.eql(u8, s, "stratified_coverage")) return .stratified_coverage;
         if (std.mem.eql(u8, s, "causal_salience_coverage")) return .causal_salience_coverage;
+        if (std.mem.eql(u8, s, "causal_salience_hybrid")) return .causal_salience_hybrid;
         return null;
     }
 };
@@ -352,6 +354,10 @@ pub const SparseRouterMode = enum(u8) {
     candidate_exact_mass_oracle = 7,
     /// Diagnostic ONLY (P4-G3 Mode C): replays exact externally provided `fixed_recall_blocks` trace without altering selection IDs.
     fixed_trace = 8,
+    /// Phase VI (P6-G2 Option G2-B): lag-0 per-layer two-stage GPU-native router (certified outward-INT8
+    /// extrema Stage-1 shortlist -> exact token-level LSE over resident `compressed_kv_i8` -> head-normalized
+    /// capped-submodular `F_tau(S)` top-K -> slot-indirect INT8 recall + bitset-disjoint background SDPA).
+    p6_g2b_ckv_i8 = 9,
 
     pub fn parse(s: []const u8) ?SparseRouterMode {
         if (std.mem.eql(u8, s, "lightning_indexer")) return .lightning_indexer;
@@ -363,17 +369,21 @@ pub const SparseRouterMode = enum(u8) {
         if (std.mem.eql(u8, s, "quest_hybrid")) return .quest_hybrid;
         if (std.mem.eql(u8, s, "candidate_exact_mass_oracle")) return .candidate_exact_mass_oracle;
         if (std.mem.eql(u8, s, "fixed_trace")) return .fixed_trace;
+        if (std.mem.eql(u8, s, "p6_g2b_ckv_i8")) return .p6_g2b_ckv_i8;
         return null;
     }
 
     pub fn isQueryAware(self: SparseRouterMode) bool {
-        return self == .mean_key_q or self == .quest_minmax or self == .quest_hybrid or self == .candidate_exact_mass_oracle;
+        return self == .mean_key_q or self == .quest_minmax or self == .quest_hybrid or
+            self == .candidate_exact_mass_oracle or self == .p6_g2b_ckv_i8;
     }
 
     pub fn isDiagnosticOracle(self: SparseRouterMode) bool {
         return self == .needle_oracle or self == .candidate_exact_mass_oracle or self == .fixed_trace;
     }
 };
+
+pub const RouterMode = SparseRouterMode;
 
 /// Explicit fallback classification (PHOTON_SPEC §5.5–§5.6; always `.none` during normal decode).
 pub const FallbackReason = enum(u8) {
@@ -540,6 +550,25 @@ pub const SessionConfig = struct {
     /// replayed verbatim under `.fixed_trace` across multi-step decode (index 0 = final prefill / first target,
     /// index `s` = decode step `s`).
     fixed_step_trace: ?[]const []const u32 = null,
+    /// Phase VI (P6-G2 Option G2-B): certified outward-INT8 extrema sub-blocks per block (`1` => `B_sub=16`, `2` => `B_sub=8`).
+    p6_router_subblock_count: u32 = 1,
+    /// Phase VI (P6-G2 Option G2-B): Stage-1 shortlist multiplier `alpha` (`L = min(elig, alpha * K, 256)`).
+    p6_router_shortlist_alpha: u32 = 4,
+    /// Phase VI (P6-G2 Option G2-B): capped-submodular per-head coverage cap `tau in (0, 1]`.
+    p6_router_submodular_tau: f32 = 0.75,
+    /// Phase VI (P6-G2 Option G2-B): normalized coverage threshold in `(0, 1]` for budgeted adaptive-K (`0.0` = fixed `K`).
+    p6_router_adaptive_cov_thresh: f32 = 0.0,
+    /// Phase VI (P6-G2 Option G2-B): minimum exact recall blocks before adaptive-K early stopping may trigger.
+    p6_router_k_min: u32 = 16,
+    /// Phase VI (P6-G2 Option G2-B): non-negative slack bias subtracted from Stage-1 bound for evicted blocks (0 hidden replay).
+    p6_router_evicted_slack_bias: f32 = 0.0,
+    /// Phase VI (P6-G2 Wave 7C): opt-in strictly causal turn/chat trigger token IDs (`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`)
+    /// resolved from the tokenizer vocabulary. Empty slice disables token-triggered prefill route anchors (0 overhead).
+    p6_causal_turn_trigger_tokens: []const u32 = &.{},
+    /// Phase VI (P6-G2 Wave 7C): per-step exponential decay factor `gamma in [0, 1]` for per-layer sticky score persistence.
+    p6_router_sticky_gamma: f32 = 0.85,
+    /// Phase VI (P6-G2 Wave 7C): non-negative modular sticky bonus weight `beta >= 0` in `F_tau^sticky(S)` (`0.0` = disabled).
+    p6_router_sticky_beta: f32 = 0.0,
 
     pub fn oracleAuditState(
         self: SessionConfig,
@@ -566,7 +595,8 @@ pub const SessionConfig = struct {
         if (self.phase5_prefill_mode != .legacy_swa or
             self.phase5_oracle_mode.usesCausalHierPrefill() or
             self.p5_router_mode != .legacy or
-            self.p5_cache_policy != .recency_ring)
+            self.p5_cache_policy != .recency_ring or
+            self.sparse_router_mode == .p6_g2b_ckv_i8)
         {
             return .demote_to_bg_summary;
         }

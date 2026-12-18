@@ -382,6 +382,88 @@ pub const CausalSdpaGroupFrontierParams = extern struct {
     _pad2: u32 = 0,
 };
 
+pub const BuildKvExtremaI8Params = extern struct {
+    start_tok_pos: u32,
+    dst_block_offset: u32,
+    num_blocks: u32,
+    block_size: u32,
+    subblock_count: u32,
+    ring_cap: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+};
+
+pub const P6Stage1ScoreExtremaParams = extern struct {
+    elig_blocks: u32,
+    block_size: u32,
+    subblock_count: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32 = 0,
+};
+
+pub const P6Stage1ShortlistParams = extern struct {
+    elig_blocks: u32,
+    n_heads: u32,
+    shortlist_cap: u32,
+    pin_sink_blocks: u32,
+    has_block_mask: u32,
+    use_sticky: u32 = 0,
+    sticky_gamma: f32 = 0.0,
+    _pad2: u32 = 0,
+};
+
+pub const P6Stage2ScoreCkvI8Params = extern struct {
+    elig_blocks: u32,
+    max_shortlist_stride: u32,
+    block_size: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    evicted_slack_bias: f32,
+};
+
+pub const P6SubmodularTopKParams = extern struct {
+    elig_blocks: u32,
+    max_shortlist_stride: u32,
+    n_heads: u32,
+    k_min: u32,
+    k_max: u32,
+    pin_sink_blocks: u32,
+    use_head_weights: u32,
+    require_resident: u32,
+    write_bitset: u32,
+    use_sticky: u32 = 0,
+    inv_temp: f32,
+    submodular_tau: f32,
+    adaptive_thresh: f32,
+    sticky_gamma: f32 = 0.0,
+    sticky_beta: f32 = 0.0,
+    _pad3: u32 = 0,
+};
+
+pub const CausalSdpaSwaCkvI8BgIndirectParams = extern struct {
+    prefix_len: u32,
+    elig_blocks: u32,
+    bg_count: u32,
+    bg_use_l0_bitset: u32,
+    block_size: u32,
+    swa_window: u32,
+    start_tok_pos: u32,
+    ring_cap: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    _pad0: u32 = 0,
+    scale: f32,
+    bg_l0_log_w: f32,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
 pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 
@@ -416,6 +498,12 @@ comptime {
     std.debug.assert(@sizeOf(SoftmaxAccumBlocksParams) == 32);
     std.debug.assert(@sizeOf(CausalSdpaDensePrefixParams) == 40);
     std.debug.assert(@sizeOf(CausalSdpaGroupFrontierParams) == 64);
+    std.debug.assert(@sizeOf(BuildKvExtremaI8Params) == 32);
+    std.debug.assert(@sizeOf(P6Stage1ScoreExtremaParams) == 32);
+    std.debug.assert(@sizeOf(P6Stage1ShortlistParams) == 32);
+    std.debug.assert(@sizeOf(P6Stage2ScoreCkvI8Params) == 32);
+    std.debug.assert(@sizeOf(P6SubmodularTopKParams) == 64);
+    std.debug.assert(@sizeOf(CausalSdpaSwaCkvI8BgIndirectParams) == 64);
 }
 
 // ---------------------------------------------------------------------------
@@ -569,6 +657,12 @@ pub const PhotonKernelLib = struct {
     dequantize_kv_blocks_i8_to_f32: Pipeline,
     causal_sdpa_dense_prefix_tiled_f32: Pipeline,
     causal_sdpa_group_frontier_f32: Pipeline,
+    build_kv_extrema_i8_f32: Pipeline,
+    p6_stage1_score_extrema_i8_f32: Pipeline,
+    p6_stage1_select_shortlist_f32: Pipeline,
+    p6_stage2_score_shortlist_ckv_i8_f32: Pipeline,
+    p6_select_submodular_topk_f32: Pipeline,
+    causal_sdpa_swa_ckv_i8_bg_indirect_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -747,6 +841,24 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_group_frontier_f32 = try library.createPipeline("causal_sdpa_group_frontier_f32");
         errdefer causal_sdpa_group_frontier_f32.deinit();
 
+        var build_kv_extrema_i8_f32 = try library.createPipeline("build_kv_extrema_i8_f32");
+        errdefer build_kv_extrema_i8_f32.deinit();
+
+        var p6_stage1_score_extrema_i8_f32 = try library.createPipeline("p6_stage1_score_extrema_i8_f32");
+        errdefer p6_stage1_score_extrema_i8_f32.deinit();
+
+        var p6_stage1_select_shortlist_f32 = try library.createPipeline("p6_stage1_select_shortlist_f32");
+        errdefer p6_stage1_select_shortlist_f32.deinit();
+
+        var p6_stage2_score_shortlist_ckv_i8_f32 = try library.createPipeline("p6_stage2_score_shortlist_ckv_i8_f32");
+        errdefer p6_stage2_score_shortlist_ckv_i8_f32.deinit();
+
+        var p6_select_submodular_topk_f32 = try library.createPipeline("p6_select_submodular_topk_f32");
+        errdefer p6_select_submodular_topk_f32.deinit();
+
+        var causal_sdpa_swa_ckv_i8_bg_indirect_f32 = try library.createPipeline("causal_sdpa_swa_ckv_i8_bg_indirect_f32");
+        errdefer causal_sdpa_swa_ckv_i8_bg_indirect_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -807,10 +919,22 @@ pub const PhotonKernelLib = struct {
             .dequantize_kv_blocks_i8_to_f32 = dequantize_kv_blocks_i8_to_f32,
             .causal_sdpa_dense_prefix_tiled_f32 = causal_sdpa_dense_prefix_tiled_f32,
             .causal_sdpa_group_frontier_f32 = causal_sdpa_group_frontier_f32,
+            .build_kv_extrema_i8_f32 = build_kv_extrema_i8_f32,
+            .p6_stage1_score_extrema_i8_f32 = p6_stage1_score_extrema_i8_f32,
+            .p6_stage1_select_shortlist_f32 = p6_stage1_select_shortlist_f32,
+            .p6_stage2_score_shortlist_ckv_i8_f32 = p6_stage2_score_shortlist_ckv_i8_f32,
+            .p6_select_submodular_topk_f32 = p6_select_submodular_topk_f32,
+            .causal_sdpa_swa_ckv_i8_bg_indirect_f32 = causal_sdpa_swa_ckv_i8_bg_indirect_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.causal_sdpa_swa_ckv_i8_bg_indirect_f32.deinit();
+        self.p6_select_submodular_topk_f32.deinit();
+        self.p6_stage2_score_shortlist_ckv_i8_f32.deinit();
+        self.p6_stage1_select_shortlist_f32.deinit();
+        self.p6_stage1_score_extrema_i8_f32.deinit();
+        self.build_kv_extrema_i8_f32.deinit();
         self.causal_sdpa_group_frontier_f32.deinit();
         self.causal_sdpa_dense_prefix_tiled_f32.deinit();
         self.dequantize_kv_blocks_i8_to_f32.deinit();
@@ -4138,6 +4262,460 @@ pub const PhotonKernelLib = struct {
                 out.binding(11),
             },
             &.{BytesBinding.fromValue(CausalSdpaGroupFrontierParams, &params, 12)},
+        );
+    }
+
+    /// Phase VI (P6-G2): Builds certified outward-rounded INT8 block or sub-block key extrema.
+    pub fn encodeBuildKvExtremaI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_src: BufferSlice,
+        k_min_i8: BufferSlice,
+        k_max_i8: BufferSlice,
+        extrema_scales: BufferSlice,
+        start_tok_pos: usize,
+        dst_block_offset: usize,
+        num_blocks: usize,
+        block_size: usize,
+        subblock_count: usize,
+        ring_cap: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (num_blocks == 0) return;
+        if (n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or block_size == 0 or
+            (subblock_count != 1 and subblock_count != 2) or (block_size % subblock_count) != 0)
+        {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = BuildKvExtremaI8Params{
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .dst_block_offset = try checkedU32(dst_block_offset),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_size = try checkedU32(block_size),
+            .subblock_count = try checkedU32(subblock_count),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+        };
+        try enc.dispatchThreadgroups(
+            &self.build_kv_extrema_i8_f32,
+            .{ @intCast(n_kv_heads), @intCast(num_blocks * subblock_count), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                k_src.binding(0),
+                k_min_i8.binding(1),
+                k_max_i8.binding(2),
+                extrema_scales.binding(3),
+            },
+            &.{BytesBinding.fromValue(BuildKvExtremaI8Params, &params, 4)},
+        );
+    }
+
+    /// Phase VI (P6-G2): Stage-1 per-head certified INT8 extrema log-mass upper bound scoring.
+    pub fn encodeP6Stage1ScoreExtremaI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_min_i8: BufferSlice,
+        k_max_i8: BufferSlice,
+        extrema_scales: BufferSlice,
+        out_stage1_scores: BufferSlice,
+        elig_blocks: usize,
+        block_size: usize,
+        subblock_count: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (elig_blocks == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or
+            (n_heads % n_kv_heads) != 0 or block_size == 0 or
+            (subblock_count != 1 and subblock_count != 2) or (block_size % subblock_count) != 0)
+        {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = P6Stage1ScoreExtremaParams{
+            .elig_blocks = try checkedU32(elig_blocks),
+            .block_size = try checkedU32(block_size),
+            .subblock_count = try checkedU32(subblock_count),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.p6_stage1_score_extrema_i8_f32,
+            .{ @intCast(elig_blocks), @intCast(n_heads), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                q.binding(0),
+                k_min_i8.binding(1),
+                k_max_i8.binding(2),
+                extrema_scales.binding(3),
+                out_stage1_scores.binding(4),
+            },
+            &.{BytesBinding.fromValue(P6Stage1ScoreExtremaParams, &params, 5)},
+        );
+    }
+
+    /// Phase VI (P6-G2): Stage-1 head-normalized shortlist selection (top-L, sink pinning, optional block mask).
+    pub fn encodeP6Stage1SelectShortlist(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage1_head_scores: BufferSlice,
+        block_to_ckv_slot: BufferSlice,
+        block_mask: BufferSlice,
+        scratch_prio: BufferSlice,
+        out_shortlist_blocks: BufferSlice,
+        out_shortlist_slots: BufferSlice,
+        out_shortlist_count: BufferSlice,
+        elig_blocks: usize,
+        n_heads: usize,
+        shortlist_cap: usize,
+        pin_sink_blocks: usize,
+        has_block_mask: bool,
+    ) MetalError!void {
+        return self.encodeP6Stage1SelectShortlistSticky(
+            enc,
+            stage1_head_scores,
+            block_to_ckv_slot,
+            block_mask,
+            scratch_prio,
+            out_shortlist_blocks,
+            out_shortlist_slots,
+            out_shortlist_count,
+            block_mask,
+            elig_blocks,
+            n_heads,
+            shortlist_cap,
+            pin_sink_blocks,
+            has_block_mask,
+            false,
+            0.0,
+        );
+    }
+
+    /// Phase VI (P6-G2 Wave 7C): Stage-1 head-normalized shortlist selection with optional sticky score boost.
+    pub fn encodeP6Stage1SelectShortlistSticky(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage1_head_scores: BufferSlice,
+        block_to_ckv_slot: BufferSlice,
+        block_mask: BufferSlice,
+        scratch_prio: BufferSlice,
+        out_shortlist_blocks: BufferSlice,
+        out_shortlist_slots: BufferSlice,
+        out_shortlist_count: BufferSlice,
+        sticky_scores: BufferSlice,
+        elig_blocks: usize,
+        n_heads: usize,
+        shortlist_cap: usize,
+        pin_sink_blocks: usize,
+        has_block_mask: bool,
+        use_sticky: bool,
+        sticky_gamma: f32,
+    ) MetalError!void {
+        if (n_heads == 0 or n_heads > 64 or shortlist_cap > 256) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (self.p6_stage1_select_shortlist_f32.max_total_threads_per_threadgroup < 256) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = P6Stage1ShortlistParams{
+            .elig_blocks = try checkedU32(elig_blocks),
+            .n_heads = try checkedU32(n_heads),
+            .shortlist_cap = try checkedU32(shortlist_cap),
+            .pin_sink_blocks = try checkedU32(pin_sink_blocks),
+            .has_block_mask = if (has_block_mask) 1 else 0,
+            .use_sticky = if (use_sticky) 1 else 0,
+            .sticky_gamma = sticky_gamma,
+        };
+        try enc.dispatchThreadgroups(
+            &self.p6_stage1_select_shortlist_f32,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{
+                stage1_head_scores.binding(0),
+                block_to_ckv_slot.binding(1),
+                block_mask.binding(2),
+                scratch_prio.binding(3),
+                out_shortlist_blocks.binding(4),
+                out_shortlist_slots.binding(5),
+                out_shortlist_count.binding(6),
+                sticky_scores.binding(7),
+            },
+            &.{BytesBinding.fromValue(P6Stage1ShortlistParams, &params, 8)},
+        );
+    }
+
+    /// Phase VI (P6-G2): Stage-2 exact token-level post-RoPE logsumexp directly over resident `compressed_kv_i8`.
+    pub fn encodeP6Stage2ScoreShortlistCkvI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_i8: BufferSlice,
+        k_scales: BufferSlice,
+        stage1_head_scores: BufferSlice,
+        shortlist_blocks: BufferSlice,
+        shortlist_slots: BufferSlice,
+        shortlist_count_buf: BufferSlice,
+        out_stage2_head_scores: BufferSlice,
+        elig_blocks: usize,
+        max_shortlist_stride: usize,
+        block_size: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        evicted_slack_bias: f32,
+    ) MetalError!void {
+        if (max_shortlist_stride == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or
+            (n_heads % n_kv_heads) != 0 or block_size == 0)
+        {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = P6Stage2ScoreCkvI8Params{
+            .elig_blocks = try checkedU32(elig_blocks),
+            .max_shortlist_stride = try checkedU32(max_shortlist_stride),
+            .block_size = try checkedU32(block_size),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .evicted_slack_bias = evicted_slack_bias,
+        };
+        try enc.dispatchThreadgroups(
+            &self.p6_stage2_score_shortlist_ckv_i8_f32,
+            .{ @intCast(max_shortlist_stride), @intCast(n_heads), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                q.binding(0),
+                k_i8.binding(1),
+                k_scales.binding(2),
+                stage1_head_scores.binding(3),
+                shortlist_blocks.binding(4),
+                shortlist_slots.binding(5),
+                shortlist_count_buf.binding(6),
+                out_stage2_head_scores.binding(7),
+            },
+            &.{BytesBinding.fromValue(P6Stage2ScoreCkvI8Params, &params, 8)},
+        );
+    }
+
+    /// Phase VI (P6-G2): Head-normalized capped-submodular top-K selection with sink pinning,
+    /// optional budgeted adaptive-K, ascending sort, and selected-block bitset emission.
+    pub fn encodeP6SelectSubmodularTopK(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage2_head_scores: BufferSlice,
+        shortlist_blocks: BufferSlice,
+        shortlist_slots: BufferSlice,
+        shortlist_count_buf: BufferSlice,
+        head_weights: BufferSlice,
+        out_selected_blocks: BufferSlice,
+        out_selected_slots: BufferSlice,
+        out_router_meta: BufferSlice,
+        out_selected_bitset: BufferSlice,
+        elig_blocks: usize,
+        max_shortlist_stride: usize,
+        n_heads: usize,
+        k_min: usize,
+        k_max: usize,
+        pin_sink_blocks: usize,
+        use_head_weights: bool,
+        require_resident: bool,
+        write_bitset: bool,
+        inv_temp: f32,
+        submodular_tau: f32,
+        adaptive_thresh: f32,
+    ) MetalError!void {
+        return self.encodeP6SelectSubmodularTopKSticky(
+            enc,
+            stage2_head_scores,
+            shortlist_blocks,
+            shortlist_slots,
+            shortlist_count_buf,
+            head_weights,
+            out_selected_blocks,
+            out_selected_slots,
+            out_router_meta,
+            out_selected_bitset,
+            head_weights,
+            elig_blocks,
+            max_shortlist_stride,
+            n_heads,
+            k_min,
+            k_max,
+            pin_sink_blocks,
+            use_head_weights,
+            require_resident,
+            write_bitset,
+            false,
+            inv_temp,
+            submodular_tau,
+            adaptive_thresh,
+            0.0,
+            0.0,
+        );
+    }
+
+    /// Phase VI (P6-G2 Wave 7C): Head-normalized capped-submodular top-K selection with optional
+    /// strictly causal sticky score persistence (`F_tau^sticky(S)` + post-loop decay/max update).
+    pub fn encodeP6SelectSubmodularTopKSticky(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage2_head_scores: BufferSlice,
+        shortlist_blocks: BufferSlice,
+        shortlist_slots: BufferSlice,
+        shortlist_count_buf: BufferSlice,
+        head_weights: BufferSlice,
+        out_selected_blocks: BufferSlice,
+        out_selected_slots: BufferSlice,
+        out_router_meta: BufferSlice,
+        out_selected_bitset: BufferSlice,
+        sticky_scores: BufferSlice,
+        elig_blocks: usize,
+        max_shortlist_stride: usize,
+        n_heads: usize,
+        k_min: usize,
+        k_max: usize,
+        pin_sink_blocks: usize,
+        use_head_weights: bool,
+        require_resident: bool,
+        write_bitset: bool,
+        use_sticky: bool,
+        inv_temp: f32,
+        submodular_tau: f32,
+        adaptive_thresh: f32,
+        sticky_gamma: f32,
+        sticky_beta: f32,
+    ) MetalError!void {
+        if (n_heads == 0 or n_heads > 64 or max_shortlist_stride > 256 or k_min > k_max) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (self.p6_select_submodular_topk_f32.max_total_threads_per_threadgroup < 256) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = P6SubmodularTopKParams{
+            .elig_blocks = try checkedU32(elig_blocks),
+            .max_shortlist_stride = try checkedU32(max_shortlist_stride),
+            .n_heads = try checkedU32(n_heads),
+            .k_min = try checkedU32(k_min),
+            .k_max = try checkedU32(k_max),
+            .pin_sink_blocks = try checkedU32(pin_sink_blocks),
+            .use_head_weights = if (use_head_weights) 1 else 0,
+            .require_resident = if (require_resident) 1 else 0,
+            .write_bitset = if (write_bitset) 1 else 0,
+            .use_sticky = if (use_sticky) 1 else 0,
+            .inv_temp = inv_temp,
+            .submodular_tau = submodular_tau,
+            .adaptive_thresh = adaptive_thresh,
+            .sticky_gamma = sticky_gamma,
+            .sticky_beta = sticky_beta,
+        };
+        try enc.dispatchThreadgroups(
+            &self.p6_select_submodular_topk_f32,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{
+                stage2_head_scores.binding(0),
+                shortlist_blocks.binding(1),
+                shortlist_slots.binding(2),
+                shortlist_count_buf.binding(3),
+                head_weights.binding(4),
+                out_selected_blocks.binding(5),
+                out_selected_slots.binding(6),
+                out_router_meta.binding(7),
+                out_selected_bitset.binding(8),
+                sticky_scores.binding(9),
+            },
+            &.{BytesBinding.fromValue(P6SubmodularTopKParams, &params, 10)},
+        );
+    }
+
+    /// Phase VI (P6-G2): Lag-0 slot-indirect INT8 recall + bitset-disjoint/indexed background
+    /// 4-region one-softmax decode SDPA (0 host syncs, 0 dequantization staging buffer).
+    pub fn encodeCausalSdpaSwaCkvI8BgIndirect(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_ckv_i8: BufferSlice,
+        v_ckv_i8: BufferSlice,
+        k_ckv_scales: BufferSlice,
+        v_ckv_scales: BufferSlice,
+        selected_slots: BufferSlice,
+        router_meta: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_bg: BufferSlice,
+        v_bg: BufferSlice,
+        bg_log_w: BufferSlice,
+        bg_node_ids: BufferSlice,
+        selected_bitset: BufferSlice,
+        out: BufferSlice,
+        prefix_len: usize,
+        elig_blocks: usize,
+        bg_count: usize,
+        bg_use_l0_bitset: bool,
+        bg_l0_log_w: f32,
+        block_size: usize,
+        swa_window: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or
+            (n_heads % n_kv_heads) != 0 or block_size == 0)
+        {
+            return error.InvalidThreadgroupSize;
+        }
+        if (self.causal_sdpa_swa_ckv_i8_bg_indirect_f32.max_total_threads_per_threadgroup < 256) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = CausalSdpaSwaCkvI8BgIndirectParams{
+            .prefix_len = try checkedU32(prefix_len),
+            .elig_blocks = try checkedU32(elig_blocks),
+            .bg_count = try checkedU32(bg_count),
+            .bg_use_l0_bitset = if (bg_use_l0_bitset) 1 else 0,
+            .block_size = try checkedU32(block_size),
+            .swa_window = try checkedU32(swa_window),
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .bg_l0_log_w = bg_l0_log_w,
+        };
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_swa_ckv_i8_bg_indirect_f32,
+            .{ @intCast(n_heads), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{
+                q.binding(0),
+                k_pref.binding(1),
+                v_pref.binding(2),
+                k_ckv_i8.binding(3),
+                v_ckv_i8.binding(4),
+                k_ckv_scales.binding(5),
+                v_ckv_scales.binding(6),
+                selected_slots.binding(7),
+                router_meta.binding(8),
+                k_ring.binding(9),
+                v_ring.binding(10),
+                k_bg.binding(11),
+                v_bg.binding(12),
+                bg_log_w.binding(13),
+                bg_node_ids.binding(14),
+                selected_bitset.binding(15),
+                out.binding(16),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSwaCkvI8BgIndirectParams, &params, 17)},
         );
     }
 };
