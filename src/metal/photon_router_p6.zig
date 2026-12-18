@@ -45,6 +45,8 @@ pub const RouterP6Config = struct {
     sticky_gamma: f32 = 0.85,
     /// Non-negative modular sticky bonus weight `beta >= 0` in `F_tau^sticky(S)` (`0.0` = disabled).
     sticky_beta: f32 = 0.0,
+    /// Strictly causal forward cross-layer sticky propagation gain `alpha in [0, 1]` (`0.0` = isolated per-layer).
+    xlayer_alpha: f32 = 0.0,
 
     pub fn validate(self: RouterP6Config) RouterP6Error!void {
         if (self.block_size == 0) return error.InvalidConfig;
@@ -59,6 +61,7 @@ pub const RouterP6Config = struct {
         if (!std.math.isFinite(self.evicted_slack_bias) or self.evicted_slack_bias < 0.0) return error.InvalidConfig;
         if (!std.math.isFinite(self.sticky_gamma) or self.sticky_gamma < 0.0 or self.sticky_gamma > 1.0) return error.InvalidConfig;
         if (!std.math.isFinite(self.sticky_beta) or self.sticky_beta < 0.0) return error.InvalidConfig;
+        if (!std.math.isFinite(self.xlayer_alpha) or self.xlayer_alpha < 0.0 or self.xlayer_alpha > 1.0) return error.InvalidConfig;
     }
 
     pub fn effectiveShortlistCap(self: RouterP6Config, elig_blocks: usize) usize {
@@ -403,6 +406,44 @@ pub fn cpuStage1SelectShortlistSticky(
     out_shortlist_blocks: []u32,
     out_shortlist_slots: []u32,
 ) RouterP6Error!usize {
+    return cpuStage1SelectShortlistStickyXlayer(
+        allocator,
+        stage1_head_scores,
+        block_to_ckv_slot,
+        block_mask_opt,
+        sticky_scores_opt,
+        sticky_gamma,
+        null,
+        0.0,
+        false,
+        elig_blocks,
+        n_heads,
+        shortlist_cap,
+        pin_sink_blocks,
+        out_shortlist_blocks,
+        out_shortlist_slots,
+    );
+}
+
+/// Stage-1 shortlist selection with optional per-layer sticky boost AND strictly causal forward
+/// cross-layer sticky boost (`xlayer_pre_decayed == false` on `layer_ord == 0`, `true` on `layer_ord > 0`).
+pub fn cpuStage1SelectShortlistStickyXlayer(
+    allocator: std.mem.Allocator,
+    stage1_head_scores: []const f32,
+    block_to_ckv_slot: []const u32,
+    block_mask_opt: ?[]const u32,
+    sticky_scores_opt: ?[]const f32,
+    sticky_gamma: f32,
+    xlayer_sticky_opt: ?[]const f32,
+    xlayer_alpha: f32,
+    xlayer_pre_decayed: bool,
+    elig_blocks: usize,
+    n_heads: usize,
+    shortlist_cap: usize,
+    pin_sink_blocks: usize,
+    out_shortlist_blocks: []u32,
+    out_shortlist_slots: []u32,
+) RouterP6Error!usize {
     if (elig_blocks == 0 or shortlist_cap == 0) return 0;
     const eff_cap = @min(elig_blocks, @min(shortlist_cap, @min(out_shortlist_blocks.len, out_shortlist_slots.len)));
     if (eff_cap == 0) return 0;
@@ -461,6 +502,18 @@ pub fn cpuStage1SelectShortlistSticky(
                 if (std.math.isFinite(su) and su > 0.0) {
                     const boost = std.math.clamp(sticky_gamma * su, 0.0, 1.0);
                     if (!std.math.isFinite(rank) or boost > rank) rank = boost;
+                }
+            }
+        }
+        if (xlayer_sticky_opt) |xl| {
+            if (xlayer_alpha > 0.0 and m < xl.len) {
+                const xu = xl[m];
+                if (std.math.isFinite(xu) and xu > 0.0) {
+                    const x_scale: f32 = if (xlayer_pre_decayed) xlayer_alpha else (sticky_gamma * xlayer_alpha);
+                    if (x_scale > 0.0) {
+                        const xboost = std.math.clamp(x_scale * xu, 0.0, 1.0);
+                        if (!std.math.isFinite(rank) or xboost > rank) rank = xboost;
+                    }
                 }
             }
         }
@@ -652,6 +705,48 @@ pub fn cpuSelectSubmodularTopKSticky(
     out_selected_slots: []u32,
     out_selected_bitset_opt: ?[]u32,
 ) RouterP6Error!SubmodularSelectionResult {
+    return cpuSelectSubmodularTopKStickyXlayer(
+        allocator,
+        stage2_head_scores,
+        shortlist_blocks,
+        shortlist_slots,
+        shortlist_count,
+        max_shortlist_stride,
+        elig_blocks,
+        n_heads,
+        head_weights_opt,
+        sticky_scores_opt,
+        null,
+        false,
+        cfg,
+        out_selected_blocks,
+        out_selected_slots,
+        out_selected_bitset_opt,
+    );
+}
+
+/// Strictly causal sticky + forward cross-layer monotone-submodular selection:
+/// `u_eff[b] = max(u_layer[b], xlayer_alpha * u_xlayer[b])`,
+/// keeping adaptive-K stopping strictly on instantaneous coverage, and performing post-selection
+/// updates on `sticky_scores_opt` and `xlayer_sticky_opt` (decaying `u_xlayer` ONLY when `decay_xlayer == true`).
+pub fn cpuSelectSubmodularTopKStickyXlayer(
+    allocator: std.mem.Allocator,
+    stage2_head_scores: []const f32,
+    shortlist_blocks: []const u32,
+    shortlist_slots: []const u32,
+    shortlist_count: usize,
+    max_shortlist_stride: usize,
+    elig_blocks: usize,
+    n_heads: usize,
+    head_weights_opt: ?[]const f32,
+    sticky_scores_opt: ?[]f32,
+    xlayer_sticky_opt: ?[]f32,
+    decay_xlayer: bool,
+    cfg: RouterP6Config,
+    out_selected_blocks: []u32,
+    out_selected_slots: []u32,
+    out_selected_bitset_opt: ?[]u32,
+) RouterP6Error!SubmodularSelectionResult {
     try cfg.validate();
     if (n_heads == 0 or n_heads > MAX_ROUTER_HEADS) return error.InvalidConfig;
     if (out_selected_bitset_opt) |bs| @memset(bs, 0);
@@ -670,15 +765,26 @@ pub fn cpuSelectSubmodularTopKSticky(
     for (0..shortlist_count) |j| {
         const resident_ok = (!cfg.require_resident_for_exact) or (shortlist_slots[j] != INVALID_CKV_SLOT);
         valid_cand[j] = resident_ok;
+        const b = shortlist_blocks[j];
+        var su_c: f32 = 0.0;
         if (sticky_scores_opt) |sticky| {
-            const b = shortlist_blocks[j];
             if (cfg.sticky_beta > 0.0 and b < elig_blocks and b < sticky.len) {
                 const su = sticky[b];
                 if (std.math.isFinite(su) and su > 0.0) {
-                    cand_sticky[j] = std.math.clamp(su, 0.0, 1.0);
+                    su_c = std.math.clamp(su, 0.0, 1.0);
                 }
             }
         }
+        var xl_c: f32 = 0.0;
+        if (xlayer_sticky_opt) |xl| {
+            if (cfg.xlayer_alpha > 0.0 and b < elig_blocks and b < xl.len) {
+                const xu = xl[b];
+                if (std.math.isFinite(xu) and xu > 0.0) {
+                    xl_c = std.math.clamp(cfg.xlayer_alpha * std.math.clamp(xu, 0.0, 1.0), 0.0, 1.0);
+                }
+            }
+        }
+        cand_sticky[j] = @max(su_c, xl_c);
     }
 
     var total_w: f32 = 0.0;
@@ -792,6 +898,31 @@ pub fn cpuSelectSubmodularTopKSticky(
             }
         }
     }
+    // 4b. Post-selection forward cross-layer sticky update (decayed ONCE on `layer_ord == 0`, then monotonic max across layers).
+    if (xlayer_sticky_opt) |xl| {
+        if (cfg.xlayer_alpha > 0.0) {
+            const lim = @min(elig_blocks, xl.len);
+            if (decay_xlayer) {
+                for (0..lim) |m| {
+                    const x_prev = if (std.math.isFinite(xl[m]) and xl[m] > 0.0) xl[m] else 0.0;
+                    xl[m] = std.math.clamp(cfg.sticky_gamma * x_prev, 0.0, 1.0);
+                }
+            }
+            for (0..shortlist_count) |j| {
+                const b = shortlist_blocks[j];
+                if (b < lim) {
+                    var max_p: f32 = 0.0;
+                    for (0..n_heads) |h| {
+                        const p = probs[h * shortlist_count + j];
+                        if (p > max_p) max_p = p;
+                    }
+                    const cur = if (std.math.isFinite(xl[b]) and xl[b] > 0.0) std.math.clamp(xl[b], 0.0, 1.0) else 0.0;
+                    const cl_p = std.math.clamp(max_p, 0.0, 1.0);
+                    xl[b] = @max(cur, cl_p);
+                }
+            }
+        }
+    }
 
     // 5. Sort `(out_selected_blocks, out_selected_slots)` ascending by `blk_id` (insertion sort; K <= 64).
     var i: usize = 1;
@@ -885,6 +1016,47 @@ pub fn cpuRouteOptionG2BSticky(
     out_selected_slots: []u32,
     out_selected_bitset_opt: ?[]u32,
 ) RouterP6Error!SubmodularSelectionResult {
+    return cpuRouteOptionG2BStickyXlayer(
+        allocator,
+        q,
+        extrema,
+        ckv_keys,
+        block_to_ckv_slot,
+        block_mask_opt,
+        sticky_scores_opt,
+        null,
+        false,
+        elig_blocks,
+        n_heads,
+        head_weights_opt,
+        cfg,
+        out_selected_blocks,
+        out_selected_slots,
+        out_selected_bitset_opt,
+    );
+}
+
+/// Complete CPU reference for Option G2-B with optional per-layer sticky AND forward cross-layer sticky.
+/// Pass `is_first_layer = true` on `layer_ord == 0` (decays `xlayer_sticky_opt` once per step) and
+/// `false` on `layer_ord > 0` (inherits lag-0 forward hits from earlier layers at full `xlayer_alpha`).
+pub fn cpuRouteOptionG2BStickyXlayer(
+    allocator: std.mem.Allocator,
+    q: []const f32,
+    extrema: *const CertifiedExtremaI8Store,
+    ckv_keys: *const CompressedKeyI8Store,
+    block_to_ckv_slot: []const u32,
+    block_mask_opt: ?[]const u32,
+    sticky_scores_opt: ?[]f32,
+    xlayer_sticky_opt: ?[]f32,
+    is_first_layer: bool,
+    elig_blocks: usize,
+    n_heads: usize,
+    head_weights_opt: ?[]const f32,
+    cfg: RouterP6Config,
+    out_selected_blocks: []u32,
+    out_selected_slots: []u32,
+    out_selected_bitset_opt: ?[]u32,
+) RouterP6Error!SubmodularSelectionResult {
     try cfg.validate();
     if (elig_blocks == 0) {
         if (out_selected_bitset_opt) |bs| @memset(bs, 0);
@@ -911,13 +1083,16 @@ pub fn cpuRouteOptionG2BSticky(
     const l_cap = cfg.effectiveShortlistCap(elig_blocks);
     var sl_blocks: [MAX_STAGE1_SHORTLIST]u32 = @splat(0);
     var sl_slots: [MAX_STAGE1_SHORTLIST]u32 = @splat(INVALID_CKV_SLOT);
-    const sl_cnt = try cpuStage1SelectShortlistSticky(
+    const sl_cnt = try cpuStage1SelectShortlistStickyXlayer(
         allocator,
         s1_scores,
         block_to_ckv_slot,
         block_mask_opt,
         if (sticky_scores_opt) |s| s else null,
-        if (cfg.sticky_beta > 0.0) cfg.sticky_gamma else 0.0,
+        if (cfg.sticky_beta > 0.0 or cfg.xlayer_alpha > 0.0) cfg.sticky_gamma else 0.0,
+        if (xlayer_sticky_opt) |x| x else null,
+        cfg.xlayer_alpha,
+        !is_first_layer,
         elig_blocks,
         n_heads,
         l_cap,
@@ -947,7 +1122,7 @@ pub fn cpuRouteOptionG2BSticky(
         s2_scores,
     );
 
-    return cpuSelectSubmodularTopKSticky(
+    return cpuSelectSubmodularTopKStickyXlayer(
         allocator,
         s2_scores,
         sl_blocks[0..sl_cnt],
@@ -958,6 +1133,8 @@ pub fn cpuRouteOptionG2BSticky(
         n_heads,
         head_weights_opt,
         sticky_scores_opt,
+        xlayer_sticky_opt,
+        is_first_layer,
         cfg,
         out_selected_blocks,
         out_selected_slots,

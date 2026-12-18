@@ -140,6 +140,7 @@ pub const Phase4Config = struct {
     p6_causal_turn_trigger_tokens: []const u32 = &.{},
     p6_router_sticky_gamma: f32 = 0.85,
     p6_router_sticky_beta: f32 = 0.0,
+    p6_router_xlayer_alpha: f32 = 0.0,
     release_lower_enc_weights: bool = false,
     include_assistant_eos: bool = false,
     profile_prefill: bool = false,
@@ -830,6 +831,7 @@ pub fn buildG2EvalPhotonConfig(
         .p6_causal_turn_trigger_tokens = cfg.p6_causal_turn_trigger_tokens,
         .p6_router_sticky_gamma = cfg.p6_router_sticky_gamma,
         .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
+        .p6_router_xlayer_alpha = cfg.p6_router_xlayer_alpha,
         .release_lower_enc_weights = cfg.release_lower_enc_weights,
         .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
         .include_assistant_eos = cfg.include_assistant_eos,
@@ -1690,6 +1692,7 @@ fn runG6Capabilities(
         .p6_causal_turn_trigger_tokens = cfg.p6_causal_turn_trigger_tokens,
         .p6_router_sticky_gamma = cfg.p6_router_sticky_gamma,
         .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
+        .p6_router_xlayer_alpha = cfg.p6_router_xlayer_alpha,
         }, cfg.model_label);
         std.debug.print("  [P4-G6 Cap PHOTON {s}] total={d}/{d} | math={d}/{d} ifeval={d}/{d} code={d}/{d} factual={d}/{d} | low_enc={d}\n", .{
             cfg.model_label, cap.totalPass(), cap.totalTasks(), cap.math_pass, cap.math_total, cap.ifeval_pass, cap.ifeval_total, cap.code_pass, cap.code_total, cap.factual_pass, cap.factual_total, cap.total_lower_enc_dispatches,

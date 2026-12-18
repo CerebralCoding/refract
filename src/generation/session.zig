@@ -569,6 +569,9 @@ pub const SessionConfig = struct {
     p6_router_sticky_gamma: f32 = 0.85,
     /// Phase VI (P6-G2 Wave 7C): non-negative modular sticky bonus weight `beta >= 0` in `F_tau^sticky(S)` (`0.0` = disabled).
     p6_router_sticky_beta: f32 = 0.0,
+    /// Phase VI (P6-G2 Wave 8C-H1): strictly causal forward cross-layer sticky propagation gain `alpha in [0, 1]`
+    /// (`0.0` = isolated per-layer sticky; `> 0` = layer `l` reads `max(u_layer[l], alpha * u_xlayer)` and updates `u_xlayer` post-loop).
+    p6_router_xlayer_alpha: f32 = 0.0,
 
     pub fn oracleAuditState(
         self: SessionConfig,

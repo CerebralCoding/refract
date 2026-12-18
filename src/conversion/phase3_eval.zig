@@ -1055,6 +1055,7 @@ pub const PhotonEvalConfig = struct {
     p6_causal_turn_trigger_tokens: []const u32 = &.{},
     p6_router_sticky_gamma: f32 = 0.85,
     p6_router_sticky_beta: f32 = 0.0,
+    p6_router_xlayer_alpha: f32 = 0.0,
     release_lower_enc_weights: bool = false,
     weights_mut: ?*metal.MetalPhotonWeights = null,
     /// Optional per-window Schema v3 role-mask byte slices (`ChatTokenRole` enum values).
@@ -1138,6 +1139,7 @@ pub fn evalMultiWindowPhoton(
         .p6_causal_turn_trigger_tokens = eval_cfg.p6_causal_turn_trigger_tokens,
         .p6_router_sticky_gamma = eval_cfg.p6_router_sticky_gamma,
         .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
+        .p6_router_xlayer_alpha = eval_cfg.p6_router_xlayer_alpha,
     });
     var sess_deinited = false;
     defer if (!sess_deinited) sess.deinit();
@@ -1798,6 +1800,7 @@ pub fn runNeedleSuitePhoton(
         .p6_causal_turn_trigger_tokens = eval_cfg.p6_causal_turn_trigger_tokens,
         .p6_router_sticky_gamma = eval_cfg.p6_router_sticky_gamma,
         .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
+        .p6_router_xlayer_alpha = eval_cfg.p6_router_xlayer_alpha,
     });
     defer sess.deinit();
 
@@ -2248,6 +2251,7 @@ pub fn runCapabilitySuitePhoton(
         .p6_causal_turn_trigger_tokens = eval_cfg.p6_causal_turn_trigger_tokens,
         .p6_router_sticky_gamma = eval_cfg.p6_router_sticky_gamma,
         .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
+        .p6_router_xlayer_alpha = eval_cfg.p6_router_xlayer_alpha,
     });
     defer sess.deinit();
 

@@ -1652,3 +1652,793 @@ test "P6-G2-causal-turn-trigger-and-sticky-g4-invariance" {
     for (ext_append_logits, ext_chunk_logits) |a, b| max_ext_err = @max(max_ext_err, @abs(a - b));
     try testing.expect(max_ext_err < 3.0e-4);
 }
+
+test "P6-G2-gpu-hier-bg-frontier-and-sdpa-parity" {
+    const allocator = testing.allocator;
+    var dev = try metal.Device.initDefault();
+    defer dev.deinit();
+    var queue = try metal.CommandQueue.init(&dev);
+    defer queue.deinit();
+    var lib = try metal.PhotonKernelLib.init(&dev);
+    defer lib.deinit();
+
+    // 8250 eligible blocks covers 2 full L3s ([0..4096), [4096..8192)) + 3 L1s + 10 L0s,
+    // exercising ALL 4 hierarchical levels (L3, L2, L1, L0) with 6:1 GQA (12 Q / 2 KV heads).
+    const elig_blocks: usize = 8250;
+    const block_size: usize = 16;
+    const subblock_count: usize = 2;
+    const n_heads: usize = 12;
+    const n_kv_heads: usize = 2;
+    const head_dim: usize = 32;
+    const kv_stride = n_kv_heads * head_dim;
+    const shortlist_cap: usize = 32;
+    const k_max: usize = 6;
+    const prefix_len: usize = 2;
+    const swa_window: usize = 16;
+    const ring_cap: usize = 32;
+    const start_tok_pos: usize = 132050;
+
+    const bg_l1_base: usize = elig_blocks;
+    const l1_total: usize = (elig_blocks + 15) / 16;
+    const bg_l2_base: usize = bg_l1_base + l1_total;
+    const l2_total: usize = (l1_total + 15) / 16;
+    const bg_l3_base: usize = bg_l2_base + l2_total;
+    const l3_total: usize = (l2_total + 15) / 16;
+    const bg_total_slots: usize = bg_l3_base + l3_total;
+    const bg_l0_log_w: f32 = @floatCast(@log(@as(f64, @floatFromInt(block_size))));
+
+    var rng = reference.DeterministicRng.init(0x628C_A110);
+
+    const q = try allocator.alloc(f32, n_heads * head_dim);
+    defer allocator.free(q);
+    for (q) |*v| v.* = rng.nextNormal(0.6);
+
+    // Build synthetic outward-INT8 extrema directly for all 8250 blocks (16500 subblocks).
+    const ext_entries = elig_blocks * subblock_count;
+    const ext_min = try allocator.alloc(i8, ext_entries * kv_stride);
+    defer allocator.free(ext_min);
+    const ext_max = try allocator.alloc(i8, ext_entries * kv_stride);
+    defer allocator.free(ext_max);
+    const ext_scales = try allocator.alloc(f32, ext_entries * n_kv_heads);
+    defer allocator.free(ext_scales);
+    for (0..ext_entries) |e| {
+        for (0..n_kv_heads) |kh| {
+            ext_scales[e * n_kv_heads + kh] = 0.008;
+            for (0..head_dim) |d| {
+                const idx = e * kv_stride + kh * head_dim + d;
+                const a: i8 = @intCast(@as(i32, @intFromFloat(std.math.clamp(rng.nextNormal(18.0), -40.0, 40.0))));
+                const b: i8 = @intCast(@as(i32, @intFromFloat(std.math.clamp(rng.nextNormal(18.0), -40.0, 40.0))));
+                ext_min[idx] = @min(a, b);
+                ext_max[idx] = @max(a, b);
+            }
+        }
+    }
+
+    // Resident blocks strictly inside L3(0) = [0..4096), leaving L3(1) = [4096..8192) untouched (emits L3 node!).
+    const res_blks = [_]u32{ 0, 17, 305, 521, 1029, 2048, 3100, 4090 };
+    const evicted_needle_blk: u32 = 520;
+    const block_to_slot = try allocator.alloc(u32, elig_blocks);
+    defer allocator.free(block_to_slot);
+    @memset(block_to_slot, p6r.INVALID_CKV_SLOT);
+    for (res_blks, 0..) |b, si| block_to_slot[b] = @intCast(si);
+
+    // Quantized compressed_kv_i8 for the 8 resident slots.
+    const ckv_rows = res_blks.len * block_size;
+    const ckv_k_i8 = try allocator.alloc(i8, ckv_rows * kv_stride);
+    defer allocator.free(ckv_k_i8);
+    const ckv_v_i8 = try allocator.alloc(i8, ckv_rows * kv_stride);
+    defer allocator.free(ckv_v_i8);
+    const ckv_k_sc = try allocator.alloc(f32, ckv_rows * n_kv_heads);
+    defer allocator.free(ckv_k_sc);
+    const ckv_v_sc = try allocator.alloc(f32, ckv_rows * n_kv_heads);
+    defer allocator.free(ckv_v_sc);
+    @memset(ckv_k_sc, 0.015);
+    @memset(ckv_v_sc, 0.015);
+    for (ckv_k_i8) |*v| v.* = @intCast(@as(i32, @intFromFloat(std.math.clamp(rng.nextNormal(25.0), -100.0, 100.0))));
+    for (ckv_v_i8) |*v| v.* = @intCast(@as(i32, @intFromFloat(std.math.clamp(rng.nextNormal(25.0), -100.0, 100.0))));
+
+    // Plant strong query-aligned signals in resident blocks {17, 305, 1029, 3100} AND in evicted block 520.
+    const planted_res = [_]struct { blk: u32, slot: usize, h: usize }{
+        .{ .blk = 17, .slot = 1, .h = 0 },
+        .{ .blk = 305, .slot = 2, .h = 2 },
+        .{ .blk = 1029, .slot = 4, .h = 6 },
+        .{ .blk = 3100, .slot = 6, .h = 9 },
+    };
+    for (planted_res) |pr| {
+        const kh = pr.h / (n_heads / n_kv_heads);
+        const q_h = q[pr.h * head_dim .. (pr.h + 1) * head_dim];
+        // Boost extrema subblock 0
+        const e = @as(usize, pr.blk) * subblock_count;
+        ext_scales[e * n_kv_heads + kh] = 0.12;
+        for (0..head_dim) |d| {
+            const qv: i8 = @intCast(@as(i32, @intFromFloat(std.math.clamp(q_h[d] * 80.0, -120.0, 120.0))));
+            ext_min[e * kv_stride + kh * head_dim + d] = qv;
+            ext_max[e * kv_stride + kh * head_dim + d] = qv;
+        }
+        // Boost token 0 of resident ckv slot
+        const row = pr.slot * block_size;
+        ckv_k_sc[row * n_kv_heads + kh] = 0.12;
+        for (0..head_dim) |d| {
+            const qv: i8 = @intCast(@as(i32, @intFromFloat(std.math.clamp(q_h[d] * 80.0, -120.0, 120.0))));
+            ckv_k_i8[row * kv_stride + kh * head_dim + d] = qv;
+        }
+    }
+    // Boost evicted needle block 520 so it enters selected_blocks with slot == INVALID_CKV_SLOT.
+    {
+        const h_ev: usize = 4;
+        const kh = h_ev / (n_heads / n_kv_heads);
+        const q_h = q[h_ev * head_dim .. (h_ev + 1) * head_dim];
+        const e = @as(usize, evicted_needle_blk) * subblock_count;
+        ext_scales[e * n_kv_heads + kh] = 0.16;
+        for (0..head_dim) |d| {
+            const qv: i8 = @intCast(@as(i32, @intFromFloat(std.math.clamp(q_h[d] * 95.0, -125.0, 125.0))));
+            ext_min[e * kv_stride + kh * head_dim + d] = qv;
+            ext_max[e * kv_stride + kh * head_dim + d] = qv;
+        }
+    }
+
+    const k_pref = try allocator.alloc(f32, prefix_len * kv_stride);
+    defer allocator.free(k_pref);
+    const v_pref = try allocator.alloc(f32, prefix_len * kv_stride);
+    defer allocator.free(v_pref);
+    const k_ring = try allocator.alloc(f32, ring_cap * kv_stride);
+    defer allocator.free(k_ring);
+    const v_ring = try allocator.alloc(f32, ring_cap * kv_stride);
+    defer allocator.free(v_ring);
+    const k_bg = try allocator.alloc(f32, bg_total_slots * kv_stride);
+    defer allocator.free(k_bg);
+    const v_bg = try allocator.alloc(f32, bg_total_slots * kv_stride);
+    defer allocator.free(v_bg);
+    for (k_pref) |*v| v.* = rng.nextNormal(0.3);
+    for (v_pref) |*v| v.* = rng.nextNormal(0.3);
+    for (k_ring) |*v| v.* = rng.nextNormal(0.3);
+    for (v_ring) |*v| v.* = rng.nextNormal(0.3);
+    for (k_bg) |*v| v.* = rng.nextNormal(0.25);
+    for (v_bg) |*v| v.* = rng.nextNormal(0.25);
+
+    const cfg = p6r.RouterP6Config{
+        .block_size = block_size,
+        .subblock_count = subblock_count,
+        .shortlist_alpha = 4,
+        .max_shortlist = shortlist_cap,
+        .k_min = k_max,
+        .k_max = k_max,
+        .pin_sink_blocks = 1,
+        .require_resident_for_exact = false, // allow evicted block 520 into selected_blocks to test single-counting!
+        .submodular_tau = 0.75,
+    };
+
+    const ext_store = p6r.CertifiedExtremaI8Store{
+        .allocator = allocator,
+        .k_min_i8 = ext_min,
+        .k_max_i8 = ext_max,
+        .scales = ext_scales,
+        .num_blocks = elig_blocks,
+        .block_size = block_size,
+        .subblock_count = subblock_count,
+        .n_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+    };
+    const ckv_store = p6r.CompressedKeyI8Store{
+        .allocator = allocator,
+        .k_i8 = ckv_k_i8,
+        .k_scales = ckv_k_sc,
+        .slot_cap = res_blks.len,
+        .block_size = block_size,
+        .n_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+    };
+    var cpu_sel_b: [k_max]u32 = undefined;
+    var cpu_sel_s: [k_max]u32 = undefined;
+    const cpu_res = try p6r.cpuRouteOptionG2B(
+        allocator,
+        q,
+        &ext_store,
+        &ckv_store,
+        block_to_slot,
+        null,
+        elig_blocks,
+        n_heads,
+        null,
+        cfg,
+        &cpu_sel_b,
+        &cpu_sel_s,
+        null,
+    );
+    try testing.expectEqual(@as(usize, k_max), cpu_res.chosen_k);
+    try testing.expect(cpu_res.resident_k < cpu_res.chosen_k); // evicted block 520 selected!
+
+    // Upload buffers and execute full 5-kernel GPU pipeline with GPU-emitted hierarchical bg frontier!
+    var q_buf = try allocAndUpload(&dev, f32, q);
+    defer q_buf.deinit();
+    var ext_min_buf = try allocAndUpload(&dev, i8, ext_min);
+    defer ext_min_buf.deinit();
+    var ext_max_buf = try allocAndUpload(&dev, i8, ext_max);
+    defer ext_max_buf.deinit();
+    var ext_sc_buf = try allocAndUpload(&dev, f32, ext_scales);
+    defer ext_sc_buf.deinit();
+    var ckv_k_buf = try allocAndUpload(&dev, i8, ckv_k_i8);
+    defer ckv_k_buf.deinit();
+    var ckv_v_buf = try allocAndUpload(&dev, i8, ckv_v_i8);
+    defer ckv_v_buf.deinit();
+    var ckv_ks_buf = try allocAndUpload(&dev, f32, ckv_k_sc);
+    defer ckv_ks_buf.deinit();
+    var ckv_vs_buf = try allocAndUpload(&dev, f32, ckv_v_sc);
+    defer ckv_vs_buf.deinit();
+    var b2s_buf = try allocAndUpload(&dev, u32, block_to_slot);
+    defer b2s_buf.deinit();
+    var k_pref_buf = try allocAndUpload(&dev, f32, k_pref);
+    defer k_pref_buf.deinit();
+    var v_pref_buf = try allocAndUpload(&dev, f32, v_pref);
+    defer v_pref_buf.deinit();
+    var k_ring_buf = try allocAndUpload(&dev, f32, k_ring);
+    defer k_ring_buf.deinit();
+    var v_ring_buf = try allocAndUpload(&dev, f32, v_ring);
+    defer v_ring_buf.deinit();
+    var k_bg_buf = try allocAndUpload(&dev, f32, k_bg);
+    defer k_bg_buf.deinit();
+    var v_bg_buf = try allocAndUpload(&dev, f32, v_bg);
+    defer v_bg_buf.deinit();
+
+    var dummy_buf = try dev.allocShared(n_heads * @sizeOf(u32));
+    defer dummy_buf.deinit();
+    var s1_buf = try dev.allocShared(n_heads * elig_blocks * @sizeOf(f32));
+    defer s1_buf.deinit();
+    var prio_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
+    defer prio_buf.deinit();
+    var sl_b_buf = try dev.allocShared(shortlist_cap * @sizeOf(u32));
+    defer sl_b_buf.deinit();
+    var sl_s_buf = try dev.allocShared(shortlist_cap * @sizeOf(u32));
+    defer sl_s_buf.deinit();
+    var sl_cnt_buf = try dev.allocShared(@sizeOf(u32));
+    defer sl_cnt_buf.deinit();
+    var s2_buf = try dev.allocShared(n_heads * shortlist_cap * @sizeOf(f32));
+    defer s2_buf.deinit();
+    var sel_b_buf = try dev.allocShared(k_max * @sizeOf(u32));
+    defer sel_b_buf.deinit();
+    var sel_s_buf = try dev.allocShared(k_max * @sizeOf(u32));
+    defer sel_s_buf.deinit();
+    var meta_buf = try dev.allocShared(8 * @sizeOf(u32));
+    defer meta_buf.deinit();
+    @memset(try meta_buf.asSliceMut(u32), 0);
+    var bs_buf = try dev.allocShared(((elig_blocks + 31) / 32) * @sizeOf(u32));
+    defer bs_buf.deinit();
+    var bg_ids_buf = try dev.allocShared(elig_blocks * @sizeOf(u32));
+    defer bg_ids_buf.deinit();
+    var bg_lw_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
+    defer bg_lw_buf.deinit();
+    var sdpa_out_buf = try dev.allocShared(n_heads * head_dim * @sizeOf(f32));
+    defer sdpa_out_buf.deinit();
+
+    var cmd = try queue.beginCommandBuffer();
+    defer cmd.deinit();
+    var enc = try cmd.beginComputeEncoder();
+    try lib.encodeP6Stage1ScoreExtremaI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&ext_min_buf), metal.BufferSlice.whole(&ext_max_buf), metal.BufferSlice.whole(&ext_sc_buf), metal.BufferSlice.whole(&s1_buf), elig_blocks, block_size, subblock_count, n_heads, n_kv_heads, head_dim);
+    try lib.encodeP6Stage1SelectShortlist(&enc, metal.BufferSlice.whole(&s1_buf), metal.BufferSlice.whole(&b2s_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&prio_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), elig_blocks, n_heads, shortlist_cap, cfg.pin_sink_blocks, false);
+    try lib.encodeP6Stage2ScoreShortlistCkvI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&ckv_k_buf), metal.BufferSlice.whole(&ckv_ks_buf), metal.BufferSlice.whole(&s1_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), metal.BufferSlice.whole(&s2_buf), elig_blocks, shortlist_cap, block_size, n_heads, n_kv_heads, head_dim, 0.0);
+    try lib.encodeP6SelectSubmodularTopKFull(
+        &enc,
+        metal.BufferSlice.whole(&s2_buf),
+        metal.BufferSlice.whole(&sl_b_buf),
+        metal.BufferSlice.whole(&sl_s_buf),
+        metal.BufferSlice.whole(&sl_cnt_buf),
+        metal.BufferSlice.whole(&dummy_buf),
+        metal.BufferSlice.whole(&sel_b_buf),
+        metal.BufferSlice.whole(&sel_s_buf),
+        metal.BufferSlice.whole(&meta_buf),
+        metal.BufferSlice.whole(&bs_buf),
+        metal.BufferSlice.whole(&dummy_buf),
+        metal.BufferSlice.whole(&bg_ids_buf),
+        metal.BufferSlice.whole(&bg_lw_buf),
+        elig_blocks,
+        shortlist_cap,
+        n_heads,
+        k_max,
+        k_max,
+        cfg.pin_sink_blocks,
+        false,
+        false,
+        false,
+        false,
+        true,
+        bg_l1_base,
+        bg_l2_base,
+        bg_l3_base,
+        bg_l0_log_w,
+        elig_blocks,
+        1.0,
+        cfg.submodular_tau,
+        0.0,
+        0.0,
+        0.0,
+    );
+    try lib.encodeCausalSdpaSwaCkvI8BgIndirectEx(
+        &enc,
+        metal.BufferSlice.whole(&q_buf),
+        metal.BufferSlice.whole(&k_pref_buf),
+        metal.BufferSlice.whole(&v_pref_buf),
+        metal.BufferSlice.whole(&ckv_k_buf),
+        metal.BufferSlice.whole(&ckv_v_buf),
+        metal.BufferSlice.whole(&ckv_ks_buf),
+        metal.BufferSlice.whole(&ckv_vs_buf),
+        metal.BufferSlice.whole(&sel_s_buf),
+        metal.BufferSlice.whole(&meta_buf),
+        metal.BufferSlice.whole(&k_ring_buf),
+        metal.BufferSlice.whole(&v_ring_buf),
+        metal.BufferSlice.whole(&k_bg_buf),
+        metal.BufferSlice.whole(&v_bg_buf),
+        metal.BufferSlice.whole(&bg_lw_buf),
+        metal.BufferSlice.whole(&bg_ids_buf),
+        metal.BufferSlice.whole(&bs_buf),
+        metal.BufferSlice.whole(&sdpa_out_buf),
+        prefix_len,
+        elig_blocks,
+        0,
+        false,
+        true,
+        bg_l0_log_w,
+        block_size,
+        swa_window,
+        start_tok_pos,
+        ring_cap,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+    );
+    enc.end();
+    _ = try cmd.commitAndWait(null, "p6_g2_hier_bg_sdpa_parity");
+
+    var gpu_meta: [8]u32 = undefined;
+    try meta_buf.readSlice(u32, &gpu_meta);
+    try testing.expectEqual(@as(u32, @intCast(cpu_res.chosen_k)), gpu_meta[0]);
+    try testing.expectEqual(@as(u32, @intCast(cpu_res.resident_k)), gpu_meta[1]);
+    var gpu_sel_b: [k_max]u32 = undefined;
+    var gpu_sel_s: [k_max]u32 = undefined;
+    try sel_b_buf.readSlice(u32, &gpu_sel_b);
+    try sel_s_buf.readSlice(u32, &gpu_sel_s);
+    try testing.expectEqualSlices(u32, cpu_sel_b[0..cpu_res.chosen_k], gpu_sel_b[0..gpu_meta[0]]);
+    try testing.expectEqualSlices(u32, cpu_sel_s[0..cpu_res.chosen_k], gpu_sel_s[0..gpu_meta[0]]);
+
+    const bg_count: usize = gpu_meta[4];
+    try testing.expectEqual(gpu_meta[4], gpu_meta[5]); // cumulative GPU bg node counter matches!
+    try testing.expect(bg_count > 0 and bg_count < 400); // O(1) hierarchical compression vs 8250 L0 blocks!
+    const bg_ids = (try bg_ids_buf.asSliceConst(u32))[0..bg_count];
+    const bg_lws = (try bg_lw_buf.asSliceConst(f32))[0..bg_count];
+
+    const covered_cnt = try allocator.alloc(u32, elig_blocks);
+    defer allocator.free(covered_cnt);
+    @memset(covered_cnt, 0);
+
+    var n_l0: usize = 0;
+    var n_l1: usize = 0;
+    var n_l2: usize = 0;
+    var n_l3: usize = 0;
+    var total_covered_tokens: usize = 0;
+    for (bg_ids, bg_lws) |nid, lw| {
+        if (nid >= bg_l3_base) {
+            const g3 = nid - bg_l3_base;
+            const lo = g3 * 4096;
+            const hi = lo + 4096;
+            try testing.expect(hi <= elig_blocks);
+            try testing.expectApproxEqAbs(@as(f32, @floatCast(@log(@as(f64, @floatFromInt(4096 * block_size))))), lw, 1.0e-4);
+            for (lo..hi) |b| covered_cnt[b] += 1;
+            total_covered_tokens += 4096 * block_size;
+            n_l3 += 1;
+        } else if (nid >= bg_l2_base) {
+            const g2 = nid - bg_l2_base;
+            const lo = g2 * 256;
+            const hi = lo + 256;
+            try testing.expect(hi <= elig_blocks);
+            try testing.expectApproxEqAbs(@as(f32, @floatCast(@log(@as(f64, @floatFromInt(256 * block_size))))), lw, 1.0e-4);
+            for (lo..hi) |b| covered_cnt[b] += 1;
+            total_covered_tokens += 256 * block_size;
+            n_l2 += 1;
+        } else if (nid >= bg_l1_base) {
+            const g1 = nid - bg_l1_base;
+            const lo = g1 * 16;
+            const hi = lo + 16;
+            try testing.expect(hi <= elig_blocks);
+            try testing.expectApproxEqAbs(@as(f32, @floatCast(@log(@as(f64, @floatFromInt(16 * block_size))))), lw, 1.0e-4);
+            for (lo..hi) |b| covered_cnt[b] += 1;
+            total_covered_tokens += 16 * block_size;
+            n_l1 += 1;
+        } else {
+            try testing.expect(nid < elig_blocks);
+            try testing.expectApproxEqAbs(bg_l0_log_w, lw, 1.0e-4);
+            covered_cnt[nid] += 1;
+            total_covered_tokens += block_size;
+            n_l0 += 1;
+        }
+    }
+    try testing.expect(n_l3 >= 1 and n_l2 >= 1 and n_l1 >= 1 and n_l0 >= 1);
+    try testing.expectEqual((elig_blocks - cpu_res.resident_k) * block_size, total_covered_tokens);
+
+    // Strictly disjoint from resident selected blocks, single-counting evicted blocks & all other blocks!
+    var evicted_was_selected = false;
+    for (0..elig_blocks) |b| {
+        var is_res_sel = false;
+        for (0..gpu_meta[0]) |ci| {
+            if (gpu_sel_b[ci] == b) {
+                if (gpu_sel_s[ci] != p6r.INVALID_CKV_SLOT) {
+                    is_res_sel = true;
+                } else if (b == evicted_needle_blk) {
+                    evicted_was_selected = true;
+                }
+            }
+        }
+        if (is_res_sel) {
+            try testing.expectEqual(@as(u32, 0), covered_cnt[b]);
+        } else {
+            try testing.expectEqual(@as(u32, 1), covered_cnt[b]);
+        }
+    }
+    try testing.expect(evicted_was_selected);
+    try testing.expectEqual(@as(u32, 1), covered_cnt[evicted_needle_blk]);
+
+    // Compare GPU branchless 4-region float4/char4 SDPA output against CPU reference SDPA!
+    const cpu_sdpa = try p6r.cpuCausalSdpaSwaCkvI8BgIndirect(
+        allocator,
+        q,
+        k_pref,
+        v_pref,
+        ckv_k_i8,
+        ckv_v_i8,
+        ckv_k_sc,
+        ckv_v_sc,
+        &gpu_sel_s,
+        gpu_meta[0],
+        k_ring,
+        v_ring,
+        k_bg,
+        v_bg,
+        bg_lws,
+        bg_ids,
+        &.{},
+        prefix_len,
+        elig_blocks,
+        bg_count,
+        false,
+        bg_l0_log_w,
+        block_size,
+        swa_window,
+        start_tok_pos,
+        ring_cap,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+    );
+    defer allocator.free(cpu_sdpa);
+
+    const gpu_sdpa = try sdpa_out_buf.asSliceConst(f32);
+    var max_err: f32 = 0.0;
+    for (cpu_sdpa, gpu_sdpa) |a, b| max_err = @max(max_err, @abs(a - b));
+    try testing.expect(max_err < 2.0e-4);
+
+    // Part B: Exact radix shortlist tie-breaking (all 40 blocks identical Stage-1 score -> smallest blk_ids [0..15]!).
+    const tie_elig: usize = 40;
+    const tie_cap: usize = 16;
+    const tie_s1 = try allocator.alloc(f32, n_heads * tie_elig);
+    defer allocator.free(tie_s1);
+    @memset(tie_s1, 1.25);
+    var tie_s1_buf = try allocAndUpload(&dev, f32, tie_s1);
+    defer tie_s1_buf.deinit();
+    var tie_b2s_buf = try dev.allocShared(tie_elig * @sizeOf(u32));
+    defer tie_b2s_buf.deinit();
+    for (try tie_b2s_buf.asSliceMut(u32), 0..) |*s, idx| s.* = @intCast(idx);
+    var tie_prio_buf = try dev.allocShared(tie_elig * @sizeOf(f32));
+    defer tie_prio_buf.deinit();
+    var tie_sl_b_buf = try dev.allocShared(tie_cap * @sizeOf(u32));
+    defer tie_sl_b_buf.deinit();
+    var tie_sl_s_buf = try dev.allocShared(tie_cap * @sizeOf(u32));
+    defer tie_sl_s_buf.deinit();
+    var tie_cnt_buf = try dev.allocShared(@sizeOf(u32));
+    defer tie_cnt_buf.deinit();
+
+    var cmd2 = try queue.beginCommandBuffer();
+    defer cmd2.deinit();
+    var enc2 = try cmd2.beginComputeEncoder();
+    try lib.encodeP6Stage1SelectShortlist(&enc2, metal.BufferSlice.whole(&tie_s1_buf), metal.BufferSlice.whole(&tie_b2s_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&tie_prio_buf), metal.BufferSlice.whole(&tie_sl_b_buf), metal.BufferSlice.whole(&tie_sl_s_buf), metal.BufferSlice.whole(&tie_cnt_buf), tie_elig, n_heads, tie_cap, 1, false);
+    enc2.end();
+    _ = try cmd2.commitAndWait(null, "p6_g2_radix_tiebreak");
+
+    const tie_cnt = (try tie_cnt_buf.asSliceConst(u32))[0];
+    try testing.expectEqual(@as(u32, tie_cap), tie_cnt);
+    const tie_blks = (try tie_sl_b_buf.asSliceConst(u32))[0..tie_cap];
+    for (0..tie_cap) |i| {
+        try testing.expectEqual(@as(u32, @intCast(i)), tie_blks[i]);
+    }
+}
+
+test "P6-G2-xlayer-sticky-forward-propagation-and-g4-invariance" {
+    const allocator = testing.allocator;
+    const elig_blocks: usize = 48;
+    const block_size: usize = 16;
+    const n_heads: usize = 8;
+    const n_kv_heads: usize = 2;
+    const head_dim: usize = 32;
+    const kv_stride = n_kv_heads * head_dim;
+    const shortlist_cap: usize = 16;
+    const k_max: usize = 4;
+
+    var rng = reference.DeterministicRng.init(0x628C_B001);
+    const k_tokens = try allocator.alloc(f32, elig_blocks * block_size * kv_stride);
+    defer allocator.free(k_tokens);
+    for (k_tokens) |*v| v.* = rng.nextNormal(0.35);
+
+    const q_l0 = try allocator.alloc(f32, n_heads * head_dim);
+    defer allocator.free(q_l0);
+    const q_l1 = try allocator.alloc(f32, n_heads * head_dim);
+    defer allocator.free(q_l1);
+    for (q_l0) |*v| v.* = rng.nextNormal(0.9);
+    for (q_l1) |*v| v.* = rng.nextNormal(0.02); // diffuse layer-1 query
+
+    // Plant sharp needle in block 37 (SIMDgroup 1, tid >= 32) matching layer 0 only.
+    const needle_blk: usize = 37;
+    for (0..n_kv_heads) |kh| {
+        const base = (needle_blk * block_size + 3) * kv_stride + kh * head_dim;
+        const h0 = kh * (n_heads / n_kv_heads);
+        for (0..head_dim) |d| k_tokens[base + d] = 4.5 * q_l0[h0 * head_dim + d];
+    }
+
+    const block_to_slot = try allocator.alloc(u32, elig_blocks);
+    defer allocator.free(block_to_slot);
+    for (0..elig_blocks) |b| block_to_slot[b] = @intCast(b);
+
+    var ext = try p6r.buildCertifiedExtremaI8(allocator, k_tokens, elig_blocks, block_size, 1, n_kv_heads, head_dim);
+    defer ext.deinit();
+    var ckv = try p6r.quantizeKeysToCompressedI8(allocator, k_tokens, block_to_slot, elig_blocks, block_size, n_kv_heads, head_dim);
+    defer ckv.deinit();
+
+    const cfg_xl = p6r.RouterP6Config{
+        .block_size = block_size,
+        .subblock_count = 1,
+        .shortlist_alpha = 4,
+        .max_shortlist = shortlist_cap,
+        .k_min = k_max,
+        .k_max = k_max,
+        .pin_sink_blocks = 1,
+        .submodular_tau = 0.75,
+        .sticky_gamma = 0.85,
+        .sticky_beta = 0.50,
+        .xlayer_alpha = 0.80,
+    };
+
+    const cpu_u_l0 = try allocator.alloc(f32, elig_blocks);
+    defer allocator.free(cpu_u_l0);
+    const cpu_u_l1 = try allocator.alloc(f32, elig_blocks);
+    defer allocator.free(cpu_u_l1);
+    const cpu_u_xl = try allocator.alloc(f32, elig_blocks);
+    defer allocator.free(cpu_u_xl);
+    @memset(cpu_u_l0, 0.0);
+    @memset(cpu_u_l1, 0.0);
+    @memset(cpu_u_xl, 0.0);
+    // Seed a stale non-shortlisted block 5 in xlayer to verify layer 0 decays it ONCE (0.60 * 0.85 = 0.51)
+    // and layer 1 does NOT double-decay it!
+    cpu_u_xl[5] = 0.60;
+
+    var cpu_b_l0: [k_max]u32 = undefined;
+    var cpu_s_l0: [k_max]u32 = undefined;
+    const r_l0 = try p6r.cpuRouteOptionG2BStickyXlayer(allocator, q_l0, &ext, &ckv, block_to_slot, null, cpu_u_l0, cpu_u_xl, true, elig_blocks, n_heads, null, cfg_xl, &cpu_b_l0, &cpu_s_l0, null);
+    try testing.expectEqual(@as(usize, k_max), r_l0.chosen_k);
+    try testing.expect(cpu_u_xl[needle_blk] > 0.80);
+    try testing.expectApproxEqAbs(@as(f32, 0.51), cpu_u_xl[5], 1.0e-5);
+
+    var cpu_b_l1: [k_max]u32 = undefined;
+    var cpu_s_l1: [k_max]u32 = undefined;
+    const r_l1 = try p6r.cpuRouteOptionG2BStickyXlayer(allocator, q_l1, &ext, &ckv, block_to_slot, null, cpu_u_l1, cpu_u_xl, false, elig_blocks, n_heads, null, cfg_xl, &cpu_b_l1, &cpu_s_l1, null);
+    try testing.expectEqual(@as(usize, k_max), r_l1.chosen_k);
+    // Layer 1 immediately inherits needle_blk = 37 at the SAME token `t` via u_xlayer!
+    var l1_inherited = false;
+    for (cpu_b_l1[0..r_l1.chosen_k]) |b| {
+        if (b == needle_blk) l1_inherited = true;
+    }
+    try testing.expect(l1_inherited);
+    // Layer 1 MUST NOT double-decay u_xlayer[5]!
+    try testing.expectApproxEqAbs(@as(f32, 0.51), cpu_u_xl[5], 1.0e-5);
+
+    // Adaptive-K denominator purity under high xlayer_alpha + sticky_beta!
+    var cfg_adapt = cfg_xl;
+    cfg_adapt.k_min = 2;
+    cfg_adapt.sticky_beta = 5.0;
+    cfg_adapt.xlayer_alpha = 1.0;
+    cfg_adapt.adaptive_coverage_threshold = 0.85;
+    const ad_xl = try allocator.alloc(f32, elig_blocks);
+    defer allocator.free(ad_xl);
+    @memset(ad_xl, 0.0);
+    ad_xl[needle_blk] = 0.99;
+    var ad_b: [k_max]u32 = undefined;
+    var ad_s: [k_max]u32 = undefined;
+    const r_ad = try p6r.cpuRouteOptionG2BStickyXlayer(allocator, q_l1, &ext, &ckv, block_to_slot, null, null, ad_xl, false, elig_blocks, n_heads, null, cfg_adapt, &ad_b, &ad_s, null);
+    try testing.expect(!r_ad.adaptive_stopped);
+    try testing.expectEqual(@as(usize, k_max), r_ad.chosen_k);
+
+    // Live GPU vs CPU 2-layer forward propagation parity (layer 0 -> layer 1 in single CB)!
+    var dev = try metal.Device.initDefault();
+    defer dev.deinit();
+    var lib = try metal.PhotonKernelLib.init(&dev);
+    defer lib.deinit();
+
+    {
+        var queue = try metal.CommandQueue.init(&dev);
+        defer queue.deinit();
+
+        var q0_buf = try allocAndUpload(&dev, f32, q_l0);
+        defer q0_buf.deinit();
+        var q1_buf = try allocAndUpload(&dev, f32, q_l1);
+        defer q1_buf.deinit();
+        var k_min_buf = try allocAndUpload(&dev, i8, ext.k_min_i8);
+        defer k_min_buf.deinit();
+        var k_max_buf = try allocAndUpload(&dev, i8, ext.k_max_i8);
+        defer k_max_buf.deinit();
+        var ext_sc_buf = try allocAndUpload(&dev, f32, ext.scales);
+        defer ext_sc_buf.deinit();
+        var ckv_i8_buf = try allocAndUpload(&dev, i8, ckv.k_i8);
+        defer ckv_i8_buf.deinit();
+        var ckv_sc_buf = try allocAndUpload(&dev, f32, ckv.k_scales);
+        defer ckv_sc_buf.deinit();
+        var b2s_buf = try allocAndUpload(&dev, u32, block_to_slot);
+        defer b2s_buf.deinit();
+        var dummy_buf = try dev.allocShared(n_heads * @sizeOf(u32));
+        defer dummy_buf.deinit();
+        var s1_buf = try dev.allocShared(n_heads * elig_blocks * @sizeOf(f32));
+        defer s1_buf.deinit();
+        var prio_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
+        defer prio_buf.deinit();
+        var sl_b_buf = try dev.allocShared(shortlist_cap * @sizeOf(u32));
+        defer sl_b_buf.deinit();
+        var sl_s_buf = try dev.allocShared(shortlist_cap * @sizeOf(u32));
+        defer sl_s_buf.deinit();
+        var sl_cnt_buf = try dev.allocShared(@sizeOf(u32));
+        defer sl_cnt_buf.deinit();
+        var s2_buf = try dev.allocShared(n_heads * shortlist_cap * @sizeOf(f32));
+        defer s2_buf.deinit();
+        var sel_b0_buf = try dev.allocShared(k_max * @sizeOf(u32));
+        defer sel_b0_buf.deinit();
+        var sel_b1_buf = try dev.allocShared(k_max * @sizeOf(u32));
+        defer sel_b1_buf.deinit();
+        var sel_s_buf = try dev.allocShared(k_max * @sizeOf(u32));
+        defer sel_s_buf.deinit();
+        var meta_buf = try dev.allocShared(8 * @sizeOf(u32));
+        defer meta_buf.deinit();
+        var bs_buf = try dev.allocShared(((elig_blocks + 31) / 32) * @sizeOf(u32));
+        defer bs_buf.deinit();
+        var u_l0_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
+        defer u_l0_buf.deinit();
+        var u_l1_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
+        defer u_l1_buf.deinit();
+        var u_xl_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
+        defer u_xl_buf.deinit();
+        @memset(try u_l0_buf.asSliceMut(f32), 0.0);
+        @memset(try u_l1_buf.asSliceMut(f32), 0.0);
+        const xl_init = try u_xl_buf.asSliceMut(f32);
+        @memset(xl_init, 0.0);
+        xl_init[5] = 0.60;
+
+        var cmd = try queue.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        // Layer 0 (`is_first_layer = true` -> `xlayer_pre_decayed = false`, `decay_xlayer = true`)
+        try lib.encodeP6Stage1ScoreExtremaI8(&enc, metal.BufferSlice.whole(&q0_buf), metal.BufferSlice.whole(&k_min_buf), metal.BufferSlice.whole(&k_max_buf), metal.BufferSlice.whole(&ext_sc_buf), metal.BufferSlice.whole(&s1_buf), elig_blocks, block_size, 1, n_heads, n_kv_heads, head_dim);
+        try lib.encodeP6Stage1SelectShortlistStickyXlayer(&enc, metal.BufferSlice.whole(&s1_buf), metal.BufferSlice.whole(&b2s_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&prio_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), metal.BufferSlice.whole(&u_l0_buf), metal.BufferSlice.whole(&u_xl_buf), elig_blocks, n_heads, shortlist_cap, 1, false, true, cfg_xl.sticky_gamma, true, false, cfg_xl.xlayer_alpha);
+        try lib.encodeP6Stage2ScoreShortlistCkvI8(&enc, metal.BufferSlice.whole(&q0_buf), metal.BufferSlice.whole(&ckv_i8_buf), metal.BufferSlice.whole(&ckv_sc_buf), metal.BufferSlice.whole(&s1_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), metal.BufferSlice.whole(&s2_buf), elig_blocks, shortlist_cap, block_size, n_heads, n_kv_heads, head_dim, 0.0);
+        try lib.encodeP6SelectSubmodularTopKFullXlayer(&enc, metal.BufferSlice.whole(&s2_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&sel_b0_buf), metal.BufferSlice.whole(&sel_s_buf), metal.BufferSlice.whole(&meta_buf), metal.BufferSlice.whole(&bs_buf), metal.BufferSlice.whole(&u_l0_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&u_xl_buf), elig_blocks, shortlist_cap, n_heads, k_max, k_max, 1, false, true, false, true, true, true, false, 0, 0, 0, 0.0, 0, 1.0, cfg_xl.submodular_tau, 0.0, cfg_xl.sticky_gamma, cfg_xl.sticky_beta, cfg_xl.xlayer_alpha);
+        // Layer 1 (`is_first_layer = false` -> `xlayer_pre_decayed = true`, `decay_xlayer = false`)
+        try lib.encodeP6Stage1ScoreExtremaI8(&enc, metal.BufferSlice.whole(&q1_buf), metal.BufferSlice.whole(&k_min_buf), metal.BufferSlice.whole(&k_max_buf), metal.BufferSlice.whole(&ext_sc_buf), metal.BufferSlice.whole(&s1_buf), elig_blocks, block_size, 1, n_heads, n_kv_heads, head_dim);
+        try lib.encodeP6Stage1SelectShortlistStickyXlayer(&enc, metal.BufferSlice.whole(&s1_buf), metal.BufferSlice.whole(&b2s_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&prio_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), metal.BufferSlice.whole(&u_l1_buf), metal.BufferSlice.whole(&u_xl_buf), elig_blocks, n_heads, shortlist_cap, 1, false, true, cfg_xl.sticky_gamma, true, true, cfg_xl.xlayer_alpha);
+        try lib.encodeP6Stage2ScoreShortlistCkvI8(&enc, metal.BufferSlice.whole(&q1_buf), metal.BufferSlice.whole(&ckv_i8_buf), metal.BufferSlice.whole(&ckv_sc_buf), metal.BufferSlice.whole(&s1_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), metal.BufferSlice.whole(&s2_buf), elig_blocks, shortlist_cap, block_size, n_heads, n_kv_heads, head_dim, 0.0);
+        try lib.encodeP6SelectSubmodularTopKFullXlayer(&enc, metal.BufferSlice.whole(&s2_buf), metal.BufferSlice.whole(&sl_b_buf), metal.BufferSlice.whole(&sl_s_buf), metal.BufferSlice.whole(&sl_cnt_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&sel_b1_buf), metal.BufferSlice.whole(&sel_s_buf), metal.BufferSlice.whole(&meta_buf), metal.BufferSlice.whole(&bs_buf), metal.BufferSlice.whole(&u_l1_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&dummy_buf), metal.BufferSlice.whole(&u_xl_buf), elig_blocks, shortlist_cap, n_heads, k_max, k_max, 1, false, true, false, true, true, false, false, 0, 0, 0, 0.0, 0, 1.0, cfg_xl.submodular_tau, 0.0, cfg_xl.sticky_gamma, cfg_xl.sticky_beta, cfg_xl.xlayer_alpha);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "p6_g2_xlayer_2layer");
+
+        var gpu_b0: [k_max]u32 = undefined;
+        var gpu_b1: [k_max]u32 = undefined;
+        try sel_b0_buf.readSlice(u32, &gpu_b0);
+        try sel_b1_buf.readSlice(u32, &gpu_b1);
+        try testing.expectEqualSlices(u32, &cpu_b_l0, &gpu_b0);
+        try testing.expectEqualSlices(u32, &cpu_b_l1, &gpu_b1);
+
+        const gpu_u_l0 = try u_l0_buf.asSliceConst(f32);
+        const gpu_u_l1 = try u_l1_buf.asSliceConst(f32);
+        const gpu_u_xl = try u_xl_buf.asSliceConst(f32);
+        for (0..elig_blocks) |m| {
+            try testing.expectApproxEqAbs(cpu_u_l0[m], gpu_u_l0[m], 2.0e-5);
+            try testing.expectApproxEqAbs(cpu_u_l1[m], gpu_u_l1[m], 2.0e-5);
+            try testing.expectApproxEqAbs(cpu_u_xl[m], gpu_u_xl[m], 2.0e-5);
+        }
+    }
+
+    // End-to-end MetalSession P6-G4 chunk/rollback invariance & MemoryTelemetryRecorder reconciliation!
+    var pw = try buildSyntheticHybridPhotonG2(allocator, 2026_6281, 16, 4);
+    defer pw.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &dev, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    const trigger_toks = [_]u32{ 61, 62 };
+    const cfg_sess = generation.SessionConfig{
+        .mode = .hier_gen,
+        .max_context_tokens = 256,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = 3,
+        .one_softmax_bg_mode = .hier_adaptive,
+        .sparse_router_mode = .p6_g2b_ckv_i8,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_kv_cache_cap_mib = 16,
+        .phase5_prefill_mode = .causal_group_frontier,
+        .prefill_group_q = 16,
+        .p5_pin_sink_blocks = 1,
+        .p5_cache_policy = .causal_salience_hybrid,
+        .p6_router_subblock_count = 2,
+        .p6_router_shortlist_alpha = 4,
+        .p6_router_submodular_tau = 0.75,
+        .p6_causal_turn_trigger_tokens = &trigger_toks,
+        .p6_router_sticky_gamma = 0.85,
+        .p6_router_sticky_beta = 0.35,
+        .p6_router_xlayer_alpha = 0.60,
+    };
+    var bad_hi = cfg_sess;
+    bad_hi.p6_router_xlayer_alpha = 1.25;
+    try testing.expectError(error.InvalidSessionConfig, metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, bad_hi));
+    var bad_lo = cfg_sess;
+    bad_lo.p6_router_xlayer_alpha = -0.1;
+    try testing.expectError(error.InvalidSessionConfig, metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, bad_lo));
+
+    var prompt: [112]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 11 + 5) % 60);
+    prompt[54] = 61;
+    prompt[109] = 62;
+
+    var sess_ref = try metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, cfg_sess);
+    defer sess_ref.deinit();
+    var recorder = try mem_tel.MemoryTelemetryRecorder.init(allocator, &dev, 25);
+    defer recorder.deinit();
+    recorder.bindPhotonObjects(&gpu_w, &sess_ref);
+    sess_ref.attachMemoryHook(recorder.asPhaseHook());
+    defer sess_ref.attachMemoryHook(null);
+
+    try sess_ref.prefill(&prompt);
+    for (recorder.phases.items) |pr| {
+        if (pr.breakdown) |bd| try testing.expect(bd.isFullyReconciled());
+    }
+    try testing.expect(mem_tel.capturePhotonBreakdown(&dev, &gpu_w, &sess_ref, &.{}, &.{}).isFullyReconciled());
+    try testing.expect(sess_ref.p6_xlayer_sticky != null);
+    var any_xl_nz = false;
+    for (try sess_ref.p6_xlayer_sticky.?.asSliceConst(f32)) |v| {
+        if (v > 0.0) {
+            any_xl_nz = true;
+            break;
+        }
+    }
+    try testing.expect(any_xl_nz);
+
+    const ref_logits = try allocator.dupe(f32, try sess_ref.nextLogits());
+    defer allocator.free(ref_logits);
+    var ref_toks: [6]u32 = undefined;
+    for (0..ref_toks.len) |si| ref_toks[si] = (try sess_ref.stepToken()).token;
+    try testing.expect(mem_tel.capturePhotonBreakdown(&dev, &gpu_w, &sess_ref, &.{}, &.{}).isFullyReconciled());
+
+    var sess_split = try metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, cfg_sess);
+    defer sess_split.deinit();
+    try sess_split.prefill(prompt[0..54]);
+    try sess_split.appendTokens(prompt[54..55]);
+    try sess_split.appendTokens(prompt[55..109]);
+    try sess_split.appendTokens(prompt[109..112]);
+
+    const split_logits = try sess_split.nextLogits();
+    var max_err: f32 = 0.0;
+    for (ref_logits, split_logits) |a, b| max_err = @max(max_err, @abs(a - b));
+    try testing.expect(max_err < 3.0e-4);
+
+    var snap = try sess_split.captureCausalSnapshot(allocator);
+    defer snap.deinit();
+    var split_toks: [6]u32 = undefined;
+    for (0..split_toks.len) |si| split_toks[si] = (try sess_split.stepToken()).token;
+    try testing.expectEqualSlices(u32, &ref_toks, &split_toks);
+
+    try sess_split.restoreCausalSnapshot(&snap);
+    var replay_toks: [6]u32 = undefined;
+    for (0..replay_toks.len) |si| replay_toks[si] = (try sess_split.stepToken()).token;
+    try testing.expectEqualSlices(u32, &ref_toks, &replay_toks);
+
+    try sess_split.reset();
+    for (try sess_split.p6_xlayer_sticky.?.asSliceConst(f32)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+}

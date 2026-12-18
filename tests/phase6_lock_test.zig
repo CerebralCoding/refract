@@ -555,6 +555,7 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base; c.op.p6_causal_turn_trigger_enabled = true; c.op.p6_causal_turn_trigger_tokens_csv = "151644,151645"; try expectFail(&loaded, &c); }
     { var c = base; c.op.p6_router_sticky_beta_milli = 250; try expectFail(&loaded, &c); }
     { var c = base; c.op.p6_router_sticky_gamma_milli = 900; try expectFail(&loaded, &c); }
+    { var c = base; c.op.p6_router_xlayer_alpha_milli = 500; try expectFail(&loaded, &c); }
     { var c = base; c.op.recgen_cadence = 8; try expectFail(&loaded, &c); }
     { var c = base; c.op.release_lower_enc_weights = false; try expectFail(&loaded, &c); }
     { var c = base; c.op.retain_encoder_for_multiturn = true; try expectFail(&loaded, &c); }
@@ -581,6 +582,7 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     p6_spec.op.p6_causal_turn_trigger_tokens_csv = "151644,151645,151667,151668";
     p6_spec.op.p6_router_sticky_gamma_milli = 850;
     p6_spec.op.p6_router_sticky_beta_milli = 250;
+    p6_spec.op.p6_router_xlayer_alpha_milli = 500;
     const enc_p6 = try p6l.encodePromotionLockV3FileBytes(allocator, &p6_spec);
     defer allocator.free(enc_p6.bytes);
     var loaded_p6 = try p6l.parseAndVerifyPhase6LockBytes(allocator, enc_p6.bytes);
@@ -593,11 +595,14 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base_p6; c.op.p6_causal_turn_trigger_tokens_csv = "151644,151645"; try expectFail(&loaded_p6, &c); }
     { var c = base_p6; c.op.p6_router_sticky_gamma_milli = 800; try expectFail(&loaded_p6, &c); }
     { var c = base_p6; c.op.p6_router_sticky_beta_milli = 0; try expectFail(&loaded_p6, &c); }
+    { var c = base_p6; c.op.p6_router_xlayer_alpha_milli = 0; try expectFail(&loaded_p6, &c); }
 
     // Negative invariant validation for sticky ranges & turn-trigger token CSV formatting.
     { var bad = p6_spec; bad.op.p6_router_sticky_gamma_milli = -1; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_router_sticky_gamma_milli = 1001; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_router_sticky_beta_milli = -1; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_router_xlayer_alpha_milli = -1; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_router_xlayer_alpha_milli = 1001; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_causal_turn_trigger_tokens_csv = "none"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_causal_turn_trigger_tokens_csv = "151645,151644"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_causal_turn_trigger_tokens_csv = "151644,151644"; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }

@@ -412,7 +412,11 @@ pub const P6Stage1ShortlistParams = extern struct {
     has_block_mask: u32,
     use_sticky: u32 = 0,
     sticky_gamma: f32 = 0.0,
+    use_xlayer: u32 = 0,
+    xlayer_pre_decayed: u32 = 0,
+    xlayer_alpha: f32 = 0.0,
     _pad2: u32 = 0,
+    _pad3: u32 = 0,
 };
 
 pub const P6Stage2ScoreCkvI8Params = extern struct {
@@ -442,7 +446,15 @@ pub const P6SubmodularTopKParams = extern struct {
     adaptive_thresh: f32,
     sticky_gamma: f32 = 0.0,
     sticky_beta: f32 = 0.0,
-    _pad3: u32 = 0,
+    emit_hier_bg: u32 = 0,
+    bg_tree_l1_base: u32 = 0,
+    bg_tree_l2_base: u32 = 0,
+    bg_tree_l3_base: u32 = 0,
+    bg_l0_log_w: f32 = 0.0,
+    bg_out_cap: u32 = 0,
+    use_xlayer: u32 = 0,
+    decay_xlayer: u32 = 0,
+    xlayer_alpha: f32 = 0.0,
 };
 
 pub const CausalSdpaSwaCkvI8BgIndirectParams = extern struct {
@@ -457,7 +469,7 @@ pub const CausalSdpaSwaCkvI8BgIndirectParams = extern struct {
     n_heads: u32,
     n_kv_heads: u32,
     head_dim: u32,
-    _pad0: u32 = 0,
+    bg_count_from_meta: u32 = 0,
     scale: f32,
     bg_l0_log_w: f32,
     _pad1: u32 = 0,
@@ -500,9 +512,9 @@ comptime {
     std.debug.assert(@sizeOf(CausalSdpaGroupFrontierParams) == 64);
     std.debug.assert(@sizeOf(BuildKvExtremaI8Params) == 32);
     std.debug.assert(@sizeOf(P6Stage1ScoreExtremaParams) == 32);
-    std.debug.assert(@sizeOf(P6Stage1ShortlistParams) == 32);
+    std.debug.assert(@sizeOf(P6Stage1ShortlistParams) == 48);
     std.debug.assert(@sizeOf(P6Stage2ScoreCkvI8Params) == 32);
-    std.debug.assert(@sizeOf(P6SubmodularTopKParams) == 64);
+    std.debug.assert(@sizeOf(P6SubmodularTopKParams) == 96);
     std.debug.assert(@sizeOf(CausalSdpaSwaCkvI8BgIndirectParams) == 64);
 }
 
@@ -4335,6 +4347,9 @@ pub const PhotonKernelLib = struct {
         {
             return error.InvalidThreadgroupSize;
         }
+        if (self.p6_stage1_score_extrema_i8_f32.max_total_threads_per_threadgroup < 128) {
+            return error.InvalidThreadgroupSize;
+        }
         const params = P6Stage1ScoreExtremaParams{
             .elig_blocks = try checkedU32(elig_blocks),
             .block_size = try checkedU32(block_size),
@@ -4346,8 +4361,8 @@ pub const PhotonKernelLib = struct {
         };
         try enc.dispatchThreadgroups(
             &self.p6_stage1_score_extrema_i8_f32,
-            .{ @intCast(elig_blocks), @intCast(n_heads), 1 },
-            .{ 32, 1, 1 },
+            .{ divCeilU64(@intCast(elig_blocks), 4), @intCast(n_kv_heads), 1 },
+            .{ 128, 1, 1 },
             &.{
                 q.binding(0),
                 k_min_i8.binding(1),
@@ -4416,6 +4431,55 @@ pub const PhotonKernelLib = struct {
         use_sticky: bool,
         sticky_gamma: f32,
     ) MetalError!void {
+        return self.encodeP6Stage1SelectShortlistStickyXlayer(
+            enc,
+            stage1_head_scores,
+            block_to_ckv_slot,
+            block_mask,
+            scratch_prio,
+            out_shortlist_blocks,
+            out_shortlist_slots,
+            out_shortlist_count,
+            sticky_scores,
+            sticky_scores,
+            elig_blocks,
+            n_heads,
+            shortlist_cap,
+            pin_sink_blocks,
+            has_block_mask,
+            use_sticky,
+            sticky_gamma,
+            false,
+            false,
+            0.0,
+        );
+    }
+
+    /// Phase VI (P6-G2 Wave 8C-H1): Stage-1 head-normalized shortlist selection with optional
+    /// per-layer sticky boost AND strictly causal forward cross-layer sticky boost.
+    pub fn encodeP6Stage1SelectShortlistStickyXlayer(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage1_head_scores: BufferSlice,
+        block_to_ckv_slot: BufferSlice,
+        block_mask: BufferSlice,
+        scratch_prio: BufferSlice,
+        out_shortlist_blocks: BufferSlice,
+        out_shortlist_slots: BufferSlice,
+        out_shortlist_count: BufferSlice,
+        sticky_scores: BufferSlice,
+        xlayer_sticky_scores: BufferSlice,
+        elig_blocks: usize,
+        n_heads: usize,
+        shortlist_cap: usize,
+        pin_sink_blocks: usize,
+        has_block_mask: bool,
+        use_sticky: bool,
+        sticky_gamma: f32,
+        use_xlayer: bool,
+        xlayer_pre_decayed: bool,
+        xlayer_alpha: f32,
+    ) MetalError!void {
         if (n_heads == 0 or n_heads > 64 or shortlist_cap > 256) {
             return error.InvalidThreadgroupSize;
         }
@@ -4430,6 +4494,9 @@ pub const PhotonKernelLib = struct {
             .has_block_mask = if (has_block_mask) 1 else 0,
             .use_sticky = if (use_sticky) 1 else 0,
             .sticky_gamma = sticky_gamma,
+            .use_xlayer = if (use_xlayer) 1 else 0,
+            .xlayer_pre_decayed = if (xlayer_pre_decayed) 1 else 0,
+            .xlayer_alpha = xlayer_alpha,
         };
         try enc.dispatchThreadgroups(
             &self.p6_stage1_select_shortlist_f32,
@@ -4444,8 +4511,9 @@ pub const PhotonKernelLib = struct {
                 out_shortlist_slots.binding(5),
                 out_shortlist_count.binding(6),
                 sticky_scores.binding(7),
+                xlayer_sticky_scores.binding(8),
             },
-            &.{BytesBinding.fromValue(P6Stage1ShortlistParams, &params, 8)},
+            &.{BytesBinding.fromValue(P6Stage1ShortlistParams, &params, 9)},
         );
     }
 
@@ -4487,7 +4555,7 @@ pub const PhotonKernelLib = struct {
         };
         try enc.dispatchThreadgroups(
             &self.p6_stage2_score_shortlist_ckv_i8_f32,
-            .{ @intCast(max_shortlist_stride), @intCast(n_heads), 1 },
+            .{ @intCast(max_shortlist_stride), @intCast(n_kv_heads), 1 },
             .{ 32, 1, 1 },
             &.{
                 q.binding(0),
@@ -4591,6 +4659,169 @@ pub const PhotonKernelLib = struct {
         sticky_gamma: f32,
         sticky_beta: f32,
     ) MetalError!void {
+        return self.encodeP6SelectSubmodularTopKFull(
+            enc,
+            stage2_head_scores,
+            shortlist_blocks,
+            shortlist_slots,
+            shortlist_count_buf,
+            head_weights,
+            out_selected_blocks,
+            out_selected_slots,
+            out_router_meta,
+            out_selected_bitset,
+            sticky_scores,
+            head_weights,
+            head_weights,
+            elig_blocks,
+            max_shortlist_stride,
+            n_heads,
+            k_min,
+            k_max,
+            pin_sink_blocks,
+            use_head_weights,
+            require_resident,
+            write_bitset,
+            use_sticky,
+            false,
+            0,
+            0,
+            0,
+            0.0,
+            0,
+            inv_temp,
+            submodular_tau,
+            adaptive_thresh,
+            sticky_gamma,
+            sticky_beta,
+        );
+    }
+
+    /// Phase VI (P6-G2 Wave 8C): Full submodular Top-K with optional sticky persistence AND
+    /// GPU-native disjoint hierarchical background frontier emission (`L3->L2->L1->L0`) into
+    /// `out_bg_node_ids`/`out_bg_log_w` + `out_router_meta[4] = bg_count` (0 extra dispatches).
+    pub fn encodeP6SelectSubmodularTopKFull(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage2_head_scores: BufferSlice,
+        shortlist_blocks: BufferSlice,
+        shortlist_slots: BufferSlice,
+        shortlist_count_buf: BufferSlice,
+        head_weights: BufferSlice,
+        out_selected_blocks: BufferSlice,
+        out_selected_slots: BufferSlice,
+        out_router_meta: BufferSlice,
+        out_selected_bitset: BufferSlice,
+        sticky_scores: BufferSlice,
+        out_bg_node_ids: BufferSlice,
+        out_bg_log_w: BufferSlice,
+        elig_blocks: usize,
+        max_shortlist_stride: usize,
+        n_heads: usize,
+        k_min: usize,
+        k_max: usize,
+        pin_sink_blocks: usize,
+        use_head_weights: bool,
+        require_resident: bool,
+        write_bitset: bool,
+        use_sticky: bool,
+        emit_hier_bg: bool,
+        bg_tree_l1_base: usize,
+        bg_tree_l2_base: usize,
+        bg_tree_l3_base: usize,
+        bg_l0_log_w: f32,
+        bg_out_cap: usize,
+        inv_temp: f32,
+        submodular_tau: f32,
+        adaptive_thresh: f32,
+        sticky_gamma: f32,
+        sticky_beta: f32,
+    ) MetalError!void {
+        return self.encodeP6SelectSubmodularTopKFullXlayer(
+            enc,
+            stage2_head_scores,
+            shortlist_blocks,
+            shortlist_slots,
+            shortlist_count_buf,
+            head_weights,
+            out_selected_blocks,
+            out_selected_slots,
+            out_router_meta,
+            out_selected_bitset,
+            sticky_scores,
+            out_bg_node_ids,
+            out_bg_log_w,
+            sticky_scores,
+            elig_blocks,
+            max_shortlist_stride,
+            n_heads,
+            k_min,
+            k_max,
+            pin_sink_blocks,
+            use_head_weights,
+            require_resident,
+            write_bitset,
+            use_sticky,
+            false,
+            false,
+            emit_hier_bg,
+            bg_tree_l1_base,
+            bg_tree_l2_base,
+            bg_tree_l3_base,
+            bg_l0_log_w,
+            bg_out_cap,
+            inv_temp,
+            submodular_tau,
+            adaptive_thresh,
+            sticky_gamma,
+            sticky_beta,
+            0.0,
+        );
+    }
+
+    /// Phase VI (P6-G2 Wave 8C-H1): Full submodular Top-K with per-layer sticky, strictly causal
+    /// forward cross-layer sticky propagation (`u_xlayer`), and GPU-native disjoint hierarchical bg frontier.
+    pub fn encodeP6SelectSubmodularTopKFullXlayer(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage2_head_scores: BufferSlice,
+        shortlist_blocks: BufferSlice,
+        shortlist_slots: BufferSlice,
+        shortlist_count_buf: BufferSlice,
+        head_weights: BufferSlice,
+        out_selected_blocks: BufferSlice,
+        out_selected_slots: BufferSlice,
+        out_router_meta: BufferSlice,
+        out_selected_bitset: BufferSlice,
+        sticky_scores: BufferSlice,
+        out_bg_node_ids: BufferSlice,
+        out_bg_log_w: BufferSlice,
+        xlayer_sticky_scores: BufferSlice,
+        elig_blocks: usize,
+        max_shortlist_stride: usize,
+        n_heads: usize,
+        k_min: usize,
+        k_max: usize,
+        pin_sink_blocks: usize,
+        use_head_weights: bool,
+        require_resident: bool,
+        write_bitset: bool,
+        use_sticky: bool,
+        use_xlayer: bool,
+        decay_xlayer: bool,
+        emit_hier_bg: bool,
+        bg_tree_l1_base: usize,
+        bg_tree_l2_base: usize,
+        bg_tree_l3_base: usize,
+        bg_l0_log_w: f32,
+        bg_out_cap: usize,
+        inv_temp: f32,
+        submodular_tau: f32,
+        adaptive_thresh: f32,
+        sticky_gamma: f32,
+        sticky_beta: f32,
+        xlayer_alpha: f32,
+    ) MetalError!void {
         if (n_heads == 0 or n_heads > 64 or max_shortlist_stride > 256 or k_min > k_max) {
             return error.InvalidThreadgroupSize;
         }
@@ -4613,6 +4844,15 @@ pub const PhotonKernelLib = struct {
             .adaptive_thresh = adaptive_thresh,
             .sticky_gamma = sticky_gamma,
             .sticky_beta = sticky_beta,
+            .emit_hier_bg = if (emit_hier_bg) 1 else 0,
+            .bg_tree_l1_base = try checkedU32(bg_tree_l1_base),
+            .bg_tree_l2_base = try checkedU32(bg_tree_l2_base),
+            .bg_tree_l3_base = try checkedU32(bg_tree_l3_base),
+            .bg_l0_log_w = bg_l0_log_w,
+            .bg_out_cap = try checkedU32(bg_out_cap),
+            .use_xlayer = if (use_xlayer) 1 else 0,
+            .decay_xlayer = if (decay_xlayer) 1 else 0,
+            .xlayer_alpha = xlayer_alpha,
         };
         try enc.dispatchThreadgroups(
             &self.p6_select_submodular_topk_f32,
@@ -4629,8 +4869,11 @@ pub const PhotonKernelLib = struct {
                 out_router_meta.binding(7),
                 out_selected_bitset.binding(8),
                 sticky_scores.binding(9),
+                out_bg_node_ids.binding(10),
+                out_bg_log_w.binding(11),
+                xlayer_sticky_scores.binding(12),
             },
-            &.{BytesBinding.fromValue(P6SubmodularTopKParams, &params, 10)},
+            &.{BytesBinding.fromValue(P6SubmodularTopKParams, &params, 13)},
         );
     }
 
@@ -4669,6 +4912,77 @@ pub const PhotonKernelLib = struct {
         n_kv_heads: usize,
         head_dim: usize,
     ) MetalError!void {
+        return self.encodeCausalSdpaSwaCkvI8BgIndirectEx(
+            enc,
+            q,
+            k_pref,
+            v_pref,
+            k_ckv_i8,
+            v_ckv_i8,
+            k_ckv_scales,
+            v_ckv_scales,
+            selected_slots,
+            router_meta,
+            k_ring,
+            v_ring,
+            k_bg,
+            v_bg,
+            bg_log_w,
+            bg_node_ids,
+            selected_bitset,
+            out,
+            prefix_len,
+            elig_blocks,
+            bg_count,
+            bg_use_l0_bitset,
+            false,
+            bg_l0_log_w,
+            block_size,
+            swa_window,
+            start_tok_pos,
+            ring_cap,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        );
+    }
+
+    /// Phase VI (P6-G2 Wave 8C): Extended indirect INT8 recall SDPA supporting GPU-emitted
+    /// hierarchical background frontier counts via `router_meta[4]` (`bg_count_from_meta = true`).
+    pub fn encodeCausalSdpaSwaCkvI8BgIndirectEx(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_ckv_i8: BufferSlice,
+        v_ckv_i8: BufferSlice,
+        k_ckv_scales: BufferSlice,
+        v_ckv_scales: BufferSlice,
+        selected_slots: BufferSlice,
+        router_meta: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_bg: BufferSlice,
+        v_bg: BufferSlice,
+        bg_log_w: BufferSlice,
+        bg_node_ids: BufferSlice,
+        selected_bitset: BufferSlice,
+        out: BufferSlice,
+        prefix_len: usize,
+        elig_blocks: usize,
+        bg_count: usize,
+        bg_use_l0_bitset: bool,
+        bg_count_from_meta: bool,
+        bg_l0_log_w: f32,
+        block_size: usize,
+        swa_window: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
         if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or
             (n_heads % n_kv_heads) != 0 or block_size == 0)
         {
@@ -4689,6 +5003,7 @@ pub const PhotonKernelLib = struct {
             .n_heads = try checkedU32(n_heads),
             .n_kv_heads = try checkedU32(n_kv_heads),
             .head_dim = try checkedU32(head_dim),
+            .bg_count_from_meta = if (bg_count_from_meta) 1 else 0,
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
             .bg_l0_log_w = bg_l0_log_w,
         };

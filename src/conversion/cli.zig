@@ -305,6 +305,7 @@ const CliOptions = struct {
     p6_turn_trigger: bool = false,
     p6_router_sticky_gamma: f32 = 0.85,
     p6_router_sticky_beta: f32 = 0.0,
+    p6_router_xlayer_alpha: f32 = 0.0,
 };
 
 const CliPhase6Mode = enum {
@@ -1316,6 +1317,11 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_router_sticky_beta = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.p6_router_sticky_beta) or opts.p6_router_sticky_beta < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-xlayer-alpha")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_router_xlayer_alpha = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.p6_router_xlayer_alpha) or opts.p6_router_xlayer_alpha < 0.0 or opts.p6_router_xlayer_alpha > 1.0) return error.InvalidArguments;
         } else {
             return error.InvalidArguments;
         }
@@ -2176,6 +2182,7 @@ pub fn main(init: std.process.Init) !void {
                     .p6_causal_turn_trigger_tokens = turn_trig.slice(),
                     .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+                    .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2247,6 +2254,7 @@ pub fn main(init: std.process.Init) !void {
                     .p6_causal_turn_trigger_tokens = turn_trig.slice(),
                     .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+                    .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2489,6 +2497,7 @@ pub fn main(init: std.process.Init) !void {
             .p6_causal_turn_trigger_tokens = turn_trig.slice(),
             .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
             .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+            .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
             .profile_prefill = opts.p5_profile_prefill,
@@ -5374,6 +5383,7 @@ fn runPhase6G1OracleCli(
                     .p6_causal_turn_trigger_tokens = turn_trig.slice(),
                     .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+                    .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                     .capture_exact_kv = true,
                 },
                 win_slices,
@@ -5427,6 +5437,7 @@ fn runPhase6G1OracleCli(
                 .p6_causal_turn_trigger_tokens = turn_trig.slice(),
                 .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                 .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+                .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                 .capture_exact_kv = true,
             },
             win_slices,
@@ -5778,8 +5789,10 @@ fn verifyHoldoutOperatingPointBinding(
     }
     const gamma_milli = conversion.phase6_lock.roundMilliStrict(sess.config.p6_router_sticky_gamma) catch return error.LockBindingMismatch;
     const beta_milli = conversion.phase6_lock.roundMilliStrict(sess.config.p6_router_sticky_beta) catch return error.LockBindingMismatch;
+    const xlayer_milli = conversion.phase6_lock.roundMilliStrict(sess.config.p6_router_xlayer_alpha) catch return error.LockBindingMismatch;
     if (gamma_milli != op.p6_router_sticky_gamma_milli) return error.LockBindingMismatch;
     if (beta_milli != op.p6_router_sticky_beta_milli) return error.LockBindingMismatch;
+    if (xlayer_milli != op.p6_router_xlayer_alpha_milli) return error.LockBindingMismatch;
 }
 
 fn printPhase6NeedleSummary(
@@ -6100,6 +6113,7 @@ fn runPhase6NeedlesCli(
                 .p6_causal_turn_trigger_tokens = turn_trig.slice(),
                 .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                 .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+                .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                 .capture_exact_kv = !is_holdout and !(is_g2b or is_g2b_bexact or ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .f0),
             }).buildSessionConfig();
 
@@ -6178,6 +6192,7 @@ fn runPhase6NeedlesCli(
                     .turn_trigger_enabled = sess.config.p6_causal_turn_trigger_tokens.len > 0,
                     .sticky_gamma = sess.config.p6_router_sticky_gamma,
                     .sticky_beta = sess.config.p6_router_sticky_beta,
+                    .xlayer_alpha = sess.config.p6_router_xlayer_alpha,
                     .budget_infeasible = budget_infeasible_cnt,
                     .mean_prefill_ms = cand_pref_ms * cand_inv,
                     .mean_decode_ms = cand_dec_ms * cand_inv,
@@ -6408,6 +6423,7 @@ fn runPhase6CapabilityCli(
             .p6_causal_turn_trigger_tokens = turn_trig.slice(),
             .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
             .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+            .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .ignore_eos = true,
         });

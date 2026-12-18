@@ -533,6 +533,7 @@ pub fn capturePhotonBreakdown(
             deduper.addBuffer(&p6s.dummy_mask_or_w, &bd.sketches_directory);
         }
         deduper.addOptionalBuffer(&s.p6_sticky_scores, &bd.sketches_directory);
+        deduper.addOptionalBuffer(&s.p6_xlayer_sticky, &bd.sketches_directory);
         deduper.addOptionalBuffer(&s.indexer_k_buf, &bd.sketches_directory);
         deduper.addOptionalBuffer(&s.bg_log_w_buf, &bd.sketches_directory);
         deduper.addOptionalBuffer(&s.bg_frontier_ids, &bd.sketches_directory);

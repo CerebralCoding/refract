@@ -404,6 +404,7 @@ pub const OperatingPointLockV3 = struct {
     p6_causal_turn_trigger_tokens_csv: []const u8 = "none",
     p6_router_sticky_beta_milli: i32 = 0,
     p6_router_sticky_gamma_milli: i32 = 850,
+    p6_router_xlayer_alpha_milli: i32 = 0,
     prefill_mode: []const u8 = "causal_group_frontier",
     recall_halo_blocks: u32 = 1,
     recall_k: u32 = 32,
@@ -453,6 +454,7 @@ pub const OperatingPointLockV3 = struct {
             std.mem.eql(u8, a.p6_causal_turn_trigger_tokens_csv, b.p6_causal_turn_trigger_tokens_csv) and
             a.p6_router_sticky_beta_milli == b.p6_router_sticky_beta_milli and
             a.p6_router_sticky_gamma_milli == b.p6_router_sticky_gamma_milli and
+            a.p6_router_xlayer_alpha_milli == b.p6_router_xlayer_alpha_milli and
             std.mem.eql(u8, a.prefill_mode, b.prefill_mode) and
             a.recall_halo_blocks == b.recall_halo_blocks and
             a.recall_k == b.recall_k and
@@ -482,7 +484,7 @@ comptime {
     if (CAPABILITY_V3_FIELD_COUNT != 9) @compileError("Update canonical encoder when CapabilityBindingV3 changes");
     if (NEEDLE_V3_FIELD_COUNT != 4) @compileError("Update canonical encoder when NeedleBindingV3 changes");
     if (SUITE_V3_FIELD_COUNT != 10) @compileError("Update canonical encoder when SuiteLockEntryV3 changes");
-    if (OP_V3_FIELD_COUNT != 47) @compileError("Update canonical encoder when OperatingPointLockV3 changes");
+    if (OP_V3_FIELD_COUNT != 48) @compileError("Update canonical encoder when OperatingPointLockV3 changes");
 }
 
 pub const Phase6PromotionLockSpec = struct {
@@ -588,6 +590,9 @@ pub fn validateOperatingPointV3Invariants(op: *const OperatingPointLockV3) LockV
         return error.InvalidRangeOrParameter;
     }
     if (op.p6_router_sticky_beta_milli < 0) {
+        return error.InvalidRangeOrParameter;
+    }
+    if (op.p6_router_xlayer_alpha_milli < 0 or op.p6_router_xlayer_alpha_milli > 1000) {
         return error.InvalidRangeOrParameter;
     }
     if (op.p6_causal_turn_trigger_enabled) {
@@ -764,7 +769,7 @@ pub fn encodeCanonicalSpecV3Json(allocator: std.mem.Allocator, spec: *const Phas
     try appendJsonStrField(&js, allocator, "suite_sha256", &spec.needle.suite_sha256, false);
     try js.appendSlice(allocator, "},");
 
-    // Operating point (exact 47 sorted fields)
+    // Operating point (exact 48 sorted fields)
     const op = spec.op;
     try js.appendSlice(allocator, "\"op\":{");
     try js.print(allocator, "\"adaptive_k_max\":{d},", .{op.adaptive_k_max});
@@ -794,6 +799,7 @@ pub fn encodeCanonicalSpecV3Json(allocator: std.mem.Allocator, spec: *const Phas
     try appendJsonStrField(&js, allocator, "p6_causal_turn_trigger_tokens_csv", op.p6_causal_turn_trigger_tokens_csv, true);
     try js.print(allocator, "\"p6_router_sticky_beta_milli\":{d},", .{op.p6_router_sticky_beta_milli});
     try js.print(allocator, "\"p6_router_sticky_gamma_milli\":{d},", .{op.p6_router_sticky_gamma_milli});
+    try js.print(allocator, "\"p6_router_xlayer_alpha_milli\":{d},", .{op.p6_router_xlayer_alpha_milli});
     try appendJsonStrField(&js, allocator, "prefill_mode", op.prefill_mode, true);
     try js.print(allocator, "\"recall_halo_blocks\":{d},", .{op.recall_halo_blocks});
     try js.print(allocator, "\"recall_k\":{d},", .{op.recall_k});
@@ -1114,6 +1120,7 @@ pub fn parseAndVerifyPhase6LockBytes(allocator: std.mem.Allocator, bytes: []cons
             .p6_causal_turn_trigger_tokens_csv = try a.dupe(u8, try reqStr(op_obj, "p6_causal_turn_trigger_tokens_csv")),
             .p6_router_sticky_beta_milli = try reqI32(op_obj, "p6_router_sticky_beta_milli"),
             .p6_router_sticky_gamma_milli = try reqI32(op_obj, "p6_router_sticky_gamma_milli"),
+            .p6_router_xlayer_alpha_milli = try reqI32(op_obj, "p6_router_xlayer_alpha_milli"),
             .prefill_mode = try a.dupe(u8, try reqStr(op_obj, "prefill_mode")),
             .recall_halo_blocks = try reqU32(op_obj, "recall_halo_blocks"),
             .recall_k = try reqU32(op_obj, "recall_k"),

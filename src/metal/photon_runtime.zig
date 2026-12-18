@@ -1150,7 +1150,7 @@ pub const P6RouterGpuScratch = struct {
         errdefer selected_slots.deinit();
         @memset(try selected_slots.asSliceMut(u32), router_p6.INVALID_CKV_SLOT);
 
-        var router_meta = try device.allocShared(4 * @sizeOf(u32));
+        var router_meta = try device.allocShared(8 * @sizeOf(u32));
         errdefer router_meta.deinit();
         @memset(try router_meta.asSliceMut(u32), 0);
 
@@ -1237,10 +1237,22 @@ const P6G2bLayerSdpaCtx = struct {
     adaptive_thresh: f32,
     evicted_slack_bias: f32,
     sticky_scores: BufferSlice,
+    xlayer_sticky_scores: BufferSlice,
     use_sticky: bool,
+    use_xlayer: bool,
+    decay_xlayer: bool,
+    xlayer_pre_decayed: bool,
     sticky_gamma: f32,
     sticky_beta: f32,
+    xlayer_alpha: f32,
     bg_use_l0_bitset: bool,
+    bg_use_hier_gpu: bool,
+    bg_node_ids: BufferSlice,
+    bg_log_w: BufferSlice,
+    bg_tree_l1_base: usize,
+    bg_tree_l2_base: usize,
+    bg_tree_l3_base: usize,
+    bg_out_cap: usize,
     bg_l0_log_w: f32,
 };
 
@@ -2738,6 +2750,7 @@ pub const MetalCausalSessionSnapshot = struct {
     p5_layer_bg_log_w: ?Buffer = null,
     p5_layer_bg_node_ids: ?Buffer = null,
     p6_sticky_scores: ?Buffer = null,
+    p6_xlayer_sticky: ?Buffer = null,
     open_enc_states: []?Buffer = &.{},
     open_enc_counts: [MAX_LEVELS]usize = @splat(0),
     open_bottleneck: ?Buffer = null,
@@ -2826,6 +2839,7 @@ pub const MetalCausalSessionSnapshot = struct {
         if (self.p5_layer_bg_log_w) |*b| b.deinit();
         if (self.p5_layer_bg_node_ids) |*b| b.deinit();
         if (self.p6_sticky_scores) |*b| b.deinit();
+        if (self.p6_xlayer_sticky) |*b| b.deinit();
         for (self.open_enc_states) |*maybe_b| {
             if (maybe_b.*) |*b| b.deinit();
         }
@@ -4527,8 +4541,8 @@ fn encodeP6G2bDecodeLayerAttention(
     );
     enc.memoryBarrier();
 
-    // 2. Stage-1 head-normalized shortlist selection (top-L, sink blocks pinned, optional sticky boost)
-    try kernels.encodeP6Stage1SelectShortlistSticky(
+    // 2. Stage-1 head-normalized shortlist selection (top-L, sink blocks pinned, optional sticky & forward xlayer boost)
+    try kernels.encodeP6Stage1SelectShortlistStickyXlayer(
         enc,
         p6.stage1_scores,
         BufferSlice.whole(&p6s.block_to_ckv_slot),
@@ -4538,6 +4552,7 @@ fn encodeP6G2bDecodeLayerAttention(
         BufferSlice.whole(&p6s.shortlist_slots),
         BufferSlice.whole(&p6s.shortlist_count),
         p6.sticky_scores,
+        p6.xlayer_sticky_scores,
         p6.elig_blocks,
         n_heads,
         p6.shortlist_cap,
@@ -4545,6 +4560,9 @@ fn encodeP6G2bDecodeLayerAttention(
         false,
         p6.use_sticky,
         p6.sticky_gamma,
+        p6.use_xlayer,
+        p6.xlayer_pre_decayed,
+        p6.xlayer_alpha,
     );
     enc.memoryBarrier();
 
@@ -4569,8 +4587,9 @@ fn encodeP6G2bDecodeLayerAttention(
     );
     enc.memoryBarrier();
 
-    // 4. Head-normalized capped-submodular Top-K (`F_tau^sticky(S)`) + resident bitset + post-loop sticky update
-    try kernels.encodeP6SelectSubmodularTopKSticky(
+    // 4. Head-normalized capped-submodular Top-K (`F_tau^sticky(S)`) + bitset or GPU-native disjoint
+    //    hierarchical bg frontier (`L3->L2->L1->L0` into `router_meta[4]`) + post-loop per-layer & xlayer sticky update
+    try kernels.encodeP6SelectSubmodularTopKFullXlayer(
         enc,
         BufferSlice.whole(&p6s.stage2_scores),
         BufferSlice.whole(&p6s.shortlist_blocks),
@@ -4582,6 +4601,9 @@ fn encodeP6G2bDecodeLayerAttention(
         BufferSlice.whole(&p6s.router_meta),
         BufferSlice.whole(&p6s.selected_bitset),
         p6.sticky_scores,
+        p6.bg_node_ids,
+        p6.bg_log_w,
+        p6.xlayer_sticky_scores,
         p6.elig_blocks,
         p6.shortlist_cap,
         n_heads,
@@ -4592,16 +4614,25 @@ fn encodeP6G2bDecodeLayerAttention(
         true,
         p6.bg_use_l0_bitset,
         p6.use_sticky,
+        p6.use_xlayer,
+        p6.decay_xlayer,
+        p6.bg_use_hier_gpu,
+        p6.bg_tree_l1_base,
+        p6.bg_tree_l2_base,
+        p6.bg_tree_l3_base,
+        p6.bg_l0_log_w,
+        p6.bg_out_cap,
         p6.inv_temp,
         p6.submodular_tau,
         p6.adaptive_thresh,
         p6.sticky_gamma,
         p6.sticky_beta,
+        p6.xlayer_alpha,
     );
     enc.memoryBarrier();
 
-    // 5. Lag-0 slot-indirect INT8 recall + bitset-disjoint L0 background 4-region one-softmax SDPA
-    try kernels.encodeCausalSdpaSwaCkvI8BgIndirect(
+    // 5. Lag-0 slot-indirect INT8 recall + disjoint hierarchical/L0 background 4-region one-softmax SDPA
+    try kernels.encodeCausalSdpaSwaCkvI8BgIndirectEx(
         enc,
         q_tok,
         pref_kv.k_cache,
@@ -4616,14 +4647,15 @@ fn encodeP6G2bDecodeLayerAttention(
         ring_kv.v_cache,
         p6.bg_k,
         p6.bg_v,
-        BufferSlice.whole(&p6s.dummy_mask_or_w),
-        BufferSlice.whole(&p6s.dummy_mask_or_w),
+        p6.bg_log_w,
+        p6.bg_node_ids,
         BufferSlice.whole(&p6s.selected_bitset),
         attn_ctx_out,
         prefix_len,
         p6.elig_blocks,
         0,
         p6.bg_use_l0_bitset,
+        p6.bg_use_hier_gpu,
         p6.bg_l0_log_w,
         p6.block_size,
         swa_window,
@@ -6451,6 +6483,7 @@ pub const MetalSession = struct {
     p6_router_scratch: ?P6RouterGpuScratch = null,
     p6_sticky_scores: ?Buffer = null,
     p6_sticky_stride: usize = 0,
+    p6_xlayer_sticky: ?Buffer = null,
     oracle_exact_k: ?MetalKvCache = null,
     bg_log_w_buf: ?Buffer = null,
     bg_frontier_ids: ?Buffer = null,
@@ -6847,6 +6880,7 @@ pub const MetalSession = struct {
             if (!std.math.isFinite(config.p6_router_evicted_slack_bias) or config.p6_router_evicted_slack_bias < 0.0) return error.InvalidSessionConfig;
             if (!std.math.isFinite(config.p6_router_sticky_gamma) or config.p6_router_sticky_gamma < 0.0 or config.p6_router_sticky_gamma > 1.0) return error.InvalidSessionConfig;
             if (!std.math.isFinite(config.p6_router_sticky_beta) or config.p6_router_sticky_beta < 0.0) return error.InvalidSessionConfig;
+            if (!std.math.isFinite(config.p6_router_xlayer_alpha) or config.p6_router_xlayer_alpha < 0.0 or config.p6_router_xlayer_alpha > 1.0) return error.InvalidSessionConfig;
         }
 
         const p6_g2b_active = (bg_cap > 0 and q_aware_router and config.sparse_router_mode == .p6_g2b_ckv_i8);
@@ -6908,6 +6942,13 @@ pub const MetalSession = struct {
             null;
         errdefer if (p6_sticky_scores) |*b| b.deinit();
         if (p6_sticky_scores) |*b| @memset(try b.asSliceMut(f32), 0.0);
+
+        var p6_xlayer_sticky: ?Buffer = if (p6_g2b_active and config.p6_router_xlayer_alpha > 0.0 and bg_cap > 0)
+            try device.allocShared(bg_cap * @sizeOf(f32))
+        else
+            null;
+        errdefer if (p6_xlayer_sticky) |*b| b.deinit();
+        if (p6_xlayer_sticky) |*b| @memset(try b.asSliceMut(f32), 0.0);
 
         const need_per_layer_bg = causal_hier_prefill or p6_perlayer_decode_oracle;
         const p5_layer_bg_stride: usize = if (need_per_layer_bg) @max(bg_cap, 1) else 0;
@@ -7242,6 +7283,7 @@ pub const MetalSession = struct {
             .p6_router_scratch = p6_router_scratch,
             .p6_sticky_scores = p6_sticky_scores,
             .p6_sticky_stride = p6_sticky_stride,
+            .p6_xlayer_sticky = p6_xlayer_sticky,
             .oracle_exact_k = oracle_exact_k,
             .bg_log_w_buf = bg_log_w_buf,
             .bg_frontier_ids = bg_frontier_ids,
@@ -7333,6 +7375,7 @@ pub const MetalSession = struct {
         if (self.p6_extrema_i8) |*ext| ext.deinit();
         if (self.p6_router_scratch) |*p6s| p6s.deinit();
         if (self.p6_sticky_scores) |*b| b.deinit();
+        if (self.p6_xlayer_sticky) |*b| b.deinit();
         if (self.oracle_exact_k) |*ok| ok.deinit();
         if (self.bg_log_w_buf) |*b| b.deinit();
         if (self.bg_frontier_ids) |*b| b.deinit();
@@ -7672,6 +7715,9 @@ pub const MetalSession = struct {
         if (self.p6_sticky_scores) |*b| {
             if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
         }
+        if (self.p6_xlayer_sticky) |*b| {
+            if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
+        }
         if (self.oracle_exact_k) |*ok| {
             try ok.ensureAllocated(self.device);
             ok.reset();
@@ -7938,6 +7984,7 @@ pub const MetalSession = struct {
         if (self.p5_layer_bg_log_w) |*b| snap.p5_layer_bg_log_w = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         if (self.p5_layer_bg_node_ids) |*b| snap.p5_layer_bg_node_ids = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         if (self.p6_sticky_scores) |*b| snap.p6_sticky_scores = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.p6_xlayer_sticky) |*b| snap.p6_xlayer_sticky = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         if (self.open_bottleneck) |*b| snap.open_bottleneck = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         snap.state_buf = try captureBufferBlit(self.device, &cmd, &self.state_buf, &snap.total_gpu_bytes);
         snap.logits_readback = try captureBufferBlit(self.device, &cmd, &self.logits_readback, &snap.total_gpu_bytes);
@@ -8105,6 +8152,9 @@ pub const MetalSession = struct {
         if (snap.p6_sticky_scores) |*src| {
             if (self.p6_sticky_scores) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
         }
+        if (snap.p6_xlayer_sticky) |*src| {
+            if (self.p6_xlayer_sticky) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
         if (snap.open_bottleneck) |*src| {
             if (self.open_bottleneck) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
         }
@@ -8245,6 +8295,9 @@ pub const MetalSession = struct {
         if (self.p6_extrema_i8) |*ext| ext.release();
         if (self.p6_router_scratch) |*p6s| p6s.resetHostVisible();
         if (self.p6_sticky_scores) |*b| {
+            if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
+        }
+        if (self.p6_xlayer_sticky) |*b| {
             if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
         }
         if (self.oracle_exact_k) |*ok| ok.release();
@@ -8727,14 +8780,36 @@ pub const MetalSession = struct {
         const shortlist_cap = @min(elig_blocks, @min(@max(k_max * alpha, k_max), p6s.max_shortlist));
         const adapt_thresh = self.config.p6_router_adaptive_cov_thresh;
         const k_min = if (adapt_thresh > 0.0) @min(@as(usize, self.config.p6_router_k_min), k_max) else k_max;
-        const bg_use_l0 = (self.config.one_softmax_bg_mode != .none);
+        const bg_use_hier_gpu = self.config.one_softmax_bg_mode.isHierarchical() and
+            self.bg_frontier_ids != null and
+            self.bg_log_w_buf != null and
+            self.bg_tree_l1_base > 0;
+        const bg_use_l0 = (self.config.one_softmax_bg_mode != .none) and !bg_use_hier_gpu;
+        const bg_use_l2_l3 = (self.config.one_softmax_bg_mode == .hier_l2 or self.config.one_softmax_bg_mode == .hier_adaptive);
+        const bg_node_ids_slice: BufferSlice = if (bg_use_hier_gpu)
+            BufferSlice.whole(&self.bg_frontier_ids.?)
+        else
+            BufferSlice.whole(&p6s.dummy_mask_or_w);
+        const bg_log_w_slice: BufferSlice = if (bg_use_hier_gpu)
+            BufferSlice.whole(&self.bg_log_w_buf.?)
+        else
+            BufferSlice.whole(&p6s.dummy_mask_or_w);
+        const bg_out_cap: usize = if (bg_use_hier_gpu)
+            @min(self.bg_frontier_ids.?.logical_bytes / @sizeOf(u32), self.bg_log_w_buf.?.logical_bytes / @sizeOf(f32))
+        else
+            0;
         const bg_l0_lw: f32 = @as(f32, @floatCast(@log(@as(f64, @floatFromInt(meta_stride))))) + self.config.bg_log_w_bias;
+        const full_ord = self.p5FullLayerOrdinal(layer_idx);
         const use_sticky = (self.p6_sticky_scores != null and self.config.p6_router_sticky_beta > 0.0);
         const sticky_slice: BufferSlice = if (use_sticky) blk_st: {
-            const full_ord = self.p5FullLayerOrdinal(layer_idx);
             const off = @as(u64, @intCast(full_ord * self.p6_sticky_stride)) * @sizeOf(f32);
             break :blk_st BufferSlice.at(&self.p6_sticky_scores.?, off);
         } else BufferSlice.whole(&p6s.dummy_mask_or_w);
+        const use_xlayer = (self.p6_xlayer_sticky != null and self.config.p6_router_xlayer_alpha > 0.0);
+        const xlayer_slice: BufferSlice = if (use_xlayer)
+            BufferSlice.whole(&self.p6_xlayer_sticky.?)
+        else
+            BufferSlice.whole(&p6s.dummy_mask_or_w);
 
         return .{
             .ext_k_min_i8 = ext_bufs.k_cache,
@@ -8761,12 +8836,36 @@ pub const MetalSession = struct {
             .adaptive_thresh = adapt_thresh,
             .evicted_slack_bias = self.config.p6_router_evicted_slack_bias,
             .sticky_scores = sticky_slice,
+            .xlayer_sticky_scores = xlayer_slice,
             .use_sticky = use_sticky,
+            .use_xlayer = use_xlayer,
+            .decay_xlayer = use_xlayer and (full_ord == 0),
+            .xlayer_pre_decayed = use_xlayer and (full_ord > 0),
             .sticky_gamma = self.config.p6_router_sticky_gamma,
             .sticky_beta = self.config.p6_router_sticky_beta,
+            .xlayer_alpha = self.config.p6_router_xlayer_alpha,
             .bg_use_l0_bitset = bg_use_l0,
+            .bg_use_hier_gpu = bg_use_hier_gpu,
+            .bg_node_ids = bg_node_ids_slice,
+            .bg_log_w = bg_log_w_slice,
+            .bg_tree_l1_base = if (bg_use_hier_gpu) self.bg_tree_l1_base else 0,
+            .bg_tree_l2_base = if (bg_use_hier_gpu and bg_use_l2_l3) self.bg_tree_l2_base else 0,
+            .bg_tree_l3_base = if (bg_use_hier_gpu and bg_use_l2_l3) self.bg_tree_l3_base else 0,
+            .bg_out_cap = bg_out_cap,
             .bg_l0_log_w = bg_l0_lw,
         };
+    }
+
+    /// Flushes cumulative GPU-emitted hierarchical background node count (`router_meta[5]`)
+    /// from the completed CB into `gpu_stats.one_softmax_bg_chunks_attended` and resets it to 0.
+    fn flushP6G2bHierBgStats(self: *MetalSession) void {
+        if (self.config.sparse_router_mode != .p6_g2b_ckv_i8) return;
+        const p6s = if (self.p6_router_scratch) |*s| s else return;
+        const meta = p6s.router_meta.asSliceMut(u32) catch return;
+        if (meta.len > 5 and meta[5] > 0) {
+            self.gpu_stats.one_softmax_bg_chunks_attended += meta[5];
+            meta[5] = 0;
+        }
     }
 
     /// Reads the already-completed shared-memory G2-B router outputs after a decode/prefill CB completes
@@ -8774,6 +8873,7 @@ pub const MetalSession = struct {
     /// causal salience updates into `p6_cache_dir`.
     fn syncP6G2bPostSubmitReadback(self: *MetalSession, step_id: u64, elig_blocks: usize) void {
         if (self.config.sparse_router_mode != .p6_g2b_ckv_i8 or elig_blocks == 0) return;
+        self.flushP6G2bHierBgStats();
         const p6s = if (self.p6_router_scratch) |*s| s else return;
         const meta = p6s.router_meta.asSliceConst(u32) catch return;
         const sel_blks = p6s.selected_blocks.asSliceConst(u32) catch return;
@@ -10534,9 +10634,11 @@ pub const MetalSession = struct {
                     cfg.n_kv_heads,
                     cfg.head_dim,
                 );
-                if (p6_ctx.bg_use_l0_bitset) {
+                if (p6_ctx.bg_use_l0_bitset or p6_ctx.bg_use_hier_gpu) {
                     self.gpu_stats.one_softmax_bg_dispatches += 1;
-                    self.gpu_stats.one_softmax_bg_chunks_attended += @intCast(p6_ctx.elig_blocks);
+                    if (p6_ctx.bg_use_l0_bitset) {
+                        self.gpu_stats.one_softmax_bg_chunks_attended += @intCast(p6_ctx.elig_blocks);
+                    }
                 }
             } else if (bg_count_step > 0) {
                 const bg_kv = try self.bg_summary_kv.?.layerBuffers(layer_idx);
@@ -11151,9 +11253,11 @@ pub const MetalSession = struct {
                 null;
             const p6_g2b_ctx_layer = if (m == 1 and p6_elig_step > 0) try self.buildP6G2bLayerCtx(layer_idx, p6_elig_step) else null;
             if (p6_g2b_ctx_layer) |p6_ctx| {
-                if (p6_ctx.bg_use_l0_bitset) {
+                if (p6_ctx.bg_use_l0_bitset or p6_ctx.bg_use_hier_gpu) {
                     self.gpu_stats.one_softmax_bg_dispatches += 1;
-                    self.gpu_stats.one_softmax_bg_chunks_attended += @intCast(p6_ctx.elig_blocks);
+                    if (p6_ctx.bg_use_l0_bitset) {
+                        self.gpu_stats.one_softmax_bg_chunks_attended += @intCast(p6_ctx.elig_blocks);
+                    }
                 }
             }
             if (stack.precision == .f32 and !stack.has_hint8 and !cfg.has_attn_output_gate and bg_ctx_opt == null and p6_g2b_ctx_layer == null) {
@@ -12559,6 +12663,11 @@ pub const MetalSession = struct {
                             BufferSlice.at(&self.p6_sticky_scores.?, @as(u64, @intCast(cur_full_ord * self.p6_sticky_stride)) * @sizeOf(f32))
                         else
                             BufferSlice.whole(&p6s.dummy_mask_or_w);
+                        const use_xlayer = (self.p6_xlayer_sticky != null and self.config.p6_router_xlayer_alpha > 0.0);
+                        const xlayer_slice: BufferSlice = if (use_xlayer)
+                            BufferSlice.whole(&self.p6_xlayer_sticky.?)
+                        else
+                            BufferSlice.whole(&p6s.dummy_mask_or_w);
 
                         // Row 0 of `q_tok` is strictly `q_a` (NEVER rows a+1 .. b-1)!
                         try self.kernels.encodeP6Stage1ScoreExtremaI8(
@@ -12576,7 +12685,7 @@ pub const MetalSession = struct {
                             cfg.head_dim,
                         );
                         enc.memoryBarrier();
-                        try self.kernels.encodeP6Stage1SelectShortlistSticky(
+                        try self.kernels.encodeP6Stage1SelectShortlistStickyXlayer(
                             &enc,
                             BufferSlice.whole(&self.router_raw_scores.?),
                             BufferSlice.whole(&p6s.block_to_ckv_slot),
@@ -12586,6 +12695,7 @@ pub const MetalSession = struct {
                             BufferSlice.whole(&p6s.shortlist_slots),
                             BufferSlice.whole(&p6s.shortlist_count),
                             sticky_slice,
+                            xlayer_slice,
                             elig_blocks,
                             cfg.n_heads,
                             sl_cap,
@@ -12593,6 +12703,9 @@ pub const MetalSession = struct {
                             false,
                             use_sticky,
                             self.config.p6_router_sticky_gamma,
+                            use_xlayer,
+                            use_xlayer and (cur_full_ord > 0),
+                            self.config.p6_router_xlayer_alpha,
                         );
                         enc.memoryBarrier();
                         try self.kernels.encodeP6Stage2ScoreShortlistCkvI8(
@@ -12614,7 +12727,7 @@ pub const MetalSession = struct {
                             self.config.p6_router_evicted_slack_bias,
                         );
                         enc.memoryBarrier();
-                        try self.kernels.encodeP6SelectSubmodularTopKSticky(
+                        try self.kernels.encodeP6SelectSubmodularTopKFullXlayer(
                             &enc,
                             BufferSlice.whole(&p6s.stage2_scores),
                             BufferSlice.whole(&p6s.shortlist_blocks),
@@ -12626,6 +12739,9 @@ pub const MetalSession = struct {
                             BufferSlice.whole(&p6s.router_meta),
                             BufferSlice.whole(&p6s.selected_bitset),
                             sticky_slice,
+                            BufferSlice.whole(&p6s.dummy_mask_or_w),
+                            BufferSlice.whole(&p6s.dummy_mask_or_w),
+                            xlayer_slice,
                             elig_blocks,
                             sl_cap,
                             cfg.n_heads,
@@ -12636,11 +12752,20 @@ pub const MetalSession = struct {
                             req_res,
                             false,
                             use_sticky,
+                            use_xlayer,
+                            use_xlayer and (cur_full_ord == 0),
+                            false,
+                            0,
+                            0,
+                            0,
+                            0.0,
+                            0,
                             self.config.router_inv_temp,
                             self.config.p6_router_submodular_tau,
                             adapt_th,
                             self.config.p6_router_sticky_gamma,
                             self.config.p6_router_sticky_beta,
+                            self.config.p6_router_xlayer_alpha,
                         );
                         enc.end();
                         enc_active = false;
@@ -19715,6 +19840,7 @@ pub const MetalSession = struct {
 
             const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "recgen_fused_greedy");
             self.recordCommandTiming(sample, false, 1);
+            self.flushP6G2bHierBgStats();
 
             const toks_out = try self.greedy_tok_buf.asSliceConst(u32);
             var open_pos = snaps[0].open_tokens_len;
@@ -20056,7 +20182,8 @@ pub const MetalSession = struct {
             (if (self.p5_cache_single_slot_buf) |*b| b.allocated_bytes else 0);
         const p6_extrema_alloc: u64 = if (self.p6_extrema_i8) |*ext| ext.allocatedBytes() else 0;
         const p6_scratch_alloc: u64 = (if (self.p6_router_scratch) |*p6s| p6s.allocatedBytes() else 0) +
-            (if (self.p6_sticky_scores) |*b| b.allocated_bytes else 0);
+            (if (self.p6_sticky_scores) |*b| b.allocated_bytes else 0) +
+            (if (self.p6_xlayer_sticky) |*b| b.allocated_bytes else 0);
         const p6_cache_dir_bytes: u64 = if (self.p6_cache_dir) |*d| d.directoryBytes() else 0;
         const recall_sub_total = recall_kv_alloc + bg_alloc + bg_mm_alloc + p6_extrema_alloc + p6_scratch_alloc + router_scratch_alloc + indexer_k_alloc + ckv_sub_alloc + p5_extrema_bytes + p5_qpool_bytes + p5_cache_dir_bytes + p6_cache_dir_bytes;
 

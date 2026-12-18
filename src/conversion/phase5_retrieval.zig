@@ -1452,6 +1452,7 @@ pub const G3NeedleCliConfig = struct {
     p6_causal_turn_trigger_tokens: []const u32 = &.{},
     p6_router_sticky_gamma: f32 = 0.85,
     p6_router_sticky_beta: f32 = 0.0,
+    p6_router_xlayer_alpha: f32 = 0.0,
     include_assistant_eos: bool = false,
     measurement_mode: []const u8 = "direct_monotonic",
     build_git_sha: ?[]const u8 = null,
@@ -1797,6 +1798,7 @@ fn runCandidateNeedlesMetal(
         .p6_causal_turn_trigger_tokens = cfg.p6_causal_turn_trigger_tokens,
         .p6_router_sticky_gamma = cfg.p6_router_sticky_gamma,
         .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
+        .p6_router_xlayer_alpha = cfg.p6_router_xlayer_alpha,
     });
     defer sess.deinit();
 
