@@ -514,3 +514,64 @@ test "P6-CORPUS: native-only calibration band gate catches floor/ceiling/truncat
     try testing.expect(rep_bad.per_category[p6cap.CapabilityCategory.math.idx()].floor_trapped);
     try testing.expect(rep_bad.per_category[p6cap.CapabilityCategory.long_grounded_qa.idx()].ceiling_trapped);
 }
+
+test "P6-CORPUS-disk-guard: statvfs floor, directory budget, and fail-closed acquisition cleanup" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Free-space floor succeeds for 1 MiB (both existing dir and non-existent nested target path).
+    const avail_cwd = try p6c.checkAvailableDiskSpaceBytes(".", 1024 * 1024);
+    try testing.expect(avail_cwd >= 1024 * 1024);
+    const avail_nested = try p6c.checkAvailableDiskSpaceBytes("zig-out/nonexistent-disk-guard-probe/sub/out.rfrt", 1024 * 1024);
+    try testing.expect(avail_nested >= 1024 * 1024);
+
+    // 2. Impossibly large floor MUST fail closed with InsufficientDiskSpace.
+    try testing.expectError(
+        error.InsufficientDiskSpace,
+        p6c.checkAvailableDiskSpaceBytes(".", std.math.maxInt(u64) / 2),
+    );
+
+    // 3. Protected & non-acquisition paths MUST be rejected by auto-cleanup guard.
+    const unsafe_paths = [_][]const u8{
+        "",
+        ".",
+        "..",
+        "/",
+        "zig-out",
+        "zig-out/models",
+        "zig-out/hf-cache",
+        "zig-out/hf-cache/Qwen3.8-27B",
+        "zig-out/hf-cache/refract-phase4/acquisition",
+        "zig-out/phase5-confirm",
+        "zig-out/phase6-corpus",
+        "zig-out/bin",
+        "docs/experiments/wsp",
+        "zig-out/hf-cache/refract-phase6/acquisition/../../models",
+        "zig-out/hf-cache/refract-phase6/acquisition/tokens.bin",
+    };
+    for (unsafe_paths) |p| {
+        try testing.expect(!p6c.isSafePhase6AcquisitionCleanupPath(p));
+        try testing.expectError(error.UnsafeCleanupPath, p6c.cleanupSafePhase6AcquisitionCache(io, p));
+    }
+
+    // 4. Dedicated Phase VI acquisition paths are accepted, measured, and auto-cleaned safely.
+    try testing.expect(p6c.isSafePhase6AcquisitionCleanupPath("zig-out/hf-cache/refract-phase6/acquisition"));
+    try testing.expect(p6c.isSafePhase6AcquisitionCleanupPath("zig-out/phase6-acq"));
+
+    const tmp_acq = "zig-out/test-tmp-phase6-acq/disk-guard";
+    std.Io.Dir.cwd().deleteTree(io, tmp_acq) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_acq);
+    defer std.Io.Dir.cwd().deleteTree(io, "zig-out/test-tmp-phase6-acq") catch {};
+
+    const shard_path = try std.fmt.allocPrint(allocator, "{s}/shard.jsonl", .{tmp_acq});
+    defer allocator.free(shard_path);
+    const payload: [1024]u8 = @splat('x');
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = shard_path, .data = &payload });
+
+    const sz_before = try p6c.computeDirectorySizeBytes(allocator, io, tmp_acq);
+    try testing.expectEqual(@as(u64, 1024), sz_before);
+
+    try p6c.cleanupSafePhase6AcquisitionCache(io, tmp_acq);
+    const sz_after = try p6c.computeDirectorySizeBytes(allocator, io, tmp_acq);
+    try testing.expectEqual(@as(u64, 0), sz_after);
+}

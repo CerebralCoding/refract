@@ -306,6 +306,8 @@ const CliOptions = struct {
     p6_router_sticky_gamma: f32 = 0.85,
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
+    min_free_disk_gib: u64 = conversion.phase6_corpus.DEFAULT_MIN_FREE_DISK_GIB,
+    keep_acq_cache: bool = false,
 };
 
 const CliPhase6Mode = enum {
@@ -1322,6 +1324,12 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_router_xlayer_alpha = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.p6_router_xlayer_alpha) or opts.p6_router_xlayer_alpha < 0.0 or opts.p6_router_xlayer_alpha > 1.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--min-free-disk-gib")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.min_free_disk_gib = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--keep-acq-cache")) {
+            opts.keep_acq_cache = true;
         } else {
             return error.InvalidArguments;
         }
@@ -1996,6 +2004,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // Fail-closed disk-space floor before any large conversion/RFRT export output.
+    const min_free_disk_bytes = conversion.phase6_corpus.gibToBytesSat(opts.min_free_disk_gib);
+    if (opts.export_rfrt_path) |epath| {
+        _ = try conversion.phase6_corpus.checkAvailableDiskSpaceBytes(epath, min_free_disk_bytes);
+    }
+
     // Experimental Phase VI modes (`g1_oracle`, `g0_corpus_build`, `g0_needles`, `g5_capability`, `lock_v3_verify`)
     if (opts.phase6_mode) |p6_mode| {
         try runPhase6Cli(gpa, io, opts, p6_mode, out);
@@ -2266,6 +2280,7 @@ pub fn main(init: std.process.Init) !void {
             },
             // --- P5-G7 (build_confirm_corpus & g7_capability) dispatch block ---
             .build_confirm_corpus => {
+                _ = try conversion.phase6_corpus.checkAvailableDiskSpaceBytes(opts.p5_confirm_out_dir, min_free_disk_bytes);
                 try conversion.phase5_confirm_builder.runBuildConfirmCorpusCli(gpa, io, .{
                     .hf_dir = opts.hf_dir,
                     .p4_base_dir = opts.phase4_base_dir,
@@ -2618,6 +2633,9 @@ pub fn main(init: std.process.Init) !void {
         }, out);
         return;
     }
+
+    // Fail-closed disk-space check before main/WSP conversion writes model checkpoints into `opts.out_dir`.
+    _ = try conversion.phase6_corpus.checkAvailableDiskSpaceBytes(opts.out_dir, min_free_disk_bytes);
 
     // Track F Streaming WSP / Offline-Teacher / Frozen-Backbone LoRA fast path (O(1 layer) teacher UMA!)
     if (opts.wsp_init or opts.offline_teacher_cache != null or opts.lora_rank > 0) {
@@ -5533,9 +5551,19 @@ fn runPhase6CorpusBuildCli(
 ) !void {
     const p6c = conversion.phase6_corpus;
     try p6c.validatePhase6OutputPath(opts.p6_out_dir);
+    const min_free_disk_bytes = p6c.gibToBytesSat(opts.min_free_disk_gib);
+    _ = try p6c.checkAvailableDiskSpaceBytes(opts.p6_out_dir, min_free_disk_bytes);
 
     if (opts.p6_acquire_fresh) {
-        const fetched = try p6c.acquirePhase6FreshHfPages(allocator, io, opts.p6_acq_dir, opts.p6_acq_pages_per_block, out);
+        const fetched = try p6c.acquirePhase6FreshHfPagesBounded(
+            allocator,
+            io,
+            opts.p6_acq_dir,
+            opts.p6_acq_pages_per_block,
+            min_free_disk_bytes,
+            p6c.MAX_ACQUISITION_CACHE_BYTES,
+            out,
+        );
         try out.print("[P6-CORPUS] Acquired {d} fresh HF page(s) into {s}\n", .{ fetched, opts.p6_acq_dir });
     }
 
@@ -5735,6 +5763,7 @@ fn runPhase6CorpusBuildCli(
         return error.InvalidArguments;
     }
 
+    _ = try p6c.checkAvailableDiskSpaceBytes(opts.p6_out_dir, min_free_disk_bytes);
     var summary = try p6c.buildPhase6CorpusFromCandidates(allocator, io, .{
         .out_dir = opts.p6_out_dir,
         .enforce_min_128k_domains = opts.p6_enforce_128k_domains,
@@ -5758,6 +5787,15 @@ fn runPhase6CorpusBuildCli(
             summary.holdout_manifest_sha256[0..16],
         },
     );
+
+    if (summary.disjointness.isZeroLeak() and !opts.keep_acq_cache) {
+        if (p6c.isSafePhase6AcquisitionCleanupPath(opts.p6_acq_dir)) {
+            try p6c.cleanupSafePhase6AcquisitionCache(io, opts.p6_acq_dir);
+            try out.print("[P6-CORPUS] Auto-cleaned raw acquisition cache: {s}\n", .{opts.p6_acq_dir});
+        } else {
+            try out.print("[P6-CORPUS] Skipped auto-cleanup for non-dedicated acquisition path: {s}\n", .{opts.p6_acq_dir});
+        }
+    }
 }
 
 fn verifyHoldoutOperatingPointBinding(

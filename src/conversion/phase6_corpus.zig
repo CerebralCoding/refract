@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const model = @import("../model/mod.zig");
 const serve = @import("../serve/mod.zig");
@@ -19,6 +20,16 @@ pub const DEFAULT_PHASE6_ACQ_DIR: []const u8 = "zig-out/hf-cache/refract-phase6/
 pub const DEFAULT_P4_BASE_DIR: []const u8 = phase5_confirm_builder.DEFAULT_P4_BASE_DIR;
 pub const DEFAULT_P5_CONFIRM_DIR: []const u8 = phase5_confirm_builder.DEFAULT_CONFIRM_OUT_DIR;
 pub const DEFAULT_QWEN38_HF_DIR: []const u8 = phase5_confirm_builder.DEFAULT_QWEN38_HF_DIR;
+
+/// Fail-closed disk-space floor (32 GiB default) before corpus acquisition/writes or large RFRT exports.
+pub const DEFAULT_MIN_FREE_DISK_GIB: u64 = 32;
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = DEFAULT_MIN_FREE_DISK_GIB * 1024 * 1024 * 1024;
+/// Upper bound on raw Phase VI downloaded acquisition cache size (12 GiB default).
+pub const MAX_ACQUISITION_CACHE_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+
+pub fn gibToBytesSat(gib: u64) u64 {
+    return std.math.mul(u64, gib, 1024 * 1024 * 1024) catch std.math.maxInt(u64);
+}
 
 /// Prefix cap in UTF-8 bytes when loading raw candidate documents.
 /// Raised from Phase V's 700 KB to 1.3 MB so full 128K-token prose/science books fit cleanly.
@@ -52,6 +63,10 @@ pub const Phase6CorpusError = error{
     InvalidTokensFile,
     HttpFetchFailed,
     EmptyCorpus,
+    InsufficientDiskSpace,
+    DiskSpaceQueryFailed,
+    AcquisitionBudgetExceeded,
+    UnsafeCleanupPath,
 };
 
 pub const Phase6Partition = enum(u8) {
@@ -228,6 +243,175 @@ pub fn validatePhase6OutputPath(path: []const u8) Phase6CorpusError!void {
             return error.ProtectedHistoricalPath;
         }
     }
+}
+
+const CStatvfs = if (builtin.os.tag.isDarwin()) extern struct {
+    f_bsize: c_ulong,
+    f_frsize: c_ulong,
+    f_blocks: u32, // __darwin_fsblkcnt_t (unsigned int)
+    f_bfree: u32,
+    f_bavail: u32,
+    f_files: u32, // __darwin_fsfilcnt_t (unsigned int)
+    f_ffree: u32,
+    f_favail: u32,
+    f_fsid: c_ulong,
+    f_flag: c_ulong,
+    f_namemax: c_ulong,
+} else extern struct {
+    f_bsize: c_ulong,
+    f_frsize: c_ulong,
+    f_blocks: c_ulong,
+    f_bfree: c_ulong,
+    f_bavail: c_ulong,
+    f_files: c_ulong,
+    f_ffree: c_ulong,
+    f_favail: c_ulong,
+    f_fsid: c_ulong,
+    f_flag: c_ulong,
+    f_namemax: c_ulong,
+    __f_spare: [6]c_int,
+};
+
+extern "c" fn statvfs(path: [*:0]const u8, buf: *CStatvfs) c_int;
+
+fn queryStatvfsOnPath(path: []const u8) ?u64 {
+    if (path.len == 0 or path.len >= std.fs.max_path_bytes) return null;
+    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    var st: CStatvfs = std.mem.zeroes(CStatvfs);
+    if (statvfs(@ptrCast(&zbuf), &st) != 0) return null;
+    const bsize: u64 = if (st.f_frsize > 0) @intCast(st.f_frsize) else @intCast(st.f_bsize);
+    if (bsize == 0) return null;
+    return std.math.mul(u64, @as(u64, st.f_bavail), bsize) catch std.math.maxInt(u64);
+}
+
+/// Queries available non-root disk space (bytes) on the filesystem hosting `dir_path`,
+/// walking up existing ancestor directories (falling back to `"."`) when `dir_path` does not exist yet.
+pub fn queryAvailableDiskSpaceBytes(dir_path: []const u8) Phase6CorpusError!u64 {
+    var cur: []const u8 = if (dir_path.len > 0) dir_path else ".";
+    var depth: usize = 0;
+    while (depth < 32) : (depth += 1) {
+        if (queryStatvfsOnPath(cur)) |avail| return avail;
+        const parent = std.fs.path.dirname(cur) orelse break;
+        if (parent.len == 0 or std.mem.eql(u8, parent, cur)) break;
+        cur = parent;
+    }
+    if (queryStatvfsOnPath(".")) |avail| return avail;
+    return error.DiskSpaceQueryFailed;
+}
+
+/// Fail-closed disk-space guard: verifies at least `min_free_bytes` are available for `dir_path`.
+/// Prints exact available vs required GiB and returns `error.InsufficientDiskSpace` when below floor.
+pub fn checkAvailableDiskSpaceBytes(dir_path: []const u8, min_free_bytes: u64) Phase6CorpusError!u64 {
+    const avail = try queryAvailableDiskSpaceBytes(dir_path);
+    if (avail < min_free_bytes) {
+        const gib_f: f64 = 1024.0 * 1024.0 * 1024.0;
+        std.debug.print(
+            "[DISK-GUARD] FAIL-CLOSED InsufficientDiskSpace for '{s}': available={d:.2} GiB < required={d:.2} GiB\n",
+            .{
+                dir_path,
+                @as(f64, @floatFromInt(avail)) / gib_f,
+                @as(f64, @floatFromInt(min_free_bytes)) / gib_f,
+            },
+        );
+        return error.InsufficientDiskSpace;
+    }
+    return avail;
+}
+
+/// Recursively sums regular file sizes under `dir_path` (returns `0` if `dir_path` does not exist).
+pub fn computeDirectorySizeBytes(allocator: std.mem.Allocator, io: Io, dir_path: []const u8) !u64 {
+    var stack: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stack.items) |p| allocator.free(p);
+        stack.deinit(allocator);
+    }
+    try stack.append(allocator, try allocator.dupe(u8, dir_path));
+
+    var total: u64 = 0;
+    while (stack.items.len > 0) {
+        const cur = stack.pop().?;
+        defer allocator.free(cur);
+
+        var dir = Io.Dir.cwd().openDir(io, cur, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return err,
+        };
+        defer dir.close(io);
+
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            switch (entry.kind) {
+                .file => {
+                    const st = dir.statFile(io, entry.name, .{}) catch continue;
+                    total = std.math.add(u64, total, st.size) catch std.math.maxInt(u64);
+                },
+                .directory => {
+                    try stack.append(allocator, try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cur, entry.name }));
+                },
+                else => {},
+            }
+        }
+    }
+    return total;
+}
+
+/// Strict defense-in-depth safety predicate for automatic Phase VI raw acquisition cache cleanup.
+/// Requires BOTH zero protected/traversal substrings AND a positive dedicated Phase VI acquisition marker.
+pub fn isSafePhase6AcquisitionCleanupPath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (std.mem.eql(u8, path, ".") or std.mem.eql(u8, path, "..") or std.mem.eql(u8, path, "/")) return false;
+
+    // Reject path traversal components ("..").
+    var seg_it = std.mem.splitScalar(u8, path, '/');
+    while (seg_it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+
+    // Reject all immutable P1-P5 paths.
+    validatePhase6OutputPath(path) catch return false;
+
+    // Reject models, tokenizers, sealed corpora, binaries, repo sources, and weights.
+    const forbidden_substrings = [_][]const u8{
+        "zig-out/models",
+        "/models",
+        "Qwen3.8-27B",
+        "Qwen",
+        "phase6-corpus",
+        "zig-out/bin",
+        "docs/",
+        "src/",
+        "tests/",
+        "kernels/",
+        ".git",
+        "tokens.bin",
+        "role_masks.bin",
+        "manifest.json",
+        ".rfrt",
+        ".safetensors",
+    };
+    for (forbidden_substrings) |frag| {
+        if (std.mem.indexOf(u8, path, frag) != null) return false;
+    }
+
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (std.mem.eql(u8, trimmed, "zig-out") or std.mem.eql(u8, trimmed, "zig-out/hf-cache")) return false;
+
+    // Positive allowlist: must explicitly identify a dedicated Phase VI acquisition cache directory.
+    const has_p6_scope = std.mem.indexOf(u8, trimmed, "refract-phase6") != null or
+        std.mem.indexOf(u8, trimmed, "phase6-acq") != null or
+        std.mem.indexOf(u8, trimmed, "test-tmp-phase6-acq") != null;
+    const has_acq_marker = std.mem.indexOf(u8, trimmed, "acquisition") != null or
+        std.mem.indexOf(u8, trimmed, "phase6-acq") != null or
+        std.mem.indexOf(u8, trimmed, "test-tmp-phase6-acq") != null;
+    return has_p6_scope and has_acq_marker;
+}
+
+/// Fail-closed cleanup of a dedicated Phase VI raw acquisition directory after sealed corpus build.
+pub fn cleanupSafePhase6AcquisitionCache(io: Io, acq_dir: []const u8) !void {
+    if (!isSafePhase6AcquisitionCleanupPath(acq_dir)) return error.UnsafeCleanupPath;
+    try Io.Dir.cwd().deleteTree(io, acq_dir);
 }
 
 /// Deterministic 3-way split-before-windowing assignment keyed solely by canonical group key.
@@ -1788,24 +1972,34 @@ pub const RECOMMENDED_DOLMA_V16_LONG_URLS = [_][]const u8{
     "https://olmo-data.org/dolma-v1_6/stack/stack-v4-train-0001.json.gz",
 };
 
-/// Downloads unused HF Datasets Server pages at offsets strictly disjoint from P1-P5:
-/// - FineWeb-Edu: start_page >= 30000 (P3: 0..149, P4: <=14500, P5: <=26000)
-/// - FineMath-4plus: start_page >= 22000 (P4: <=7500, P5: <=18500)
-/// - FineWeb-2: start_page >= 4000 (P4: 10, P5: <=2500)
-pub fn acquirePhase6FreshHfPages(
+/// Downloads unused HF Datasets Server pages at offsets strictly disjoint from P1-P5,
+/// enforcing both the fail-closed free-disk floor (`min_free_disk_bytes`) and the bounded
+/// raw acquisition cache ceiling (`max_acq_cache_bytes`).
+pub fn acquirePhase6FreshHfPagesBounded(
     allocator: std.mem.Allocator,
     io: Io,
     acq_dir: []const u8,
     pages_per_block: usize,
+    min_free_disk_bytes: u64,
+    max_acq_cache_bytes: u64,
     log_writer: ?*std.Io.Writer,
 ) !usize {
     try validatePhase6OutputPath(acq_dir);
+    _ = try checkAvailableDiskSpaceBytes(acq_dir, min_free_disk_bytes);
+    if (try computeDirectorySizeBytes(allocator, io, acq_dir) >= max_acq_cache_bytes) {
+        return error.AcquisitionBudgetExceeded;
+    }
+
     var fetched: usize = 0;
 
     const fw_dir = try std.fmt.allocPrint(allocator, "{s}/fineweb_edu", .{acq_dir});
     defer allocator.free(fw_dir);
     const fw_starts = [_]usize{ 30000, 33000, 36000, 39000 };
     for (fw_starts) |sp| {
+        _ = try checkAvailableDiskSpaceBytes(acq_dir, min_free_disk_bytes);
+        if (try computeDirectorySizeBytes(allocator, io, acq_dir) >= max_acq_cache_bytes) {
+            return error.AcquisitionBudgetExceeded;
+        }
         fetched += try calibrate.fetchHfDatasetPages(
             allocator,
             io,
@@ -1824,6 +2018,10 @@ pub fn acquirePhase6FreshHfPages(
     defer allocator.free(fm_dir);
     const fm_starts = [_]usize{ 22000, 25000, 28000 };
     for (fm_starts) |sp| {
+        _ = try checkAvailableDiskSpaceBytes(acq_dir, min_free_disk_bytes);
+        if (try computeDirectorySizeBytes(allocator, io, acq_dir) >= max_acq_cache_bytes) {
+            return error.AcquisitionBudgetExceeded;
+        }
         fetched += try calibrate.fetchHfDatasetPages(
             allocator,
             io,
@@ -1842,6 +2040,10 @@ pub fn acquirePhase6FreshHfPages(
     defer allocator.free(fw2_dir);
     const langs = [_][]const u8{ "deu_Latn", "fra_Latn", "spa_Latn", "cmn_Hani", "dan_Latn" };
     for (langs) |lang| {
+        _ = try checkAvailableDiskSpaceBytes(acq_dir, min_free_disk_bytes);
+        if (try computeDirectorySizeBytes(allocator, io, acq_dir) >= max_acq_cache_bytes) {
+            return error.AcquisitionBudgetExceeded;
+        }
         const pref = try std.fmt.allocPrint(allocator, "p6_fw2_{s}_", .{lang});
         defer allocator.free(pref);
         fetched += try calibrate.fetchHfDatasetPages(
@@ -1859,6 +2061,24 @@ pub fn acquirePhase6FreshHfPages(
     }
 
     return fetched;
+}
+
+pub fn acquirePhase6FreshHfPages(
+    allocator: std.mem.Allocator,
+    io: Io,
+    acq_dir: []const u8,
+    pages_per_block: usize,
+    log_writer: ?*std.Io.Writer,
+) !usize {
+    return acquirePhase6FreshHfPagesBounded(
+        allocator,
+        io,
+        acq_dir,
+        pages_per_block,
+        DEFAULT_MIN_FREE_DISK_BYTES,
+        MAX_ACQUISITION_CACHE_BYTES,
+        log_writer,
+    );
 }
 
 /// Maps Dolma v1.6 `source` metadata field to Phase VI's 7-domain taxonomy.
