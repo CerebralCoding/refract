@@ -1,0 +1,151 @@
+{
+  "schema_version": 4,
+  "role": "disjoint_phase6_fit_dev_and_sealed_holdout_corpus",
+  "split_seed": "refract-phase6-split-v1-20261218",
+  "chat_format_version": "qwen38_native_jinja_v2",
+  "corpus_dir": "zig-out/phase6-corpus",
+  "builder_binary": "zig-out/bin/refract-convert-p6-w5",
+  "builder_binary_sha256": "7b5e1275ce2159a3052c3c6168f1c81045bdc3fed782af0e4e004811b79fa5e8",
+  "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "tokenizer_config_sha256": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e",
+  "chat_template_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+  "tokens_bin_sha256": "af9df969ad32ee665891d6443f7b86068e33e2022bb746d22ae416f3b3a29058",
+  "role_masks_bin_sha256": "a3b41193931f033bde2221ec2aa44866604442b8b3bf978fade4c8e080315d5e",
+  "fit_manifest_sha256": "0be3aa6491b6645c0a310eb486a39a9c83fb17529018698a9c2d3286f80135df",
+  "dev_manifest_sha256": "a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312",
+  "holdout_manifest_sha256": "fd3345464d9f7b37327c9c0091d8e2cca7eb9ebd4f82043859f99e5002b41ed9",
+  "sources_json_sha256": "7dcda7b6caf96d900eb4bd7657bba13baf19237c7befc35dbb259e329f99dff1",
+  "holdout_sealed_readonly": true,
+  "holdout_manifest_mode": "0444",
+  "total_tokens_stored": 28945987,
+  "artifacts": {
+    "tokens.bin": {"bytes": 115783948, "mode": "0644", "sha256": "af9df969ad32ee665891d6443f7b86068e33e2022bb746d22ae416f3b3a29058"},
+    "role_masks.bin": {"bytes": 28945987, "mode": "0644", "sha256": "a3b41193931f033bde2221ec2aa44866604442b8b3bf978fade4c8e080315d5e"},
+    "phase6_fit_manifest.json": {"bytes": 95565, "mode": "0644", "sha256": "0be3aa6491b6645c0a310eb486a39a9c83fb17529018698a9c2d3286f80135df"},
+    "phase6_dev_manifest.json": {"bytes": 95470, "mode": "0644", "sha256": "a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312"},
+    "phase6_holdout_manifest.json": {"bytes": 96863, "mode": "0444", "sha256": "fd3345464d9f7b37327c9c0091d8e2cca7eb9ebd4f82043859f99e5002b41ed9"},
+    "sources.json": {"bytes": 2995, "mode": "0644", "sha256": "7dcda7b6caf96d900eb4bd7657bba13baf19237c7befc35dbb259e329f99dff1"}
+  },
+  "prior_exclusion": {
+    "p4_docs": 6760,
+    "p5_manifest_groups": 276,
+    "p4_tokens_indexed": 13498762,
+    "p5_tokens_indexed": 60091811,
+    "total_prior_tokens_indexed": 73590573,
+    "winnow_k": 13,
+    "winnow_w": 32,
+    "max_winnow_matched_fps": 0,
+    "guaranteed_copied_span_catch_tokens": 44,
+    "total_winnow_fps": 3431910
+  },
+  "disjointness_proof": {
+    "zero_leak": true,
+    "packed_windows_total": 0,
+    "packed_long_context_violations": 0,
+    "long_128k_domains_fit": 2,
+    "long_128k_domains_dev": 3,
+    "long_128k_domains_holdout": 3,
+    "cross_partition_group_overlap": 0,
+    "cross_partition_doc_overlap": 0,
+    "prior_winnow_overlap_in_accepted": 0
+  },
+  "degeneracy_filter_frozen": {
+    "model_agnostic": true,
+    "min_unique_token_ratio_4k": 0.14,
+    "max_top_line_fraction": 0.08,
+    "max_repeated_8gram_fraction": 0.30,
+    "min_byte_entropy_bpb": 3.20
+  },
+  "dedupe_and_rejection_summary": {
+    "candidates_seen": 1487,
+    "accepted_total": 605,
+    "accepted_by_partition": {"fit": 279, "dev": 154, "holdout": 172},
+    "rejected_secret_utf8": 0,
+    "rejected_prior_doc": 0,
+    "rejected_prior_grp": 0,
+    "rejected_prior_hash": 0,
+    "rejected_prior_url": 0,
+    "rejected_prior_winnow": 140,
+    "rejected_within_dup": 114,
+    "rejected_degen_short": 0,
+    "rejected_degen_unique": 561,
+    "rejected_degen_lines": 64,
+    "rejected_degen_8gram": 3,
+    "rejected_degen_entropy": 0,
+    "rejected_degen_table": 0,
+    "by_domain": {
+      "fineweb_edu": {"seen": 352, "accepted": 180, "secret_utf8": 0, "prior_doc": 0, "prior_grp": 0, "prior_hash": 0, "prior_url": 0, "prior_winnow": 30, "within_dup": 41, "degen_short": 0, "degen_unique": 100, "degen_lines": 0, "degen_8gram": 1, "degen_entropy": 0, "degen_table": 0},
+      "dolma_books": {"seen": 352, "accepted": 251, "secret_utf8": 0, "prior_doc": 0, "prior_grp": 0, "prior_hash": 0, "prior_url": 0, "prior_winnow": 35, "within_dup": 47, "degen_short": 0, "degen_unique": 6, "degen_lines": 13, "degen_8gram": 0, "degen_entropy": 0, "degen_table": 0},
+      "scientific_papers": {"seen": 325, "accepted": 51, "secret_utf8": 0, "prior_doc": 0, "prior_grp": 0, "prior_hash": 0, "prior_url": 0, "prior_winnow": 10, "within_dup": 21, "degen_short": 0, "degen_unique": 234, "degen_lines": 9, "degen_8gram": 0, "degen_entropy": 0, "degen_table": 0},
+      "code": {"seen": 275, "accepted": 12, "secret_utf8": 0, "prior_doc": 0, "prior_grp": 0, "prior_hash": 0, "prior_url": 0, "prior_winnow": 17, "within_dup": 4, "degen_short": 0, "degen_unique": 210, "degen_lines": 31, "degen_8gram": 1, "degen_entropy": 0, "degen_table": 0},
+      "math": {"seen": 68, "accepted": 37, "secret_utf8": 0, "prior_doc": 0, "prior_grp": 0, "prior_hash": 0, "prior_url": 0, "prior_winnow": 14, "within_dup": 0, "degen_short": 0, "degen_unique": 7, "degen_lines": 9, "degen_8gram": 1, "degen_entropy": 0, "degen_table": 0},
+      "chat": {"seen": 52, "accepted": 14, "secret_utf8": 0, "prior_doc": 0, "prior_grp": 0, "prior_hash": 0, "prior_url": 0, "prior_winnow": 33, "within_dup": 0, "degen_short": 0, "degen_unique": 4, "degen_lines": 1, "degen_8gram": 0, "degen_entropy": 0, "degen_table": 0},
+      "multilingual": {"seen": 63, "accepted": 60, "secret_utf8": 0, "prior_doc": 0, "prior_grp": 0, "prior_hash": 0, "prior_url": 0, "prior_winnow": 1, "within_dup": 1, "degen_short": 0, "degen_unique": 0, "degen_lines": 1, "degen_8gram": 0, "degen_entropy": 0, "degen_table": 0}
+    }
+  },
+  "partitions": {
+    "fit": {
+      "manifest_path": "zig-out/phase6-corpus/phase6_fit_manifest.json",
+      "manifest_sha256": "0be3aa6491b6645c0a310eb486a39a9c83fb17529018698a9c2d3286f80135df",
+      "sealed_readonly": false,
+      "accepted_docs": 279,
+      "total_windows": 144,
+      "contiguous_windows": 144,
+      "packed_windows": 0,
+      "suites": [
+        {"suite": "1k", "prompt_len": 1024, "cont_len": 512, "window_len": 1536, "actual_windows": 42, "contiguous_windows": 42, "packed_windows": 0, "domains_represented": 7, "per_domain": {"fineweb_edu": 7, "dolma_books": 7, "scientific_papers": 7, "code": 5, "math": 6, "chat": 4, "multilingual": 6}},
+        {"suite": "4k", "prompt_len": 4096, "cont_len": 512, "window_len": 4608, "actual_windows": 42, "contiguous_windows": 42, "packed_windows": 0, "domains_represented": 6, "per_domain": {"fineweb_edu": 10, "dolma_books": 9, "scientific_papers": 9, "code": 1, "math": 7, "chat": 0, "multilingual": 6}},
+        {"suite": "16k", "prompt_len": 16384, "cont_len": 512, "window_len": 16896, "actual_windows": 24, "contiguous_windows": 24, "packed_windows": 0, "domains_represented": 5, "per_domain": {"fineweb_edu": 10, "dolma_books": 10, "scientific_papers": 2, "code": 0, "math": 1, "chat": 0, "multilingual": 1}},
+        {"suite": "32k", "prompt_len": 32768, "cont_len": 512, "window_len": 33280, "actual_windows": 15, "contiguous_windows": 15, "packed_windows": 0, "domains_represented": 3, "per_domain": {"fineweb_edu": 7, "dolma_books": 7, "scientific_papers": 1, "code": 0, "math": 0, "chat": 0, "multilingual": 0}},
+        {"suite": "64k", "prompt_len": 65536, "cont_len": 512, "window_len": 66048, "actual_windows": 12, "contiguous_windows": 12, "packed_windows": 0, "domains_represented": 2, "per_domain": {"fineweb_edu": 6, "dolma_books": 6, "scientific_papers": 0, "code": 0, "math": 0, "chat": 0, "multilingual": 0}},
+        {"suite": "128k", "prompt_len": 131072, "cont_len": 512, "window_len": 131584, "actual_windows": 9, "contiguous_windows": 9, "packed_windows": 0, "domains_represented": 2, "per_domain": {"fineweb_edu": 3, "dolma_books": 6, "scientific_papers": 0, "code": 0, "math": 0, "chat": 0, "multilingual": 0}}
+      ]
+    },
+    "dev": {
+      "manifest_path": "zig-out/phase6-corpus/phase6_dev_manifest.json",
+      "manifest_sha256": "a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312",
+      "sealed_readonly": false,
+      "accepted_docs": 154,
+      "total_windows": 144,
+      "contiguous_windows": 144,
+      "packed_windows": 0,
+      "suites": [
+        {"suite": "1k", "prompt_len": 1024, "cont_len": 512, "window_len": 1536, "actual_windows": 42, "contiguous_windows": 42, "packed_windows": 0, "domains_represented": 7, "per_domain": {"fineweb_edu": 7, "dolma_books": 7, "scientific_papers": 7, "code": 2, "math": 7, "chat": 6, "multilingual": 6}},
+        {"suite": "4k", "prompt_len": 4096, "cont_len": 512, "window_len": 4608, "actual_windows": 42, "contiguous_windows": 42, "packed_windows": 0, "domains_represented": 7, "per_domain": {"fineweb_edu": 11, "dolma_books": 11, "scientific_papers": 10, "code": 1, "math": 2, "chat": 1, "multilingual": 6}},
+        {"suite": "16k", "prompt_len": 16384, "cont_len": 512, "window_len": 16896, "actual_windows": 24, "contiguous_windows": 24, "packed_windows": 0, "domains_represented": 6, "per_domain": {"fineweb_edu": 9, "dolma_books": 8, "scientific_papers": 3, "code": 1, "math": 1, "chat": 0, "multilingual": 2}},
+        {"suite": "32k", "prompt_len": 32768, "cont_len": 512, "window_len": 33280, "actual_windows": 15, "contiguous_windows": 15, "packed_windows": 0, "domains_represented": 4, "per_domain": {"fineweb_edu": 6, "dolma_books": 6, "scientific_papers": 2, "code": 1, "math": 0, "chat": 0, "multilingual": 0}},
+        {"suite": "64k", "prompt_len": 65536, "cont_len": 512, "window_len": 66048, "actual_windows": 12, "contiguous_windows": 12, "packed_windows": 0, "domains_represented": 4, "per_domain": {"fineweb_edu": 5, "dolma_books": 5, "scientific_papers": 1, "code": 1, "math": 0, "chat": 0, "multilingual": 0}},
+        {"suite": "128k", "prompt_len": 131072, "cont_len": 512, "window_len": 131584, "actual_windows": 9, "contiguous_windows": 9, "packed_windows": 0, "domains_represented": 3, "per_domain": {"fineweb_edu": 1, "dolma_books": 7, "scientific_papers": 0, "code": 1, "math": 0, "chat": 0, "multilingual": 0}}
+      ]
+    },
+    "holdout": {
+      "manifest_path": "zig-out/phase6-corpus/phase6_holdout_manifest.json",
+      "manifest_sha256": "fd3345464d9f7b37327c9c0091d8e2cca7eb9ebd4f82043859f99e5002b41ed9",
+      "sealed_readonly": true,
+      "accepted_docs": 172,
+      "total_windows": 144,
+      "contiguous_windows": 144,
+      "packed_windows": 0,
+      "suites": [
+        {"suite": "1k", "prompt_len": 1024, "cont_len": 512, "window_len": 1536, "actual_windows": 42, "contiguous_windows": 42, "packed_windows": 0, "domains_represented": 7, "per_domain": {"fineweb_edu": 7, "dolma_books": 7, "scientific_papers": 7, "code": 5, "math": 6, "chat": 4, "multilingual": 6}},
+        {"suite": "4k", "prompt_len": 4096, "cont_len": 512, "window_len": 4608, "actual_windows": 42, "contiguous_windows": 42, "packed_windows": 0, "domains_represented": 5, "per_domain": {"fineweb_edu": 13, "dolma_books": 12, "scientific_papers": 12, "code": 0, "math": 4, "chat": 0, "multilingual": 1}},
+        {"suite": "16k", "prompt_len": 16384, "cont_len": 512, "window_len": 16896, "actual_windows": 24, "contiguous_windows": 24, "packed_windows": 0, "domains_represented": 3, "per_domain": {"fineweb_edu": 11, "dolma_books": 10, "scientific_papers": 3, "code": 0, "math": 0, "chat": 0, "multilingual": 0}},
+        {"suite": "32k", "prompt_len": 32768, "cont_len": 512, "window_len": 33280, "actual_windows": 15, "contiguous_windows": 15, "packed_windows": 0, "domains_represented": 3, "per_domain": {"fineweb_edu": 7, "dolma_books": 6, "scientific_papers": 2, "code": 0, "math": 0, "chat": 0, "multilingual": 0}},
+        {"suite": "64k", "prompt_len": 65536, "cont_len": 512, "window_len": 66048, "actual_windows": 12, "contiguous_windows": 12, "packed_windows": 0, "domains_represented": 3, "per_domain": {"fineweb_edu": 3, "dolma_books": 7, "scientific_papers": 2, "code": 0, "math": 0, "chat": 0, "multilingual": 0}},
+        {"suite": "128k", "prompt_len": 131072, "cont_len": 512, "window_len": 131584, "actual_windows": 9, "contiguous_windows": 9, "packed_windows": 0, "domains_represented": 3, "per_domain": {"fineweb_edu": 1, "dolma_books": 7, "scientific_papers": 1, "code": 0, "math": 0, "chat": 0, "multilingual": 0}}
+      ]
+    }
+  },
+  "sources": [
+    {"domain": "fineweb_edu", "repo": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT (offsets 3000000..4800000)", "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9", "spdx_license": "ODC-By-1.0"},
+    {"domain": "fineweb_edu", "repo": "allenai/dolma", "config": "v1_6(cc_en_head-0000.json.gz)", "revision": "7f48140530a023e9ea4c5cfb141160922727d4d3", "spdx_license": "ODC-By-1.0"},
+    {"domain": "fineweb_edu", "repo": "common-pile/usgpo", "config": "data/documents/00000..00003.jsonl.gz + HF rows 0..20000", "revision": "0b314ed37117654d04c563b7d21b6ae3445a45df", "spdx_license": "CC0-1.0"},
+    {"domain": "dolma_books", "repo": "allenai/dolma", "config": "v1_6(books-0000.json.gz)", "revision": "7f48140530a023e9ea4c5cfb141160922727d4d3", "spdx_license": "ODC-By-1.0"},
+    {"domain": "scientific_papers", "repo": "allenai/dolma", "config": "v1_6(pes2o_v2-0025.json.gz)", "revision": "7f48140530a023e9ea4c5cfb141160922727d4d3", "spdx_license": "ODC-By-1.0"},
+    {"domain": "scientific_papers", "repo": "common-pile/arxiv_papers", "config": "data/documents/00000..00004.jsonl.gz + HF rows 0..45000", "revision": "963fe980c55b353980653f1a27c1dc0c8a2d7058", "spdx_license": "CC-BY-4.0"},
+    {"domain": "code", "repo": "allenai/dolma", "config": "v1_6(stack-v4-train-0000.json.gz)", "revision": "7f48140530a023e9ea4c5cfb141160922727d4d3", "spdx_license": "ODC-By-1.0"},
+    {"domain": "math", "repo": "HuggingFaceTB/finemath", "config": "finemath-4plus (offsets 2200000..3700000)", "revision": "e92b25a616738fe95dc186b64dfb19f9c8525594", "spdx_license": "ODC-By-1.0"},
+    {"domain": "chat", "repo": "OpenAssistant/oasst1", "config": "2023-04-12_oasst_ready.trees.jsonl (qwen38_native_jinja_v2)", "revision": "fdf72ae0827c1cda404aff25b6603abec9e3399b", "spdx_license": "Apache-2.0"},
+    {"domain": "multilingual", "repo": "HuggingFaceFW/fineweb-2", "config": "deu_Latn,fra_Latn,spa_Latn,cmn_Hani,dan_Latn (offsets 400000..600000)", "revision": "af9c13333eb981300149d5ca60a8e9d659b276b9", "spdx_license": "ODC-By-1.0"}
+  ]
+}

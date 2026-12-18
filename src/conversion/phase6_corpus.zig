@@ -1878,6 +1878,334 @@ pub fn mapDolmaSourceToPhase6Domain(src: []const u8) ?Phase6Domain {
     return null;
 }
 
+/// Fast text-only pre-screen matching `FROZEN_DEGENERACY_CONFIG` byte-entropy & char-composition
+/// bounds so obvious boilerplate/tables do not consume finite length-tier reservoir slots before
+/// full token-level `evaluateDegeneracy` runs. Strictly model-agnostic!
+pub fn passesTextOnlyDegeneracyPrecheck(domain: Phase6Domain, raw_text: []const u8, cfg: DegeneracyFilterConfig) bool {
+    if (raw_text.len < 200) return false;
+    var byte_counts: [256]u64 = @splat(0);
+    var alpha_cnt: u64 = 0;
+    var non_alnum_non_ws: u64 = 0;
+    var non_ws_cnt: u64 = 0;
+    for (raw_text) |b| {
+        byte_counts[b] += 1;
+        const is_ws = (b == ' ' or b == '\t' or b == '\n' or b == '\r');
+        if (!is_ws) {
+            non_ws_cnt += 1;
+            const is_alpha = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= 0x80);
+            const is_digit = (b >= '0' and b <= '9');
+            if (is_alpha) {
+                alpha_cnt += 1;
+            } else if (!is_digit) {
+                non_alnum_non_ws += 1;
+            }
+        }
+    }
+    var entropy: f64 = 0.0;
+    const total_b_f = @as(f64, @floatFromInt(raw_text.len));
+    for (byte_counts) |c| {
+        if (c == 0) continue;
+        const p = @as(f64, @floatFromInt(c)) / total_b_f;
+        entropy -= p * std.math.log2(p);
+    }
+    if (entropy < cfg.min_byte_entropy_bpb) return false;
+    const alpha_ratio = if (non_ws_cnt > 0) @as(f64, @floatFromInt(alpha_cnt)) / @as(f64, @floatFromInt(non_ws_cnt)) else 0.0;
+    const non_alnum_ratio = if (non_ws_cnt > 0) @as(f64, @floatFromInt(non_alnum_non_ws)) / @as(f64, @floatFromInt(non_ws_cnt)) else 1.0;
+    const min_alpha = if (domain.isCode() or domain == .math) cfg.min_alpha_char_ratio_code else cfg.min_alpha_char_ratio_prose;
+    const max_punct = if (domain.isCode() or domain == .math) cfg.max_non_alnum_punct_code else cfg.max_non_alnum_punct_prose;
+    return alpha_ratio >= min_alpha and non_alnum_ratio <= max_punct;
+}
+
+/// Per-domain length-tier reservoir caps so streaming multi-GB `.json.gz` shards gathers balanced
+/// 1K/4K/16K/32K/64K/128K contiguous documents in bounded RAM and CPU time.
+pub const DomainTierReservoir = struct {
+    counts: [6]usize = @splat(0),
+    caps: [6]usize = .{ 48, 48, 48, 48, 64, 96 }, // 1k, 4k, 16k, 32k, 64k, 128k
+
+    pub fn tierForCharLen(n: usize) ?usize {
+        if (n >= 640_000) return 5; // >= 131,584 tokens reliably across prose/arXiv/USGPO/code
+        if (n >= 320_000) return 4; // >= 66,048 tokens
+        if (n >= 160_000) return 3; // >= 33,280 tokens
+        if (n >= 80_000) return 2; // >= 16,896 tokens
+        if (n >= 20_000) return 1; // >= 4,608 tokens
+        if (n >= 6_000) return 0; // >= 1,536 tokens
+        return null;
+    }
+
+    pub fn wants(self: *const DomainTierReservoir, char_len: usize) ?usize {
+        const t = tierForCharLen(char_len) orelse return null;
+        if (self.counts[t] < self.caps[t]) return t;
+        return null;
+    }
+
+    pub fn allFull(self: *const DomainTierReservoir) bool {
+        for (0..6) |i| {
+            if (self.counts[i] < self.caps[i]) return false;
+        }
+        return true;
+    }
+};
+
+/// Streams a Dolma v1.6 `.json.gz` shard (full or truncated prefix) in bounded ~192 KiB I/O RAM,
+/// pre-filtering against P1-P5 metadata/text exclusion and filling `reservoir` across all 6 length tiers.
+pub fn streamDolmaGzipShardToCandidates(
+    arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    forced_domain: Phase6Domain,
+    source_repo: []const u8,
+    source_revision: []const u8,
+    license: []const u8,
+    prior: *const Phase6PriorExclusionIndex,
+    reservoir: *DomainTierReservoir,
+    cands: *std.ArrayList(CandidateDocument),
+    max_lines: usize,
+) !usize {
+    var file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+
+    const io_buf = try scratch_alloc.alloc(u8, 64 * 1024);
+    defer scratch_alloc.free(io_buf);
+    var freader = file.reader(io, io_buf);
+
+    const flate_buf = try scratch_alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer scratch_alloc.free(flate_buf);
+    var decomp = std.compress.flate.Decompress.init(&freader.interface, .gzip, flate_buf);
+
+    const read_buf = try scratch_alloc.alloc(u8, 64 * 1024);
+    defer scratch_alloc.free(read_buf);
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(scratch_alloc);
+
+    var lines_scanned: usize = 0;
+    var added: usize = 0;
+    var stop = false;
+
+    while (!stop) {
+        const n = decomp.reader.readSliceShort(read_buf) catch break;
+        if (n == 0) break;
+
+        var start: usize = 0;
+        const slice = read_buf[0..n];
+        while (std.mem.indexOfScalarPos(u8, slice, start, '\n')) |nl| {
+            try line_buf.appendSlice(scratch_alloc, slice[start..nl]);
+            const trimmed = trimAsciiWs(line_buf.items);
+            if (trimmed.len > 0) {
+                lines_scanned += 1;
+                if (try maybeIngestDolmaJsonLine(
+                    arena_alloc,
+                    scratch_alloc,
+                    trimmed,
+                    forced_domain,
+                    source_repo,
+                    source_revision,
+                    license,
+                    prior,
+                    reservoir,
+                    cands,
+                )) {
+                    added += 1;
+                }
+                if (reservoir.allFull() or (max_lines > 0 and lines_scanned >= max_lines)) {
+                    stop = true;
+                    break;
+                }
+            }
+            line_buf.clearRetainingCapacity();
+            start = nl + 1;
+        }
+        if (!stop and start < slice.len) {
+            if (line_buf.items.len + (slice.len - start) <= 16 * 1024 * 1024) {
+                try line_buf.appendSlice(scratch_alloc, slice[start..]);
+            } else {
+                line_buf.clearRetainingCapacity();
+            }
+        }
+    }
+
+    return added;
+}
+
+fn maybeIngestDolmaJsonLine(
+    arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
+    line: []const u8,
+    forced_domain: Phase6Domain,
+    source_repo: []const u8,
+    source_revision: []const u8,
+    license: []const u8,
+    prior: *const Phase6PriorExclusionIndex,
+    reservoir: *DomainTierReservoir,
+    cands: *std.ArrayList(CandidateDocument),
+) !bool {
+    // Fast length pre-screen before JSON parsing: even with JSON escaping overhead, short lines
+    // cannot satisfy >= 5,500 chars; skip lines whose needed tier is already full.
+    if (line.len < 5_600) return false;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch_alloc, line, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+
+    const text = switch (obj.get("text") orelse return false) {
+        .string => |s| s,
+        else => return false,
+    };
+    const tier = reservoir.wants(text.len) orelse return false;
+    const clipped = utf8ClipPrefix(text, MAX_DOC_CHAR_PREFIX_128K);
+    if (!std.unicode.utf8ValidateSlice(clipped) or containsSecretOrCredential(clipped)) return false;
+    if (!passesTextOnlyDegeneracyPrecheck(forced_domain, clipped, FROZEN_DEGENERACY_CONFIG)) return false;
+
+    const raw_id = switch (obj.get("id") orelse return false) {
+        .string => |s| s,
+        else => return false,
+    };
+    const src_tag = if (obj.get("source")) |sv| switch (sv) {
+        .string => |s| s,
+        else => @tagName(forced_domain),
+    } else @tagName(forced_domain);
+
+    const doc_id = try std.fmt.allocPrint(scratch_alloc, "dolma:{s}:{s}", .{ src_tag, raw_id });
+    defer scratch_alloc.free(doc_id);
+    const gkind: GroupKeyKind = if (forced_domain == .code) .repo_name else .document_id;
+    const canon_grp = try phase5_corpus.canonicalizeGroupKey(scratch_alloc, gkind, raw_id);
+    defer scratch_alloc.free(canon_grp);
+
+    if (prior.checkMetadataAndText(doc_id, canon_grp, null, clipped) != .none) return false;
+
+    try cands.append(arena_alloc, .{
+        .doc_id = try arena_alloc.dupe(u8, doc_id),
+        .group_kind = gkind,
+        .raw_group_key = try arena_alloc.dupe(u8, raw_id),
+        .domain = forced_domain,
+        .source_repo = source_repo,
+        .source_revision = source_revision,
+        .license = license,
+        .url = null,
+        .raw_text = try arena_alloc.dupe(u8, clipped),
+    });
+    reservoir.counts[tier] += 1;
+    return true;
+}
+
+/// Streams local OASST1 `2023-04-12_oasst_ready.trees.jsonl`, formats unseen trees with the
+/// official Qwen3.8 chat template (`formatQwen38ChatWithSpans` + `tokenizeQwen38ChatWithRoleMask`),
+/// and appends fresh `chat` candidates with exact `ChatTokenRole` masks.
+pub fn loadOasst1ChatCandidates(
+    arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
+    io: Io,
+    trees_jsonl_path: []const u8,
+    bpe: *const model.BpeTokenizer,
+    prior: *const Phase6PriorExclusionIndex,
+    cands: *std.ArrayList(CandidateDocument),
+    max_kept: usize,
+) !usize {
+    var file = Io.Dir.cwd().openFile(io, trees_jsonl_path, .{ .mode = .read_only }) catch return 0;
+    defer file.close(io);
+
+    const chunk_buf = try scratch_alloc.alloc(u8, 128 * 1024);
+    defer scratch_alloc.free(chunk_buf);
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(scratch_alloc);
+
+    var file_off: u64 = 0;
+    var kept: usize = 0;
+
+    while (kept < max_kept) {
+        const n = try file.readPositional(io, &.{chunk_buf}, file_off);
+        if (n == 0) break;
+        file_off += n;
+
+        var start: usize = 0;
+        const slice = chunk_buf[0..n];
+        while (std.mem.indexOfScalarPos(u8, slice, start, '\n')) |nl| {
+            try line_buf.appendSlice(scratch_alloc, slice[start..nl]);
+            const trimmed = trimAsciiWs(line_buf.items);
+            if (trimmed.len > 0) {
+                if (try maybeIngestOasstTreeLine(arena_alloc, scratch_alloc, trimmed, bpe, prior, cands)) {
+                    kept += 1;
+                    if (kept >= max_kept) break;
+                }
+            }
+            line_buf.clearRetainingCapacity();
+            start = nl + 1;
+        }
+        if (kept >= max_kept) break;
+        if (start < slice.len) {
+            if (line_buf.items.len + (slice.len - start) <= 4 * 1024 * 1024) {
+                try line_buf.appendSlice(scratch_alloc, slice[start..]);
+            } else {
+                line_buf.clearRetainingCapacity();
+            }
+        }
+    }
+    return kept;
+}
+
+fn maybeIngestOasstTreeLine(
+    arena_alloc: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
+    line: []const u8,
+    bpe: *const model.BpeTokenizer,
+    prior: *const Phase6PriorExclusionIndex,
+    cands: *std.ArrayList(CandidateDocument),
+) !bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch_alloc, line, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+
+    const tree_id = switch (obj.get("message_tree_id") orelse return false) {
+        .string => |s| s,
+        else => return false,
+    };
+    const prompt_obj = switch (obj.get("prompt") orelse return false) {
+        .object => |o| o,
+        else => return false,
+    };
+
+    const turns_opt = try phase5_corpus.extractOasstChatTurns(scratch_alloc, prompt_obj);
+    const turns = turns_opt orelse return false;
+    defer scratch_alloc.free(turns);
+    if (turns.len < 2) return false;
+
+    var rendered = try phase5_corpus.formatQwen38ChatWithSpans(scratch_alloc, turns, .{
+        .enable_thinking = false,
+        .add_generation_prompt = false,
+    });
+    defer rendered.deinit(scratch_alloc);
+    if (rendered.text.len < 4000 or !std.unicode.utf8ValidateSlice(rendered.text) or containsSecretOrCredential(rendered.text)) {
+        return false;
+    }
+
+    const doc_id = try std.fmt.allocPrint(scratch_alloc, "oasst1:{s}", .{tree_id});
+    defer scratch_alloc.free(doc_id);
+    const canon_grp = try phase5_corpus.canonicalizeGroupKey(scratch_alloc, .conversation_tree_id, tree_id);
+    defer scratch_alloc.free(canon_grp);
+    if (prior.checkMetadataAndText(doc_id, canon_grp, null, rendered.text) != .none) return false;
+
+    var tok_chat = try phase5_corpus.tokenizeQwen38ChatWithRoleMask(scratch_alloc, bpe, &rendered, false);
+    defer tok_chat.deinit(scratch_alloc);
+    if (tok_chat.tokens.len < 1536) return false;
+
+    try cands.append(arena_alloc, .{
+        .doc_id = try arena_alloc.dupe(u8, doc_id),
+        .group_kind = .conversation_tree_id,
+        .raw_group_key = try arena_alloc.dupe(u8, tree_id),
+        .domain = .chat,
+        .source_repo = "OpenAssistant/oasst1",
+        .source_revision = REV_OASST1,
+        .license = "Apache-2.0",
+        .url = null,
+        .raw_text = try arena_alloc.dupe(u8, rendered.text),
+        .pre_tokens = try arena_alloc.dupe(u32, tok_chat.tokens),
+        .pre_roles = try arena_alloc.dupe(ChatTokenRole, tok_chat.roles),
+    });
+    return true;
+}
+
 // ============================================================================
 // 6. Phase VI Manifest Loader (Used by Eval, Needles & Grounded QA)
 // ============================================================================

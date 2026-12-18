@@ -1024,7 +1024,13 @@ pub const G1CellConfig = struct {
     pin_sink_blocks: u32 = 1,
     bg_adaptive_top_m: u32 = 64,
     router_refresh_interval: u32 = 1,
+    router_inv_temp: f32 = 1.0,
+    router_min_layer_frac: f32 = 0.0,
     router_seed: u64 = 2026_1217_0601,
+    /// Enable fused HINT8-PC decode (matches OP-P5-Bal production decode speed & parity).
+    use_fused_hint8_decode: bool = false,
+    /// Release lower encoder KV caches immediately after prefill in `RecGen` (matches production).
+    release_lower_encoders_after_prefill: bool = true,
     /// Optional bounded INT8 KV cache cap in MiB for `FC`/`BC` cells (default 1024 MiB production cap;
     /// can also be set to stress caps such as 64/128/256 MiB for controlled eviction studies).
     cache_cap_mib: u32 = 1024,
@@ -1059,7 +1065,10 @@ pub const G1CellConfig = struct {
             .sparse_recall_top_k_override = self.sparse_recall_k,
             .sparse_router_mode = self.live_router_mode,
             .router_refresh_interval = self.router_refresh_interval,
+            .router_inv_temp = self.router_inv_temp,
+            .router_min_layer_frac = self.router_min_layer_frac,
             .router_seed = self.router_seed,
+            .use_fused_hint8_decode = self.use_fused_hint8_decode,
             .one_softmax_bg_mode = .hier_adaptive,
             .bg_adaptive_top_m = self.bg_adaptive_top_m,
             .recall_repr_mode = .compressed_kv_int8,
@@ -1229,7 +1238,11 @@ pub const G1WindowEvalSummary = struct {
     last_intervention: RequiredBlockInterventionResult,
     /// Optional final-step exact attention summary when `analyze_final_step` is enabled.
     has_step_analysis: bool = false,
+    final_prefix_mass: f64 = 0.0,
+    final_local_mass: f64 = 0.0,
+    final_gap_mass: f64 = 0.0,
     final_mass_at_k_cond: f64 = 0.0,
+    final_shared_mass_at_k_cond: f64 = 0.0,
     final_realized_mass_cond: f64 = 0.0,
     final_recall_mass_ratio: f64 = 0.0,
     final_output_rel_l2_err: f64 = 0.0,
@@ -1362,6 +1375,9 @@ pub fn evalG1CellOnWindows(
 
         const t_pref = nowNs();
         try sess.prefill(toks[0..prompt_len]);
+        if (cell_cfg.release_lower_encoders_after_prefill) {
+            _ = sess.releaseLowerEncoders();
+        }
         const prefill_ms = elapsedMs(t_pref);
 
         const t_dec = nowNs();
@@ -1419,7 +1435,11 @@ pub fn evalG1CellOnWindows(
                 );
                 defer step_an.deinit();
                 summary.has_step_analysis = true;
+                summary.final_prefix_mass = step_an.mean_prefix_mass;
+                summary.final_local_mass = step_an.mean_local_mass;
+                summary.final_gap_mass = step_an.mean_gap_mass;
                 summary.final_mass_at_k_cond = step_an.mean_perlayer_mass_at_k_cond;
+                summary.final_shared_mass_at_k_cond = step_an.shared_min_router_mass_at_k_cond;
                 summary.final_realized_mass_cond = step_an.mean_realized_mass_cond;
                 summary.final_recall_mass_ratio = step_an.mean_recall_mass_ratio;
                 summary.final_output_rel_l2_err = step_an.mean_output_rel_l2_err;
@@ -1593,9 +1613,34 @@ pub fn formatG1CellLedgerJson(
     res: *const G1CellEvalResult,
     audit_state: OracleAuditState,
 ) ![]u8 {
-    return std.fmt.allocPrint(
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var an_cnt: usize = 0;
+    var sum_pref: f64 = 0.0;
+    var sum_local: f64 = 0.0;
+    var sum_gap: f64 = 0.0;
+    var sum_mk: f64 = 0.0;
+    var sum_smk: f64 = 0.0;
+    var sum_rm: f64 = 0.0;
+    var sum_rat: f64 = 0.0;
+    var sum_l2: f64 = 0.0;
+    for (res.windows) |w| {
+        if (w.has_step_analysis) {
+            an_cnt += 1;
+            sum_pref += w.final_prefix_mass;
+            sum_local += w.final_local_mass;
+            sum_gap += w.final_gap_mass;
+            sum_mk += w.final_mass_at_k_cond;
+            sum_smk += w.final_shared_mass_at_k_cond;
+            sum_rm += w.final_realized_mass_cond;
+            sum_rat += w.final_recall_mass_ratio;
+            sum_l2 += w.final_output_rel_l2_err;
+        }
+    }
+    const inv_an: f64 = if (an_cnt > 0) 1.0 / @as(f64, @floatFromInt(an_cnt)) else 0.0;
+    try out.print(
         allocator,
-        "{{\"schema\":\"phase6_g1_v1\",\"run_id\":\"{s}\",\"cell\":\"{s}\",\"trajectory_mode\":\"{s}\",\"context_len\":{d},\"n_windows\":{d},\"total_targets\":{d},\"pooled_nll\":{d:.9},\"pooled_ppl\":{d:.6},\"mean_window_nll\":{d:.9},\"cache_hits\":{d},\"cache_misses\":{d},\"cache_demotions\":{d},\"has_diagnostic_or_oracle\":{},\"phase5_oracle_mode\":\"{s}\",\"phase6_oracle_intervention\":\"{s}\",\"elapsed_ms\":{d:.3}}}",
+        "{{\"schema\":\"phase6_g1_v1\",\"run_id\":\"{s}\",\"cell\":\"{s}\",\"trajectory_mode\":\"{s}\",\"context_len\":{d},\"n_windows\":{d},\"total_targets\":{d},\"pooled_nll\":{d:.9},\"pooled_ppl\":{d:.6},\"mean_window_nll\":{d:.9},\"per_win_nll\":[",
         .{
             run_id,
             res.cell.name(),
@@ -1606,15 +1651,34 @@ pub fn formatG1CellLedgerJson(
             res.pooled_nll,
             res.pooled_ppl,
             res.mean_window_nll,
+        },
+    );
+    for (res.windows, 0..) |w, wi| {
+        try out.print(allocator, "{s}{d:.6}", .{ if (wi > 0) "," else "", w.mean_nll });
+    }
+    try out.print(
+        allocator,
+        "],\"cache_hits\":{d},\"cache_misses\":{d},\"cache_demotions\":{d},\"has_step_analysis\":{},\"prefix_mass\":{d:.6},\"local_mass\":{d:.6},\"gap_mass\":{d:.6},\"perlayer_mass_at_k_cond\":{d:.6},\"shared_mass_at_k_cond\":{d:.6},\"realized_mass_cond\":{d:.6},\"recall_mass_ratio\":{d:.6},\"output_rel_l2_err\":{d:.6},\"has_diagnostic_or_oracle\":{},\"phase5_oracle_mode\":\"{s}\",\"phase6_oracle_intervention\":\"{s}\",\"elapsed_ms\":{d:.3}}}",
+        .{
             res.total_cache_hits,
             res.total_cache_misses,
             res.total_cache_demotions,
+            an_cnt > 0,
+            sum_pref * inv_an,
+            sum_local * inv_an,
+            sum_gap * inv_an,
+            sum_mk * inv_an,
+            sum_smk * inv_an,
+            sum_rm * inv_an,
+            sum_rat * inv_an,
+            sum_l2 * inv_an,
             audit_state.hasAnyDiagnosticOrOracle(),
             @tagName(audit_state.phase5_oracle_mode),
             @tagName(audit_state.phase6_oracle_intervention),
             res.elapsed_ms,
         },
     );
+    return try out.toOwnedSlice(allocator);
 }
 
 pub fn appendPhase6LedgerLine(

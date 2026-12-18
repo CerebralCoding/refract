@@ -234,6 +234,7 @@ const CliOptions = struct {
     phase5_recgen_horizons_explicit: bool = false,
     phase5_free_greedy_max_new: usize = 256,
     phase5_free_greedy_windows: usize = 4,
+    phase6_recgen_diagnose_router: bool = false,
     // Phase V G2/G3 causal prefill, extrema router & bounded cache retention CLI controls
     p5_prefill_mode: generation.session.Phase5PrefillMode = .legacy_swa,
     p5_group_q: u32 = 32,
@@ -1051,6 +1052,8 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase5_free_greedy_windows = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-recgen-diagnose-router")) {
+            opts.phase6_recgen_diagnose_router = true;
         } else if (std.mem.eql(u8, arg, "--p5-prefill-mode")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1850,6 +1853,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --p5-needle-prompt-len <T>     P5-G3.3 target needle prompt length in tokens (default: 2048)
             \\  --p5-repr-ablation <single_op|all_controlled|exact_kv|int8_cached|summary_only>  P5-G3.3 controlled representation ablation
             \\  --p5-recgen-horizons <csv>     P5-G6 nested horizons CSV (default: 64,256,512,1024,2048)
+            \\  --p6-recgen-diagnose-router    Dev-only router-isolation diagnostic for g6_recgen (rejected in confirmation/locked mode)
             \\  --p5-free-greedy-max-new <N>   P5-G6 closed-loop free-greedy max new tokens (default: 256)
             \\  --p5-free-greedy-windows <N>   P5-G6 number of free-greedy windows (default: 4)
             \\  --p5-release-lower-enc-weights Release lower-encoder GPU weight buffer (enc_embed) after final RecGen prefill
@@ -2170,6 +2174,7 @@ pub fn main(init: std.process.Init) !void {
                     .build_flags = if (opts.p5_build_flags.len > 0) opts.p5_build_flags else null,
                     .binary_path = opts.p5_binary_path,
                     .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
+                    .diagnose_router_isolation = opts.phase6_recgen_diagnose_router,
                 }, out);
             },
             // --- P5-G7 (build_confirm_corpus & g7_capability) dispatch block ---
@@ -4948,7 +4953,7 @@ fn parseP6CellKind(raw: []const u8) ?conversion.phase6_oracle.G1CellKind {
     if (std.ascii.eqlIgnoreCase(s, "bi_exact")) return .bi_exact;
     if (std.ascii.eqlIgnoreCase(s, "bi_int8_allhit") or std.ascii.eqlIgnoreCase(s, "bi_int8")) return .bi_int8_allhit;
     if (std.ascii.eqlIgnoreCase(s, "fc_open_loop") or std.ascii.eqlIgnoreCase(s, "fc_open")) return .fc_open_loop;
-    if (std.ascii.eqlIgnoreCase(s, "fc_closed_loop") or std.ascii.eqlIgnoreCase(s, "fc")) return .fc_closed_loop;
+    if (std.ascii.eqlIgnoreCase(s, "fc_closed_loop") or std.ascii.eqlIgnoreCase(s, "fc_closed") or std.ascii.eqlIgnoreCase(s, "fc")) return .fc_closed_loop;
     if (std.ascii.eqlIgnoreCase(s, "bc_closed_loop") or std.ascii.eqlIgnoreCase(s, "bc")) return .bc_closed_loop;
     if (std.ascii.eqlIgnoreCase(s, "fbg_none")) return .fbg_none;
     if (std.ascii.eqlIgnoreCase(s, "fbg_mean")) return .fbg_mean;
@@ -5212,7 +5217,10 @@ fn runPhase6G1OracleCli(
                     .pin_sink_blocks = opts.p5_pin_sink_blocks,
                     .bg_adaptive_top_m = opts.phase4_bg_top_m,
                     .router_refresh_interval = opts.phase3_router_refresh,
+                    .router_inv_temp = opts.phase3_router_inv_temp,
+                    .router_min_layer_frac = opts.phase3_router_min_layer_frac,
                     .router_seed = opts.seed,
+                    .use_fused_hint8_decode = opts.phase3_fused_hint8,
                     .cache_cap_mib = opts.phase4_kv_cap_mib,
                     .live_router_mode = opts.phase3_router_mode,
                     .live_p5_router_mode = opts.p5_router_mode,
@@ -5252,7 +5260,10 @@ fn runPhase6G1OracleCli(
                 .pin_sink_blocks = opts.p5_pin_sink_blocks,
                 .bg_adaptive_top_m = opts.phase4_bg_top_m,
                 .router_refresh_interval = opts.phase3_router_refresh,
+                .router_inv_temp = opts.phase3_router_inv_temp,
+                .router_min_layer_frac = opts.phase3_router_min_layer_frac,
                 .router_seed = opts.seed,
+                .use_fused_hint8_decode = opts.phase3_fused_hint8,
                 .cache_cap_mib = opts.phase4_kv_cap_mib,
                 .live_router_mode = opts.phase3_router_mode,
                 .live_p5_router_mode = opts.p5_router_mode,
@@ -5322,6 +5333,7 @@ fn runPhase6G1OracleCli(
                 },
             );
         }
+        try out.flush();
     }
 
     if (nll_dd != null and nll_fd != null and nll_fo != null and nll_fm != null) {
@@ -5379,13 +5391,13 @@ fn runPhase6CorpusBuildCli(
     const aa = arena.allocator();
 
     var cands: std.ArrayList(p6c.CandidateDocument) = .empty;
-    defer cands.deinit(allocator);
+    defer cands.deinit(aa);
 
     const subdirs = [_]struct { sub: []const u8, dom: p6c.Phase6Domain, repo: []const u8, rev: []const u8, lic: []const u8 }{
         .{ .sub = "fineweb_edu", .dom = .fineweb_edu, .repo = "HuggingFaceFW/fineweb-edu", .rev = p6c.REV_FINEWEB_EDU, .lic = "ODC-By-1.0" },
         .{ .sub = "dolma_books", .dom = .dolma_books, .repo = "allenai/dolma", .rev = p6c.REV_DOLMA, .lic = "ODC-By-1.0" },
         .{ .sub = "scientific_papers", .dom = .scientific_papers, .repo = "allenai/dolma", .rev = p6c.REV_DOLMA, .lic = "ODC-By-1.0" },
-        .{ .sub = "code", .dom = .code, .repo = "bigcode/the-stack-v2", .rev = p6c.REV_STACK_V2, .lic = "permissive" },
+        .{ .sub = "code", .dom = .code, .repo = "allenai/dolma-stack-v4", .rev = p6c.REV_DOLMA, .lic = "ODC-By-1.0" },
         .{ .sub = "finemath_4plus", .dom = .math, .repo = "HuggingFaceTB/finemath", .rev = p6c.REV_FINEMATH, .lic = "ODC-By-1.0" },
         .{ .sub = "chat", .dom = .chat, .repo = "OpenAssistant/oasst1", .rev = p6c.REV_OASST1, .lic = "Apache-2.0" },
         .{ .sub = "fineweb2", .dom = .multilingual, .repo = "HuggingFaceFW/fineweb-2", .rev = p6c.REV_FINEWEB2, .lic = "ODC-By-1.0" },
@@ -5393,40 +5405,84 @@ fn runPhase6CorpusBuildCli(
 
     var doc_counter: usize = 0;
     for (subdirs) |sd| {
+        var reservoir: p6c.DomainTierReservoir = .{};
         const dir_path = try std.fmt.allocPrint(aa, "{s}/{s}", .{ opts.p6_acq_dir, sd.sub });
         var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
         defer dir.close(io);
 
+        // Collect sorted filenames for 100% deterministic ingestion order.
+        var fnames: std.ArrayList([]u8) = .empty;
+        defer fnames.deinit(aa);
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".json") and !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
-            const fp = try std.fmt.allocPrint(aa, "{s}/{s}", .{ dir_path, entry.name });
-            const raw_bytes = Io.Dir.cwd().readFileAlloc(io, fp, aa, .unlimited) catch continue;
+            if (std.mem.endsWith(u8, entry.name, ".json") or
+                std.mem.endsWith(u8, entry.name, ".jsonl") or
+                std.mem.endsWith(u8, entry.name, ".json.gz"))
+            {
+                try fnames.append(aa, try aa.dupe(u8, entry.name));
+            }
+        }
+        std.mem.sort([]u8, fnames.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
 
-            if (std.mem.endsWith(u8, entry.name, ".jsonl")) {
+        const before_cnt = cands.items.len;
+        for (fnames.items) |fname| {
+            if (reservoir.allFull()) break;
+            const fp = try std.fmt.allocPrint(aa, "{s}/{s}", .{ dir_path, fname });
+
+            if (std.mem.endsWith(u8, fname, ".json.gz")) {
+                const max_lines: usize = if (sd.dom == .code) 400_000 else 250_000;
+                _ = try p6c.streamDolmaGzipShardToCandidates(
+                    aa,
+                    allocator,
+                    io,
+                    fp,
+                    sd.dom,
+                    sd.repo,
+                    sd.rev,
+                    sd.lic,
+                    &prior,
+                    &reservoir,
+                    &cands,
+                    max_lines,
+                );
+                continue;
+            }
+
+            const raw_bytes = Io.Dir.cwd().readFileAlloc(io, fp, allocator, .unlimited) catch continue;
+            defer allocator.free(raw_bytes);
+
+            if (std.mem.endsWith(u8, fname, ".jsonl")) {
                 var lines = std.mem.splitScalar(u8, raw_bytes, '\n');
                 while (lines.next()) |ln| {
+                    if (reservoir.allFull()) break;
                     const tln = std.mem.trim(u8, ln, " \t\r\n");
-                    if (tln.len == 0) continue;
-                    const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, tln, .{}) catch continue;
-                    if (parsed != .object) continue;
-                    const obj = parsed.object;
+                    if (tln.len < 5_500) continue;
+                    var parsed = std.json.parseFromSlice(std.json.Value, allocator, tln, .{}) catch continue;
+                    defer parsed.deinit();
+                    if (parsed.value != .object) continue;
+                    const obj = parsed.value.object;
                     const text_s = switch (obj.get("text") orelse continue) {
                         .string => |s| s,
                         else => continue,
                     };
-                    if (text_s.len == 0) continue;
+                    const tier = reservoir.wants(text_s.len) orelse continue;
+                    const clipped = p6c.utf8ClipPrefix(text_s, p6c.MAX_DOC_CHAR_PREFIX_128K);
+                    if (!p6c.passesTextOnlyDegeneracyPrecheck(sd.dom, clipped, p6c.FROZEN_DEGENERACY_CONFIG)) continue;
                     doc_counter += 1;
                     const did = if (obj.get("id")) |iv| switch (iv) {
-                        .string => |s| s,
+                        .string => |s| try aa.dupe(u8, s),
                         else => try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter }),
                     } else try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter });
                     const url_opt: ?[]const u8 = if (obj.get("url")) |uv| switch (uv) {
-                        .string => |s| if (s.len > 0) s else null,
+                        .string => |s| if (s.len > 0) try aa.dupe(u8, s) else null,
                         else => null,
                     } else null;
-                    try cands.append(allocator, .{
+                    try cands.append(aa, .{
                         .doc_id = did,
                         .group_kind = if (url_opt != null) .canonical_url else .document_id,
                         .raw_group_key = url_opt orelse did,
@@ -5435,15 +5491,18 @@ fn runPhase6CorpusBuildCli(
                         .source_revision = sd.rev,
                         .license = sd.lic,
                         .url = url_opt,
-                        .raw_text = text_s,
+                        .raw_text = try aa.dupe(u8, clipped),
                     });
+                    reservoir.counts[tier] += 1;
                 }
             } else {
-                const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw_bytes, .{}) catch continue;
-                if (parsed != .object) continue;
-                const rows_v = parsed.object.get("rows") orelse continue;
+                var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_bytes, .{}) catch continue;
+                defer parsed.deinit();
+                if (parsed.value != .object) continue;
+                const rows_v = parsed.value.object.get("rows") orelse continue;
                 if (rows_v != .array) continue;
                 for (rows_v.array.items) |row_wrap| {
+                    if (reservoir.allFull()) break;
                     if (row_wrap != .object) continue;
                     const row_v = row_wrap.object.get("row") orelse continue;
                     if (row_v != .object) continue;
@@ -5452,17 +5511,19 @@ fn runPhase6CorpusBuildCli(
                         .string => |s| s,
                         else => continue,
                     };
-                    if (text_s.len == 0) continue;
+                    const tier = reservoir.wants(text_s.len) orelse continue;
+                    const clipped = p6c.utf8ClipPrefix(text_s, p6c.MAX_DOC_CHAR_PREFIX_128K);
+                    if (!p6c.passesTextOnlyDegeneracyPrecheck(sd.dom, clipped, p6c.FROZEN_DEGENERACY_CONFIG)) continue;
                     doc_counter += 1;
                     const did = if (obj.get("id")) |iv| switch (iv) {
-                        .string => |s| s,
+                        .string => |s| try aa.dupe(u8, s),
                         else => try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter }),
                     } else try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter });
                     const url_opt: ?[]const u8 = if (obj.get("url")) |uv| switch (uv) {
-                        .string => |s| if (s.len > 0) s else null,
+                        .string => |s| if (s.len > 0) try aa.dupe(u8, s) else null,
                         else => null,
                     } else null;
-                    try cands.append(allocator, .{
+                    try cands.append(aa, .{
                         .doc_id = did,
                         .group_kind = if (url_opt != null) .canonical_url else .document_id,
                         .raw_group_key = url_opt orelse did,
@@ -5471,11 +5532,31 @@ fn runPhase6CorpusBuildCli(
                         .source_revision = sd.rev,
                         .license = sd.lic,
                         .url = url_opt,
-                        .raw_text = text_s,
+                        .raw_text = try aa.dupe(u8, clipped),
                     });
+                    reservoir.counts[tier] += 1;
                 }
             }
         }
+        try out.print("[P6-CORPUS] Domain {s}: loaded {d} candidates (tiers 1k..128k = {d},{d},{d},{d},{d},{d})\n", .{
+            sd.sub,
+            cands.items.len - before_cnt,
+            reservoir.counts[0],
+            reservoir.counts[1],
+            reservoir.counts[2],
+            reservoir.counts[3],
+            reservoir.counts[4],
+            reservoir.counts[5],
+        });
+        out.flush() catch {};
+    }
+
+    // Ingest fresh unused OASST1 chat trees (Qwen3.8 formatted with exact ChatTokenRole masks).
+    {
+        const oasst_path = try std.fmt.allocPrint(aa, "{s}/acquisition/oasst1/2023-04-12_oasst_ready.trees.jsonl", .{opts.p6_p4_base_dir});
+        const chat_kept = try p6c.loadOasst1ChatCandidates(aa, allocator, io, oasst_path, &bpe, &prior, &cands, 120);
+        try out.print("[P6-CORPUS] Domain chat (OASST1 fresh): loaded {d} candidates\n", .{chat_kept});
+        out.flush() catch {};
     }
 
     if (cands.items.len == 0) {
@@ -5491,13 +5572,16 @@ fn runPhase6CorpusBuildCli(
     defer summary.deinit(allocator);
 
     try out.print(
-        "[P6-CORPUS] Built {s}: total_tokens={d} accepted(fit={d},dev={d},holdout={d}) zero_leak={} dev_sha={s} holdout_sha={s}\n",
+        "[P6-CORPUS] Built {s}: total_tokens={d} accepted(fit={d},dev={d},holdout={d}) 128k_domains(fit={d},dev={d},holdout={d}) zero_leak={} dev_sha={s} holdout_sha={s}\n",
         .{
             summary.out_dir,
             summary.total_tokens_stored,
             summary.accepted_by_partition[p6c.Phase6Partition.fit.idx()],
             summary.accepted_by_partition[p6c.Phase6Partition.dev.idx()],
             summary.accepted_by_partition[p6c.Phase6Partition.holdout.idx()],
+            summary.disjointness.long_context_128k_domains[p6c.Phase6Partition.fit.idx()],
+            summary.disjointness.long_context_128k_domains[p6c.Phase6Partition.dev.idx()],
+            summary.disjointness.long_context_128k_domains[p6c.Phase6Partition.holdout.idx()],
             summary.disjointness.isZeroLeak(),
             summary.dev_manifest_sha256[0..16],
             summary.holdout_manifest_sha256[0..16],
@@ -5636,7 +5720,10 @@ fn runPhase6NeedlesCli(
             .pin_sink_blocks = opts.p5_pin_sink_blocks,
             .bg_adaptive_top_m = opts.phase4_bg_top_m,
             .router_refresh_interval = opts.phase3_router_refresh,
+            .router_inv_temp = opts.phase3_router_inv_temp,
+            .router_min_layer_frac = opts.phase3_router_min_layer_frac,
             .router_seed = eff_seed,
+            .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .cache_cap_mib = opts.phase4_kv_cap_mib,
             .live_router_mode = opts.phase3_router_mode,
             .live_p5_router_mode = opts.p5_router_mode,

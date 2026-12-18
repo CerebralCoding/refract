@@ -182,6 +182,18 @@ pub const MetalWeightsReleaseReport = struct {
     driver_allocated_after: u64 = 0,
 };
 
+pub const MetalWeightsReloadReport = struct {
+    already_resident: bool = false,
+    tensor_bytes_reloaded: u64 = 0,
+    fp32_reference_bytes_reloaded: u64 = 0,
+    logical_bytes_reloaded: u64 = 0,
+    allocated_bytes_reloaded: u64 = 0,
+    tracked_allocated_before: u64 = 0,
+    tracked_allocated_after: u64 = 0,
+    driver_allocated_before: u64 = 0,
+    driver_allocated_after: u64 = 0,
+};
+
 pub const WeightCompressionStats = struct {
     precision: WeightPrecision,
     /// Logical FP32 reference bytes across currently resident groups.
@@ -2066,6 +2078,9 @@ pub const MetalPhotonWeights = struct {
     driver_allocated_bytes_delta: u64,
     lower_encoder_bytes_released: u64,
     lower_encoder_tensor_bytes_released: u64,
+    lower_encoder_logical_buf_bytes: u64 = 0,
+    lower_encoder_initial_tensor_bytes: u64 = 0,
+    lower_encoder_initial_fp32_reference_bytes: u64 = 0,
     lower_encoders_released: bool,
 
     pub const LayoutPlan = struct {
@@ -2704,6 +2719,9 @@ pub const MetalPhotonWeights = struct {
             .driver_allocated_bytes_delta = driver_after -| driver_before,
             .lower_encoder_bytes_released = 0,
             .lower_encoder_tensor_bytes_released = 0,
+            .lower_encoder_logical_buf_bytes = @intCast(plan.lowerLogicalBufferBytes()),
+            .lower_encoder_initial_tensor_bytes = lower_unique,
+            .lower_encoder_initial_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
             .lower_encoders_released = false,
         };
     }
@@ -2836,6 +2854,9 @@ pub const MetalPhotonWeights = struct {
             .driver_allocated_bytes_delta = driver_after -| driver_before,
             .lower_encoder_bytes_released = 0,
             .lower_encoder_tensor_bytes_released = 0,
+            .lower_encoder_logical_buf_bytes = @intCast(plan.lowerLogicalBufferBytes()),
+            .lower_encoder_initial_tensor_bytes = lower_unique,
+            .lower_encoder_initial_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
             .lower_encoders_released = false,
         };
     }
@@ -2925,6 +2946,134 @@ pub const MetalPhotonWeights = struct {
         report.tracked_allocated_after = self.device.accounting.totalAllocatedBytes();
         report.driver_allocated_after = self.device.driverCurrentAllocatedBytes();
         return report;
+    }
+
+    fn configsMatchForLowerReload(a: *const PhotonConfig, b: *const PhotonConfig) bool {
+        if (a.num_levels != b.num_levels or
+            a.vocab_size != b.vocab_size or
+            a.d_0_enc != b.d_0_enc or
+            a.d_model != b.d_model or
+            a.d_ff != b.d_ff or
+            a.n_heads != b.n_heads or
+            a.n_kv_heads != b.n_kv_heads or
+            a.head_dim != b.head_dim or
+            a.has_gdn_layers != b.has_gdn_layers)
+        {
+            return false;
+        }
+        for (0..a.num_levels) |lvl| {
+            if (a.chunk_sizes[lvl] != b.chunk_sizes[lvl] or
+                a.enc_layers[lvl] != b.enc_layers[lvl] or
+                a.enc_gdn_mask[lvl] != b.enc_gdn_mask[lvl])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn commitReloadedLowerBuffer(
+        self: *MetalPhotonWeights,
+        lower_buf: Buffer,
+        tracked_before: u64,
+        driver_before: u64,
+    ) MetalWeightsReloadReport {
+        const log_bytes = lower_buf.logical_bytes;
+        const alloc_bytes = lower_buf.allocated_bytes;
+        self.lower_encoder_buf = lower_buf;
+        self.lower_encoder_tensor_bytes = self.lower_encoder_initial_tensor_bytes;
+        self.lower_encoder_unique_bytes = self.lower_encoder_initial_tensor_bytes;
+        self.lower_encoder_fp32_reference_bytes = self.lower_encoder_initial_fp32_reference_bytes;
+        self.unique_weight_bytes = self.lower_encoder_unique_bytes + self.core_decode_unique_bytes;
+        self.logical_weight_bytes = self.unique_weight_bytes + self.aliased_bytes_saved;
+        self.lower_encoders_released = false;
+        return .{
+            .already_resident = false,
+            .tensor_bytes_reloaded = self.lower_encoder_tensor_bytes,
+            .fp32_reference_bytes_reloaded = self.lower_encoder_fp32_reference_bytes,
+            .logical_bytes_reloaded = log_bytes,
+            .allocated_bytes_reloaded = alloc_bytes,
+            .tracked_allocated_before = tracked_before,
+            .tracked_allocated_after = self.device.accounting.totalAllocatedBytes(),
+            .driver_allocated_before = driver_before,
+            .driver_allocated_after = self.device.driverCurrentAllocatedBytes(),
+        };
+    }
+
+    /// Reloads `lower_encoder_group` from in-memory host `PhotonWeights` after `releaseLowerEncoders()`.
+    /// Idempotent when lower encoders are already resident; restores exact layout offsets and byte accounting.
+    pub fn reloadLowerEncodersFromHost(
+        self: *MetalPhotonWeights,
+        src: *const PhotonWeights,
+    ) WeightsError!MetalWeightsReloadReport {
+        const tracked_before = self.device.accounting.totalAllocatedBytes();
+        const driver_before = self.device.driverCurrentAllocatedBytes();
+        if (!self.lowerEncodersReleased()) {
+            return .{
+                .already_resident = true,
+                .tracked_allocated_before = tracked_before,
+                .tracked_allocated_after = tracked_before,
+                .driver_allocated_before = driver_before,
+                .driver_allocated_after = driver_before,
+            };
+        }
+        try src.config.validate();
+        if (!configsMatchForLowerReload(&self.config, &src.config)) {
+            return error.InvalidInputShape;
+        }
+        const buf_bytes: usize = @intCast(@max(self.lower_encoder_logical_buf_bytes, 16));
+        var lower_staging = try self.device.allocShared(buf_bytes);
+        defer lower_staging.deinit();
+        const lower_bytes = try lower_staging.asBytesMut();
+        @memset(lower_bytes, 0);
+
+        const top_lvl = self.config.num_levels - 1;
+        try writeHostTensorAt(lower_bytes, self.enc_embed_offset, &src.enc_embed);
+        for (0..top_lvl) |lvl| {
+            try writeChunkerFromPhoton(self.allocator, lower_bytes, self.lower_chunker_offsets[lvl], &src.levels[lvl].chunker, &self.config, lvl, self.precision);
+            try writeStackFromPhoton(self.allocator, lower_bytes, &self.lower_encoder_offsets[lvl], &src.levels[lvl].encoder, &self.config, self.precision);
+        }
+
+        const lower_buf = try finalizeGroupBuffer(self.device, &lower_staging, self.storage_mode);
+        return self.commitReloadedLowerBuffer(lower_buf, tracked_before, driver_before);
+    }
+
+    /// Streams `lower_encoder_group` back from a validated `RFRT` `CheckpointReader` after `releaseLowerEncoders()`.
+    /// Idempotent when lower encoders are already resident; restores exact layout offsets and byte accounting.
+    pub fn reloadLowerEncodersFromCheckpointReader(
+        self: *MetalPhotonWeights,
+        reader: *const model.CheckpointReader,
+    ) WeightsError!MetalWeightsReloadReport {
+        const tracked_before = self.device.accounting.totalAllocatedBytes();
+        const driver_before = self.device.driverCurrentAllocatedBytes();
+        if (!self.lowerEncodersReleased()) {
+            return .{
+                .already_resident = true,
+                .tracked_allocated_before = tracked_before,
+                .tracked_allocated_after = tracked_before,
+                .driver_allocated_before = driver_before,
+                .driver_allocated_after = driver_before,
+            };
+        }
+        const cfg = try generation.metaToConfig(reader.meta());
+        if (!configsMatchForLowerReload(&self.config, &cfg)) {
+            return error.InvalidInputShape;
+        }
+        const buf_bytes: usize = @intCast(@max(self.lower_encoder_logical_buf_bytes, 16));
+        var lower_staging = try self.device.allocShared(buf_bytes);
+        defer lower_staging.deinit();
+        const lower_bytes = try lower_staging.asBytesMut();
+        @memset(lower_bytes, 0);
+
+        const top_lvl = self.config.num_levels - 1;
+        try writeReaderTensorAt(lower_bytes, self.enc_embed_offset, reader, "enc_embed.weight", .{}, &.{ self.config.vocab_size, self.config.d_0_enc });
+        for (0..top_lvl) |lvl| {
+            try writeChunkerFromReader(self.allocator, lower_bytes, self.lower_chunker_offsets[lvl], reader, &self.config, lvl, self.precision);
+            try writeStackFromReader(self.allocator, lower_bytes, &self.lower_encoder_offsets[lvl], reader, &self.config, lvl + 1, "encoder", self.precision);
+        }
+
+        const lower_buf = try finalizeGroupBuffer(self.device, &lower_staging, self.storage_mode);
+        return self.commitReloadedLowerBuffer(lower_buf, tracked_before, driver_before);
     }
 
     /// Attaches a host `vision.VisionWeights` tower as the 3rd Metal residency group (`vision_tower_group`).

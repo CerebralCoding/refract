@@ -70,4 +70,6 @@ comptime {
     _ = @import("phase6_oracle_test.zig");
     _ = @import("phase6_corpus_test.zig");
     _ = @import("phase6_lock_test.zig");
+    _ = @import("phase6_causal_stream_test.zig");
+    _ = @import("phase6_recgen_test.zig");
 }

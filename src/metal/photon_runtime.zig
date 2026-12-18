@@ -2407,6 +2407,253 @@ pub const MetalPrefixSnapshot = struct {
     }
 };
 
+/// Full causal GPU + host session snapshot for exact P6-G4 rollback across hybrid GDN +
+/// full-attention stacks, hierarchical summaries, bounded caches, and causal microgroup routes.
+pub const MetalCausalSessionSnapshot = struct {
+    pub const SavedKvCache = struct {
+        buf: ?Buffer = null,
+        len: usize = 0,
+        was_allocated: bool = false,
+
+        fn deinit(self: *SavedKvCache) void {
+            if (self.buf) |*b| {
+                b.deinit();
+                self.buf = null;
+            }
+            self.len = 0;
+            self.was_allocated = false;
+        }
+    };
+
+    pub const SavedGdnStack = struct {
+        buf: ?Buffer = null,
+        needs_zero: bool = false,
+        was_allocated: bool = false,
+
+        fn deinit(self: *SavedGdnStack) void {
+            if (self.buf) |*b| {
+                b.deinit();
+                self.buf = null;
+            }
+            self.needs_zero = false;
+            self.was_allocated = false;
+        }
+    };
+
+    pub const SavedExtremaLevel = struct {
+        count: usize = 0,
+        k_min: []f32 = &.{},
+        k_max: []f32 = &.{},
+        mu_k: []f32 = &.{},
+        mu_v: []f32 = &.{},
+        token_counts: []u32 = &.{},
+        blk_starts: []u32 = &.{},
+        blk_ends: []u32 = &.{},
+        tok_starts: []u32 = &.{},
+        tok_ends: []u32 = &.{},
+
+        fn deinit(self: *SavedExtremaLevel, allocator: std.mem.Allocator) void {
+            if (self.k_min.len > 0) allocator.free(self.k_min);
+            if (self.k_max.len > 0) allocator.free(self.k_max);
+            if (self.mu_k.len > 0) allocator.free(self.mu_k);
+            if (self.mu_v.len > 0) allocator.free(self.mu_v);
+            if (self.token_counts.len > 0) allocator.free(self.token_counts);
+            if (self.blk_starts.len > 0) allocator.free(self.blk_starts);
+            if (self.blk_ends.len > 0) allocator.free(self.blk_ends);
+            if (self.tok_starts.len > 0) allocator.free(self.tok_starts);
+            if (self.tok_ends.len > 0) allocator.free(self.tok_ends);
+            self.* = .{};
+        }
+    };
+
+    pub const SavedExtremaTree = struct {
+        levels: []SavedExtremaLevel = &.{},
+        total_tokens: usize = 0,
+
+        fn deinit(self: *SavedExtremaTree, allocator: std.mem.Allocator) void {
+            for (self.levels) |*lvl| lvl.deinit(allocator);
+            if (self.levels.len > 0) allocator.free(self.levels);
+            self.levels = &.{};
+            self.total_tokens = 0;
+        }
+    };
+
+    pub const SavedQueryPool = struct {
+        data: []f32 = &.{},
+        step_ids: []u64 = &.{},
+        write_pos: usize = 0,
+        count: usize = 0,
+        last_step_id: u64 = 0,
+        has_last_step: bool = false,
+
+        fn deinit(self: *SavedQueryPool, allocator: std.mem.Allocator) void {
+            if (self.data.len > 0) allocator.free(self.data);
+            if (self.step_ids.len > 0) allocator.free(self.step_ids);
+            self.* = .{};
+        }
+    };
+
+    pub const SavedTokenCount = struct {
+        tok: u32,
+        count: u32,
+    };
+
+    allocator: std.mem.Allocator,
+    num_levels: usize,
+    mode: GenerationMode,
+    kv_precision: KvPrecision,
+    prefill_mode: Phase5PrefillMode,
+
+    // GPU KV & GDN recurrent state buffers
+    enc_kv: []SavedKvCache = &.{},
+    dec_kv: []SavedKvCache = &.{},
+    swa_kv: SavedKvCache = .{},
+    enc_gdn: []SavedGdnStack = &.{},
+    dec_gdn: []SavedGdnStack = &.{},
+    swa_gdn: SavedGdnStack = .{},
+    recall_kv: SavedKvCache = .{},
+    bg_summary_kv: SavedKvCache = .{},
+    bg_k_minmax: SavedKvCache = .{},
+    oracle_exact_k: SavedKvCache = .{},
+    compressed_kv_i8: SavedKvCache = .{},
+
+    // Auxiliary GPU state buffers
+    indexer_k_buf: ?Buffer = null,
+    indexer_k_len: usize = 0,
+    bg_log_w_buf: ?Buffer = null,
+    bg_frontier_ids: ?Buffer = null,
+    p5_layer_bg_log_w: ?Buffer = null,
+    p5_layer_bg_node_ids: ?Buffer = null,
+    open_enc_states: []?Buffer = &.{},
+    open_enc_counts: [MAX_LEVELS]usize = @splat(0),
+    open_bottleneck: ?Buffer = null,
+    open_bottleneck_len: usize = 0,
+    state_buf: ?Buffer = null,
+    logits_readback: ?Buffer = null,
+    greedy_tok_buf: ?Buffer = null,
+
+    // Host-side mutable router, cache directory, penalty, and session state
+    p5_extrema_trees: []?SavedExtremaTree = &.{},
+    p5_query_pools: []?SavedQueryPool = &.{},
+    p5_cache_dir: ?cache_p5.HistoricalCacheDirectory.Snapshot = null,
+    compressed_kv_index: ?CompressedKvBlockIndex.Snapshot = null,
+    compressed_kv_write_cursor: usize = 0,
+    causal_group_routes: []MetalSession.CausalGroupLayerRoute = &.{},
+    causal_routes_invalidated_by_decode: bool = false,
+    penalty_prompt_seen: []u32 = &.{},
+    penalty_generated_counts: []SavedTokenCount = &.{},
+    open_tokens: []u32 = &.{},
+    open_tokens_len: usize = 0,
+    meta_pending_tokens: []u32 = &.{},
+    meta_pending_len: usize = 0,
+    history_tokens: []u32 = &.{},
+    retained_tokens: []u32 = &.{},
+    last_logits: []f32 = &.{},
+
+    counters: GenerationCounters = .{},
+    sampler: generation.Sampler = undefined,
+    swa_tokens_written: usize = 0,
+    active_dec0_chunk_idx: usize = 0,
+    bg_blocks_written: usize = 0,
+    dec0_prefix_pending: bool = false,
+    dec0_prefix_chunk_idx: usize = 0,
+    pending_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    pending_recall_count: usize = 0,
+    resident_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    resident_recall_count: usize = 0,
+    last_used_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    last_used_recall_count: usize = 0,
+    recall_kv_dirty: bool = false,
+    recall_scores_pending_meta_g: usize = 0,
+    router_scores_pending_elig: usize = 0,
+    router_refresh_events: u64 = 0,
+    last_eligible_blocks: usize = 0,
+    p5_decode_pending_step: ?u64 = null,
+    p5_decode_pending_blk_commit: ?usize = null,
+    p5_pending_salience_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    p5_pending_salience_rkv_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    p5_pending_salience_count: usize = 0,
+    fixed_step_trace_cursor: usize = 0,
+    p6_perlayer_decode_blocks: [MAX_STATE_PROBE_LAYERS][photon.MAX_SPARSE_RECALL_K]u32 = @splat(@splat(0)),
+    p6_perlayer_decode_counts: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    p6_perlayer_decode_bg_counts: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    p6_perlayer_decode_active: bool = false,
+    has_gpu_argmax_tok: bool = false,
+    is_prefilled: bool = false,
+    lower_encoders_released: bool = false,
+    total_gpu_bytes: u64 = 0,
+
+    pub fn deinit(self: *MetalCausalSessionSnapshot) void {
+        for (self.enc_kv) |*s| s.deinit();
+        if (self.enc_kv.len > 0) self.allocator.free(self.enc_kv);
+        for (self.dec_kv) |*s| s.deinit();
+        if (self.dec_kv.len > 0) self.allocator.free(self.dec_kv);
+        self.swa_kv.deinit();
+
+        for (self.enc_gdn) |*s| s.deinit();
+        if (self.enc_gdn.len > 0) self.allocator.free(self.enc_gdn);
+        for (self.dec_gdn) |*s| s.deinit();
+        if (self.dec_gdn.len > 0) self.allocator.free(self.dec_gdn);
+        self.swa_gdn.deinit();
+
+        self.recall_kv.deinit();
+        self.bg_summary_kv.deinit();
+        self.bg_k_minmax.deinit();
+        self.oracle_exact_k.deinit();
+        self.compressed_kv_i8.deinit();
+
+        if (self.indexer_k_buf) |*b| b.deinit();
+        if (self.bg_log_w_buf) |*b| b.deinit();
+        if (self.bg_frontier_ids) |*b| b.deinit();
+        if (self.p5_layer_bg_log_w) |*b| b.deinit();
+        if (self.p5_layer_bg_node_ids) |*b| b.deinit();
+        for (self.open_enc_states) |*maybe_b| {
+            if (maybe_b.*) |*b| b.deinit();
+        }
+        if (self.open_enc_states.len > 0) self.allocator.free(self.open_enc_states);
+        if (self.open_bottleneck) |*b| b.deinit();
+        if (self.state_buf) |*b| b.deinit();
+        if (self.logits_readback) |*b| b.deinit();
+        if (self.greedy_tok_buf) |*b| b.deinit();
+
+        for (self.p5_extrema_trees) |*t| {
+            if (t.*) |*tree| tree.deinit(self.allocator);
+        }
+        if (self.p5_extrema_trees.len > 0) self.allocator.free(self.p5_extrema_trees);
+        for (self.p5_query_pools) |*p| {
+            if (p.*) |*pool| pool.deinit(self.allocator);
+        }
+        if (self.p5_query_pools.len > 0) self.allocator.free(self.p5_query_pools);
+        if (self.p5_cache_dir) |*d| d.deinit();
+        if (self.compressed_kv_index) |*idx| idx.deinit();
+        if (self.causal_group_routes.len > 0) self.allocator.free(self.causal_group_routes);
+        if (self.penalty_prompt_seen.len > 0) self.allocator.free(self.penalty_prompt_seen);
+        if (self.penalty_generated_counts.len > 0) self.allocator.free(self.penalty_generated_counts);
+        if (self.open_tokens.len > 0) self.allocator.free(self.open_tokens);
+        if (self.meta_pending_tokens.len > 0) self.allocator.free(self.meta_pending_tokens);
+        if (self.history_tokens.len > 0) self.allocator.free(self.history_tokens);
+        if (self.retained_tokens.len > 0) self.allocator.free(self.retained_tokens);
+        if (self.last_logits.len > 0) self.allocator.free(self.last_logits);
+
+        self.enc_kv = &.{};
+        self.dec_kv = &.{};
+        self.enc_gdn = &.{};
+        self.dec_gdn = &.{};
+        self.open_enc_states = &.{};
+        self.p5_extrema_trees = &.{};
+        self.p5_query_pools = &.{};
+        self.causal_group_routes = &.{};
+        self.penalty_prompt_seen = &.{};
+        self.penalty_generated_counts = &.{};
+        self.open_tokens = &.{};
+        self.meta_pending_tokens = &.{};
+        self.history_tokens = &.{};
+        self.retained_tokens = &.{};
+        self.last_logits = &.{};
+        self.total_gpu_bytes = 0;
+    }
+};
+
 fn encodeBlitRestoreKv(
     cmd: *CommandBuffer,
     snap: *const MetalPrefixLevelSnapshot,
@@ -5803,6 +6050,7 @@ pub const MetalSession = struct {
     bg_blocks_written: usize = 0,
     // P5-G2: Per-full-attention-layer causal microgroup route cache & race-free shared frontier/slot slices
     causal_group_routes: []CausalGroupLayerRoute = &.{},
+    causal_routes_invalidated_by_decode: bool = false,
     p5_layer_bg_log_w: ?Buffer = null,
     p5_layer_bg_node_ids: ?Buffer = null,
     p5_layer_ckv_src_slots: ?Buffer = null,
@@ -6956,6 +7204,7 @@ pub const MetalSession = struct {
         if (self.compressed_kv_index) |*idx| idx.reset();
         self.bg_blocks_written = 0;
         for (self.causal_group_routes) |*r| r.* = .{};
+        self.causal_routes_invalidated_by_decode = false;
         for (self.p5_extrema_trees) |*t| {
             if (t.*) |*tree| tree.reset();
         }
@@ -7028,6 +7277,450 @@ pub const MetalSession = struct {
         }
     }
 
+    fn captureBufferBlit(
+        device: *Device,
+        cmd: *CommandBuffer,
+        src: *const Buffer,
+        total_gpu_bytes: *u64,
+    ) RuntimeError!Buffer {
+        var dst = try device.allocPrivate(@intCast(src.logical_bytes));
+        errdefer dst.deinit();
+        try cmd.encodeBlitCopy(src, 0, &dst, 0, src.logical_bytes);
+        total_gpu_bytes.* += dst.allocated_bytes;
+        return dst;
+    }
+
+    fn captureKvBlit(
+        device: *Device,
+        cmd: *CommandBuffer,
+        kv: *const MetalKvCache,
+        total_gpu_bytes: *u64,
+    ) RuntimeError!MetalCausalSessionSnapshot.SavedKvCache {
+        if (kv.buf) |*b| {
+            return .{
+                .buf = try captureBufferBlit(device, cmd, b, total_gpu_bytes),
+                .len = kv.len,
+                .was_allocated = true,
+            };
+        }
+        return .{ .buf = null, .len = kv.len, .was_allocated = false };
+    }
+
+    fn restoreKvBlit(
+        device: *Device,
+        cmd: *CommandBuffer,
+        saved: *const MetalCausalSessionSnapshot.SavedKvCache,
+        dst: *MetalKvCache,
+    ) RuntimeError!void {
+        if (saved.was_allocated) {
+            try dst.ensureAllocated(device);
+            const src_buf = if (saved.buf) |*b| b else return error.InvalidSessionConfig;
+            const dst_buf = if (dst.buf) |*b| b else return error.KvCacheOverflow;
+            if (src_buf.logical_bytes != dst_buf.logical_bytes) return error.InvalidSessionConfig;
+            try cmd.encodeBlitCopy(src_buf, 0, dst_buf, 0, src_buf.logical_bytes);
+            dst.len = saved.len;
+        } else {
+            dst.release();
+            dst.len = saved.len;
+        }
+    }
+
+    fn captureGdnBlit(
+        device: *Device,
+        cmd: *CommandBuffer,
+        gdn: *const MetalGdnStackState,
+        total_gpu_bytes: *u64,
+    ) RuntimeError!MetalCausalSessionSnapshot.SavedGdnStack {
+        if (gdn.buf) |*b| {
+            return .{
+                .buf = try captureBufferBlit(device, cmd, b, total_gpu_bytes),
+                .needs_zero = gdn.needs_zero,
+                .was_allocated = true,
+            };
+        }
+        return .{ .buf = null, .needs_zero = gdn.needs_zero, .was_allocated = false };
+    }
+
+    fn restoreGdnBlit(
+        device: *Device,
+        cmd: *CommandBuffer,
+        saved: *const MetalCausalSessionSnapshot.SavedGdnStack,
+        dst: *MetalGdnStackState,
+    ) RuntimeError!void {
+        if (saved.was_allocated) {
+            try dst.ensureAllocated(device);
+            const src_buf = if (saved.buf) |*b| b else return error.InvalidSessionConfig;
+            const dst_buf = if (dst.buf) |*b| b else return error.KvCacheOverflow;
+            if (src_buf.logical_bytes != dst_buf.logical_bytes) return error.InvalidSessionConfig;
+            try cmd.encodeBlitCopy(src_buf, 0, dst_buf, 0, src_buf.logical_bytes);
+            dst.needs_zero = saved.needs_zero;
+        } else {
+            dst.release();
+            dst.needs_zero = saved.needs_zero;
+        }
+    }
+
+    /// Captures a complete GPU + host causal session snapshot (including hybrid GDN conv/SSM states,
+    /// SWA/encoder/decoder KV caches, background trees, extrema router pools, cache directories,
+    /// microgroup routes, penalty state, and logits) for exact rollback via `restoreCausalSnapshot`.
+    pub fn captureCausalSnapshot(self: *MetalSession, allocator: std.mem.Allocator) RuntimeError!MetalCausalSessionSnapshot {
+        if (self.cancelled) return error.Cancelled;
+        const cfg = &self.weights.config;
+        const num_levels = cfg.num_levels;
+
+        var snap = MetalCausalSessionSnapshot{
+            .allocator = allocator,
+            .num_levels = num_levels,
+            .mode = self.config.mode,
+            .kv_precision = self.kv_precision,
+            .prefill_mode = self.effective_prefill_mode,
+            .open_enc_counts = self.open_enc_counts,
+            .open_bottleneck_len = self.open_bottleneck_len,
+            .indexer_k_len = self.indexer_k_len,
+            .compressed_kv_write_cursor = self.compressed_kv_write_cursor,
+            .causal_routes_invalidated_by_decode = self.causal_routes_invalidated_by_decode,
+            .open_tokens_len = self.open_tokens_len,
+            .meta_pending_len = self.meta_pending_len,
+            .counters = self.counters,
+            .sampler = self.sampler,
+            .swa_tokens_written = self.swa_tokens_written,
+            .active_dec0_chunk_idx = self.active_dec0_chunk_idx,
+            .bg_blocks_written = self.bg_blocks_written,
+            .dec0_prefix_pending = self.dec0_prefix_pending,
+            .dec0_prefix_chunk_idx = self.dec0_prefix_chunk_idx,
+            .pending_recall_blocks = self.pending_recall_blocks,
+            .pending_recall_count = self.pending_recall_count,
+            .resident_recall_blocks = self.resident_recall_blocks,
+            .resident_recall_count = self.resident_recall_count,
+            .last_used_recall_blocks = self.last_used_recall_blocks,
+            .last_used_recall_count = self.last_used_recall_count,
+            .recall_kv_dirty = self.recall_kv_dirty,
+            .recall_scores_pending_meta_g = self.recall_scores_pending_meta_g,
+            .router_scores_pending_elig = self.router_scores_pending_elig,
+            .router_refresh_events = self.router_refresh_events,
+            .last_eligible_blocks = self.last_eligible_blocks,
+            .p5_decode_pending_step = self.p5_decode_pending_step,
+            .p5_decode_pending_blk_commit = self.p5_decode_pending_blk_commit,
+            .p5_pending_salience_blocks = self.p5_pending_salience_blocks,
+            .p5_pending_salience_rkv_slots = self.p5_pending_salience_rkv_slots,
+            .p5_pending_salience_count = self.p5_pending_salience_count,
+            .fixed_step_trace_cursor = self.fixed_step_trace_cursor,
+            .p6_perlayer_decode_blocks = self.p6_perlayer_decode_blocks,
+            .p6_perlayer_decode_counts = self.p6_perlayer_decode_counts,
+            .p6_perlayer_decode_bg_counts = self.p6_perlayer_decode_bg_counts,
+            .p6_perlayer_decode_active = self.p6_perlayer_decode_active,
+            .has_gpu_argmax_tok = self.has_gpu_argmax_tok,
+            .is_prefilled = self.is_prefilled,
+            .lower_encoders_released = self.lower_encoders_released,
+        };
+        errdefer snap.deinit();
+
+        snap.enc_kv = try allocator.alloc(MetalCausalSessionSnapshot.SavedKvCache, num_levels);
+        @memset(snap.enc_kv, .{});
+        snap.dec_kv = try allocator.alloc(MetalCausalSessionSnapshot.SavedKvCache, num_levels);
+        @memset(snap.dec_kv, .{});
+        snap.enc_gdn = try allocator.alloc(MetalCausalSessionSnapshot.SavedGdnStack, num_levels);
+        @memset(snap.enc_gdn, .{});
+        snap.dec_gdn = try allocator.alloc(MetalCausalSessionSnapshot.SavedGdnStack, num_levels);
+        @memset(snap.dec_gdn, .{});
+        snap.open_enc_states = try allocator.alloc(?Buffer, num_levels);
+        @memset(snap.open_enc_states, null);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+
+        for (0..num_levels) |lvl| {
+            snap.enc_kv[lvl] = try captureKvBlit(self.device, &cmd, &self.enc_kv[lvl], &snap.total_gpu_bytes);
+            snap.dec_kv[lvl] = try captureKvBlit(self.device, &cmd, &self.dec_kv[lvl], &snap.total_gpu_bytes);
+            snap.enc_gdn[lvl] = try captureGdnBlit(self.device, &cmd, &self.enc_gdn[lvl], &snap.total_gpu_bytes);
+            snap.dec_gdn[lvl] = try captureGdnBlit(self.device, &cmd, &self.dec_gdn[lvl], &snap.total_gpu_bytes);
+            if (self.open_enc_states[lvl]) |*ob| {
+                snap.open_enc_states[lvl] = try captureBufferBlit(self.device, &cmd, ob, &snap.total_gpu_bytes);
+            }
+        }
+        snap.swa_kv = try captureKvBlit(self.device, &cmd, &self.swa_kv, &snap.total_gpu_bytes);
+        snap.swa_gdn = try captureGdnBlit(self.device, &cmd, &self.swa_gdn, &snap.total_gpu_bytes);
+        if (self.recall_kv) |*rkv| snap.recall_kv = try captureKvBlit(self.device, &cmd, rkv, &snap.total_gpu_bytes);
+        if (self.bg_summary_kv) |*bkv| snap.bg_summary_kv = try captureKvBlit(self.device, &cmd, bkv, &snap.total_gpu_bytes);
+        if (self.bg_k_minmax) |*mm| snap.bg_k_minmax = try captureKvBlit(self.device, &cmd, mm, &snap.total_gpu_bytes);
+        if (self.oracle_exact_k) |*ok| snap.oracle_exact_k = try captureKvBlit(self.device, &cmd, ok, &snap.total_gpu_bytes);
+        if (self.compressed_kv_i8) |*ckv| snap.compressed_kv_i8 = try captureKvBlit(self.device, &cmd, ckv, &snap.total_gpu_bytes);
+
+        if (self.indexer_k_buf) |*b| snap.indexer_k_buf = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.bg_log_w_buf) |*b| snap.bg_log_w_buf = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.bg_frontier_ids) |*b| snap.bg_frontier_ids = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.p5_layer_bg_log_w) |*b| snap.p5_layer_bg_log_w = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.p5_layer_bg_node_ids) |*b| snap.p5_layer_bg_node_ids = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.open_bottleneck) |*b| snap.open_bottleneck = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        snap.state_buf = try captureBufferBlit(self.device, &cmd, &self.state_buf, &snap.total_gpu_bytes);
+        snap.logits_readback = try captureBufferBlit(self.device, &cmd, &self.logits_readback, &snap.total_gpu_bytes);
+        snap.greedy_tok_buf = try captureBufferBlit(self.device, &cmd, &self.greedy_tok_buf, &snap.total_gpu_bytes);
+
+        _ = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p6_g4_capture_snapshot");
+
+        // Deep-copy host mutable structures
+        if (self.p5_extrema_trees.len > 0) {
+            snap.p5_extrema_trees = try allocator.alloc(?MetalCausalSessionSnapshot.SavedExtremaTree, self.p5_extrema_trees.len);
+            @memset(snap.p5_extrema_trees, null);
+            for (self.p5_extrema_trees, 0..) |maybe_t, ti| {
+                if (maybe_t) |*tree| {
+                    var st = MetalCausalSessionSnapshot.SavedExtremaTree{
+                        .levels = try allocator.alloc(MetalCausalSessionSnapshot.SavedExtremaLevel, tree.levels.items.len),
+                        .total_tokens = tree.total_tokens,
+                    };
+                    @memset(st.levels, .{});
+                    errdefer st.deinit(allocator);
+                    for (tree.levels.items, 0..) |lvl, li| {
+                        st.levels[li] = .{
+                            .count = lvl.count,
+                            .k_min = if (lvl.k_min.items.len > 0) try allocator.dupe(f32, lvl.k_min.items) else &.{},
+                            .k_max = if (lvl.k_max.items.len > 0) try allocator.dupe(f32, lvl.k_max.items) else &.{},
+                            .mu_k = if (lvl.mu_k.items.len > 0) try allocator.dupe(f32, lvl.mu_k.items) else &.{},
+                            .mu_v = if (lvl.mu_v.items.len > 0) try allocator.dupe(f32, lvl.mu_v.items) else &.{},
+                            .token_counts = if (lvl.token_counts.items.len > 0) try allocator.dupe(u32, lvl.token_counts.items) else &.{},
+                            .blk_starts = if (lvl.blk_starts.items.len > 0) try allocator.dupe(u32, lvl.blk_starts.items) else &.{},
+                            .blk_ends = if (lvl.blk_ends.items.len > 0) try allocator.dupe(u32, lvl.blk_ends.items) else &.{},
+                            .tok_starts = if (lvl.tok_starts.items.len > 0) try allocator.dupe(u32, lvl.tok_starts.items) else &.{},
+                            .tok_ends = if (lvl.tok_ends.items.len > 0) try allocator.dupe(u32, lvl.tok_ends.items) else &.{},
+                        };
+                    }
+                    snap.p5_extrema_trees[ti] = st;
+                }
+            }
+        }
+        if (self.p5_query_pools.len > 0) {
+            snap.p5_query_pools = try allocator.alloc(?MetalCausalSessionSnapshot.SavedQueryPool, self.p5_query_pools.len);
+            @memset(snap.p5_query_pools, null);
+            for (self.p5_query_pools, 0..) |maybe_p, pi| {
+                if (maybe_p) |*pool| {
+                    var sp = MetalCausalSessionSnapshot.SavedQueryPool{
+                        .data = if (pool.data.len > 0) try allocator.dupe(f32, pool.data) else &.{},
+                        .step_ids = if (pool.step_ids.len > 0) try allocator.dupe(u64, pool.step_ids) else &.{},
+                        .write_pos = pool.write_pos,
+                        .count = pool.count,
+                        .last_step_id = pool.last_step_id,
+                        .has_last_step = pool.has_last_step,
+                    };
+                    errdefer sp.deinit(allocator);
+                    snap.p5_query_pools[pi] = sp;
+                }
+            }
+        }
+        if (self.p5_cache_dir) |*dir| {
+            snap.p5_cache_dir = try dir.captureSnapshot(allocator);
+        }
+        if (self.compressed_kv_index) |*idx| {
+            snap.compressed_kv_index = try idx.captureSnapshot(allocator);
+        }
+        if (self.causal_group_routes.len > 0) {
+            snap.causal_group_routes = try allocator.dupe(CausalGroupLayerRoute, self.causal_group_routes);
+        }
+        if (self.penalty_state.prompt_seen.count() > 0) {
+            const pkeys = try allocator.alloc(u32, self.penalty_state.prompt_seen.count());
+            var pi: usize = 0;
+            var pit = self.penalty_state.prompt_seen.keyIterator();
+            while (pit.next()) |k| : (pi += 1) pkeys[pi] = k.*;
+            snap.penalty_prompt_seen = pkeys;
+        }
+        if (self.penalty_state.generated_counts.count() > 0) {
+            const gents = try allocator.alloc(MetalCausalSessionSnapshot.SavedTokenCount, self.penalty_state.generated_counts.count());
+            var gi: usize = 0;
+            var git = self.penalty_state.generated_counts.iterator();
+            while (git.next()) |kv| : (gi += 1) {
+                gents[gi] = .{ .tok = kv.key_ptr.*, .count = kv.value_ptr.* };
+            }
+            snap.penalty_generated_counts = gents;
+        }
+        if (self.open_tokens.len > 0) snap.open_tokens = try allocator.dupe(u32, self.open_tokens);
+        if (self.meta_pending_tokens.len > 0) snap.meta_pending_tokens = try allocator.dupe(u32, self.meta_pending_tokens);
+        if (self.history_tokens.items.len > 0) snap.history_tokens = try allocator.dupe(u32, self.history_tokens.items);
+        if (self.retained_tokens.items.len > 0) snap.retained_tokens = try allocator.dupe(u32, self.retained_tokens.items);
+        if (self.last_logits.len > 0) snap.last_logits = try allocator.dupe(f32, self.last_logits);
+
+        return snap;
+    }
+
+    /// Restores full GPU + host session state from a previously captured `MetalCausalSessionSnapshot`,
+    /// enabling exact causal rollback across GDN + full-attention + router + cache state.
+    pub fn restoreCausalSnapshot(self: *MetalSession, snap: *const MetalCausalSessionSnapshot) RuntimeError!void {
+        if (self.cancelled) return error.Cancelled;
+        const cfg = &self.weights.config;
+        const num_levels = cfg.num_levels;
+        if (snap.num_levels != num_levels or
+            snap.mode != self.config.mode or
+            snap.kv_precision != self.kv_precision or
+            snap.prefill_mode != self.effective_prefill_mode or
+            snap.causal_group_routes.len != self.causal_group_routes.len or
+            snap.p5_extrema_trees.len != self.p5_extrema_trees.len or
+            snap.p5_query_pools.len != self.p5_query_pools.len or
+            snap.open_tokens.len != self.open_tokens.len or
+            snap.meta_pending_tokens.len != self.meta_pending_tokens.len or
+            snap.last_logits.len != self.last_logits.len)
+        {
+            return error.InvalidSessionConfig;
+        }
+
+        self.deinitChunkedPrefill();
+        self.discardPendingCompressedKvWrites();
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+
+        for (0..num_levels) |lvl| {
+            try restoreKvBlit(self.device, &cmd, &snap.enc_kv[lvl], &self.enc_kv[lvl]);
+            try restoreKvBlit(self.device, &cmd, &snap.dec_kv[lvl], &self.dec_kv[lvl]);
+            try restoreGdnBlit(self.device, &cmd, &snap.enc_gdn[lvl], &self.enc_gdn[lvl]);
+            try restoreGdnBlit(self.device, &cmd, &snap.dec_gdn[lvl], &self.dec_gdn[lvl]);
+            if (snap.open_enc_states[lvl]) |*src_ob| {
+                if (self.open_enc_states[lvl] == null) {
+                    self.open_enc_states[lvl] = try self.device.allocPrivate(@intCast(src_ob.logical_bytes));
+                }
+                const dst_ob = &self.open_enc_states[lvl].?;
+                if (dst_ob.logical_bytes != src_ob.logical_bytes) return error.InvalidSessionConfig;
+                try cmd.encodeBlitCopy(src_ob, 0, dst_ob, 0, src_ob.logical_bytes);
+            } else if (self.open_enc_states[lvl]) |*dst_ob| {
+                dst_ob.deinit();
+                self.open_enc_states[lvl] = null;
+            }
+        }
+        try restoreKvBlit(self.device, &cmd, &snap.swa_kv, &self.swa_kv);
+        try restoreGdnBlit(self.device, &cmd, &snap.swa_gdn, &self.swa_gdn);
+        if (self.recall_kv) |*rkv| try restoreKvBlit(self.device, &cmd, &snap.recall_kv, rkv);
+        if (self.bg_summary_kv) |*bkv| try restoreKvBlit(self.device, &cmd, &snap.bg_summary_kv, bkv);
+        if (self.bg_k_minmax) |*mm| try restoreKvBlit(self.device, &cmd, &snap.bg_k_minmax, mm);
+        if (self.oracle_exact_k) |*ok| try restoreKvBlit(self.device, &cmd, &snap.oracle_exact_k, ok);
+        if (self.compressed_kv_i8) |*ckv| try restoreKvBlit(self.device, &cmd, &snap.compressed_kv_i8, ckv);
+
+        if (snap.indexer_k_buf) |*src| {
+            if (self.indexer_k_buf == null) {
+                self.indexer_k_buf = try self.device.allocPrivate(@intCast(src.logical_bytes));
+            }
+            const dst = &self.indexer_k_buf.?;
+            if (dst.logical_bytes != src.logical_bytes) return error.InvalidSessionConfig;
+            try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
+        if (snap.bg_log_w_buf) |*src| {
+            if (self.bg_log_w_buf) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
+        if (snap.bg_frontier_ids) |*src| {
+            if (self.bg_frontier_ids) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
+        if (snap.p5_layer_bg_log_w) |*src| {
+            if (self.p5_layer_bg_log_w) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
+        if (snap.p5_layer_bg_node_ids) |*src| {
+            if (self.p5_layer_bg_node_ids) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
+        if (snap.open_bottleneck) |*src| {
+            if (self.open_bottleneck) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
+        if (snap.state_buf) |*src| try cmd.encodeBlitCopy(src, 0, &self.state_buf, 0, src.logical_bytes);
+        if (snap.logits_readback) |*src| try cmd.encodeBlitCopy(src, 0, &self.logits_readback, 0, src.logical_bytes);
+        if (snap.greedy_tok_buf) |*src| try cmd.encodeBlitCopy(src, 0, &self.greedy_tok_buf, 0, src.logical_bytes);
+
+        _ = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p6_g4_restore_snapshot");
+
+        // Restore host mutable structures
+        for (self.p5_extrema_trees, 0..) |*maybe_t, ti| {
+            if (maybe_t.*) |*tree| {
+                const st = snap.p5_extrema_trees[ti] orelse return error.InvalidSessionConfig;
+                tree.reset();
+                for (st.levels) |sl| {
+                    try tree.levels.append(tree.allocator, .{});
+                    const dst_lvl = &tree.levels.items[tree.levels.items.len - 1];
+                    dst_lvl.count = sl.count;
+                    if (sl.k_min.len > 0) try dst_lvl.k_min.appendSlice(tree.allocator, sl.k_min);
+                    if (sl.k_max.len > 0) try dst_lvl.k_max.appendSlice(tree.allocator, sl.k_max);
+                    if (sl.mu_k.len > 0) try dst_lvl.mu_k.appendSlice(tree.allocator, sl.mu_k);
+                    if (sl.mu_v.len > 0) try dst_lvl.mu_v.appendSlice(tree.allocator, sl.mu_v);
+                    if (sl.token_counts.len > 0) try dst_lvl.token_counts.appendSlice(tree.allocator, sl.token_counts);
+                    if (sl.blk_starts.len > 0) try dst_lvl.blk_starts.appendSlice(tree.allocator, sl.blk_starts);
+                    if (sl.blk_ends.len > 0) try dst_lvl.blk_ends.appendSlice(tree.allocator, sl.blk_ends);
+                    if (sl.tok_starts.len > 0) try dst_lvl.tok_starts.appendSlice(tree.allocator, sl.tok_starts);
+                    if (sl.tok_ends.len > 0) try dst_lvl.tok_ends.appendSlice(tree.allocator, sl.tok_ends);
+                }
+                tree.total_tokens = st.total_tokens;
+            }
+        }
+        for (self.p5_query_pools, 0..) |*maybe_p, pi| {
+            if (maybe_p.*) |*pool| {
+                const sp = snap.p5_query_pools[pi] orelse return error.InvalidSessionConfig;
+                if (sp.data.len != pool.data.len or sp.step_ids.len != pool.step_ids.len) return error.InvalidSessionConfig;
+                if (pool.data.len > 0) @memcpy(pool.data, sp.data);
+                if (pool.step_ids.len > 0) @memcpy(pool.step_ids, sp.step_ids);
+                pool.write_pos = sp.write_pos;
+                pool.count = sp.count;
+                pool.last_step_id = sp.last_step_id;
+                pool.has_last_step = sp.has_last_step;
+            }
+        }
+        if (self.p5_cache_dir) |*dir| {
+            const sd = if (snap.p5_cache_dir) |*s| s else return error.InvalidSessionConfig;
+            try dir.restoreSnapshot(sd);
+        }
+        if (self.compressed_kv_index) |*idx| {
+            const si = if (snap.compressed_kv_index) |*s| s else return error.InvalidSessionConfig;
+            try idx.restoreSnapshot(si);
+        }
+        self.compressed_kv_write_cursor = snap.compressed_kv_write_cursor;
+        if (self.causal_group_routes.len > 0) @memcpy(self.causal_group_routes, snap.causal_group_routes);
+        self.causal_routes_invalidated_by_decode = snap.causal_routes_invalidated_by_decode;
+
+        self.penalty_state.clearRetainingCapacity();
+        for (snap.penalty_prompt_seen) |tok| {
+            try self.penalty_state.prompt_seen.put(self.allocator, tok, {});
+        }
+        for (snap.penalty_generated_counts) |tc| {
+            try self.penalty_state.generated_counts.put(self.allocator, tc.tok, tc.count);
+        }
+
+        if (self.open_tokens.len > 0) @memcpy(self.open_tokens, snap.open_tokens);
+        self.open_tokens_len = snap.open_tokens_len;
+        if (self.meta_pending_tokens.len > 0) @memcpy(self.meta_pending_tokens, snap.meta_pending_tokens);
+        self.meta_pending_len = snap.meta_pending_len;
+        self.open_enc_counts = snap.open_enc_counts;
+        self.open_bottleneck_len = snap.open_bottleneck_len;
+        self.indexer_k_len = snap.indexer_k_len;
+
+        self.history_tokens.clearRetainingCapacity();
+        if (snap.history_tokens.len > 0) try self.history_tokens.appendSlice(self.allocator, snap.history_tokens);
+        self.retained_tokens.clearRetainingCapacity();
+        if (snap.retained_tokens.len > 0) try self.retained_tokens.appendSlice(self.allocator, snap.retained_tokens);
+        if (self.last_logits.len > 0) @memcpy(self.last_logits, snap.last_logits);
+
+        self.counters = snap.counters;
+        self.sampler = snap.sampler;
+        self.swa_tokens_written = snap.swa_tokens_written;
+        self.active_dec0_chunk_idx = snap.active_dec0_chunk_idx;
+        self.bg_blocks_written = snap.bg_blocks_written;
+        self.dec0_prefix_pending = snap.dec0_prefix_pending;
+        self.dec0_prefix_chunk_idx = snap.dec0_prefix_chunk_idx;
+        self.pending_recall_blocks = snap.pending_recall_blocks;
+        self.pending_recall_count = snap.pending_recall_count;
+        self.resident_recall_blocks = snap.resident_recall_blocks;
+        self.resident_recall_count = snap.resident_recall_count;
+        self.last_used_recall_blocks = snap.last_used_recall_blocks;
+        self.last_used_recall_count = snap.last_used_recall_count;
+        self.recall_kv_dirty = snap.recall_kv_dirty;
+        self.recall_scores_pending_meta_g = snap.recall_scores_pending_meta_g;
+        self.router_scores_pending_elig = snap.router_scores_pending_elig;
+        self.router_refresh_events = snap.router_refresh_events;
+        self.last_eligible_blocks = snap.last_eligible_blocks;
+        self.p5_decode_pending_step = snap.p5_decode_pending_step;
+        self.p5_decode_pending_blk_commit = snap.p5_decode_pending_blk_commit;
+        self.p5_pending_salience_blocks = snap.p5_pending_salience_blocks;
+        self.p5_pending_salience_rkv_slots = snap.p5_pending_salience_rkv_slots;
+        self.p5_pending_salience_count = snap.p5_pending_salience_count;
+        self.fixed_step_trace_cursor = snap.fixed_step_trace_cursor;
+        self.p6_perlayer_decode_blocks = snap.p6_perlayer_decode_blocks;
+        self.p6_perlayer_decode_counts = snap.p6_perlayer_decode_counts;
+        self.p6_perlayer_decode_bg_counts = snap.p6_perlayer_decode_bg_counts;
+        self.p6_perlayer_decode_active = snap.p6_perlayer_decode_active;
+        self.has_gpu_argmax_tok = snap.has_gpu_argmax_tok;
+        self.is_prefilled = snap.is_prefilled;
+        self.lower_encoders_released = snap.lower_encoders_released;
+    }
+
     /// Cancels the session and immediately releases all per-session GPU KV buffers without
     /// affecting any other session (PHOTON_SPEC §6.3).
     pub fn cancel(self: *MetalSession) void {
@@ -7054,6 +7747,7 @@ pub const MetalSession = struct {
         if (self.compressed_kv_index) |*idx| idx.reset();
         self.bg_blocks_written = 0;
         for (self.causal_group_routes) |*r| r.* = .{};
+        self.causal_routes_invalidated_by_decode = false;
         for (self.p5_extrema_trees) |*t| {
             if (t.*) |*tree| tree.reset();
         }
@@ -10121,6 +10815,16 @@ pub const MetalSession = struct {
         enc: *ComputeEncoder,
         phase: IngestPhase,
     ) RuntimeError!void {
+        return self.encodeRolloverChunkEncodersOnlyFromSlice(cmd, enc, BufferSlice.whole(&self.token_staging), phase);
+    }
+
+    fn encodeRolloverChunkEncodersOnlyFromSlice(
+        self: *MetalSession,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        tok_slice: BufferSlice,
+        phase: IngestPhase,
+    ) RuntimeError!void {
         const cfg = &self.weights.config;
         const num_levels = cfg.num_levels;
         const top_lvl = num_levels - 1;
@@ -10141,7 +10845,7 @@ pub const MetalSession = struct {
             const d_before = cmd.dispatch_count;
             try self.kernels.encodeEmbedLookup(
                 enc,
-                BufferSlice.whole(&self.token_staging),
+                tok_slice,
                 enc_embed_w,
                 x0_slice,
                 c_0,
@@ -10884,14 +11588,20 @@ pub const MetalSession = struct {
             enc.memoryBarrier();
 
             // 3. Strictly causal per-layer routing at group start `a_group` (reused verbatim on sub-group continuations),
-            //    or exact 1-token routing on `q_{T-1}` when `exact_token_route == true`.
+            //    or exact 1-token routing on `q_{T-1}` when `exact_token_route == true`,
+            //    or strictly causal turn-start routing on `q_{span_start}` when post-decode `appendTokens`
+            //    enters mid-microgroup (`causal_routes_invalidated_by_decode == true`).
             var exact_local_route = CausalGroupLayerRoute{};
             const route: *CausalGroupLayerRoute = if (exact_token_route)
                 &exact_local_route
             else
                 &self.causal_group_routes[layer_idx];
-            if (self.p5RouterActive() and span_start == a_group and self.p5_q_readback != null and self.p5_query_pools[layer_idx] != null) {
-                // Copy ONLY row 0 of `q_tok` (`q_a`, NEVER rows a+1..b-1!) to shared readback and warm causal query pool.
+            const post_decode_midgroup = self.causal_routes_invalidated_by_decode and !exact_token_route;
+            const is_route_anchor = (span_start == a_group) or post_decode_midgroup;
+            const route_needs_refresh = (route.group_id != group_id) or post_decode_midgroup;
+            const query_step_pos: usize = if (post_decode_midgroup) span_start else a_group;
+            if (self.p5RouterActive() and is_route_anchor and self.p5_q_readback != null and self.p5_query_pools[layer_idx] != null) {
+                // Copy ONLY row 0 of `q_tok` (`q_{query_step_pos}`, NEVER later rows!) to shared readback and warm causal query pool.
                 const q_dst_off = @as(u64, @intCast(cur_full_ord * q_dim)) * @sizeOf(f32);
                 try encodeCopyFloats(self.kernels, &enc, q_tok, BufferSlice.at(&self.p5_q_readback.?, q_dst_off), 1, q_dim);
                 enc.end();
@@ -10910,9 +11620,9 @@ pub const MetalSession = struct {
 
                 const q_all = try self.p5_q_readback.?.asSliceConst(f32);
                 const q_a_slice = q_all[cur_full_ord * q_dim ..][0..q_dim];
-                try self.p5_query_pools[layer_idx].?.push(@intCast(a_group), q_a_slice);
+                try self.p5_query_pools[layer_idx].?.push(@intCast(query_step_pos), q_a_slice);
 
-                if (elig_blocks > 0 and route.group_id != group_id) {
+                if (elig_blocks > 0 and route_needs_refresh) {
                     route.* = .{
                         .group_id = group_id,
                         .hist_boundary = h,
@@ -10928,7 +11638,7 @@ pub const MetalSession = struct {
                         eff_k_max > 0;
                     const p5_r = try self.runP5ExtremaRouteForLayer(
                         layer_idx,
-                        @intCast(a_group),
+                        @intCast(query_step_pos),
                         elig_blocks,
                         eff_k_max,
                         @intCast(self.config.p5_pin_sink_blocks),
@@ -11012,8 +11722,8 @@ pub const MetalSession = struct {
                         }
                     }
                 }
-            } else if (elig_blocks > 0 and route.group_id != group_id) {
-                std.debug.assert(span_start == a_group);
+            } else if (elig_blocks > 0 and route_needs_refresh) {
+                std.debug.assert(is_route_anchor);
                 var cpu_rt_t0 = profiler_mod.hostTimeNs();
                 defer if (self.in_prefill_profile_scope) {
                     self.prefill_profile.cpu_routing_ns += profiler_mod.hostTimeNs() -| cpu_rt_t0;
@@ -11759,6 +12469,9 @@ pub const MetalSession = struct {
             }
             self.emitMemoryPhase(.prefill_high_water_tile);
         }
+        if (!exact_token_route) {
+            self.causal_routes_invalidated_by_decode = false;
+        }
     }
 
     /// Preloads the active open chunk's `dec_kv[0]` prefix when ending on an exact `c_1` boundary,
@@ -11819,21 +12532,71 @@ pub const MetalSession = struct {
         const c_end_incl = (pos1 - 1) / c_1;
         const n_chunks = c_end_incl - c_start + 1;
 
+        const r0 = self.open_tokens_len;
+        const total_avail = r0 + tokens.len;
+        const k_full = total_avail / c_1;
+        const new_r0 = total_avail % c_1;
+
+        // Validate lower-encoder weights fail-closed BEFORE mutating any session state.
+        if (k_full > 0) {
+            _ = try self.weights.encEmbed();
+            _ = try self.weights.chunker(0);
+            _ = try self.weights.encoder(0);
+            if (cfg.num_levels > 1) {
+                var rem_units = k_full;
+                for (1..cfg.num_levels) |lvl| {
+                    const tot_l = self.open_enc_counts[lvl] + rem_units;
+                    const full_l = tot_l / cfg.chunk_sizes[lvl];
+                    if (full_l > 0) {
+                        _ = try self.weights.chunker(lvl);
+                        _ = try self.weights.encoder(lvl);
+                    }
+                    rem_units = full_l;
+                }
+            }
+        }
+
         if (self.effective_sparse_recall_k > 0) {
             try self.history_tokens.appendSlice(self.allocator, tokens);
         }
 
-        // 1. Collect `cond_l1` for all chunks `[c_start .. c_end_incl]` while incrementally advancing
-        //    bottom-up encoders + `dec[L-1..1]` at every completed `c_1` boundary.
+        // 1. Collect `cond_l1` for all chunks `[c_start .. c_end_incl]` while batching all `k_full`
+        //    completed `c_1` rollovers into O(1) Metal CommandBuffers (`MAX_ROLLOVERS_PER_CB = 2048`)
+        //    with explicit `memoryBarrier()` between consecutive rollovers and zero per-chunk sync waits.
         var span_cond_buf = try self.device.allocPrivate(n_chunks * d_model * @sizeOf(f32));
         defer span_cond_buf.deinit();
         const span_cond_slot = if (self.memory_hook != null) pushTransientBuf(&self.active_transient_scratch, &span_cond_buf) else null;
         defer popTransientBuf(&self.active_transient_scratch, span_cond_slot);
-        if (phase == .prefill) {
-            self.emitMemoryPhase(.prefill_alloc);
-        }
 
         {
+            var span_tok_buf: ?Buffer = null;
+            defer if (span_tok_buf) |*b| b.deinit();
+            var span_tok_slot: ?usize = null;
+            defer popTransientBuf(&self.active_transient_staging, span_tok_slot);
+
+            var roll_tok_buf: *const Buffer = &self.token_staging;
+            if (k_full > 0) {
+                const n_full_toks = k_full * c_1;
+                if (n_full_toks <= self.token_staging_cap) {
+                    const dst = try self.token_staging.asSliceMut(u32);
+                    if (r0 > 0) @memcpy(dst[0..r0], self.open_tokens[0..r0]);
+                    @memcpy(dst[r0..n_full_toks], tokens[0 .. n_full_toks - r0]);
+                } else {
+                    span_tok_buf = try self.device.allocShared(n_full_toks * @sizeOf(u32));
+                    if (self.memory_hook != null) {
+                        span_tok_slot = pushTransientBuf(&self.active_transient_staging, &span_tok_buf.?);
+                    }
+                    const dst = try span_tok_buf.?.asSliceMut(u32);
+                    if (r0 > 0) @memcpy(dst[0..r0], self.open_tokens[0..r0]);
+                    @memcpy(dst[r0..n_full_toks], tokens[0 .. n_full_toks - r0]);
+                    roll_tok_buf = &span_tok_buf.?;
+                }
+            }
+
+            if (phase == .prefill) {
+                self.emitMemoryPhase(.prefill_alloc);
+            }
+
             const roll_t0 = profiler_mod.hostTimeNs();
             defer if (self.in_prefill_profile_scope) {
                 self.prefill_profile.encoder_rollover_ns += profiler_mod.hostTimeNs() -| roll_t0;
@@ -11848,30 +12611,36 @@ pub const MetalSession = struct {
             try encodeCopyFloats(self.kernels, &enc, self.activeRecSlice(0), BufferSlice.whole(&span_cond_buf), 1, d_model);
             var cur_chunk = c_start;
 
-            for (tokens) |tok| {
-                self.open_tokens[self.open_tokens_len] = tok;
-                self.open_tokens_len += 1;
-                self.counters.tokens_ingested += 1;
-                if (self.open_tokens_len == c_1) {
-                    // Flush before updating `token_staging` so back-to-back chunk rollovers never alias host writes!
+            const MAX_ROLLOVERS_PER_CB: usize = 2048;
+            for (0..k_full) |ri| {
+                if (ri > 0 and (ri % MAX_ROLLOVERS_PER_CB) == 0) {
                     enc.end();
                     enc_active = false;
-                    const pre_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g2_enc_roll_sync");
-                    self.recordCommandTiming(pre_sample, phase == .prefill, 1);
+                    const batch_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g2_enc_roll_sync");
+                    self.recordCommandTiming(batch_sample, phase == .prefill, 1);
                     cmd.deinit();
-
-                    try self.token_staging.writeSlice(u32, self.open_tokens[0..c_1]);
                     cmd = try self.device.beginCommandBuffer();
                     enc = try cmd.beginComputeEncoderConcurrent();
                     enc_active = true;
-                    try self.encodeRolloverChunkEncodersOnly(&cmd, &enc, phase);
-                    cur_chunk += 1;
-                    if (cur_chunk <= c_end_incl) {
-                        const dst_off = @as(u64, @intCast((cur_chunk - c_start) * d_model)) * @sizeOf(f32);
-                        try encodeCopyFloats(self.kernels, &enc, self.activeRecSlice(0), BufferSlice.at(&span_cond_buf, dst_off), 1, d_model);
-                    }
+                }
+                enc.memoryBarrier();
+                const tok_off = @as(u64, @intCast(ri * c_1)) * @sizeOf(u32);
+                try self.encodeRolloverChunkEncodersOnlyFromSlice(&cmd, &enc, BufferSlice.at(roll_tok_buf, tok_off), phase);
+                cur_chunk += 1;
+                if (cur_chunk <= c_end_incl) {
+                    enc.memoryBarrier();
+                    const dst_off = @as(u64, @intCast((cur_chunk - c_start) * d_model)) * @sizeOf(f32);
+                    try encodeCopyFloats(self.kernels, &enc, self.activeRecSlice(0), BufferSlice.at(&span_cond_buf, dst_off), 1, d_model);
                 }
             }
+
+            if (k_full == 0) {
+                @memcpy(self.open_tokens[r0 .. r0 + tokens.len], tokens);
+            } else if (new_r0 > 0) {
+                @memcpy(self.open_tokens[0..new_r0], tokens[tokens.len - new_r0 ..]);
+            }
+            self.open_tokens_len = new_r0;
+            self.counters.tokens_ingested += @intCast(tokens.len);
 
             enc.end();
             enc_active = false;
@@ -11912,6 +12681,9 @@ pub const MetalSession = struct {
         }
 
         // 3. If finalizing on an exact `c_1` boundary, preload next chunk's `dec_kv[0]` prefix.
+        if (finalize_logits) {
+            self.dec0_prefix_pending = false;
+        }
         if (finalize_logits and (pos1 % c_1 == 0)) {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
@@ -16552,6 +17324,9 @@ pub const MetalSession = struct {
         if (self.effective_sparse_recall_k > 0) {
             try self.history_tokens.append(self.allocator, tok);
         }
+        if (phase == .decode) {
+            self.causal_routes_invalidated_by_decode = true;
+        }
         self.open_tokens[self.open_tokens_len] = tok;
         self.open_tokens_len += 1;
         self.counters.tokens_ingested += 1;
@@ -16819,6 +17594,7 @@ pub const MetalSession = struct {
         if (self.effective_sparse_recall_k > 0) {
             try self.history_tokens.append(self.allocator, tok);
         }
+        self.causal_routes_invalidated_by_decode = true;
         self.open_tokens[self.open_tokens_len] = tok;
         self.open_tokens_len += 1;
         self.meta_pending_tokens[self.meta_pending_len] = tok;
@@ -17041,6 +17817,7 @@ pub const MetalSession = struct {
         if (self.effective_sparse_recall_k > 0) {
             try self.history_tokens.append(self.allocator, tok);
         }
+        self.causal_routes_invalidated_by_decode = true;
 
         self.open_tokens[self.open_tokens_len] = tok;
         self.open_tokens_len += 1;
@@ -17314,6 +18091,10 @@ pub const MetalSession = struct {
         }
 
         if (tokens.len == 0) return;
+
+        if (self.lower_encoders_released or self.weights.lowerEncodersReleased()) {
+            return error.LowerEncodersReleased;
+        }
 
         if (self.config.mode == .hier_gen_meta and self.meta_pending_len > self.open_tokens_len) {
             return error.UnsupportedMode;

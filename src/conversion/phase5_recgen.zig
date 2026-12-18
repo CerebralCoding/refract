@@ -39,6 +39,7 @@ pub const RecGenError = error{
     WindowTrajectoryMismatch,
     NoModelConfigured,
     InvalidHorizonCsv,
+    DiagnosticModeForbiddenInConfirmation,
 };
 
 fn utcNowIso8601(buf: *[32]u8) []const u8 {
@@ -398,10 +399,139 @@ pub const WindowNestedTrajectory = struct {
     first_target_top1_agree: bool,
     first_target_hier_nll: f64,
     first_target_rec_nll: f64,
+    /// Optional diagnostic trajectories (strictly opt-in via `--p6-recgen-diagnose-router`):
+    /// - `fixed_router_rec_step_nlls`: RecGen NLLs when replaying HierGen's exact per-step recall blocks.
+    /// - `step_recall_jaccard`: per-step set Jaccard similarity between HierGen and RecGen active recall blocks.
+    fixed_router_rec_step_nlls: ?[]const f64 = null,
+    step_recall_jaccard: ?[]const f64 = null,
     /// MUST be strictly 0 for RecGen!
     lower_enc_decode_dispatches: u64 = 0,
     non_finite_count: usize = 0,
 };
+
+pub const WindowHorizonSummary = struct {
+    window_id: []const u8,
+    domain: phase4_corpus.DomainKind,
+    hier_nll: f64,
+    rec_nll: f64,
+    delta_nll: f64,
+    rel_ppl_pct: f64,
+    mean_kl: f64,
+    max_kl: f64,
+    top1_agreement: f64,
+    router_jaccard_mean: ?f64 = null,
+    fixed_router_rel_ppl_pct: ?f64 = null,
+};
+
+pub const DomainHorizonSummary = struct {
+    domain: phase4_corpus.DomainKind,
+    n_windows: usize,
+    hier_nll: f64,
+    rec_nll: f64,
+    rel_ppl_pct: f64,
+    worst_window_rel_ppl_pct: f64,
+    worst_window_id: []const u8,
+};
+
+pub const RolloverDriftProfile = struct {
+    /// Mean `rec_nll - hier_nll` bucketed by `step % 4` (`C_1 = 4` intra-chunk phase).
+    c1_phase_mean_delta_nll: [4]f64 = @splat(0.0),
+    /// Mean `rec_nll - hier_nll` at top-level `B = 16` rollover boundaries (`step % 16 == 0`, `step > 0`).
+    b_boundary_mean_delta_nll: f64 = 0.0,
+    /// Mean `rec_nll - hier_nll` on interior steps (`step % 16 != 0` or `step == 0`).
+    b_interior_mean_delta_nll: f64 = 0.0,
+    /// Mean `rec_nll - hier_nll` across the 4 equal temporal quartiles of `[0, H)`.
+    step_quartiles_mean_delta_nll: [4]f64 = @splat(0.0),
+    /// Mean `D_KL(p_Hier || q_Rec)` across the 4 equal temporal quartiles of `[0, H)`.
+    step_quartiles_mean_kl: [4]f64 = @splat(0.0),
+};
+
+pub const RouterIsolationSummary = struct {
+    free_router_rel_ppl_pct: f64,
+    fixed_router_rel_ppl_pct: f64,
+    free_router_worst_win_rel_ppl_pct: f64,
+    fixed_router_worst_win_rel_ppl_pct: f64,
+    mean_recall_jaccard: f64,
+    min_recall_jaccard: f64,
+    flip_step_count: usize,
+    total_compared_steps: usize,
+};
+
+/// Exact set Jaccard similarity in `[0.0, 1.0]` between two active recall block lists (`1.0` if both empty).
+pub fn computeRecallBlockJaccard(a: []const u32, b: []const u32) f64 {
+    if (a.len == 0 and b.len == 0) return 1.0;
+    var inter: usize = 0;
+    var a_unique: usize = 0;
+    for (a, 0..) |va, ia| {
+        var dup_a = false;
+        for (a[0..ia]) |prev| {
+            if (prev == va) {
+                dup_a = true;
+                break;
+            }
+        }
+        if (dup_a) continue;
+        a_unique += 1;
+        for (b) |vb| {
+            if (va == vb) {
+                inter += 1;
+                break;
+            }
+        }
+    }
+    var b_unique: usize = 0;
+    for (b, 0..) |vb, ib| {
+        var dup_b = false;
+        for (b[0..ib]) |prev| {
+            if (prev == vb) {
+                dup_b = true;
+                break;
+            }
+        }
+        if (!dup_b) b_unique += 1;
+    }
+    const uni = a_unique + b_unique -| inter;
+    if (uni == 0) return 1.0;
+    return @as(f64, @floatFromInt(inter)) / @as(f64, @floatFromInt(uni));
+}
+
+/// Deterministic round-robin domain-stratified window index selection across all present domains
+/// so multi-prompt free-greedy evaluation covers every domain instead of only the first slice.
+pub fn selectStratifiedWindowIndices(
+    allocator: std.mem.Allocator,
+    domains: []const phase4_corpus.DomainKind,
+    max_count: usize,
+) ![]usize {
+    const target = @min(domains.len, max_count);
+    if (target == 0) return allocator.alloc(usize, 0);
+
+    const n_doms = phase4_corpus.DomainKind.ALL.len;
+    var per_dom: [n_doms]std.ArrayList(usize) = @splat(.empty);
+    defer for (&per_dom) |*lst| lst.deinit(allocator);
+
+    for (domains, 0..) |d, idx| {
+        try per_dom[d.idx()].append(allocator, idx);
+    }
+
+    var cursors: [n_doms]usize = @splat(0);
+    const selected = try allocator.alloc(usize, target);
+    var out_i: usize = 0;
+    while (out_i < target) {
+        var progressed = false;
+        for (phase4_corpus.DomainKind.ALL) |d| {
+            const di = d.idx();
+            if (cursors[di] < per_dom[di].items.len) {
+                selected[out_i] = per_dom[di].items[cursors[di]];
+                cursors[di] += 1;
+                out_i += 1;
+                progressed = true;
+                if (out_i == target) break;
+            }
+        }
+        if (!progressed) break;
+    }
+    return selected;
+}
 
 pub const NestedRecGenThresholds = struct {
     /// Aggregate relative PPL guard (`<= +1.0%` point AND upper 95% CI `<= +1.0%`).
@@ -444,6 +574,14 @@ pub const NestedHorizonReport = struct {
     delta_nll_p99: f64,
     delta_nll_max: f64,
     worst_window_rel_ppl_pct: f64,
+    worst_window_id: []const u8,
+    worst_window_domain: phase4_corpus.DomainKind,
+    worst_window_mean_kl: f64,
+    worst_window_max_kl: f64,
+    per_window: []WindowHorizonSummary,
+    per_domain: [phase4_corpus.DomainKind.ALL.len]?DomainHorizonSummary,
+    rollover_profile: RolloverDriftProfile,
+    router_isolation: ?RouterIsolationSummary = null,
     passes_point_1pct: bool,
     passes_ci95_hi_1pct: bool,
     passes_worst_window_3pct: bool,
@@ -473,6 +611,10 @@ pub const NestedRecGenReport = struct {
     gate: phase5_stats.IntersectionUnionGateResult,
 
     pub fn deinit(self: *NestedRecGenReport) void {
+        for (self.horizons) |*hr| {
+            if (hr.per_window.len > 0) self.allocator.free(hr.per_window);
+            hr.per_window = &.{};
+        }
         self.allocator.free(self.horizons);
         self.horizons = &.{};
     }
@@ -505,6 +647,8 @@ pub fn evaluateNestedRecGenTrajectories(
     var total_low_enc: u64 = 0;
     var total_non_finite: usize = 0;
     var has_all_native = true;
+    var has_all_fixed_router = true;
+    var has_all_jaccard = true;
 
     var ft_kl_sum: f64 = 0.0;
     var ft_kl_max: f64 = 0.0;
@@ -525,6 +669,16 @@ pub fn evaluateNestedRecGenTrajectories(
             if (ns.len != cont_len) return error.WindowTrajectoryMismatch;
         } else {
             has_all_native = false;
+        }
+        if (tr.fixed_router_rec_step_nlls) |fs| {
+            if (fs.len != cont_len) return error.WindowTrajectoryMismatch;
+        } else {
+            has_all_fixed_router = false;
+        }
+        if (tr.step_recall_jaccard) |js| {
+            if (js.len != cont_len) return error.WindowTrajectoryMismatch;
+        } else {
+            has_all_jaccard = false;
         }
         try validateNoSilentTruncation(tr.prompt_len, max_h, tr.prompt_len + cont_len, max_context_tokens);
 
@@ -550,7 +704,13 @@ pub fn evaluateNestedRecGenTrajectories(
     if (total_non_finite > 0) return error.NonFiniteLogits;
 
     const h_reports = try allocator.alloc(NestedHorizonReport, horizons.len);
-    errdefer allocator.free(h_reports);
+    var h_init: usize = 0;
+    errdefer {
+        for (h_reports[0..h_init]) |*hr| {
+            if (hr.per_window.len > 0) allocator.free(hr.per_window);
+        }
+        allocator.free(h_reports);
+    }
 
     // Every horizon gets 5 required gate components + 2 global components (lower_enc_disp, non_finite).
     var gate_comps: std.ArrayList(phase5_stats.GateComponent) = .empty;
@@ -583,6 +743,38 @@ pub fn evaluateNestedRecGenTrajectories(
         var flat_i: usize = 0;
         var pfx_hasher = std.crypto.hash.sha2.Sha256.init(.{});
 
+        const per_win = try allocator.alloc(WindowHorizonSummary, trajectories.len);
+        var per_win_owned = true;
+        errdefer if (per_win_owned) allocator.free(per_win);
+
+        var worst_win_idx: usize = 0;
+        var worst_win_rel: f64 = -std.math.inf(f64);
+
+        const n_doms = phase4_corpus.DomainKind.ALL.len;
+        var dom_cnt: [n_doms]usize = @splat(0);
+        var dom_hsum: [n_doms]f64 = @splat(0.0);
+        var dom_rsum: [n_doms]f64 = @splat(0.0);
+        var dom_worst_rel: [n_doms]f64 = @splat(-std.math.inf(f64));
+        var dom_worst_id: [n_doms][]const u8 = @splat("");
+
+        var c1_dnll_sum: [4]f64 = @splat(0.0);
+        var c1_dnll_cnt: [4]usize = @splat(0);
+        var b_bnd_sum: f64 = 0.0;
+        var b_bnd_cnt: usize = 0;
+        var b_int_sum: f64 = 0.0;
+        var b_int_cnt: usize = 0;
+        var q_dnll_sum: [4]f64 = @splat(0.0);
+        var q_kl_sum: [4]f64 = @splat(0.0);
+        var q_cnt: [4]usize = @splat(0);
+
+        var fixed_h_sum_all: f64 = 0.0;
+        var fixed_r_sum_all: f64 = 0.0;
+        var fixed_worst_rel: f64 = -std.math.inf(f64);
+        var jacc_sum_all: f64 = 0.0;
+        var jacc_min_all: f64 = 1.0;
+        var flip_steps_all: usize = 0;
+        var cmp_steps_all: usize = 0;
+
         for (trajectories, 0..) |tr, wi| {
             // Strictly slice prefix [0..h_val) of the SAME recorded trajectory!
             const t_pfx = tr.target_tokens[0..h_val];
@@ -592,6 +784,11 @@ pub fn evaluateNestedRecGenTrajectories(
             var w_hsum: f64 = 0.0;
             var w_rsum: f64 = 0.0;
             var w_nsum: f64 = 0.0;
+            var w_fsum: f64 = 0.0;
+            var w_klsum: f64 = 0.0;
+            var w_maxkl: f64 = 0.0;
+            var w_t1: usize = 0;
+            var w_jacc_sum: f64 = 0.0;
             for (0..h_val) |s| {
                 const hn = tr.hier_step_nlls[s];
                 const rn = tr.rec_step_nlls[s];
@@ -599,31 +796,103 @@ pub fn evaluateNestedRecGenTrajectories(
                 if (!std.math.isFinite(hn) or !std.math.isFinite(rn) or !std.math.isFinite(kv)) {
                     return error.NonFiniteLogits;
                 }
+                const dn = rn - hn;
                 w_hsum += hn;
                 w_rsum += rn;
+                w_klsum += kv;
+                if (kv > w_maxkl) w_maxkl = kv;
+                if (tr.step_top1_agree[s]) w_t1 += 1;
                 if (has_all_native) {
                     const nn = tr.native_step_nlls.?[s];
                     if (!std.math.isFinite(nn)) return error.NonFiniteLogits;
                     w_nsum += nn;
                 }
+                if (has_all_fixed_router) {
+                    const fnll = tr.fixed_router_rec_step_nlls.?[s];
+                    if (!std.math.isFinite(fnll)) return error.NonFiniteLogits;
+                    w_fsum += fnll;
+                }
+                if (has_all_jaccard) {
+                    const jv = tr.step_recall_jaccard.?[s];
+                    if (!std.math.isFinite(jv)) return error.NonFiniteLogits;
+                    w_jacc_sum += jv;
+                    jacc_sum_all += jv;
+                    if (jv < jacc_min_all) jacc_min_all = jv;
+                    if (jv < 1.0 - 1e-12) flip_steps_all += 1;
+                    cmp_steps_all += 1;
+                }
                 kl_sum += kv;
                 if (kv > max_kl) max_kl = kv;
                 if (tr.step_top1_agree[s]) top1_cnt += 1;
 
+                c1_dnll_sum[s % 4] += dn;
+                c1_dnll_cnt[s % 4] += 1;
+                if (s > 0 and (s % 16) == 0) {
+                    b_bnd_sum += dn;
+                    b_bnd_cnt += 1;
+                } else {
+                    b_int_sum += dn;
+                    b_int_cnt += 1;
+                }
+                const qi: usize = @min((s * 4) / h_val, 3);
+                q_dnll_sum[qi] += dn;
+                q_kl_sum[qi] += kv;
+                q_cnt[qi] += 1;
+
                 all_kls[flat_i] = kv;
                 all_hnlls[flat_i] = hn;
                 all_rnlls[flat_i] = rn;
-                all_dnlls[flat_i] = rn - hn;
+                all_dnlls[flat_i] = dn;
                 flat_i += 1;
             }
 
             const hf: f64 = @floatFromInt(h_val);
+            const w_hmean = w_hsum / hf;
+            const w_rmean = w_rsum / hf;
+            const w_dn = w_rmean - w_hmean;
+            const w_rel = (@exp(w_dn) - 1.0) * 100.0;
+            const w_frel_opt: ?f64 = if (has_all_fixed_router) blk_fr: {
+                const w_fmean = w_fsum / hf;
+                const fr = (@exp(w_fmean - w_hmean) - 1.0) * 100.0;
+                fixed_h_sum_all += w_hsum;
+                fixed_r_sum_all += w_fsum;
+                if (fr > fixed_worst_rel) fixed_worst_rel = fr;
+                break :blk_fr fr;
+            } else null;
+            const w_jacc_opt: ?f64 = if (has_all_jaccard) (w_jacc_sum / hf) else null;
+
+            per_win[wi] = .{
+                .window_id = tr.window_id,
+                .domain = tr.domain,
+                .hier_nll = w_hmean,
+                .rec_nll = w_rmean,
+                .delta_nll = w_dn,
+                .rel_ppl_pct = w_rel,
+                .mean_kl = w_klsum / hf,
+                .max_kl = w_maxkl,
+                .top1_agreement = @as(f64, @floatFromInt(w_t1)) / hf,
+                .router_jaccard_mean = w_jacc_opt,
+                .fixed_router_rel_ppl_pct = w_frel_opt,
+            };
+            if (w_rel > worst_win_rel) {
+                worst_win_rel = w_rel;
+                worst_win_idx = wi;
+            }
+            const di = tr.domain.idx();
+            dom_cnt[di] += 1;
+            dom_hsum[di] += w_hsum;
+            dom_rsum[di] += w_rsum;
+            if (w_rel > dom_worst_rel[di]) {
+                dom_worst_rel[di] = w_rel;
+                dom_worst_id[di] = tr.window_id;
+            }
+
             obs_buf[wi] = .{
                 .window_id = tr.window_id,
                 .group_id = tr.group_id,
                 .domain = tr.domain,
-                .native_nll = w_hsum / hf,
-                .candidate_nll = w_rsum / hf,
+                .native_nll = w_hmean,
+                .candidate_nll = w_rmean,
                 .target_tokens = h_val,
             };
             if (has_all_native) {
@@ -681,6 +950,50 @@ pub fn evaluateNestedRecGenTrajectories(
         var pfx_dig: [32]u8 = undefined;
         pfx_hasher.final(&pfx_dig);
 
+        var per_dom: [n_doms]?DomainHorizonSummary = @splat(null);
+        for (phase4_corpus.DomainKind.ALL) |dom| {
+            const di = dom.idx();
+            if (dom_cnt[di] == 0) continue;
+            const dtoks: f64 = @floatFromInt(dom_cnt[di] * h_val);
+            const dh = dom_hsum[di] / dtoks;
+            const dr = dom_rsum[di] / dtoks;
+            per_dom[di] = .{
+                .domain = dom,
+                .n_windows = dom_cnt[di],
+                .hier_nll = dh,
+                .rec_nll = dr,
+                .rel_ppl_pct = (@exp(dr - dh) - 1.0) * 100.0,
+                .worst_window_rel_ppl_pct = dom_worst_rel[di],
+                .worst_window_id = dom_worst_id[di],
+            };
+        }
+
+        var rprof = RolloverDriftProfile{};
+        for (0..4) |pi| {
+            if (c1_dnll_cnt[pi] > 0) {
+                rprof.c1_phase_mean_delta_nll[pi] = c1_dnll_sum[pi] / @as(f64, @floatFromInt(c1_dnll_cnt[pi]));
+            }
+            if (q_cnt[pi] > 0) {
+                const qf: f64 = @floatFromInt(q_cnt[pi]);
+                rprof.step_quartiles_mean_delta_nll[pi] = q_dnll_sum[pi] / qf;
+                rprof.step_quartiles_mean_kl[pi] = q_kl_sum[pi] / qf;
+            }
+        }
+        if (b_bnd_cnt > 0) rprof.b_boundary_mean_delta_nll = b_bnd_sum / @as(f64, @floatFromInt(b_bnd_cnt));
+        if (b_int_cnt > 0) rprof.b_interior_mean_delta_nll = b_int_sum / @as(f64, @floatFromInt(b_int_cnt));
+
+        const r_iso: ?RouterIsolationSummary = if (has_all_fixed_router or has_all_jaccard) .{
+            .free_router_rel_ppl_pct = paired_rh.micro.rel_ppl_pct,
+            .fixed_router_rel_ppl_pct = if (has_all_fixed_router) (@exp((fixed_r_sum_all - fixed_h_sum_all) / tf) - 1.0) * 100.0 else paired_rh.micro.rel_ppl_pct,
+            .free_router_worst_win_rel_ppl_pct = worst_rel,
+            .fixed_router_worst_win_rel_ppl_pct = if (has_all_fixed_router) fixed_worst_rel else worst_rel,
+            .mean_recall_jaccard = if (cmp_steps_all > 0) jacc_sum_all / @as(f64, @floatFromInt(cmp_steps_all)) else 1.0,
+            .min_recall_jaccard = if (cmp_steps_all > 0) jacc_min_all else 1.0,
+            .flip_step_count = flip_steps_all,
+            .total_compared_steps = cmp_steps_all,
+        } else null;
+
+        const ww = per_win[worst_win_idx];
         h_reports[hi] = .{
             .horizon = h_val,
             .n_windows = trajectories.len,
@@ -705,6 +1018,14 @@ pub fn evaluateNestedRecGenTrajectories(
             .delta_nll_p99 = phase5_stats.quantileSorted(all_dnlls, 0.99),
             .delta_nll_max = all_dnlls[all_dnlls.len - 1],
             .worst_window_rel_ppl_pct = worst_rel,
+            .worst_window_id = ww.window_id,
+            .worst_window_domain = ww.domain,
+            .worst_window_mean_kl = ww.mean_kl,
+            .worst_window_max_kl = ww.max_kl,
+            .per_window = per_win,
+            .per_domain = per_dom,
+            .rollover_profile = rprof,
+            .router_isolation = r_iso,
             .passes_point_1pct = pass_pt,
             .passes_ci95_hi_1pct = pass_ci,
             .passes_worst_window_3pct = pass_ww,
@@ -712,6 +1033,8 @@ pub fn evaluateNestedRecGenTrajectories(
             .passes_top1 = pass_t1,
             .horizon_passed = h_ok,
         };
+        per_win_owned = false;
+        h_init += 1;
 
         // Add per-horizon components directly into the intersection-union gate so NO
         // intermediate horizon failure can EVER be hidden by a later horizon!
@@ -882,6 +1205,7 @@ pub const FreeGreedyRunTrace = struct {
 
 pub const FreeGreedyPairReport = struct {
     window_id: []const u8,
+    domain: phase4_corpus.DomainKind = .fineweb_edu,
     prompt_len: usize,
     exact_matched_prefix_len: usize,
     /// `null` if HierGen and RecGen emitted identical token sequences; else first step index where they differ.
@@ -1114,7 +1438,7 @@ pub fn formatRecGenLedgerRecord(
         const m = hr.paired_rec_vs_hier.micro;
         try rec.print(
             allocator,
-            "{{\"h\":{d},\"prefix_target_sha\":\"{s}\",\"hier_nll\":{d:.6},\"rec_nll\":{d:.6},\"d_bar_nats\":{d:.6},\"rel_ppl_pct\":{d:.4},\"ci95_lo_rel_ppl_pct\":{d:.4},\"ci95_hi_rel_ppl_pct\":{d:.4},\"worst_win_rel_ppl_pct\":{d:.4},\"mean_kl\":{d:.6},\"p95_kl\":{d:.6},\"max_kl\":{d:.6},\"top1\":{d:.4},\"rec_nll_p95\":{d:.4},\"rec_nll_p99\":{d:.4},\"rec_nll_max\":{d:.4},\"delta_nll_p95\":{d:.4},\"passed\":{}}}",
+            "{{\"h\":{d},\"prefix_target_sha\":\"{s}\",\"hier_nll\":{d:.6},\"rec_nll\":{d:.6},\"d_bar_nats\":{d:.6},\"rel_ppl_pct\":{d:.4},\"ci95_lo_rel_ppl_pct\":{d:.4},\"ci95_hi_rel_ppl_pct\":{d:.4},\"worst_win_rel_ppl_pct\":{d:.4},\"worst_win_id\":",
             .{
                 hr.horizon,
                 hr.prefix_target_sha256,
@@ -1125,6 +1449,16 @@ pub fn formatRecGenLedgerRecord(
                 m.ci95_lo_rel_ppl_pct,
                 m.ci95_hi_rel_ppl_pct,
                 hr.worst_window_rel_ppl_pct,
+            },
+        );
+        try serve.template.appendJsonQuotedString(&rec, allocator, hr.worst_window_id);
+        try rec.print(
+            allocator,
+            ",\"worst_win_domain\":\"{s}\",\"worst_win_mean_kl\":{d:.6},\"worst_win_max_kl\":{d:.6},\"mean_kl\":{d:.6},\"p95_kl\":{d:.6},\"max_kl\":{d:.6},\"top1\":{d:.4},\"rec_nll_p95\":{d:.4},\"rec_nll_p99\":{d:.4},\"rec_nll_max\":{d:.4},\"delta_nll_p95\":{d:.4},\"per_domain\":{{",
+            .{
+                @tagName(hr.worst_window_domain),
+                hr.worst_window_mean_kl,
+                hr.worst_window_max_kl,
                 hr.mean_kl,
                 hr.p95_kl,
                 hr.max_kl,
@@ -1133,9 +1467,88 @@ pub fn formatRecGenLedgerRecord(
                 hr.rec_nll_p99,
                 hr.rec_nll_max,
                 hr.delta_nll_p95,
-                hr.horizon_passed,
             },
         );
+        var dom_first = true;
+        for (hr.per_domain) |maybe_ds| {
+            if (maybe_ds) |ds| {
+                if (!dom_first) try rec.append(allocator, ',');
+                dom_first = false;
+                try rec.print(
+                    allocator,
+                    "\"{s}\":{{\"n\":{d},\"hier_nll\":{d:.6},\"rec_nll\":{d:.6},\"rel_ppl_pct\":{d:.4},\"worst_win_rel_ppl_pct\":{d:.4},\"worst_win_id\":",
+                    .{ @tagName(ds.domain), ds.n_windows, ds.hier_nll, ds.rec_nll, ds.rel_ppl_pct, ds.worst_window_rel_ppl_pct },
+                );
+                try serve.template.appendJsonQuotedString(&rec, allocator, ds.worst_window_id);
+                try rec.append(allocator, '}');
+            }
+        }
+        try rec.appendSlice(allocator, "},\"top_outliers\":[");
+        const top_k = @min(hr.per_window.len, 5);
+        if (top_k > 0) {
+            const sorted_w = try allocator.dupe(WindowHorizonSummary, hr.per_window);
+            defer allocator.free(sorted_w);
+            std.mem.sort(WindowHorizonSummary, sorted_w, {}, struct {
+                fn gt(_: void, a: WindowHorizonSummary, b: WindowHorizonSummary) bool {
+                    return a.rel_ppl_pct > b.rel_ppl_pct;
+                }
+            }.gt);
+            for (sorted_w[0..top_k], 0..) |ow, oi| {
+                if (oi > 0) try rec.append(allocator, ',');
+                try rec.appendSlice(allocator, "{\"window_id\":");
+                try serve.template.appendJsonQuotedString(&rec, allocator, ow.window_id);
+                try rec.print(
+                    allocator,
+                    ",\"domain\":\"{s}\",\"hier_nll\":{d:.6},\"rec_nll\":{d:.6},\"rel_ppl_pct\":{d:.4},\"mean_kl\":{d:.6},\"max_kl\":{d:.6},\"top1\":{d:.4}",
+                    .{ @tagName(ow.domain), ow.hier_nll, ow.rec_nll, ow.rel_ppl_pct, ow.mean_kl, ow.max_kl, ow.top1_agreement },
+                );
+                if (ow.router_jaccard_mean) |rj| {
+                    try rec.print(allocator, ",\"router_jaccard_mean\":{d:.6}", .{rj});
+                }
+                if (ow.fixed_router_rel_ppl_pct) |frp| {
+                    try rec.print(allocator, ",\"fixed_router_rel_ppl_pct\":{d:.4}", .{frp});
+                }
+                try rec.append(allocator, '}');
+            }
+        }
+        const rp = hr.rollover_profile;
+        try rec.print(
+            allocator,
+            "],\"rollover_profile\":{{\"c1_phase_dnll\":[{d:.6},{d:.6},{d:.6},{d:.6}],\"b_boundary_dnll\":{d:.6},\"b_interior_dnll\":{d:.6},\"quartile_dnll\":[{d:.6},{d:.6},{d:.6},{d:.6}],\"quartile_kl\":[{d:.6},{d:.6},{d:.6},{d:.6}]}}",
+            .{
+                rp.c1_phase_mean_delta_nll[0],
+                rp.c1_phase_mean_delta_nll[1],
+                rp.c1_phase_mean_delta_nll[2],
+                rp.c1_phase_mean_delta_nll[3],
+                rp.b_boundary_mean_delta_nll,
+                rp.b_interior_mean_delta_nll,
+                rp.step_quartiles_mean_delta_nll[0],
+                rp.step_quartiles_mean_delta_nll[1],
+                rp.step_quartiles_mean_delta_nll[2],
+                rp.step_quartiles_mean_delta_nll[3],
+                rp.step_quartiles_mean_kl[0],
+                rp.step_quartiles_mean_kl[1],
+                rp.step_quartiles_mean_kl[2],
+                rp.step_quartiles_mean_kl[3],
+            },
+        );
+        if (hr.router_isolation) |ri| {
+            try rec.print(
+                allocator,
+                ",\"router_isolation\":{{\"free_rel_ppl_pct\":{d:.4},\"fixed_rel_ppl_pct\":{d:.4},\"free_worst_win_pct\":{d:.4},\"fixed_worst_win_pct\":{d:.4},\"mean_jaccard\":{d:.6},\"min_jaccard\":{d:.6},\"flip_steps\":{d},\"compared_steps\":{d}}}",
+                .{
+                    ri.free_router_rel_ppl_pct,
+                    ri.fixed_router_rel_ppl_pct,
+                    ri.free_router_worst_win_rel_ppl_pct,
+                    ri.fixed_router_worst_win_rel_ppl_pct,
+                    ri.mean_recall_jaccard,
+                    ri.min_recall_jaccard,
+                    ri.flip_step_count,
+                    ri.total_compared_steps,
+                },
+            );
+        }
+        try rec.print(allocator, ",\"passed\":{}}}", .{hr.horizon_passed});
     }
     try rec.appendSlice(allocator, "],\"free_greedy\":[");
     for (free_pairs, 0..) |fp, i| {
@@ -1144,8 +1557,8 @@ pub fn formatRecGenLedgerRecord(
         try serve.template.appendJsonQuotedString(&rec, allocator, fp.window_id);
         try rec.print(
             allocator,
-            ",\"matched_prefix\":{d},\"first_div_step\":",
-            .{fp.exact_matched_prefix_len},
+            ",\"domain\":\"{s}\",\"matched_prefix\":{d},\"first_div_step\":",
+            .{ @tagName(fp.domain), fp.exact_matched_prefix_len },
         );
         if (fp.first_divergence_step) |d| {
             try rec.print(allocator, "{d}", .{d});
@@ -1245,6 +1658,10 @@ pub const G6RecGenCliConfig = struct {
     build_flags: ?[]const u8 = null,
     binary_path: ?[]const u8 = null,
     release_lower_enc_weights: bool = false,
+    /// Strictly opt-in dev diagnostic (`--p6-recgen-diagnose-router`): records HierGen active recall
+    /// blocks per step and replays a paired `fixed_step_trace` RecGen rollout to separate recursive
+    /// bottleneck drift from router-selection flips. Rejected unconditionally in locked/confirmation mode.
+    diagnose_router_isolation: bool = false,
 };
 
 fn findAddedTokenId(bpe: *const model.BpeTokenizer, content: []const u8) ?u32 {
@@ -1344,6 +1761,9 @@ pub fn validateG6RunPolicy(
 ) !?[64]u8 {
     if (cfg.load_drafter) return error.DrafterMustBeDisabled;
     try validatePhase5LedgerPath(cfg.ledger_out_path);
+    if (cfg.diagnose_router_isolation and (cfg.partition == .confirmation or cfg.promotion_lock_path != null or std.mem.endsWith(u8, cfg.ledger_out_path, "phase5_ledger.jsonl"))) {
+        return error.DiagnosticModeForbiddenInConfirmation;
+    }
 
     if (cfg.partition == .confirmation) {
         if (cfg.eval_windows_limit != 0) return error.IncompleteConfirmationSubsetForbidden;
@@ -1520,6 +1940,13 @@ pub fn runG6RecGenCli(
     );
     try out.flush();
 
+    // Precompute deterministic domain-stratified free-greedy window indices (shared by Native, HierGen, RecGen).
+    const win_domains = try allocator.alloc(phase4_corpus.DomainKind, n_wins);
+    defer allocator.free(win_domains);
+    for (wins.items[0..n_wins], 0..) |w, wi| win_domains[wi] = w.domain;
+    const free_win_indices = try selectStratifiedWindowIndices(allocator, win_domains, cfg.free_greedy_windows);
+    defer allocator.free(free_win_indices);
+
     var device = try Device.initDefault();
     defer device.deinit();
     var photon_kernels = try PhotonKernelLib.init(&device);
@@ -1586,7 +2013,7 @@ pub fn runG6RecGenCli(
         }
         native_step_nlls_all = nat_arr;
 
-        const n_free_nat = @min(n_wins, cfg.free_greedy_windows);
+        const n_free_nat = free_win_indices.len;
         if (cfg.free_greedy_max_new > 0 and n_free_nat > 0) {
             const nf_arr = try allocator.alloc(NativeFreeRec, n_free_nat);
             var nf_init: usize = 0;
@@ -1594,7 +2021,8 @@ pub fn runG6RecGenCli(
                 for (nf_arr[0..nf_init]) |r| allocator.free(r.tokens);
                 allocator.free(nf_arr);
             }
-            for (wins.items[0..n_free_nat], 0..) |w, wi| {
+            for (free_win_indices, 0..) |win_idx, wi| {
+                const w = wins.items[win_idx];
                 const pool = metal.c_abi.refract_metal_autorelease_pool_push();
                 defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
                 sess_nat.reset();
@@ -1715,6 +2143,8 @@ pub fn runG6RecGenCli(
     const r_nll_bufs = try allocator.alloc([]f64, n_wins);
     const kl_bufs = try allocator.alloc([]f64, n_wins);
     const t1_bufs = try allocator.alloc([]bool, n_wins);
+    const f_nll_bufs: ?[][]f64 = if (cfg.diagnose_router_isolation) try allocator.alloc([]f64, n_wins) else null;
+    const jacc_bufs: ?[][]f64 = if (cfg.diagnose_router_isolation) try allocator.alloc([]f64, n_wins) else null;
     var t_init: usize = 0;
     defer {
         for (0..t_init) |i| {
@@ -1722,11 +2152,15 @@ pub fn runG6RecGenCli(
             allocator.free(r_nll_bufs[i]);
             allocator.free(kl_bufs[i]);
             allocator.free(t1_bufs[i]);
+            if (f_nll_bufs) |fb| allocator.free(fb[i]);
+            if (jacc_bufs) |jb| allocator.free(jb[i]);
         }
         allocator.free(h_nll_bufs);
         allocator.free(r_nll_bufs);
         allocator.free(kl_bufs);
         allocator.free(t1_bufs);
+        if (f_nll_bufs) |fb| allocator.free(fb);
+        if (jacc_bufs) |jb| allocator.free(jb);
     }
 
     for (wins.items[0..n_wins], 0..) |w, wi| {
@@ -1748,7 +2182,22 @@ pub fn runG6RecGenCli(
         r_nll_bufs[wi] = try allocator.alloc(f64, max_h);
         kl_bufs[wi] = try allocator.alloc(f64, max_h);
         t1_bufs[wi] = try allocator.alloc(bool, max_h);
+        if (f_nll_bufs) |fb| fb[wi] = try allocator.alloc(f64, max_h);
+        if (jacc_bufs) |jb| jb[wi] = try allocator.alloc(f64, max_h);
         t_init += 1;
+
+        var hier_trace_rows: [][]u32 = &.{};
+        var hier_trace_const: [][]const u32 = &.{};
+        var trace_inited: usize = 0;
+        defer {
+            for (hier_trace_rows[0..trace_inited]) |row| allocator.free(row);
+            if (hier_trace_rows.len > 0) allocator.free(hier_trace_rows);
+            if (hier_trace_const.len > 0) allocator.free(hier_trace_const);
+        }
+        if (cfg.diagnose_router_isolation) {
+            hier_trace_rows = try allocator.alloc([]u32, max_h);
+            hier_trace_const = try allocator.alloc([]const u32, max_h);
+        }
 
         var ft_m: StepDistributionMetrics = undefined;
         for (0..max_h) |s| {
@@ -1760,6 +2209,14 @@ pub fn runG6RecGenCli(
             r_nll_bufs[wi][s] = sm.rec_nll;
             kl_bufs[wi][s] = sm.kl_hier_rec;
             t1_bufs[wi][s] = sm.top1_agree;
+            if (cfg.diagnose_router_isolation) {
+                const hb = sess_hier.activeRecallBlocks();
+                const rb = sess_rec.activeRecallBlocks();
+                jacc_bufs.?[wi][s] = computeRecallBlockJaccard(hb, rb);
+                hier_trace_rows[s] = try allocator.dupe(u32, hb);
+                hier_trace_const[s] = hier_trace_rows[s];
+                trace_inited += 1;
+            }
             if (s + 1 < max_h) {
                 _ = try sess_hier.stepForcedToken(cont[s]);
                 _ = try sess_rec.stepForcedToken(cont[s]);
@@ -1767,6 +2224,45 @@ pub fn runG6RecGenCli(
         }
 
         const low_delta = sess_rec.gpu_stats.lower_encoder_decode_dispatches -| low_before;
+
+        if (cfg.diagnose_router_isolation) {
+            var sess_rec_fixed = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
+                .mode = .rec_gen,
+                .max_context_tokens = cfg.max_context_tokens,
+                .eos_token_id = im_end_opt orelse eos_opt,
+                .sampling = .{ .mode = .greedy },
+                .sparse_recall_top_k_override = cfg.recall_k,
+                .one_softmax_bg_mode = cfg.bg_mode,
+                .bg_log_w_bias = cfg.bg_log_w_bias,
+                .sparse_router_mode = .fixed_trace,
+                .fixed_step_trace = hier_trace_const,
+                .router_seed = cfg.seed,
+                .router_refresh_interval = 1,
+                .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+                .recall_repr_mode = cfg.recall_repr_mode,
+                .recall_halo_blocks = cfg.recall_halo_blocks,
+                .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+                .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+                .phase5_prefill_mode = cfg.p5_prefill_mode,
+                .prefill_group_q = cfg.p5_group_q,
+                .local_swa_window_override = cfg.p5_swa_w,
+                .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+                .p5_router_mode = .legacy,
+                .p5_cache_policy = cfg.p5_cache_policy,
+                .compressed_kv_miss_policy = cfg.p5_miss_policy,
+            });
+            defer sess_rec_fixed.deinit();
+            try sess_rec_fixed.prefill(prompt);
+            _ = sess_rec_fixed.releaseLowerEncoders();
+            for (0..max_h) |s| {
+                const fl = try sess_rec_fixed.nextLogits();
+                f_nll_bufs.?[wi][s] = try nllFromLogitsChecked(fl, cont[s]);
+                if (s + 1 < max_h) {
+                    _ = try sess_rec_fixed.stepForcedToken(cont[s]);
+                }
+            }
+        }
+
         trajs[wi] = .{
             .window_id = w.window_id,
             .group_id = w.group_id,
@@ -1783,6 +2279,8 @@ pub fn runG6RecGenCli(
             .first_target_top1_agree = ft_m.top1_agree,
             .first_target_hier_nll = ft_m.hier_nll,
             .first_target_rec_nll = ft_m.rec_nll,
+            .fixed_router_rec_step_nlls = if (f_nll_bufs) |fb| fb[wi] else null,
+            .step_recall_jaccard = if (jacc_bufs) |jb| jb[wi] else null,
             .lower_enc_decode_dispatches = low_delta,
         };
     }
@@ -1803,7 +2301,7 @@ pub fn runG6RecGenCli(
     for (tf_report.horizons) |hr| {
         const m = hr.paired_rec_vs_hier.micro;
         try out.print(
-            "  [TF H={d: >4}] HierNLL={d:.5} RecNLL={d:.5} RelPPL={d:.3}% [95%CI {d:.3}..{d:.3}%] worst_w={d:.3}% | KL={d:.5} (p95={d:.5} max={d:.4}) | top1={d:.2}% | {s}\n",
+            "  [TF H={d: >4}] HierNLL={d:.5} RecNLL={d:.5} RelPPL={d:.3}% [95%CI {d:.3}..{d:.3}%] worst_w={d:.3}% ({s}/{s}) | KL={d:.5} (p95={d:.5} max={d:.4}) | top1={d:.2}% | {s}\n",
             .{
                 hr.horizon,
                 m.native_nll,
@@ -1812,6 +2310,8 @@ pub fn runG6RecGenCli(
                 m.ci95_lo_rel_ppl_pct,
                 m.ci95_hi_rel_ppl_pct,
                 hr.worst_window_rel_ppl_pct,
+                hr.worst_window_id,
+                @tagName(hr.worst_window_domain),
                 hr.mean_kl,
                 hr.p95_kl,
                 hr.max_kl,
@@ -1819,10 +2319,26 @@ pub fn runG6RecGenCli(
                 if (hr.horizon_passed) "PASS" else "FAIL",
             },
         );
+        if (hr.router_isolation) |ri| {
+            try out.print(
+                "    [Router-Iso H={d}] free={d:.3}% (worst={d:.3}%) vs fixed_trace={d:.3}% (worst={d:.3}%) | jaccard={d:.4} (min={d:.4}, flips={d}/{d})\n",
+                .{
+                    hr.horizon,
+                    ri.free_router_rel_ppl_pct,
+                    ri.free_router_worst_win_rel_ppl_pct,
+                    ri.fixed_router_rel_ppl_pct,
+                    ri.fixed_router_worst_win_rel_ppl_pct,
+                    ri.mean_recall_jaccard,
+                    ri.min_recall_jaccard,
+                    ri.flip_step_count,
+                    ri.total_compared_steps,
+                },
+            );
+        }
     }
 
-    // Part B: Closed-loop free-running greedy generation (NO teacher forcing!)
-    const n_free = @min(n_wins, cfg.free_greedy_windows);
+    // Part B: Closed-loop free-running greedy generation (NO teacher forcing!, domain-stratified across present domains)
+    const n_free = free_win_indices.len;
     var free_reports: std.ArrayList(FreeGreedyPairReport) = .empty;
     defer free_reports.deinit(allocator);
 
@@ -1838,7 +2354,8 @@ pub fn runG6RecGenCli(
         const pre_kls = try allocator.alloc(f64, cfg.free_greedy_max_new);
         defer allocator.free(pre_kls);
 
-        for (wins.items[0..n_free], 0..) |w, fwi| {
+        for (free_win_indices, 0..) |win_idx, fwi| {
+            const w = wins.items[win_idx];
             const pool = metal.c_abi.refract_metal_autorelease_pool_push();
             defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
 
@@ -1972,6 +2489,7 @@ pub fn runG6RecGenCli(
                 cfg.rep_cfg,
                 cfg.thresholds.fail_closed_on_lower_enc_disp,
             );
+            pair_rep.domain = w.domain;
             if (native_free_all) |nfa| {
                 const nf_rec = nfa[fwi];
                 pair_rep.native_emitted_tokens = nf_rec.tokens.len;
