@@ -89,7 +89,7 @@ pub const ThinkingMode = enum(u8) {
     pub fn defaultBudgets(self: ThinkingMode) [CapabilityCategory.ALL.len]usize {
         return switch (self) {
             .non_thinking => .{ 640, 512, 384, 384 },
-            .thinking_low => .{ 1536, 896, 768, 1536 },
+            .thinking_low => .{ 1536, 896, 1536, 1536 },
             .thinking_medium => .{ 2048, 1280, 1024, 2048 },
         };
     }
