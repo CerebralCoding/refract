@@ -553,6 +553,7 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base; c.op.recall_kv_cache_cap_mib = 512; try expectFail(&loaded, &c); }
     { var c = base; c.op.recall_repr_mode = "stateless_halo"; try expectFail(&loaded, &c); }
     { var c = base; c.op.p6_causal_turn_trigger_enabled = true; c.op.p6_causal_turn_trigger_tokens_csv = "151644,151645"; try expectFail(&loaded, &c); }
+    { var c = base; c.op.p6_prefill_route_q = 16; try expectFail(&loaded, &c); }
     { var c = base; c.op.p6_router_sticky_beta_milli = 250; try expectFail(&loaded, &c); }
     { var c = base; c.op.p6_router_sticky_gamma_milli = 900; try expectFail(&loaded, &c); }
     { var c = base; c.op.p6_router_xlayer_alpha_milli = 500; try expectFail(&loaded, &c); }
@@ -580,6 +581,7 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     p6_spec.op.p5_cache_policy = "causal_salience_hybrid";
     p6_spec.op.p6_causal_turn_trigger_enabled = true;
     p6_spec.op.p6_causal_turn_trigger_tokens_csv = "151644,151645,151667,151668";
+    p6_spec.op.p6_prefill_route_q = 16;
     p6_spec.op.p6_router_sticky_gamma_milli = 850;
     p6_spec.op.p6_router_sticky_beta_milli = 250;
     p6_spec.op.p6_router_xlayer_alpha_milli = 500;
@@ -596,8 +598,11 @@ test "P6-LOCK-V3: 100% field-by-field runtime mutation matrix (every top-level, 
     { var c = base_p6; c.op.p6_router_sticky_gamma_milli = 800; try expectFail(&loaded_p6, &c); }
     { var c = base_p6; c.op.p6_router_sticky_beta_milli = 0; try expectFail(&loaded_p6, &c); }
     { var c = base_p6; c.op.p6_router_xlayer_alpha_milli = 0; try expectFail(&loaded_p6, &c); }
+    { var c = base_p6; c.op.p6_prefill_route_q = 0; try expectFail(&loaded_p6, &c); }
 
     // Negative invariant validation for sticky ranges & turn-trigger token CSV formatting.
+    { var bad = p6_spec; bad.op.p6_prefill_route_q = 24; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
+    { var bad = p6_spec; bad.op.p6_prefill_route_q = 128; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_router_sticky_gamma_milli = -1; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_router_sticky_gamma_milli = 1001; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }
     { var bad = p6_spec; bad.op.p6_router_sticky_beta_milli = -1; try testing.expectError(error.InvalidRangeOrParameter, p6l.validateSpecV3Invariants(&bad)); }

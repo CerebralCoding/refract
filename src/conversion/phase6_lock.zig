@@ -402,6 +402,7 @@ pub const OperatingPointLockV3 = struct {
     p5_router_mode: []const u8 = "legacy",
     p6_causal_turn_trigger_enabled: bool = false,
     p6_causal_turn_trigger_tokens_csv: []const u8 = "none",
+    p6_prefill_route_q: u32 = 0,
     p6_router_sticky_beta_milli: i32 = 0,
     p6_router_sticky_gamma_milli: i32 = 850,
     p6_router_xlayer_alpha_milli: i32 = 0,
@@ -452,6 +453,7 @@ pub const OperatingPointLockV3 = struct {
             std.mem.eql(u8, a.p5_router_mode, b.p5_router_mode) and
             a.p6_causal_turn_trigger_enabled == b.p6_causal_turn_trigger_enabled and
             std.mem.eql(u8, a.p6_causal_turn_trigger_tokens_csv, b.p6_causal_turn_trigger_tokens_csv) and
+            a.p6_prefill_route_q == b.p6_prefill_route_q and
             a.p6_router_sticky_beta_milli == b.p6_router_sticky_beta_milli and
             a.p6_router_sticky_gamma_milli == b.p6_router_sticky_gamma_milli and
             a.p6_router_xlayer_alpha_milli == b.p6_router_xlayer_alpha_milli and
@@ -484,7 +486,7 @@ comptime {
     if (CAPABILITY_V3_FIELD_COUNT != 9) @compileError("Update canonical encoder when CapabilityBindingV3 changes");
     if (NEEDLE_V3_FIELD_COUNT != 4) @compileError("Update canonical encoder when NeedleBindingV3 changes");
     if (SUITE_V3_FIELD_COUNT != 10) @compileError("Update canonical encoder when SuiteLockEntryV3 changes");
-    if (OP_V3_FIELD_COUNT != 48) @compileError("Update canonical encoder when OperatingPointLockV3 changes");
+    if (OP_V3_FIELD_COUNT != 49) @compileError("Update canonical encoder when OperatingPointLockV3 changes");
 }
 
 pub const Phase6PromotionLockSpec = struct {
@@ -593,6 +595,9 @@ pub fn validateOperatingPointV3Invariants(op: *const OperatingPointLockV3) LockV
         return error.InvalidRangeOrParameter;
     }
     if (op.p6_router_xlayer_alpha_milli < 0 or op.p6_router_xlayer_alpha_milli > 1000) {
+        return error.InvalidRangeOrParameter;
+    }
+    if (op.p6_prefill_route_q != 0 and (op.p5_group_q % op.p6_prefill_route_q != 0)) {
         return error.InvalidRangeOrParameter;
     }
     if (op.p6_causal_turn_trigger_enabled) {
@@ -769,7 +774,7 @@ pub fn encodeCanonicalSpecV3Json(allocator: std.mem.Allocator, spec: *const Phas
     try appendJsonStrField(&js, allocator, "suite_sha256", &spec.needle.suite_sha256, false);
     try js.appendSlice(allocator, "},");
 
-    // Operating point (exact 48 sorted fields)
+    // Operating point (exact 49 sorted fields)
     const op = spec.op;
     try js.appendSlice(allocator, "\"op\":{");
     try js.print(allocator, "\"adaptive_k_max\":{d},", .{op.adaptive_k_max});
@@ -797,6 +802,7 @@ pub fn encodeCanonicalSpecV3Json(allocator: std.mem.Allocator, spec: *const Phas
     try appendJsonStrField(&js, allocator, "p5_router_mode", op.p5_router_mode, true);
     try js.print(allocator, "\"p6_causal_turn_trigger_enabled\":{},", .{op.p6_causal_turn_trigger_enabled});
     try appendJsonStrField(&js, allocator, "p6_causal_turn_trigger_tokens_csv", op.p6_causal_turn_trigger_tokens_csv, true);
+    try js.print(allocator, "\"p6_prefill_route_q\":{d},", .{op.p6_prefill_route_q});
     try js.print(allocator, "\"p6_router_sticky_beta_milli\":{d},", .{op.p6_router_sticky_beta_milli});
     try js.print(allocator, "\"p6_router_sticky_gamma_milli\":{d},", .{op.p6_router_sticky_gamma_milli});
     try js.print(allocator, "\"p6_router_xlayer_alpha_milli\":{d},", .{op.p6_router_xlayer_alpha_milli});
@@ -1118,6 +1124,7 @@ pub fn parseAndVerifyPhase6LockBytes(allocator: std.mem.Allocator, bytes: []cons
             .p5_router_mode = try a.dupe(u8, try reqStr(op_obj, "p5_router_mode")),
             .p6_causal_turn_trigger_enabled = try reqBool(op_obj, "p6_causal_turn_trigger_enabled"),
             .p6_causal_turn_trigger_tokens_csv = try a.dupe(u8, try reqStr(op_obj, "p6_causal_turn_trigger_tokens_csv")),
+            .p6_prefill_route_q = try reqU32(op_obj, "p6_prefill_route_q"),
             .p6_router_sticky_beta_milli = try reqI32(op_obj, "p6_router_sticky_beta_milli"),
             .p6_router_sticky_gamma_milli = try reqI32(op_obj, "p6_router_sticky_gamma_milli"),
             .p6_router_xlayer_alpha_milli = try reqI32(op_obj, "p6_router_xlayer_alpha_milli"),

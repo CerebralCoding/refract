@@ -572,6 +572,11 @@ pub const SessionConfig = struct {
     /// Phase VI (P6-G2 Wave 8C-H1): strictly causal forward cross-layer sticky propagation gain `alpha in [0, 1]`
     /// (`0.0` = isolated per-layer sticky; `> 0` = layer `l` reads `max(u_layer[l], alpha * u_xlayer)` and updates `u_xlayer` post-loop).
     p6_router_xlayer_alpha: f32 = 0.0,
+    /// Phase VI (P6-G2 Wave 9B): decoupled prefill attention sub-routing cadence `Q_route` inside each
+    /// weight-batched `prefill_group_q` tile (`0` = default `prefill_group_q`; `> 0` e.g. `16` inside `Q=64`
+    /// runs 64-layer linear projections ONCE at `M_tile=64` while sub-routing attention every `Q_route` tokens
+    /// with zero host syncs; requires `prefill_group_q % p6_prefill_route_q == 0`).
+    p6_prefill_route_q: u32 = 0,
 
     pub fn oracleAuditState(
         self: SessionConfig,

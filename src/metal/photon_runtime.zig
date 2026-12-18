@@ -2751,6 +2751,8 @@ pub const MetalCausalSessionSnapshot = struct {
     p5_layer_bg_node_ids: ?Buffer = null,
     p6_sticky_scores: ?Buffer = null,
     p6_xlayer_sticky: ?Buffer = null,
+    p6_xlayer_tile_base: ?Buffer = null,
+    p6_xlayer_sub: ?Buffer = null,
     open_enc_states: []?Buffer = &.{},
     open_enc_counts: [MAX_LEVELS]usize = @splat(0),
     open_bottleneck: ?Buffer = null,
@@ -2840,6 +2842,8 @@ pub const MetalCausalSessionSnapshot = struct {
         if (self.p5_layer_bg_node_ids) |*b| b.deinit();
         if (self.p6_sticky_scores) |*b| b.deinit();
         if (self.p6_xlayer_sticky) |*b| b.deinit();
+        if (self.p6_xlayer_tile_base) |*b| b.deinit();
+        if (self.p6_xlayer_sub) |*b| b.deinit();
         for (self.open_enc_states) |*maybe_b| {
             if (maybe_b.*) |*b| b.deinit();
         }
@@ -6379,6 +6383,7 @@ pub const MetalSession = struct {
         hist_boundary: usize = 0,
         elig_blocks: usize = 0,
         exact_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+        exact_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(router_p6.INVALID_CKV_SLOT),
         exact_count: usize = 0,
         bg_count: usize = 0,
         bg_unrefined: u64 = 0,
@@ -6484,6 +6489,9 @@ pub const MetalSession = struct {
     p6_sticky_scores: ?Buffer = null,
     p6_sticky_stride: usize = 0,
     p6_xlayer_sticky: ?Buffer = null,
+    p6_xlayer_tile_base: ?Buffer = null,
+    p6_xlayer_sub: ?Buffer = null,
+    p6_xlayer_sub_stride: usize = 0,
     oracle_exact_k: ?MetalKvCache = null,
     bg_log_w_buf: ?Buffer = null,
     bg_frontier_ids: ?Buffer = null,
@@ -6882,6 +6890,14 @@ pub const MetalSession = struct {
             if (!std.math.isFinite(config.p6_router_sticky_beta) or config.p6_router_sticky_beta < 0.0) return error.InvalidSessionConfig;
             if (!std.math.isFinite(config.p6_router_xlayer_alpha) or config.p6_router_xlayer_alpha < 0.0 or config.p6_router_xlayer_alpha > 1.0) return error.InvalidSessionConfig;
         }
+        if (config.p6_prefill_route_q > 0) {
+            if (config.sparse_router_mode != .p6_g2b_ckv_i8) return error.InvalidSessionConfig;
+            if (!causal_hier_prefill) return error.InvalidSessionConfig;
+            if (effective_prefill_group_q == 0) return error.InvalidSessionConfig;
+            if (config.p6_prefill_route_q > effective_prefill_group_q) return error.InvalidSessionConfig;
+            if ((effective_prefill_group_q % config.p6_prefill_route_q) != 0) return error.InvalidSessionConfig;
+            if (effective_prefill_group_q > effective_swa_window) return error.InvalidSessionConfig;
+        }
 
         const p6_g2b_active = (bg_cap > 0 and q_aware_router and config.sparse_router_mode == .p6_g2b_ckv_i8);
         const p6_subblocks = p6SubblockCount(config);
@@ -6949,6 +6965,26 @@ pub const MetalSession = struct {
             null;
         errdefer if (p6_xlayer_sticky) |*b| b.deinit();
         if (p6_xlayer_sticky) |*b| @memset(try b.asSliceMut(f32), 0.0);
+
+        const p6_xlayer_n_subs: usize = if (p6_g2b_active and config.p6_router_xlayer_alpha > 0.0 and
+            config.p6_prefill_route_q > 0 and config.p6_prefill_route_q < effective_prefill_group_q and bg_cap > 0)
+            @as(usize, effective_prefill_group_q / config.p6_prefill_route_q)
+        else
+            0;
+        const p6_xlayer_sub_stride: usize = if (p6_xlayer_n_subs > 0) bg_cap else 0;
+        var p6_xlayer_tile_base: ?Buffer = if (p6_xlayer_n_subs > 0)
+            try device.allocShared(p6_xlayer_sub_stride * @sizeOf(f32))
+        else
+            null;
+        errdefer if (p6_xlayer_tile_base) |*b| b.deinit();
+        if (p6_xlayer_tile_base) |*b| @memset(try b.asSliceMut(f32), 0.0);
+
+        var p6_xlayer_sub: ?Buffer = if (p6_xlayer_n_subs > 0)
+            try device.allocShared(p6_xlayer_n_subs * p6_xlayer_sub_stride * @sizeOf(f32))
+        else
+            null;
+        errdefer if (p6_xlayer_sub) |*b| b.deinit();
+        if (p6_xlayer_sub) |*b| @memset(try b.asSliceMut(f32), 0.0);
 
         const need_per_layer_bg = causal_hier_prefill or p6_perlayer_decode_oracle;
         const p5_layer_bg_stride: usize = if (need_per_layer_bg) @max(bg_cap, 1) else 0;
@@ -7284,6 +7320,9 @@ pub const MetalSession = struct {
             .p6_sticky_scores = p6_sticky_scores,
             .p6_sticky_stride = p6_sticky_stride,
             .p6_xlayer_sticky = p6_xlayer_sticky,
+            .p6_xlayer_tile_base = p6_xlayer_tile_base,
+            .p6_xlayer_sub = p6_xlayer_sub,
+            .p6_xlayer_sub_stride = p6_xlayer_sub_stride,
             .oracle_exact_k = oracle_exact_k,
             .bg_log_w_buf = bg_log_w_buf,
             .bg_frontier_ids = bg_frontier_ids,
@@ -7376,6 +7415,8 @@ pub const MetalSession = struct {
         if (self.p6_router_scratch) |*p6s| p6s.deinit();
         if (self.p6_sticky_scores) |*b| b.deinit();
         if (self.p6_xlayer_sticky) |*b| b.deinit();
+        if (self.p6_xlayer_tile_base) |*b| b.deinit();
+        if (self.p6_xlayer_sub) |*b| b.deinit();
         if (self.oracle_exact_k) |*ok| ok.deinit();
         if (self.bg_log_w_buf) |*b| b.deinit();
         if (self.bg_frontier_ids) |*b| b.deinit();
@@ -7718,6 +7759,12 @@ pub const MetalSession = struct {
         if (self.p6_xlayer_sticky) |*b| {
             if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
         }
+        if (self.p6_xlayer_tile_base) |*b| {
+            if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
+        }
+        if (self.p6_xlayer_sub) |*b| {
+            if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
+        }
         if (self.oracle_exact_k) |*ok| {
             try ok.ensureAllocated(self.device);
             ok.reset();
@@ -7985,6 +8032,8 @@ pub const MetalSession = struct {
         if (self.p5_layer_bg_node_ids) |*b| snap.p5_layer_bg_node_ids = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         if (self.p6_sticky_scores) |*b| snap.p6_sticky_scores = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         if (self.p6_xlayer_sticky) |*b| snap.p6_xlayer_sticky = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.p6_xlayer_tile_base) |*b| snap.p6_xlayer_tile_base = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
+        if (self.p6_xlayer_sub) |*b| snap.p6_xlayer_sub = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         if (self.open_bottleneck) |*b| snap.open_bottleneck = try captureBufferBlit(self.device, &cmd, b, &snap.total_gpu_bytes);
         snap.state_buf = try captureBufferBlit(self.device, &cmd, &self.state_buf, &snap.total_gpu_bytes);
         snap.logits_readback = try captureBufferBlit(self.device, &cmd, &self.logits_readback, &snap.total_gpu_bytes);
@@ -8155,6 +8204,12 @@ pub const MetalSession = struct {
         if (snap.p6_xlayer_sticky) |*src| {
             if (self.p6_xlayer_sticky) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
         }
+        if (snap.p6_xlayer_tile_base) |*src| {
+            if (self.p6_xlayer_tile_base) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
+        if (snap.p6_xlayer_sub) |*src| {
+            if (self.p6_xlayer_sub) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
+        }
         if (snap.open_bottleneck) |*src| {
             if (self.open_bottleneck) |*dst| try cmd.encodeBlitCopy(src, 0, dst, 0, src.logical_bytes);
         }
@@ -8298,6 +8353,12 @@ pub const MetalSession = struct {
             if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
         }
         if (self.p6_xlayer_sticky) |*b| {
+            if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
+        }
+        if (self.p6_xlayer_tile_base) |*b| {
+            if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
+        }
+        if (self.p6_xlayer_sub) |*b| {
             if (b.asSliceMut(f32)) |s| @memset(s, 0.0) else |_| {}
         }
         if (self.oracle_exact_k) |*ok| ok.release();
@@ -8857,7 +8918,8 @@ pub const MetalSession = struct {
     }
 
     /// Flushes cumulative GPU-emitted hierarchical background node count (`router_meta[5]`)
-    /// from the completed CB into `gpu_stats.one_softmax_bg_chunks_attended` and resets it to 0.
+    /// and resident compressed-KV hit count (`router_meta[6]`) from the completed CB into
+    /// `gpu_stats` and resets both accumulators to 0.
     fn flushP6G2bHierBgStats(self: *MetalSession) void {
         if (self.config.sparse_router_mode != .p6_g2b_ckv_i8) return;
         const p6s = if (self.p6_router_scratch) |*s| s else return;
@@ -8865,6 +8927,10 @@ pub const MetalSession = struct {
         if (meta.len > 5 and meta[5] > 0) {
             self.gpu_stats.one_softmax_bg_chunks_attended += meta[5];
             meta[5] = 0;
+        }
+        if (meta.len > 6 and meta[6] > 0) {
+            self.gpu_stats.compressed_kv_hits += meta[6];
+            meta[6] = 0;
         }
     }
 
@@ -12241,11 +12307,106 @@ pub const MetalSession = struct {
         const active_bg_ids_ptr: ?*Buffer = if (exact_bg_ids_buf) |*b| b else if (self.p5_layer_bg_node_ids) |*b| b else null;
         const active_bg_lw_ptr: ?*Buffer = if (exact_bg_lw_buf) |*b| b else if (self.p5_layer_bg_log_w) |*b| b else null;
 
+        const use_p6_g2b_zero_sync_prefill =
+            (self.config.sparse_router_mode == .p6_g2b_ckv_i8) and
+            !self.p5RouterActive() and
+            (self.config.phase6_oracle_intervention == .none) and
+            self.shouldDemoteCompressedKvMisses() and
+            (self.g1_step_probe == null) and
+            (self.p6_extrema_i8 != null) and
+            (self.p6_router_scratch != null) and
+            (self.compressed_kv_i8 != null) and
+            (self.bg_summary_kv != null) and
+            (self.router_raw_scores != null) and
+            (self.router_block_scores != null) and
+            (k_blk > 0);
+
+        const CausalSubGroup = struct {
+            s_lo: usize = 0,
+            s_hi: usize = 0,
+            sub_anchor: usize = 0,
+            sub_slot: usize = 0,
+            h: usize = 0,
+            elig_blocks: usize = 0,
+            needs_refresh: bool = false,
+            is_incomplete: bool = false,
+        };
+        const cfg_route_q: usize = if (self.config.p6_prefill_route_q > 0)
+            @intCast(self.config.p6_prefill_route_q)
+        else
+            eff_q;
+        const route_q: usize = if (exact_token_route) 1 else @min(cfg_route_q, eff_q);
+        const post_decode_midgroup_tile = self.causal_routes_invalidated_by_decode and !exact_token_route;
+        const tile_boundary: usize = if (exact_token_route) span_end else ((a_group / eff_q) + 1) * eff_q;
+        var subs: [64]CausalSubGroup = @splat(.{});
+        var n_subs: usize = 0;
+        if (use_p6_g2b_zero_sync_prefill) {
+            var s_cur: usize = span_start;
+            while (s_cur < span_end) {
+                std.debug.assert(n_subs < subs.len);
+                const sub_idx = (s_cur - a_group) / route_q;
+                const sub_anchor = a_group + sub_idx * route_q;
+                const sub_boundary = @min(sub_anchor + route_q, tile_boundary);
+                const s_hi = @min(span_end, sub_boundary);
+                const sub_h: usize = if (B > 0 and sub_anchor > W) ((sub_anchor - W) / B) * B else 0;
+                const sub_elig_raw: usize = if (B > 0) sub_h / B else 0;
+                const sub_elig = @min(sub_elig_raw, if (self.bg_summary_kv != null) self.bg_blocks_written else sub_elig_raw);
+                const sub_refresh = (s_cur == sub_anchor) or post_decode_midgroup_tile or exact_token_route;
+                const sub_incomplete = (!exact_token_route) and (s_hi < sub_boundary);
+                subs[n_subs] = .{
+                    .s_lo = s_cur,
+                    .s_hi = s_hi,
+                    .sub_anchor = sub_anchor,
+                    .sub_slot = sub_idx,
+                    .h = sub_h,
+                    .elig_blocks = sub_elig,
+                    .needs_refresh = sub_refresh,
+                    .is_incomplete = sub_incomplete,
+                };
+                n_subs += 1;
+                s_cur = s_hi;
+            }
+        }
+
+        // Snapshot/seed per-subgroup cross-layer sticky buffers (`p6_xlayer_tile_base` -> `p6_xlayer_sub[slot]`)
+        // strictly BEFORE the layer loop so decoupled `M_tile x Q_route` tiles stay 100% causal and P6-G4 invariant.
+        const use_xlayer_decoupled = use_p6_g2b_zero_sync_prefill and !exact_token_route and
+            self.p6_xlayer_sticky != null and self.p6_xlayer_tile_base != null and self.p6_xlayer_sub != null and
+            self.config.p6_router_xlayer_alpha > 0.0 and self.p6_xlayer_sub_stride > 0;
+        const tile_starts_new = (span_start == a_group) or post_decode_midgroup_tile;
+        var last_ref_sub_opt: ?CausalSubGroup = null;
+        if (use_xlayer_decoupled) {
+            if (tile_starts_new) {
+                try encodeCopyFloats(
+                    self.kernels,
+                    &enc,
+                    BufferSlice.whole(&self.p6_xlayer_sticky.?),
+                    BufferSlice.whole(&self.p6_xlayer_tile_base.?),
+                    1,
+                    self.p6_xlayer_sub_stride,
+                );
+            }
+            for (subs[0..n_subs]) |sub| {
+                if (sub.needs_refresh and sub.elig_blocks > 0) {
+                    const dst_off = @as(u64, @intCast(sub.sub_slot * self.p6_xlayer_sub_stride)) * @sizeOf(f32);
+                    try encodeCopyFloats(
+                        self.kernels,
+                        &enc,
+                        BufferSlice.whole(&self.p6_xlayer_tile_base.?),
+                        BufferSlice.at(&self.p6_xlayer_sub.?, dst_off),
+                        1,
+                        sub.elig_blocks,
+                    );
+                    last_ref_sub_opt = sub;
+                }
+            }
+        }
+
         // Multi-layer consensus accumulators for boundary-exact final prompt token `T - 1` (`activeRecallBlocks()` + decode seed).
         // Strict `.causal_group_frontier` (`exact_token_route == false`) reuses the absolute group route without boundary special-casing.
         const min_router_layer = self.minRouterLayerIdx();
         const rmode_cfg = self.config.sparse_router_mode;
-        const track_consensus = exact_token_route and is_final_subspan and elig_blocks > 0 and k_blk > 0;
+        const track_consensus = !use_p6_g2b_zero_sync_prefill and exact_token_route and is_final_subspan and elig_blocks > 0 and k_blk > 0;
         const use_p5_consensus = track_consensus and self.p5RouterActive();
         const use_qscore_consensus = track_consensus and !self.p5RouterActive() and isQueryAwareRouter(rmode_cfg);
 
@@ -12505,6 +12666,440 @@ pub const MetalSession = struct {
                 &exact_local_route
             else
                 &self.causal_group_routes[layer_idx];
+            const bg_kv_bufs = try self.bg_summary_kv.?.layerBuffers(layer_idx);
+
+            if (use_p6_g2b_zero_sync_prefill) {
+                // Wave 10: Decoupled M_tile linear batching x Q_route zero-sync GPU G2-B routing &
+                // direct INT8 indirect 4-region SDPA (0 host syncs on aligned tiles, 0 recall_kv copies).
+                const p6ext = &self.p6_extrema_i8.?;
+                const p6s = &self.p6_router_scratch.?;
+                const ckv = &self.compressed_kv_i8.?;
+                const ext_bufs = try p6ext.layerBuffers(layer_idx);
+                const ckv_bufs = try ckv.layerBuffers(layer_idx);
+
+                const bg_use_hier_gpu = self.config.one_softmax_bg_mode.isHierarchical() and
+                    self.bg_frontier_ids != null and
+                    self.bg_log_w_buf != null and
+                    self.bg_tree_l1_base > 0;
+                const bg_use_l0 = (self.config.one_softmax_bg_mode != .none) and !bg_use_hier_gpu;
+                const bg_use_l2_l3 = (self.config.one_softmax_bg_mode == .hier_l2 or self.config.one_softmax_bg_mode == .hier_adaptive);
+                const bg_node_ids_slice: BufferSlice = if (bg_use_hier_gpu)
+                    BufferSlice.whole(&self.bg_frontier_ids.?)
+                else
+                    BufferSlice.whole(&p6s.dummy_mask_or_w);
+                const bg_log_w_slice: BufferSlice = if (bg_use_hier_gpu)
+                    BufferSlice.whole(&self.bg_log_w_buf.?)
+                else
+                    BufferSlice.whole(&p6s.dummy_mask_or_w);
+                const bg_out_cap: usize = if (bg_use_hier_gpu)
+                    @min(self.bg_frontier_ids.?.logical_bytes / @sizeOf(u32), self.bg_log_w_buf.?.logical_bytes / @sizeOf(f32))
+                else
+                    0;
+                const bg_l0_lw: f32 = @as(f32, @floatCast(@log(@as(f64, @floatFromInt(B))))) + self.config.bg_log_w_bias;
+                const use_sticky = (self.p6_sticky_scores != null and self.config.p6_router_sticky_beta > 0.0);
+                const sticky_slice: BufferSlice = if (use_sticky)
+                    BufferSlice.at(&self.p6_sticky_scores.?, @as(u64, @intCast(cur_full_ord * self.p6_sticky_stride)) * @sizeOf(f32))
+                else
+                    BufferSlice.whole(&p6s.dummy_mask_or_w);
+                const use_xlayer_single = !use_xlayer_decoupled and (self.p6_xlayer_sticky != null and self.config.p6_router_xlayer_alpha > 0.0);
+                const use_xlayer = use_xlayer_decoupled or use_xlayer_single;
+
+                for (subs[0..n_subs]) |sub| {
+                    const sub_m = sub.s_hi - sub.s_lo;
+                    const row_off = sub.s_lo - span_start;
+                    const q_sub = sliceRowOffset(q_tok, row_off, q_dim);
+                    const ctx_sub = sliceRowOffset(attn_ctx, row_off, q_dim);
+
+                    if (sub.elig_blocks == 0) {
+                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8Indirect(
+                            &enc,
+                            q_sub,
+                            k_pref,
+                            v_pref,
+                            ckv_bufs.k_cache,
+                            ckv_bufs.v_cache,
+                            ckv_bufs.k_scales.?,
+                            ckv_bufs.v_scales.?,
+                            BufferSlice.whole(&p6s.selected_slots),
+                            BufferSlice.whole(&p6s.router_meta),
+                            ring_bufs.k_cache,
+                            ring_bufs.v_cache,
+                            bg_kv_bufs.k_cache,
+                            bg_kv_bufs.v_cache,
+                            bg_log_w_slice,
+                            bg_node_ids_slice,
+                            BufferSlice.whole(&p6s.selected_bitset),
+                            ctx_sub,
+                            sub_m,
+                            r_1,
+                            0,
+                            0,
+                            false,
+                            false,
+                            bg_l0_lw,
+                            B,
+                            c_1,
+                            chunk_start,
+                            sub.s_lo,
+                            sub.h,
+                            ring_cap,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                        enc.memoryBarrier();
+                        continue;
+                    }
+
+                    if (sub.needs_refresh) {
+                        const eff_k_max = @min(k_blk, @min(sub.elig_blocks, p6s.max_k));
+                        const alpha = @max(@as(usize, self.config.p6_router_shortlist_alpha), 1);
+                        const sl_cap = @min(sub.elig_blocks, @min(@max(eff_k_max * alpha, eff_k_max), p6s.max_shortlist));
+                        const adapt_th = self.config.p6_router_adaptive_cov_thresh;
+                        const eff_k_min = if (adapt_th > 0.0) @min(@as(usize, self.config.p6_router_k_min), eff_k_max) else eff_k_max;
+                        const xlayer_slice: BufferSlice = if (use_xlayer_decoupled)
+                            BufferSlice.at(&self.p6_xlayer_sub.?, @as(u64, @intCast(sub.sub_slot * self.p6_xlayer_sub_stride)) * @sizeOf(f32))
+                        else if (use_xlayer_single)
+                            BufferSlice.whole(&self.p6_xlayer_sticky.?)
+                        else
+                            BufferSlice.whole(&p6s.dummy_mask_or_w);
+
+                        // Row 0 of `q_sub` is strictly `q_{sub_anchor}` (NEVER rows > sub_anchor!).
+                        try self.kernels.encodeP6Stage1ScoreExtremaI8(
+                            &enc,
+                            q_sub,
+                            ext_bufs.k_cache,
+                            ext_bufs.v_cache,
+                            ext_bufs.k_scales.?,
+                            BufferSlice.whole(&self.router_raw_scores.?),
+                            sub.elig_blocks,
+                            B,
+                            p6SubblockCount(self.config),
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                        enc.memoryBarrier();
+                        try self.kernels.encodeP6Stage1SelectShortlistStickyXlayer(
+                            &enc,
+                            BufferSlice.whole(&self.router_raw_scores.?),
+                            BufferSlice.whole(&p6s.block_to_ckv_slot),
+                            BufferSlice.whole(&p6s.dummy_mask_or_w),
+                            BufferSlice.whole(&self.router_block_scores.?),
+                            BufferSlice.whole(&p6s.shortlist_blocks),
+                            BufferSlice.whole(&p6s.shortlist_slots),
+                            BufferSlice.whole(&p6s.shortlist_count),
+                            sticky_slice,
+                            xlayer_slice,
+                            sub.elig_blocks,
+                            cfg.n_heads,
+                            sl_cap,
+                            @intCast(self.config.p5_pin_sink_blocks),
+                            false,
+                            use_sticky,
+                            self.config.p6_router_sticky_gamma,
+                            use_xlayer,
+                            use_xlayer and (cur_full_ord > 0),
+                            self.config.p6_router_xlayer_alpha,
+                        );
+                        enc.memoryBarrier();
+                        try self.kernels.encodeP6Stage2ScoreShortlistCkvI8(
+                            &enc,
+                            q_sub,
+                            ckv_bufs.k_cache,
+                            ckv_bufs.k_scales.?,
+                            BufferSlice.whole(&self.router_raw_scores.?),
+                            BufferSlice.whole(&p6s.shortlist_blocks),
+                            BufferSlice.whole(&p6s.shortlist_slots),
+                            BufferSlice.whole(&p6s.shortlist_count),
+                            BufferSlice.whole(&p6s.stage2_scores),
+                            sub.elig_blocks,
+                            sl_cap,
+                            B,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            self.config.p6_router_evicted_slack_bias,
+                        );
+                        enc.memoryBarrier();
+                        try self.kernels.encodeP6SelectSubmodularTopKFullXlayer(
+                            &enc,
+                            BufferSlice.whole(&p6s.stage2_scores),
+                            BufferSlice.whole(&p6s.shortlist_blocks),
+                            BufferSlice.whole(&p6s.shortlist_slots),
+                            BufferSlice.whole(&p6s.shortlist_count),
+                            BufferSlice.whole(&p6s.dummy_mask_or_w),
+                            BufferSlice.whole(&p6s.selected_blocks),
+                            BufferSlice.whole(&p6s.selected_slots),
+                            BufferSlice.whole(&p6s.router_meta),
+                            BufferSlice.whole(&p6s.selected_bitset),
+                            sticky_slice,
+                            bg_node_ids_slice,
+                            bg_log_w_slice,
+                            xlayer_slice,
+                            sub.elig_blocks,
+                            sl_cap,
+                            cfg.n_heads,
+                            eff_k_min,
+                            eff_k_max,
+                            @intCast(self.config.p5_pin_sink_blocks),
+                            false,
+                            true,
+                            bg_use_l0,
+                            use_sticky,
+                            use_xlayer,
+                            use_xlayer and (cur_full_ord == 0),
+                            bg_use_hier_gpu,
+                            if (bg_use_hier_gpu) self.bg_tree_l1_base else 0,
+                            if (bg_use_hier_gpu and bg_use_l2_l3) self.bg_tree_l2_base else 0,
+                            if (bg_use_hier_gpu and bg_use_l2_l3) self.bg_tree_l3_base else 0,
+                            bg_l0_lw,
+                            bg_out_cap,
+                            self.config.router_inv_temp,
+                            self.config.p6_router_submodular_tau,
+                            adapt_th,
+                            self.config.p6_router_sticky_gamma,
+                            self.config.p6_router_sticky_beta,
+                            self.config.p6_router_xlayer_alpha,
+                        );
+                        enc.memoryBarrier();
+                        self.gpu_stats.p5_causal_prefill_route_evals += 1;
+
+                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8Indirect(
+                            &enc,
+                            q_sub,
+                            k_pref,
+                            v_pref,
+                            ckv_bufs.k_cache,
+                            ckv_bufs.v_cache,
+                            ckv_bufs.k_scales.?,
+                            ckv_bufs.v_scales.?,
+                            BufferSlice.whole(&p6s.selected_slots),
+                            BufferSlice.whole(&p6s.router_meta),
+                            ring_bufs.k_cache,
+                            ring_bufs.v_cache,
+                            bg_kv_bufs.k_cache,
+                            bg_kv_bufs.v_cache,
+                            bg_log_w_slice,
+                            bg_node_ids_slice,
+                            BufferSlice.whole(&p6s.selected_bitset),
+                            ctx_sub,
+                            sub_m,
+                            r_1,
+                            sub.elig_blocks,
+                            0,
+                            bg_use_l0,
+                            bg_use_hier_gpu,
+                            bg_l0_lw,
+                            B,
+                            c_1,
+                            chunk_start,
+                            sub.s_lo,
+                            sub.h,
+                            ring_cap,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                        enc.memoryBarrier();
+                        if (self.config.one_softmax_bg_mode != .none) {
+                            self.gpu_stats.p5_causal_prefill_bg_dispatches += 1;
+                            self.gpu_stats.one_softmax_bg_dispatches += 1;
+                            if (bg_use_l0) {
+                                self.gpu_stats.one_softmax_bg_chunks_attended += @intCast(sub.elig_blocks);
+                            }
+                        }
+
+                        // Persist incomplete sub-group routes so mid-subgroup `appendTokens` / `stepPrefillChunk`
+                        // continuations stay strictly P6-G4 invariant (NEVER entered on aligned body sub-groups).
+                        if (sub.is_incomplete) {
+                            enc.end();
+                            enc_active = false;
+                            const inc_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p6_g2b_sub_route_save");
+                            self.recordCommandTiming(inc_sample, true, 1);
+                            cmd.deinit();
+                            self.flushP6G2bHierBgStats();
+
+                            const meta_inc = try p6s.router_meta.asSliceConst(u32);
+                            const sel_blks_inc = try p6s.selected_blocks.asSliceConst(u32);
+                            const sel_slots_inc = try p6s.selected_slots.asSliceConst(u32);
+                            const ck_inc: usize = @min(@as(usize, meta_inc[0]), @min(sel_blks_inc.len, photon.MAX_SPARSE_RECALL_K));
+                            route.* = .{
+                                .group_id = sub.sub_anchor,
+                                .hist_boundary = sub.h,
+                                .elig_blocks = sub.elig_blocks,
+                                .exact_count = ck_inc,
+                            };
+                            if (ck_inc > 0) {
+                                @memcpy(route.exact_blocks[0..ck_inc], sel_blks_inc[0..ck_inc]);
+                                @memcpy(route.exact_slots[0..ck_inc], sel_slots_inc[0..ck_inc]);
+                            }
+                            if (self.config.one_softmax_bg_mode != .none and active_bg_ids_ptr != null and active_bg_lw_ptr != null) {
+                                const all_ids = try active_bg_ids_ptr.?.asSliceMut(u32);
+                                const all_lw = try active_bg_lw_ptr.?.asSliceMut(f32);
+                                const layer_ids = all_ids[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                                const layer_lw = all_lw[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                                if (bg_use_hier_gpu) {
+                                    const bg_cnt_inc: usize = @min(@as(usize, meta_inc[4]), active_bg_stride);
+                                    const src_ids = try self.bg_frontier_ids.?.asSliceConst(u32);
+                                    const src_lw = try self.bg_log_w_buf.?.asSliceConst(f32);
+                                    if (bg_cnt_inc > 0) {
+                                        @memcpy(layer_ids[0..bg_cnt_inc], src_ids[0..bg_cnt_inc]);
+                                        @memcpy(layer_lw[0..bg_cnt_inc], src_lw[0..bg_cnt_inc]);
+                                    }
+                                    route.bg_count = bg_cnt_inc;
+                                    route.bg_unrefined = @intCast(bg_cnt_inc);
+                                    route.bg_use_indexed = (bg_cnt_inc > 0);
+                                } else {
+                                    const fsum = try buildDisjointBgFrontierChecked(
+                                        .mean,
+                                        sub.elig_blocks,
+                                        route.exact_blocks[0..route.exact_count],
+                                        null,
+                                        0,
+                                        self.bg_tree_l1_base,
+                                        self.bg_tree_l2_base,
+                                        B,
+                                        self.config.bg_log_w_bias,
+                                        layer_ids,
+                                        layer_lw,
+                                    );
+                                    route.bg_count = fsum.frontier_len;
+                                    route.bg_unrefined = @intCast(fsum.frontier_len);
+                                    route.bg_use_indexed = (fsum.frontier_len > 0);
+                                }
+                            }
+                            if (is_final_subspan and sub.s_hi == span_end) {
+                                last_final_route = route.*;
+                            }
+
+                            cmd = try self.device.beginCommandBuffer();
+                            enc = try cmd.beginComputeEncoderConcurrent();
+                            enc_active = true;
+                        }
+                    } else {
+                        // Continuation of an incomplete sub-group from a prior `appendTokens` / `stepPrefillChunk`.
+                        // Flush CB before writing shared `p6s.selected_slots` / `p6s.router_meta[0]` (zero host-GPU race).
+                        enc.end();
+                        enc_active = false;
+                        const cont_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p6_g2b_sub_route_cont");
+                        self.recordCommandTiming(cont_sample, true, 1);
+                        cmd.deinit();
+                        self.flushP6G2bHierBgStats();
+
+                        std.debug.assert(route.group_id == sub.sub_anchor);
+                        if (route.exact_count > 0) {
+                            var keep_cnt: usize = 0;
+                            var missed_buf: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                            var missed_cnt: usize = 0;
+                            for (0..route.exact_count) |ri| {
+                                const blk = route.exact_blocks[ri];
+                                const slot_opt: ?u32 = if (self.p6_cache_dir) |*dir| blk_l6: {
+                                    const lr = dir.lookup(blk);
+                                    break :blk_l6 if (lr.hit) lr.slot else null;
+                                } else if (self.p5_cache_dir) |*dir| blk_l5: {
+                                    const lr = dir.lookup(blk);
+                                    break :blk_l5 if (lr.hit) lr.slot else null;
+                                } else if (self.compressed_kv_index) |*idx|
+                                    idx.lookupSlot(blk)
+                                else
+                                    null;
+                                if (slot_opt) |sl| {
+                                    route.exact_blocks[keep_cnt] = blk;
+                                    route.exact_slots[keep_cnt] = sl;
+                                    keep_cnt += 1;
+                                } else {
+                                    missed_buf[missed_cnt] = blk;
+                                    missed_cnt += 1;
+                                }
+                            }
+                            route.exact_count = keep_cnt;
+                            if (missed_cnt > 0 and active_bg_ids_ptr != null and active_bg_lw_ptr != null) {
+                                const all_ids = try active_bg_ids_ptr.?.asSliceMut(u32);
+                                const all_lw = try active_bg_lw_ptr.?.asSliceMut(f32);
+                                const layer_ids = all_ids[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                                const layer_lw = all_lw[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                                if (route.bg_count + missed_cnt > active_bg_stride) return error.BufferTooSmall;
+                                for (missed_buf[0..missed_cnt]) |blk| {
+                                    layer_ids[route.bg_count] = blk;
+                                    layer_lw[route.bg_count] = bg_l0_lw;
+                                    route.bg_count += 1;
+                                }
+                                route.bg_unrefined = @intCast(route.bg_count);
+                                route.bg_use_indexed = (route.bg_count > 0);
+                            }
+                        }
+
+                        const meta_c = try p6s.router_meta.asSliceMut(u32);
+                        const slots_c = try p6s.selected_slots.asSliceMut(u32);
+                        meta_c[0] = @intCast(route.exact_count);
+                        if (route.exact_count > 0) {
+                            @memcpy(slots_c[0..route.exact_count], route.exact_slots[0..route.exact_count]);
+                            self.gpu_stats.compressed_kv_hits += @intCast(route.exact_count);
+                        }
+                        if (is_final_subspan and sub.s_hi == span_end) {
+                            last_final_route = route.*;
+                        }
+
+                        cmd = try self.device.beginCommandBuffer();
+                        enc = try cmd.beginComputeEncoderConcurrent();
+                        enc_active = true;
+
+                        const bg_cnt_cont: usize = if (self.config.one_softmax_bg_mode != .none) route.bg_count else 0;
+                        const layer_lw_cont = if (active_bg_lw_ptr) |p|
+                            BufferSlice.at(p, @as(u64, @intCast(cur_full_ord * active_bg_stride)) * @sizeOf(f32))
+                        else
+                            bg_log_w_slice;
+                        const layer_ids_cont = if (active_bg_ids_ptr) |p|
+                            BufferSlice.at(p, @as(u64, @intCast(cur_full_ord * active_bg_stride)) * @sizeOf(u32))
+                        else
+                            bg_node_ids_slice;
+
+                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8Indirect(
+                            &enc,
+                            q_sub,
+                            k_pref,
+                            v_pref,
+                            ckv_bufs.k_cache,
+                            ckv_bufs.v_cache,
+                            ckv_bufs.k_scales.?,
+                            ckv_bufs.v_scales.?,
+                            BufferSlice.whole(&p6s.selected_slots),
+                            BufferSlice.whole(&p6s.router_meta),
+                            ring_bufs.k_cache,
+                            ring_bufs.v_cache,
+                            bg_kv_bufs.k_cache,
+                            bg_kv_bufs.v_cache,
+                            layer_lw_cont,
+                            layer_ids_cont,
+                            BufferSlice.whole(&p6s.selected_bitset),
+                            ctx_sub,
+                            sub_m,
+                            r_1,
+                            sub.elig_blocks,
+                            bg_cnt_cont,
+                            false,
+                            false,
+                            bg_l0_lw,
+                            B,
+                            c_1,
+                            chunk_start,
+                            sub.s_lo,
+                            sub.h,
+                            ring_cap,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        );
+                        enc.memoryBarrier();
+                        if (bg_cnt_cont > 0) {
+                            self.gpu_stats.p5_causal_prefill_bg_dispatches += 1;
+                            self.gpu_stats.one_softmax_bg_dispatches += 1;
+                            self.gpu_stats.one_softmax_bg_chunks_attended += route.bg_unrefined;
+                        }
+                    }
+                }
+            } else {
             const post_decode_midgroup = self.causal_routes_invalidated_by_decode and !exact_token_route;
             const is_route_anchor = (span_start == a_group) or post_decode_midgroup;
             const route_needs_refresh = (route.group_id != group_id) or post_decode_midgroup;
@@ -12777,9 +13372,10 @@ pub const MetalSession = struct {
                         enc_active = true;
                         cpu_rt_t0 = profiler_mod.hostTimeNs();
 
-                        const meta_g2b = try p6s.router_meta.asSliceConst(u32);
+                        const meta_g2b = try p6s.router_meta.asSliceMut(u32);
                         const sel_g2b = try p6s.selected_blocks.asSliceConst(u32);
                         const ck_g2b: usize = @min(@as(usize, meta_g2b[0]), @min(sel_g2b.len, photon.MAX_SPARSE_RECALL_K));
+                        if (meta_g2b.len > 6) meta_g2b[6] = 0;
                         if (ck_g2b > 0) {
                             @memcpy(route.exact_blocks[0..ck_g2b], sel_g2b[0..ck_g2b]);
                         }
@@ -13157,7 +13753,6 @@ pub const MetalSession = struct {
             }
 
             // 5. ONE global FP32 online-softmax pass across all 4 causal key regions!
-            const bg_kv_bufs = try self.bg_summary_kv.?.layerBuffers(layer_idx);
             const rkv_k = if (recall_len_layer > 0) (try self.recall_kv.?.layerBuffers(layer_idx)).k_cache else ring_bufs.k_cache;
             const rkv_v = if (recall_len_layer > 0) (try self.recall_kv.?.layerBuffers(layer_idx)).v_cache else ring_bufs.v_cache;
             const bg_cnt_layer: usize = if (elig_blocks > 0) route.bg_count else 0;
@@ -13225,6 +13820,7 @@ pub const MetalSession = struct {
                         }
                     }
                 }
+            }
             }
 
             // 6. Output gate + W_o + residual + FFN
@@ -13398,6 +13994,20 @@ pub const MetalSession = struct {
             }
         }
 
+        if (use_xlayer_decoupled) {
+            if (last_ref_sub_opt) |last_ref_sub| {
+                const src_off = @as(u64, @intCast(last_ref_sub.sub_slot * self.p6_xlayer_sub_stride)) * @sizeOf(f32);
+                try encodeCopyFloats(
+                    self.kernels,
+                    &enc,
+                    BufferSlice.at(&self.p6_xlayer_sub.?, src_off),
+                    BufferSlice.whole(&self.p6_xlayer_sticky.?),
+                    1,
+                    last_ref_sub.elig_blocks,
+                );
+            }
+        }
+
         if (is_final_subspan) {
             const last_h = if (dec0_layers % 2 == 1) h_tok_a else h_tok_b;
             const dec_lin = self.decodeLinearContext();
@@ -13417,6 +14027,9 @@ pub const MetalSession = struct {
         enc_active = false;
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p5_g2_causal_group");
         self.recordCommandTiming(sample, true, 1);
+        if (use_p6_g2b_zero_sync_prefill) {
+            self.flushP6G2bHierBgStats();
+        }
         self.commitPendingCompressedKvWrites();
 
         // P5-G3: Commit newly completed post-RoPE blocks into per-layer extrema trees & bounded cache policy directory.
@@ -13458,7 +14071,45 @@ pub const MetalSession = struct {
             defer if (self.in_prefill_profile_scope) {
                 self.prefill_profile.cpu_routing_ns += profiler_mod.hostTimeNs() -| fin_cpu_t0;
             };
-            if (last_full_layer_idx != null and elig_blocks > 0) {
+            if (use_p6_g2b_zero_sync_prefill) {
+                const last_sub = subs[n_subs - 1];
+                if (last_full_layer_idx != null and last_sub.elig_blocks > 0) {
+                    var final_blocks_z: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                    var final_count_z: usize = 0;
+                    if (last_sub.needs_refresh) {
+                        const p6s = &self.p6_router_scratch.?;
+                        const meta_z = p6s.router_meta.asSliceConst(u32) catch &.{};
+                        const sel_z = p6s.selected_blocks.asSliceConst(u32) catch &.{};
+                        if (meta_z.len > 0) {
+                            final_count_z = @min(@as(usize, meta_z[0]), @min(sel_z.len, photon.MAX_SPARSE_RECALL_K));
+                            if (final_count_z > 0) {
+                                @memcpy(final_blocks_z[0..final_count_z], sel_z[0..final_count_z]);
+                            }
+                        }
+                    } else if (last_final_route.group_id == last_sub.sub_anchor) {
+                        final_blocks_z = last_final_route.exact_blocks;
+                        final_count_z = last_final_route.exact_count;
+                    }
+                    self.last_used_recall_blocks = final_blocks_z;
+                    self.last_used_recall_count = final_count_z;
+                    self.last_eligible_blocks = last_sub.elig_blocks;
+                    if (!self.isDenseExactDecode()) {
+                        self.pending_recall_blocks = final_blocks_z;
+                        self.pending_recall_count = final_count_z;
+                        self.resident_recall_blocks = final_blocks_z;
+                        self.resident_recall_count = final_count_z;
+                        self.recall_kv_dirty = false;
+                    }
+                } else {
+                    self.last_used_recall_count = 0;
+                    self.last_eligible_blocks = 0;
+                    if (!self.isDenseExactDecode()) {
+                        self.pending_recall_count = 0;
+                        self.resident_recall_count = 0;
+                        self.recall_kv_dirty = false;
+                    }
+                }
+            } else if (last_full_layer_idx != null and elig_blocks > 0) {
                 var final_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
                 var final_count: usize = 0;
                 if (use_qscore_consensus and (qscore_min_layers > 0 or qscore_all_layers > 0)) {
@@ -20183,7 +20834,9 @@ pub const MetalSession = struct {
         const p6_extrema_alloc: u64 = if (self.p6_extrema_i8) |*ext| ext.allocatedBytes() else 0;
         const p6_scratch_alloc: u64 = (if (self.p6_router_scratch) |*p6s| p6s.allocatedBytes() else 0) +
             (if (self.p6_sticky_scores) |*b| b.allocated_bytes else 0) +
-            (if (self.p6_xlayer_sticky) |*b| b.allocated_bytes else 0);
+            (if (self.p6_xlayer_sticky) |*b| b.allocated_bytes else 0) +
+            (if (self.p6_xlayer_tile_base) |*b| b.allocated_bytes else 0) +
+            (if (self.p6_xlayer_sub) |*b| b.allocated_bytes else 0);
         const p6_cache_dir_bytes: u64 = if (self.p6_cache_dir) |*d| d.directoryBytes() else 0;
         const recall_sub_total = recall_kv_alloc + bg_alloc + bg_mm_alloc + p6_extrema_alloc + p6_scratch_alloc + router_scratch_alloc + indexer_k_alloc + ckv_sub_alloc + p5_extrema_bytes + p5_qpool_bytes + p5_cache_dir_bytes + p6_cache_dir_bytes;
 

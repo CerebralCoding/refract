@@ -678,8 +678,9 @@ test "P6-G2-gpu-vs-cpu-e2e-parity" {
     defer sel_blks_buf.deinit();
     var sel_slots_buf = try dev.allocShared(k_max * @sizeOf(u32));
     defer sel_slots_buf.deinit();
-    var router_meta_buf = try dev.allocShared(4 * @sizeOf(u32));
+    var router_meta_buf = try dev.allocShared(8 * @sizeOf(u32));
     defer router_meta_buf.deinit();
+    @memset(try router_meta_buf.asSliceMut(u32), 0);
     var sel_bitset_buf = try dev.allocShared(bitset_words * @sizeOf(u32));
     defer sel_bitset_buf.deinit();
     var sdpa_l0_out_buf = try dev.allocShared(n_heads * head_dim * @sizeOf(f32));
@@ -1445,8 +1446,9 @@ test "P6-G2-sticky-gpu-vs-cpu-and-adaptive-purity" {
     defer sel_b_buf.deinit();
     var sel_s_buf = try dev.allocShared(k_max * @sizeOf(u32));
     defer sel_s_buf.deinit();
-    var meta_buf = try dev.allocShared(4 * @sizeOf(u32));
+    var meta_buf = try dev.allocShared(8 * @sizeOf(u32));
     defer meta_buf.deinit();
+    @memset(try meta_buf.asSliceMut(u32), 0);
     var bs_buf = try dev.allocShared(((elig_blocks + 31) / 32) * @sizeOf(u32));
     defer bs_buf.deinit();
     var sticky_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
@@ -2300,6 +2302,7 @@ test "P6-G2-xlayer-sticky-forward-propagation-and-g4-invariance" {
         defer sel_s_buf.deinit();
         var meta_buf = try dev.allocShared(8 * @sizeOf(u32));
         defer meta_buf.deinit();
+        @memset(try meta_buf.asSliceMut(u32), 0);
         var bs_buf = try dev.allocShared(((elig_blocks + 31) / 32) * @sizeOf(u32));
         defer bs_buf.deinit();
         var u_l0_buf = try dev.allocShared(elig_blocks * @sizeOf(f32));
@@ -2441,4 +2444,418 @@ test "P6-G2-xlayer-sticky-forward-propagation-and-g4-invariance" {
 
     try sess_split.reset();
     for (try sess_split.p6_xlayer_sticky.?.asSliceConst(f32)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+}
+
+test "P6-G2-decoupled-m64-q16-prefill-parity" {
+    const allocator = testing.allocator;
+
+    var dev = try metal.Device.initDefault();
+    defer dev.deinit();
+    var lib = try metal.PhotonKernelLib.init(&dev);
+    defer lib.deinit();
+
+    // Part A: Standalone batched GPU-vs-CPU parity for `causal_sdpa_group_frontier_ckv_i8_indirect_f32`
+    // covering: (1) float4/char4 fast path (q_len=8, TG=128, crossing chunk_size=4 boundary, GPU hier bg
+    // router_meta[4], resident + evicted INVALID_CKV_SLOT), (2) q_len=1 (TG=256), (3) elig_blocks=0 guard
+    // with non-zero router_meta, and (4) scalar fallback (head_dim=10 not divisible by 4).
+    {
+        var rng = reference.DeterministicRng.init(2026_6291);
+        var queue = try metal.CommandQueue.init(&dev);
+        defer queue.deinit();
+
+        const CaseSpec = struct {
+            q_len: usize,
+            n_heads: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            elig_blocks: usize,
+            bg_count: usize,
+            bg_from_meta: bool,
+        };
+        const cases = [_]CaseSpec{
+            .{ .q_len = 8, .n_heads = 12, .n_kv_heads = 2, .head_dim = 64, .elig_blocks = 64, .bg_count = 10, .bg_from_meta = true },
+            .{ .q_len = 1, .n_heads = 12, .n_kv_heads = 2, .head_dim = 64, .elig_blocks = 64, .bg_count = 10, .bg_from_meta = true },
+            .{ .q_len = 4, .n_heads = 12, .n_kv_heads = 2, .head_dim = 64, .elig_blocks = 0, .bg_count = 10, .bg_from_meta = true },
+            .{ .q_len = 4, .n_heads = 4, .n_kv_heads = 2, .head_dim = 10, .elig_blocks = 32, .bg_count = 6, .bg_from_meta = false },
+        };
+
+        for (cases) |cs| {
+            const prefix_len: usize = 2;
+            const chunk_size: usize = 4;
+            const start_tok_pos: usize = 42;
+            const start_chunk_idx: usize = start_tok_pos / chunk_size;
+            const end_chunk_idx: usize = (start_tok_pos + cs.q_len - 1) / chunk_size;
+            const num_chunks: usize = end_chunk_idx - start_chunk_idx + 1;
+            const hist_boundary: usize = 16;
+            const ring_cap: usize = 64;
+            const block_size: usize = 16;
+            const num_slots: usize = 8;
+            const bg_slots: usize = 72;
+            const kv_dim = cs.n_kv_heads * cs.head_dim;
+            const q_dim = cs.n_heads * cs.head_dim;
+            const bg_l0_log_w: f32 = @floatCast(@log(@as(f64, @floatFromInt(block_size))));
+
+            const q_host = try allocator.alloc(f32, cs.q_len * q_dim);
+            defer allocator.free(q_host);
+            for (q_host) |*v| v.* = rng.nextNormal(0.5);
+
+            const k_pref_host = try allocator.alloc(f32, num_chunks * prefix_len * kv_dim);
+            defer allocator.free(k_pref_host);
+            const v_pref_host = try allocator.alloc(f32, num_chunks * prefix_len * kv_dim);
+            defer allocator.free(v_pref_host);
+            for (k_pref_host) |*v| v.* = rng.nextNormal(0.4);
+            for (v_pref_host) |*v| v.* = rng.nextNormal(0.4);
+
+            const ckv_rows = num_slots * block_size;
+            const ckv_k_i8 = try allocator.alloc(i8, ckv_rows * kv_dim);
+            defer allocator.free(ckv_k_i8);
+            const ckv_v_i8 = try allocator.alloc(i8, ckv_rows * kv_dim);
+            defer allocator.free(ckv_v_i8);
+            const ckv_k_sc = try allocator.alloc(f32, ckv_rows * cs.n_kv_heads);
+            defer allocator.free(ckv_k_sc);
+            const ckv_v_sc = try allocator.alloc(f32, ckv_rows * cs.n_kv_heads);
+            defer allocator.free(ckv_v_sc);
+            for (ckv_k_i8) |*v| v.* = @intFromFloat(std.math.clamp(rng.nextNormal(48.0), -127.0, 127.0));
+            for (ckv_v_i8) |*v| v.* = @intFromFloat(std.math.clamp(rng.nextNormal(48.0), -127.0, 127.0));
+            for (ckv_k_sc) |*v| v.* = 0.005 + @abs(rng.nextNormal(0.01));
+            for (ckv_v_sc) |*v| v.* = 0.005 + @abs(rng.nextNormal(0.01));
+
+            const k_ring_host = try allocator.alloc(f32, ring_cap * kv_dim);
+            defer allocator.free(k_ring_host);
+            const v_ring_host = try allocator.alloc(f32, ring_cap * kv_dim);
+            defer allocator.free(v_ring_host);
+            for (k_ring_host) |*v| v.* = rng.nextNormal(0.4);
+            for (v_ring_host) |*v| v.* = rng.nextNormal(0.4);
+
+            const k_bg_host = try allocator.alloc(f32, bg_slots * kv_dim);
+            defer allocator.free(k_bg_host);
+            const v_bg_host = try allocator.alloc(f32, bg_slots * kv_dim);
+            defer allocator.free(v_bg_host);
+            for (k_bg_host) |*v| v.* = rng.nextNormal(0.4);
+            for (v_bg_host) |*v| v.* = rng.nextNormal(0.4);
+
+            const sel_slots = [_]u32{ 0, 3, p6r.INVALID_CKV_SLOT, 6 };
+            const router_meta = [_]u32{ 4, 3, 1, 0, @intCast(cs.bg_count), 0, 0, 0 };
+            const bg_ids_host = try allocator.alloc(u32, cs.bg_count);
+            defer allocator.free(bg_ids_host);
+            const bg_lw_host = try allocator.alloc(f32, cs.bg_count);
+            defer allocator.free(bg_lw_host);
+            for (0..cs.bg_count) |bi| {
+                bg_ids_host[bi] = @intCast((bi * 5 + 2) % bg_slots);
+                bg_lw_host[bi] = bg_l0_log_w + @as(f32, @floatFromInt(bi % 3)) * 0.5;
+            }
+            const dummy_bs = [_]u32{0};
+
+            var q_buf = try allocAndUpload(&dev, f32, q_host);
+            defer q_buf.deinit();
+            var k_pref_buf = try allocAndUpload(&dev, f32, k_pref_host);
+            defer k_pref_buf.deinit();
+            var v_pref_buf = try allocAndUpload(&dev, f32, v_pref_host);
+            defer v_pref_buf.deinit();
+            var ckv_k_buf = try allocAndUpload(&dev, i8, ckv_k_i8);
+            defer ckv_k_buf.deinit();
+            var ckv_v_buf = try allocAndUpload(&dev, i8, ckv_v_i8);
+            defer ckv_v_buf.deinit();
+            var ckv_ks_buf = try allocAndUpload(&dev, f32, ckv_k_sc);
+            defer ckv_ks_buf.deinit();
+            var ckv_vs_buf = try allocAndUpload(&dev, f32, ckv_v_sc);
+            defer ckv_vs_buf.deinit();
+            var sel_s_buf = try allocAndUpload(&dev, u32, &sel_slots);
+            defer sel_s_buf.deinit();
+            var meta_buf = try allocAndUpload(&dev, u32, &router_meta);
+            defer meta_buf.deinit();
+            var k_ring_buf = try allocAndUpload(&dev, f32, k_ring_host);
+            defer k_ring_buf.deinit();
+            var v_ring_buf = try allocAndUpload(&dev, f32, v_ring_host);
+            defer v_ring_buf.deinit();
+            var k_bg_buf = try allocAndUpload(&dev, f32, k_bg_host);
+            defer k_bg_buf.deinit();
+            var v_bg_buf = try allocAndUpload(&dev, f32, v_bg_host);
+            defer v_bg_buf.deinit();
+            var bg_lw_buf = try allocAndUpload(&dev, f32, bg_lw_host);
+            defer bg_lw_buf.deinit();
+            var bg_ids_buf = try allocAndUpload(&dev, u32, bg_ids_host);
+            defer bg_ids_buf.deinit();
+            var bs_buf = try allocAndUpload(&dev, u32, &dummy_bs);
+            defer bs_buf.deinit();
+            var out_buf = try dev.allocShared(cs.q_len * q_dim * @sizeOf(f32));
+            defer out_buf.deinit();
+
+            var cmd = try queue.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            try lib.encodeCausalSdpaGroupFrontierCkvI8Indirect(
+                &enc,
+                metal.BufferSlice.whole(&q_buf),
+                metal.BufferSlice.whole(&k_pref_buf),
+                metal.BufferSlice.whole(&v_pref_buf),
+                metal.BufferSlice.whole(&ckv_k_buf),
+                metal.BufferSlice.whole(&ckv_v_buf),
+                metal.BufferSlice.whole(&ckv_ks_buf),
+                metal.BufferSlice.whole(&ckv_vs_buf),
+                metal.BufferSlice.whole(&sel_s_buf),
+                metal.BufferSlice.whole(&meta_buf),
+                metal.BufferSlice.whole(&k_ring_buf),
+                metal.BufferSlice.whole(&v_ring_buf),
+                metal.BufferSlice.whole(&k_bg_buf),
+                metal.BufferSlice.whole(&v_bg_buf),
+                metal.BufferSlice.whole(&bg_lw_buf),
+                metal.BufferSlice.whole(&bg_ids_buf),
+                metal.BufferSlice.whole(&bs_buf),
+                metal.BufferSlice.whole(&out_buf),
+                cs.q_len,
+                prefix_len,
+                cs.elig_blocks,
+                if (cs.bg_from_meta) 0 else cs.bg_count,
+                false,
+                cs.bg_from_meta,
+                bg_l0_log_w,
+                block_size,
+                chunk_size,
+                start_chunk_idx,
+                start_tok_pos,
+                hist_boundary,
+                ring_cap,
+                cs.n_heads,
+                cs.n_kv_heads,
+                cs.head_dim,
+            );
+            enc.end();
+            _ = try cmd.commitAndWait(null, "p6_g2_batched_indirect_sdpa");
+
+            const gpu_out = try out_buf.asSliceConst(f32);
+            var max_err: f32 = 0.0;
+            for (0..cs.q_len) |qi| {
+                const p_row = start_tok_pos + qi;
+                const pref_chunk = (p_row / chunk_size) - start_chunk_idx;
+                const pref_off = pref_chunk * prefix_len * kv_dim;
+                const cpu_row = try p6r.cpuCausalSdpaSwaCkvI8BgIndirect(
+                    allocator,
+                    q_host[qi * q_dim .. (qi + 1) * q_dim],
+                    k_pref_host[pref_off .. pref_off + prefix_len * kv_dim],
+                    v_pref_host[pref_off .. pref_off + prefix_len * kv_dim],
+                    ckv_k_i8,
+                    ckv_v_i8,
+                    ckv_k_sc,
+                    ckv_v_sc,
+                    &sel_slots,
+                    if (cs.elig_blocks > 0) router_meta[0] else 0,
+                    k_ring_host,
+                    v_ring_host,
+                    k_bg_host,
+                    v_bg_host,
+                    bg_lw_host,
+                    bg_ids_host,
+                    &dummy_bs,
+                    prefix_len,
+                    cs.elig_blocks,
+                    if (cs.elig_blocks > 0) cs.bg_count else 0,
+                    false,
+                    bg_l0_log_w,
+                    block_size,
+                    p_row - hist_boundary,
+                    p_row,
+                    ring_cap,
+                    cs.n_heads,
+                    cs.n_kv_heads,
+                    cs.head_dim,
+                );
+                defer allocator.free(cpu_row);
+                const gpu_row = gpu_out[qi * q_dim .. (qi + 1) * q_dim];
+                for (cpu_row, gpu_row) |c_val, g_val| {
+                    try testing.expect(std.math.isFinite(g_val));
+                    max_err = @max(max_err, @abs(c_val - g_val));
+                }
+            }
+            try testing.expect(max_err < 2.0e-4);
+        }
+    }
+
+    // Part B: End-to-end MetalSession decoupled M_tile=64 x Q_route=16 validation, coupled Q=16 equivalence,
+    // and full P6-G4 chunk/append/stepPrefillChunk/rollback/reset invariance with xlayer_alpha=0.60!
+    var pw = try buildSyntheticHybridPhotonG2(allocator, 2026_6290, 64, 4);
+    defer pw.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &dev, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    const trigger_toks = [_]u32{ 61, 62 };
+    const cfg_base = generation.SessionConfig{
+        .mode = .hier_gen,
+        .max_context_tokens = 384,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = 3,
+        .one_softmax_bg_mode = .hier_adaptive,
+        .sparse_router_mode = .p6_g2b_ckv_i8,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_kv_cache_cap_mib = 16,
+        .phase5_prefill_mode = .causal_group_frontier,
+        .prefill_group_q = 64,
+        .p6_prefill_route_q = 16,
+        .p5_pin_sink_blocks = 1,
+        .p5_cache_policy = .causal_salience_hybrid,
+        .p6_router_subblock_count = 2,
+        .p6_router_shortlist_alpha = 4,
+        .p6_router_submodular_tau = 0.75,
+        .p6_causal_turn_trigger_tokens = &.{},
+        .p6_router_sticky_gamma = 0.85,
+        .p6_router_sticky_beta = 0.35,
+        .p6_router_xlayer_alpha = 0.0,
+    };
+
+    // Fail-closed validation checks for `p6_prefill_route_q`.
+    var bad_nondiv = cfg_base;
+    bad_nondiv.p6_prefill_route_q = 24;
+    try testing.expectError(error.InvalidSessionConfig, metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, bad_nondiv));
+    var bad_gt = cfg_base;
+    bad_gt.p6_prefill_route_q = 128;
+    try testing.expectError(error.InvalidSessionConfig, metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, bad_gt));
+    var bad_swa = cfg_base;
+    bad_swa.prefill_group_q = 128;
+    bad_swa.p6_prefill_route_q = 16;
+    try testing.expectError(error.InvalidSessionConfig, metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, bad_swa));
+    var bad_router = cfg_base;
+    bad_router.sparse_router_mode = .quest_minmax;
+    try testing.expectError(error.InvalidSessionConfig, metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, bad_router));
+
+    var prompt: [208]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 11 + 5) % 60);
+    prompt[106] = 61;
+    prompt[205] = 62;
+
+    // 1. Equivalence: Decoupled (Q=64, route_q=16, xlayer=0) vs Coupled (Q=16, route_q=0, xlayer=0).
+    {
+        var sess_dec = try metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, cfg_base);
+        defer sess_dec.deinit();
+        try testing.expect(sess_dec.p6_xlayer_tile_base == null);
+        try testing.expect(sess_dec.p6_xlayer_sub == null);
+
+        var cfg_coupled = cfg_base;
+        cfg_coupled.prefill_group_q = 16;
+        cfg_coupled.p6_prefill_route_q = 0;
+        var sess_cpl = try metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, cfg_coupled);
+        defer sess_cpl.deinit();
+
+        try sess_dec.prefill(&prompt);
+        try sess_cpl.prefill(&prompt);
+
+        try testing.expect(sess_dec.gpu_stats.compressed_kv_hits > 0);
+        try testing.expect(sess_dec.gpu_stats.one_softmax_bg_chunks_attended > 0);
+        try testing.expect(sess_dec.activeRecallBlocks().len > 0);
+        try testing.expectEqual(@as(u32, 0), sess_dec.activeRecallBlocks()[0]);
+
+        const dec_logits = try sess_dec.nextLogits();
+        const cpl_logits = try sess_cpl.nextLogits();
+        var max_eq_err: f32 = 0.0;
+        for (dec_logits, cpl_logits) |a, b| max_eq_err = @max(max_eq_err, @abs(a - b));
+        try testing.expect(max_eq_err < 3.0e-4);
+
+        var dec_toks: [6]u32 = undefined;
+        var cpl_toks: [6]u32 = undefined;
+        for (0..dec_toks.len) |si| {
+            dec_toks[si] = (try sess_dec.stepToken()).token;
+            cpl_toks[si] = (try sess_cpl.stepToken()).token;
+        }
+        try testing.expectEqualSlices(u32, &cpl_toks, &dec_toks);
+
+        const dec_post = try sess_dec.nextLogits();
+        const cpl_post = try sess_cpl.nextLogits();
+        var max_post_err: f32 = 0.0;
+        for (dec_post, cpl_post) |a, b| max_post_err = @max(max_post_err, @abs(a - b));
+        try testing.expect(max_post_err < 3.0e-4);
+    }
+
+    // 2. Full P6-G4 invariance WITH xlayer_alpha=0.60 + turn triggers (`p6_xlayer_tile_base` & `p6_xlayer_sub` active)
+    //    plus MemoryTelemetryRecorder reconciliation (`unclassified == 0`) & mid-tile snapshot rollback!
+    var cfg_xl = cfg_base;
+    cfg_xl.p6_causal_turn_trigger_tokens = &trigger_toks;
+    cfg_xl.p6_router_xlayer_alpha = 0.60;
+
+    var sess_ref = try metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, cfg_xl);
+    defer sess_ref.deinit();
+    try testing.expect(sess_ref.p6_xlayer_tile_base != null);
+    try testing.expect(sess_ref.p6_xlayer_sub != null);
+
+    var recorder = try mem_tel.MemoryTelemetryRecorder.init(allocator, &dev, 25);
+    defer recorder.deinit();
+    recorder.bindPhotonObjects(&gpu_w, &sess_ref);
+    sess_ref.attachMemoryHook(recorder.asPhaseHook());
+    defer sess_ref.attachMemoryHook(null);
+
+    try sess_ref.prefill(&prompt);
+    for (recorder.phases.items) |pr| {
+        if (pr.breakdown) |bd| try testing.expect(bd.isFullyReconciled());
+    }
+    try testing.expect(mem_tel.capturePhotonBreakdown(&dev, &gpu_w, &sess_ref, &.{}, &.{}).isFullyReconciled());
+    try testing.expect(sess_ref.gpu_stats.compressed_kv_hits > 0);
+    var any_xl_nz = false;
+    for (try sess_ref.p6_xlayer_sticky.?.asSliceConst(f32)) |v| {
+        if (v > 0.0) {
+            any_xl_nz = true;
+            break;
+        }
+    }
+    try testing.expect(any_xl_nz);
+
+    const ref_logits = try allocator.dupe(f32, try sess_ref.nextLogits());
+    defer allocator.free(ref_logits);
+    var ref_toks: [6]u32 = undefined;
+    for (0..ref_toks.len) |si| ref_toks[si] = (try sess_ref.stepToken()).token;
+    try testing.expect(mem_tel.capturePhotonBreakdown(&dev, &gpu_w, &sess_ref, &.{}, &.{}).isFullyReconciled());
+
+    // Streamed appendTokens splitting mid-tile, mid-subgroup, and on/around turn-triggers (40, 106, 107, 108, 111, 153, 205, 208),
+    // plus mid-tile snapshot at pos 153 (inside tile [128, 192) & inside sub-group [144, 160)) -> rollback -> replay!
+    var sess_split = try metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, cfg_xl);
+    defer sess_split.deinit();
+    try sess_split.prefill(prompt[0..40]);
+    try sess_split.appendTokens(prompt[40..106]);
+    try sess_split.appendTokens(prompt[106..107]);
+    try sess_split.appendTokens(prompt[107..108]);
+    try sess_split.appendTokens(prompt[108..111]);
+    try sess_split.appendTokens(prompt[111..153]);
+
+    var mid_snap = try sess_split.captureCausalSnapshot(allocator);
+    defer mid_snap.deinit();
+
+    try sess_split.appendTokens(prompt[153..205]);
+    try sess_split.appendTokens(prompt[205..208]);
+
+    const split_logits = try sess_split.nextLogits();
+    var max_split_err: f32 = 0.0;
+    for (ref_logits, split_logits) |a, b| max_split_err = @max(max_split_err, @abs(a - b));
+    try testing.expect(max_split_err < 3.0e-4);
+
+    var split_toks: [6]u32 = undefined;
+    for (0..split_toks.len) |si| split_toks[si] = (try sess_split.stepToken()).token;
+    try testing.expectEqualSlices(u32, &ref_toks, &split_toks);
+
+    // Roll back to mid-tile snapshot at pos 153 (`p6_xlayer_tile_base` + incomplete sub-group route [144, 160)),
+    // re-append [153..208], and verify exact parity!
+    try sess_split.restoreCausalSnapshot(&mid_snap);
+    try sess_split.appendTokens(prompt[153..208]);
+    const rb_logits = try sess_split.nextLogits();
+    var max_rb_err: f32 = 0.0;
+    for (ref_logits, rb_logits) |a, b| max_rb_err = @max(max_rb_err, @abs(a - b));
+    try testing.expect(max_rb_err < 3.0e-4);
+    var rb_toks: [6]u32 = undefined;
+    for (0..rb_toks.len) |si| rb_toks[si] = (try sess_split.stepToken()).token;
+    try testing.expectEqualSlices(u32, &ref_toks, &rb_toks);
+
+    // Non-aligned `stepPrefillChunk(23)` invariance!
+    var sess_chunked = try metal.MetalSession.init(allocator, &dev, &lib, &gpu_w, cfg_xl);
+    defer sess_chunked.deinit();
+    try sess_chunked.beginChunkedPrefill(&prompt, null, 0, null);
+    while (!(try sess_chunked.stepPrefillChunk(23))) {}
+    const ch_logits = try sess_chunked.nextLogits();
+    var max_ch_err: f32 = 0.0;
+    for (ref_logits, ch_logits) |a, b| max_ch_err = @max(max_ch_err, @abs(a - b));
+    try testing.expect(max_ch_err < 3.0e-4);
+    var ch_toks: [6]u32 = undefined;
+    for (0..ch_toks.len) |si| ch_toks[si] = (try sess_chunked.stepToken()).token;
+    try testing.expectEqualSlices(u32, &ref_toks, &ch_toks);
+
+    // Verify `reset()` zeroes all three xlayer buffers!
+    try sess_split.reset();
+    for (try sess_split.p6_xlayer_sticky.?.asSliceConst(f32)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    for (try sess_split.p6_xlayer_tile_base.?.asSliceConst(f32)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    for (try sess_split.p6_xlayer_sub.?.asSliceConst(f32)) |v| try testing.expectEqual(@as(f32, 0.0), v);
 }

@@ -306,6 +306,7 @@ const CliOptions = struct {
     p6_router_sticky_gamma: f32 = 0.85,
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
+    p6_prefill_route_q: u32 = 0,
     min_free_disk_gib: u64 = conversion.phase6_corpus.DEFAULT_MIN_FREE_DISK_GIB,
     keep_acq_cache: bool = false,
 };
@@ -1324,6 +1325,10 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_router_xlayer_alpha = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.p6_router_xlayer_alpha) or opts.p6_router_xlayer_alpha < 0.0 or opts.p6_router_xlayer_alpha > 1.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-prefill-route-q")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_prefill_route_q = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--min-free-disk-gib")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1338,6 +1343,9 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
     if (opts.eval_seq_len < 16 or opts.eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.long_eval_seq_len < 16 or opts.long_eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.batch_size == 0) return error.InvalidArguments;
+    if (opts.p6_prefill_route_q != 0 and (opts.p5_group_q == 0 or opts.p5_group_q % opts.p6_prefill_route_q != 0)) {
+        return error.InvalidArguments;
+    }
     if (opts.needle_mix_ratio + opts.chat_mix_ratio >= 1.0) return error.InvalidArguments;
     if (opts.steps_override) |n| {
         if (opts.freeze_backbone) {
@@ -2197,6 +2205,7 @@ pub fn main(init: std.process.Init) !void {
                     .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+                    .p6_prefill_route_q = opts.p6_prefill_route_q,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2269,6 +2278,7 @@ pub fn main(init: std.process.Init) !void {
                     .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+                    .p6_prefill_route_q = opts.p6_prefill_route_q,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2513,6 +2523,7 @@ pub fn main(init: std.process.Init) !void {
             .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
             .p6_router_sticky_beta = opts.p6_router_sticky_beta,
             .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+            .p6_prefill_route_q = opts.p6_prefill_route_q,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
             .profile_prefill = opts.p5_profile_prefill,
@@ -5402,6 +5413,7 @@ fn runPhase6G1OracleCli(
                     .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+                    .p6_prefill_route_q = opts.p6_prefill_route_q,
                     .capture_exact_kv = true,
                 },
                 win_slices,
@@ -5456,6 +5468,7 @@ fn runPhase6G1OracleCli(
                 .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                 .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                 .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+                .p6_prefill_route_q = opts.p6_prefill_route_q,
                 .capture_exact_kv = true,
             },
             win_slices,
@@ -5831,6 +5844,7 @@ fn verifyHoldoutOperatingPointBinding(
     if (gamma_milli != op.p6_router_sticky_gamma_milli) return error.LockBindingMismatch;
     if (beta_milli != op.p6_router_sticky_beta_milli) return error.LockBindingMismatch;
     if (xlayer_milli != op.p6_router_xlayer_alpha_milli) return error.LockBindingMismatch;
+    if (sess.config.p6_prefill_route_q != op.p6_prefill_route_q) return error.LockBindingMismatch;
 }
 
 fn printPhase6NeedleSummary(
@@ -6152,6 +6166,7 @@ fn runPhase6NeedlesCli(
                 .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
                 .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                 .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+                .p6_prefill_route_q = opts.p6_prefill_route_q,
                 .capture_exact_kv = !is_holdout and !(is_g2b or is_g2b_bexact or ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .f0),
             }).buildSessionConfig();
 
@@ -6231,6 +6246,7 @@ fn runPhase6NeedlesCli(
                     .sticky_gamma = sess.config.p6_router_sticky_gamma,
                     .sticky_beta = sess.config.p6_router_sticky_beta,
                     .xlayer_alpha = sess.config.p6_router_xlayer_alpha,
+                    .prefill_route_q = sess.config.p6_prefill_route_q,
                     .budget_infeasible = budget_infeasible_cnt,
                     .mean_prefill_ms = cand_pref_ms * cand_inv,
                     .mean_decode_ms = cand_dec_ms * cand_inv,
@@ -6462,6 +6478,7 @@ fn runPhase6CapabilityCli(
             .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
             .p6_router_sticky_beta = opts.p6_router_sticky_beta,
             .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+            .p6_prefill_route_q = opts.p6_prefill_route_q,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .ignore_eos = true,
         });

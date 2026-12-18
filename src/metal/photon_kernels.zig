@@ -476,6 +476,29 @@ pub const CausalSdpaSwaCkvI8BgIndirectParams = extern struct {
     _pad2: u32 = 0,
 };
 
+pub const CausalSdpaGroupFrontierCkvI8IndirectParams = extern struct {
+    q_len: u32,
+    prefix_len: u32,
+    elig_blocks: u32,
+    bg_count: u32,
+    bg_use_l0_bitset: u32,
+    bg_count_from_meta: u32,
+    block_size: u32,
+    chunk_size: u32,
+    start_chunk_idx: u32,
+    start_tok_pos: u32,
+    hist_boundary: u32,
+    ring_cap: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    bg_l0_log_w: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
 pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 
@@ -516,6 +539,7 @@ comptime {
     std.debug.assert(@sizeOf(P6Stage2ScoreCkvI8Params) == 32);
     std.debug.assert(@sizeOf(P6SubmodularTopKParams) == 96);
     std.debug.assert(@sizeOf(CausalSdpaSwaCkvI8BgIndirectParams) == 64);
+    std.debug.assert(@sizeOf(CausalSdpaGroupFrontierCkvI8IndirectParams) == 80);
 }
 
 // ---------------------------------------------------------------------------
@@ -675,6 +699,7 @@ pub const PhotonKernelLib = struct {
     p6_stage2_score_shortlist_ckv_i8_f32: Pipeline,
     p6_select_submodular_topk_f32: Pipeline,
     causal_sdpa_swa_ckv_i8_bg_indirect_f32: Pipeline,
+    causal_sdpa_group_frontier_ckv_i8_indirect_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -871,6 +896,9 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_swa_ckv_i8_bg_indirect_f32 = try library.createPipeline("causal_sdpa_swa_ckv_i8_bg_indirect_f32");
         errdefer causal_sdpa_swa_ckv_i8_bg_indirect_f32.deinit();
 
+        var causal_sdpa_group_frontier_ckv_i8_indirect_f32 = try library.createPipeline("causal_sdpa_group_frontier_ckv_i8_indirect_f32");
+        errdefer causal_sdpa_group_frontier_ckv_i8_indirect_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -937,10 +965,12 @@ pub const PhotonKernelLib = struct {
             .p6_stage2_score_shortlist_ckv_i8_f32 = p6_stage2_score_shortlist_ckv_i8_f32,
             .p6_select_submodular_topk_f32 = p6_select_submodular_topk_f32,
             .causal_sdpa_swa_ckv_i8_bg_indirect_f32 = causal_sdpa_swa_ckv_i8_bg_indirect_f32,
+            .causal_sdpa_group_frontier_ckv_i8_indirect_f32 = causal_sdpa_group_frontier_ckv_i8_indirect_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.causal_sdpa_group_frontier_ckv_i8_indirect_f32.deinit();
         self.causal_sdpa_swa_ckv_i8_bg_indirect_f32.deinit();
         self.p6_select_submodular_topk_f32.deinit();
         self.p6_stage2_score_shortlist_ckv_i8_f32.deinit();
@@ -4825,6 +4855,11 @@ pub const PhotonKernelLib = struct {
         if (n_heads == 0 or n_heads > 64 or max_shortlist_stride > 256 or k_min > k_max) {
             return error.InvalidThreadgroupSize;
         }
+        if (out_router_meta.offset > out_router_meta.buffer.logical_bytes or
+            out_router_meta.buffer.logical_bytes - out_router_meta.offset < 8 * @sizeOf(u32))
+        {
+            return error.InvalidBufferBinding;
+        }
         if (self.p6_select_submodular_topk_f32.max_total_threads_per_threadgroup < 256) {
             return error.InvalidThreadgroupSize;
         }
@@ -5031,6 +5066,103 @@ pub const PhotonKernelLib = struct {
                 out.binding(16),
             },
             &.{BytesBinding.fromValue(CausalSdpaSwaCkvI8BgIndirectParams, &params, 17)},
+        );
+    }
+
+    /// Phase VI (P6-G2 Wave 10): Zero-sync batched group-frontier prefill SDPA directly over
+    /// INT8 `compressed_kv_i8` via `selected_slots` + local exact ring `[hist_boundary..p]`
+    /// + chunked prefix + GPU-emitted disjoint hierarchical/L0 background (`router_meta[4]`).
+    pub fn encodeCausalSdpaGroupFrontierCkvI8Indirect(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_ckv_i8: BufferSlice,
+        v_ckv_i8: BufferSlice,
+        k_ckv_scales: BufferSlice,
+        v_ckv_scales: BufferSlice,
+        selected_slots: BufferSlice,
+        router_meta: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_bg: BufferSlice,
+        v_bg: BufferSlice,
+        bg_log_w: BufferSlice,
+        bg_node_ids: BufferSlice,
+        selected_bitset: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        elig_blocks: usize,
+        bg_count: usize,
+        bg_use_l0_bitset: bool,
+        bg_count_from_meta: bool,
+        bg_l0_log_w: f32,
+        block_size: usize,
+        chunk_size: usize,
+        start_chunk_idx: usize,
+        start_tok_pos: usize,
+        hist_boundary: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or
+            (n_heads % n_kv_heads) != 0 or block_size == 0)
+        {
+            return error.InvalidThreadgroupSize;
+        }
+        if (prefix_len > 0 and chunk_size == 0) return error.InvalidThreadgroupSize;
+        const tg_x: u64 = if (q_len == 1) 256 else 128;
+        if (self.causal_sdpa_group_frontier_ckv_i8_indirect_f32.max_total_threads_per_threadgroup < tg_x) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = CausalSdpaGroupFrontierCkvI8IndirectParams{
+            .q_len = try checkedU32(q_len),
+            .prefix_len = try checkedU32(prefix_len),
+            .elig_blocks = try checkedU32(elig_blocks),
+            .bg_count = try checkedU32(bg_count),
+            .bg_use_l0_bitset = if (bg_use_l0_bitset) 1 else 0,
+            .bg_count_from_meta = if (bg_count_from_meta) 1 else 0,
+            .block_size = try checkedU32(block_size),
+            .chunk_size = try checkedU32(@max(chunk_size, 1)),
+            .start_chunk_idx = try checkedU32(start_chunk_idx),
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .hist_boundary = try checkedU32(hist_boundary),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .bg_l0_log_w = bg_l0_log_w,
+        };
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_group_frontier_ckv_i8_indirect_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                q.binding(0),
+                k_pref.binding(1),
+                v_pref.binding(2),
+                k_ckv_i8.binding(3),
+                v_ckv_i8.binding(4),
+                k_ckv_scales.binding(5),
+                v_ckv_scales.binding(6),
+                selected_slots.binding(7),
+                router_meta.binding(8),
+                k_ring.binding(9),
+                v_ring.binding(10),
+                k_bg.binding(11),
+                v_bg.binding(12),
+                bg_log_w.binding(13),
+                bg_node_ids.binding(14),
+                selected_bitset.binding(15),
+                out.binding(16),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaGroupFrontierCkvI8IndirectParams, &params, 17)},
         );
     }
 };

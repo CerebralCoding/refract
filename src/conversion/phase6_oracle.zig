@@ -1048,6 +1048,7 @@ pub const G1CellConfig = struct {
     p6_router_sticky_gamma: f32 = 0.85,
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
+    p6_prefill_route_q: u32 = 0,
     /// For `FF`/`BF`, required historical block IDs `R_i`.
     required_blocks: []const u32 = &.{},
     /// For open-loop fixed-trace cells (`FI_*`, `BI_*`, `FC_open_loop`, `FBG_*`), per-step fixed trace.
@@ -1100,6 +1101,7 @@ pub const G1CellConfig = struct {
             .p6_router_sticky_gamma = self.p6_router_sticky_gamma,
             .p6_router_sticky_beta = self.p6_router_sticky_beta,
             .p6_router_xlayer_alpha = self.p6_router_xlayer_alpha,
+            .p6_prefill_route_q = self.p6_prefill_route_q,
             .capture_exact_kv_diagnostic = self.capture_exact_kv,
             .phase5_oracle_mode = .none,
             .phase6_oracle_intervention = .none,

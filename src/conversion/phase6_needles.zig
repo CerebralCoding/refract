@@ -1392,6 +1392,7 @@ pub const NeedleLedgerRecordMeta = struct {
     sticky_gamma: f32 = 0.85,
     sticky_beta: f32 = 0.0,
     xlayer_alpha: f32 = 0.0,
+    prefill_route_q: u32 = 0,
     budget_infeasible: usize,
     mean_prefill_ms: f64,
     mean_decode_ms: f64,
@@ -1413,7 +1414,7 @@ pub fn formatNeedleLedgerLineJson(
 
     try buf.print(
         allocator,
-        "{{\"record_type\":\"phase6_hard_needles\",\"generator_version\":\"{s}\",\"partition\":\"{s}\",\"suite_sha256\":\"{s}\",\"prompt_len\":{d},\"num_trials\":{d},\"cell\":\"{s}\",\"is_native\":{},\"router_mode\":\"{s}\",\"cache_policy\":\"{s}\",\"kv_precision\":\"{s}\",\"swa_window\":{d},\"recall_k\":{d},\"group_q\":{d},\"subblock_count\":{d},\"shortlist_alpha\":{d},\"turn_trigger_enabled\":{},\"sticky_gamma\":{d:.4},\"sticky_beta\":{d:.4},\"xlayer_alpha\":{d:.4}",
+        "{{\"record_type\":\"phase6_hard_needles\",\"generator_version\":\"{s}\",\"partition\":\"{s}\",\"suite_sha256\":\"{s}\",\"prompt_len\":{d},\"num_trials\":{d},\"cell\":\"{s}\",\"is_native\":{},\"router_mode\":\"{s}\",\"cache_policy\":\"{s}\",\"kv_precision\":\"{s}\",\"swa_window\":{d},\"recall_k\":{d},\"group_q\":{d},\"prefill_route_q\":{d},\"subblock_count\":{d},\"shortlist_alpha\":{d},\"turn_trigger_enabled\":{},\"sticky_gamma\":{d:.4},\"sticky_beta\":{d:.4},\"xlayer_alpha\":{d:.4}",
         .{
             PHASE6_NEEDLE_GENERATOR_VERSION,
             meta.partition,
@@ -1428,6 +1429,7 @@ pub fn formatNeedleLedgerLineJson(
             meta.swa_window,
             meta.recall_k,
             meta.group_q,
+            meta.prefill_route_q,
             meta.subblock_count,
             meta.shortlist_alpha,
             meta.turn_trigger_enabled,
