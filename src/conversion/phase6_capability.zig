@@ -601,6 +601,8 @@ pub const InstructionConstraintSpec = struct {
     exact_word_count: usize = 0,
     /// Lowercase ASCII letter forbidden anywhere (case-insensitive) in the answer block (`0` = none).
     forbidden_letter: u8 = 0,
+    /// Whole word forbidden anywhere (case-insensitive after punctuation strip; empty = none).
+    forbidden_word: []const u8 = "",
     /// Required opening word (case-insensitive after punctuation strip; empty = unchecked).
     required_start_token: []const u8 = "",
     /// Required final word (case-insensitive after punctuation strip; empty = unchecked).
@@ -746,6 +748,15 @@ pub fn verifyInstructionFollowingResponse(
         while (tok_it.next()) |raw_tok| {
             const w = trimWordPunct(raw_tok);
             if (w.len == 0) continue;
+            if (spec.forbidden_word.len > 0 and std.ascii.eqlIgnoreCase(w, spec.forbidden_word)) {
+                return .{
+                    .passed = false,
+                    .status = .wrong_value,
+                    .extracted_payload = block,
+                    .thinking_chars = split.thinking_body.len,
+                    .answer_chars = split.final_body.len,
+                };
+            }
             if (word_count == 0) first_word = w;
             last_word = w;
             word_count += 1;
@@ -897,18 +908,22 @@ fn buildLongGroundedQaPrompt(
     var exp_rat: ?RationalVal = null;
 
     switch (sub_idx % 4) {
-        0 => { // 3-fact policy net quota with near-duplicate entities & unratified draft
-            const base_cap: i64 = @intCast(220 + (st % 260));
-            const bonus_cap: i64 = @intCast(45 + ((st >> 8) % 95));
-            const deduct_cap: i64 = @intCast(18 + ((st >> 16) % 55));
-            const ans = base_cap + bonus_cap - deduct_cap;
-            fact1 = try std.fmt.allocPrint(allocator, "\n[SECTION 2 - RATIFIED POLICY {s}] Baseline daily throughput quota is {d} GB/day.\n", .{ tag, base_cap });
-            decoy1 = try std.fmt.allocPrint(allocator, "\n[SECTION 3 - RATIFIED POLICY {s}] Baseline daily throughput quota is {d} GB/day (separate division).\n[SECTION 4 - DRAFT MEMO {s} - NOT RATIFIED] Proposed quota {d} GB/day was rejected by review board.\n", .{ decoy_tag1, base_cap + 111, tag, base_cap + 250 });
-            fact2 = try std.fmt.allocPrint(allocator, "\n[SECTION 6 - RATIFIED AMENDMENT {s}] Seasonal expansion adds +{d} GB/day to Policy {s} baseline quota.\n", .{ tag, bonus_cap, tag });
-            decoy2 = try std.fmt.allocPrint(allocator, "\n[SECTION 8 - RATIFIED AMENDMENT {s}] Seasonal expansion adds +{d} GB/day to Policy {s}.\n", .{ decoy_tag2, bonus_cap + 60, decoy_tag2 });
-            fact3 = try std.fmt.allocPrint(allocator, "\n[SECTION 11 - COMPLIANCE DIRECTIVE {s}] Mandatory conservation deducts {d} GB/day from Policy {s}.\n", .{ tag, deduct_cap, tag });
-            decoy3 = try std.fmt.allocPrint(allocator, "\n[SECTION 14 - COMPLIANCE DIRECTIVE {s}] Mandatory conservation deducts {d} GB/day from Policy {s} (does not apply to other IDs).\n", .{ decoy_tag3, deduct_cap + 33, decoy_tag3 });
-            question = try std.fmt.allocPrint(allocator, "\nBased ONLY on ratified entries for exact Policy {s} (ignoring drafts and other IDs), compute its net effective daily throughput quota in GB/day (baseline + seasonal expansion - compliance deduction). End with exactly one line: ANSWER: <integer>\n", .{tag});
+        0 => { // 3-fact policy net quota with percentage expansion, node-scaled deduction & decoys
+            const base_cap: i64 = @intCast((12 + (st % 16)) * 20); // exact multiple of 20 (240..540)
+            const pct_choices = [_]i64{ 15, 20, 25, 30 };
+            const pct: i64 = pct_choices[@intCast((st >> 6) % pct_choices.len)];
+            const pct_bonus = @divExact(base_cap * pct, 100);
+            const init_nodes: i64 = @intCast(5 + ((st >> 10) % 9));
+            const add_nodes: i64 = @intCast(3 + ((st >> 14) % 7));
+            const ded_per_node: i64 = @intCast(4 + ((st >> 18) % 6)); // strictly keeps net quota positive (>= 78 GB/day)
+            const ans = base_cap + pct_bonus - (init_nodes + add_nodes) * ded_per_node;
+            fact1 = try std.fmt.allocPrint(allocator, "\n[SECTION 2 - RATIFIED POLICY {s}] Baseline daily quota is {d} GB/day across {d} initial active nodes.\n", .{ tag, base_cap, init_nodes });
+            decoy1 = try std.fmt.allocPrint(allocator, "\n[SECTION 3 - RATIFIED POLICY {s}] Baseline daily quota is {d} GB/day across {d} initial active nodes (separate division).\n[SECTION 4 - DRAFT MEMO {s} - NOT RATIFIED] Proposed baseline {d} GB/day was rejected by review board.\n", .{ decoy_tag1, base_cap + 100, init_nodes + 4, tag, base_cap + 240 });
+            fact2 = try std.fmt.allocPrint(allocator, "\n[SECTION 6 - RATIFIED AMENDMENT {s}] Seasonal expansion increases Policy {s} baseline quota by {d}% and adds {d} additional active nodes.\n", .{ tag, tag, pct, add_nodes });
+            decoy2 = try std.fmt.allocPrint(allocator, "\n[SECTION 8 - RATIFIED AMENDMENT {s}] Seasonal expansion increases Policy {s} baseline quota by {d}% and adds {d} active nodes.\n", .{ decoy_tag2, decoy_tag2, pct + 10, add_nodes + 3 });
+            fact3 = try std.fmt.allocPrint(allocator, "\n[SECTION 11 - COMPLIANCE DIRECTIVE {s}] Mandatory conservation deducts {d} GB/day per total active node (initial + additional) from Policy {s}.\n", .{ tag, ded_per_node, tag });
+            decoy3 = try std.fmt.allocPrint(allocator, "\n[SECTION 14 - COMPLIANCE DIRECTIVE {s}] Mandatory conservation deducts {d} GB/day per active node from Policy {s} (other IDs unaffected).\n", .{ decoy_tag3, ded_per_node + 4, decoy_tag3 });
+            question = try std.fmt.allocPrint(allocator, "\nBased ONLY on ratified entries for exact Policy {s} (ignoring drafts and other IDs), compute its net daily quota in GB/day: baseline + seasonal percentage increase - (total active nodes * per-node deduction). End with exactly one line: ANSWER: <integer>\n", .{tag});
             expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
             exp_rat = RationalVal.init(ans, 1);
         },
@@ -922,38 +937,42 @@ fn buildLongGroundedQaPrompt(
             question = try std.fmt.allocPrint(allocator, "\nFollowing ONLY active (non-revoked, non-standby) chain links for exact Unit {s} -> Relay Sector -> Vault Cluster, what is the active production sign-off key? End with exactly one line: ANSWER: <key>\n", .{tag});
             expected = try allocator.dupe(u8, ans_code);
         },
-        2 => { // 3-section distributed critical alert synthesis with reclassification & decoys
-            const n1: i64 = @intCast(19 + (st % 21));
-            const w1: i64 = @intCast(14 + ((st >> 6) % 18));
-            const n3: i64 = @intCast(13 + ((st >> 12) % 19));
-            const fp1: i64 = @intCast(4 + ((st >> 18) % 8));
-            const esc: i64 = @intCast(3 + ((st >> 24) % 7));
-            const fp2: i64 = @intCast(2 + ((st >> 30) % 6));
-            const ans = n1 + n3 - fp1 + esc - fp2;
-            fact1 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH A - REGION {s}] Logged {d} critical alerts and {d} warning alerts.\n", .{ tag, n1, w1 });
-            decoy1 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH A - REGION {s}] Logged {d} critical alerts and {d} warning alerts.\n", .{ decoy_tag1, n1 + 9, w1 + 5 });
-            fact2 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH B - REGION {s}] Added {d} new critical alerts and dismissed {d} Batch A critical alerts as false positives.\n", .{ tag, n3, fp1 });
-            decoy2 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH B - REGION {s}] Added {d} new critical alerts and dismissed {d} alerts as false positives.\n", .{ decoy_tag2, n3 + 7, fp1 + 2 });
-            fact3 = try std.fmt.allocPrint(allocator, "\n[FINAL RECONCILIATION - REGION {s}] Escalated {d} Batch A warning alerts to critical status and removed {d} Batch B critical alerts as duplicates.\n", .{ tag, esc, fp2 });
-            decoy3 = try std.fmt.allocPrint(allocator, "\n[FINAL RECONCILIATION - REGION {s}] Escalated {d} warning alerts to critical status and removed {d} duplicates.\n", .{ decoy_tag3, esc + 4, fp2 + 1 });
-            question = try std.fmt.allocPrint(allocator, "\nFor exact Region {s} ONLY, how many net confirmed CRITICAL alerts remain after combining Batch A, Batch B, and Final Reconciliation? End with exactly one line: ANSWER: <integer>\n", .{tag});
+        2 => { // 4-value rank-order synthesis across 3 distant sections amid 6 near-duplicate & superseded decoys
+            const v1: i64 = @intCast(140 + (st % 170));
+            const v2: i64 = @intCast(160 + ((st >> 8) % 180));
+            const v3: i64 = @intCast(130 + ((st >> 16) % 190));
+            const v4: i64 = @intCast(150 + ((st >> 24) % 160));
+            var sorted4 = [4]i64{ v1, v2, v3, v4 };
+            std.mem.sort(i64, &sorted4, {}, std.sort.asc(i64));
+            const ans = sorted4[2] - sorted4[0]; // 2nd-largest minus smallest
+            fact1 = try std.fmt.allocPrint(allocator, "\n[TELEMETRY LOG A - REGION {s} RATIFIED] Sensor Alpha recorded ratified load {d} MW.\n", .{ tag, v1 });
+            decoy1 = try std.fmt.allocPrint(allocator, "\n[TELEMETRY LOG A - REGION {s} RATIFIED] Sensor Alpha recorded ratified load {d} MW.\n[TELEMETRY LOG A - REGION {s} SUPERSEDED] Uncalibrated sensor reading {d} MW was voided.\n", .{ decoy_tag1, v1 + 95, tag, v1 + 210 });
+            fact2 = try std.fmt.allocPrint(allocator, "\n[TELEMETRY LOG B - REGION {s} RATIFIED] Sensor Beta recorded ratified load {d} MW.\n", .{ tag, v2 });
+            decoy2 = try std.fmt.allocPrint(allocator, "\n[TELEMETRY LOG B - REGION {s} RATIFIED] Sensor Beta recorded ratified load {d} MW.\n[TELEMETRY LOG B - REGION {s} DRAFT] Provisional reading {d} MW was discarded.\n", .{ decoy_tag2, v2 + 83, tag, v2 - 75 });
+            fact3 = try std.fmt.allocPrint(allocator, "\n[TELEMETRY LOG C - REGION {s} RATIFIED] Sensor Gamma recorded ratified load {d} MW and Sensor Delta recorded ratified load {d} MW.\n", .{ tag, v3, v4 });
+            decoy3 = try std.fmt.allocPrint(allocator, "\n[TELEMETRY LOG C - REGION {s} RATIFIED] Sensor Gamma recorded {d} MW and Sensor Delta recorded {d} MW (different region).\n", .{ decoy_tag3, v3 + 64, v4 + 51 });
+            question = try std.fmt.allocPrint(allocator, "\nFor exact Region {s} ONLY, collect its 4 ratified sensor loads (Alpha, Beta, Gamma, Delta — ignoring superseded/draft entries and other regions). Compute (second-largest load minus smallest load) in MW. End with exactly one line: ANSWER: <integer>\n", .{tag});
             expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
             exp_rat = RationalVal.init(ans, 1);
         },
-        else => { // 3-section weighted node expenditure minus valid rebate with expired & near-duplicate decoys
+        else => { // 3-section weighted node expenditure minus valid rebate + 10% surcharge amid decoys
             const units1: i64 = @intCast(11 + (st % 15));
             const r1: i64 = @intCast(19 + ((st >> 6) % 14));
             const units2: i64 = @intCast(7 + ((st >> 12) % 13));
             const r2: i64 = @intCast(27 + ((st >> 18) % 15));
-            const reb: i64 = @intCast(35 + ((st >> 24) % 55));
-            const ans = units1 * r1 + units2 * r2 - reb;
+            const raw_sub = units1 * r1 + units2 * r2;
+            const reb_base: i64 = @intCast(40 + ((st >> 24) % 50));
+            const rem10: i64 = @mod(raw_sub - reb_base, 10);
+            const reb = reb_base + rem10; // guarantees (raw_sub - reb) is exact multiple of 10!
+            const net_pre_tax = raw_sub - reb;
+            const ans = @divExact(net_pre_tax * 11, 10); // +10% exact surcharge
             fact1 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 1 - PROJECT {s}] Provisioned {d} primary nodes billed at {d} credits/node.\n", .{ tag, units1, r1 });
-            decoy1 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 1 - PROJECT {s}] Provisioned {d} primary nodes billed at {d} credits/node.\n", .{ decoy_tag1, units1 + 4, r1 + 3 });
+            decoy1 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 1 - PROJECT {s}] Provisioned {d} primary nodes billed at {d} credits/node.\n[DRAFT ESTIMATE - PROJECT {s}] Unapproved bid listed 99 primary nodes at 15 credits/node.\n", .{ decoy_tag1, units1 + 4, r1 + 3, tag });
             fact2 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 2 - PROJECT {s}] Provisioned {d} auxiliary nodes billed at {d} credits/node.\n", .{ tag, units2, r2 });
             decoy2 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 2 - PROJECT {s}] Provisioned {d} auxiliary nodes billed at {d} credits/node.\n[EXPIRED VOUCHER - PROJECT {s}] Prior 120-credit voucher expired before billing cycle.\n", .{ decoy_tag2, units2 + 3, r2 + 2, tag });
-            fact3 = try std.fmt.allocPrint(allocator, "\n[BILLING SETTLEMENT - PROJECT {s}] Valid active rebate deducts {d} credits from combined primary + auxiliary node cost.\n", .{ tag, reb });
-            decoy3 = try std.fmt.allocPrint(allocator, "\n[BILLING SETTLEMENT - PROJECT {s}] Valid active rebate deducts {d} credits from node cost.\n", .{ decoy_tag3, reb + 25 });
-            question = try std.fmt.allocPrint(allocator, "\nFor exact Project {s} ONLY, compute the net billing total in credits (primary cost + auxiliary cost - valid active rebate, ignoring expired vouchers and other projects). End with exactly one line: ANSWER: <integer>\n", .{tag});
+            fact3 = try std.fmt.allocPrint(allocator, "\n[BILLING SETTLEMENT - PROJECT {s}] Valid active rebate deducts {d} credits from combined node cost, after which a 10% infrastructure surcharge applies to the post-rebate subtotal.\n", .{ tag, reb });
+            decoy3 = try std.fmt.allocPrint(allocator, "\n[BILLING SETTLEMENT - PROJECT {s}] Valid active rebate deducts {d} credits with a 20% surcharge.\n", .{ decoy_tag3, reb + 20 });
+            question = try std.fmt.allocPrint(allocator, "\nFor exact Project {s} ONLY, compute the final billing total in credits: ((primary cost + auxiliary cost - valid active rebate) * 1.10), ignoring drafts, expired vouchers, and other projects. End with exactly one line: ANSWER: <integer>\n", .{tag});
             expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
             exp_rat = RationalVal.init(ans, 1);
         },
@@ -1374,51 +1393,12 @@ pub fn generatePhase6CapabilitySuite(
         t_init += 1;
     }
 
-    // 3. Instruction Following (6 multi-constraint verifiable subfamilies: 5–6 simultaneous constraints)
-    const IfWordPool = struct {
-        bad_ch: u8,
-        starts: [6][]const u8,
-        ends: [6][]const u8,
-        keywords: [6][]const u8,
-    };
-    const if_pools = [_]IfWordPool{
-        .{
-            .bad_ch = 'e',
-            .starts = .{ "Bright", "Calm", "Cold", "Swift", "Bold", "Warm" },
-            .ends = .{ "gold", "dusk", "rock", "wind", "dawn", "frost" },
-            .keywords = .{ "PRISM", "QUARTZ", "ORBIT", "SIGNAL", "MATRIX", "CARBON" },
-        },
-        .{
-            .bad_ch = 'a',
-            .starts = .{ "Swift", "Cold", "Bright", "Bold", "Firm", "Crisp" },
-            .ends = .{ "gold", "dusk", "rock", "wind", "frost", "mist" },
-            .keywords = .{ "PRISM", "ORBIT", "CIPHER", "SUMMIT", "VECTOR", "PULSE" },
-        },
-        .{
-            .bad_ch = 'i',
-            .starts = .{ "Calm", "Cold", "Bold", "Warm", "Strong", "Clear" },
-            .ends = .{ "gold", "dusk", "rock", "dawn", "frost", "stone" },
-            .keywords = .{ "QUARTZ", "VECTOR", "CARBON", "COBALT", "BEACON", "SOLAR" },
-        },
-        .{
-            .bad_ch = 'o',
-            .starts = .{ "Bright", "Calm", "Swift", "Warm", "Crisp", "Clear" },
-            .ends = .{ "dusk", "wind", "dawn", "mist", "peak", "sand" },
-            .keywords = .{ "PRISM", "QUARTZ", "SIGNAL", "MATRIX", "SUMMIT", "PULSE" },
-        },
-        .{
-            .bad_ch = 's',
-            .starts = .{ "Bright", "Calm", "Cold", "Bold", "Warm", "Clear" },
-            .ends = .{ "gold", "rock", "wind", "dawn", "peak", "moon" },
-            .keywords = .{ "ORBIT", "MATRIX", "CARBON", "COBALT", "BEACON", "VECTOR" },
-        },
-        .{
-            .bad_ch = 'r',
-            .starts = .{ "Calm", "Cold", "Bold", "Mild", "Deep", "Keen" },
-            .ends = .{ "gold", "dusk", "wind", "dawn", "mist", "peak" },
-            .keywords = .{ "SIGNAL", "SUMMIT", "PULSE", "COBALT", "BEACON", "ZENITH" },
-        },
-    };
+    // 3. Instruction Following (6 non-lipogram multi-constraint verifiable subfamilies: 5–6 simultaneous
+    //    structural constraints with forbidden whole word — zero character-by-character <think> loops!)
+    const if_starts = [_][]const u8{ "Bright", "Calm", "Cold", "Swift", "Bold", "Warm" };
+    const if_ends = [_][]const u8{ "gold", "dusk", "rock", "wind", "dawn", "frost" };
+    const if_keywords = [_][]const u8{ "PRISM", "QUARTZ", "ORBIT", "SIGNAL", "MATRIX", "CARBON", "COBALT", "BEACON", "SUMMIT", "VECTOR" };
+    const if_banned_words = [_][]const u8{ "the", "and", "with", "from", "that", "into" };
     const if_topics = [_][]const u8{
         "a coastal lighthouse at dusk",
         "a mountain observatory in winter",
@@ -1431,95 +1411,100 @@ pub fn generatePhase6CapabilitySuite(
     for (0..cfg.tasks_per_category) |i| {
         const sub = i % 6;
         const st = splitMix64(cfg.seed ^ (@as(u64, @intFromEnum(cfg.partition)) *% 0x33333) ^ (i *% 167 + 13));
-        const pool = if_pools[(sub + @as(usize, @intCast(st % if_pools.len))) % if_pools.len];
-        const start_tok = pool.starts[@intCast((st >> 4) % 6)];
-        const end_tok = pool.ends[@intCast((st >> 9) % 6)];
-        const kw = pool.keywords[@intCast((st >> 14) % 6)];
+        const start_tok = if_starts[@intCast((st >> 4) % if_starts.len)];
+        const end_tok = if_ends[@intCast((st >> 9) % if_ends.len)];
+        const kw = if_keywords[@intCast((st >> 14) % if_keywords.len)];
+        const banned_w = if_banned_words[@intCast((sub + @as(usize, @intCast(st % if_banned_words.len))) % if_banned_words.len)];
         const topic = if_topics[@intCast((st >> 19) % if_topics.len)];
 
         var spec: InstructionConstraintSpec = .{
-            .forbidden_letter = pool.bad_ch,
+            .forbidden_letter = 0,
+            .forbidden_word = banned_w,
             .required_start_token = start_tok,
             .required_end_token = end_tok,
             .required_uppercase_keyword = kw,
-            .min_uppercase_words = 1,
+            .min_uppercase_words = 3,
         };
         var prompt: []u8 = undefined;
         var sub_name: []const u8 = undefined;
 
         switch (sub) {
             0 => {
-                sub_name = "bullet3_lipogram";
+                sub_name = "bullet3_noword_3uc";
                 spec.exact_bullet_count = 3;
                 spec.exact_sentence_count = 3;
+                spec.min_uppercase_words = 3;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a brief note about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines, each starting with `- ` and containing 1 brief sentence (3 sentences total).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. The very first word of bullet 1 must be `{s}`.\n4. The very last word of bullet 3 must be `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\nPut your final output immediately after `ANSWER:` on the next line.",
-                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                    "Write a brief note about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines, each starting with `- ` and containing 1 brief sentence (3 sentences total).\n2. Do NOT use the whole word `{s}` (any capitalization) anywhere in your answer.\n3. The very first word of bullet 1 must be `{s}`.\n4. The very last word of bullet 3 must be `{s}` (before the final period).\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 3 ALL-CAPS words of 3+ letters (counting `{s}`).\nPut your final output immediately after `ANSWER:` on the next line.",
+                    .{ topic, banned_w, start_tok, end_tok, kw, kw },
                 );
             },
             1 => {
-                sub_name = "para3_lipogram";
+                sub_name = "para3_noword_3uc";
                 spec.exact_bullet_count = 0;
                 spec.exact_sentence_count = 3;
+                spec.min_uppercase_words = 3;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a brief single paragraph (no bullet lists) about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 3 brief sentences (each ending with `.`, `!`, or `?`).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. Start with the exact word `{s}`.\n4. End with the exact word `{s}` (before the final punctuation).\n5. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your paragraph.",
-                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                    "Write a brief single paragraph (no bullet lists) about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 brief sentences (each ending with `.`, `!`, or `?`).\n2. Do NOT use the whole word `{s}` (any capitalization) anywhere in your answer.\n3. Start with the exact word `{s}`.\n4. End with the exact word `{s}` (before the final punctuation).\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 3 ALL-CAPS words of 3+ letters (counting `{s}`).\nOutput `ANSWER:` followed by your paragraph.",
+                    .{ topic, banned_w, start_tok, end_tok, kw, kw },
                 );
             },
             2 => {
-                sub_name = "bullet4_lipogram";
+                sub_name = "bullet4_noword_4uc";
                 spec.exact_bullet_count = 4;
                 spec.exact_sentence_count = 4;
+                spec.min_uppercase_words = 4;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a brief field log about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 4 bullet lines, each starting with `- ` and containing 1 brief sentence (4 sentences total).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. The first word of bullet 1 must be `{s}`.\n4. The final word of bullet 4 must be `{s}`.\n5. Include the exact ALL-CAPS keyword `{s}`.\nOutput `ANSWER:` followed by the 4 bullet lines.",
-                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                    "Write a brief field log about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 4 bullet lines, each starting with `- ` and containing 1 brief sentence (4 sentences total).\n2. Do NOT use the whole word `{s}` (any capitalization) anywhere in your answer.\n3. The first word of bullet 1 must be `{s}`.\n4. The final word of bullet 4 must be `{s}`.\n5. Include the exact ALL-CAPS keyword `{s}`.\n6. Include at least 4 ALL-CAPS words of 3+ letters (counting `{s}`).\nOutput `ANSWER:` followed by the 4 bullet lines.",
+                    .{ topic, banned_w, start_tok, end_tok, kw, kw },
                 );
             },
             3 => {
-                sub_name = "para2_two_allcaps";
+                sub_name = "para2_noword_3uc";
                 spec.exact_bullet_count = 0;
                 spec.exact_sentence_count = 2;
-                spec.min_uppercase_words = 2;
+                spec.min_uppercase_words = 3;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a brief summary about {s} (no bullet lists) obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 2 brief sentences.\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. First word must be `{s}`; final word must be `{s}`.\n4. Include the exact ALL-CAPS word `{s}`.\n5. Include at least 2 ALL-CAPS words (each 3+ letters, including `{s}`).\nOutput `ANSWER:` followed by your 2 sentences.",
-                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw, kw },
+                    "Write a brief summary about {s} (no bullet lists) obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 2 brief sentences.\n2. Do NOT use the whole word `{s}` (any capitalization) anywhere in your answer.\n3. First word must be `{s}`.\n4. Final word must be `{s}` (before final punctuation).\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 3 ALL-CAPS words (each 3+ letters, including `{s}`).\nOutput `ANSWER:` followed by your 2 sentences.",
+                    .{ topic, banned_w, start_tok, end_tok, kw, kw },
                 );
             },
             4 => {
-                sub_name = "bullet3_two_allcaps";
+                sub_name = "bullet3_noword_4uc";
                 spec.exact_bullet_count = 3;
                 spec.exact_sentence_count = 3;
-                spec.min_uppercase_words = 2;
+                spec.min_uppercase_words = 4;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a brief report about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines starting with `- `, each containing 1 brief sentence (3 sentences total).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. First word of bullet 1 must be `{s}`; last word of bullet 3 must be `{s}`.\n4. Include the exact ALL-CAPS word `{s}`.\n5. Include at least 2 ALL-CAPS words of 3+ letters.\nOutput `ANSWER:` followed by the 3 bullets.",
-                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                    "Write a brief report about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines starting with `- `, each containing 1 brief sentence (3 sentences total).\n2. Do NOT use the whole word `{s}` (any capitalization) anywhere in your answer.\n3. First word of bullet 1 must be `{s}`.\n4. Last word of bullet 3 must be `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 4 ALL-CAPS words of 3+ letters.\nOutput `ANSWER:` followed by the 3 bullets.",
+                    .{ topic, banned_w, start_tok, end_tok, kw },
                 );
             },
             else => {
-                sub_name = "para2_lipogram";
+                sub_name = "para4_noword_4uc";
                 spec.exact_bullet_count = 0;
-                spec.exact_sentence_count = 2;
+                spec.exact_sentence_count = 4;
+                spec.min_uppercase_words = 4;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a brief dispatch about {s} (no bullets) obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 2 brief sentences.\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. Begin with `{s}`.\n4. End with `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your 2 sentences.",
-                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                    "Write a brief dispatch about {s} (no bullets) obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 4 brief sentences.\n2. Do NOT use the whole word `{s}` (any capitalization) anywhere in your answer.\n3. Begin with `{s}`.\n4. End with `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 4 ALL-CAPS words of 3+ letters.\nOutput `ANSWER:` followed by your 4 sentences.",
+                    .{ topic, banned_w, start_tok, end_tok, kw },
                 );
             },
         }
 
         const expected = try std.fmt.allocPrint(
             allocator,
-            "bullets={d};sents={d};words={d};no={c};start={s};end={s};kw={s};min_uc={d}",
+            "bullets={d};sents={d};words={d};noword={s};start={s};end={s};kw={s};min_uc={d}",
             .{
                 spec.exact_bullet_count,
                 spec.exact_sentence_count,
                 spec.exact_word_count,
-                spec.forbidden_letter,
+                spec.forbidden_word,
                 spec.required_start_token,
                 spec.required_end_token,
                 spec.required_uppercase_keyword,

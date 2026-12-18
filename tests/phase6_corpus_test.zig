@@ -586,6 +586,7 @@ test "P6-CORPUS-capability-v2: multi-constraint IF verifier, satisfiability, mat
         .exact_sentence_count = 3,
         .exact_word_count = 18,
         .forbidden_letter = 'e',
+        .forbidden_word = "the",
         .required_start_token = "Bright",
         .required_end_token = "gold",
         .required_uppercase_keyword = "PRISM",
@@ -624,6 +625,17 @@ test "P6-CORPUS-capability-v2: multi-constraint IF verifier, satisfiability, mat
         "- Calm night brings bold solid gold.";
     try testing.expect(!p6cap.verifyInstructionFollowingResponse(bad_kw, spec, true).passed);
 
+    // Forbidden whole word ("the") MUST fail (even with forbidden_letter = 0)
+    var word_spec = spec;
+    word_spec.forbidden_letter = 0;
+    word_spec.exact_word_count = 0;
+    const bad_word =
+        "<think>ok</think>\nANSWER:\n" ++
+        "- Bright PRISM glows softly in the dusk.\n" ++
+        "- Warm light shifts across dark rock.\n" ++
+        "- Calm night brings bold solid gold.";
+    try testing.expect(!p6cap.verifyInstructionFollowingResponse(bad_word, word_spec, true).passed);
+
     // Truncated inside <think> MUST fail closed
     const bad_trunc = "<think>ANSWER:\n- Bright PRISM glows softly in dusk.";
     const r_trunc = p6cap.verifyInstructionFollowingResponse(bad_trunc, spec, true);
@@ -648,14 +660,14 @@ test "P6-CORPUS-capability-v2: multi-constraint IF verifier, satisfiability, mat
             try testing.expect(p6cap.verifyMathResponse(fake_out, rat, t.allow_fraction, true).passed);
         } else if (t.category == .instruction_following) {
             const ifc = t.if_constraints orelse return error.TestUnexpectedResult;
-            try testing.expect(ifc.forbidden_letter != 0);
+            try testing.expectEqual(@as(u8, 0), ifc.forbidden_letter);
             try testing.expectEqual(@as(usize, 0), ifc.exact_word_count);
+            try testing.expect(ifc.forbidden_word.len > 0);
             try testing.expect(ifc.exact_sentence_count >= 2);
-            // None of the required words may contain the forbidden letter!
+            try testing.expect(ifc.min_uppercase_words >= 3);
+            // None of the required words may collide with the forbidden whole word!
             for ([_][]const u8{ ifc.required_start_token, ifc.required_end_token, ifc.required_uppercase_keyword }) |w| {
-                for (w) |ch| {
-                    try testing.expect(std.ascii.toLower(ch) != ifc.forbidden_letter);
-                }
+                try testing.expect(!std.ascii.eqlIgnoreCase(w, ifc.forbidden_word));
             }
         }
     }
