@@ -791,3 +791,316 @@ test "P6-LOCK-V3: Schema v4 holdout suite hash computation, f32/i8 precision thr
     try testing.expectEqualStrings("f32", loaded.spec.required_suites[0].primary_native_kv_precision);
     try testing.expectEqualStrings("i8", loaded.spec.required_suites[1].primary_native_kv_precision);
 }
+
+test "P6-LOCK-V3: g2_eval and g6_recgen Lock v3 confirmation dispatch (f32/i8 comparators + fail-closed)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const model = refract.model;
+    const p2e = refract.conversion.phase2_eval;
+    const p3e = refract.conversion.phase3_eval;
+    const p4p = refract.conversion.phase4_pipeline;
+    const p5r = refract.conversion.phase5_recgen;
+
+    const tmp_dir = "zig-out/test-tmp-phase6-lock-dispatch";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    // 1. Write synthetic tokenizer assets, binary, sources manifest, and two synthetic RFRT checkpoints.
+    const tok_json_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{tmp_dir});
+    defer allocator.free(tok_json_path);
+    const tok_cfg_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{tmp_dir});
+    defer allocator.free(tok_cfg_path);
+    const chat_tpl_path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{tmp_dir});
+    defer allocator.free(chat_tpl_path);
+    const bin_path = try std.fmt.allocPrint(allocator, "{s}/refract-convert-p6-active", .{tmp_dir});
+    defer allocator.free(bin_path);
+    const src_path = try std.fmt.allocPrint(allocator, "{s}/sources.json", .{tmp_dir});
+    defer allocator.free(src_path);
+    const nat_rfrt_path = try std.fmt.allocPrint(allocator, "{s}/native.rfrt", .{tmp_dir});
+    defer allocator.free(nat_rfrt_path);
+    const cand_rfrt_path = try std.fmt.allocPrint(allocator, "{s}/cand.rfrt", .{tmp_dir});
+    defer allocator.free(cand_rfrt_path);
+    const ledger_path = try std.fmt.allocPrint(allocator, "{s}/phase6_test_ledger.jsonl", .{tmp_dir});
+    defer allocator.free(ledger_path);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tok_json_path, .data = "{\"version\":\"1.0\"}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tok_cfg_path, .data = "{\"eos_token\":\"<|im_end|>\"}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = chat_tpl_path, .data = "{{ messages }}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bin_path, .data = "REFRACT-P6-BINARY-V3" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = src_path, .data = "{\"sources\":[\"fineweb_edu\"]}" });
+
+    {
+        const meta = try model.HierarchyMeta.initUniform(.{
+            .vocab_size = 16,
+            .enc_embed_dim = 4,
+            .hidden_dim = 8,
+            .d_ff = 16,
+            .n_heads = 2,
+            .n_kv_heads = 1,
+            .head_dim = 4,
+            .n_layers = 1,
+            .chunk_sizes = &.{2},
+            .prefix_lens = &.{1},
+        });
+        const nb = try model.serializeSyntheticFixture(allocator, meta, 6001);
+        defer allocator.free(nb);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = nat_rfrt_path, .data = nb });
+        const cb = try model.serializeSyntheticFixture(allocator, meta, 6002);
+        defer allocator.free(cb);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cand_rfrt_path, .data = cb });
+    }
+
+    const nat_id = try p5l.computeRfrtIdentity(allocator, io, nat_rfrt_path);
+    const cand_id = try p5l.computeRfrtIdentity(allocator, io, cand_rfrt_path);
+    const bin_sha = try p3e.hashFileHex(allocator, io, bin_path);
+    const src_sha = try p3e.hashFileHex(allocator, io, src_path);
+    const assets = try p5c.hashQwen38TokenizerAssets(allocator, io, tmp_dir);
+
+    // 2. Write synthetic Schema v4 holdout manifest (`16k` suite with 1 window).
+    var toks: [32]u32 = undefined;
+    var raw_toks: [32 * 4]u8 = undefined;
+    var roles: [32]p5c.ChatTokenRole = undefined;
+    var raw_roles: [32]u8 = undefined;
+    for (0..32) |i| {
+        toks[i] = @intCast(200 + i);
+        std.mem.writeInt(u32, raw_toks[i * 4 ..][0..4], toks[i], .little);
+        roles[i] = .ordinary_content;
+        raw_roles[i] = @intFromEnum(p5c.ChatTokenRole.ordinary_content);
+    }
+    const tok_bin_path = try std.fmt.allocPrint(allocator, "{s}/tokens.bin", .{tmp_dir});
+    defer allocator.free(tok_bin_path);
+    const role_bin_path = try std.fmt.allocPrint(allocator, "{s}/role_masks.bin", .{tmp_dir});
+    defer allocator.free(role_bin_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tok_bin_path, .data = &raw_toks });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = role_bin_path, .data = &raw_roles });
+
+    const tok_bin_sha = p3e.hashBytesHex(&raw_toks);
+    const role_bin_sha = p3e.hashBytesHex(&raw_roles);
+    const w0_p_sha = p2e.hashTokenSliceHex(toks[0..24]);
+    const w0_t_sha = p2e.hashTokenSliceHex(toks[24..32]);
+    const w0_w_sha = p2e.hashTokenSliceHex(&toks);
+    const w0_r_sha = p5c.hashRoleSliceHex(&roles);
+
+    const hold_man_path = try std.fmt.allocPrint(allocator, "{s}/phase6_holdout_manifest.json", .{tmp_dir});
+    defer allocator.free(hold_man_path);
+    const hold_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"schema_version\":4,\"partition\":\"holdout\",\"tokens_bin_path\":\"{s}\",\"tokens_bin_sha256\":\"{s}\",\"role_masks_bin_path\":\"{s}\",\"role_masks_bin_sha256\":\"{s}\",\"windows\":[" ++
+            "{{\"window_id\":\"h0\",\"suite\":\"16k\",\"domain\":\"fineweb_edu\",\"packing\":\"contiguous\",\"token_offset\":0,\"token_len\":32,\"role_offset\":0,\"prompt_len\":24,\"cont_len\":8,\"prompt_sha256\":\"{s}\",\"target_sha256\":\"{s}\",\"window_sha256\":\"{s}\",\"role_mask_sha256\":\"{s}\",\"doc_ids\":\"d0\",\"group_keys\":\"g0\"}}" ++
+            "]}}",
+        .{ tok_bin_path, &tok_bin_sha, role_bin_path, &role_bin_sha, &w0_p_sha, &w0_t_sha, &w0_w_sha, &w0_r_sha },
+    );
+    defer allocator.free(hold_json);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hold_man_path, .data = hold_json });
+
+    var hdata = try p6l.computePhase6HoldoutSuiteLockEntries(allocator, io, hold_man_path, &.{"16k"}, false, p6l.DEFAULT_NATIVE_F32_MAX_PROMPT_LEN);
+    defer hdata.deinit(allocator);
+
+    // 3. Seal Lock v3 matching OP-P6-Bal (`p6_g2b_ckv_i8`, `Q=64`, `Q_route=16`, `turn_trigger`, `xl=500`, `chunk=1024`).
+    const base_suites = makeValidSuites();
+    var spec = makeValidSpecV3(&base_suites, ledger_path);
+    spec.build_git_sha = "ca6da3c5dcdf6483c5e859d1122e9dfa2bc14ac3";
+    spec.build_flags = "zig build convert -Doptimize=ReleaseFast";
+    spec.binary_sha256 = bin_sha;
+    spec.native_rfrt_full_sha256 = nat_id.full_sha256;
+    spec.native_rfrt_manifest_sha256 = nat_id.manifest_sha256;
+    spec.candidate_rfrt_full_sha256 = cand_id.full_sha256;
+    spec.candidate_rfrt_manifest_sha256 = cand_id.manifest_sha256;
+    spec.tokenizer_sha256 = assets.tokenizer_sha256;
+    spec.tokenizer_config_sha256 = assets.tokenizer_config_sha256;
+    spec.chat_template_sha256 = assets.chat_template_sha256;
+    spec.source_manifest_sha256 = src_sha;
+    spec.holdout_manifest_sha256 = hdata.holdout_manifest_sha256;
+    spec.tokens_bin_sha256 = hdata.tokens_bin_sha256;
+    spec.role_masks_bin_sha256 = hdata.role_masks_bin_sha256;
+    spec.required_suites = hdata.entries;
+    spec.expected_run_id = "p6_g7_confirm";
+    spec.native_f32.prefill_chunk = 1024;
+    spec.native_i8.prefill_chunk = 1024;
+    spec.op.p5_cache_policy = "causal_salience_hybrid";
+    spec.op.p5_max_bg_nodes = 64;
+    spec.op.p5_max_visits = 256;
+    spec.op.p5_query_pool_len = 8;
+    spec.op.router_mode = "p6_g2b_ckv_i8";
+    spec.op.router_sketch_config = "sb=2,alpha=4,tau=750,kmin=16,acov=0,slack=0";
+    spec.op.router_sketch_version = "p6_g2b_ckv_i8_v1";
+    spec.op.p6_causal_turn_trigger_enabled = true;
+    spec.op.p6_causal_turn_trigger_tokens_csv = "248045,248046,248068,248069";
+    spec.op.p6_prefill_route_q = 16;
+    spec.op.p6_router_sticky_gamma_milli = 850;
+    spec.op.p6_router_sticky_beta_milli = 250;
+    spec.op.p6_router_xlayer_alpha_milli = 500;
+    spec.op.seed = 42;
+
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/phase6_promotion_lock.json", .{tmp_dir});
+    defer allocator.free(lock_path);
+    const written = try p6l.writePromotionLockV3File(allocator, io, lock_path, &spec);
+
+    const trig = [_]u32{ 248045, 248046, 248068, 248069 };
+    const base_g2 = p4p.Phase4Config{
+        .hf_dir = tmp_dir,
+        .manifest_path = hold_man_path,
+        .suite_name = "16k",
+        .photon_rfrt_path = cand_rfrt_path,
+        .native_hint8_rfrt_path = null,
+        .ledger_out_path = ledger_path,
+        .run_id = "p6_g7_confirm:16k_cand",
+        .max_context_tokens = 16896,
+        .recall_k = 32,
+        .bg_mode = .hier_adaptive,
+        .bg_adaptive_top_m = 64,
+        .bg_log_w_bias = 0.0,
+        .router_mode = .p6_g2b_ckv_i8,
+        .router_refresh_interval = 1,
+        .router_inv_temp = 1.0,
+        .router_min_layer_frac = 0.5,
+        .use_fused_hint8_decode = true,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_halo_blocks = 1,
+        .recall_kv_cache_cap_mib = 1024,
+        .native_kv_precision = .f32,
+        .native_prefill_chunk = 1024,
+        .allow_confirmation = true,
+        .promotion_lock_path = lock_path,
+        .build_git_sha = spec.build_git_sha,
+        .build_flags = spec.build_flags,
+        .binary_path = bin_path,
+        .source_manifest_path = src_path,
+        .measurement_mode = "direct_monotonic",
+        .seed = 42,
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w_override = 512,
+        .p5_pin_sink_blocks = 1,
+        .p5_router_mode = .legacy,
+        .p5_cache_policy = .causal_salience_hybrid,
+        .p5_miss_policy = .demote_to_bg_summary,
+        .p5_max_visited_nodes = 256,
+        .p5_query_pool_len = 8,
+        .p5_max_bg_nodes = 64,
+        .p6_router_subblock_count = 2,
+        .p6_router_shortlist_alpha = 4,
+        .p6_router_submodular_tau = 0.75,
+        .p6_router_k_min = 16,
+        .p6_causal_turn_trigger_tokens = &trig,
+        .p6_router_sticky_gamma = 0.85,
+        .p6_router_sticky_beta = 0.25,
+        .p6_router_xlayer_alpha = 0.50,
+        .p6_prefill_route_q = 16,
+        .release_lower_enc_weights = true,
+    };
+
+    // 4a. g2_eval Candidate-only PASS
+    {
+        var v = try p4p.verifyAndLoadG2EvalSuite(allocator, io, base_g2);
+        defer v.deinit();
+        try testing.expect(v.lock_verified);
+        try testing.expectEqualStrings(&written.canonical_sha256, &v.lock_canonical_sha256.?);
+        try testing.expectEqualStrings(&role_bin_sha, &v.role_masks_bin_sha256.?);
+        try testing.expectEqual(@as(usize, 1), v.eval_suite.windows.len);
+    }
+
+    // 4b. g2_eval Native-only f32 (primary) AND Native-only i8 (bound secondary control) on 16k PASS
+    {
+        var nat_f32 = base_g2;
+        nat_f32.photon_rfrt_path = null;
+        nat_f32.native_hint8_rfrt_path = nat_rfrt_path;
+        nat_f32.run_id = "p6_g7_confirm:16k_nat_f32";
+        var vf = try p4p.verifyAndLoadG2EvalSuite(allocator, io, nat_f32);
+        defer vf.deinit();
+        try testing.expect(vf.lock_verified);
+
+        var nat_i8 = nat_f32;
+        nat_i8.native_kv_precision = .i8;
+        nat_i8.run_id = "p6_g7_confirm:16k_nat_i8";
+        var vi = try p4p.verifyAndLoadG2EvalSuite(allocator, io, nat_i8);
+        defer vi.deinit();
+        try testing.expect(vi.lock_verified);
+
+        // Wrong chunk on secondary Native i8 MUST fail closed!
+        var bad_i8 = nat_i8;
+        bad_i8.native_prefill_chunk = 256;
+        try testing.expectError(error.NativeComparatorMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, bad_i8));
+    }
+
+    // 4c. g2_eval Fail-closed negative checks (op drift, oracle router, protected P5 ledger, subsetting)
+    {
+        var bad_q = base_g2;
+        bad_q.p6_prefill_route_q = 32;
+        try testing.expectError(error.OperatingPointMismatch, p4p.verifyAndLoadG2EvalSuite(allocator, io, bad_q));
+
+        var bad_oracle = base_g2;
+        bad_oracle.router_mode = .candidate_exact_mass_oracle;
+        try testing.expectError(error.OracleModeForbiddenInLock, p4p.verifyAndLoadG2EvalSuite(allocator, io, bad_oracle));
+
+        var bad_ledger = base_g2;
+        bad_ledger.ledger_out_path = "docs/experiments/wsp/phase5_ledger.jsonl";
+        try testing.expectError(error.ProtectedHistoricalPath, p4p.verifyAndLoadG2EvalSuite(allocator, io, bad_ledger));
+
+        var bad_sub = base_g2;
+        bad_sub.eval_windows_limit = 1;
+        try testing.expectError(error.ConfirmationSubsetForbidden, p4p.verifyAndLoadG2EvalSuite(allocator, io, bad_sub));
+    }
+
+    // 5. g6_recgen Lock v3 confirmation dispatch PASS + fail-closed checks
+    const base_g6 = p5r.G6RecGenCliConfig{
+        .hf_dir = tmp_dir,
+        .manifest_path = hold_man_path,
+        .suite_name = "16k",
+        .partition = .confirmation,
+        .promotion_lock_path = lock_path,
+        .photon_rfrt_path = cand_rfrt_path,
+        .ledger_out_path = ledger_path,
+        .run_id = "p6_g7_confirm:g6_recgen_16k",
+        .max_context_tokens = 16896,
+        .recall_k = 32,
+        .bg_mode = .hier_adaptive,
+        .bg_adaptive_top_m = 64,
+        .bg_log_w_bias = 0.0,
+        .router_mode = .p6_g2b_ckv_i8,
+        .router_refresh_interval = 1,
+        .router_inv_temp = 1.0,
+        .router_min_layer_frac = 0.5,
+        .use_fused_hint8_decode = true,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_halo_blocks = 1,
+        .recall_kv_cache_cap_mib = 1024,
+        .seed = 42,
+        .p5_prefill_mode = .causal_group_frontier,
+        .p5_group_q = 64,
+        .p5_swa_w = 512,
+        .p5_pin_sink_blocks = 1,
+        .p5_router_mode = .legacy,
+        .p5_cache_policy = .causal_salience_hybrid,
+        .p5_miss_policy = .demote_to_bg_summary,
+        .p5_max_visits = 256,
+        .p5_query_pool_len = 8,
+        .p5_max_bg_nodes = 64,
+        .p6_router_subblock_count = 2,
+        .p6_router_shortlist_alpha = 4,
+        .p6_router_submodular_tau = 0.75,
+        .p6_router_k_min = 16,
+        .p6_causal_turn_trigger_tokens = &trig,
+        .p6_router_sticky_gamma = 0.85,
+        .p6_router_sticky_beta = 0.25,
+        .p6_router_xlayer_alpha = 0.50,
+        .p6_prefill_route_q = 16,
+        .measurement_mode = "direct_monotonic",
+        .build_git_sha = spec.build_git_sha,
+        .build_flags = spec.build_flags,
+        .binary_path = bin_path,
+        .source_manifest_path = src_path,
+        .release_lower_enc_weights = true,
+    };
+    const g6_sha = (try p5r.validateG6RunPolicy(allocator, io, base_g6, assets)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(&written.canonical_sha256, &g6_sha);
+
+    var bad_g6_diag = base_g6;
+    bad_g6_diag.diagnose_router_isolation = true;
+    try testing.expectError(error.DiagnosticModeForbiddenInConfirmation, p5r.validateG6RunPolicy(allocator, io, bad_g6_diag, assets));
+
+    var bad_g6_xl = base_g6;
+    bad_g6_xl.p6_router_xlayer_alpha = 0.25;
+    try testing.expectError(error.OperatingPointMismatch, p5r.validateG6RunPolicy(allocator, io, bad_g6_xl, assets));
+}

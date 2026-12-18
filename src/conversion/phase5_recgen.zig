@@ -12,6 +12,7 @@ const phase5_corpus = @import("phase5_corpus.zig");
 const phase5_lock = @import("phase5_lock.zig");
 const phase5_stats = @import("phase5_stats.zig");
 const phase6_corpus = @import("phase6_corpus.zig");
+const phase6_lock = @import("phase6_lock.zig");
 
 const Device = metal.Device;
 const PhotonKernelLib = metal.PhotonKernelLib;
@@ -1700,6 +1701,8 @@ pub const G6RecGenCliConfig = struct {
     build_git_sha: ?[]const u8 = null,
     build_flags: ?[]const u8 = null,
     binary_path: ?[]const u8 = null,
+    source_manifest_path: ?[]const u8 = null,
+    dev_selection_criterion: []const u8 = "",
     release_lower_enc_weights: bool = false,
     /// Strictly opt-in dev diagnostic (`--p6-recgen-diagnose-router`): records HierGen active recall
     /// blocks per step and replays a paired `fixed_step_trace` RecGen rollout to separate recursive
@@ -1820,6 +1823,19 @@ fn verifyG6OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G6
     return phase5_lock.verifyOperatingPointMatchesLock(op, rt_op);
 }
 
+fn peekRecGenLockSchemaVersion(allocator: std.mem.Allocator, io: Io, lock_path: []const u8) !u32 {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, lock_path, allocator, .unlimited);
+    defer allocator.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidPromotionLock;
+    const sv = parsed.value.object.get("schema_version") orelse return 1;
+    return switch (sv) {
+        .integer => |iv| std.math.cast(u32, iv) orelse return error.InvalidPromotionLock,
+        else => return error.InvalidPromotionLock,
+    };
+}
+
 /// Validates G6 confirmation policy before GPU work starts.
 pub fn validateG6RunPolicy(
     allocator: std.mem.Allocator,
@@ -1829,13 +1845,229 @@ pub fn validateG6RunPolicy(
 ) !?[64]u8 {
     if (cfg.load_drafter) return error.DrafterMustBeDisabled;
     try validatePhase5LedgerPath(cfg.ledger_out_path);
-    if (cfg.diagnose_router_isolation and (cfg.partition == .confirmation or cfg.promotion_lock_path != null or std.mem.endsWith(u8, cfg.ledger_out_path, "phase5_ledger.jsonl"))) {
+    if (cfg.diagnose_router_isolation and (cfg.partition == .confirmation or cfg.promotion_lock_path != null or std.mem.endsWith(u8, cfg.ledger_out_path, "phase5_ledger.jsonl") or std.mem.endsWith(u8, cfg.ledger_out_path, "phase6_ledger.jsonl"))) {
         return error.DiagnosticModeForbiddenInConfirmation;
     }
 
     if (cfg.partition == .confirmation) {
         if (cfg.eval_windows_limit != 0) return error.IncompleteConfirmationSubsetForbidden;
         const lock_path = cfg.promotion_lock_path orelse return error.ConfirmationRequiresPromotionLock;
+        const lock_schema_ver = try peekRecGenLockSchemaVersion(allocator, io, lock_path);
+        if (lock_schema_ver == phase6_lock.PROMOTION_LOCK_SCHEMA_VERSION_V3) {
+            try phase6_lock.validatePhase6LedgerPath(cfg.ledger_out_path);
+            var lock_v3 = try phase6_lock.loadAndVerifyPhase6LockFile(allocator, io, lock_path);
+            defer lock_v3.deinit();
+
+            const build_sha = cfg.build_git_sha orelse return error.MissingBuildIdentity;
+            const build_fl = cfg.build_flags orelse return error.MissingBuildIdentity;
+            const bin_path = cfg.binary_path orelse return error.MissingBuildIdentity;
+            const src_path = cfg.source_manifest_path orelse return error.CorpusIdentityMismatch;
+            const bin_sha = try phase3_eval.hashFileHex(allocator, io, bin_path);
+            const src_sha = try phase3_eval.hashFileHex(allocator, io, src_path);
+
+            var nat_full_sha = lock_v3.spec.native_rfrt_full_sha256;
+            var nat_man_sha = lock_v3.spec.native_rfrt_manifest_sha256;
+            if (cfg.native_hint8_rfrt_path) |npath| {
+                const nid = try phase5_lock.computeRfrtIdentity(allocator, io, npath);
+                nat_full_sha = nid.full_sha256;
+                nat_man_sha = nid.manifest_sha256;
+            }
+            var cand_full_sha = lock_v3.spec.candidate_rfrt_full_sha256;
+            var cand_man_sha = lock_v3.spec.candidate_rfrt_manifest_sha256;
+            if (cfg.photon_rfrt_path) |ppath| {
+                const pid = try phase5_lock.computeRfrtIdentity(allocator, io, ppath);
+                cand_full_sha = pid.full_sha256;
+                cand_man_sha = pid.manifest_sha256;
+            }
+
+            const tok_sha = if (assets_opt) |a| a.tokenizer_sha256 else lock_v3.spec.tokenizer_sha256;
+            const tok_cfg_sha = if (assets_opt) |a| a.tokenizer_config_sha256 else lock_v3.spec.tokenizer_config_sha256;
+            const chat_tpl_sha = if (assets_opt) |a| a.chat_template_sha256 else lock_v3.spec.chat_template_sha256;
+
+            const man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/dev_manifest.json", .{cfg.p4_base_dir});
+            defer if (cfg.manifest_path == null) allocator.free(man_path);
+            var holdout_data = try phase6_lock.computePhase6HoldoutSuiteLockEntries(
+                allocator,
+                io,
+                man_path,
+                &.{cfg.suite_name},
+                cfg.include_assistant_eos,
+                phase6_lock.DEFAULT_NATIVE_F32_MAX_PROMPT_LEN,
+            );
+            defer holdout_data.deinit(allocator);
+            const su_actual = holdout_data.entries[0];
+
+            var bound_suite_opt: ?phase6_lock.SuiteLockEntryV3 = null;
+            for (lock_v3.spec.required_suites) |su| {
+                if (std.mem.eql(u8, su.suite_name, cfg.suite_name)) {
+                    bound_suite_opt = su;
+                    break;
+                }
+            }
+            const bound_su = bound_suite_opt orelse return error.SuiteNotBoundInLock;
+            const primary_comp = if (std.mem.eql(u8, bound_su.primary_native_kv_precision, "f32"))
+                lock_v3.spec.native_f32
+            else
+                lock_v3.spec.native_i8;
+            const active_nat_comp: phase6_lock.NativeComparatorLock = if (cfg.native_hint8_rfrt_path != null) .{
+                .kv_precision = @tagName(cfg.native_kv_precision),
+                .prefill_chunk = std.math.cast(u32, cfg.native_prefill_chunk) orelse return error.NativeComparatorMismatch,
+                .batch_size = 1,
+                .load_drafter = cfg.load_drafter,
+                .load_mtp = false,
+                .max_verify_tokens = 1,
+                .weight_quantization = "hint8",
+            } else primary_comp;
+
+            if (cfg.max_context_tokens > lock_v3.spec.op.max_context) {
+                return error.OperatingPointMismatch;
+            }
+            const eff_meas_mode: []const u8 = if (std.mem.eql(u8, cfg.measurement_mode, "direct_monotonic"))
+                "isolated_gpu_lock"
+            else
+                cfg.measurement_mode;
+            const eff_swa: u32 = cfg.p5_swa_w orelse 512;
+            const eff_miss = phase5_lock.resolveEffectiveMissPolicyName(
+                cfg.p5_prefill_mode,
+                cfg.p5_router_mode,
+                cfg.p5_cache_policy,
+                cfg.p5_miss_policy,
+            );
+            const eff_mass_milli = try phase5_lock.encodeAdaptiveMassThresholdMilli(cfg.p5_adaptive_mass_thresh);
+            const eff_adaptive_policy = if (cfg.p5_adaptive_k_max == 0 and cfg.p5_adaptive_k_min == 0 and eff_mass_milli == 0)
+                phase5_lock.ADAPTIVE_POLICY_FIXED
+            else
+                try phase5_lock.resolveAdaptivePolicyName(
+                    @tagName(cfg.p5_router_mode),
+                    cfg.p5_adaptive_k_min,
+                    cfg.p5_adaptive_k_max,
+                    eff_mass_milli,
+                );
+            const turn_trig_csv = try phase6_lock.formatCanonicalTokenIdsCsv(allocator, cfg.p6_causal_turn_trigger_tokens);
+            defer allocator.free(turn_trig_csv);
+            const sketch_cfg = if (cfg.router_mode == .p6_g2b_ckv_i8)
+                try std.fmt.allocPrint(
+                    allocator,
+                    "sb={d},alpha={d},tau={d},kmin={d},acov={d},slack={d}",
+                    .{
+                        cfg.p6_router_subblock_count,
+                        cfg.p6_router_shortlist_alpha,
+                        try phase6_lock.roundMilliStrict(cfg.p6_router_submodular_tau),
+                        cfg.p6_router_k_min,
+                        try phase6_lock.roundMilliStrict(cfg.p6_router_adaptive_cov_thresh),
+                        try phase6_lock.roundMilliStrict(cfg.p6_router_evicted_slack_bias),
+                    },
+                )
+            else
+                try allocator.dupe(u8, "none");
+            defer allocator.free(sketch_cfg);
+            const sketch_ver: []const u8 = if (cfg.router_mode == .p6_g2b_ckv_i8) "p6_g2b_ckv_i8_v1" else "none";
+
+            const rt_op = phase6_lock.OperatingPointLockV3{
+                .adaptive_k_max = cfg.p5_adaptive_k_max,
+                .adaptive_k_min = cfg.p5_adaptive_k_min,
+                .adaptive_mass_thresh_milli = eff_mass_milli,
+                .adaptive_policy = eff_adaptive_policy,
+                .batch_size = 1,
+                .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
+                .bg_log_w_bias_milli = try phase6_lock.roundMilliStrict(cfg.bg_log_w_bias),
+                .bg_mode = @tagName(cfg.bg_mode),
+                .block_size = 16,
+                .decode_mode = "rec_gen_single_token",
+                .load_drafter = cfg.load_drafter,
+                .load_mtp = false,
+                .max_context = lock_v3.spec.op.max_context,
+                .max_verify_tokens = 1,
+                .measurement_mode = eff_meas_mode,
+                .p5_cache_policy = @tagName(cfg.p5_cache_policy),
+                .p5_group_q = cfg.p5_group_q,
+                .p5_max_bg_nodes = cfg.p5_max_bg_nodes,
+                .p5_max_visits = cfg.p5_max_visits,
+                .p5_miss_policy = eff_miss,
+                .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
+                .p5_query_pool_len = cfg.p5_query_pool_len,
+                .p5_router_mode = @tagName(cfg.p5_router_mode),
+                .p6_causal_turn_trigger_enabled = cfg.p6_causal_turn_trigger_tokens.len > 0,
+                .p6_causal_turn_trigger_tokens_csv = turn_trig_csv,
+                .p6_prefill_route_q = cfg.p6_prefill_route_q,
+                .p6_router_sticky_beta_milli = try phase6_lock.roundMilliStrict(cfg.p6_router_sticky_beta),
+                .p6_router_sticky_gamma_milli = try phase6_lock.roundMilliStrict(cfg.p6_router_sticky_gamma),
+                .p6_router_xlayer_alpha_milli = try phase6_lock.roundMilliStrict(cfg.p6_router_xlayer_alpha),
+                .prefill_mode = @tagName(cfg.p5_prefill_mode),
+                .recall_halo_blocks = cfg.recall_halo_blocks,
+                .recall_k = cfg.recall_k,
+                .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
+                .recall_repr_mode = @tagName(cfg.recall_repr_mode),
+                .recgen_cadence = 4,
+                .release_lower_enc_weights = cfg.release_lower_enc_weights,
+                .retain_encoder_for_multiturn = false,
+                .router_artifact_sha256 = "none",
+                .router_inv_temp_milli = try phase6_lock.roundMilliStrict(cfg.router_inv_temp),
+                .router_min_layer_frac_milli = try phase6_lock.roundMilliStrict(cfg.router_min_layer_frac),
+                .router_mode = @tagName(cfg.router_mode),
+                .router_refresh_interval = cfg.router_refresh_interval,
+                .router_sketch_config = sketch_cfg,
+                .router_sketch_version = sketch_ver,
+                .seed = cfg.seed,
+                .strict_causal_invariance = true,
+                .swa_window = eff_swa,
+                .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
+                .weight_quantization = "hint8_pc",
+            };
+            const eff_dev_crit = if (cfg.dev_selection_criterion.len > 0)
+                cfg.dev_selection_criterion
+            else
+                lock_v3.spec.dev_selection_criterion;
+
+            const ticket = try phase6_lock.verifyPhase6ConfirmationRuntime(&lock_v3, &.{
+                .phase = .confirmation,
+                .partition = .holdout,
+                .oracle_audit = .{
+                    .sparse_router_mode = cfg.router_mode,
+                    .recall_repr_mode = cfg.recall_repr_mode,
+                    .has_fixed_step_trace = cfg.diagnose_router_isolation,
+                },
+                .build_git_sha = build_sha,
+                .build_flags = build_fl,
+                .binary_sha256 = bin_sha,
+                .native_rfrt_full_sha256 = nat_full_sha,
+                .native_rfrt_manifest_sha256 = nat_man_sha,
+                .candidate_rfrt_full_sha256 = cand_full_sha,
+                .candidate_rfrt_manifest_sha256 = cand_man_sha,
+                .tokenizer_sha256 = tok_sha,
+                .tokenizer_config_sha256 = tok_cfg_sha,
+                .chat_template_sha256 = chat_tpl_sha,
+                .chat_format_version = phase5_corpus.QWEN38_CHAT_FORMAT_VERSION,
+                .include_assistant_eos = cfg.include_assistant_eos,
+                .dev_selection_criterion = eff_dev_crit,
+                .source_manifest_sha256 = src_sha,
+                .holdout_manifest_sha256 = holdout_data.holdout_manifest_sha256,
+                .tokens_bin_sha256 = holdout_data.tokens_bin_sha256,
+                .role_masks_bin_sha256 = holdout_data.role_masks_bin_sha256,
+                .active_native_comparator = active_nat_comp,
+                .capability = lock_v3.spec.capability,
+                .needle = lock_v3.spec.needle,
+                .op = rt_op,
+                .suite_name = cfg.suite_name,
+                .actual_window_count = su_actual.window_count,
+                .actual_prompt_len = su_actual.prompt_len,
+                .actual_cont_len = su_actual.cont_len,
+                .actual_suite_include_assistant_eos = su_actual.include_assistant_eos,
+                .actual_role_mask_sha256 = su_actual.role_mask_sha256,
+                .actual_combined_window_sha256 = su_actual.combined_window_sha256,
+                .actual_combined_prompt_sha256 = su_actual.combined_prompt_sha256,
+                .actual_combined_target_sha256 = su_actual.combined_target_sha256,
+                .eval_windows_limit = cfg.eval_windows_limit,
+                .per_domain_limit = 0,
+                .run_id = cfg.run_id,
+                .ledger_path = cfg.ledger_out_path,
+            });
+            if (try phase5_lock.ledgerContainsRunId(allocator, io, cfg.ledger_out_path, cfg.run_id)) {
+                return error.DuplicateLedgerRunId;
+            }
+            return ticket.lock_canonical_sha256;
+        }
+
         var lock = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
         defer lock.deinit();
 
@@ -1883,24 +2115,51 @@ pub fn runG6RecGenCli(
 
     var loaded_lock_opt: ?phase5_lock.LoadedPromotionLock = null;
     defer if (loaded_lock_opt) |*lk| lk.deinit();
+    var loaded_lock_v3_opt: ?phase6_lock.LoadedPhase6Lock = null;
+    defer if (loaded_lock_v3_opt) |*lk| lk.deinit();
     var confirm_ticket_opt: ?phase5_lock.VerifiedConfirmationTicket = null;
     if (cfg.partition == .confirmation) {
         if (cfg.eval_windows_limit != 0) return error.IncompleteConfirmationSubsetForbidden;
         const lock_path = cfg.promotion_lock_path orelse return error.ConfirmationRequiresPromotionLock;
-        loaded_lock_opt = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
-        const lk = &loaded_lock_opt.?;
-        const bound = lk.findSuite(cfg.suite_name) orelse return error.SuiteNotBoundInLock;
-        confirm_ticket_opt = .{
-            .lock_canonical_sha256 = lk.canonical_sha256,
-            .confirm_manifest_sha256 = lk.spec.confirm_manifest_sha256,
-            .suite_name = bound.suite_name,
-            .window_count = bound.window_count,
-            .role_mask_sha256 = bound.role_mask_sha256,
-            .combined_window_sha256 = bound.combined_window_sha256,
-            .combined_prompt_sha256 = bound.combined_prompt_sha256,
-            .combined_target_sha256 = bound.combined_target_sha256,
-            .run_id = cfg.run_id,
-        };
+        const lock_schema_ver = try peekRecGenLockSchemaVersion(allocator, io, lock_path);
+        if (lock_schema_ver == phase6_lock.PROMOTION_LOCK_SCHEMA_VERSION_V3) {
+            loaded_lock_v3_opt = try phase6_lock.loadAndVerifyPhase6LockFile(allocator, io, lock_path);
+            const lk = &loaded_lock_v3_opt.?;
+            var bound_opt: ?phase6_lock.SuiteLockEntryV3 = null;
+            for (lk.spec.required_suites) |su| {
+                if (std.mem.eql(u8, su.suite_name, cfg.suite_name)) {
+                    bound_opt = su;
+                    break;
+                }
+            }
+            const bound = bound_opt orelse return error.SuiteNotBoundInLock;
+            confirm_ticket_opt = .{
+                .lock_canonical_sha256 = lk.canonical_sha256,
+                .confirm_manifest_sha256 = lk.spec.holdout_manifest_sha256,
+                .suite_name = bound.suite_name,
+                .window_count = bound.window_count,
+                .role_mask_sha256 = bound.role_mask_sha256,
+                .combined_window_sha256 = bound.combined_window_sha256,
+                .combined_prompt_sha256 = bound.combined_prompt_sha256,
+                .combined_target_sha256 = bound.combined_target_sha256,
+                .run_id = cfg.run_id,
+            };
+        } else {
+            loaded_lock_opt = try phase5_lock.loadAndVerifyPromotionLockFile(allocator, io, lock_path);
+            const lk = &loaded_lock_opt.?;
+            const bound = lk.findSuite(cfg.suite_name) orelse return error.SuiteNotBoundInLock;
+            confirm_ticket_opt = .{
+                .lock_canonical_sha256 = lk.canonical_sha256,
+                .confirm_manifest_sha256 = lk.spec.confirm_manifest_sha256,
+                .suite_name = bound.suite_name,
+                .window_count = bound.window_count,
+                .role_mask_sha256 = bound.role_mask_sha256,
+                .combined_window_sha256 = bound.combined_window_sha256,
+                .combined_prompt_sha256 = bound.combined_prompt_sha256,
+                .combined_target_sha256 = bound.combined_target_sha256,
+                .run_id = cfg.run_id,
+            };
+        }
     }
 
     const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{cfg.hf_dir});

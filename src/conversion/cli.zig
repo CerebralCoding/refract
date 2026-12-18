@@ -2226,10 +2226,13 @@ pub fn main(init: std.process.Init) !void {
                     .p4_base_dir = opts.phase4_base_dir,
                     .suite_name = opts.phase4_suite_name,
                     .partition = if (opts.phase3_allow_confirmation) .confirmation else .development,
-                    .promotion_lock_path = opts.phase5_promotion_lock_path,
+                    .promotion_lock_path = opts.phase5_promotion_lock_path orelse opts.p6_lock_path,
                     .photon_rfrt_path = opts.phase2_rfrt_path,
                     .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
-                    .ledger_out_path = opts.ledger_out_path orelse conversion.phase5_recgen.DEFAULT_PHASE5_LEDGER_PATH,
+                    .ledger_out_path = opts.ledger_out_path orelse if (opts.p6_lock_path != null)
+                        "docs/experiments/wsp/phase6_ledger.jsonl"
+                    else
+                        conversion.phase5_recgen.DEFAULT_PHASE5_LEDGER_PATH,
                     .run_id = opts.phase2_run_id,
                     .model_label = opts.phase3_model_label,
                     .horizons_csv = opts.phase5_recgen_horizons_csv,
@@ -2288,6 +2291,8 @@ pub fn main(init: std.process.Init) !void {
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
                     .build_flags = if (opts.p5_build_flags.len > 0) opts.p5_build_flags else null,
                     .binary_path = opts.p5_binary_path,
+                    .source_manifest_path = opts.p5_source_manifest_path,
+                    .dev_selection_criterion = opts.p5_dev_criterion,
                     .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
                     .diagnose_router_isolation = opts.phase6_recgen_diagnose_router,
                 }, out);
@@ -2465,7 +2470,9 @@ pub fn main(init: std.process.Init) !void {
             .export_rfrt_path = opts.export_rfrt_path,
             .photon_rfrt_path = opts.phase2_rfrt_path,
             .native_hint8_rfrt_path = opts.native_hint8_rfrt_path,
-            .ledger_out_path = opts.ledger_out_path orelse if (opts.phase5_promotion_lock_path != null)
+            .ledger_out_path = opts.ledger_out_path orelse if (opts.p6_lock_path != null)
+                "docs/experiments/wsp/phase6_ledger.jsonl"
+            else if (opts.phase5_promotion_lock_path != null)
                 conversion.phase5_capability.DEFAULT_PHASE5_LEDGER_PATH
             else
                 "docs/experiments/wsp/phase4_ledger.jsonl",
@@ -2495,7 +2502,7 @@ pub fn main(init: std.process.Init) !void {
             .per_domain_limit = opts.phase4_per_domain_limit,
             .allow_confirmation = opts.phase3_allow_confirmation,
             .expected_manifest_sha256 = opts.phase4_expected_manifest_sha,
-            .promotion_lock_path = opts.phase5_promotion_lock_path,
+            .promotion_lock_path = opts.phase5_promotion_lock_path orelse opts.p6_lock_path,
             .build_git_sha = opts.p5_build_git_sha,
             .build_flags = opts.p5_build_flags,
             .binary_path = opts.p5_binary_path,
@@ -7043,7 +7050,7 @@ fn runPhase6LockGenerateCli(
         .tokenizer_sha256 = tok_sha,
         .tokenizer_config_sha256 = tok_cfg_sha,
         .chat_template_sha256 = chat_tpl_sha,
-        .chat_format_version = "qwen38_chat_v2",
+        .chat_format_version = conversion.phase5_corpus.QWEN38_CHAT_FORMAT_VERSION,
         .include_assistant_eos = opts.phase5_include_assistant_eos,
         .dev_selection_criterion = if (opts.p5_dev_criterion.len > 0) opts.p5_dev_criterion else "phase6_dev_op_p6_bal",
         .source_manifest_sha256 = source_sha,
