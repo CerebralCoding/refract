@@ -17,6 +17,7 @@ const phase4_corpus = @import("phase4_corpus.zig");
 const phase4_solver = @import("phase4_solver.zig");
 const phase5_lock = @import("phase5_lock.zig");
 const phase5_corpus = @import("phase5_corpus.zig");
+const phase6_corpus = @import("phase6_corpus.zig");
 
 const Device = metal.Device;
 const PhotonKernelLib = metal.PhotonKernelLib;
@@ -497,8 +498,10 @@ fn runG1Compile(
 }
 
 pub const VerifiedG2Suite = struct {
+    allocator: std.mem.Allocator,
     eval_suite: phase4_corpus.LoadedEvalSuite,
     phase5_suite: ?phase5_corpus.LoadedPhase5EvalSuite = null,
+    phase6_windows: ?[]phase6_corpus.LoadedPhase6Window = null,
     lock_verified: bool = false,
     lock_canonical_sha256: ?[64]u8 = null,
     binary_sha256: ?[64]u8 = null,
@@ -506,8 +509,23 @@ pub const VerifiedG2Suite = struct {
     pub fn deinit(self: *VerifiedG2Suite) void {
         self.eval_suite.deinit();
         if (self.phase5_suite) |*s| s.deinit();
+        if (self.phase6_windows) |wins| {
+            for (wins) |*w| w.deinit(self.allocator);
+            self.allocator.free(wins);
+        }
     }
 };
+
+fn phase6DomainToP4(d: phase6_corpus.Phase6Domain) phase4_corpus.DomainKind {
+    return switch (d) {
+        .fineweb_edu => .fineweb_edu,
+        .dolma_books, .scientific_papers => .dolma_prose,
+        .code => .code,
+        .math => .math,
+        .chat => .chat,
+        .multilingual => .multilingual,
+    };
+}
 
 fn resolveG2TokenizerAssets(
     allocator: std.mem.Allocator,
@@ -715,6 +733,7 @@ pub fn verifyAndLoadG2EvalSuite(
 
         const p4_view = try locked.suite.toPhase4EvalSuite(allocator);
         return .{
+            .allocator = allocator,
             .eval_suite = p4_view,
             .phase5_suite = locked.suite,
             .lock_verified = true,
@@ -724,6 +743,63 @@ pub fn verifyAndLoadG2EvalSuite(
     }
 
     const schema_ver = try peekManifestSchemaVersion(allocator, io, man_path);
+    if (schema_ver == phase6_corpus.PHASE6_SCHEMA_VERSION) {
+        // Phase VI Schema v4 manifest loader (strictly fail-closed on `.holdout` without a verified lock).
+        const p6_wins = try phase6_corpus.loadPhase6ManifestSuite(allocator, io, man_path, cfg.suite_name, false);
+        errdefer {
+            for (p6_wins) |*w| w.deinit(allocator);
+            allocator.free(p6_wins);
+        }
+        if (p6_wins.len == 0) return error.EmptyWindowSet;
+
+        const assets = try resolveG2TokenizerAssets(allocator, io, cfg);
+        const man_sha = try phase3_eval.hashFileHex(allocator, io, man_path);
+
+        var out_wins = try allocator.alloc(phase4_corpus.LoadedEvalWindow, p6_wins.len);
+        var init_n: usize = 0;
+        errdefer {
+            for (out_wins[0..init_n]) |*w| w.deinit(allocator);
+            allocator.free(out_wins);
+        }
+        var tgt_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        for (p6_wins, 0..) |w, i| {
+            tgt_hasher.update(&w.target_sha256);
+            out_wins[i] = .{
+                .window_id = try allocator.dupe(u8, w.window_id),
+                .domain = phase6DomainToP4(w.domain),
+                .is_packed = w.packing == .packed_multi_doc,
+                .tokens = try allocator.dupe(u32, w.tokens),
+                .prompt_len = w.prompt_len,
+                .cont_len = w.cont_len,
+                .prompt_sha256 = w.prompt_sha256,
+                .target_sha256 = w.target_sha256,
+                .window_sha256 = w.window_sha256,
+            };
+            init_n += 1;
+        }
+        var tgt_dig: [32]u8 = undefined;
+        tgt_hasher.final(&tgt_dig);
+        const suite_dup = try allocator.dupe(u8, cfg.suite_name);
+        errdefer allocator.free(suite_dup);
+
+        return .{
+            .allocator = allocator,
+            .eval_suite = .{
+                .allocator = allocator,
+                .partition = .development,
+                .suite_name = suite_dup,
+                .manifest_sha256 = man_sha,
+                .tokenizer_sha256 = assets.tokenizer_sha256,
+                .windows = out_wins,
+                .combined_target_sha256 = phase4_corpus.digestToHex(tgt_dig),
+            },
+            .phase5_suite = null,
+            .phase6_windows = p6_wins,
+            .lock_verified = false,
+            .lock_canonical_sha256 = null,
+        };
+    }
+
     if (schema_ver == phase5_corpus.PHASE5_SCHEMA_VERSION) {
         const assets = try phase5_corpus.hashQwen38TokenizerAssets(allocator, io, cfg.hf_dir);
         const phase: phase5_lock.ExecutionPhase = if (cfg.allow_confirmation) .confirmation_eval else .dev_tuning;
@@ -732,6 +808,7 @@ pub fn verifyAndLoadG2EvalSuite(
         errdefer p5_suite.deinit();
         const p4_view = try p5_suite.toPhase4EvalSuite(allocator);
         return .{
+            .allocator = allocator,
             .eval_suite = p4_view,
             .phase5_suite = p5_suite,
             .lock_verified = false,
@@ -781,6 +858,7 @@ pub fn verifyAndLoadG2EvalSuite(
     }
 
     return .{
+        .allocator = allocator,
         .eval_suite = suite,
         .phase5_suite = null,
         .lock_verified = false,
@@ -858,7 +936,7 @@ fn appendG2Phase5LedgerExtras(
             .{ lock_sha, rmask_sha, cfg.build_git_sha, bin_sha },
         );
     }
-    if (verified.phase5_suite != null) {
+    if (verified.phase5_suite != null or verified.phase6_windows != null) {
         try buf.print(
             allocator,
             ",\"chat_assistant_only_nll\":{d:.6},\"chat_assistant_only_ppl\":{d:.6},\"chat_assistant_only_tokens\":{d},\"chat_full_transcript_nll\":{d:.6},\"chat_full_transcript_ppl\":{d:.6},\"chat_full_transcript_tokens\":{d},\"excluded_sep_pad_tokens\":{d}",
@@ -952,6 +1030,12 @@ fn runG2Eval(
         const rm = try allocator.alloc([]const u8, n_eval);
         for (sel_indices.items, 0..) |src_i, dst_i| {
             rm[dst_i] = std.mem.sliceAsBytes(p5s.windows[src_i].roles);
+        }
+        sel_role_masks_buf = rm;
+    } else if (verified.phase6_windows) |p6w| {
+        const rm = try allocator.alloc([]const u8, n_eval);
+        for (sel_indices.items, 0..) |src_i, dst_i| {
+            rm[dst_i] = std.mem.sliceAsBytes(p6w[src_i].roles);
         }
         sel_role_masks_buf = rm;
     }

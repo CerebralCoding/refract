@@ -472,7 +472,7 @@ test "P6-CORPUS: upgraded 2K-8K grounded QA places all evidence outside W=512 & 
         if (t.category == .long_grounded_qa) {
             long_qa_checked += 1;
             try testing.expect(t.verified_prompt_tokens >= 2048);
-            try testing.expectEqual(@as(usize, 2), t.evidence_spans.len);
+            try testing.expectEqual(@as(usize, 3), t.evidence_spans.len);
             const elig_blocks = p6n.eligibleRecallBlockCount((t.verified_prompt_tokens - 1) / 16, 16, 512);
             for (t.evidence_spans) |sp| {
                 try testing.expect(sp.start_tok >= 32); // strictly outside pinned sink block 0 + chat prefix margin
@@ -574,4 +574,144 @@ test "P6-CORPUS-disk-guard: statvfs floor, directory budget, and fail-closed acq
     try p6c.cleanupSafePhase6AcquisitionCache(io, tmp_acq);
     const sz_after = try p6c.computeDirectorySizeBytes(allocator, io, tmp_acq);
     try testing.expectEqual(@as(u64, 0), sz_after);
+}
+
+test "P6-CORPUS-capability-v2: multi-constraint IF verifier, satisfiability, math self-check, and JSONL ledger" {
+    const allocator = testing.allocator;
+    const enc = p6n.TextEncoder{ .synthetic_word = .{} };
+
+    // 1. Multi-constraint IF verifier positive & negative matrix (3 bullets, 3 sents, 18 words, no 'e', start Bright, end gold, kw PRISM)
+    const spec: p6cap.InstructionConstraintSpec = .{
+        .exact_bullet_count = 3,
+        .exact_sentence_count = 3,
+        .exact_word_count = 18,
+        .forbidden_letter = 'e',
+        .required_start_token = "Bright",
+        .required_end_token = "gold",
+        .required_uppercase_keyword = "PRISM",
+        .min_uppercase_words = 1,
+    };
+    const good_if =
+        "<think>Count 6+6+6=18 words, avoid letter e, include PRISM.</think>\n\nANSWER:\n" ++
+        "- Bright PRISM glows softly in dusk.\n" ++
+        "- Warm light shifts across dark rock.\n" ++
+        "- Calm night brings bold solid gold.";
+    const r_ok = p6cap.verifyInstructionFollowingResponse(good_if, spec, true);
+    try testing.expect(r_ok.passed);
+    try testing.expectEqual(p6cap.ParseStatus.ok, r_ok.status);
+
+    // Forbidden letter 'e' inside answer block MUST fail
+    const bad_char =
+        "<think>ok</think>\nANSWER:\n" ++
+        "- Bright PRISM glows softly in dusk.\n" ++
+        "- Warm light shifts over dark rock.\n" ++
+        "- Calm night brings bold solid gold.";
+    try testing.expect(!p6cap.verifyInstructionFollowingResponse(bad_char, spec, true).passed);
+
+    // Wrong word count (17 vs 18) MUST fail
+    const bad_wc =
+        "<think>ok</think>\nANSWER:\n" ++
+        "- Bright PRISM glows in dusk.\n" ++
+        "- Warm light shifts across dark rock.\n" ++
+        "- Calm night brings bold solid gold.";
+    try testing.expect(!p6cap.verifyInstructionFollowingResponse(bad_wc, spec, true).passed);
+
+    // Lowercase keyword (`prism` instead of `PRISM`) MUST fail
+    const bad_kw =
+        "<think>ok</think>\nANSWER:\n" ++
+        "- Bright prism glows softly in dusk.\n" ++
+        "- Warm light shifts across dark rock.\n" ++
+        "- Calm night brings bold solid gold.";
+    try testing.expect(!p6cap.verifyInstructionFollowingResponse(bad_kw, spec, true).passed);
+
+    // Truncated inside <think> MUST fail closed
+    const bad_trunc = "<think>ANSWER:\n- Bright PRISM glows softly in dusk.";
+    const r_trunc = p6cap.verifyInstructionFollowingResponse(bad_trunc, spec, true);
+    try testing.expect(!r_trunc.passed);
+    try testing.expectEqual(p6cap.ParseStatus.truncated_in_think, r_trunc.status);
+
+    // 2. Generated v2 dev & holdout suites: verify IF constraint satisfiability & math ground-truth self-consistency
+    var dev_suite = try p6cap.generatePhase6CapabilitySuite(allocator, enc, .{
+        .partition = .dev,
+        .seed = p6cap.DEFAULT_DEV_CAP_SEED,
+        .thinking_mode = .thinking_low,
+        .tasks_per_category = 12,
+        .long_qa_prompt_tokens = 2048,
+    });
+    defer dev_suite.deinit(allocator);
+
+    for (dev_suite.tasks) |t| {
+        if (t.category == .math) {
+            const rat = t.expected_rational orelse return error.TestUnexpectedResult;
+            const fake_out = try std.fmt.allocPrint(allocator, "<think>ok</think>\nANSWER: {s}", .{t.expected_answer});
+            defer allocator.free(fake_out);
+            try testing.expect(p6cap.verifyMathResponse(fake_out, rat, t.allow_fraction, true).passed);
+        } else if (t.category == .instruction_following) {
+            const ifc = t.if_constraints orelse return error.TestUnexpectedResult;
+            try testing.expect(ifc.forbidden_letter != 0);
+            try testing.expect(ifc.exact_word_count >= 14);
+            // None of the required words may contain the forbidden letter!
+            for ([_][]const u8{ ifc.required_start_token, ifc.required_end_token, ifc.required_uppercase_keyword }) |w| {
+                for (w) |ch| {
+                    try testing.expect(std.ascii.toLower(ch) != ifc.forbidden_letter);
+                }
+            }
+        }
+    }
+
+    // 3. Metadata-only JSONL capability ledger formatter (parseable JSON, paired stats, zero raw text)
+    var nat_oc: [8]p6cap.TaskRunTelemetry = undefined;
+    var cand_oc: [8]p6cap.TaskRunTelemetry = undefined;
+    for (0..8) |i| {
+        const cat = p6cap.CapabilityCategory.ALL[i / 2];
+        nat_oc[i] = .{
+            .task_id = i,
+            .category = cat,
+            .passed = (i % 2 == 0),
+            .status = if (i % 2 == 0) .ok else .wrong_value,
+            .thinking_tokens = 40,
+            .answer_tokens = 10,
+            .total_emitted_tokens = 50,
+            .hit_stop_token = true,
+            .truncated_at_budget = false,
+        };
+        cand_oc[i] = nat_oc[i];
+        if (i == 1) cand_oc[i].passed = true; // 1 cand-only win (n01=1, n10=0)
+    }
+    const line = try p6cap.formatCapabilityLedgerLineJson(allocator, .{
+        .partition = "dev",
+        .thinking_mode = "thinking_low",
+        .task_set_sha256 = &dev_suite.lock_meta.task_set_sha256,
+        .presence_penalty_milli = 0,
+        .long_qa_prompt_tokens = 2048,
+        .model_role = "candidate",
+        .is_native = false,
+        .router_mode = "p6_g2b_ckv_i8",
+        .cache_policy = "causal_salience_hybrid",
+        .kv_precision = "compressed_kv_int8",
+        .swa_window = 512,
+        .recall_k = 32,
+        .group_q = 64,
+        .prefill_route_q = 16,
+        .sticky_beta = 0.25,
+        .xlayer_alpha = 0.50,
+        .native_prefill_chunk = 0,
+    }, &cand_oc, &nat_oc);
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("phase6_capability", obj.get("record_type").?.string);
+    try testing.expectEqualStrings(p6cap.CAPABILITY_VERIFIER_VERSION, obj.get("verifier_version").?.string);
+    try testing.expectEqual(@as(i64, 5), obj.get("passed").?.integer);
+    try testing.expectEqualStrings("11101010", obj.get("pass_mask").?.string);
+    try testing.expectEqualStrings("10101010", obj.get("native_pass_mask").?.string);
+    const paired_obj = obj.get("paired").?.object;
+    try testing.expectEqual(@as(i64, 4), paired_obj.get("n11").?.integer);
+    try testing.expectEqual(@as(i64, 1), paired_obj.get("n01").?.integer);
+    try testing.expectEqual(@as(i64, 0), paired_obj.get("n10").?.integer);
+    try testing.expectEqual(@as(i64, 3), paired_obj.get("n00").?.integer);
+    try testing.expect(obj.get("prompt") == null);
+    try testing.expect(obj.get("response") == null);
 }

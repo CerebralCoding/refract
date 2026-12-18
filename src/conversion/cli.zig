@@ -292,7 +292,7 @@ const CliOptions = struct {
     p6_needle_cells_csv: []const u8 = "fm,f0",
     p6_thinking_mode: conversion.phase6_capability.ThinkingMode = .thinking_low,
     p6_cap_tasks: usize = conversion.phase6_capability.TASKS_PER_CATEGORY,
-    p6_cap_long_qa_tokens: usize = 3072,
+    p6_cap_long_qa_tokens: usize = 4608,
     p6_presence_penalty_milli: u32 = 0,
     p6_lock_path: ?[]const u8 = null,
     p6_strict_v3: bool = false,
@@ -315,6 +315,7 @@ const CliPhase6Mode = enum {
     g1_oracle,
     g0_corpus_build,
     g0_needles,
+    g4_stream_profile,
     g5_capability,
     lock_v3_verify,
 
@@ -322,6 +323,7 @@ const CliPhase6Mode = enum {
         if (std.mem.eql(u8, s, "g1_oracle")) return .g1_oracle;
         if (std.mem.eql(u8, s, "g0_corpus_build")) return .g0_corpus_build;
         if (std.mem.eql(u8, s, "g0_needles")) return .g0_needles;
+        if (std.mem.eql(u8, s, "g4_stream_profile")) return .g4_stream_profile;
         if (std.mem.eql(u8, s, "g5_capability")) return .g5_capability;
         if (std.mem.eql(u8, s, "lock_v3_verify")) return .lock_v3_verify;
         return null;
@@ -5298,6 +5300,7 @@ fn runPhase6Cli(
         .g1_oracle => try runPhase6G1OracleCli(allocator, io, opts, out),
         .g0_corpus_build => try runPhase6CorpusBuildCli(allocator, io, opts, out),
         .g0_needles => try runPhase6NeedlesCli(allocator, io, opts, out),
+        .g4_stream_profile => try runPhase6G4StreamProfileCli(allocator, io, opts, out),
         .g5_capability => try runPhase6CapabilityCli(allocator, io, opts, out),
         .lock_v3_verify => try runPhase6LockVerifyCli(allocator, io, opts, out),
     }
@@ -6269,8 +6272,15 @@ fn verifyP6CapabilityTask(
             p6cap.verifyMathResponse(raw_output, rat, task.allow_fraction, expect_thinking)
         else
             p6cap.verifyCodeResponse(raw_output, task.expected_answer, expect_thinking),
-        .code_reasoning, .instruction_following => p6cap.verifyCodeResponse(raw_output, task.expected_answer, expect_thinking),
-        .long_grounded_qa => p6cap.verifyGroundedQaResponse(raw_output, task.expected_answer, expect_thinking),
+        .code_reasoning => p6cap.verifyCodeResponse(raw_output, task.expected_answer, expect_thinking),
+        .instruction_following => if (task.if_constraints) |spec|
+            p6cap.verifyInstructionFollowingResponse(raw_output, spec, expect_thinking)
+        else
+            p6cap.verifyCodeResponse(raw_output, task.expected_answer, expect_thinking),
+        .long_grounded_qa => if (task.expected_rational) |rat|
+            p6cap.verifyMathResponse(raw_output, rat, task.allow_fraction, expect_thinking)
+        else
+            p6cap.verifyGroundedQaResponse(raw_output, task.expected_answer, expect_thinking),
     };
 }
 
@@ -6281,9 +6291,13 @@ fn runPhase6CapabilityCli(
     out: *Io.Writer,
 ) !void {
     const p6cap = conversion.phase6_capability;
+    const p6o = conversion.phase6_oracle;
     const p6s = conversion.phase6_stats;
     if (opts.native_hint8_rfrt_path == null and opts.phase2_rfrt_path == null) {
         return error.InvalidArguments;
+    }
+    if (opts.ledger_out_path) |ledger_path| {
+        try p6o.validatePhase6LedgerPath(ledger_path);
     }
 
     const is_holdout = (opts.p6_partition == .holdout);
@@ -6396,7 +6410,7 @@ fn runPhase6CapabilityCli(
         defer nsess.deinit();
 
         const outcomes = try allocator.alloc(p6cap.TaskRunTelemetry, n_tasks);
-        errdefer allocator.free(outcomes);
+        nat_telem = outcomes;
         for (suite.tasks, prompt_toks_all, 0..) |t, pt, ti| {
             const pool = metal.c_abi.refract_metal_autorelease_pool_push();
             defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
@@ -6432,8 +6446,6 @@ fn runPhase6CapabilityCli(
                 .truncated_at_budget = (!hit_stop and n_gen >= t.max_new_tokens),
             };
         }
-        nat_telem = outcomes;
-
         const band = p6cap.evaluateNativeCalibrationBand(outcomes, .{});
         try out.print("  [Native] all_in_band={}\n", .{band.all_categories_in_band});
         for (band.per_category) |cb| {
@@ -6441,6 +6453,31 @@ fn runPhase6CapabilityCli(
                 "    {s: <22} {d}/{d} ({d:.1}%) trunc={d:.1}% in_band={}\n",
                 .{ @tagName(cb.category), cb.passed, cb.total, cb.accuracy * 100.0, cb.truncation_rate * 100.0, cb.in_band },
             );
+        }
+        out.flush() catch {};
+
+        if (opts.ledger_out_path) |ledger_path| {
+            const nat_line = try p6cap.formatCapabilityLedgerLineJson(allocator, .{
+                .partition = @tagName(opts.p6_partition),
+                .thinking_mode = @tagName(opts.p6_thinking_mode),
+                .task_set_sha256 = &suite.lock_meta.task_set_sha256,
+                .presence_penalty_milli = opts.p6_presence_penalty_milli,
+                .long_qa_prompt_tokens = opts.p6_cap_long_qa_tokens,
+                .model_role = if (opts.phase4_native_kv_i8) "native_i8" else "native_f32",
+                .is_native = true,
+                .router_mode = "native",
+                .cache_policy = "native",
+                .kv_precision = if (opts.phase4_native_kv_i8) "i8" else "f32",
+                .swa_window = 0,
+                .recall_k = 0,
+                .group_q = 0,
+                .prefill_route_q = 0,
+                .sticky_beta = 0.0,
+                .xlayer_alpha = 0.0,
+                .native_prefill_chunk = pref_chunk,
+            }, outcomes, null);
+            defer allocator.free(nat_line);
+            try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, nat_line);
         }
     }
 
@@ -6489,7 +6526,7 @@ fn runPhase6CapabilityCli(
         }
 
         const outcomes = try allocator.alloc(p6cap.TaskRunTelemetry, n_tasks);
-        errdefer allocator.free(outcomes);
+        cand_telem = outcomes;
         for (suite.tasks, prompt_toks_all, 0..) |t, pt, ti| {
             const pool = metal.c_abi.refract_metal_autorelease_pool_push();
             defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
@@ -6530,14 +6567,44 @@ fn runPhase6CapabilityCli(
                 .truncated_at_budget = (!hit_stop and n_gen >= t.max_new_tokens),
             };
         }
-        cand_telem = outcomes;
-
         var c_pass: usize = 0;
         for (outcomes) |oc| {
             if (oc.passed) c_pass += 1;
         }
         const cp = try p6s.clopperPearson95Ci(c_pass, n_tasks);
+        const c_band = p6cap.evaluateNativeCalibrationBand(outcomes, .{});
         try out.print("  [Candidate] overall={d}/{d} ({d:.1}% CP95=[{d:.1}%,{d:.1}%])\n", .{ c_pass, n_tasks, cp.rate * 100.0, cp.ci_lo * 100.0, cp.ci_hi * 100.0 });
+        for (c_band.per_category) |cb| {
+            try out.print(
+                "    {s: <22} {d}/{d} ({d:.1}%) trunc={d:.1}%\n",
+                .{ @tagName(cb.category), cb.passed, cb.total, cb.accuracy * 100.0, cb.truncation_rate * 100.0 },
+            );
+        }
+        out.flush() catch {};
+
+        if (opts.ledger_out_path) |ledger_path| {
+            const cand_line = try p6cap.formatCapabilityLedgerLineJson(allocator, .{
+                .partition = @tagName(opts.p6_partition),
+                .thinking_mode = @tagName(opts.p6_thinking_mode),
+                .task_set_sha256 = &suite.lock_meta.task_set_sha256,
+                .presence_penalty_milli = opts.p6_presence_penalty_milli,
+                .long_qa_prompt_tokens = opts.p6_cap_long_qa_tokens,
+                .model_role = "candidate",
+                .is_native = false,
+                .router_mode = @tagName(sess.config.sparse_router_mode),
+                .cache_policy = @tagName(sess.config.p5_cache_policy),
+                .kv_precision = @tagName(sess.config.recall_repr_mode),
+                .swa_window = sess.effectiveSwaWindow(),
+                .recall_k = sess.effectiveSparseRecallK(),
+                .group_q = sess.effectivePrefillGroupQ(),
+                .prefill_route_q = sess.config.p6_prefill_route_q,
+                .sticky_beta = sess.config.p6_router_sticky_beta,
+                .xlayer_alpha = sess.config.p6_router_xlayer_alpha,
+                .native_prefill_chunk = 0,
+            }, outcomes, nat_telem);
+            defer allocator.free(cand_line);
+            try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, cand_line);
+        }
     }
 
     if (nat_telem != null and cand_telem != null) {
@@ -6562,6 +6629,183 @@ fn runPhase6CapabilityCli(
             "  [Paired] (both={d}, cand_only={d}, nat_only={d}, fail={d}) diff={d:.2}pp Newcombe95=[{d:.2},{d:.2}]pp McNemar_p2={d:.4}\n",
             .{ n11, n01, n10, n00, nw.diff_pp, nw.ci95_lo_pp, nw.ci95_hi_pp, mc.p_value_two_sided },
         );
+    }
+}
+
+fn runPhase6G4StreamProfileCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p6o = conversion.phase6_oracle;
+    const ledger_path = opts.ledger_out_path orelse p6o.DEFAULT_PHASE6_LEDGER_PATH;
+    try p6o.validatePhase6LedgerPath(ledger_path);
+    const rfrt_path = opts.phase2_rfrt_path orelse return error.InvalidArguments;
+
+    // Strictly development-only (holdout forbidden).
+    const loaded = try loadDevWindowsTokensP6(allocator, io, opts, false);
+    defer {
+        for (loaded.tokens_owned) |w| allocator.free(w);
+        allocator.free(loaded.tokens_owned);
+    }
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var weights = try loadPhotonWeightsP6(allocator, io, &device, rfrt_path);
+    defer weights.deinit();
+
+    const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
+    const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
+    const eff_max_ctx: usize = @max(opts.phase2_max_context, loaded.prompt_len + 128);
+    const turn_trig = try resolveP6TurnTriggerTokensFromOpts(allocator, io, opts);
+
+    const sess_cfg = generation.SessionConfig{
+        .mode = .hier_gen,
+        .max_context_tokens = eff_max_ctx,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = eff_k,
+        .local_swa_window_override = eff_swa,
+        .one_softmax_bg_mode = opts.phase2_one_softmax_bg,
+        .bg_log_w_bias = opts.phase3_bg_log_w_bias,
+        .bg_adaptive_top_m = opts.phase4_bg_top_m,
+        .sparse_router_mode = opts.phase3_router_mode,
+        .router_refresh_interval = opts.phase3_router_refresh,
+        .router_inv_temp = opts.phase3_router_inv_temp,
+        .router_hybrid_alpha = opts.phase3_router_hybrid_alpha,
+        .router_min_layer_frac = opts.phase3_router_min_layer_frac,
+        .use_fused_hint8_decode = opts.phase3_fused_hint8,
+        .recall_repr_mode = opts.phase4_recall_repr,
+        .recall_halo_blocks = opts.phase4_halo_blocks,
+        .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+        .phase5_prefill_mode = opts.p5_prefill_mode,
+        .prefill_group_q = opts.p5_group_q,
+        .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+        .p5_router_mode = opts.p5_router_mode,
+        .p5_cache_policy = opts.p5_cache_policy,
+        .compressed_kv_miss_policy = opts.p5_miss_policy,
+        .p6_router_subblock_count = opts.p6_router_subblock_count,
+        .p6_router_shortlist_alpha = opts.p6_router_shortlist_alpha,
+        .p6_router_submodular_tau = opts.p6_router_submodular_tau,
+        .p6_router_adaptive_cov_thresh = opts.p6_router_adaptive_cov_thresh,
+        .p6_router_k_min = opts.p6_router_k_min,
+        .p6_router_evicted_slack_bias = opts.p6_router_evicted_slack_bias,
+        .p6_causal_turn_trigger_tokens = turn_trig.slice(),
+        .p6_router_sticky_gamma = opts.p6_router_sticky_gamma,
+        .p6_router_sticky_beta = opts.p6_router_sticky_beta,
+        .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
+        .p6_prefill_route_q = opts.p6_prefill_route_q,
+    };
+
+    var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, sess_cfg);
+    defer sess.deinit();
+
+    try out.print(
+        "[P6-G4-STREAM] Profiling {d} dev window(s) (suite={s}, prompt={d}, Q={d}, route_q={d}, W={d}, K={d}, cap={d} MiB)\n",
+        .{ loaded.tokens_owned.len, opts.phase4_suite_name, loaded.prompt_len, opts.p5_group_q, opts.p6_prefill_route_q, eff_swa, eff_k, opts.phase4_kv_cap_mib },
+    );
+
+    const StreamMode = enum { monolithic, chunk_512, chunk_1024, append_4turn };
+    const modes = [_]StreamMode{ .monolithic, .chunk_512, .chunk_1024, .append_4turn };
+
+    for (loaded.tokens_owned, 0..) |w_toks, wi| {
+        const prompt = w_toks[0..loaded.prompt_len];
+        var ref_logits: ?[]f32 = null;
+        defer if (ref_logits) |rl| allocator.free(rl);
+
+        for (modes) |sm| {
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+
+            try sess.reset();
+            sess.prefill_profile.reset();
+
+            var rec = try metal.memory_telemetry.MemoryTelemetryRecorder.init(allocator, &device, 25);
+            defer rec.deinit();
+            rec.bindPhotonObjects(&weights, &sess);
+            rec.setWindowIndex(@intCast(wi));
+            rec.markRuntimeScopeStart();
+            sess.attachMemoryHook(rec.asPhaseHook());
+            defer sess.attachMemoryHook(null);
+
+            const t0 = metal.profiler.hostTimeNs();
+            switch (sm) {
+                .monolithic => try sess.prefill(prompt),
+                .chunk_512 => {
+                    try sess.beginChunkedPrefill(prompt, null, 0, null);
+                    while (!(try sess.stepPrefillChunk(512))) {}
+                },
+                .chunk_1024 => {
+                    try sess.beginChunkedPrefill(prompt, null, 0, null);
+                    while (!(try sess.stepPrefillChunk(1024))) {}
+                },
+                .append_4turn => {
+                    // Non-aligned 4-turn cuts exercising mid-tile & mid-subgroup continuations at 27B.
+                    const q1 = @min(prompt.len, (prompt.len / 4) + 13);
+                    const q2 = @min(prompt.len, (prompt.len / 2) + 7);
+                    const q3 = @min(prompt.len, ((3 * prompt.len) / 4) + 19);
+                    try sess.prefill(prompt[0..q1]);
+                    if (q2 > q1) try sess.appendTokens(prompt[q1..q2]);
+                    if (q3 > q2) try sess.appendTokens(prompt[q2..q3]);
+                    if (prompt.len > q3) try sess.appendTokens(prompt[q3..prompt.len]);
+                },
+            }
+            const wall_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0)) / 1_000_000.0;
+            const cur_logits = try sess.nextLogits();
+
+            var max_abs_diff: f32 = 0.0;
+            if (sm == .monolithic) {
+                ref_logits = try allocator.dupe(f32, cur_logits);
+            } else if (ref_logits) |rl| {
+                for (rl, cur_logits) |a, b| {
+                    max_abs_diff = @max(max_abs_diff, @abs(a - b));
+                }
+            }
+
+            const prof = sess.prefillProfile();
+            const msum = try rec.finishAndSummarize();
+            const gib: f64 = 1024.0 * 1024.0 * 1024.0;
+            try out.print(
+                "  w{d} {s: <12} wall={d:.1}ms cbs={d} waits={d} roll_sync={d} rt_sync={d} max_logit_diff={e:.3} peak_phys={d:.2}GiB peak_drv={d:.2}GiB\n",
+                .{
+                    wi,
+                    @tagName(sm),
+                    wall_ms,
+                    prof.command_buffers_submitted,
+                    prof.gpu_sync_waits,
+                    prof.encoder_rollover_syncs,
+                    prof.routing_readback_syncs,
+                    max_abs_diff,
+                    @as(f64, @floatFromInt(msum.m_peak_runtime_phys_bytes)) / gib,
+                    @as(f64, @floatFromInt(msum.m_driver_runtime_peak_bytes)) / gib,
+                },
+            );
+
+            var line_buf: std.ArrayList(u8) = .empty;
+            defer line_buf.deinit(allocator);
+            try line_buf.print(
+                allocator,
+                "{{\"record_type\":\"p6_g4_stream_profile\",\"run_id\":\"{s}\",\"suite\":\"{s}\",\"window_idx\":{d},\"prompt_len\":{d},\"mode\":\"{s}\",\"group_q\":{d},\"prefill_route_q\":{d}",
+                .{ opts.phase2_run_id, opts.phase4_suite_name, wi, loaded.prompt_len, @tagName(sm), opts.p5_group_q, opts.p6_prefill_route_q },
+            );
+            try line_buf.print(
+                allocator,
+                ",\"wall_ms\":{d:.2},\"command_buffers\":{d},\"gpu_sync_waits\":{d},\"encoder_rollover_syncs\":{d},\"routing_readback_syncs\":{d},\"max_abs_logit_diff\":{e:.6}",
+                .{ wall_ms, prof.command_buffers_submitted, prof.gpu_sync_waits, prof.encoder_rollover_syncs, prof.routing_readback_syncs, max_abs_diff },
+            );
+            try line_buf.print(
+                allocator,
+                ",\"m_peak_runtime_phys_bytes\":{d},\"m_driver_runtime_peak_bytes\":{d},\"m_tracked_runtime_peak_allocated_bytes\":{d},\"mem_summary\":",
+                .{ msum.m_peak_runtime_phys_bytes, msum.m_driver_runtime_peak_bytes, msum.m_tracked_runtime_peak_allocated_bytes },
+            );
+            try msum.appendJson(&line_buf, allocator);
+            try line_buf.append(allocator, '}');
+            try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, line_buf.items);
+        }
     }
 }
 

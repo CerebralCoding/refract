@@ -11,6 +11,7 @@ const phase4_corpus = @import("phase4_corpus.zig");
 const phase5_corpus = @import("phase5_corpus.zig");
 const phase5_lock = @import("phase5_lock.zig");
 const phase5_stats = @import("phase5_stats.zig");
+const phase6_corpus = @import("phase6_corpus.zig");
 
 const Device = metal.Device;
 const PhotonKernelLib = metal.PhotonKernelLib;
@@ -115,6 +116,37 @@ pub const PromptBucket = enum {
         };
     }
 };
+
+pub const RepartitionedSplit = struct {
+    prompt_len: usize,
+    cont_len: usize,
+    repartitioned: bool,
+};
+
+/// Explicitly repartitions a contiguous window `(prompt_len, cont_len)` when the caller requests
+/// explicit nested horizons (`--p5-recgen-horizons 64,256,512,1024,2048`) whose `max_req` exceeds
+/// the manifest's default `cont_len` (e.g. `512` in Phase VI manifests).
+/// Fail-closed: rejects packed multi-doc windows and any window where `total_tokens < 1024 + max_req`.
+pub fn repartitionContiguousWindowForHorizon(
+    prompt_len: usize,
+    cont_len: usize,
+    total_tokens: usize,
+    is_contiguous: bool,
+    max_req: usize,
+) RecGenError!RepartitionedSplit {
+    if (max_req == 0 or total_tokens < prompt_len + cont_len) return error.SilentTruncationForbidden;
+    if (max_req <= cont_len) {
+        return .{ .prompt_len = prompt_len, .cont_len = cont_len, .repartitioned = false };
+    }
+    if (!is_contiguous) return error.SilentTruncationForbidden;
+    const min_needed = std.math.add(usize, 1024, max_req) catch return error.SilentTruncationForbidden;
+    if (total_tokens < min_needed) return error.SilentTruncationForbidden;
+    return .{
+        .prompt_len = total_tokens - max_req,
+        .cont_len = max_req,
+        .repartitioned = true,
+    };
+}
 
 /// Rejects silent truncation unconditionally if `prompt_len + max_horizon` exceeds
 /// either the window's available tokens or the configured `max_context_tokens`.
@@ -1695,6 +1727,7 @@ const SimpleWindow = struct {
     tokens: []u32,
     prompt_len: usize,
     cont_len: usize,
+    is_contiguous: bool = true,
 
     fn deinit(self: *SimpleWindow, allocator: std.mem.Allocator) void {
         allocator.free(self.window_id);
@@ -1702,6 +1735,30 @@ const SimpleWindow = struct {
         allocator.free(self.tokens);
     }
 };
+
+fn phase6DomainToP4(d: phase6_corpus.Phase6Domain) phase4_corpus.DomainKind {
+    return switch (d) {
+        .fineweb_edu => .fineweb_edu,
+        .dolma_books, .scientific_papers => .dolma_prose,
+        .code => .code,
+        .math => .math,
+        .chat => .chat,
+        .multilingual => .multilingual,
+    };
+}
+
+fn peekRecGenManifestSchemaVersion(allocator: std.mem.Allocator, io: Io, man_path: []const u8) !u32 {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, man_path, allocator, .unlimited);
+    defer allocator.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidManifest;
+    const sv = parsed.value.object.get("schema_version") orelse return 2;
+    return switch (sv) {
+        .integer => |iv| std.math.cast(u32, iv) orelse return error.InvalidManifest,
+        else => return error.InvalidManifest,
+    };
+}
 
 fn verifyG6OperatingPointMatchesLock(op: phase5_lock.OperatingPointLock, cfg: G6RecGenCliConfig) !void {
     if (op.load_drafter or cfg.load_drafter) return error.DrafterMustBeDisabled;
@@ -1858,7 +1915,7 @@ pub fn runG6RecGenCli(
     const man_path = cfg.manifest_path orelse try std.fmt.allocPrint(allocator, "{s}/manifests/dev_manifest.json", .{cfg.p4_base_dir});
     defer if (cfg.manifest_path == null) allocator.free(man_path);
 
-    // Load suite (Schema v3 Phase V manifest first, falling back to Phase IV frozen manifest on dev).
+    // Load suite (Schema v4 Phase VI -> Schema v3 Phase V -> Schema v2 Phase IV, strictly fail-closed on holdout/confirmation).
     var wins: std.ArrayList(SimpleWindow) = .empty;
     defer {
         for (wins.items) |*w| w.deinit(allocator);
@@ -1866,17 +1923,36 @@ pub fn runG6RecGenCli(
     }
     var manifest_sha: [64]u8 = @splat('0');
 
-    const p5_try = phase5_corpus.loadPhase5EvalSuite(
-        allocator,
-        io,
-        man_path,
-        cfg.suite_name,
-        assets,
-        if (cfg.partition == .confirmation) .confirmation_eval else .dev_tuning,
-        if (confirm_ticket_opt) |*tk| tk else null,
-    );
-    if (p5_try) |s_val| {
-        var suite = s_val;
+    const schema_ver = try peekRecGenManifestSchemaVersion(allocator, io, man_path);
+    if (schema_ver == phase6_corpus.PHASE6_SCHEMA_VERSION) {
+        const allow_holdout = (cfg.partition == .confirmation and confirm_ticket_opt != null);
+        const p6_wins = try phase6_corpus.loadPhase6ManifestSuite(allocator, io, man_path, cfg.suite_name, allow_holdout);
+        defer {
+            for (p6_wins) |*w| w.deinit(allocator);
+            allocator.free(p6_wins);
+        }
+        manifest_sha = try phase3_eval.hashFileHex(allocator, io, man_path);
+        for (p6_wins) |w| {
+            try wins.append(allocator, .{
+                .window_id = try allocator.dupe(u8, w.window_id),
+                .group_id = try allocator.dupe(u8, if (w.group_keys.len > 0) w.group_keys else w.window_id),
+                .domain = phase6DomainToP4(w.domain),
+                .tokens = try allocator.dupe(u32, w.tokens),
+                .prompt_len = w.prompt_len,
+                .cont_len = w.cont_len,
+                .is_contiguous = (w.packing == .contiguous),
+            });
+        }
+    } else if (schema_ver == phase5_corpus.PHASE5_SCHEMA_VERSION) {
+        var suite = try phase5_corpus.loadPhase5EvalSuite(
+            allocator,
+            io,
+            man_path,
+            cfg.suite_name,
+            assets,
+            if (cfg.partition == .confirmation) .confirmation_eval else .dev_tuning,
+            if (confirm_ticket_opt) |*tk| tk else null,
+        );
         defer suite.deinit();
         manifest_sha = suite.manifest_sha256;
         for (suite.windows) |w| {
@@ -1887,9 +1963,10 @@ pub fn runG6RecGenCli(
                 .tokens = try allocator.dupe(u32, w.tokens),
                 .prompt_len = w.prompt_len,
                 .cont_len = w.cont_len,
+                .is_contiguous = (w.packing == .contiguous),
             });
         }
-    } else |_| {
+    } else {
         if (cfg.partition == .confirmation) return error.ConfirmationRequiresPromotionLock;
         var suite4 = try phase4_corpus.loadFrozenEvalSuite(allocator, io, man_path, cfg.suite_name, &assets.tokenizer_sha256, .{
             .allow_confirmation = false,
@@ -1904,6 +1981,7 @@ pub fn runG6RecGenCli(
                 .tokens = try allocator.dupe(u32, w.tokens),
                 .prompt_len = w.prompt_len,
                 .cont_len = w.cont_len,
+                .is_contiguous = !w.is_packed,
             });
         }
     }
@@ -1916,6 +1994,23 @@ pub fn runG6RecGenCli(
 
     const req_horizons = try parseNestedHorizonsCsv(allocator, cfg.horizons_csv);
     defer allocator.free(req_horizons);
+
+    // Explicit contiguous repartitioning when `--p5-recgen-horizons` requests `max_req > cont_len`
+    // (e.g. `H=64,256,512,1024,2048` on Phase VI contiguous `4k`/`16k` windows with default `cont_len=512`).
+    const max_req_h = req_horizons[req_horizons.len - 1];
+    if (cfg.horizons_explicit and max_req_h > wins.items[0].cont_len) {
+        const orig_p = wins.items[0].prompt_len;
+        const orig_c = wins.items[0].cont_len;
+        for (wins.items[0..n_wins]) |*w| {
+            const sp = try repartitionContiguousWindowForHorizon(w.prompt_len, w.cont_len, w.tokens.len, w.is_contiguous, max_req_h);
+            w.prompt_len = sp.prompt_len;
+            w.cont_len = sp.cont_len;
+        }
+        try out.print(
+            "  [P6-G5.1] Repartitioned {d} contiguous windows for explicit max_H={d}: prompt_len={d} -> {d}, cont_len={d} -> {d}\n",
+            .{ n_wins, max_req_h, orig_p, wins.items[0].prompt_len, orig_c, wins.items[0].cont_len },
+        );
+    }
 
     // Resolve nested horizons without silent truncation: explicit `--p5-recgen-horizons`
     // fails closed if ANY requested horizon exceeds `cont_len` or `max_context_tokens`.
@@ -2210,6 +2305,11 @@ pub fn runG6RecGenCli(
         try sess_rec.prefill(prompt);
         _ = sess_rec.releaseLowerEncoders();
         const low_before = sess_rec.gpu_stats.lower_encoder_decode_dispatches;
+        var rec_post_prefill_snap: ?metal.photon_runtime.MetalCausalSessionSnapshot = if (cfg.diagnose_router_isolation)
+            try sess_rec.captureCausalSnapshot(allocator)
+        else
+            null;
+        defer if (rec_post_prefill_snap) |*snap| snap.deinit();
 
         h_nll_bufs[wi] = try allocator.alloc(f64, max_h);
         r_nll_bufs[wi] = try allocator.alloc(f64, max_h);
@@ -2259,39 +2359,26 @@ pub fn runG6RecGenCli(
         const low_delta = sess_rec.gpu_stats.lower_encoder_decode_dispatches -| low_before;
 
         if (cfg.diagnose_router_isolation) {
-            var sess_rec_fixed = try MetalSession.init(allocator, &device, &photon_kernels, &gpu_w, .{
-                .mode = .rec_gen,
-                .max_context_tokens = cfg.max_context_tokens,
-                .eos_token_id = im_end_opt orelse eos_opt,
-                .sampling = .{ .mode = .greedy },
-                .sparse_recall_top_k_override = cfg.recall_k,
-                .one_softmax_bg_mode = cfg.bg_mode,
-                .bg_log_w_bias = cfg.bg_log_w_bias,
-                .sparse_router_mode = .fixed_trace,
-                .fixed_step_trace = hier_trace_const,
-                .router_seed = cfg.seed,
-                .router_refresh_interval = 1,
-                .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
-                .recall_repr_mode = cfg.recall_repr_mode,
-                .recall_halo_blocks = cfg.recall_halo_blocks,
-                .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
-                .bg_adaptive_top_m = cfg.bg_adaptive_top_m,
-                .phase5_prefill_mode = cfg.p5_prefill_mode,
-                .prefill_group_q = cfg.p5_group_q,
-                .local_swa_window_override = cfg.p5_swa_w,
-                .p5_pin_sink_blocks = cfg.p5_pin_sink_blocks,
-                .p5_router_mode = .legacy,
-                .p5_cache_policy = cfg.p5_cache_policy,
-                .compressed_kv_miss_policy = cfg.p5_miss_policy,
-            });
-            defer sess_rec_fixed.deinit();
-            try sess_rec_fixed.prefill(prompt);
-            _ = sess_rec_fixed.releaseLowerEncoders();
+            // Restore exact post-prefill/post-release `sess_rec` state (eliminates redundant prefill &
+            // avoids prefilling with empty `.fixed_trace`), then replay `hier_trace_const` strictly on decode!
+            try sess_rec.restoreCausalSnapshot(&rec_post_prefill_snap.?);
+            const saved_router_mode = sess_rec.config.sparse_router_mode;
+            const saved_p5_router_mode = sess_rec.config.p5_router_mode;
+            const saved_fixed_trace = sess_rec.config.fixed_step_trace;
+            defer {
+                sess_rec.config.sparse_router_mode = saved_router_mode;
+                sess_rec.config.p5_router_mode = saved_p5_router_mode;
+                sess_rec.config.fixed_step_trace = saved_fixed_trace;
+            }
+            sess_rec.config.sparse_router_mode = .fixed_trace;
+            sess_rec.config.p5_router_mode = .legacy;
+            sess_rec.config.fixed_step_trace = hier_trace_const;
+            sess_rec.fixed_step_trace_cursor = 1;
             for (0..max_h) |s| {
-                const fl = try sess_rec_fixed.nextLogits();
+                const fl = try sess_rec.nextLogits();
                 f_nll_bufs.?[wi][s] = try nllFromLogitsChecked(fl, cont[s]);
                 if (s + 1 < max_h) {
-                    _ = try sess_rec_fixed.stepForcedToken(cont[s]);
+                    _ = try sess_rec.stepForcedToken(cont[s]);
                 }
             }
         }

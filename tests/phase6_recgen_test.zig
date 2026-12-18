@@ -588,3 +588,123 @@ test "P6-G5-RECGEN-live-metal-router-isolation: paired HierGen vs RecGen(free) v
     try testing.expect(rep.horizons[2].router_isolation != null);
     try testing.expect(rep.horizons[2].router_isolation.?.mean_recall_jaccard >= 0.0 and rep.horizons[2].router_isolation.?.mean_recall_jaccard <= 1.0);
 }
+
+test "P6-G5-RECGEN-schema-v4-repartition-and-snapshot-fixed-trace" {
+    const allocator = testing.allocator;
+
+    // 1. Contiguous repartitioning for explicit `H=64..2048` on Schema v4 manifests (cont_len=512).
+    const r_4k = try p5rec.repartitionContiguousWindowForHorizon(4096, 512, 4608, true, 2048);
+    try testing.expectEqual(@as(usize, 2560), r_4k.prompt_len);
+    try testing.expectEqual(@as(usize, 2048), r_4k.cont_len);
+    try testing.expect(r_4k.repartitioned);
+
+    const r_16k = try p5rec.repartitionContiguousWindowForHorizon(16384, 512, 16896, true, 2048);
+    try testing.expectEqual(@as(usize, 14848), r_16k.prompt_len);
+    try testing.expectEqual(@as(usize, 2048), r_16k.cont_len);
+    try testing.expect(r_16k.repartitioned);
+
+    const r_same = try p5rec.repartitionContiguousWindowForHorizon(4096, 512, 4608, true, 512);
+    try testing.expectEqual(@as(usize, 4096), r_same.prompt_len);
+    try testing.expectEqual(@as(usize, 512), r_same.cont_len);
+    try testing.expect(!r_same.repartitioned);
+
+    // Fail-closed on packed multi-doc and insufficient token budget (`1k`: 1536 < 1024 + 2048).
+    try testing.expectError(error.SilentTruncationForbidden, p5rec.repartitionContiguousWindowForHorizon(4096, 512, 4608, false, 2048));
+    try testing.expectError(error.SilentTruncationForbidden, p5rec.repartitionContiguousWindowForHorizon(1024, 512, 1536, true, 2048));
+
+    // 2. Post-prefill snapshot-restored `.fixed_trace` replay eliminates prefill distortion (`#219`).
+    var pw = try buildSyntheticHybridPhotonRecGen(allocator, 2026_6511);
+    defer pw.deinit();
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &device, &pw, .{ .storage_mode = .shared });
+    defer gpu_w.deinit();
+
+    const base_cfg = generation.SessionConfig{
+        .mode = .hier_gen,
+        .max_context_tokens = 256,
+        .sampling = .{ .mode = .greedy },
+        .sparse_recall_top_k_override = 2,
+        .one_softmax_bg_mode = .hier_adaptive,
+        .sparse_router_mode = .p6_g2b_ckv_i8,
+        .recall_repr_mode = .compressed_kv_int8,
+        .recall_kv_cache_cap_mib = 16,
+        .phase5_prefill_mode = .causal_group_frontier,
+        .prefill_group_q = 16,
+        .p5_pin_sink_blocks = 1,
+        .p5_cache_policy = .causal_salience_hybrid,
+        .compressed_kv_miss_policy = .demote_to_bg_summary,
+    };
+    var rec_cfg = base_cfg;
+    rec_cfg.mode = .rec_gen;
+
+    var sess_hier = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, base_cfg);
+    defer sess_hier.deinit();
+    var sess_rec = try metal.MetalSession.init(allocator, &device, &kernels, &gpu_w, rec_cfg);
+    defer sess_rec.deinit();
+
+    var prompt: [80]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % 64);
+    var cont: [16]u32 = undefined;
+    for (&cont, 0..) |*t, i| t.* = @intCast((i * 17 + 3) % 64);
+
+    try sess_hier.prefill(&prompt);
+    try sess_rec.prefill(&prompt);
+    _ = sess_rec.releaseLowerEncoders();
+    const low_before = sess_rec.gpu_stats.lower_encoder_decode_dispatches;
+
+    var rec_snap = try sess_rec.captureCausalSnapshot(allocator);
+    defer rec_snap.deinit();
+
+    var r_nlls: [16]f64 = undefined;
+    var f_nlls: [16]f64 = undefined;
+    var trace_rows: [16][]u32 = undefined;
+    var trace_const: [16][]const u32 = undefined;
+    var trace_n: usize = 0;
+    defer for (trace_rows[0..trace_n]) |r| allocator.free(r);
+
+    for (0..cont.len) |s| {
+        const hl = try sess_hier.nextLogits();
+        const rl = try sess_rec.nextLogits();
+        const sm = try p5rec.computeExactStableKlAndNll(hl, rl, cont[s]);
+        r_nlls[s] = sm.rec_nll;
+        trace_rows[s] = try allocator.dupe(u32, sess_hier.activeRecallBlocks());
+        trace_const[s] = trace_rows[s];
+        trace_n += 1;
+        if (s + 1 < cont.len) {
+            _ = try sess_hier.stepForcedToken(cont[s]);
+            _ = try sess_rec.stepForcedToken(cont[s]);
+        }
+    }
+
+    // Restore post-prefill/post-release snapshot and replay `trace_const` strictly on decode.
+    try sess_rec.restoreCausalSnapshot(&rec_snap);
+    const saved_rm = sess_rec.config.sparse_router_mode;
+    const saved_p5rm = sess_rec.config.p5_router_mode;
+    const saved_ft = sess_rec.config.fixed_step_trace;
+    defer {
+        sess_rec.config.sparse_router_mode = saved_rm;
+        sess_rec.config.p5_router_mode = saved_p5rm;
+        sess_rec.config.fixed_step_trace = saved_ft;
+    }
+    sess_rec.config.sparse_router_mode = .fixed_trace;
+    sess_rec.config.p5_router_mode = .legacy;
+    sess_rec.config.fixed_step_trace = &trace_const;
+    sess_rec.fixed_step_trace_cursor = 1;
+
+    for (0..cont.len) |s| {
+        const fl = try sess_rec.nextLogits();
+        const sm_f = try p5rec.computeExactStableKlAndNll(fl, fl, cont[s]);
+        f_nlls[s] = sm_f.rec_nll;
+        try testing.expect(std.math.isFinite(f_nlls[s]));
+        if (s + 1 < cont.len) {
+            _ = try sess_rec.stepForcedToken(cont[s]);
+        }
+    }
+    // Step 0 post-prefill NLL MUST match bit-identically (zero prefill distortion!) and 0 lower-enc dispatches!
+    try testing.expectEqual(r_nlls[0], f_nlls[0]);
+    try testing.expectEqual(low_before, sess_rec.gpu_stats.lower_encoder_decode_dispatches);
+}

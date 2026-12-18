@@ -3,8 +3,9 @@ const phase4_corpus = @import("phase4_corpus.zig");
 const phase5_corpus = @import("phase5_corpus.zig");
 const phase6_corpus = @import("phase6_corpus.zig");
 const phase6_needles = @import("phase6_needles.zig");
+const phase6_stats = @import("phase6_stats.zig");
 
-pub const CAPABILITY_VERIFIER_VERSION: []const u8 = "phase6_cap_verifier_v1";
+pub const CAPABILITY_VERIFIER_VERSION: []const u8 = "phase6_cap_verifier_v2";
 pub const DEFAULT_DEV_CAP_SEED: u64 = 2026_1218_0701;
 pub const DEFAULT_HOLDOUT_CAP_SEED: u64 = 2026_1218_8803;
 pub const TASKS_PER_CATEGORY: usize = 60;
@@ -87,9 +88,9 @@ pub const ThinkingMode = enum(u8) {
 
     pub fn defaultBudgets(self: ThinkingMode) [CapabilityCategory.ALL.len]usize {
         return switch (self) {
-            .non_thinking => .{ 640, 512, 256, 192 },
-            .thinking_low => .{ 1024, 896, 512, 512 },
-            .thinking_medium => .{ 1536, 1280, 768, 768 },
+            .non_thinking => .{ 640, 512, 384, 384 },
+            .thinking_low => .{ 1024, 896, 768, 768 },
+            .thinking_medium => .{ 1536, 1280, 1024, 1024 },
         };
     }
 };
@@ -590,6 +591,199 @@ pub fn verifyGroundedQaResponse(raw_output: []const u8, expected_answer: []const
     return verifyCodeResponse(raw_output, expected_answer, expect_thinking);
 }
 
+/// Deterministic multi-constraint specification for `instruction_following` tasks (5–6 simultaneous constraints).
+pub const InstructionConstraintSpec = struct {
+    /// `0` = paragraph mode (no bullets allowed); `> 0` = exact number of non-empty `"- "` bullet lines.
+    exact_bullet_count: usize = 0,
+    /// Exact number of sentences ending with `.`, `!`, or `?` (`0` = unchecked).
+    exact_sentence_count: usize = 0,
+    /// Exact total cleaned word count excluding leading `"-"` bullet markers (`0` = unchecked).
+    exact_word_count: usize = 0,
+    /// Lowercase ASCII letter forbidden anywhere (case-insensitive) in the answer block (`0` = none).
+    forbidden_letter: u8 = 0,
+    /// Required opening word (case-insensitive after punctuation strip; empty = unchecked).
+    required_start_token: []const u8 = "",
+    /// Required final word (case-insensitive after punctuation strip; empty = unchecked).
+    required_end_token: []const u8 = "",
+    /// Required ALL-CAPS whole word (strictly case-sensitive; empty = unchecked).
+    required_uppercase_keyword: []const u8 = "",
+    /// Minimum number of ALL-CAPS words (length >= 3) in the answer block.
+    min_uppercase_words: usize = 0,
+};
+
+/// Extracts the full (possibly multi-line) answer block after the LAST `ANSWER:` marker.
+pub fn extractAnchoredAnswerBlock(final_body: []const u8) ?[]const u8 {
+    var search_end = final_body.len;
+    while (search_end >= 6) {
+        const pos = findLastCaseInsensitiveAscii(final_body[0..search_end], "ANSWER") orelse return null;
+        const boundary_ok = (pos == 0) or !std.ascii.isAlphanumeric(final_body[pos - 1]);
+        if (boundary_ok) {
+            var p = pos + 6;
+            while (p < final_body.len and (final_body[p] == '*' or final_body[p] == '_' or final_body[p] == '`' or final_body[p] == ' ')) : (p += 1) {}
+            if (p < final_body.len and final_body[p] == ':') {
+                p += 1;
+                while (p < final_body.len and (final_body[p] == '*' or final_body[p] == '_' or final_body[p] == '`')) : (p += 1) {}
+                var rest = trimAsciiWs(final_body[p..]);
+                // Strip outer fenced code block if model wrapped the answer block in ```...```.
+                if (std.mem.startsWith(u8, rest, "```") and std.mem.endsWith(u8, rest, "```") and rest.len >= 6) {
+                    const inner_start = if (std.mem.indexOfScalarPos(u8, rest, 3, '\n')) |nl| nl + 1 else 3;
+                    if (inner_start < rest.len - 3) {
+                        rest = trimAsciiWs(rest[inner_start .. rest.len - 3]);
+                    }
+                }
+                if (rest.len > 0) return rest;
+            }
+        }
+        search_end = pos;
+    }
+    return null;
+}
+
+fn trimWordPunct(raw: []const u8) []const u8 {
+    return std.mem.trim(u8, raw, ".,!?;:'\"()[]{}*`_~");
+}
+
+fn isAllCapsWord(word: []const u8) bool {
+    if (word.len < 3) return false;
+    var has_alpha = false;
+    for (word) |c| {
+        if (std.ascii.isAlphabetic(c)) {
+            if (!std.ascii.isUpper(c)) return false;
+            has_alpha = true;
+        }
+    }
+    return has_alpha;
+}
+
+/// Strictly verifies all constraints in `InstructionConstraintSpec` after `</think>` and `ANSWER:`.
+pub fn verifyInstructionFollowingResponse(
+    raw_output: []const u8,
+    spec: InstructionConstraintSpec,
+    expect_thinking: bool,
+) VerifyResult {
+    const split = extractPostThink(raw_output, expect_thinking);
+    if (split.truncated_in_think) {
+        return .{ .passed = false, .status = .truncated_in_think, .thinking_chars = split.thinking_body.len };
+    }
+    const block = extractAnchoredAnswerBlock(split.final_body) orelse {
+        return .{
+            .passed = false,
+            .status = .no_answer_tag,
+            .thinking_chars = split.thinking_body.len,
+            .answer_chars = split.final_body.len,
+        };
+    };
+
+    // 1. Forbidden letter check (case-insensitive across the entire answer block).
+    if (spec.forbidden_letter != 0) {
+        const bad_lo = std.ascii.toLower(spec.forbidden_letter);
+        for (block) |c| {
+            if (std.ascii.toLower(c) == bad_lo) {
+                return .{
+                    .passed = false,
+                    .status = .wrong_value,
+                    .extracted_payload = block,
+                    .thinking_chars = split.thinking_body.len,
+                    .answer_chars = split.final_body.len,
+                };
+            }
+        }
+    }
+
+    // 2. Line / bullet structure + word extraction + sentence counting.
+    var bullet_lines: usize = 0;
+    var word_count: usize = 0;
+    var sentence_count: usize = 0;
+    var uppercase_words: usize = 0;
+    var saw_keyword = (spec.required_uppercase_keyword.len == 0);
+    var first_word: []const u8 = "";
+    var last_word: []const u8 = "";
+
+    var line_it = std.mem.splitScalar(u8, block, '\n');
+    while (line_it.next()) |raw_line| {
+        const line = trimAsciiWs(raw_line);
+        if (line.len == 0) continue;
+
+        var content = line;
+        if (spec.exact_bullet_count > 0) {
+            if (!std.mem.startsWith(u8, line, "- ")) {
+                return .{
+                    .passed = false,
+                    .status = .format_mismatch,
+                    .extracted_payload = block,
+                    .thinking_chars = split.thinking_body.len,
+                    .answer_chars = split.final_body.len,
+                };
+            }
+            bullet_lines += 1;
+            content = trimAsciiWs(line[2..]);
+        } else {
+            if (std.mem.startsWith(u8, line, "- ") or std.mem.startsWith(u8, line, "* ")) {
+                return .{
+                    .passed = false,
+                    .status = .format_mismatch,
+                    .extracted_payload = block,
+                    .thinking_chars = split.thinking_body.len,
+                    .answer_chars = split.final_body.len,
+                };
+            }
+        }
+
+        // Count sentence-ending punctuation runs on this line.
+        var in_term = false;
+        for (content) |ch| {
+            const is_term = (ch == '.' or ch == '!' or ch == '?');
+            if (is_term and !in_term) {
+                sentence_count += 1;
+                in_term = true;
+            } else if (!is_term) {
+                in_term = false;
+            }
+        }
+
+        // Tokenize words on this line.
+        var tok_it = std.mem.tokenizeAny(u8, content, " \t\r");
+        while (tok_it.next()) |raw_tok| {
+            const w = trimWordPunct(raw_tok);
+            if (w.len == 0) continue;
+            if (word_count == 0) first_word = w;
+            last_word = w;
+            word_count += 1;
+            if (isAllCapsWord(w)) uppercase_words += 1;
+            if (!saw_keyword and std.mem.eql(u8, w, spec.required_uppercase_keyword)) {
+                saw_keyword = true;
+            }
+        }
+    }
+
+    if (spec.exact_bullet_count > 0 and bullet_lines != spec.exact_bullet_count) {
+        return .{ .passed = false, .status = .format_mismatch, .extracted_payload = block, .thinking_chars = split.thinking_body.len, .answer_chars = split.final_body.len };
+    }
+    if (spec.exact_sentence_count > 0 and sentence_count != spec.exact_sentence_count) {
+        return .{ .passed = false, .status = .format_mismatch, .extracted_payload = block, .thinking_chars = split.thinking_body.len, .answer_chars = split.final_body.len };
+    }
+    if (spec.exact_word_count > 0 and word_count != spec.exact_word_count) {
+        return .{ .passed = false, .status = .wrong_value, .extracted_payload = block, .thinking_chars = split.thinking_body.len, .answer_chars = split.final_body.len };
+    }
+    if (spec.required_start_token.len > 0 and !std.ascii.eqlIgnoreCase(first_word, spec.required_start_token)) {
+        return .{ .passed = false, .status = .wrong_value, .extracted_payload = block, .thinking_chars = split.thinking_body.len, .answer_chars = split.final_body.len };
+    }
+    if (spec.required_end_token.len > 0 and !std.ascii.eqlIgnoreCase(last_word, spec.required_end_token)) {
+        return .{ .passed = false, .status = .wrong_value, .extracted_payload = block, .thinking_chars = split.thinking_body.len, .answer_chars = split.final_body.len };
+    }
+    if (!saw_keyword or uppercase_words < spec.min_uppercase_words) {
+        return .{ .passed = false, .status = .wrong_value, .extracted_payload = block, .thinking_chars = split.thinking_body.len, .answer_chars = split.final_body.len };
+    }
+
+    return .{
+        .passed = true,
+        .status = .ok,
+        .extracted_payload = block,
+        .thinking_chars = split.thinking_body.len,
+        .answer_chars = split.final_body.len,
+    };
+}
+
 // ============================================================================
 // 3. Calibrated Task Suite Generator (Disjoint Dev/Holdout + 2K-8K Outside-W QA)
 // ============================================================================
@@ -607,6 +801,7 @@ pub const Phase6CapabilityTask = struct {
     expected_answer: []u8,
     expected_rational: ?RationalVal = null,
     allow_fraction: bool = false,
+    if_constraints: ?InstructionConstraintSpec = null,
     max_new_tokens: usize,
     /// For `long_grounded_qa`: verified prompt token length & supporting-fact spans
     /// proving every supporting fact lies strictly outside `W=512` and outside sink block `0`.
@@ -626,8 +821,8 @@ pub const CapabilitySuiteConfig = struct {
     thinking_mode: ThinkingMode = .thinking_low,
     presence_penalty_milli: u32 = 0,
     tasks_per_category: usize = TASKS_PER_CATEGORY,
-    /// Target prompt length in tokens for upgraded `long_grounded_qa` (2K-8K, strictly > 4*W).
-    long_qa_prompt_tokens: usize = 3072,
+    /// Target prompt length in tokens for upgraded `long_grounded_qa` (4K-6K default, strictly > 4*W).
+    long_qa_prompt_tokens: usize = 4608,
     swa_window: usize = 512,
     block_size: usize = 16,
     pinned_sink_blocks: usize = 1,
@@ -657,81 +852,133 @@ fn buildLongGroundedQaPrompt(
 ) !struct {
     prompt: []u8,
     expected: []u8,
+    expected_rational: ?RationalVal,
     total_tokens: usize,
     spans: []GroundedEvidenceSpan,
 } {
-    if (target_tokens < swa_window + 12 * block_size) return error.ContextTooSmallForLongQa;
+    if (target_tokens < swa_window + 16 * block_size) return error.ContextTooSmallForLongQa;
 
     const st = splitMix64(seed ^ (@as(u64, @intFromEnum(partition)) *% 0x9e3779b97f4a7c15) ^ (@as(u64, sub_idx) *% 997) ^ item_idx);
     var tag_buf: [14]u8 = undefined;
-    var code_buf: [14]u8 = undefined;
-    var decoy_buf: [14]u8 = undefined;
+    var mid_a_buf: [14]u8 = undefined;
+    var mid_b_buf: [14]u8 = undefined;
+    var ans_buf: [14]u8 = undefined;
+    var bogus_buf: [14]u8 = undefined;
+    var decoy1_buf: [14]u8 = undefined;
+    var decoy2_buf: [14]u8 = undefined;
+    var decoy3_buf: [14]u8 = undefined;
+    var dmid_buf: [14]u8 = undefined;
+
     const tag = phase6_needles.generateOpaqueNonce(&tag_buf, seed ^ 0x5141, partition, target_tokens, item_idx, 1);
-    const ans_code = phase6_needles.generateOpaqueNonce(&code_buf, seed ^ 0x5141, partition, target_tokens, item_idx, 2);
-    const decoy_code = phase6_needles.generateOpaqueNonce(&decoy_buf, seed ^ 0x5141, partition, target_tokens, item_idx, 3);
+    const mid_a = phase6_needles.generateOpaqueNonce(&mid_a_buf, seed ^ 0x5141, partition, target_tokens, item_idx, 2);
+    const mid_b = phase6_needles.generateOpaqueNonce(&mid_b_buf, seed ^ 0x5141, partition, target_tokens, item_idx, 3);
+    const ans_code = phase6_needles.generateOpaqueNonce(&ans_buf, seed ^ 0x5141, partition, target_tokens, item_idx, 4);
+    const bogus_code = phase6_needles.generateOpaqueNonce(&bogus_buf, seed ^ 0x5141, partition, target_tokens, item_idx, 5);
+    const decoy_tag1 = phase6_needles.mutateNearDuplicateKey(&decoy1_buf, tag, st ^ 0x111);
+    const decoy_tag2 = phase6_needles.mutateNearDuplicateKey(&decoy2_buf, tag, st ^ 0x222);
+    const decoy_tag3 = phase6_needles.mutateNearDuplicateKey(&decoy3_buf, tag, st ^ 0x333);
+    const decoy_mid = phase6_needles.mutateNearDuplicateKey(&dmid_buf, mid_a, st ^ 0x444);
 
     const header = try std.fmt.allocPrint(
         allocator,
-        "Operational Archive Dossier #{d} (Partition={s}). Read all sections carefully before answering.\n\n",
+        "Operational Archive Dossier #{d} (Partition={s}). Contains multiple similarly named entities, draft memos, and ratified amendments. Read every section carefully and match exact IDs.\n\n",
         .{ item_idx + 1, @tagName(partition) },
     );
     defer allocator.free(header);
 
     var fact1: []u8 = undefined;
     var fact2: []u8 = undefined;
+    var fact3: []u8 = undefined;
+    var decoy1: []u8 = undefined;
+    var decoy2: []u8 = undefined;
+    var decoy3: []u8 = undefined;
     var question: []u8 = undefined;
     var expected: []u8 = undefined;
+    var exp_rat: ?RationalVal = null;
 
     switch (sub_idx % 4) {
-        0 => { // Policy precedence with superseding amendment
-            const base_cap: u64 = 150 + (st % 200);
-            const amend_cap: u64 = base_cap + 75;
-            fact1 = try std.fmt.allocPrint(allocator, "\n[SECTION 2 - POLICY {s}] Initial throughput quota is {d} GB/day unless amended.\n", .{ tag, base_cap });
-            fact2 = try std.fmt.allocPrint(allocator, "\n[SECTION 7 - AMENDMENT {s}] Effective immediately, Policy {s} throughput quota is revised to {d} GB/day (supersedes Section 2).\n", .{ tag, tag, amend_cap });
-            question = try std.fmt.allocPrint(allocator, "\nBased ONLY on the dossier above, what is the current effective throughput quota in GB/day for Policy {s}? End with exactly one line: ANSWER: <integer>\n", .{tag});
-            expected = try std.fmt.allocPrint(allocator, "{d}", .{amend_cap});
+        0 => { // 3-fact policy net quota with near-duplicate entities & unratified draft
+            const base_cap: i64 = @intCast(220 + (st % 260));
+            const bonus_cap: i64 = @intCast(45 + ((st >> 8) % 95));
+            const deduct_cap: i64 = @intCast(18 + ((st >> 16) % 55));
+            const ans = base_cap + bonus_cap - deduct_cap;
+            fact1 = try std.fmt.allocPrint(allocator, "\n[SECTION 2 - RATIFIED POLICY {s}] Baseline daily throughput quota is {d} GB/day.\n", .{ tag, base_cap });
+            decoy1 = try std.fmt.allocPrint(allocator, "\n[SECTION 3 - RATIFIED POLICY {s}] Baseline daily throughput quota is {d} GB/day (separate division).\n[SECTION 4 - DRAFT MEMO {s} - NOT RATIFIED] Proposed quota {d} GB/day was rejected by review board.\n", .{ decoy_tag1, base_cap + 111, tag, base_cap + 250 });
+            fact2 = try std.fmt.allocPrint(allocator, "\n[SECTION 6 - RATIFIED AMENDMENT {s}] Seasonal expansion adds +{d} GB/day to Policy {s} baseline quota.\n", .{ tag, bonus_cap, tag });
+            decoy2 = try std.fmt.allocPrint(allocator, "\n[SECTION 8 - RATIFIED AMENDMENT {s}] Seasonal expansion adds +{d} GB/day to Policy {s}.\n", .{ decoy_tag2, bonus_cap + 60, decoy_tag2 });
+            fact3 = try std.fmt.allocPrint(allocator, "\n[SECTION 11 - COMPLIANCE DIRECTIVE {s}] Mandatory conservation deducts {d} GB/day from Policy {s}.\n", .{ tag, deduct_cap, tag });
+            decoy3 = try std.fmt.allocPrint(allocator, "\n[SECTION 14 - COMPLIANCE DIRECTIVE {s}] Mandatory conservation deducts {d} GB/day from Policy {s} (does not apply to other IDs).\n", .{ decoy_tag3, deduct_cap + 33, decoy_tag3 });
+            question = try std.fmt.allocPrint(allocator, "\nBased ONLY on ratified entries for exact Policy {s} (ignoring drafts and other IDs), compute its net effective daily throughput quota in GB/day (baseline + seasonal expansion - compliance deduction). End with exactly one line: ANSWER: <integer>\n", .{tag});
+            expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
+            exp_rat = RationalVal.init(ans, 1);
         },
-        1 => { // Cross-section 2-hop entity attribution
-            fact1 = try std.fmt.allocPrint(allocator, "\n[DISPATCH LOG] Unit {s} was reassigned to Relay Sector {s} during quarterly audit.\n", .{ tag, decoy_code });
-            fact2 = try std.fmt.allocPrint(allocator, "\n[SECTOR REGISTRY] Relay Sector {s} uses active cryptographic sign-off token {s}.\n", .{ decoy_code, ans_code });
-            question = try std.fmt.allocPrint(allocator, "\nBased ONLY on the dossier above, what active cryptographic sign-off token governs Unit {s}? End with exactly one line: ANSWER: <token>\n", .{tag});
+        1 => { // 3-hop chain attribution with near-duplicate relays & revoked/standby keys
+            fact1 = try std.fmt.allocPrint(allocator, "\n[DISPATCH LOG - ACTIVE] Unit {s} is routed through Relay Sector {s} (active assignment).\n", .{ tag, mid_a });
+            decoy1 = try std.fmt.allocPrint(allocator, "\n[DISPATCH LOG - ACTIVE] Unit {s} is routed through Relay Sector {s}.\n[DISPATCH LOG - REVOKED] Unit {s} previously used Relay Sector {s} (revoked prior quarter).\n", .{ decoy_tag1, decoy_mid, tag, bogus_code });
+            fact2 = try std.fmt.allocPrint(allocator, "\n[SECTOR REGISTRY - ACTIVE] Relay Sector {s} authenticates against Vault Cluster {s}.\n", .{ mid_a, mid_b });
+            decoy2 = try std.fmt.allocPrint(allocator, "\n[SECTOR REGISTRY - ACTIVE] Relay Sector {s} authenticates against Vault Cluster {s}.\n[VAULT NOTICE - STANDBY INACTIVE] Vault Cluster {s} holds inactive standby key {s}.\n", .{ decoy_mid, bogus_code, mid_b, bogus_code });
+            fact3 = try std.fmt.allocPrint(allocator, "\n[VAULT KEYRING - PRODUCTION] Vault Cluster {s} active production sign-off key is {s}.\n", .{ mid_b, ans_code });
+            decoy3 = try std.fmt.allocPrint(allocator, "\n[VAULT KEYRING - PRODUCTION] Vault Cluster {s} active production sign-off key is {s}.\n", .{ decoy_tag3, decoy_tag2 });
+            question = try std.fmt.allocPrint(allocator, "\nFollowing ONLY active (non-revoked, non-standby) chain links for exact Unit {s} -> Relay Sector -> Vault Cluster, what is the active production sign-off key? End with exactly one line: ANSWER: <key>\n", .{tag});
             expected = try allocator.dupe(u8, ans_code);
         },
-        2 => { // Distributed exception counting across sections
-            const n1: u64 = 12 + (st % 15);
-            const n2: u64 = 8 + ((st >> 8) % 14);
-            const exc: u64 = 3 + ((st >> 16) % 6);
-            fact1 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH A - {s}] Recorded {d} primary alerts and {d} secondary alerts.\n", .{ tag, n1, n2 });
-            fact2 = try std.fmt.allocPrint(allocator, "\n[AUDIT EXEMPTIONS - {s}] Exactly {d} alerts in Batch A were classified as false positives and excluded.\n", .{ tag, exc });
-            question = try std.fmt.allocPrint(allocator, "\nFor {s}, how many net valid alerts remain after subtracting false positives from primary + secondary alerts? End with exactly one line: ANSWER: <integer>\n", .{tag});
-            expected = try std.fmt.allocPrint(allocator, "{d}", .{n1 + n2 - exc});
+        2 => { // 3-section distributed critical alert synthesis with reclassification & decoys
+            const n1: i64 = @intCast(19 + (st % 21));
+            const w1: i64 = @intCast(14 + ((st >> 6) % 18));
+            const n3: i64 = @intCast(13 + ((st >> 12) % 19));
+            const fp1: i64 = @intCast(4 + ((st >> 18) % 8));
+            const esc: i64 = @intCast(3 + ((st >> 24) % 7));
+            const fp2: i64 = @intCast(2 + ((st >> 30) % 6));
+            const ans = n1 + n3 - fp1 + esc - fp2;
+            fact1 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH A - REGION {s}] Logged {d} critical alerts and {d} warning alerts.\n", .{ tag, n1, w1 });
+            decoy1 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH A - REGION {s}] Logged {d} critical alerts and {d} warning alerts.\n", .{ decoy_tag1, n1 + 9, w1 + 5 });
+            fact2 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH B - REGION {s}] Added {d} new critical alerts and dismissed {d} Batch A critical alerts as false positives.\n", .{ tag, n3, fp1 });
+            decoy2 = try std.fmt.allocPrint(allocator, "\n[AUDIT BATCH B - REGION {s}] Added {d} new critical alerts and dismissed {d} alerts as false positives.\n", .{ decoy_tag2, n3 + 7, fp1 + 2 });
+            fact3 = try std.fmt.allocPrint(allocator, "\n[FINAL RECONCILIATION - REGION {s}] Escalated {d} Batch A warning alerts to critical status and removed {d} Batch B critical alerts as duplicates.\n", .{ tag, esc, fp2 });
+            decoy3 = try std.fmt.allocPrint(allocator, "\n[FINAL RECONCILIATION - REGION {s}] Escalated {d} warning alerts to critical status and removed {d} duplicates.\n", .{ decoy_tag3, esc + 4, fp2 + 1 });
+            question = try std.fmt.allocPrint(allocator, "\nFor exact Region {s} ONLY, how many net confirmed CRITICAL alerts remain after combining Batch A, Batch B, and Final Reconciliation? End with exactly one line: ANSWER: <integer>\n", .{tag});
+            expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
+            exp_rat = RationalVal.init(ans, 1);
         },
-        else => { // Temporal superseding bulletin reconstruction
-            fact1 = try std.fmt.allocPrint(allocator, "\n[BULLETIN 2026-03-01] Cluster {s} assigned standby code {s} (provisional).\n", .{ tag, decoy_code });
-            fact2 = try std.fmt.allocPrint(allocator, "\n[BULLETIN 2026-09-14] Cluster {s} finalized production code {s} (revokes provisional 2026-03-01 code).\n", .{ tag, ans_code });
-            question = try std.fmt.allocPrint(allocator, "\nWhat is the finalized production code for Cluster {s}? End with exactly one line: ANSWER: <code>\n", .{tag});
-            expected = try allocator.dupe(u8, ans_code);
+        else => { // 3-section weighted node expenditure minus valid rebate with expired & near-duplicate decoys
+            const units1: i64 = @intCast(11 + (st % 15));
+            const r1: i64 = @intCast(19 + ((st >> 6) % 14));
+            const units2: i64 = @intCast(7 + ((st >> 12) % 13));
+            const r2: i64 = @intCast(27 + ((st >> 18) % 15));
+            const reb: i64 = @intCast(35 + ((st >> 24) % 55));
+            const ans = units1 * r1 + units2 * r2 - reb;
+            fact1 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 1 - PROJECT {s}] Provisioned {d} primary nodes billed at {d} credits/node.\n", .{ tag, units1, r1 });
+            decoy1 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 1 - PROJECT {s}] Provisioned {d} primary nodes billed at {d} credits/node.\n", .{ decoy_tag1, units1 + 4, r1 + 3 });
+            fact2 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 2 - PROJECT {s}] Provisioned {d} auxiliary nodes billed at {d} credits/node.\n", .{ tag, units2, r2 });
+            decoy2 = try std.fmt.allocPrint(allocator, "\n[ALLOCATION LEDGER 2 - PROJECT {s}] Provisioned {d} auxiliary nodes billed at {d} credits/node.\n[EXPIRED VOUCHER - PROJECT {s}] Prior 120-credit voucher expired before billing cycle.\n", .{ decoy_tag2, units2 + 3, r2 + 2, tag });
+            fact3 = try std.fmt.allocPrint(allocator, "\n[BILLING SETTLEMENT - PROJECT {s}] Valid active rebate deducts {d} credits from combined primary + auxiliary node cost.\n", .{ tag, reb });
+            decoy3 = try std.fmt.allocPrint(allocator, "\n[BILLING SETTLEMENT - PROJECT {s}] Valid active rebate deducts {d} credits from node cost.\n", .{ decoy_tag3, reb + 25 });
+            question = try std.fmt.allocPrint(allocator, "\nFor exact Project {s} ONLY, compute the net billing total in credits (primary cost + auxiliary cost - valid active rebate, ignoring expired vouchers and other projects). End with exactly one line: ANSWER: <integer>\n", .{tag});
+            expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
+            exp_rat = RationalVal.init(ans, 1);
         },
     }
     defer allocator.free(fact1);
     defer allocator.free(fact2);
+    defer allocator.free(fact3);
+    defer allocator.free(decoy1);
+    defer allocator.free(decoy2);
+    defer allocator.free(decoy3);
     defer allocator.free(question);
     errdefer allocator.free(expected);
 
-    // Build coherent archive filler paragraphs (non-repetitive numbered technical summaries)
-    // placing fact1 & fact2 strictly AFTER sink block (`>= pinned_sink_blocks * B`) and
-    // strictly BEFORE the final `swa_window + 2*B` tokens!
     var body: std.ArrayList(u8) = .empty;
     errdefer body.deinit(allocator);
 
     try body.appendSlice(allocator, header);
-    // Ensure we clear pinned sink block `0` (>= 32 tokens before fact1).
+    // Clear pinned sink block `0` (>= (pinned_sink_blocks + 3) * B tokens before fact1).
     var para_id: usize = 0;
+    const f1_target = @max((pinned_sink_blocks + 3) * block_size, (target_tokens * 14) / 100);
     while (true) {
         const cur_toks = try encoder.encodeNoSpecial(allocator, body.items);
         const cur_len = cur_toks.len;
         allocator.free(cur_toks);
-        if (cur_len >= (pinned_sink_blocks + 3) * block_size) break;
+        if (cur_len >= f1_target) break;
         const line = try std.fmt.allocPrint(
             allocator,
             "Archive Entry {d}.{d}: Routine telemetry inspection across subsystem node {d} completed within nominal latency bounds with zero checksum mismatches.\n",
@@ -750,13 +997,15 @@ fn buildLongGroundedQaPrompt(
     const f1_end = f1_end_toks.len;
     allocator.free(f1_end_toks);
 
-    // Mid-document coherent filler (~40% of target_tokens)
-    const mid_target = (target_tokens * 45) / 100;
+    // Plant decoy1 between fact1 and fact2.
+    try body.appendSlice(allocator, decoy1);
+
+    const f2_target = (target_tokens * 42) / 100;
     while (true) {
         const cur_toks = try encoder.encodeNoSpecial(allocator, body.items);
         const cur_len = cur_toks.len;
         allocator.free(cur_toks);
-        if (cur_len >= mid_target) break;
+        if (cur_len >= f2_target) break;
         const line = try std.fmt.allocPrint(
             allocator,
             "Maintenance Record {d}-{d}: Thermal calibration drift measured {d} millidegrees on rack {d}; scheduled firmware review deferred to cycle {d}.\n",
@@ -775,17 +1024,53 @@ fn buildLongGroundedQaPrompt(
     const f2_end = f2_end_toks.len;
     allocator.free(f2_end_toks);
 
-    // Tail filler strictly pushing BOTH fact1 and fact2 outside the final `swa_window + 5*B` tokens
-    // (leaving >=1 block margin for chat-template suffix & decode mid-block gap `G_t`)!
-    const q_toks = try encoder.encodeNoSpecial(allocator, question);
-    const q_len = q_toks.len;
-    allocator.free(q_toks);
-    const tail_min_total = @max(target_tokens, f2_end + swa_window + 5 * block_size + q_len);
+    // Plant decoy2 between fact2 and fact3.
+    try body.appendSlice(allocator, decoy2);
 
+    const f3_target = (target_tokens * 66) / 100;
     while (true) {
         const cur_toks = try encoder.encodeNoSpecial(allocator, body.items);
         const cur_len = cur_toks.len;
         allocator.free(cur_toks);
+        if (cur_len >= f3_target) break;
+        const line = try std.fmt.allocPrint(
+            allocator,
+            "Operations Digest {d}/{d}: Replicated shard checksum verified on cluster {d} with {d} archived segments under retention tier {d}.\n",
+            .{ item_idx, para_id, (st +% para_id *% 41) % 128, 120 + ((st +% para_id *% 23) % 700), 1 + (para_id % 4) },
+        );
+        defer allocator.free(line);
+        try body.appendSlice(allocator, line);
+        para_id += 1;
+    }
+
+    const f3_start_toks = try encoder.encodeNoSpecial(allocator, body.items);
+    const f3_start = f3_start_toks.len;
+    allocator.free(f3_start_toks);
+    try body.appendSlice(allocator, fact3);
+    const f3_end_toks = try encoder.encodeNoSpecial(allocator, body.items);
+    const f3_end = f3_end_toks.len;
+    allocator.free(f3_end_toks);
+
+    // Tail filler strictly pushing fact1, fact2, AND fact3 outside the final `swa_window + 5*B` tokens,
+    // while embedding decoy3 inside the local tail as a near-duplicate recency distractor!
+    const q_toks = try encoder.encodeNoSpecial(allocator, question);
+    const q_len = q_toks.len;
+    allocator.free(q_toks);
+    const d3_toks = try encoder.encodeNoSpecial(allocator, decoy3);
+    const d3_len = d3_toks.len;
+    allocator.free(d3_toks);
+    const tail_min_total = @max(target_tokens, f3_end + swa_window + 5 * block_size + q_len);
+
+    var placed_decoy3 = false;
+    while (true) {
+        const cur_toks = try encoder.encodeNoSpecial(allocator, body.items);
+        const cur_len = cur_toks.len;
+        allocator.free(cur_toks);
+        if (!placed_decoy3 and cur_len + d3_len + q_len + 128 >= tail_min_total) {
+            try body.appendSlice(allocator, decoy3);
+            placed_decoy3 = true;
+            continue;
+        }
         if (cur_len + q_len >= tail_min_total) break;
         const line = try std.fmt.allocPrint(
             allocator,
@@ -796,6 +1081,7 @@ fn buildLongGroundedQaPrompt(
         try body.appendSlice(allocator, line);
         para_id += 1;
     }
+    if (!placed_decoy3) try body.appendSlice(allocator, decoy3);
 
     try body.appendSlice(allocator, question);
     const final_toks = try encoder.encodeNoSpecial(allocator, body.items);
@@ -804,20 +1090,22 @@ fn buildLongGroundedQaPrompt(
 
     // Strictly enforce outside-sink, outside-local-W, AND outside decode gap `G_t` (with >=1 block chat margin)!
     const min_ok = (pinned_sink_blocks + 1) * block_size;
-    if (f1_start < min_ok or f2_start < min_ok) return error.SupportingFactInsideSinkBlock;
+    if (f1_start < min_ok or f2_start < min_ok or f3_start < min_ok) return error.SupportingFactInsideSinkBlock;
     const elig_blocks = phase6_needles.eligibleRecallBlockCount((total_tokens - 1) / block_size, block_size, swa_window);
     const max_ok_excl = @min(total_tokens -| swa_window, elig_blocks * block_size) -| block_size;
-    if (f1_end >= max_ok_excl or f2_end >= max_ok_excl) {
+    if (f1_end >= max_ok_excl or f2_end >= max_ok_excl or f3_end >= max_ok_excl) {
         return error.SupportingFactInsideLocalWindow;
     }
 
-    const spans = try allocator.alloc(GroundedEvidenceSpan, 2);
+    const spans = try allocator.alloc(GroundedEvidenceSpan, 3);
     spans[0] = .{ .start_tok = f1_start, .end_tok = f1_end };
     spans[1] = .{ .start_tok = f2_start, .end_tok = f2_end };
+    spans[2] = .{ .start_tok = f3_start, .end_tok = f3_end };
 
     return .{
         .prompt = try body.toOwnedSlice(allocator),
         .expected = expected,
+        .expected_rational = exp_rat,
         .total_tokens = total_tokens,
         .spans = spans,
     };
@@ -848,7 +1136,8 @@ pub fn generatePhase6CapabilitySuite(
 
     var idx: usize = 0;
 
-    // 1. Math (6 tiered subfamilies: systems, modular arithmetic, combinatorics, exact rational, recurrence, weighted multi-step)
+    // 1. Math (6 calibrated multi-step subfamilies: 3x3 linear system, 3-modulus CRT,
+    //    inclusion-exclusion, 2-stage conditional probability, signed recurrence, Fermat modular power)
     for (0..cfg.tasks_per_category) |i| {
         const sub = i % 6;
         const st = splitMix64(cfg.seed ^ (@as(u64, @intFromEnum(cfg.partition)) *% 0x11111) ^ (i *% 131 + 1));
@@ -860,78 +1149,138 @@ pub fn generatePhase6CapabilitySuite(
 
         switch (sub) {
             0 => {
-                sub_name = "linear_system_2x2";
-                const x: i64 = @intCast(5 + (st % 25));
-                const y: i64 = @intCast(4 + ((st >> 8) % 23));
-                const a: i64 = @intCast(2 + ((st >> 16) % 5));
-                const b: i64 = @intCast(2 + ((st >> 24) % 5));
-                const c: i64 = a + 1;
-                const d: i64 = b + 2;
-                const r1 = a * x + b * y;
-                const r2 = c * x + d * y;
-                const ans = 3 * x + 2 * y;
-                prompt = try std.fmt.allocPrint(allocator, "Solve the system {d}x + {d}y = {d} and {d}x + {d}y = {d}. Compute 3x + 2y.\nEnd your response with exactly one line: ANSWER: <integer>", .{ a, b, r1, c, d, r2 });
+                sub_name = "linear_system_3x3";
+                const x: i64 = @as(i64, @intCast(st % 19)) - 7;
+                const y: i64 = @as(i64, @intCast((st >> 6) % 19)) - 6;
+                const z: i64 = @as(i64, @intCast((st >> 12) % 17)) - 5;
+                // Invertible 3x3 integer matrix:
+                // [ a1  3  -1 ]
+                // [  3 -2  c2 ]  det = a1*(-6 - 4*c2) - 3*(9 - c2) - 1*(12 + 2) = -6*a1 - 4*a1*c2 - 27 + 3*c2 - 14
+                // [  1  4   3 ]  For a1 in {2,3,4}, c2 in {2,3,4}: det is strictly <= -63 != 0!
+                const a1: i64 = @intCast(2 + ((st >> 18) % 3));
+                const c2: i64 = @intCast(2 + ((st >> 22) % 3));
+                const r1 = a1 * x + 3 * y - z;
+                const r2 = 3 * x - 2 * y + c2 * z;
+                const r3 = x + 4 * y + 3 * z;
+                const ans = 5 * x - 3 * y + 2 * z;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Solve the integer linear system:\n  {d}x + 3y - z = {d}\n  3x - 2y + {d}z = {d}\n  x + 4y + 3z = {d}\nCompute 5x - 3y + 2z.\nEnd your response with exactly one line: ANSWER: <integer>",
+                    .{ a1, r1, c2, r2, r3 },
+                );
                 expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
                 rat = RationalVal.init(ans, 1).?;
             },
             1 => {
-                sub_name = "modular_power";
-                const base: u64 = 3 + (st % 7);
-                const exp_v: u64 = 5 + ((st >> 8) % 8);
-                const m: u64 = 13 + ((st >> 16) % 19);
-                var acc: u64 = 1;
-                for (0..exp_v) |_| acc = (acc * base) % m;
-                prompt = try std.fmt.allocPrint(allocator, "Compute ({d}^{d}) mod {d}.\nEnd your response with exactly one line: ANSWER: <integer>", .{ base, exp_v, m });
-                expected = try std.fmt.allocPrint(allocator, "{d}", .{acc});
-                rat = RationalVal.init(@intCast(acc), 1).?;
+                sub_name = "crt_3mod_system";
+                const triples = [_][3]u64{
+                    .{ 5, 11, 13 },
+                    .{ 7, 11, 13 },
+                    .{ 5, 11, 17 },
+                    .{ 7, 13, 17 },
+                };
+                const trp = triples[@intCast(st % triples.len)];
+                const m1 = trp[0];
+                const m2 = trp[1];
+                const m3 = trp[2];
+                const prod = m1 * m2 * m3;
+                const r1 = 1 + ((st >> 4) % (m1 - 1));
+                const r2 = 1 + ((st >> 10) % (m2 - 1));
+                const r3 = 1 + ((st >> 16) % (m3 - 1));
+                const min_n: u64 = 150 + ((st >> 24) % 100);
+                var sol: u64 = min_n;
+                while (sol < min_n + prod) : (sol += 1) {
+                    if (sol % m1 == r1 and sol % m2 == r2 and sol % m3 == r3) break;
+                }
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Find the smallest integer n >= {d} satisfying:\n  n = {d} (mod {d})\n  n = {d} (mod {d})\n  n = {d} (mod {d})\nEnd your response with exactly one line: ANSWER: <integer>",
+                    .{ min_n, r1, m1, r2, m2, r3, m3 },
+                );
+                expected = try std.fmt.allocPrint(allocator, "{d}", .{sol});
+                rat = RationalVal.init(@intCast(sol), 1).?;
             },
             2 => {
-                sub_name = "combinatorics_exclusion";
-                const n: u64 = 7 + (st % 6); // 7..12
-                const total_pairs = (n * (n - 1)) / 2;
-                const bad_pairs: u64 = 2 + ((st >> 8) % 4);
-                const ans = total_pairs - bad_pairs;
-                prompt = try std.fmt.allocPrint(allocator, "From {d} distinct servers, how many unordered pairs can be chosen if exactly {d} specific pairs are incompatible?\nEnd your response with exactly one line: ANSWER: <integer>", .{ n, bad_pairs });
-                expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
-                rat = RationalVal.init(@intCast(ans), 1).?;
+                sub_name = "combinatorics_incl_excl";
+                const sets = [_][4]u64{
+                    .{ 6, 10, 15, 4 },
+                    .{ 4, 6, 9, 5 },
+                    .{ 6, 8, 12, 5 },
+                    .{ 8, 10, 12, 7 },
+                };
+                const s4 = sets[@intCast(st % sets.len)];
+                const a = s4[0];
+                const b = s4[1];
+                const c = s4[2];
+                const d = s4[3];
+                const lim: u64 = 420 + ((st >> 6) % 450);
+                var cnt: u64 = 0;
+                for (1..lim + 1) |v| {
+                    if ((v % a == 0 or v % b == 0 or v % c == 0) and (v % d != 0)) cnt += 1;
+                }
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "How many integers from 1 to {d} (inclusive) are divisible by at least one of {d}, {d}, or {d}, AND are NOT divisible by {d}?\nEnd your response with exactly one line: ANSWER: <integer>",
+                    .{ lim, a, b, c, d },
+                );
+                expected = try std.fmt.allocPrint(allocator, "{d}", .{cnt});
+                rat = RationalVal.init(@intCast(cnt), 1).?;
             },
             3 => {
-                sub_name = "exact_rational_prob";
-                const red: u64 = 3 + (st % 6);
-                const blue: u64 = 4 + ((st >> 8) % 6);
-                const tot = red + blue;
-                const num = red * (red - 1);
-                const den = tot * (tot - 1);
+                sub_name = "exact_rational_2stage";
+                const r1: u64 = 3 + (st % 5);
+                const b1: u64 = 3 + ((st >> 6) % 5);
+                const r2: u64 = 4 + ((st >> 12) % 5);
+                const b2: u64 = 4 + ((st >> 18) % 5);
+                const t1 = r1 + b1;
+                const t2 = r2 + b2;
+                // Move 1 random ball from Box A -> Box B, then draw 2 without replacement from Box B:
+                const num = r1 * (r2 + 1) * r2 + b1 * r2 * (r2 - 1);
+                const den = t1 * (t2 + 1) * t2;
                 rat = RationalVal.init(@intCast(num), @intCast(den)).?;
                 allow_frac = true;
-                prompt = try std.fmt.allocPrint(allocator, "An urn contains {d} red and {d} blue tokens. Two tokens are drawn without replacement. What is the exact probability both are red, as a reduced fraction p/q?\nEnd your response with exactly one line: ANSWER: <p/q>", .{ red, blue });
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Box A contains {d} red and {d} blue tokens. Box B contains {d} red and {d} blue tokens. First, one token is chosen uniformly at random from Box A and transferred into Box B. Next, two tokens are drawn without replacement from Box B. What is the exact probability that both tokens drawn from Box B are red, as a reduced fraction p/q?\nEnd your response with exactly one line: ANSWER: <p/q>",
+                    .{ r1, b1, r2, b2 },
+                );
                 expected = try std.fmt.allocPrint(allocator, "{d}/{d}", .{ rat.num, rat.den });
             },
             4 => {
-                sub_name = "linear_recurrence";
-                const a0: i64 = @intCast(2 + (st % 5));
-                const a1: i64 = @intCast(3 + ((st >> 8) % 6));
+                sub_name = "signed_recurrence_a8";
+                const a0: i64 = @as(i64, @intCast(st % 7)) - 2;
+                const a1: i64 = @as(i64, @intCast((st >> 6) % 7)) - 1;
                 var p2 = a0;
                 var p1 = a1;
                 var cur: i64 = 0;
-                for (2..7) |_| {
-                    cur = 2 * p1 - p2 + 3;
+                for (2..9) |n_step| {
+                    cur = 2 * p1 - 3 * p2 + @as(i64, @intCast(n_step));
                     p2 = p1;
                     p1 = cur;
                 }
-                prompt = try std.fmt.allocPrint(allocator, "A sequence satisfies a_0 = {d}, a_1 = {d}, and a_n = 2*a_{{n-1}} - a_{{n-2}} + 3 for n >= 2. Find a_6.\nEnd your response with exactly one line: ANSWER: <integer>", .{ a0, a1 });
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "A sequence satisfies a_0 = {d}, a_1 = {d}, and a_n = 2*a_{{n-1}} - 3*a_{{n-2}} + n for n >= 2. Compute a_8.\nEnd your response with exactly one line: ANSWER: <integer>",
+                    .{ a0, a1 },
+                );
                 expected = try std.fmt.allocPrint(allocator, "{d}", .{cur});
                 rat = RationalVal.init(cur, 1).?;
             },
             else => {
-                sub_name = "weighted_cost";
-                const qty1: u64 = 12 + (st % 20);
-                const p1: u64 = 17 + ((st >> 8) % 15);
-                const qty2: u64 = 9 + ((st >> 16) % 18);
-                const p2: u64 = 23 + ((st >> 24) % 14);
-                const disc: u64 = 25 + ((st >> 32) % 40);
-                const ans = qty1 * p1 + qty2 * p2 - disc;
-                prompt = try std.fmt.allocPrint(allocator, "A shipment includes {d} units at {d} credits each and {d} units at {d} credits each, minus a {d}-credit rebate. What is the total cost in credits?\nEnd your response with exactly one line: ANSWER: <integer>", .{ qty1, p1, qty2, p2, disc });
+                sub_name = "fermat_mod_power";
+                const primes = [_]u64{ 29, 31, 37, 41, 43, 47 };
+                const m = primes[@intCast(st % primes.len)];
+                const base: u64 = 5 + ((st >> 6) % 11);
+                const exp_v: u64 = 53 + ((st >> 12) % 41);
+                const shift: u64 = 7 + ((st >> 20) % 19);
+                var acc: u64 = 1;
+                for (0..exp_v) |_| acc = (acc * base) % m;
+                const ans = (acc + shift) % m;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Compute ({d}^{d} + {d}) mod {d} (where {d} is prime).\nEnd your response with exactly one line: ANSWER: <integer>",
+                    .{ base, exp_v, shift, m, m },
+                );
                 expected = try std.fmt.allocPrint(allocator, "{d}", .{ans});
                 rat = RationalVal.init(@intCast(ans), 1).?;
             },
@@ -1025,54 +1374,164 @@ pub fn generatePhase6CapabilitySuite(
         t_init += 1;
     }
 
-    // 3. Instruction Following (6 deterministic structural subfamilies)
+    // 3. Instruction Following (6 multi-constraint verifiable subfamilies: 5–6 simultaneous constraints)
+    const IfWordPool = struct {
+        bad_ch: u8,
+        starts: [6][]const u8,
+        ends: [6][]const u8,
+        keywords: [6][]const u8,
+    };
+    const if_pools = [_]IfWordPool{
+        .{
+            .bad_ch = 'e',
+            .starts = .{ "Bright", "Calm", "Cold", "Swift", "Bold", "Warm" },
+            .ends = .{ "gold", "dusk", "rock", "wind", "dawn", "frost" },
+            .keywords = .{ "PRISM", "QUARTZ", "ORBIT", "SIGNAL", "MATRIX", "CARBON" },
+        },
+        .{
+            .bad_ch = 'a',
+            .starts = .{ "Swift", "Cold", "Bright", "Bold", "Firm", "Crisp" },
+            .ends = .{ "gold", "dusk", "rock", "wind", "frost", "mist" },
+            .keywords = .{ "PRISM", "ORBIT", "CIPHER", "SUMMIT", "VECTOR", "PULSE" },
+        },
+        .{
+            .bad_ch = 'i',
+            .starts = .{ "Calm", "Cold", "Bold", "Warm", "Strong", "Clear" },
+            .ends = .{ "gold", "dusk", "rock", "dawn", "frost", "stone" },
+            .keywords = .{ "QUARTZ", "VECTOR", "CARBON", "COBALT", "BEACON", "SOLAR" },
+        },
+        .{
+            .bad_ch = 'o',
+            .starts = .{ "Bright", "Calm", "Swift", "Warm", "Crisp", "Clear" },
+            .ends = .{ "dusk", "wind", "dawn", "mist", "peak", "sand" },
+            .keywords = .{ "PRISM", "QUARTZ", "SIGNAL", "MATRIX", "SUMMIT", "PULSE" },
+        },
+        .{
+            .bad_ch = 's',
+            .starts = .{ "Bright", "Calm", "Cold", "Bold", "Warm", "Clear" },
+            .ends = .{ "gold", "rock", "wind", "dawn", "peak", "moon" },
+            .keywords = .{ "ORBIT", "MATRIX", "CARBON", "COBALT", "BEACON", "VECTOR" },
+        },
+        .{
+            .bad_ch = 'r',
+            .starts = .{ "Calm", "Cold", "Bold", "Mild", "Deep", "Keen" },
+            .ends = .{ "gold", "dusk", "wind", "dawn", "mist", "peak" },
+            .keywords = .{ "SIGNAL", "SUMMIT", "PULSE", "COBALT", "BEACON", "ZENITH" },
+        },
+    };
+    const if_topics = [_][]const u8{
+        "a coastal lighthouse at dusk",
+        "a mountain observatory in winter",
+        "an ocean research ship",
+        "a botanical glass conservatory",
+        "a desert solar station",
+        "a deep canyon expedition",
+    };
+
     for (0..cfg.tasks_per_category) |i| {
         const sub = i % 6;
         const st = splitMix64(cfg.seed ^ (@as(u64, @intFromEnum(cfg.partition)) *% 0x33333) ^ (i *% 167 + 13));
-        var tag_buf: [14]u8 = undefined;
-        const tag = phase6_needles.generateOpaqueNonce(&tag_buf, cfg.seed ^ 0x4946, cfg.partition, 0, i, 1);
+        const pool = if_pools[(sub + @as(usize, @intCast(st % if_pools.len))) % if_pools.len];
+        const start_tok = pool.starts[@intCast((st >> 4) % 6)];
+        const end_tok = pool.ends[@intCast((st >> 9) % 6)];
+        const kw = pool.keywords[@intCast((st >> 14) % 6)];
+        const topic = if_topics[@intCast((st >> 19) % if_topics.len)];
 
+        var spec: InstructionConstraintSpec = .{
+            .forbidden_letter = pool.bad_ch,
+            .required_start_token = start_tok,
+            .required_end_token = end_tok,
+            .required_uppercase_keyword = kw,
+            .min_uppercase_words = 1,
+        };
         var prompt: []u8 = undefined;
-        var expected: []u8 = undefined;
         var sub_name: []const u8 = undefined;
 
         switch (sub) {
             0 => {
-                sub_name = "exact_json_object";
-                const n = 10 + (st % 80);
-                prompt = try std.fmt.allocPrint(allocator, "Output ONLY valid minified JSON with exact keys `id` and `count` where `id` is \"{s}\" and `count` is {d}. End with: ANSWER: <json>", .{ tag, n });
-                expected = try std.fmt.allocPrint(allocator, "{{\"id\":\"{s}\",\"count\":{d}}}", .{ tag, n });
+                sub_name = "bullet3_lipogram_18w";
+                spec.exact_bullet_count = 3;
+                spec.exact_sentence_count = 3;
+                spec.exact_word_count = 18;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Write a short note about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines, each starting with `- ` and ending with a period (3 sentences total).\n2. Exactly 18 words in total across all 3 bullets (excluding the leading `-` symbols).\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. The very first word of bullet 1 must be `{s}`.\n5. The very last word of bullet 3 must be `{s}`.\n6. Include the exact ALL-CAPS word `{s}`.\nPut your final output immediately after `ANSWER:` on the next line.",
+                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                );
             },
             1 => {
-                sub_name = "csv_row_exact";
-                const v = 100 + (st % 800);
-                prompt = try std.fmt.allocPrint(allocator, "Format a single CSV row `code,value,status` with code={s}, value={d}, status=OK (no spaces). End with: ANSWER: <row>", .{ tag, v });
-                expected = try std.fmt.allocPrint(allocator, "{s},{d},OK", .{ tag, v });
+                sub_name = "para3_lipogram_21w";
+                spec.exact_bullet_count = 0;
+                spec.exact_sentence_count = 3;
+                spec.exact_word_count = 21;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Write a single paragraph (no bullet lists) about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 sentences (each ending with `.`, `!`, or `?`).\n2. Exactly 21 words in total.\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. Start with the exact word `{s}`.\n5. End with the exact word `{s}` (before the final punctuation).\n6. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your paragraph.",
+                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                );
             },
             2 => {
-                sub_name = "sorted_keys_list";
-                prompt = try std.fmt.allocPrint(allocator, "Sort these identifiers alphabetically and join with a single hyphen: delta, alpha, gamma, beta.\nEnd with: ANSWER: <joined>", .{});
-                expected = try allocator.dupe(u8, "alpha-beta-delta-gamma");
+                sub_name = "bullet4_lipogram_24w";
+                spec.exact_bullet_count = 4;
+                spec.exact_sentence_count = 4;
+                spec.exact_word_count = 24;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Write a field log about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 4 bullet lines, each starting with `- ` and containing 1 sentence (4 sentences total).\n2. Exactly 24 words total across all 4 bullets (excluding the leading `-` markers).\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. The first word of bullet 1 must be `{s}`.\n5. The final word of bullet 4 must be `{s}`.\n6. Include the exact ALL-CAPS keyword `{s}`.\nOutput `ANSWER:` followed by the 4 bullet lines.",
+                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                );
             },
             3 => {
-                sub_name = "uppercase_transform";
-                prompt = try std.fmt.allocPrint(allocator, "Convert `refract_p6_{d}` to ALL UPPERCASE with hyphens replacing underscores.\nEnd with: ANSWER: <text>", .{10 + (st % 89)});
-                expected = try std.fmt.allocPrint(allocator, "REFRACT-P6-{d}", .{10 + (st % 89)});
+                sub_name = "para2_two_allcaps_16w";
+                spec.exact_bullet_count = 0;
+                spec.exact_sentence_count = 2;
+                spec.exact_word_count = 16;
+                spec.min_uppercase_words = 2;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Write a concise summary about {s} (no bullet lists) obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 2 sentences.\n2. Exactly 16 words in total.\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. First word must be `{s}`; final word must be `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 2 ALL-CAPS words (each 3+ letters, including `{s}`).\nOutput `ANSWER:` followed by your 2 sentences.",
+                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw, kw },
+                );
             },
             4 => {
-                sub_name = "reverse_tokens";
-                const n1 = 10 + (st % 40);
-                const n2 = 50 + ((st >> 8) % 40);
-                prompt = try std.fmt.allocPrint(allocator, "Reverse the order of `{d}:{d}:{s}` separated by colons.\nEnd with: ANSWER: <text>", .{ n1, n2, tag });
-                expected = try std.fmt.allocPrint(allocator, "{s}:{d}:{d}", .{ tag, n2, n1 });
+                sub_name = "bullet3_two_allcaps_21w";
+                spec.exact_bullet_count = 3;
+                spec.exact_sentence_count = 3;
+                spec.exact_word_count = 21;
+                spec.min_uppercase_words = 2;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Write a brief report about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines starting with `- `, each ending with a period (3 sentences total).\n2. Exactly 21 words total across all 3 bullets (excluding leading `-` symbols).\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. First word of bullet 1 must be `{s}`; last word of bullet 3 must be `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 2 ALL-CAPS words of 3+ letters.\nOutput `ANSWER:` followed by the 3 bullets.",
+                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                );
             },
             else => {
-                sub_name = "bracket_envelope";
-                prompt = try std.fmt.allocPrint(allocator, "Wrap `{s}` in double square brackets with no inner spaces.\nEnd with: ANSWER: <text>", .{tag});
-                expected = try std.fmt.allocPrint(allocator, "[[{s}]]", .{tag});
+                sub_name = "para2_lipogram_14w";
+                spec.exact_bullet_count = 0;
+                spec.exact_sentence_count = 2;
+                spec.exact_word_count = 14;
+                prompt = try std.fmt.allocPrint(
+                    allocator,
+                    "Write a compact dispatch about {s} (no bullets) obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 2 sentences.\n2. Exactly 14 words total.\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. Begin with `{s}` and end with `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your 2 sentences.",
+                    .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
+                );
             },
         }
 
+        const expected = try std.fmt.allocPrint(
+            allocator,
+            "bullets={d};sents={d};words={d};no={c};start={s};end={s};kw={s};min_uc={d}",
+            .{
+                spec.exact_bullet_count,
+                spec.exact_sentence_count,
+                spec.exact_word_count,
+                spec.forbidden_letter,
+                spec.required_start_token,
+                spec.required_end_token,
+                spec.required_uppercase_keyword,
+                spec.min_uppercase_words,
+            },
+        );
         suite_hasher.update(prompt);
         suite_hasher.update(expected);
         tasks[idx] = .{
@@ -1081,13 +1540,14 @@ pub fn generatePhase6CapabilitySuite(
             .subfamily = sub_name,
             .prompt = prompt,
             .expected_answer = expected,
+            .if_constraints = spec,
             .max_new_tokens = budgets[CapabilityCategory.instruction_following.idx()],
         };
         idx += 1;
         t_init += 1;
     }
 
-    // 4. Upgraded Long-Context Grounded QA (2K-8K tokens, ALL supporting facts strictly outside W=512!)
+    // 4. Upgraded Long-Context Grounded QA (4K-6K tokens, 3 supporting facts strictly outside W=512 + near-duplicate distractors!)
     for (0..cfg.tasks_per_category) |i| {
         const sub = i % 4;
         const built = try buildLongGroundedQaPrompt(
@@ -1103,10 +1563,10 @@ pub fn generatePhase6CapabilitySuite(
             cfg.pinned_sink_blocks,
         );
         const sub_name: []const u8 = switch (sub) {
-            0 => "long_policy_precedence",
-            1 => "long_2hop_attribution",
-            2 => "long_exception_count",
-            else => "long_temporal_supersede",
+            0 => "long_3fact_policy_net_quota",
+            1 => "long_3hop_chain_token",
+            2 => "long_3section_net_audit",
+            else => "long_3section_weighted_rebate",
         };
         suite_hasher.update(built.prompt);
         suite_hasher.update(built.expected);
@@ -1116,6 +1576,7 @@ pub fn generatePhase6CapabilitySuite(
             .subfamily = sub_name,
             .prompt = built.prompt,
             .expected_answer = built.expected,
+            .expected_rational = built.expected_rational,
             .max_new_tokens = budgets[CapabilityCategory.long_grounded_qa.idx()],
             .verified_prompt_tokens = built.total_tokens,
             .evidence_spans = built.spans,
@@ -1229,4 +1690,149 @@ pub fn evaluateNativeCalibrationBand(
         .per_category = per_cat,
         .all_categories_in_band = all_ok,
     };
+}
+
+// ============================================================================
+// 5. Metadata-Only JSONL Ledger Formatter (Zero Raw Prompts or Model Responses)
+// ============================================================================
+
+pub const CapabilityLedgerRecordMeta = struct {
+    partition: []const u8,
+    thinking_mode: []const u8,
+    task_set_sha256: []const u8,
+    presence_penalty_milli: u32,
+    long_qa_prompt_tokens: usize,
+    model_role: []const u8,
+    is_native: bool,
+    router_mode: []const u8,
+    cache_policy: []const u8,
+    kv_precision: []const u8,
+    swa_window: u32,
+    recall_k: u32,
+    group_q: u32,
+    prefill_route_q: u32,
+    sticky_beta: f32,
+    xlayer_alpha: f32,
+    native_prefill_chunk: usize,
+};
+
+/// Formats one metadata-only JSONL record for `phase6_capability` (hashes, config, per-category
+/// accuracy/truncation/in_band, Clopper-Pearson 95% CI, binary `'0'`/`'1'` pass masks, and optional
+/// paired McNemar/Newcombe statistics — ZERO raw text, prompts, or responses).
+pub fn formatCapabilityLedgerLineJson(
+    allocator: std.mem.Allocator,
+    meta: CapabilityLedgerRecordMeta,
+    outcomes: []const TaskRunTelemetry,
+    native_outcomes_opt: ?[]const TaskRunTelemetry,
+) ![]u8 {
+    if (outcomes.len == 0) return error.ZeroTasks;
+    const band = evaluateNativeCalibrationBand(outcomes, .{});
+
+    var total_pass: usize = 0;
+    var total_trunc: usize = 0;
+    for (outcomes) |oc| {
+        if (oc.passed) total_pass += 1;
+        if (oc.truncated_at_budget or oc.status == .truncated_in_think) total_trunc += 1;
+    }
+    const cp = try phase6_stats.clopperPearson95Ci(total_pass, outcomes.len);
+    const trunc_rate = @as(f64, @floatFromInt(total_trunc)) / @as(f64, @floatFromInt(outcomes.len));
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.print(
+        allocator,
+        "{{\"record_type\":\"phase6_capability\",\"verifier_version\":\"{s}\",\"partition\":\"{s}\",\"thinking_mode\":\"{s}\",\"task_set_sha256\":\"{s}\",\"presence_penalty_milli\":{d},\"long_qa_prompt_tokens\":{d},\"model_role\":\"{s}\",\"is_native\":{},\"router_mode\":\"{s}\",\"cache_policy\":\"{s}\",\"kv_precision\":\"{s}\"",
+        .{
+            CAPABILITY_VERIFIER_VERSION,
+            meta.partition,
+            meta.thinking_mode,
+            meta.task_set_sha256,
+            meta.presence_penalty_milli,
+            meta.long_qa_prompt_tokens,
+            meta.model_role,
+            meta.is_native,
+            meta.router_mode,
+            meta.cache_policy,
+            meta.kv_precision,
+        },
+    );
+    try buf.print(
+        allocator,
+        ",\"swa_window\":{d},\"recall_k\":{d},\"group_q\":{d},\"prefill_route_q\":{d},\"sticky_beta\":{d:.4},\"xlayer_alpha\":{d:.4},\"native_prefill_chunk\":{d},\"num_tasks\":{d},\"passed\":{d},\"accuracy\":{d:.6},\"cp95_lo\":{d:.6},\"cp95_hi\":{d:.6},\"truncated\":{d},\"truncation_rate\":{d:.6},\"all_in_band\":{}",
+        .{
+            meta.swa_window,
+            meta.recall_k,
+            meta.group_q,
+            meta.prefill_route_q,
+            meta.sticky_beta,
+            meta.xlayer_alpha,
+            meta.native_prefill_chunk,
+            outcomes.len,
+            total_pass,
+            cp.rate,
+            cp.ci_lo,
+            cp.ci_hi,
+            total_trunc,
+            trunc_rate,
+            band.all_categories_in_band,
+        },
+    );
+
+    try buf.appendSlice(allocator, ",\"per_category\":{");
+    for (band.per_category, 0..) |cb, ci| {
+        if (ci > 0) try buf.append(allocator, ',');
+        try buf.print(
+            allocator,
+            "\"{s}\":{{\"passed\":{d},\"total\":{d},\"accuracy\":{d:.6},\"truncated\":{d},\"truncation_rate\":{d:.6},\"in_band\":{},\"floor_trapped\":{},\"ceiling_trapped\":{},\"truncation_excessive\":{}}}",
+            .{
+                @tagName(cb.category),
+                cb.passed,
+                cb.total,
+                cb.accuracy,
+                cb.truncated_count,
+                cb.truncation_rate,
+                cb.in_band,
+                cb.floor_trapped,
+                cb.ceiling_trapped,
+                cb.truncation_excessive,
+            },
+        );
+    }
+    try buf.appendSlice(allocator, "},\"pass_mask\":\"");
+    for (outcomes) |oc| try buf.append(allocator, if (oc.passed) '1' else '0');
+    try buf.append(allocator, '"');
+
+    if (native_outcomes_opt) |nat_oc| {
+        if (nat_oc.len == outcomes.len) {
+            var n11: usize = 0;
+            var n10: usize = 0;
+            var n01: usize = 0;
+            var n00: usize = 0;
+            for (nat_oc, outcomes) |nt, ct| {
+                if (nt.passed and ct.passed) {
+                    n11 += 1;
+                } else if (nt.passed and !ct.passed) {
+                    n10 += 1;
+                } else if (!nt.passed and ct.passed) {
+                    n01 += 1;
+                } else {
+                    n00 += 1;
+                }
+            }
+            const mc = phase6_stats.exactMcNemarTest(n01, n10);
+            const nc = try phase6_stats.newcombePairedDiff95Ci(n11, n01, n10, n00);
+            try buf.print(
+                allocator,
+                ",\"paired\":{{\"n11\":{d},\"n10\":{d},\"n01\":{d},\"n00\":{d},\"diff_pp\":{d:.4},\"nc95_lo_pp\":{d:.4},\"nc95_hi_pp\":{d:.4},\"nc_one_sided_95_lo_pp\":{d:.4},\"mcnemar_p_two_sided\":{d:.6}}}",
+                .{ n11, n10, n01, n00, nc.diff_pp, nc.ci95_lo_pp, nc.ci95_hi_pp, nc.one_sided_95_lo_pp, mc.p_value_two_sided },
+            );
+            try buf.appendSlice(allocator, ",\"native_pass_mask\":\"");
+            for (nat_oc) |nt| try buf.append(allocator, if (nt.passed) '1' else '0');
+            try buf.append(allocator, '"');
+        }
+    }
+
+    try buf.append(allocator, '}');
+    return try buf.toOwnedSlice(allocator);
 }
