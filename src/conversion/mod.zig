@@ -26,6 +26,12 @@ pub const phase5_recgen = @import("phase5_recgen.zig");
 pub const phase5_surrogate = @import("phase5_surrogate.zig");
 pub const phase5_confirm_builder = @import("phase5_confirm_builder.zig");
 pub const phase5_capability = @import("phase5_capability.zig");
+pub const phase6_stats = @import("phase6_stats.zig");
+pub const phase6_oracle = @import("phase6_oracle.zig");
+pub const phase6_corpus = @import("phase6_corpus.zig");
+pub const phase6_needles = @import("phase6_needles.zig");
+pub const phase6_capability = @import("phase6_capability.zig");
+pub const phase6_lock = @import("phase6_lock.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;

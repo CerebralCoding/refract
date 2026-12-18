@@ -3678,6 +3678,100 @@ pub const Qwen38MetalWeights = struct {
         if (self.w8a8_prefill) |*w8| total += w8.byteLen();
         return total;
     }
+
+    fn accumulateLinearWeight(deduper: *metal.HandleDeduper, lw: *const MetalLinearWeight, dst: *metal.GpuBytePair) void {
+        switch (lw.*) {
+            .f32 => |*b| deduper.addBuffer(b, dst),
+            .i8 => |*q| {
+                deduper.addBuffer(&q.weights, dst);
+                deduper.addBuffer(&q.scales, dst);
+            },
+        }
+    }
+
+    fn accumulateW8A8Matrix(deduper: *metal.HandleDeduper, m: *const MetalW8A8HadamardMatrix, dst: *metal.GpuBytePair) void {
+        deduper.addBuffer(&m.weights, dst);
+        deduper.addBuffer(&m.scales, dst);
+    }
+
+    fn accumulateStackedBank(deduper: *metal.HandleDeduper, bank: *const StackedHint8Bank, dst: *metal.GpuBytePair) void {
+        deduper.addBuffer(&bank.weights, dst);
+        deduper.addBuffer(&bank.scales, dst);
+    }
+
+    /// Accumulates all unique GPU weight buffers (deduplicated across borrowed HINT8 views)
+    /// into `dst` with matched `allocated` and `logical` byte counts.
+    pub fn accumulateBuffers(
+        self: *const Qwen38MetalWeights,
+        deduper: *metal.HandleDeduper,
+        dst: *metal.GpuBytePair,
+    ) void {
+        deduper.addBuffer(&self.embed_tokens, dst);
+        deduper.addBuffer(&self.final_norm, dst);
+        if (self.lm_head) |*h| accumulateLinearWeight(deduper, h, dst);
+        for (self.layers) |*layer| {
+            switch (layer.*) {
+                .linear_attention => |*w| {
+                    deduper.addBuffer(&w.input_layernorm, dst);
+                    deduper.addBuffer(&w.post_attention_layernorm, dst);
+                    deduper.addBuffer(&w.conv1d, dst);
+                    deduper.addBuffer(&w.a_log, dst);
+                    deduper.addBuffer(&w.dt_bias, dst);
+                    deduper.addBuffer(&w.norm_weight, dst);
+                    accumulateLinearWeight(deduper, &w.in_proj_qkv, dst);
+                    accumulateLinearWeight(deduper, &w.in_proj_z, dst);
+                    accumulateLinearWeight(deduper, &w.in_proj_a, dst);
+                    accumulateLinearWeight(deduper, &w.in_proj_b, dst);
+                    accumulateLinearWeight(deduper, &w.out_proj, dst);
+                    accumulateLinearWeight(deduper, &w.mlp_gate, dst);
+                    accumulateLinearWeight(deduper, &w.mlp_up, dst);
+                    accumulateLinearWeight(deduper, &w.mlp_down, dst);
+                },
+                .full_attention => |*w| {
+                    deduper.addBuffer(&w.input_layernorm, dst);
+                    deduper.addBuffer(&w.post_attention_layernorm, dst);
+                    deduper.addBuffer(&w.q_norm, dst);
+                    deduper.addBuffer(&w.k_norm, dst);
+                    accumulateLinearWeight(deduper, &w.q_proj, dst);
+                    accumulateLinearWeight(deduper, &w.k_proj, dst);
+                    accumulateLinearWeight(deduper, &w.v_proj, dst);
+                    accumulateLinearWeight(deduper, &w.o_proj, dst);
+                    accumulateLinearWeight(deduper, &w.mlp_gate, dst);
+                    accumulateLinearWeight(deduper, &w.mlp_up, dst);
+                    accumulateLinearWeight(deduper, &w.mlp_down, dst);
+                },
+            }
+        }
+        if (self.w8a8_prefill) |*w8| {
+            for (w8.banks) |*bank| {
+                switch (bank.*) {
+                    .linear_attention => |*b| {
+                        accumulateStackedBank(deduper, &b.in_proj_bank, dst);
+                        accumulateW8A8Matrix(deduper, &b.out_proj, dst);
+                        accumulateStackedBank(deduper, &b.mlp_gate_up_bank, dst);
+                        accumulateW8A8Matrix(deduper, &b.mlp_down, dst);
+                    },
+                    .full_attention => |*b| {
+                        accumulateStackedBank(deduper, &b.qkv_bank, dst);
+                        accumulateW8A8Matrix(deduper, &b.o_proj, dst);
+                        accumulateStackedBank(deduper, &b.mlp_gate_up_bank, dst);
+                        accumulateW8A8Matrix(deduper, &b.mlp_down, dst);
+                    },
+                }
+            }
+        }
+    }
+
+    pub fn memoryBreakdown(self: *const Qwen38MetalWeights, device: *const Device) metal.SubsystemBreakdown {
+        var bd = metal.SubsystemBreakdown{};
+        var deduper = metal.HandleDeduper{};
+        self.accumulateBuffers(&deduper, &bd.weights_core_decode);
+        bd.dedup_unique_buffers = deduper.unique_count;
+        bd.dedup_duplicate_skips = deduper.duplicate_skips;
+        bd.dedup_overflow_count = deduper.overflow_count;
+        bd.reconcileWithDevice(device);
+        return bd;
+    }
 };
 
 /// Device-resident native `Qwen3_5` / `Qwen3.8-27B` MTP-1 drafter weights (`15` tensors,
@@ -5165,6 +5259,102 @@ pub const Qwen38MetalSession = struct {
             .scratch_bytes = scratch_bytes,
             .total_session_bytes = gdn_bytes + kv_bytes + scratch_bytes,
         };
+    }
+
+    /// Exhaustive, handle-deduplicated GPU allocated + logical subsystem breakdown
+    /// reconciled against `self.device.accounting` for apples-to-apples Phase VI memory telemetry.
+    pub fn memoryBreakdown(self: *const Qwen38MetalSession) metal.SubsystemBreakdown {
+        var bd = metal.SubsystemBreakdown{};
+        var deduper = metal.HandleDeduper{};
+
+        self.weights.accumulateBuffers(&deduper, &bd.weights_core_decode);
+
+        for (self.layer_states) |*s| {
+            switch (s.*) {
+                .linear_attention => {},
+                .full_attention => |*k| {
+                    deduper.addBuffer(&k.k_cache, &bd.kv_cache);
+                    deduper.addBuffer(&k.v_cache, &bd.kv_cache);
+                    deduper.addOptionalBuffer(&k.k_scales, &bd.kv_cache);
+                    deduper.addOptionalBuffer(&k.v_scales, &bd.kv_cache);
+                },
+            }
+        }
+
+        deduper.addOptionalBuffer(&self.gdn_pool.conv_buf, &bd.gdn_state);
+        deduper.addOptionalBuffer(&self.gdn_pool.ssm_buf, &bd.gdn_state);
+        if (self.gdn_snapshot) |*snap| {
+            deduper.addOptionalBuffer(&snap.pool.conv_buf, &bd.gdn_state);
+            deduper.addOptionalBuffer(&snap.pool.ssm_buf, &bd.gdn_state);
+            for (snap.saved_qkv) |*b| deduper.addBuffer(b, &bd.gdn_state);
+            for (snap.saved_a) |*b| deduper.addBuffer(b, &bd.gdn_state);
+            for (snap.saved_b) |*b| deduper.addBuffer(b, &bd.gdn_state);
+            deduper.addOptionalBuffer(&snap.replay_qkv_conv, &bd.gdn_state);
+        }
+        for (&self.prefix_checkpoints) |*slot| {
+            if (slot.*) |*ckpt| {
+                deduper.addOptionalBuffer(&ckpt.pool.conv_buf, &bd.gdn_state);
+                deduper.addOptionalBuffer(&ckpt.pool.ssm_buf, &bd.gdn_state);
+            }
+        }
+
+        // Private GPU scratch buffers
+        deduper.addBuffer(&self.hidden_a, &bd.scratch);
+        deduper.addBuffer(&self.hidden_b, &bd.scratch);
+        deduper.addBuffer(&self.normed, &bd.scratch);
+        deduper.addBuffer(&self.normed_f16, &bd.scratch);
+        deduper.addBuffer(&self.sub_out, &bd.scratch);
+        deduper.addBuffer(&self.qkv_buf, &bd.scratch);
+        deduper.addBuffer(&self.qkv_conv_buf, &bd.scratch);
+        deduper.addBuffer(&self.z_buf, &bd.scratch);
+        deduper.addBuffer(&self.a_buf, &bd.scratch);
+        deduper.addBuffer(&self.b_buf, &bd.scratch);
+        deduper.addBuffer(&self.gdn_out, &bd.scratch);
+        deduper.addBuffer(&self.gdn_out_f16, &bd.scratch);
+        deduper.addBuffer(&self.q_gate_buf, &bd.scratch);
+        deduper.addBuffer(&self.q_buf, &bd.scratch);
+        deduper.addBuffer(&self.gate_buf, &bd.scratch);
+        deduper.addBuffer(&self.k_buf, &bd.scratch);
+        deduper.addBuffer(&self.v_buf, &bd.scratch);
+        deduper.addBuffer(&self.attn_out, &bd.scratch);
+        deduper.addBuffer(&self.attn_out_f16, &bd.scratch);
+        deduper.addBuffer(&self.ffn_gate, &bd.scratch);
+        deduper.addBuffer(&self.ffn_up, &bd.scratch);
+        deduper.addBuffer(&self.ffn_f16, &bd.scratch);
+        deduper.addBuffer(&self.argmax_vals, &bd.scratch);
+        deduper.addBuffer(&self.argmax_idxs, &bd.scratch);
+        deduper.addBuffer(&self.splitk_max, &bd.scratch);
+        deduper.addBuffer(&self.splitk_sum, &bd.scratch);
+        deduper.addBuffer(&self.splitk_out, &bd.scratch);
+        deduper.addOptionalBuffer(&self.tap_hidden_buf, &bd.scratch);
+        deduper.addOptionalBuffer(&self.w8a8_x_i8, &bd.scratch);
+        deduper.addOptionalBuffer(&self.w8a8_x_scales, &bd.scratch);
+        deduper.addOptionalBuffer(&self.w8a8_part_amax, &bd.scratch);
+        deduper.addOptionalBuffer(&self.hint8_x_rot, &bd.scratch);
+
+        // Shared host/GPU staging & readback buffers
+        deduper.addBuffer(&self.tok_buf, &bd.host_staging);
+        deduper.addBuffer(&self.logits_buf, &bd.host_staging);
+        deduper.addBuffer(&self.argmax_out, &bd.host_staging);
+        deduper.addOptionalBuffer(&self.verify_logits_buf, &bd.host_staging);
+        deduper.addOptionalBuffer(&self.mrope_pos_buf, &bd.host_staging);
+        deduper.addOptionalBuffer(&self.mm_embed_staging, &bd.host_staging);
+        if (self.verify_topk_bufs) |*tb| {
+            deduper.addBuffer(&tb.part_ids, &bd.scratch);
+            deduper.addBuffer(&tb.part_vals, &bd.scratch);
+            deduper.addBuffer(&tb.part_flags, &bd.scratch);
+            deduper.addBuffer(&tb.out_ids, &bd.host_staging);
+            deduper.addBuffer(&tb.out_vals, &bd.host_staging);
+            deduper.addBuffer(&tb.out_flags, &bd.host_staging);
+            deduper.addBuffer(&tb.pen_base, &bd.host_staging);
+            deduper.addBuffer(&tb.pen_draft, &bd.host_staging);
+        }
+
+        bd.dedup_unique_buffers = deduper.unique_count;
+        bd.dedup_duplicate_skips = deduper.duplicate_skips;
+        bd.dedup_overflow_count = deduper.overflow_count;
+        bd.reconcileWithDevice(self.device);
+        return bd;
     }
 
     /// Prefills `tokens` in chunks of `max_prefill_chunk` without running `lm_head`.

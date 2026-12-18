@@ -87,6 +87,53 @@ typedef struct RefractMetalCommandTiming {
     uint32_t _pad;
 } RefractMetalCommandTiming;
 
+typedef struct RefractHostMemorySnapshot {
+    uint64_t timestamp_ns;
+    /* Process-scoped Mach TASK_VM_INFO */
+    uint64_t proc_phys_footprint_bytes;
+    uint64_t proc_resident_bytes;
+    uint64_t proc_resident_peak_bytes;
+    uint64_t proc_internal_bytes;
+    uint64_t proc_external_bytes;
+    uint64_t proc_reusable_bytes;
+    uint64_t proc_compressed_bytes;
+    uint64_t proc_compressed_peak_bytes;
+    uint64_t proc_compressed_lifetime_bytes;
+    uint64_t proc_ledger_phys_footprint_peak_bytes;
+    uint64_t proc_graphics_footprint_bytes;
+    uint64_t proc_graphics_footprint_compressed_bytes;
+    uint64_t proc_swapins_bytes;
+    uint64_t proc_decompressions;
+    /* Process-scoped proc_pid_rusage(RUSAGE_INFO_V4) */
+    uint64_t proc_rusage_phys_footprint_bytes;
+    uint64_t proc_rusage_lifetime_max_phys_footprint_bytes;
+    uint64_t proc_rusage_interval_max_phys_footprint_bytes;
+    uint64_t proc_rusage_resident_bytes;
+    uint64_t proc_rusage_wired_bytes;
+    uint64_t proc_rusage_pageins;
+    /* System-wide Mach HOST_VM_INFO64 */
+    uint64_t host_page_size_bytes;
+    uint64_t host_swapin_pages;
+    uint64_t host_swapout_pages;
+    uint64_t host_compressions_pages;
+    uint64_t host_decompressions_pages;
+    uint64_t host_compressor_pages_current;
+    uint64_t host_uncompressed_in_compressor_pages_current;
+    uint64_t host_swapped_pages_current;
+    uint64_t host_free_pages_current;
+    uint64_t host_wired_pages_current;
+    /* NSProcessInfo system state */
+    uint64_t system_physical_memory_bytes;
+    uint8_t thermal_state; /* 0=nominal, 1=fair, 2=serious, 3=critical, 255=unknown */
+    bool low_power_mode;
+    bool task_vm_valid;
+    bool ledger_phys_footprint_peak_valid;
+    bool ledger_swapins_valid;
+    bool rusage_valid;
+    bool host_vm_valid;
+    uint8_t _pad;
+} RefractHostMemorySnapshot;
+
 /* Monotonic host clock in nanoseconds (CLOCK_UPTIME_RAW, same timebase as Metal GPU timestamps). */
 uint64_t refract_metal_host_time_ns(void);
 
@@ -94,11 +141,18 @@ uint64_t refract_metal_host_time_ns(void);
 uint64_t refract_metal_host_phys_footprint_bytes(void);
 uint64_t refract_metal_host_resident_bytes(void);
 
+/* Full process + host VM + thermal snapshot via TASK_VM_INFO, proc_pid_rusage(V4), HOST_VM_INFO64, NSProcessInfo. */
+bool refract_metal_host_memory_snapshot(RefractHostMemorySnapshot *out_snapshot);
+
 /* Device discovery & capabilities */
 RefractMetalDevice refract_metal_device_create_default(void);
 void refract_metal_device_release(RefractMetalDevice device);
 bool refract_metal_device_query_info(RefractMetalDevice device, RefractMetalDeviceInfo *out_info);
 uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device);
+/* Lock-free read-only [MTLDevice currentAllocatedSize] safe for background polling threads. */
+uint64_t refract_metal_device_current_allocated_size_raw(RefractMetalDevice device);
+/* Explicitly reap completed command buffers, drain deferred buffer releases, and flush residency set. */
+void refract_metal_device_drain_deferred(RefractMetalDevice device);
 
 /* Command queue */
 RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device);

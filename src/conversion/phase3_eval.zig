@@ -666,6 +666,7 @@ pub const MultiWindowEvalResult = struct {
     host_phys_footprint_bytes: u64 = 0,
     metal_tracked_bytes: u64 = 0,
     metal_driver_bytes: u64 = 0,
+    memory_summary: metal.MemorySummary = .{},
     prefill_profile: PrefillProfileCounters = .{},
     wall_ms: f64 = 0,
 
@@ -729,6 +730,14 @@ pub fn evalMultiWindowNativeWithRoleMasks(
     role_masks: ?[]const []const u8,
     include_assistant_eos: bool,
 ) !MultiWindowEvalResult {
+    var mem_rec = try metal.MemoryTelemetryRecorder.init(
+        allocator,
+        device,
+        metal.memory_telemetry.DEFAULT_POLL_CADENCE_MS,
+    );
+    defer mem_rec.deinit();
+    try mem_rec.recordPhase(.baseline, 0, null);
+
     var q38_kernels = try qwen38.Qwen38KernelLib.init(device);
     defer q38_kernels.deinit();
     var int8_kernels = try Int8KernelLib.init(device);
@@ -743,7 +752,7 @@ pub fn evalMultiWindowNativeWithRoleMasks(
     });
     defer loaded.deinit();
 
-    return evalMultiWindowNativeLoadedWithRoleMasks(
+    return evalMultiWindowNativeLoadedWithRecorder(
         allocator,
         device,
         photon_kernels,
@@ -757,6 +766,7 @@ pub fn evalMultiWindowNativeWithRoleMasks(
         max_prefill_chunk_override,
         role_masks,
         include_assistant_eos,
+        &mem_rec,
     );
 }
 
@@ -805,11 +815,58 @@ pub fn evalMultiWindowNativeLoadedWithRoleMasks(
     role_masks: ?[]const []const u8,
     include_assistant_eos: bool,
 ) !MultiWindowEvalResult {
+    return evalMultiWindowNativeLoadedWithRecorder(
+        allocator,
+        device,
+        photon_kernels,
+        q38_kernels,
+        int8_kernels,
+        weights,
+        win_set,
+        prompt_len,
+        cont_len,
+        kv_precision,
+        max_prefill_chunk_override,
+        role_masks,
+        include_assistant_eos,
+        null,
+    );
+}
+
+fn evalMultiWindowNativeLoadedWithRecorder(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    q38_kernels: *const qwen38.Qwen38KernelLib,
+    int8_kernels: *const Int8KernelLib,
+    weights: *const qwen38.Qwen38MetalWeights,
+    win_set: *const DocumentWindowSet,
+    prompt_len: usize,
+    cont_len: usize,
+    kv_precision: metal.KvPrecision,
+    max_prefill_chunk_override: usize,
+    role_masks: ?[]const []const u8,
+    include_assistant_eos: bool,
+    external_mem_rec: ?*metal.MemoryTelemetryRecorder,
+) !MultiWindowEvalResult {
     const t0 = nowNs();
     const nw = win_set.windows.len;
     if (role_masks) |rm| {
         if (rm.len != nw) return error.RoleMaskLengthMismatch;
     }
+
+    var owned_mem_rec: ?metal.MemoryTelemetryRecorder = if (external_mem_rec == null)
+        try metal.MemoryTelemetryRecorder.init(
+            allocator,
+            device,
+            metal.memory_telemetry.DEFAULT_POLL_CADENCE_MS,
+        )
+    else
+        null;
+    defer if (owned_mem_rec) |*r| r.deinit();
+    const mem_rec: *metal.MemoryTelemetryRecorder = external_mem_rec orelse &owned_mem_rec.?;
+    try mem_rec.recordPhase(.post_load, 0, weights.memoryBreakdown(device));
+    mem_rec.markRuntimeScopeStart();
 
     const max_seq = prompt_len + cont_len + 64;
     const pref_chunk: usize = if (max_prefill_chunk_override > 0)
@@ -825,7 +882,9 @@ pub fn evalMultiWindowNativeLoadedWithRoleMasks(
         .use_wy_prefill = true,
         .max_verify_tokens = 1,
     });
-    defer sess.deinit();
+    var sess_deinited = false;
+    defer if (!sess_deinited) sess.deinit();
+    try mem_rec.recordPhase(.session_init, 0, sess.memoryBreakdown());
 
     const per_win = try allocator.alloc(f64, nw);
     errdefer allocator.free(per_win);
@@ -844,6 +903,7 @@ pub fn evalMultiWindowNativeLoadedWithRoleMasks(
     var tgt_hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var total_dec_ns: i128 = 0;
     var total_dec_steps: usize = 0;
+    const decode_sample_stride: usize = 16;
 
     for (win_set.windows, 0..) |w, wi| {
         const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
@@ -853,10 +913,16 @@ pub fn evalMultiWindowNativeLoadedWithRoleMasks(
         const cont = w.tokens[prompt_len .. prompt_len + cont_len];
         tgt_hasher.update(std.mem.sliceAsBytes(cont));
 
+        mem_rec.setWindowIndex(@intCast(wi));
         sess.reset();
+        if (wi > 0) {
+            try mem_rec.recordPhase(.post_reset, 0, sess.memoryBreakdown());
+        }
+        try mem_rec.recordPhase(.prefill_alloc, 0, sess.memoryBreakdown());
         const tp = nowNs();
         var lg = try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
+        try mem_rec.recordPhase(.post_prefill_pre_release, 0, sess.memoryBreakdown());
 
         for (0..cont_len) |step| {
             const nll = nllFromLogitsF64(lg, cont[step]);
@@ -874,6 +940,10 @@ pub fn evalMultiWindowNativeLoadedWithRoleMasks(
                 } else {
                     try ord_lat.append(allocator, ms);
                 }
+            }
+            if ((step % decode_sample_stride == 0) or (step + 1 == cont_len)) {
+                const bd: ?metal.SubsystemBreakdown = if (step + 1 == cont_len) sess.memoryBreakdown() else null;
+                try mem_rec.recordPhase(.decode_sample, @intCast(step), bd);
             }
         }
         const ws = try scoreWindowStepNllsWithRoleMask(
@@ -902,6 +972,16 @@ pub fn evalMultiWindowNativeLoadedWithRoleMasks(
     const agg = aggregateMaskedWindowScores(win_scores);
     const dec_ms = @as(f64, @floatFromInt(total_dec_ns)) / 1_000_000.0;
 
+    try mem_rec.recordPhase(.post_drain, 0, sess.memoryBreakdown());
+    const legacy_phys = Device.hostPhysFootprintBytes();
+    const legacy_tracked = device.accounting.totalAllocatedBytes();
+    const legacy_driver = device.driverCurrentAllocatedBytes();
+
+    sess.deinit();
+    sess_deinited = true;
+    try mem_rec.recordPhase(.post_deinit, 0, weights.memoryBreakdown(device));
+    const mem_summary = try mem_rec.finishAndSummarize();
+
     return .{
         .allocator = allocator,
         .model_label = "native_hint8",
@@ -927,9 +1007,10 @@ pub fn evalMultiWindowNativeLoadedWithRoleMasks(
         .ordinary_p95_ms = quantileSorted(ord_lat.items, 0.95),
         .boundary_p50_ms = quantileSorted(bnd_lat.items, 0.5),
         .boundary_p95_ms = quantileSorted(bnd_lat.items, 0.95),
-        .host_phys_footprint_bytes = Device.hostPhysFootprintBytes(),
-        .metal_tracked_bytes = device.accounting.totalAllocatedBytes(),
-        .metal_driver_bytes = device.driverCurrentAllocatedBytes(),
+        .host_phys_footprint_bytes = legacy_phys,
+        .metal_tracked_bytes = legacy_tracked,
+        .metal_driver_bytes = legacy_driver,
+        .memory_summary = mem_summary,
         .wall_ms = elapsedMs(t0),
     };
 }
@@ -973,6 +1054,11 @@ pub const PhotonEvalConfig = struct {
     role_masks: ?[]const []const u8 = null,
     include_assistant_eos: bool = false,
     profile_prefill: bool = false,
+    memory_poll_cadence_ms: u32 = metal.memory_telemetry.DEFAULT_POLL_CADENCE_MS,
+    memory_decode_sample_stride: u32 = 16,
+    /// Optional pre-load external recorder (captures `.baseline` before RFRT load -> `cold_load_observed=true`).
+    /// When `null`, creates a post-load recorder (`cold_load_observed=false`).
+    external_mem_rec: ?*metal.MemoryTelemetryRecorder = null,
 };
 
 pub fn evalMultiWindowPhoton(
@@ -988,6 +1074,19 @@ pub fn evalMultiWindowPhoton(
 ) !MultiWindowEvalResult {
     const t0 = nowNs();
     const max_ctx = @max(eval_cfg.max_context_tokens, prompt_len + cont_len + 64);
+
+    var owned_mem_rec: ?metal.MemoryTelemetryRecorder = if (eval_cfg.external_mem_rec == null)
+        try metal.MemoryTelemetryRecorder.init(
+            allocator,
+            device,
+            eval_cfg.memory_poll_cadence_ms,
+        )
+    else
+        null;
+    defer if (owned_mem_rec) |*r| r.deinit();
+    const mem_rec: *metal.MemoryTelemetryRecorder = eval_cfg.external_mem_rec orelse &owned_mem_rec.?;
+    try mem_rec.recordPhotonPhase(.post_load, 0, gpu_w, null, &.{}, &.{});
+    mem_rec.markRuntimeScopeStart();
 
     var sess = try metal.MetalSession.init(allocator, device, photon_kernels, gpu_w, .{
         .mode = eval_cfg.mode,
@@ -1022,7 +1121,13 @@ pub fn evalMultiWindowPhoton(
         .p5_query_pool_len = eval_cfg.p5_query_pool_len,
         .p5_max_bg_nodes = eval_cfg.p5_max_bg_nodes,
     });
-    defer sess.deinit();
+    var sess_deinited = false;
+    defer if (!sess_deinited) sess.deinit();
+    mem_rec.bindPhotonObjects(gpu_w, &sess);
+    defer if (!sess_deinited) mem_rec.bindPhotonObjects(gpu_w, null);
+    sess.attachMemoryHook(mem_rec.asPhaseHook());
+    defer if (!sess_deinited) sess.attachMemoryHook(null);
+    try mem_rec.recordPhotonPhase(.session_init, 0, gpu_w, &sess, &.{}, &.{});
 
     const nw = win_set.windows.len;
     if (eval_cfg.role_masks) |rm| {
@@ -1058,6 +1163,8 @@ pub fn evalMultiWindowPhoton(
     var ckv_fb_blks: u64 = 0;
     var prefill_prof = PrefillProfileCounters{};
 
+    const decode_sample_stride: usize = @max(@as(usize, eval_cfg.memory_decode_sample_stride), 1);
+
     for (win_set.windows, 0..) |w, wi| {
         const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
         defer metal.c_abi.refract_metal_autorelease_pool_pop(win_pool);
@@ -1066,6 +1173,7 @@ pub fn evalMultiWindowPhoton(
         const cont = w.tokens[prompt_len .. prompt_len + cont_len];
         tgt_hasher.update(std.mem.sliceAsBytes(cont));
 
+        mem_rec.setWindowIndex(@intCast(wi));
         const tp = nowNs();
         try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
@@ -1084,6 +1192,7 @@ pub fn evalMultiWindowPhoton(
             } else {
                 _ = sess.releaseLowerEncoders();
             }
+            try mem_rec.recordPhotonPhase(.post_lower_encoder_release, 0, gpu_w, &sess, &.{}, &.{});
         }
 
         for (0..cont_len) |step| {
@@ -1103,6 +1212,13 @@ pub fn evalMultiWindowPhoton(
                 } else {
                     try ord_lat.append(allocator, ms);
                 }
+            }
+            if ((step % decode_sample_stride == 0) or (step + 1 == cont_len)) {
+                const bd: ?metal.SubsystemBreakdown = if (step + 1 == cont_len)
+                    metal.capturePhotonBreakdown(device, gpu_w, &sess, &.{}, &.{})
+                else
+                    null;
+                try mem_rec.recordPhase(.decode_sample, @intCast(step), bd);
             }
         }
         const ws = try scoreWindowStepNllsWithRoleMask(
@@ -1142,6 +1258,18 @@ pub fn evalMultiWindowPhoton(
     const agg = aggregateMaskedWindowScores(win_scores);
     const dec_ms = @as(f64, @floatFromInt(total_dec_ns)) / 1_000_000.0;
 
+    try mem_rec.recordPhotonPhase(.post_drain, 0, gpu_w, &sess, &.{}, &.{});
+    const legacy_phys = Device.hostPhysFootprintBytes();
+    const legacy_tracked = device.accounting.totalAllocatedBytes();
+    const legacy_driver = device.driverCurrentAllocatedBytes();
+
+    mem_rec.bindPhotonObjects(gpu_w, null);
+    sess.attachMemoryHook(null);
+    sess.deinit();
+    sess_deinited = true;
+    try mem_rec.recordPhotonPhase(.post_deinit, 0, gpu_w, null, &.{}, &.{});
+    const mem_summary = try mem_rec.finishAndSummarize();
+
     return .{
         .allocator = allocator,
         .model_label = label,
@@ -1178,9 +1306,10 @@ pub fn evalMultiWindowPhoton(
         .compressed_kv_misses = ckv_misses,
         .compressed_kv_bg_demoted_misses = ckv_bg_demoted,
         .compressed_kv_fallback_blocks = ckv_fb_blks,
-        .host_phys_footprint_bytes = Device.hostPhysFootprintBytes(),
-        .metal_tracked_bytes = device.accounting.totalAllocatedBytes(),
-        .metal_driver_bytes = device.driverCurrentAllocatedBytes(),
+        .host_phys_footprint_bytes = legacy_phys,
+        .metal_tracked_bytes = legacy_tracked,
+        .metal_driver_bytes = legacy_driver,
+        .memory_summary = mem_summary,
         .prefill_profile = prefill_prof,
         .wall_ms = elapsedMs(t0),
     };

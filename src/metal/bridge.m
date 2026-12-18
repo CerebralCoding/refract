@@ -4,12 +4,15 @@
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 #import <os/lock.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 
 #define REFRACT_MTL4_CONST_INIT_CAP (256ULL * 1024ULL)
 
@@ -628,6 +631,140 @@ uint64_t refract_metal_host_resident_bytes(void) {
     return (uint64_t)vm_info.resident_size;
 }
 
+static mach_port_t g_cached_host_port = MACH_PORT_NULL;
+static vm_size_t g_cached_host_page_size = 0;
+
+static void init_cached_host_vm_state(void) {
+    static dispatch_once_t once_token;
+    dispatch_once(&once_token, ^{
+        g_cached_host_port = mach_host_self();
+        vm_size_t psz = 0;
+        if (host_page_size(g_cached_host_port, &psz) == KERN_SUCCESS && psz > 0) {
+            g_cached_host_page_size = psz;
+        } else {
+            long sc = sysconf(_SC_PAGESIZE);
+            g_cached_host_page_size = (sc > 0) ? (vm_size_t)sc : 16384;
+        }
+    });
+}
+
+bool refract_metal_host_memory_snapshot(RefractHostMemorySnapshot *out_snapshot) {
+    if (out_snapshot == NULL) {
+        return false;
+    }
+    memset(out_snapshot, 0, sizeof(*out_snapshot));
+    out_snapshot->timestamp_ns = refract_metal_host_time_ns();
+    out_snapshot->thermal_state = 255;
+
+    init_cached_host_vm_state();
+    out_snapshot->host_page_size_bytes = (uint64_t)g_cached_host_page_size;
+
+    /* 1. Process-scoped Mach TASK_VM_INFO */
+    task_vm_info_data_t vm_info;
+    memset(&vm_info, 0, sizeof(vm_info));
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count) == KERN_SUCCESS) {
+        out_snapshot->task_vm_valid = true;
+        out_snapshot->proc_phys_footprint_bytes = (uint64_t)vm_info.phys_footprint;
+        out_snapshot->proc_resident_bytes = (uint64_t)vm_info.resident_size;
+        out_snapshot->proc_resident_peak_bytes = (uint64_t)vm_info.resident_size_peak;
+        out_snapshot->proc_internal_bytes = (uint64_t)vm_info.internal;
+        out_snapshot->proc_external_bytes = (uint64_t)vm_info.external;
+        out_snapshot->proc_reusable_bytes = (uint64_t)vm_info.reusable;
+        out_snapshot->proc_compressed_bytes = (uint64_t)vm_info.compressed;
+        out_snapshot->proc_compressed_peak_bytes = (uint64_t)vm_info.compressed_peak;
+        out_snapshot->proc_compressed_lifetime_bytes = (uint64_t)vm_info.compressed_lifetime;
+        if (count >= TASK_VM_INFO_REV3_COUNT) {
+            if (vm_info.ledger_phys_footprint_peak >= 0) {
+                out_snapshot->proc_ledger_phys_footprint_peak_bytes =
+                    (uint64_t)vm_info.ledger_phys_footprint_peak;
+                out_snapshot->ledger_phys_footprint_peak_valid = true;
+            }
+            if (vm_info.ledger_tag_graphics_footprint >= 0) {
+                out_snapshot->proc_graphics_footprint_bytes =
+                    (uint64_t)vm_info.ledger_tag_graphics_footprint;
+            }
+            if (vm_info.ledger_tag_graphics_footprint_compressed >= 0) {
+                out_snapshot->proc_graphics_footprint_compressed_bytes =
+                    (uint64_t)vm_info.ledger_tag_graphics_footprint_compressed;
+            }
+        }
+        if (count >= TASK_VM_INFO_REV5_COUNT && vm_info.decompressions >= 0) {
+            out_snapshot->proc_decompressions = (uint64_t)vm_info.decompressions;
+        }
+        if (count >= TASK_VM_INFO_REV6_COUNT && vm_info.ledger_swapins >= 0) {
+            out_snapshot->proc_swapins_bytes = (uint64_t)vm_info.ledger_swapins;
+            out_snapshot->ledger_swapins_valid = true;
+        }
+    }
+
+    /* 2. Process-scoped proc_pid_rusage(RUSAGE_INFO_V4) */
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+        out_snapshot->rusage_valid = true;
+        out_snapshot->proc_rusage_phys_footprint_bytes = ri.ri_phys_footprint;
+        out_snapshot->proc_rusage_lifetime_max_phys_footprint_bytes =
+            ri.ri_lifetime_max_phys_footprint;
+        out_snapshot->proc_rusage_interval_max_phys_footprint_bytes =
+            ri.ri_interval_max_phys_footprint;
+        out_snapshot->proc_rusage_resident_bytes = ri.ri_resident_size;
+        out_snapshot->proc_rusage_wired_bytes = ri.ri_wired_size;
+        out_snapshot->proc_rusage_pageins = ri.ri_pageins;
+    }
+
+    /* 3. System-wide Mach HOST_VM_INFO64 */
+    vm_statistics64_data_t hvm;
+    memset(&hvm, 0, sizeof(hvm));
+    mach_msg_type_number_t hcount = HOST_VM_INFO64_COUNT;
+    if (g_cached_host_port != MACH_PORT_NULL &&
+        host_statistics64(g_cached_host_port, HOST_VM_INFO64, (host_info64_t)&hvm, &hcount) == KERN_SUCCESS)
+    {
+        out_snapshot->host_vm_valid = true;
+        out_snapshot->host_free_pages_current = (uint64_t)hvm.free_count;
+        out_snapshot->host_wired_pages_current = (uint64_t)hvm.wire_count;
+        if (hcount >= HOST_VM_INFO64_REV1_COUNT) {
+            out_snapshot->host_swapin_pages = hvm.swapins;
+            out_snapshot->host_swapout_pages = hvm.swapouts;
+            out_snapshot->host_compressions_pages = hvm.compressions;
+            out_snapshot->host_decompressions_pages = hvm.decompressions;
+            out_snapshot->host_compressor_pages_current = (uint64_t)hvm.compressor_page_count;
+            out_snapshot->host_uncompressed_in_compressor_pages_current =
+                hvm.total_uncompressed_pages_in_compressor;
+        }
+        if (hcount >= HOST_VM_INFO64_REV2_COUNT) {
+            out_snapshot->host_swapped_pages_current = hvm.swapped_count;
+        }
+    }
+
+    /* 4. NSProcessInfo thermal & physical memory state */
+    @autoreleasepool {
+        NSProcessInfo *pi = [NSProcessInfo processInfo];
+        out_snapshot->system_physical_memory_bytes = (uint64_t)[pi physicalMemory];
+        out_snapshot->low_power_mode = [pi isLowPowerModeEnabled] ? true : false;
+        NSProcessInfoThermalState ts = [pi thermalState];
+        switch (ts) {
+            case NSProcessInfoThermalStateNominal:
+                out_snapshot->thermal_state = 0;
+                break;
+            case NSProcessInfoThermalStateFair:
+                out_snapshot->thermal_state = 1;
+                break;
+            case NSProcessInfoThermalStateSerious:
+                out_snapshot->thermal_state = 2;
+                break;
+            case NSProcessInfoThermalStateCritical:
+                out_snapshot->thermal_state = 3;
+                break;
+            default:
+                out_snapshot->thermal_state = 255;
+                break;
+        }
+    }
+
+    return out_snapshot->task_vm_valid || out_snapshot->rusage_valid;
+}
+
 uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device) {
     if (device == NULL) {
         return 0;
@@ -642,6 +779,30 @@ uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device) 
         }
         os_unfair_lock_unlock(&box->lock);
         return (uint64_t)[box->dev currentAllocatedSize];
+    }
+}
+
+uint64_t refract_metal_device_current_allocated_size_raw(RefractMetalDevice device) {
+    if (device == NULL) {
+        return 0;
+    }
+    RefractDeviceBox *box = (RefractDeviceBox *)device;
+    return (uint64_t)[box->dev currentAllocatedSize];
+}
+
+void refract_metal_device_drain_deferred(RefractMetalDevice device) {
+    if (device == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        RefractDeviceBox *box = (RefractDeviceBox *)device;
+        os_unfair_lock_lock(&box->lock);
+        dev_box_reap_completed_locked(box);
+        if (box->active_cmd_count == 0) {
+            dev_box_drain_deferred_locked(box);
+            dev_box_flush_residency_locked(box);
+        }
+        os_unfair_lock_unlock(&box->lock);
     }
 }
 

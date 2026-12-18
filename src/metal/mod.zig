@@ -13,10 +13,28 @@ pub const photon_weights = @import("photon_weights.zig");
 pub const photon_runtime = @import("photon_runtime.zig");
 pub const photon_router_p5 = @import("photon_router_p5.zig");
 pub const photon_cache_policy_p5 = @import("photon_cache_policy_p5.zig");
+pub const memory_telemetry = @import("memory_telemetry.zig");
 
 pub const Device = device.Device;
 pub const DeviceInfo = device.DeviceInfo;
 pub const MemoryAccounting = device.MemoryAccounting;
+
+pub const ThermalState = memory_telemetry.ThermalState;
+pub const OsLifetimePeakSource = memory_telemetry.OsLifetimePeakSource;
+pub const PeakBoundKind = memory_telemetry.PeakBoundKind;
+pub const PhasePoint = memory_telemetry.PhasePoint;
+pub const OsMemorySample = memory_telemetry.OsMemorySample;
+pub const MetalMemorySample = memory_telemetry.MetalMemorySample;
+pub const GpuBytePair = memory_telemetry.GpuBytePair;
+pub const HostAllocatorBreakdown = memory_telemetry.HostAllocatorBreakdown;
+pub const HandleDeduper = memory_telemetry.HandleDeduper;
+pub const SubsystemBreakdown = memory_telemetry.SubsystemBreakdown;
+pub const PhaseRecord = memory_telemetry.PhaseRecord;
+pub const HighWaterMonitor = memory_telemetry.HighWaterMonitor;
+pub const MemorySummary = memory_telemetry.MemorySummary;
+pub const MemoryPhaseHook = memory_telemetry.MemoryPhaseHook;
+pub const MemoryTelemetryRecorder = memory_telemetry.MemoryTelemetryRecorder;
+pub const capturePhotonBreakdown = memory_telemetry.capturePhotonBreakdown;
 
 pub const StorageMode = buffer.StorageMode;
 pub const Buffer = buffer.Buffer;

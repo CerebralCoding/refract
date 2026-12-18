@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "gate": "P6-G0-Preflight",
+  "created_utc": "2026-12-17T23:03:00Z",
+  "constraints": {
+    "strictly_gradient_free": true,
+    "batch_size": 1,
+    "load_drafter": false,
+    "load_mtp": false,
+    "max_verify_tokens": 1,
+    "no_hidden_replay": true,
+    "p1_p5_immutable_verified": true
+  },
+  "platform": {
+    "machine_model": "Mac17,14",
+    "hardware": "Apple M5 Max (18-core CPU, 128 GiB UMA)",
+    "cpu_cores": 18,
+    "uma_bytes": 137438953472,
+    "os": "macOS 27.3",
+    "build_version": "26C62",
+    "sdk_version": "27.3",
+    "zig_version": "0.17.1",
+    "metal": {
+      "device_name": "Apple M5 Max",
+      "gpu_family": "Apple10",
+      "api_version": "Metal 4",
+      "features": [
+        "MTL4CommandQueue",
+        "MTL4Compiler",
+        "MTLTensor",
+        "MTLTensorAttachments",
+        "bfloat16"
+      ],
+      "recommended_max_working_set_bytes": 115448725504,
+      "max_buffer_length_bytes": 86586540032,
+      "probe_self_test": "PASS"
+    }
+  },
+  "git": {
+    "branch": "exp/wsp",
+    "head_sha": "224afd607e985b10d8ce0f4a71380e63bfb16eef",
+    "origin_exp_wsp_sha": "224afd607e985b10d8ce0f4a71380e63bfb16eef",
+    "origin_main_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
+    "phase5_frozen_confirmation_sha": "9d5c8d072f667158ac510cc5ba192cee0e69b4b1",
+    "origin_main_is_ancestor_of_exp_wsp": true,
+    "ahead_behind_main": [39, 0],
+    "working_tree_clean_at_audit": true,
+    "attribution_hooks": {
+      "prepare-commit-msg": "no-claude-attribution-message",
+      "commit-msg": "no-claude-attribution-message",
+      "reference-transaction": "no-claude-attribution-transaction"
+    }
+  },
+  "binaries": {
+    "p6_g0_base_convert": {
+      "path": "zig-out/bin/refract-convert-p6-g0-base",
+      "git_sha": "224afd607e985b10d8ce0f4a71380e63bfb16eef",
+      "build_flags": "-Doptimize=ReleaseFast",
+      "file_sha256": "b0af0a4ce6c90c8f669c85e52cd6412c0ffa739aca186f29824fd90dc5907f00"
+    },
+    "frozen_p5_final_convert": {
+      "path": "zig-out/bin/refract-convert-p5-final",
+      "git_sha": "9d5c8d072f667158ac510cc5ba192cee0e69b4b1",
+      "build_flags": "-Doptimize=ReleaseFast",
+      "file_sha256": "90202da6fbca59c86c59b9351403169953735821b74a48d062ecf0d761bdd5f5"
+    },
+    "refract_cli": {
+      "path": "zig-out/bin/refract",
+      "file_sha256": "fa37c600475f16ec743df4a5feb6ad531baec684b6e790fa7abb9fcf57c23f79"
+    }
+  },
+  "live_preflight_tests": {
+    "version_tag": "p6-preflight",
+    "AWSP-P5": { "passed": 76, "total": 76 },
+    "AWSP": { "passed": 94, "total": 94 },
+    "wsp": { "passed": 23, "total": 23 },
+    "HETERO": { "passed": 15, "total": 15 },
+    "QWEN4-6": { "passed": 1, "total": 1 },
+    "QWEN4-24": { "passed": 1, "total": 1 }
+  },
+  "immutable_rfrt_27b": {
+    "native_p3_256k": {
+      "path": "zig-out/models/qwen38-27b-p3-256k-hint8.rfrt",
+      "file_bytes": 30196453664,
+      "file_sha256": "241408526471775de2623712fac47170254e2a317bd7b3c804d5efd5d7a10f46",
+      "manifest_sha256": "3f8a849bd53392d0027a2f116ff6b3b037776a3139fe06118c1879fba47a5551",
+      "max_position_embeddings": 262144,
+      "validation_status": "VALID"
+    },
+    "p4_fulldec1_div_256k": {
+      "path": "zig-out/models/exp-wsp-p4-qwen38-27b-fulldec1-div-256k-hint8pc.rfrt",
+      "file_bytes": 39839278752,
+      "file_sha256": "c06c66ff0607b505f10a780135eda7dea528a8158fabc71fcdd6747fdcdc2ce5",
+      "manifest_sha256": "aaf6e0bbddfe1a041709f25c61d6b15fa4d7ff63f766cad1c1c5faa9673c3f01",
+      "max_seq_len": 262144,
+      "validation_status": "VALID"
+    }
+  },
+  "hf_assets_qwen38_27b": {
+    "tokenizer_json": {
+      "path": "zig-out/hf-cache/Qwen3.8-27B/tokenizer.json",
+      "file_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+    },
+    "tokenizer_config_json": {
+      "path": "zig-out/hf-cache/Qwen3.8-27B/tokenizer_config.json",
+      "file_sha256": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e"
+    },
+    "chat_template_jinja": {
+      "path": "zig-out/hf-cache/Qwen3.8-27B/chat_template.jinja",
+      "file_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375"
+    },
+    "config_json": {
+      "path": "zig-out/hf-cache/Qwen3.8-27B/config.json",
+      "file_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab"
+    }
+  },
+  "immutable_p1_p5_docs_and_artifacts": {
+    "docs/experiments/wsp/SPEC.md": "946709660f9da288f2caef0d86abd4cecab27ec537ff0494bdb3ea79147c12e4",
+    "docs/experiments/wsp/REPORT.md": "d6b9e29fbdccbb2a5c78a33c9a8b58f358541820480809ce5f3dff775f9f678a",
+    "docs/experiments/wsp/ledger.jsonl": "7b8411a9571404f2acce9fc5d7b490c3dec4772a8b531dddf4afea587a5d789c",
+    "docs/experiments/wsp/PHASE2_SPEC.md": "45d23b2d28181b723d5c480f1df19cac2ae238e0da4f4a5d04bd83255191a482",
+    "docs/experiments/wsp/PHASE2_REPORT.md": "6c40c8c5bf45f66d680321aa4b0ff0a6e2125a515316cae90a3f81e971b1f961",
+    "docs/experiments/wsp/phase2_ledger.jsonl": "ecb28be5445d0a1145ab91d1b2173b1590f92c8380e49797f4c3a75f0383e192",
+    "docs/experiments/wsp/PHASE3_SPEC.md": "98e7be7cf5ef7278732aef206333f3e02ef54b5092df6364e7fc0b7982146f35",
+    "docs/experiments/wsp/PHASE3_REPORT.md": "02c4c2b4b6cdcf4872a977b93d91f763484b7d1adbb431f2a0b7b2e2156aa5f5",
+    "docs/experiments/wsp/phase3_ledger.jsonl": "8fc609a023bba6367b17eb04628edaba4c589f214e602562a1cadf7f6e653fab",
+    "docs/experiments/wsp/phase3_manifest.json": "8d1058b0ea997bd52d83866e14f8c4610285ec05812c0dddc7e3f0193b9d3ae8",
+    "docs/experiments/wsp/PHASE4_SPEC.md": "c1759b4dc931b38c408fd9c6bfa914dc40667bfaaf1036edc8efab2e72e0c4a3",
+    "docs/experiments/wsp/PHASE4_REPORT.md": "dc32a049f59205a19dcc18d986f55b37a940e1dc454f96cad595cbdb4bd1e619",
+    "docs/experiments/wsp/phase4_ledger.jsonl": "a237a0f7bb13c2e72e36192675ba13b0bb3c8ce76269d76d3cccffee475383b0",
+    "docs/experiments/wsp/phase4_control_manifest.json": "5a45bd6253a1a38c01a91338fbcbaeeb0208c13a0feb9ee8b65112855e867826",
+    "docs/experiments/wsp/phase4_corpus_manifest.json": "8f39a67ffc390bea017ae71b4550fffd3ea7377ea75b53332e9ca8cdc89c0eae",
+    "docs/experiments/wsp/PHASE5_SPEC.md": "48fa38a6e2515b5826afb664aacc5498b815da051ec0f0b2ca12247018be8e78",
+    "docs/experiments/wsp/PHASE5_REPORT.md": "6f1e4a4f7fef78e4704eddc5769a1692c4d1e318d3da1879d859a2dd8c8da8c3",
+    "docs/experiments/wsp/phase5_ledger.jsonl": "97f51658a69e8faba022d6ffc115f008a4fc592d8b8730531716cb81cb693f6b",
+    "docs/experiments/wsp/phase5_control_manifest.json": "04dfe353f53cc37b40d2215ee8ac4e86a985b4e72440bf0b9af2b757a649cf11",
+    "docs/experiments/wsp/phase5_corpus_manifest.json": "5d503dfb6041e68597ad5b2089d0f3ef45b923b5d7c7ba6b086795c26a9b138d",
+    "docs/experiments/wsp/phase5_promotion_lock.json": {
+      "file_sha256": "67d10a95a8a9e9dfcfb3138cbfcc64f451e69eed9511cdc5343bacc76503235f",
+      "schema_version": 1,
+      "canonical_sha256": "a63d783150054bca38df735e0aaf531ae12fe1bc765f983eb5090349d6bfb2ce"
+    }
+  },
+  "immutable_corpora": {
+    "phase4_frozen_corpus": {
+      "base_dir": "zig-out/hf-cache/refract-phase4",
+      "dev_manifest_sha256": "9e625b89ccaf162529780b3400ac51982202b9d996ed5bd9626e0b70dc7414c7",
+      "fit_manifest_sha256": "919c3b5c304dc2f8adfce4245452aac682c134ff4567fd8bbb1fd8190cdf40eb",
+      "confirm_manifest_sha256": "3729f44179c1c618aebc0b383daa005ac05fdd64194b9d7c8b64bcdae8886de4",
+      "sources_manifest_sha256": "8f39a67ffc390bea017ae71b4550fffd3ea7377ea75b53332e9ca8cdc89c0eae",
+      "corpus_tokens_bin_sha256": "7dcb6909b3c19512eb766c2e0788c24bc8617bc6d30b1b8c0ef137da2586d630"
+    },
+    "phase5_sealed_confirmation_store": {
+      "base_dir": "zig-out/phase5-confirm",
+      "sealed_readonly": true,
+      "confirm_manifest_sha256": "da0ef42c7a0489cb5107b9a86bad82f764978359e2b4bbb9edbb06c0cffdf2fd",
+      "sources_manifest_sha256": "9f28244caa8b5e22e57f7e3fa61d61b9ab88286d72c923c7af1fb50620402345",
+      "tokens_bin_sha256": "34ea214c9819b65acce82d0732d90ac9a9ec2ef3d23bbd82b18b753a4c4ed177",
+      "role_masks_bin_sha256": "c475b393b192fe7100c58dbbb2a07f3811c68610f6e14f72a2aaf8c4535b1678"
+    }
+  }
+}

@@ -66,4 +66,8 @@ comptime {
     _ = @import("phase5_g3_runtime_test.zig");
     _ = @import("phase5_mem_opt_test.zig");
     _ = @import("phase5_confirm_cap_test.zig");
+    _ = @import("phase6_memory_test.zig");
+    _ = @import("phase6_oracle_test.zig");
+    _ = @import("phase6_corpus_test.zig");
+    _ = @import("phase6_lock_test.zig");
 }

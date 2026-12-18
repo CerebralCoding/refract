@@ -77,7 +77,19 @@ pub const MemoryAccounting = struct {
     allocated_shared_bytes: u64 = 0,
     allocated_private_bytes: u64 = 0,
     peak_allocated_bytes: u64 = 0,
+    peak_logical_bytes: u64 = 0,
+    scope_peak_allocated_bytes: u64 = 0,
+    scope_peak_logical_bytes: u64 = 0,
     live_buffer_count: usize = 0,
+
+    // Atomic mirrors for race-free cross-thread telemetry inspection.
+    atomic_logical_bytes: std.atomic.Value(u64) = .init(0),
+    atomic_allocated_bytes: std.atomic.Value(u64) = .init(0),
+    atomic_peak_allocated_bytes: std.atomic.Value(u64) = .init(0),
+    atomic_peak_logical_bytes: std.atomic.Value(u64) = .init(0),
+    atomic_scope_peak_allocated_bytes: std.atomic.Value(u64) = .init(0),
+    atomic_scope_peak_logical_bytes: std.atomic.Value(u64) = .init(0),
+    atomic_live_buffer_count: std.atomic.Value(usize) = .init(0),
 
     pub fn totalLogicalBytes(self: MemoryAccounting) u64 {
         return self.logical_shared_bytes + self.logical_private_bytes;
@@ -85,6 +97,48 @@ pub const MemoryAccounting = struct {
 
     pub fn totalAllocatedBytes(self: MemoryAccounting) u64 {
         return self.allocated_shared_bytes + self.allocated_private_bytes;
+    }
+
+    pub fn atomicTotalLogicalBytes(self: *const MemoryAccounting) u64 {
+        return self.atomic_logical_bytes.load(.acquire);
+    }
+
+    pub fn atomicTotalAllocatedBytes(self: *const MemoryAccounting) u64 {
+        return self.atomic_allocated_bytes.load(.acquire);
+    }
+
+    pub fn atomicScopePeakAllocatedBytes(self: *const MemoryAccounting) u64 {
+        return self.atomic_scope_peak_allocated_bytes.load(.acquire);
+    }
+
+    pub fn atomicScopePeakLogicalBytes(self: *const MemoryAccounting) u64 {
+        return self.atomic_scope_peak_logical_bytes.load(.acquire);
+    }
+
+    pub fn atomicLiveBufferCount(self: *const MemoryAccounting) usize {
+        return self.atomic_live_buffer_count.load(.acquire);
+    }
+
+    /// Resets the interval/scope high-water marks to the current live totals.
+    /// Must be called on the device-owning thread.
+    pub fn resetScopePeak(self: *MemoryAccounting) void {
+        const cur_alloc = self.totalAllocatedBytes();
+        const cur_logic = self.totalLogicalBytes();
+        self.scope_peak_allocated_bytes = cur_alloc;
+        self.scope_peak_logical_bytes = cur_logic;
+        self.atomic_scope_peak_allocated_bytes.store(cur_alloc, .release);
+        self.atomic_scope_peak_logical_bytes.store(cur_logic, .release);
+    }
+
+    fn updateAtomicMax(slot: *std.atomic.Value(u64), candidate: u64) void {
+        var cur = slot.load(.monotonic);
+        while (candidate > cur) {
+            if (slot.cmpxchgWeak(cur, candidate, .acq_rel, .monotonic)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
     }
 };
 
@@ -125,9 +179,25 @@ pub const Device = struct {
         }
     }
 
-    /// Queries the live Metal driver's `[MTLDevice currentAllocatedSize]` in bytes.
+    /// Queries the live Metal driver's `[MTLDevice currentAllocatedSize]` in bytes
+    /// after reaping completed command buffers and draining deferred releases.
     pub fn driverCurrentAllocatedBytes(self: *const Device) u64 {
         return c.refract_metal_device_current_allocated_size(self.handle);
+    }
+
+    /// Lock-free read-only `[MTLDevice currentAllocatedSize]` safe for background polling threads.
+    pub fn driverCurrentAllocatedBytesRaw(self: *const Device) u64 {
+        return c.refract_metal_device_current_allocated_size_raw(self.handle);
+    }
+
+    /// Explicitly reaps completed command buffers, drains deferred buffer releases,
+    /// and flushes the residency set at quiet/drain boundaries.
+    pub fn drainDeferredReleases(self: *const Device) void {
+        c.refract_metal_device_drain_deferred(self.handle);
+    }
+
+    pub fn resetAccountingScopePeak(self: *Device) void {
+        self.accounting.resetScopePeak();
     }
 
     pub fn allocBuffer(self: *Device, length: usize, mode: buffer_mod.StorageMode) MetalError!buffer_mod.Buffer {
@@ -166,6 +236,12 @@ pub const Device = struct {
         return c.refract_metal_host_resident_bytes();
     }
 
+    pub fn hostMemorySnapshot() c.HostMemorySnapshot {
+        var snap: c.HostMemorySnapshot = .{};
+        _ = c.refract_metal_host_memory_snapshot(&snap);
+        return snap;
+    }
+
     pub fn recordBufferAlloc(self: *Device, mode: buffer_mod.StorageMode, logical: u64, allocated: u64) void {
         switch (mode) {
             .shared => {
@@ -178,10 +254,27 @@ pub const Device = struct {
             },
         }
         self.accounting.live_buffer_count += 1;
-        const total = self.accounting.totalAllocatedBytes();
-        if (total > self.accounting.peak_allocated_bytes) {
-            self.accounting.peak_allocated_bytes = total;
+        const total_alloc = self.accounting.totalAllocatedBytes();
+        const total_logic = self.accounting.totalLogicalBytes();
+        if (total_alloc > self.accounting.peak_allocated_bytes) {
+            self.accounting.peak_allocated_bytes = total_alloc;
         }
+        if (total_logic > self.accounting.peak_logical_bytes) {
+            self.accounting.peak_logical_bytes = total_logic;
+        }
+        if (total_alloc > self.accounting.scope_peak_allocated_bytes) {
+            self.accounting.scope_peak_allocated_bytes = total_alloc;
+        }
+        if (total_logic > self.accounting.scope_peak_logical_bytes) {
+            self.accounting.scope_peak_logical_bytes = total_logic;
+        }
+        self.accounting.atomic_logical_bytes.store(total_logic, .release);
+        self.accounting.atomic_allocated_bytes.store(total_alloc, .release);
+        self.accounting.atomic_live_buffer_count.store(self.accounting.live_buffer_count, .release);
+        MemoryAccounting.updateAtomicMax(&self.accounting.atomic_peak_allocated_bytes, total_alloc);
+        MemoryAccounting.updateAtomicMax(&self.accounting.atomic_peak_logical_bytes, total_logic);
+        MemoryAccounting.updateAtomicMax(&self.accounting.atomic_scope_peak_allocated_bytes, total_alloc);
+        MemoryAccounting.updateAtomicMax(&self.accounting.atomic_scope_peak_logical_bytes, total_logic);
     }
 
     pub fn recordBufferFree(self: *Device, mode: buffer_mod.StorageMode, logical: u64, allocated: u64) void {
@@ -196,5 +289,8 @@ pub const Device = struct {
             },
         }
         self.accounting.live_buffer_count -|= 1;
+        self.accounting.atomic_logical_bytes.store(self.accounting.totalLogicalBytes(), .release);
+        self.accounting.atomic_allocated_bytes.store(self.accounting.totalAllocatedBytes(), .release);
+        self.accounting.atomic_live_buffer_count.store(self.accounting.live_buffer_count, .release);
     }
 };

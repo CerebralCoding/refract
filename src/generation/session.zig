@@ -15,6 +15,8 @@ pub const GenerationError = error{
     AlreadyStoppedAtEos,
     KvCacheOverflow,
     InvalidSessionConfig,
+    RequiredBlockNotEligible,
+    OracleModeForbiddenInLock,
 };
 
 pub const Error = GenerationError ||
@@ -160,6 +162,76 @@ pub const Phase5OracleMode = enum(u8) {
 
     pub fn usesSparseHierDecode(self: Phase5OracleMode) bool {
         return self == .ds or self == .ss or self == .hs;
+    }
+};
+
+/// Opt-in Phase VI (P6-G1) diagnostic retrieval intervention / exact-mass decode oracle mode.
+/// Default `.none` preserves 100% canonical production behavior and MUST fail closed in locked mode.
+pub const Phase6OracleIntervention = enum(u8) {
+    /// Production / canonical behavior (default).
+    none = 0,
+    /// Diagnostic ONLY (P6-G1 `FF`/`BF`): equal-K replacement of the lowest-ranked non-required
+    /// eligible router blocks with missing causal required blocks `R_i \ S_router`.
+    required_block_replace = 1,
+    /// Diagnostic ONLY (P6-G1 `FO-shared-lag0`): 0-lag shared-layer exact-mass oracle during decode
+    /// (two-pass GDN-preserving query probe on current `q_t` over `oracle_exact_k`).
+    exact_mass_shared_lag0 = 2,
+    /// Diagnostic ONLY (P6-G1 `FO-perlayer-lag0`): 0-lag per-layer exact-mass oracle during decode
+    /// (each full-attention layer independently selects and attends to its own top-K exact-mass blocks).
+    exact_mass_perlayer_lag0 = 3,
+
+    pub fn parse(s: []const u8) ?Phase6OracleIntervention {
+        if (std.mem.eql(u8, s, "none")) return .none;
+        if (std.mem.eql(u8, s, "required_block_replace")) return .required_block_replace;
+        if (std.mem.eql(u8, s, "exact_mass_shared_lag0")) return .exact_mass_shared_lag0;
+        if (std.mem.eql(u8, s, "exact_mass_perlayer_lag0")) return .exact_mass_perlayer_lag0;
+        return null;
+    }
+
+    pub fn isDiagnosticOracle(self: Phase6OracleIntervention) bool {
+        return self != .none;
+    }
+
+    pub fn needsExactKvCapture(self: Phase6OracleIntervention) bool {
+        return self == .exact_mass_shared_lag0 or self == .exact_mass_perlayer_lag0;
+    }
+};
+
+/// Live runtime audit snapshot derived directly from `SessionConfig` + attached GPU probes.
+/// Passed to Phase V/VI lock validators (never hardcoded literals) so locked confirmation runs
+/// fail closed with `error.OracleModeForbiddenInLock` whenever ANY diagnostic or oracle hook is active.
+pub const OracleAuditState = struct {
+    phase5_oracle_mode: Phase5OracleMode = .none,
+    phase6_oracle_intervention: Phase6OracleIntervention = .none,
+    sparse_router_mode: SparseRouterMode = .lightning_indexer,
+    recall_repr_mode: RecallRepresentationMode = .stateless_halo,
+    has_oracle_target_blocks: bool = false,
+    has_oracle_required_blocks: bool = false,
+    has_fixed_recall_blocks: bool = false,
+    has_fixed_step_trace: bool = false,
+    capture_exact_kv_diagnostic: bool = false,
+    has_g1_step_probe: bool = false,
+    has_state_probe: bool = false,
+
+    pub fn hasAnyDiagnosticOrOracle(self: OracleAuditState) bool {
+        return self.phase5_oracle_mode.isDiagnosticOracle() or
+            self.phase6_oracle_intervention.isDiagnosticOracle() or
+            self.sparse_router_mode.isDiagnosticOracle() or
+            self.sparse_router_mode == .random_eligible or
+            self.recall_repr_mode.isDiagnosticOracle() or
+            self.has_oracle_target_blocks or
+            self.has_oracle_required_blocks or
+            self.has_fixed_recall_blocks or
+            self.has_fixed_step_trace or
+            self.capture_exact_kv_diagnostic or
+            self.has_g1_step_probe or
+            self.has_state_probe;
+    }
+
+    pub fn enforceLockedMode(self: OracleAuditState) GenerationError!void {
+        if (self.hasAnyDiagnosticOrOracle()) {
+            return error.OracleModeForbiddenInLock;
+        }
     }
 };
 
@@ -456,6 +528,38 @@ pub const SessionConfig = struct {
     /// `p5_router_mode != .legacy`, or `p5_cache_policy != .recency_ring`) and preserves
     /// `.stateless_halo_fallback` for legacy Phase IV / P5-G0 regression tests.
     compressed_kv_miss_policy: ?CompressedKvMissPolicy = null,
+    /// Diagnostic ONLY (P6-G1): opt-in causal retrieval intervention or 0-lag/per-layer exact-mass decode oracle.
+    /// Default `.none` preserves 100% production behavior and fails closed in locked confirmation mode.
+    phase6_oracle_intervention: Phase6OracleIntervention = .none,
+    /// Diagnostic ONLY (P6-G1 `FF`/`BF`): required historical block IDs `R_i` for equal-K lowest-ranked replacement.
+    oracle_required_blocks: []const u32 = &.{},
+    /// When `true` (default), `required_block_replace` fails closed with `error.RequiredBlockNotEligible`
+    /// if any `b in oracle_required_blocks` has `b >= elig_blocks` on a query/decode intervention step.
+    oracle_strict_required_eligibility: bool = true,
+    /// Diagnostic ONLY (P6-G1 open-loop trace replay): optional per-step block trace `fixed_step_trace[step_idx]`
+    /// replayed verbatim under `.fixed_trace` across multi-step decode (index 0 = final prefill / first target,
+    /// index `s` = decode step `s`).
+    fixed_step_trace: ?[]const []const u32 = null,
+
+    pub fn oracleAuditState(
+        self: SessionConfig,
+        has_g1_step_probe: bool,
+        has_state_probe: bool,
+    ) OracleAuditState {
+        return .{
+            .phase5_oracle_mode = self.phase5_oracle_mode,
+            .phase6_oracle_intervention = self.phase6_oracle_intervention,
+            .sparse_router_mode = self.sparse_router_mode,
+            .recall_repr_mode = self.recall_repr_mode,
+            .has_oracle_target_blocks = self.oracle_target_blocks.len > 0,
+            .has_oracle_required_blocks = self.oracle_required_blocks.len > 0,
+            .has_fixed_recall_blocks = self.fixed_recall_blocks.len > 0,
+            .has_fixed_step_trace = self.fixed_step_trace != null,
+            .capture_exact_kv_diagnostic = self.capture_exact_kv_diagnostic,
+            .has_g1_step_probe = has_g1_step_probe,
+            .has_state_probe = has_state_probe,
+        };
+    }
 
     pub fn effectiveCompressedKvMissPolicy(self: SessionConfig) CompressedKvMissPolicy {
         if (self.compressed_kv_miss_policy) |pol| return pol;

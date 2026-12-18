@@ -7,6 +7,7 @@ const metal = refract.metal;
 const model = refract.model;
 const photon = refract.photon;
 const generation = refract.generation;
+const qwen38 = refract.qwen38;
 const training = refract.training;
 const conversion = refract.conversion;
 const teacher = conversion.teacher;
@@ -269,6 +270,47 @@ const CliOptions = struct {
     p5_chat_template_path: ?[]const u8 = null,
     p5_required_suites_csv: ?[]const u8 = null,
     p5_measurement_mode: []const u8 = "direct_monotonic",
+    // Phase VI CLI options (`--phase6-mode`)
+    phase6_mode: ?CliPhase6Mode = null,
+    p6_cells_csv: []const u8 = "dd,fd,bd,fm,fo_shared_lag1,fo_shared_lag0,fo_perlayer_lag0,f0,f_rand,fc_closed_loop,fi_exact,fi_int8_allhit,fc_open_loop,fbg_none,fbg_hier_adaptive",
+    p6_analyze_final_step: bool = true,
+    p6_out_dir: []const u8 = conversion.phase6_corpus.DEFAULT_PHASE6_OUT_DIR,
+    p6_acq_dir: []const u8 = conversion.phase6_corpus.DEFAULT_PHASE6_ACQ_DIR,
+    p6_p4_base_dir: []const u8 = conversion.phase6_corpus.DEFAULT_P4_BASE_DIR,
+    p6_p5_confirm_dir: []const u8 = conversion.phase6_corpus.DEFAULT_P5_CONFIRM_DIR,
+    p6_acquire_fresh: bool = false,
+    p6_acq_pages_per_block: usize = 2,
+    p6_no_seal: bool = false,
+    p6_enforce_128k_domains: bool = true,
+    p6_partition: conversion.phase6_corpus.Phase6Partition = .dev,
+    p6_needle_trials: usize = conversion.phase6_needles.MIN_TRIALS_SHORT_MID,
+    p6_needle_prompt_len: usize = 15360,
+    p6_needle_queries_per_prefix: usize = 2,
+    p6_needle_max_new: usize = 32,
+    p6_needle_cells_csv: []const u8 = "fm,f0",
+    p6_thinking_mode: conversion.phase6_capability.ThinkingMode = .thinking_low,
+    p6_cap_tasks: usize = conversion.phase6_capability.TASKS_PER_CATEGORY,
+    p6_cap_long_qa_tokens: usize = 3072,
+    p6_presence_penalty_milli: u32 = 0,
+    p6_lock_path: ?[]const u8 = null,
+    p6_strict_v3: bool = false,
+};
+
+const CliPhase6Mode = enum {
+    g1_oracle,
+    g0_corpus_build,
+    g0_needles,
+    g5_capability,
+    lock_v3_verify,
+
+    fn parse(s: []const u8) ?CliPhase6Mode {
+        if (std.mem.eql(u8, s, "g1_oracle")) return .g1_oracle;
+        if (std.mem.eql(u8, s, "g0_corpus_build")) return .g0_corpus_build;
+        if (std.mem.eql(u8, s, "g0_needles")) return .g0_needles;
+        if (std.mem.eql(u8, s, "g5_capability")) return .g5_capability;
+        if (std.mem.eql(u8, s, "lock_v3_verify")) return .lock_v3_verify;
+        return null;
+    }
 };
 
 const CliPhase5Mode = enum {
@@ -1136,6 +1178,88 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p5_measurement_mode = args[i];
+        } else if (std.mem.eql(u8, arg, "--phase6-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.phase6_mode = CliPhase6Mode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-cells")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_cells_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--p6-no-analyze-final-step")) {
+            opts.p6_analyze_final_step = false;
+        } else if (std.mem.eql(u8, arg, "--p6-out-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_out_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p6-acq-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_acq_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p6-p4-base-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_p4_base_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p6-p5-confirm-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_p5_confirm_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--p6-acquire-fresh")) {
+            opts.p6_acquire_fresh = true;
+        } else if (std.mem.eql(u8, arg, "--p6-acq-pages")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_acq_pages_per_block = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-no-seal")) {
+            opts.p6_no_seal = true;
+        } else if (std.mem.eql(u8, arg, "--p6-no-enforce-128k-domains")) {
+            opts.p6_enforce_128k_domains = false;
+        } else if (std.mem.eql(u8, arg, "--p6-partition")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_partition = conversion.phase6_corpus.Phase6Partition.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-needle-trials")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_needle_trials = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-needle-prompt-len")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_needle_prompt_len = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-needle-queries-per-prefix")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_needle_queries_per_prefix = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-needle-max-new")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_needle_max_new = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-needle-cells")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_needle_cells_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--p6-thinking-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_thinking_mode = conversion.phase6_capability.ThinkingMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-cap-tasks")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_cap_tasks = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-cap-long-qa-tokens")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_cap_long_qa_tokens = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-presence-penalty-milli")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_presence_penalty_milli = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-lock")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_lock_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--p6-strict-v3")) {
+            opts.p6_strict_v3 = true;
         } else {
             return error.InvalidArguments;
         }
@@ -1800,6 +1924,12 @@ pub fn main(init: std.process.Init) !void {
             formatSec(nowNs() -| t0),
         });
         try out.flush();
+        return;
+    }
+
+    // Experimental Phase VI modes (`g1_oracle`, `g0_corpus_build`, `g0_needles`, `g5_capability`, `lock_v3_verify`)
+    if (opts.phase6_mode) |p6_mode| {
+        try runPhase6Cli(gpa, io, opts, p6_mode, out);
         return;
     }
 
@@ -4789,4 +4919,1116 @@ fn runWspPipeline(
         },
     );
     try out.flush();
+}
+
+// ============================================================================
+// Phase VI CLI Entrypoints (`--phase6-mode`)
+// ============================================================================
+
+fn parseP6CellKind(raw: []const u8) ?conversion.phase6_oracle.G1CellKind {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    const K = conversion.phase6_oracle.G1CellKind;
+    if (std.ascii.eqlIgnoreCase(s, "dd")) return .dd;
+    if (std.ascii.eqlIgnoreCase(s, "fd")) return .fd;
+    if (std.ascii.eqlIgnoreCase(s, "bd")) return .bd;
+    if (std.ascii.eqlIgnoreCase(s, "fm")) return .fm;
+    if (std.ascii.eqlIgnoreCase(s, "bm")) return .bm;
+    if (std.ascii.eqlIgnoreCase(s, "fo_shared_lag1") or std.ascii.eqlIgnoreCase(s, "fo_lag1")) return .fo_shared_lag1;
+    if (std.ascii.eqlIgnoreCase(s, "bo_shared_lag1") or std.ascii.eqlIgnoreCase(s, "bo_lag1")) return .bo_shared_lag1;
+    if (std.ascii.eqlIgnoreCase(s, "fo_shared_lag0") or std.ascii.eqlIgnoreCase(s, "fo_lag0")) return .fo_shared_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "bo_shared_lag0") or std.ascii.eqlIgnoreCase(s, "bo_lag0")) return .bo_shared_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "fo_perlayer_lag0") or std.ascii.eqlIgnoreCase(s, "fo")) return .fo_perlayer_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "bo_perlayer_lag0") or std.ascii.eqlIgnoreCase(s, "bo")) return .bo_perlayer_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "ff")) return .ff;
+    if (std.ascii.eqlIgnoreCase(s, "bf")) return .bf;
+    if (std.ascii.eqlIgnoreCase(s, "f0")) return .f0;
+    if (std.ascii.eqlIgnoreCase(s, "f_rand") or std.ascii.eqlIgnoreCase(s, "frand")) return .f_rand;
+    if (std.ascii.eqlIgnoreCase(s, "fi_exact")) return .fi_exact;
+    if (std.ascii.eqlIgnoreCase(s, "fi_int8_allhit") or std.ascii.eqlIgnoreCase(s, "fi_int8")) return .fi_int8_allhit;
+    if (std.ascii.eqlIgnoreCase(s, "bi_exact")) return .bi_exact;
+    if (std.ascii.eqlIgnoreCase(s, "bi_int8_allhit") or std.ascii.eqlIgnoreCase(s, "bi_int8")) return .bi_int8_allhit;
+    if (std.ascii.eqlIgnoreCase(s, "fc_open_loop") or std.ascii.eqlIgnoreCase(s, "fc_open")) return .fc_open_loop;
+    if (std.ascii.eqlIgnoreCase(s, "fc_closed_loop") or std.ascii.eqlIgnoreCase(s, "fc")) return .fc_closed_loop;
+    if (std.ascii.eqlIgnoreCase(s, "bc_closed_loop") or std.ascii.eqlIgnoreCase(s, "bc")) return .bc_closed_loop;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_none")) return .fbg_none;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_mean")) return .fbg_mean;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_hier_adaptive")) return .fbg_hier_adaptive;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_hier_l2")) return .fbg_hier_l2;
+    _ = K;
+    return null;
+}
+
+fn loadPhotonWeightsP6(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *metal.Device,
+    rfrt_path: []const u8,
+) !metal.MetalPhotonWeights {
+    var file = try Io.Dir.cwd().openFile(io, rfrt_path, .{ .mode = .read_only });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const map_len: usize = @intCast(stat.size);
+    const raw_map = try std.posix.mmap(
+        null,
+        map_len,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        0,
+    );
+    defer std.posix.munmap(raw_map);
+    var reader = try model.CheckpointReader.openBorrowed(allocator, raw_map);
+    defer reader.deinit();
+    return try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, device, &reader, .{});
+}
+
+fn loadBpeP6(allocator: std.mem.Allocator, io: Io, hf_dir: []const u8) !model.BpeTokenizer {
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{hf_dir});
+    defer allocator.free(tok_path);
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .unlimited);
+    defer allocator.free(tok_bytes);
+    return try model.BpeTokenizer.initFromJsonBytes(allocator, tok_bytes);
+}
+
+fn findAddedTokP6(bpe: *const model.BpeTokenizer, content: []const u8) ?u32 {
+    for (bpe.added_tokens) |at| {
+        if (std.mem.eql(u8, at.content, content)) return at.id;
+    }
+    return null;
+}
+
+fn loadDevWindowsTokensP6(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    allow_holdout: bool,
+) !struct {
+    tokens_owned: [][]u32,
+    prompt_len: usize,
+    cont_len: usize,
+} {
+    const man_path = opts.phase4_manifest_path orelse
+        try std.fmt.allocPrint(allocator, "{s}/phase6_dev_manifest.json", .{opts.p6_out_dir});
+    defer if (opts.phase4_manifest_path == null) allocator.free(man_path);
+
+    const man_bytes = try Io.Dir.cwd().readFileAlloc(io, man_path, allocator, .unlimited);
+    defer allocator.free(man_bytes);
+
+    var schema_ver: i64 = 0;
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, man_bytes, .{});
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("schema_version")) |sv| {
+                if (sv == .integer) schema_ver = sv.integer;
+            }
+        }
+    }
+
+    var list: std.ArrayList([]u32) = .empty;
+    errdefer {
+        for (list.items) |w| allocator.free(w);
+        list.deinit(allocator);
+    }
+    var prompt_len: usize = 0;
+    var cont_len: usize = 0;
+
+    if (schema_ver == conversion.phase6_corpus.PHASE6_SCHEMA_VERSION) {
+        const suite_filter: ?[]const u8 = if (opts.phase4_suite_name_explicit) opts.phase4_suite_name else null;
+        const loaded = try conversion.phase6_corpus.loadPhase6ManifestSuite(allocator, io, man_path, suite_filter, allow_holdout);
+        defer {
+            for (loaded) |*w| w.deinit(allocator);
+            allocator.free(loaded);
+        }
+        const limit = if (opts.phase4_eval_limit > 0) @min(opts.phase4_eval_limit, loaded.len) else loaded.len;
+        if (limit == 0) return error.InvalidArguments;
+        prompt_len = loaded[0].prompt_len;
+        cont_len = loaded[0].cont_len;
+        for (loaded[0..limit]) |w| {
+            if (w.prompt_len != prompt_len or w.cont_len != cont_len) continue;
+            const copy = try allocator.alloc(u32, w.tokens.len);
+            @memcpy(copy, w.tokens);
+            try list.append(allocator, copy);
+        }
+    } else if (schema_ver == conversion.phase5_corpus.PHASE5_SCHEMA_VERSION) {
+        if (allow_holdout) return error.InvalidArguments;
+        const assets = try conversion.phase5_corpus.hashQwen38TokenizerAssets(allocator, io, opts.hf_dir);
+        var suite = try conversion.phase5_corpus.loadPhase5EvalSuite(
+            allocator,
+            io,
+            man_path,
+            opts.phase4_suite_name,
+            assets,
+            .dev_tuning,
+            null,
+        );
+        defer suite.deinit();
+        const limit = if (opts.phase4_eval_limit > 0) @min(opts.phase4_eval_limit, suite.windows.len) else suite.windows.len;
+        if (limit == 0) return error.InvalidArguments;
+        prompt_len = suite.windows[0].prompt_len;
+        cont_len = suite.windows[0].cont_len;
+        for (suite.windows[0..limit]) |w| {
+            const copy = try allocator.alloc(u32, w.tokens.len);
+            @memcpy(copy, w.tokens);
+            try list.append(allocator, copy);
+        }
+    } else {
+        if (allow_holdout) return error.InvalidArguments;
+        const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{opts.hf_dir});
+        defer allocator.free(tok_path);
+        const tok_sha = try conversion.phase3_eval.hashFileHex(allocator, io, tok_path);
+        var suite = try conversion.phase4_corpus.loadFrozenEvalSuite(
+            allocator,
+            io,
+            man_path,
+            opts.phase4_suite_name,
+            &tok_sha,
+            .{ .allow_confirmation = false },
+        );
+        defer suite.deinit();
+        const limit = if (opts.phase4_eval_limit > 0) @min(opts.phase4_eval_limit, suite.windows.len) else suite.windows.len;
+        if (limit == 0) return error.InvalidArguments;
+        prompt_len = suite.windows[0].prompt_len;
+        cont_len = suite.windows[0].cont_len;
+        for (suite.windows[0..limit]) |w| {
+            const copy = try allocator.alloc(u32, w.tokens.len);
+            @memcpy(copy, w.tokens);
+            try list.append(allocator, copy);
+        }
+    }
+
+    if (list.items.len == 0) return error.InvalidArguments;
+    return .{
+        .tokens_owned = try list.toOwnedSlice(allocator),
+        .prompt_len = prompt_len,
+        .cont_len = cont_len,
+    };
+}
+
+fn runPhase6Cli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    mode: CliPhase6Mode,
+    out: *Io.Writer,
+) !void {
+    switch (mode) {
+        .g1_oracle => try runPhase6G1OracleCli(allocator, io, opts, out),
+        .g0_corpus_build => try runPhase6CorpusBuildCli(allocator, io, opts, out),
+        .g0_needles => try runPhase6NeedlesCli(allocator, io, opts, out),
+        .g5_capability => try runPhase6CapabilityCli(allocator, io, opts, out),
+        .lock_v3_verify => try runPhase6LockVerifyCli(allocator, io, opts, out),
+    }
+    try out.flush();
+}
+
+fn runPhase6G1OracleCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p6 = conversion.phase6_oracle;
+    const ledger_path = opts.ledger_out_path orelse p6.DEFAULT_PHASE6_LEDGER_PATH;
+    try p6.validatePhase6LedgerPath(ledger_path);
+    const rfrt_path = opts.phase2_rfrt_path orelse return error.InvalidArguments;
+
+    // G1 oracle is strictly development-only (never allowed on holdout/confirmation!).
+    const loaded = try loadDevWindowsTokensP6(allocator, io, opts, false);
+    defer {
+        for (loaded.tokens_owned) |w| allocator.free(w);
+        allocator.free(loaded.tokens_owned);
+    }
+
+    const win_slices = try allocator.alloc([]const u32, loaded.tokens_owned.len);
+    defer allocator.free(win_slices);
+    for (loaded.tokens_owned, 0..) |w, i| win_slices[i] = w;
+
+    var cells: std.ArrayList(p6.G1CellKind) = .empty;
+    defer cells.deinit(allocator);
+    var it = std.mem.splitScalar(u8, opts.p6_cells_csv, ',');
+    while (it.next()) |tok| {
+        const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const ck = parseP6CellKind(trimmed) orelse return error.InvalidArguments;
+        try cells.append(allocator, ck);
+    }
+    if (cells.items.len == 0) return error.InvalidArguments;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var weights = try loadPhotonWeightsP6(allocator, io, &device, rfrt_path);
+    defer weights.deinit();
+
+    const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
+    const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
+    const eff_max_ctx: usize = @max(opts.phase2_max_context, loaded.prompt_len + loaded.cont_len + 64);
+
+    try out.print(
+        "[P6-G1] Evaluating {d} cell(s) on {d} dev window(s) (prompt={d}, cont={d}, W={d}, K={d}, Q={d}, cap={d} MiB)\n",
+        .{ cells.items.len, win_slices.len, loaded.prompt_len, loaded.cont_len, eff_swa, eff_k, opts.p5_group_q, opts.phase4_kv_cap_mib },
+    );
+
+    var recorded_traces: ?[]p6.RecordedBlockTrace = null;
+    defer if (recorded_traces) |rt| {
+        for (rt) |*t| t.deinit();
+        allocator.free(rt);
+    };
+
+    var nll_dd: ?f64 = null;
+    var nll_fd: ?f64 = null;
+    var nll_bd: ?f64 = null;
+    var nll_fm: ?f64 = null;
+    var nll_fo: ?f64 = null;
+    var nll_fc_closed: ?f64 = null;
+    var nll_fi_exact: ?f64 = null;
+    var nll_fi_int8: ?f64 = null;
+    var nll_fc_open: ?f64 = null;
+    var nll_fbg_none: ?f64 = null;
+    var nll_fbg_hier: ?f64 = null;
+
+    for (cells.items) |ck| {
+        const is_open = ck.trajectoryMode() == .open_loop_trace_replay;
+        if (is_open and recorded_traces == null) {
+            // Auto-record matched closed-loop FM trace before open-loop cells if FM wasn't run earlier.
+            const rec_buf = try allocator.alloc(p6.RecordedBlockTrace, win_slices.len);
+            errdefer allocator.free(rec_buf);
+            var rec_res = try p6.evalG1CellOnWindows(
+                allocator,
+                &device,
+                &kernels,
+                &int8_kernels,
+                &weights,
+                .{
+                    .cell = .fm,
+                    .max_context_tokens = eff_max_ctx,
+                    .swa_window = eff_swa,
+                    .sparse_recall_k = eff_k,
+                    .frontier_group_q = opts.p5_group_q,
+                    .pin_sink_blocks = opts.p5_pin_sink_blocks,
+                    .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                    .router_refresh_interval = opts.phase3_router_refresh,
+                    .router_seed = opts.seed,
+                    .cache_cap_mib = opts.phase4_kv_cap_mib,
+                    .live_router_mode = opts.phase3_router_mode,
+                    .live_p5_router_mode = opts.p5_router_mode,
+                    .capture_exact_kv = true,
+                },
+                win_slices,
+                loaded.prompt_len,
+                loaded.cont_len,
+                false,
+                null,
+                rec_buf,
+            );
+            rec_res.deinit();
+            recorded_traces = rec_buf;
+        }
+
+        const want_record = (!is_open and recorded_traces == null and (ck == .fm or ck == .bm));
+        const out_trace_buf: ?[]p6.RecordedBlockTrace = if (want_record)
+            try allocator.alloc(p6.RecordedBlockTrace, win_slices.len)
+        else
+            null;
+        errdefer if (out_trace_buf) |ot| allocator.free(ot);
+
+        const want_analyze = opts.p6_analyze_final_step and (ck == .dd or ck == .fm or ck == .bm or ck == .fo_perlayer_lag0 or ck == .bo_perlayer_lag0);
+        var res = try p6.evalG1CellOnWindows(
+            allocator,
+            &device,
+            &kernels,
+            &int8_kernels,
+            &weights,
+            .{
+                .cell = ck,
+                .max_context_tokens = eff_max_ctx,
+                .swa_window = eff_swa,
+                .sparse_recall_k = eff_k,
+                .frontier_group_q = opts.p5_group_q,
+                .pin_sink_blocks = opts.p5_pin_sink_blocks,
+                .bg_adaptive_top_m = opts.phase4_bg_top_m,
+                .router_refresh_interval = opts.phase3_router_refresh,
+                .router_seed = opts.seed,
+                .cache_cap_mib = opts.phase4_kv_cap_mib,
+                .live_router_mode = opts.phase3_router_mode,
+                .live_p5_router_mode = opts.p5_router_mode,
+                .capture_exact_kv = true,
+            },
+            win_slices,
+            loaded.prompt_len,
+            loaded.cont_len,
+            want_analyze,
+            if (is_open) recorded_traces else null,
+            out_trace_buf,
+        );
+        defer res.deinit();
+        if (out_trace_buf) |ot| recorded_traces = ot;
+
+        switch (ck) {
+            .dd => nll_dd = res.pooled_nll,
+            .fd => nll_fd = res.pooled_nll,
+            .bd => nll_bd = res.pooled_nll,
+            .fm => nll_fm = res.pooled_nll,
+            .fo_perlayer_lag0, .fo_shared_lag0, .fo_shared_lag1 => {
+                if (nll_fo == null or ck == .fo_perlayer_lag0) nll_fo = res.pooled_nll;
+            },
+            .fc_closed_loop => nll_fc_closed = res.pooled_nll,
+            .fi_exact => nll_fi_exact = res.pooled_nll,
+            .fi_int8_allhit => nll_fi_int8 = res.pooled_nll,
+            .fc_open_loop => nll_fc_open = res.pooled_nll,
+            .fbg_none => nll_fbg_none = res.pooled_nll,
+            .fbg_hier_adaptive => nll_fbg_hier = res.pooled_nll,
+            else => {},
+        }
+
+        const line = try p6.formatG1CellLedgerJson(allocator, opts.phase2_run_id, loaded.prompt_len, &res, res.windows[0].audit_state);
+        defer allocator.free(line);
+        try p6.appendPhase6LedgerLine(allocator, io, ledger_path, line);
+
+        if (res.windows[0].has_step_analysis) {
+            try out.print(
+                "  {s: <18} [{s: <22}] nll={d:.6} ppl={d:.3} hits={d} misses={d} demote={d} mass@K={d:.4} real={d:.4} ratio={d:.4} o_rel_l2={d:.6} ({d:.1}ms)\n",
+                .{
+                    ck.name(),
+                    ck.trajectoryMode().name(),
+                    res.pooled_nll,
+                    res.pooled_ppl,
+                    res.total_cache_hits,
+                    res.total_cache_misses,
+                    res.total_cache_demotions,
+                    res.windows[0].final_mass_at_k_cond,
+                    res.windows[0].final_realized_mass_cond,
+                    res.windows[0].final_recall_mass_ratio,
+                    res.windows[0].final_output_rel_l2_err,
+                    res.elapsed_ms,
+                },
+            );
+        } else {
+            try out.print(
+                "  {s: <18} [{s: <22}] nll={d:.6} ppl={d:.3} hits={d} misses={d} demote={d} ({d:.1}ms)\n",
+                .{
+                    ck.name(),
+                    ck.trajectoryMode().name(),
+                    res.pooled_nll,
+                    res.pooled_ppl,
+                    res.total_cache_hits,
+                    res.total_cache_misses,
+                    res.total_cache_demotions,
+                    res.elapsed_ms,
+                },
+            );
+        }
+    }
+
+    if (nll_dd != null and nll_fd != null and nll_fo != null and nll_fm != null) {
+        var rep = try p6.G1DecompositionReport.compute(
+            nll_dd.?,
+            nll_dd.?,
+            nll_fd.?,
+            nll_bd orelse nll_fd.?,
+            nll_fo.?,
+            nll_fm.?,
+            nll_fc_closed orelse nll_fm.?,
+        );
+        try rep.attachOpenLoopDeltas(nll_fi_exact, nll_fi_int8, nll_fc_open, nll_fbg_none, nll_fbg_hier);
+        try out.print(
+            "[P6-G1] Decomposition (nats): d_prefill={d:.6} d_prefill_bd={d:.6} d_oracle_gap={d:.6} d_router_sel={d:.6} d_closed_cr={d:.6} residual={e:.3}\n",
+            .{ rep.delta_prefill_strict, rep.delta_prefill_boundary_exact, rep.delta_oracle_gap, rep.delta_router_selection, rep.delta_closed_cache_repr, rep.closed_identity_residual },
+        );
+    }
+}
+
+fn runPhase6CorpusBuildCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p6c = conversion.phase6_corpus;
+    try p6c.validatePhase6OutputPath(opts.p6_out_dir);
+
+    if (opts.p6_acquire_fresh) {
+        const fetched = try p6c.acquirePhase6FreshHfPages(allocator, io, opts.p6_acq_dir, opts.p6_acq_pages_per_block, out);
+        try out.print("[P6-CORPUS] Acquired {d} fresh HF page(s) into {s}\n", .{ fetched, opts.p6_acq_dir });
+    }
+
+    var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
+    defer bpe.deinit();
+
+    var prior = p6c.Phase6PriorExclusionIndex.init(allocator);
+    defer prior.deinit();
+    const prep = try prior.loadAllP1ToP5(io, opts.p6_p4_base_dir, opts.p6_p5_confirm_dir);
+    try out.print(
+        "[P6-CORPUS] Loaded P1-P5 exclusion index: doc_ids={d} groups={d} p4_toks={d} p5_toks={d} winnow_fps={d}\n",
+        .{
+            prior.excluded_doc_ids.count(),
+            prior.excluded_group_keys.count(),
+            prep.p4_tokens_indexed,
+            prep.p5_tokens_indexed,
+            prep.total_winnow_fps,
+        },
+    );
+
+    // Scan JSON/JSONL documents from acquisition directory (subdirectories named after domains or flat JSONL).
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var cands: std.ArrayList(p6c.CandidateDocument) = .empty;
+    defer cands.deinit(allocator);
+
+    const subdirs = [_]struct { sub: []const u8, dom: p6c.Phase6Domain, repo: []const u8, rev: []const u8, lic: []const u8 }{
+        .{ .sub = "fineweb_edu", .dom = .fineweb_edu, .repo = "HuggingFaceFW/fineweb-edu", .rev = p6c.REV_FINEWEB_EDU, .lic = "ODC-By-1.0" },
+        .{ .sub = "dolma_books", .dom = .dolma_books, .repo = "allenai/dolma", .rev = p6c.REV_DOLMA, .lic = "ODC-By-1.0" },
+        .{ .sub = "scientific_papers", .dom = .scientific_papers, .repo = "allenai/dolma", .rev = p6c.REV_DOLMA, .lic = "ODC-By-1.0" },
+        .{ .sub = "code", .dom = .code, .repo = "bigcode/the-stack-v2", .rev = p6c.REV_STACK_V2, .lic = "permissive" },
+        .{ .sub = "finemath_4plus", .dom = .math, .repo = "HuggingFaceTB/finemath", .rev = p6c.REV_FINEMATH, .lic = "ODC-By-1.0" },
+        .{ .sub = "chat", .dom = .chat, .repo = "OpenAssistant/oasst1", .rev = p6c.REV_OASST1, .lic = "Apache-2.0" },
+        .{ .sub = "fineweb2", .dom = .multilingual, .repo = "HuggingFaceFW/fineweb-2", .rev = p6c.REV_FINEWEB2, .lic = "ODC-By-1.0" },
+    };
+
+    var doc_counter: usize = 0;
+    for (subdirs) |sd| {
+        const dir_path = try std.fmt.allocPrint(aa, "{s}/{s}", .{ opts.p6_acq_dir, sd.sub });
+        var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".json") and !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+            const fp = try std.fmt.allocPrint(aa, "{s}/{s}", .{ dir_path, entry.name });
+            const raw_bytes = Io.Dir.cwd().readFileAlloc(io, fp, aa, .unlimited) catch continue;
+
+            if (std.mem.endsWith(u8, entry.name, ".jsonl")) {
+                var lines = std.mem.splitScalar(u8, raw_bytes, '\n');
+                while (lines.next()) |ln| {
+                    const tln = std.mem.trim(u8, ln, " \t\r\n");
+                    if (tln.len == 0) continue;
+                    const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, tln, .{}) catch continue;
+                    if (parsed != .object) continue;
+                    const obj = parsed.object;
+                    const text_s = switch (obj.get("text") orelse continue) {
+                        .string => |s| s,
+                        else => continue,
+                    };
+                    if (text_s.len == 0) continue;
+                    doc_counter += 1;
+                    const did = if (obj.get("id")) |iv| switch (iv) {
+                        .string => |s| s,
+                        else => try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter }),
+                    } else try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter });
+                    const url_opt: ?[]const u8 = if (obj.get("url")) |uv| switch (uv) {
+                        .string => |s| if (s.len > 0) s else null,
+                        else => null,
+                    } else null;
+                    try cands.append(allocator, .{
+                        .doc_id = did,
+                        .group_kind = if (url_opt != null) .canonical_url else .document_id,
+                        .raw_group_key = url_opt orelse did,
+                        .domain = sd.dom,
+                        .source_repo = sd.repo,
+                        .source_revision = sd.rev,
+                        .license = sd.lic,
+                        .url = url_opt,
+                        .raw_text = text_s,
+                    });
+                }
+            } else {
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw_bytes, .{}) catch continue;
+                if (parsed != .object) continue;
+                const rows_v = parsed.object.get("rows") orelse continue;
+                if (rows_v != .array) continue;
+                for (rows_v.array.items) |row_wrap| {
+                    if (row_wrap != .object) continue;
+                    const row_v = row_wrap.object.get("row") orelse continue;
+                    if (row_v != .object) continue;
+                    const obj = row_v.object;
+                    const text_s = switch (obj.get("text") orelse continue) {
+                        .string => |s| s,
+                        else => continue,
+                    };
+                    if (text_s.len == 0) continue;
+                    doc_counter += 1;
+                    const did = if (obj.get("id")) |iv| switch (iv) {
+                        .string => |s| s,
+                        else => try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter }),
+                    } else try std.fmt.allocPrint(aa, "{s}_{d}", .{ sd.sub, doc_counter });
+                    const url_opt: ?[]const u8 = if (obj.get("url")) |uv| switch (uv) {
+                        .string => |s| if (s.len > 0) s else null,
+                        else => null,
+                    } else null;
+                    try cands.append(allocator, .{
+                        .doc_id = did,
+                        .group_kind = if (url_opt != null) .canonical_url else .document_id,
+                        .raw_group_key = url_opt orelse did,
+                        .domain = sd.dom,
+                        .source_repo = sd.repo,
+                        .source_revision = sd.rev,
+                        .license = sd.lic,
+                        .url = url_opt,
+                        .raw_text = text_s,
+                    });
+                }
+            }
+        }
+    }
+
+    if (cands.items.len == 0) {
+        try out.print("[P6-CORPUS] No candidate documents found under {s}; pass --p6-acquire-fresh or populate acquisition files.\n", .{opts.p6_acq_dir});
+        return error.InvalidArguments;
+    }
+
+    var summary = try p6c.buildPhase6CorpusFromCandidates(allocator, io, .{
+        .out_dir = opts.p6_out_dir,
+        .enforce_min_128k_domains = opts.p6_enforce_128k_domains,
+        .seal_holdout_readonly = !opts.p6_no_seal,
+    }, &prior, &bpe, cands.items);
+    defer summary.deinit(allocator);
+
+    try out.print(
+        "[P6-CORPUS] Built {s}: total_tokens={d} accepted(fit={d},dev={d},holdout={d}) zero_leak={} dev_sha={s} holdout_sha={s}\n",
+        .{
+            summary.out_dir,
+            summary.total_tokens_stored,
+            summary.accepted_by_partition[p6c.Phase6Partition.fit.idx()],
+            summary.accepted_by_partition[p6c.Phase6Partition.dev.idx()],
+            summary.accepted_by_partition[p6c.Phase6Partition.holdout.idx()],
+            summary.disjointness.isZeroLeak(),
+            summary.dev_manifest_sha256[0..16],
+            summary.holdout_manifest_sha256[0..16],
+        },
+    );
+}
+
+fn verifyHoldoutOperatingPointBinding(
+    op: *const conversion.phase6_lock.OperatingPointLockV3,
+    sess: *const metal.MetalSession,
+) !void {
+    try conversion.phase6_oracle.enforceLockedModeFromSession(sess);
+    if (sess.effectiveSwaWindow() != op.swa_window) return error.LockBindingMismatch;
+    if (sess.effectiveSparseRecallK() != op.recall_k) return error.LockBindingMismatch;
+    if (sess.config.p5_pin_sink_blocks != op.p5_pin_sink_blocks) return error.LockBindingMismatch;
+    if (sess.effectivePrefillGroupQ() != op.p5_group_q) return error.LockBindingMismatch;
+    if (sess.config.recall_kv_cache_cap_mib != op.recall_kv_cache_cap_mib) return error.LockBindingMismatch;
+    if (!std.mem.eql(u8, @tagName(sess.effectivePrefillMode()), op.prefill_mode)) return error.LockBindingMismatch;
+    if (!std.mem.eql(u8, @tagName(sess.config.recall_repr_mode), op.recall_repr_mode)) return error.LockBindingMismatch;
+    if (!std.mem.eql(u8, @tagName(sess.config.sparse_router_mode), op.router_mode)) return error.LockBindingMismatch;
+    if (!std.mem.eql(u8, @tagName(sess.config.p5_router_mode), op.p5_router_mode)) return error.LockBindingMismatch;
+    if (!std.mem.eql(u8, @tagName(sess.config.p5_cache_policy), op.p5_cache_policy)) return error.LockBindingMismatch;
+    if (!std.mem.eql(u8, @tagName(sess.config.effectiveCompressedKvMissPolicy()), op.p5_miss_policy)) return error.LockBindingMismatch;
+    if (op.strict_causal_invariance and sess.effectivePrefillMode() != .causal_group_frontier) {
+        return error.StrictCausalInvarianceViolation;
+    }
+}
+
+fn runPhase6NeedlesCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p6n = conversion.phase6_needles;
+    const p6o = conversion.phase6_oracle;
+    const p6s = conversion.phase6_stats;
+    const rfrt_path = opts.phase2_rfrt_path orelse return error.InvalidArguments;
+
+    const is_holdout = (opts.p6_partition == .holdout);
+    var holdout_lock: ?conversion.phase6_lock.LoadedPhase6Lock = null;
+    defer if (holdout_lock) |*lk| lk.deinit();
+    if (is_holdout) {
+        if (!opts.phase3_allow_confirmation) return error.InvalidArguments;
+        const lpath = opts.p6_lock_path orelse opts.phase5_promotion_lock_path orelse return error.InvalidArguments;
+        holdout_lock = try conversion.phase6_lock.loadAndVerifyPhase6LockFile(allocator, io, lpath);
+    }
+
+    var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
+    defer bpe.deinit();
+
+    const loaded = try loadDevWindowsTokensP6(allocator, io, opts, is_holdout);
+    defer {
+        for (loaded.tokens_owned) |w| allocator.free(w);
+        allocator.free(loaded.tokens_owned);
+    }
+
+    const haystacks = try allocator.alloc(p6n.HaystackSourceDoc, loaded.tokens_owned.len);
+    defer {
+        for (haystacks) |h| allocator.free(h.source_group_id);
+        allocator.free(haystacks);
+    }
+    for (loaded.tokens_owned, 0..) |w, i| {
+        haystacks[i] = .{
+            .source_group_id = try std.fmt.allocPrint(allocator, "haystack_doc_{d}", .{i}),
+            .domain = .fineweb_edu,
+            .tokens = w,
+        };
+    }
+
+    const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
+    const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
+    const eff_seed: u64 = if (is_holdout) p6n.DEFAULT_HOLDOUT_SEED else opts.seed;
+
+    var suite = try p6n.generateHardNeedleSuite(allocator, .{ .bpe = &bpe }, haystacks, .{
+        .partition = opts.p6_partition,
+        .seed = eff_seed,
+        .prompt_len = opts.p6_needle_prompt_len,
+        .num_trials = opts.p6_needle_trials,
+        .swa_window = eff_swa,
+        .block_size = 16,
+        .pinned_sink_blocks = opts.p5_pin_sink_blocks,
+        .queries_per_prefix = opts.p6_needle_queries_per_prefix,
+        .enforce_min_trials = is_holdout,
+    });
+    defer suite.deinit(allocator);
+
+    if (holdout_lock) |*lk| {
+        if (!std.mem.eql(u8, p6n.PHASE6_NEEDLE_GENERATOR_VERSION, lk.spec.needle.generator_version)) {
+            return error.LockBindingMismatch;
+        }
+        if (!std.mem.eql(u8, &suite.suite_sha256, &lk.spec.needle.suite_sha256)) {
+            return error.LockBindingMismatch;
+        }
+        if (suite.trials.len < lk.spec.needle.min_trials_per_context) {
+            return error.LockBindingMismatch;
+        }
+    }
+
+    try out.print(
+        "[P6-NEEDLES] Suite partition={s} trials={d} prompt_len={d} groups={d} straddle={d}/{d} sha={s}\n",
+        .{
+            @tagName(opts.p6_partition),
+            suite.trials.len,
+            opts.p6_needle_prompt_len,
+            suite.unique_source_groups,
+            suite.straddling_trial_count,
+            suite.trials.len,
+            suite.suite_sha256[0..16],
+        },
+    );
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var weights = try loadPhotonWeightsP6(allocator, io, &device, rfrt_path);
+    defer weights.deinit();
+
+    const eff_max_ctx: usize = @max(opts.phase2_max_context, opts.p6_needle_prompt_len + opts.p6_needle_max_new + 128);
+
+    var it = std.mem.splitScalar(u8, opts.p6_needle_cells_csv, ',');
+    while (it.next()) |raw_cell| {
+        const trimmed = std.mem.trim(u8, raw_cell, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const ck = parseP6CellKind(trimmed) orelse return error.InvalidArguments;
+
+        const sess_cfg = try (p6o.G1CellConfig{
+            .cell = ck,
+            .max_context_tokens = eff_max_ctx,
+            .swa_window = eff_swa,
+            .sparse_recall_k = eff_k,
+            .frontier_group_q = opts.p5_group_q,
+            .pin_sink_blocks = opts.p5_pin_sink_blocks,
+            .bg_adaptive_top_m = opts.phase4_bg_top_m,
+            .router_refresh_interval = opts.phase3_router_refresh,
+            .router_seed = eff_seed,
+            .cache_cap_mib = opts.phase4_kv_cap_mib,
+            .live_router_mode = opts.phase3_router_mode,
+            .live_p5_router_mode = opts.p5_router_mode,
+            .capture_exact_kv = !is_holdout,
+        }).buildSessionConfig();
+
+        var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, sess_cfg);
+        defer sess.deinit();
+
+        if (holdout_lock) |*lk| {
+            if (ck == .f0) return error.OracleModeForbiddenInLock;
+            try verifyHoldoutOperatingPointBinding(&lk.spec.op, &sess);
+        }
+
+        const outcomes = try allocator.alloc(p6n.CandidateNeedleOutcome, suite.trials.len);
+        defer allocator.free(outcomes);
+        var budget_infeasible_cnt: usize = 0;
+
+        if (ck == .ff or ck == .bf) {
+            for (suite.trials, 0..) |tr, ti| {
+                sess.config.oracle_required_blocks = tr.required_blocks;
+                defer sess.config.oracle_required_blocks = &.{};
+                const one = try p6n.evalCandidateHardNeedles(allocator, &sess, &bpe, suite.trials[ti .. ti + 1], opts.p6_needle_max_new, false, 1.0);
+                defer allocator.free(one);
+                outcomes[ti] = one[0];
+                if (sess.lastInterventionResult().budget_infeasible) budget_infeasible_cnt += 1;
+            }
+        } else {
+            const all_oc = try p6n.evalCandidateHardNeedles(
+                allocator,
+                &sess,
+                &bpe,
+                suite.trials,
+                opts.p6_needle_max_new,
+                ck == .f0,
+                if (ck == .f0) 0.05 else 1.0,
+            );
+            defer allocator.free(all_oc);
+            @memcpy(outcomes, all_oc);
+        }
+
+        const sum = p6n.summarizeNeedleOutcomes(suite.trials, outcomes, null);
+        const cp = try p6s.clopperPearson95Ci(sum.candidate_correct, sum.num_trials);
+        try out.print(
+            "  {s: <16} acc={d}/{d} ({d:.1}% CP95=[{d:.1}%,{d:.1}%]) pref_rec={d:.3} dec_union_rec={d:.3} dec_min_rec={d:.3} straddle={d}/{d} non_straddle={d}/{d} budget_infeas={d}\n",
+            .{
+                ck.name(),
+                sum.candidate_correct,
+                sum.num_trials,
+                cp.rate * 100.0,
+                cp.ci_lo * 100.0,
+                cp.ci_hi * 100.0,
+                sum.prefill_rec_blk_mean,
+                sum.decode_union_rec_blk_mean,
+                sum.decode_min_step_rec_mean,
+                sum.straddle_correct,
+                sum.straddle_total,
+                sum.non_straddle_correct,
+                sum.non_straddle_total,
+                budget_infeasible_cnt,
+            },
+        );
+    }
+}
+
+fn verifyP6CapabilityTask(
+    task: *const conversion.phase6_capability.Phase6CapabilityTask,
+    raw_output: []const u8,
+    expect_thinking: bool,
+) conversion.phase6_capability.VerifyResult {
+    const p6cap = conversion.phase6_capability;
+    return switch (task.category) {
+        .math => if (task.expected_rational) |rat|
+            p6cap.verifyMathResponse(raw_output, rat, task.allow_fraction, expect_thinking)
+        else
+            p6cap.verifyCodeResponse(raw_output, task.expected_answer, expect_thinking),
+        .code_reasoning, .instruction_following => p6cap.verifyCodeResponse(raw_output, task.expected_answer, expect_thinking),
+        .long_grounded_qa => p6cap.verifyGroundedQaResponse(raw_output, task.expected_answer, expect_thinking),
+    };
+}
+
+fn runPhase6CapabilityCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p6cap = conversion.phase6_capability;
+    const p6s = conversion.phase6_stats;
+    if (opts.native_hint8_rfrt_path == null and opts.phase2_rfrt_path == null) {
+        return error.InvalidArguments;
+    }
+
+    const is_holdout = (opts.p6_partition == .holdout);
+    var holdout_lock: ?conversion.phase6_lock.LoadedPhase6Lock = null;
+    defer if (holdout_lock) |*lk| lk.deinit();
+    if (is_holdout) {
+        if (!opts.phase3_allow_confirmation) return error.InvalidArguments;
+        const lpath = opts.p6_lock_path orelse opts.phase5_promotion_lock_path orelse return error.InvalidArguments;
+        holdout_lock = try conversion.phase6_lock.loadAndVerifyPhase6LockFile(allocator, io, lpath);
+    }
+
+    var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
+    defer bpe.deinit();
+    const eos_opt = bpe.eosId();
+    const im_end_opt = findAddedTokP6(&bpe, "<|im_end|>");
+    const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
+    const eff_seed: u64 = if (is_holdout) p6cap.DEFAULT_HOLDOUT_CAP_SEED else opts.seed;
+
+    var suite = try p6cap.generatePhase6CapabilitySuite(allocator, .{ .bpe = &bpe }, .{
+        .partition = opts.p6_partition,
+        .seed = eff_seed,
+        .thinking_mode = opts.p6_thinking_mode,
+        .presence_penalty_milli = opts.p6_presence_penalty_milli,
+        .tasks_per_category = opts.p6_cap_tasks,
+        .long_qa_prompt_tokens = opts.p6_cap_long_qa_tokens,
+        .swa_window = eff_swa,
+        .block_size = 16,
+        .pinned_sink_blocks = opts.p5_pin_sink_blocks,
+    });
+    defer suite.deinit(allocator);
+
+    if (holdout_lock) |*lk| {
+        const cb = &lk.spec.capability;
+        const lm = &suite.lock_meta;
+        if (!std.mem.eql(u8, lm.verifier_version, cb.verifier_version)) return error.LockBindingMismatch;
+        if (!std.mem.eql(u8, @tagName(lm.thinking_mode), cb.thinking_mode)) return error.LockBindingMismatch;
+        if (lm.presence_penalty_milli != cb.presence_penalty_milli) return error.LockBindingMismatch;
+        if (!std.mem.eql(u8, &lm.task_set_sha256, &cb.task_set_sha256)) return error.LockBindingMismatch;
+        if (lm.per_category_max_new_tokens[p6cap.CapabilityCategory.math.idx()] != cb.max_new_tokens_math) return error.LockBindingMismatch;
+        if (lm.per_category_max_new_tokens[p6cap.CapabilityCategory.code_reasoning.idx()] != cb.max_new_tokens_code) return error.LockBindingMismatch;
+        if (lm.per_category_max_new_tokens[p6cap.CapabilityCategory.instruction_following.idx()] != cb.max_new_tokens_if) return error.LockBindingMismatch;
+        if (lm.per_category_max_new_tokens[p6cap.CapabilityCategory.long_grounded_qa.idx()] != cb.max_new_tokens_qa) return error.LockBindingMismatch;
+    }
+
+    const n_tasks = suite.tasks.len;
+    const prompt_toks_all = try allocator.alloc([]u32, n_tasks);
+    var pt_built: usize = 0;
+    defer {
+        for (prompt_toks_all[0..pt_built]) |pt| allocator.free(pt);
+        allocator.free(prompt_toks_all);
+    }
+    var max_seq_need: usize = 0;
+    for (suite.tasks, 0..) |t, ti| {
+        var rendered = try p6cap.formatCapabilityPromptQwen38(allocator, t.prompt, opts.p6_thinking_mode);
+        defer rendered.deinit(allocator);
+        prompt_toks_all[ti] = try bpe.encodeWithSpans(allocator, rendered.text, rendered.prompt_spans, .{
+            .add_bos = false,
+            .add_eos = false,
+        });
+        pt_built += 1;
+        max_seq_need = @max(max_seq_need, prompt_toks_all[ti].len + t.max_new_tokens + 64);
+    }
+
+    try out.print(
+        "[P6-CAP] Suite partition={s} thinking={s} tasks={d} presence_pen_milli={d} sha={s}\n",
+        .{ @tagName(opts.p6_partition), @tagName(opts.p6_thinking_mode), n_tasks, opts.p6_presence_penalty_milli, suite.lock_meta.task_set_sha256[0..16] },
+    );
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    const expect_thinking = opts.p6_thinking_mode.enableThinkingFlag();
+    var nat_telem: ?[]p6cap.TaskRunTelemetry = null;
+    defer if (nat_telem) |nt| allocator.free(nt);
+    var cand_telem: ?[]p6cap.TaskRunTelemetry = null;
+    defer if (cand_telem) |ct| allocator.free(ct);
+
+    // 1. Native evaluation (when `--native-hint8-rfrt` is provided)
+    if (opts.native_hint8_rfrt_path) |npath| {
+        var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_kernels.deinit();
+        var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, npath, .{
+            .verify_checksum = false,
+            .load_hybrid_coarse = false,
+            .load_mtp = false,
+            .load_vision = false,
+            .load_drafter = false,
+        });
+        defer loaded.deinit();
+
+        const pref_chunk: usize = if (opts.phase4_native_prefill_chunk > 0) opts.phase4_native_prefill_chunk else 256;
+        if (holdout_lock) |*lk| {
+            const expected_comp = if (opts.phase4_native_kv_i8) lk.spec.native_i8 else lk.spec.native_f32;
+            if (opts.phase4_native_prefill_chunk == 0 or pref_chunk != expected_comp.prefill_chunk) {
+                return error.LockBindingMismatch;
+            }
+        }
+        var nsess = try qwen38.Qwen38MetalSession.init(allocator, &device, &kernels, &q38_kernels, &int8_kernels, &loaded.weights, .{
+            .max_seq = @max(opts.phase2_max_context, max_seq_need),
+            .max_prefill_chunk = pref_chunk,
+            .kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+            .use_wy_prefill = true,
+            .max_verify_tokens = 1,
+        });
+        defer nsess.deinit();
+
+        const outcomes = try allocator.alloc(p6cap.TaskRunTelemetry, n_tasks);
+        errdefer allocator.free(outcomes);
+        for (suite.tasks, prompt_toks_all, 0..) |t, pt, ti| {
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+            const gen = try allocator.alloc(u32, t.max_new_tokens);
+            defer allocator.free(gen);
+
+            nsess.reset();
+            var lg = try nsess.prefill(pt);
+            var n_gen: usize = 0;
+            var hit_stop = false;
+            for (0..t.max_new_tokens) |s| {
+                const tok = try p6cap.greedyArgmaxWithPresencePenalty(lg, gen[0..n_gen], opts.p6_presence_penalty_milli);
+                if ((eos_opt != null and tok == eos_opt.?) or (im_end_opt != null and tok == im_end_opt.?)) {
+                    hit_stop = true;
+                    break;
+                }
+                gen[s] = tok;
+                n_gen = s + 1;
+                if (s + 1 < t.max_new_tokens) lg = try nsess.decodeStep(tok);
+            }
+            const decoded = try bpe.decode(allocator, gen[0..n_gen]);
+            defer allocator.free(decoded);
+            const vr = verifyP6CapabilityTask(&t, decoded, expect_thinking);
+            outcomes[ti] = .{
+                .task_id = t.task_id,
+                .category = t.category,
+                .passed = vr.passed,
+                .status = vr.status,
+                .thinking_tokens = vr.thinking_chars / 4,
+                .answer_tokens = vr.answer_chars / 4,
+                .total_emitted_tokens = n_gen,
+                .hit_stop_token = hit_stop,
+                .truncated_at_budget = (!hit_stop and n_gen >= t.max_new_tokens),
+            };
+        }
+        nat_telem = outcomes;
+
+        const band = p6cap.evaluateNativeCalibrationBand(outcomes, .{});
+        try out.print("  [Native] all_in_band={}\n", .{band.all_categories_in_band});
+        for (band.per_category) |cb| {
+            try out.print(
+                "    {s: <22} {d}/{d} ({d:.1}%) trunc={d:.1}% in_band={}\n",
+                .{ @tagName(cb.category), cb.passed, cb.total, cb.accuracy * 100.0, cb.truncation_rate * 100.0, cb.in_band },
+            );
+        }
+    }
+
+    // 2. Candidate PHOTON evaluation (when `--phase2-rfrt` is provided)
+    if (opts.phase2_rfrt_path) |ppath| {
+        var weights = try loadPhotonWeightsP6(allocator, io, &device, ppath);
+        defer weights.deinit();
+
+        const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
+        var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, .{
+            .mode = .rec_gen,
+            .max_context_tokens = @max(opts.phase2_max_context, max_seq_need),
+            .local_swa_window_override = eff_swa,
+            .sparse_recall_top_k_override = eff_k,
+            .sparse_router_mode = opts.phase3_router_mode,
+            .router_refresh_interval = opts.phase3_router_refresh,
+            .router_seed = eff_seed,
+            .one_softmax_bg_mode = opts.phase2_one_softmax_bg,
+            .bg_adaptive_top_m = opts.phase4_bg_top_m,
+            .recall_repr_mode = opts.phase4_recall_repr,
+            .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+            .compressed_kv_miss_policy = opts.p5_miss_policy,
+            .phase5_prefill_mode = opts.p5_prefill_mode,
+            .prefill_group_q = opts.p5_group_q,
+            .p5_router_mode = opts.p5_router_mode,
+            .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+            .p5_cache_policy = opts.p5_cache_policy,
+            .use_fused_hint8_decode = opts.phase3_fused_hint8,
+            .ignore_eos = true,
+        });
+        defer sess.deinit();
+
+        if (holdout_lock) |*lk| {
+            try verifyHoldoutOperatingPointBinding(&lk.spec.op, &sess);
+        }
+
+        const outcomes = try allocator.alloc(p6cap.TaskRunTelemetry, n_tasks);
+        errdefer allocator.free(outcomes);
+        for (suite.tasks, prompt_toks_all, 0..) |t, pt, ti| {
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+            const gen = try allocator.alloc(u32, t.max_new_tokens);
+            defer allocator.free(gen);
+
+            try sess.reset();
+            try sess.prefill(pt);
+            _ = sess.releaseLowerEncoders();
+            const lower_enc_before = sess.gpu_stats.lower_encoder_decode_dispatches;
+            var n_gen: usize = 0;
+            var hit_stop = false;
+            for (0..t.max_new_tokens) |s| {
+                const tok = try p6cap.greedyArgmaxWithPresencePenalty(try sess.nextLogits(), gen[0..n_gen], opts.p6_presence_penalty_milli);
+                if ((eos_opt != null and tok == eos_opt.?) or (im_end_opt != null and tok == im_end_opt.?)) {
+                    hit_stop = true;
+                    break;
+                }
+                gen[s] = tok;
+                n_gen = s + 1;
+                if (s + 1 < t.max_new_tokens) _ = try sess.stepForcedToken(tok);
+            }
+            if (sess.gpu_stats.lower_encoder_decode_dispatches != lower_enc_before) {
+                return error.LowerEncoderDispatchedInDecode;
+            }
+            const decoded = try bpe.decode(allocator, gen[0..n_gen]);
+            defer allocator.free(decoded);
+            const vr = verifyP6CapabilityTask(&t, decoded, expect_thinking);
+            outcomes[ti] = .{
+                .task_id = t.task_id,
+                .category = t.category,
+                .passed = vr.passed,
+                .status = vr.status,
+                .thinking_tokens = vr.thinking_chars / 4,
+                .answer_tokens = vr.answer_chars / 4,
+                .total_emitted_tokens = n_gen,
+                .hit_stop_token = hit_stop,
+                .truncated_at_budget = (!hit_stop and n_gen >= t.max_new_tokens),
+            };
+        }
+        cand_telem = outcomes;
+
+        var c_pass: usize = 0;
+        for (outcomes) |oc| {
+            if (oc.passed) c_pass += 1;
+        }
+        const cp = try p6s.clopperPearson95Ci(c_pass, n_tasks);
+        try out.print("  [Candidate] overall={d}/{d} ({d:.1}% CP95=[{d:.1}%,{d:.1}%])\n", .{ c_pass, n_tasks, cp.rate * 100.0, cp.ci_lo * 100.0, cp.ci_hi * 100.0 });
+    }
+
+    if (nat_telem != null and cand_telem != null) {
+        var n11: usize = 0;
+        var n10: usize = 0;
+        var n01: usize = 0;
+        var n00: usize = 0;
+        for (nat_telem.?, cand_telem.?) |nt, ct| {
+            if (nt.passed and ct.passed) {
+                n11 += 1;
+            } else if (nt.passed and !ct.passed) {
+                n10 += 1;
+            } else if (!nt.passed and ct.passed) {
+                n01 += 1;
+            } else {
+                n00 += 1;
+            }
+        }
+        const mc = p6s.exactMcNemarTest(n01, n10);
+        const nw = try p6s.newcombePairedDiff95Ci(n11, n01, n10, n00);
+        try out.print(
+            "  [Paired] (both={d}, cand_only={d}, nat_only={d}, fail={d}) diff={d:.2}pp Newcombe95=[{d:.2},{d:.2}]pp McNemar_p2={d:.4}\n",
+            .{ n11, n01, n10, n00, nw.diff_pp, nw.ci95_lo_pp, nw.ci95_hi_pp, mc.p_value_two_sided },
+        );
+    }
+}
+
+fn runPhase6LockVerifyCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p6l = conversion.phase6_lock;
+    const lpath = opts.p6_lock_path orelse opts.phase5_promotion_lock_path orelse return error.InvalidArguments;
+    if (opts.p6_strict_v3) {
+        var lock = try p6l.loadAndVerifyPhase6LockFile(allocator, io, lpath);
+        defer lock.deinit();
+        try out.print(
+            "[P6-LOCK-V3] VERIFIED v{d}: path={s} canonical_sha256={s} strict_causal={} suites={d}\n",
+            .{ lock.schema_version, lpath, lock.canonical_sha256[0..64], lock.spec.op.strict_causal_invariance, lock.spec.required_suites.len },
+        );
+    } else {
+        var audited = try p6l.loadHistoricalLockFileForAudit(allocator, io, lpath);
+        defer audited.deinit();
+        switch (audited) {
+            .current_v3 => |lock| {
+                try out.print(
+                    "[P6-LOCK-AUDIT] VERIFIED v{d}: path={s} canonical_sha256={s} strict_causal={} suites={d}\n",
+                    .{ lock.schema_version, lpath, lock.canonical_sha256[0..64], lock.spec.op.strict_causal_invariance, lock.spec.required_suites.len },
+                );
+            },
+            .historical_v1_or_v2 => |hist| {
+                const hist_ver: u32 = if (hist.is_historical_v1) 1 else 2;
+                try out.print(
+                    "[P6-LOCK-AUDIT] VERIFIED historical v{d} (read-only; rejected for Phase VI confirmation): path={s} canonical_sha256={s}\n",
+                    .{ hist_ver, lpath, hist.canonical_sha256[0..64] },
+                );
+            },
+        }
+    }
 }

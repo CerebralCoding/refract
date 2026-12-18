@@ -76,14 +76,60 @@ pub const CommandTiming = extern struct {
     _pad: u32 = 0,
 };
 
+pub const HostMemorySnapshot = extern struct {
+    timestamp_ns: u64 = 0,
+    proc_phys_footprint_bytes: u64 = 0,
+    proc_resident_bytes: u64 = 0,
+    proc_resident_peak_bytes: u64 = 0,
+    proc_internal_bytes: u64 = 0,
+    proc_external_bytes: u64 = 0,
+    proc_reusable_bytes: u64 = 0,
+    proc_compressed_bytes: u64 = 0,
+    proc_compressed_peak_bytes: u64 = 0,
+    proc_compressed_lifetime_bytes: u64 = 0,
+    proc_ledger_phys_footprint_peak_bytes: u64 = 0,
+    proc_graphics_footprint_bytes: u64 = 0,
+    proc_graphics_footprint_compressed_bytes: u64 = 0,
+    proc_swapins_bytes: u64 = 0,
+    proc_decompressions: u64 = 0,
+    proc_rusage_phys_footprint_bytes: u64 = 0,
+    proc_rusage_lifetime_max_phys_footprint_bytes: u64 = 0,
+    proc_rusage_interval_max_phys_footprint_bytes: u64 = 0,
+    proc_rusage_resident_bytes: u64 = 0,
+    proc_rusage_wired_bytes: u64 = 0,
+    proc_rusage_pageins: u64 = 0,
+    host_page_size_bytes: u64 = 0,
+    host_swapin_pages: u64 = 0,
+    host_swapout_pages: u64 = 0,
+    host_compressions_pages: u64 = 0,
+    host_decompressions_pages: u64 = 0,
+    host_compressor_pages_current: u64 = 0,
+    host_uncompressed_in_compressor_pages_current: u64 = 0,
+    host_swapped_pages_current: u64 = 0,
+    host_free_pages_current: u64 = 0,
+    host_wired_pages_current: u64 = 0,
+    system_physical_memory_bytes: u64 = 0,
+    thermal_state: u8 = 255,
+    low_power_mode: bool = false,
+    task_vm_valid: bool = false,
+    ledger_phys_footprint_peak_valid: bool = false,
+    ledger_swapins_valid: bool = false,
+    rusage_valid: bool = false,
+    host_vm_valid: bool = false,
+    _pad: u8 = 0,
+};
+
 pub extern "c" fn refract_metal_host_time_ns() u64;
 pub extern "c" fn refract_metal_host_phys_footprint_bytes() u64;
 pub extern "c" fn refract_metal_host_resident_bytes() u64;
+pub extern "c" fn refract_metal_host_memory_snapshot(out_snapshot: *HostMemorySnapshot) bool;
 
 pub extern "c" fn refract_metal_device_create_default() DeviceHandle;
 pub extern "c" fn refract_metal_device_release(device: DeviceHandle) void;
 pub extern "c" fn refract_metal_device_query_info(device: DeviceHandle, out_info: *DeviceInfo) bool;
 pub extern "c" fn refract_metal_device_current_allocated_size(device: DeviceHandle) u64;
+pub extern "c" fn refract_metal_device_current_allocated_size_raw(device: DeviceHandle) u64;
+pub extern "c" fn refract_metal_device_drain_deferred(device: DeviceHandle) void;
 
 pub extern "c" fn refract_metal_queue_create(device: DeviceHandle) QueueHandle;
 pub extern "c" fn refract_metal_queue_release(queue: QueueHandle) void;
