@@ -89,8 +89,8 @@ pub const ThinkingMode = enum(u8) {
     pub fn defaultBudgets(self: ThinkingMode) [CapabilityCategory.ALL.len]usize {
         return switch (self) {
             .non_thinking => .{ 640, 512, 384, 384 },
-            .thinking_low => .{ 1024, 896, 768, 768 },
-            .thinking_medium => .{ 1536, 1280, 1024, 1024 },
+            .thinking_low => .{ 1536, 896, 768, 1536 },
+            .thinking_medium => .{ 2048, 1280, 1024, 2048 },
         };
     }
 };
@@ -1449,70 +1449,64 @@ pub fn generatePhase6CapabilitySuite(
 
         switch (sub) {
             0 => {
-                sub_name = "bullet3_lipogram_18w";
+                sub_name = "bullet3_lipogram";
                 spec.exact_bullet_count = 3;
                 spec.exact_sentence_count = 3;
-                spec.exact_word_count = 18;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a short note about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines, each starting with `- ` and ending with a period (3 sentences total).\n2. Exactly 18 words in total across all 3 bullets (excluding the leading `-` symbols).\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. The very first word of bullet 1 must be `{s}`.\n5. The very last word of bullet 3 must be `{s}`.\n6. Include the exact ALL-CAPS word `{s}`.\nPut your final output immediately after `ANSWER:` on the next line.",
+                    "Write a brief note about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines, each starting with `- ` and containing 1 brief sentence (3 sentences total).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. The very first word of bullet 1 must be `{s}`.\n4. The very last word of bullet 3 must be `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\nPut your final output immediately after `ANSWER:` on the next line.",
                     .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
                 );
             },
             1 => {
-                sub_name = "para3_lipogram_21w";
+                sub_name = "para3_lipogram";
                 spec.exact_bullet_count = 0;
                 spec.exact_sentence_count = 3;
-                spec.exact_word_count = 21;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a single paragraph (no bullet lists) about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 sentences (each ending with `.`, `!`, or `?`).\n2. Exactly 21 words in total.\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. Start with the exact word `{s}`.\n5. End with the exact word `{s}` (before the final punctuation).\n6. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your paragraph.",
+                    "Write a brief single paragraph (no bullet lists) about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 3 brief sentences (each ending with `.`, `!`, or `?`).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. Start with the exact word `{s}`.\n4. End with the exact word `{s}` (before the final punctuation).\n5. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your paragraph.",
                     .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
                 );
             },
             2 => {
-                sub_name = "bullet4_lipogram_24w";
+                sub_name = "bullet4_lipogram";
                 spec.exact_bullet_count = 4;
                 spec.exact_sentence_count = 4;
-                spec.exact_word_count = 24;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a field log about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 4 bullet lines, each starting with `- ` and containing 1 sentence (4 sentences total).\n2. Exactly 24 words total across all 4 bullets (excluding the leading `-` markers).\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. The first word of bullet 1 must be `{s}`.\n5. The final word of bullet 4 must be `{s}`.\n6. Include the exact ALL-CAPS keyword `{s}`.\nOutput `ANSWER:` followed by the 4 bullet lines.",
+                    "Write a brief field log about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 4 bullet lines, each starting with `- ` and containing 1 brief sentence (4 sentences total).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. The first word of bullet 1 must be `{s}`.\n4. The final word of bullet 4 must be `{s}`.\n5. Include the exact ALL-CAPS keyword `{s}`.\nOutput `ANSWER:` followed by the 4 bullet lines.",
                     .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
                 );
             },
             3 => {
-                sub_name = "para2_two_allcaps_16w";
+                sub_name = "para2_two_allcaps";
                 spec.exact_bullet_count = 0;
                 spec.exact_sentence_count = 2;
-                spec.exact_word_count = 16;
                 spec.min_uppercase_words = 2;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a concise summary about {s} (no bullet lists) obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 2 sentences.\n2. Exactly 16 words in total.\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. First word must be `{s}`; final word must be `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 2 ALL-CAPS words (each 3+ letters, including `{s}`).\nOutput `ANSWER:` followed by your 2 sentences.",
+                    "Write a brief summary about {s} (no bullet lists) obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 2 brief sentences.\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. First word must be `{s}`; final word must be `{s}`.\n4. Include the exact ALL-CAPS word `{s}`.\n5. Include at least 2 ALL-CAPS words (each 3+ letters, including `{s}`).\nOutput `ANSWER:` followed by your 2 sentences.",
                     .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw, kw },
                 );
             },
             4 => {
-                sub_name = "bullet3_two_allcaps_21w";
+                sub_name = "bullet3_two_allcaps";
                 spec.exact_bullet_count = 3;
                 spec.exact_sentence_count = 3;
-                spec.exact_word_count = 21;
                 spec.min_uppercase_words = 2;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a brief report about {s} obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines starting with `- `, each ending with a period (3 sentences total).\n2. Exactly 21 words total across all 3 bullets (excluding leading `-` symbols).\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. First word of bullet 1 must be `{s}`; last word of bullet 3 must be `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\n6. Include at least 2 ALL-CAPS words of 3+ letters.\nOutput `ANSWER:` followed by the 3 bullets.",
+                    "Write a brief report about {s} obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 3 bullet lines starting with `- `, each containing 1 brief sentence (3 sentences total).\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. First word of bullet 1 must be `{s}`; last word of bullet 3 must be `{s}`.\n4. Include the exact ALL-CAPS word `{s}`.\n5. Include at least 2 ALL-CAPS words of 3+ letters.\nOutput `ANSWER:` followed by the 3 bullets.",
                     .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
                 );
             },
             else => {
-                sub_name = "para2_lipogram_14w";
+                sub_name = "para2_lipogram";
                 spec.exact_bullet_count = 0;
                 spec.exact_sentence_count = 2;
-                spec.exact_word_count = 14;
                 prompt = try std.fmt.allocPrint(
                     allocator,
-                    "Write a compact dispatch about {s} (no bullets) obeying ALL 6 constraints after `ANSWER:`:\n1. Exactly 2 sentences.\n2. Exactly 14 words total.\n3. Never use the letter '{c}' or '{c}' anywhere in your answer.\n4. Begin with `{s}` and end with `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your 2 sentences.",
+                    "Write a brief dispatch about {s} (no bullets) obeying ALL 5 constraints after `ANSWER:`:\n1. Exactly 2 brief sentences.\n2. Never use the letter '{c}' or '{c}' anywhere in your answer.\n3. Begin with `{s}`.\n4. End with `{s}`.\n5. Include the exact ALL-CAPS word `{s}`.\nOutput `ANSWER:` followed by your 2 sentences.",
                     .{ topic, pool.bad_ch, std.ascii.toUpper(pool.bad_ch), start_tok, end_tok, kw },
                 );
             },

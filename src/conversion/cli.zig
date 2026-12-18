@@ -318,6 +318,7 @@ const CliPhase6Mode = enum {
     g4_stream_profile,
     g5_capability,
     lock_v3_verify,
+    lock_v3_generate,
 
     fn parse(s: []const u8) ?CliPhase6Mode {
         if (std.mem.eql(u8, s, "g1_oracle")) return .g1_oracle;
@@ -326,6 +327,7 @@ const CliPhase6Mode = enum {
         if (std.mem.eql(u8, s, "g4_stream_profile")) return .g4_stream_profile;
         if (std.mem.eql(u8, s, "g5_capability")) return .g5_capability;
         if (std.mem.eql(u8, s, "lock_v3_verify")) return .lock_v3_verify;
+        if (std.mem.eql(u8, s, "lock_v3_generate") or std.mem.eql(u8, s, "lock_v3_write")) return .lock_v3_generate;
         return null;
     }
 };
@@ -5113,7 +5115,9 @@ fn loadPhotonWeightsP6(
     defer std.posix.munmap(raw_map);
     var reader = try model.CheckpointReader.openBorrowed(allocator, raw_map);
     defer reader.deinit();
-    return try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, device, &reader, .{});
+    return try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, device, &reader, .{
+        .storage_mode = .shared,
+    });
 }
 
 fn loadBpeP6(allocator: std.mem.Allocator, io: Io, hf_dir: []const u8) !model.BpeTokenizer {
@@ -5303,6 +5307,7 @@ fn runPhase6Cli(
         .g4_stream_profile => try runPhase6G4StreamProfileCli(allocator, io, opts, out),
         .g5_capability => try runPhase6CapabilityCli(allocator, io, opts, out),
         .lock_v3_verify => try runPhase6LockVerifyCli(allocator, io, opts, out),
+        .lock_v3_generate => try runPhase6LockGenerateCli(allocator, io, opts, out),
     }
     try out.flush();
 }
@@ -6757,20 +6762,23 @@ fn runPhase6G4StreamProfileCli(
             const wall_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0)) / 1_000_000.0;
             const cur_logits = try sess.nextLogits();
 
-            var max_abs_diff: f32 = 0.0;
+            var max_abs_diff: f64 = 0.0;
+            var kl_vs_mono: f64 = 0.0;
+            var top1_match: bool = true;
             if (sm == .monolithic) {
                 ref_logits = try allocator.dupe(f32, cur_logits);
             } else if (ref_logits) |rl| {
-                for (rl, cur_logits) |a, b| {
-                    max_abs_diff = @max(max_abs_diff, @abs(a - b));
-                }
+                const dm = try conversion.phase5_recgen.computeExactStableKlAndNll(rl, cur_logits, 0);
+                max_abs_diff = dm.max_abs_logit_diff;
+                kl_vs_mono = dm.kl_hier_rec;
+                top1_match = dm.top1_agree;
             }
 
             const prof = sess.prefillProfile();
             const msum = try rec.finishAndSummarize();
             const gib: f64 = 1024.0 * 1024.0 * 1024.0;
             try out.print(
-                "  w{d} {s: <12} wall={d:.1}ms cbs={d} waits={d} roll_sync={d} rt_sync={d} max_logit_diff={e:.3} peak_phys={d:.2}GiB peak_drv={d:.2}GiB\n",
+                "  w{d} {s: <12} wall={d:.1}ms cbs={d} waits={d} roll_sync={d} rt_sync={d} max_logit_diff={e:.3} kl={e:.3} top1={} peak_phys={d:.2}GiB peak_drv={d:.2}GiB\n",
                 .{
                     wi,
                     @tagName(sm),
@@ -6780,6 +6788,8 @@ fn runPhase6G4StreamProfileCli(
                     prof.encoder_rollover_syncs,
                     prof.routing_readback_syncs,
                     max_abs_diff,
+                    kl_vs_mono,
+                    top1_match,
                     @as(f64, @floatFromInt(msum.m_peak_runtime_phys_bytes)) / gib,
                     @as(f64, @floatFromInt(msum.m_driver_runtime_peak_bytes)) / gib,
                 },
@@ -6794,8 +6804,8 @@ fn runPhase6G4StreamProfileCli(
             );
             try line_buf.print(
                 allocator,
-                ",\"wall_ms\":{d:.2},\"command_buffers\":{d},\"gpu_sync_waits\":{d},\"encoder_rollover_syncs\":{d},\"routing_readback_syncs\":{d},\"max_abs_logit_diff\":{e:.6}",
-                .{ wall_ms, prof.command_buffers_submitted, prof.gpu_sync_waits, prof.encoder_rollover_syncs, prof.routing_readback_syncs, max_abs_diff },
+                ",\"wall_ms\":{d:.2},\"command_buffers\":{d},\"gpu_sync_waits\":{d},\"encoder_rollover_syncs\":{d},\"routing_readback_syncs\":{d},\"max_abs_logit_diff\":{e:.6},\"kl_vs_mono\":{e:.6},\"top1_match\":{}",
+                .{ wall_ms, prof.command_buffers_submitted, prof.gpu_sync_waits, prof.encoder_rollover_syncs, prof.routing_readback_syncs, max_abs_diff, kl_vs_mono, top1_match },
             );
             try line_buf.print(
                 allocator,
@@ -6843,4 +6853,297 @@ fn runPhase6LockVerifyCli(
             },
         }
     }
+}
+
+/// Pure metadata/hash seal entrypoint (`--phase6-mode lock_v3_generate`):
+/// emits canonical SHA-256-sealed Phase VI Lock v3 (`phase6_promotion_lock.json`) and immediately
+/// re-verifies round-trip via `loadAndVerifyPhase6LockFile`. NEVER evaluates or prints holdout text!
+fn runPhase6LockGenerateCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p6l = conversion.phase6_lock;
+    const p6n = conversion.phase6_needles;
+    const p6cap = conversion.phase6_capability;
+    const p5l = conversion.phase5_lock;
+
+    const out_lock_path = opts.p5_lock_out_path orelse opts.p6_lock_path orelse return error.InvalidArguments;
+    try p6l.validatePhase6LedgerPath(out_lock_path);
+    const holdout_man_path = opts.phase4_manifest_path orelse return error.InvalidArguments;
+    const sources_man_path = opts.p5_source_manifest_path orelse return error.InvalidArguments;
+    const bin_path = opts.p5_binary_path orelse return error.InvalidArguments;
+    const nat_rfrt_path = opts.native_hint8_rfrt_path orelse return error.InvalidArguments;
+    const cand_rfrt_path = opts.phase2_rfrt_path orelse return error.InvalidArguments;
+    const expected_ledger_path = opts.ledger_out_path orelse return error.InvalidArguments;
+    try p6l.validatePhase6LedgerPath(expected_ledger_path);
+    if (opts.phase4_native_prefill_chunk == 0) return error.InvalidArguments;
+    if (opts.phase4_eval_limit != 0 or opts.phase4_per_domain_limit != 0) {
+        return error.ConfirmationSubsetForbidden;
+    }
+
+    const bin_sha = try conversion.phase3_eval.hashFileHex(allocator, io, bin_path);
+    const source_sha = try conversion.phase3_eval.hashFileHex(allocator, io, sources_man_path);
+    const nat_id = try p5l.computeRfrtIdentity(allocator, io, nat_rfrt_path);
+    const cand_id = try p5l.computeRfrtIdentity(allocator, io, cand_rfrt_path);
+
+    const tok_path = if (opts.tokenizer_json_path) |tp|
+        try allocator.dupe(u8, tp)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{opts.hf_dir});
+    defer allocator.free(tok_path);
+    const tok_cfg_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{opts.hf_dir});
+    defer allocator.free(tok_cfg_path);
+    const chat_tpl_path = if (opts.p5_chat_template_path) |cp|
+        try allocator.dupe(u8, cp)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{opts.hf_dir});
+    defer allocator.free(chat_tpl_path);
+
+    const tok_sha = try conversion.phase3_eval.hashFileHex(allocator, io, tok_path);
+    const tok_cfg_sha = try conversion.phase3_eval.hashFileHex(allocator, io, tok_cfg_path);
+    const chat_tpl_sha = try conversion.phase3_eval.hashFileHex(allocator, io, chat_tpl_path);
+
+    // 1. Parse required suites CSV and compute verified Schema v4 holdout suite lock entries.
+    const suites_csv = opts.p5_required_suites_csv orelse "1k,4k,16k,32k,64k,128k";
+    var suite_names: std.ArrayList([]const u8) = .empty;
+    defer suite_names.deinit(allocator);
+    var sit = std.mem.splitScalar(u8, suites_csv, ',');
+    while (sit.next()) |raw_s| {
+        const trimmed = std.mem.trim(u8, raw_s, " \t\r\n");
+        if (trimmed.len > 0) try suite_names.append(allocator, trimmed);
+    }
+    if (suite_names.items.len == 0) return error.EmptySuiteBinding;
+
+    var holdout_data = try p6l.computePhase6HoldoutSuiteLockEntries(
+        allocator,
+        io,
+        holdout_man_path,
+        suite_names.items,
+        opts.phase5_include_assistant_eos,
+        p6l.DEFAULT_NATIVE_F32_MAX_PROMPT_LEN,
+    );
+    defer holdout_data.deinit(allocator);
+
+    // 2. Load tokenizer and compute holdout capability & hard-needle bindings purely in-memory.
+    var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
+    defer bpe.deinit();
+    const turn_trig = try resolveP6TurnTriggerTokens(&bpe, opts.p6_turn_trigger);
+    const turn_trig_csv = try p6l.formatCanonicalTokenIdsCsv(allocator, turn_trig.slice());
+    defer allocator.free(turn_trig_csv);
+
+    const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
+    const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
+
+    const cap_tasks_per_cat: usize = if (opts.p6_cap_tasks > 0)
+        opts.p6_cap_tasks
+    else
+        p6cap.TASKS_PER_CATEGORY;
+    var cap_suite = try p6cap.generatePhase6CapabilitySuite(allocator, .{ .bpe = &bpe }, .{
+        .partition = .holdout,
+        .seed = p6cap.DEFAULT_HOLDOUT_CAP_SEED,
+        .thinking_mode = opts.p6_thinking_mode,
+        .presence_penalty_milli = opts.p6_presence_penalty_milli,
+        .tasks_per_category = cap_tasks_per_cat,
+        .long_qa_prompt_tokens = opts.p6_cap_long_qa_tokens,
+        .swa_window = eff_swa,
+        .block_size = 16,
+        .pinned_sink_blocks = opts.p5_pin_sink_blocks,
+    });
+    defer cap_suite.deinit(allocator);
+    const cap_lm = cap_suite.lock_meta;
+
+    var needle_opts = opts;
+    if (!opts.phase4_suite_name_explicit) {
+        needle_opts.phase4_suite_name = if (opts.p6_needle_prompt_len <= 16384)
+            "16k"
+        else if (opts.p6_needle_prompt_len <= 32768)
+            "32k"
+        else if (opts.p6_needle_prompt_len <= 65536)
+            "64k"
+        else
+            "128k";
+        needle_opts.phase4_suite_name_explicit = true;
+    }
+    const needle_loaded = try loadDevWindowsTokensP6(allocator, io, needle_opts, true);
+    defer {
+        for (needle_loaded.tokens_owned) |w| allocator.free(w);
+        allocator.free(needle_loaded.tokens_owned);
+    }
+    const haystacks = try allocator.alloc(p6n.HaystackSourceDoc, needle_loaded.tokens_owned.len);
+    defer {
+        for (haystacks) |h| allocator.free(h.source_group_id);
+        allocator.free(haystacks);
+    }
+    for (needle_loaded.tokens_owned, 0..) |w, i| {
+        haystacks[i] = .{
+            .source_group_id = try std.fmt.allocPrint(allocator, "haystack_doc_{d}", .{i}),
+            .domain = .fineweb_edu,
+            .tokens = w,
+        };
+    }
+    var needle_suite = try p6n.generateHardNeedleSuite(allocator, .{ .bpe = &bpe }, haystacks, .{
+        .partition = .holdout,
+        .seed = p6n.DEFAULT_HOLDOUT_SEED,
+        .prompt_len = opts.p6_needle_prompt_len,
+        .num_trials = opts.p6_needle_trials,
+        .swa_window = eff_swa,
+        .block_size = 16,
+        .pinned_sink_blocks = opts.p5_pin_sink_blocks,
+        .queries_per_prefix = opts.p6_needle_queries_per_prefix,
+        .enforce_min_trials = true,
+    });
+    defer needle_suite.deinit(allocator);
+
+    // 3. Assemble 49-field OperatingPointLockV3 & both Native comparator bindings.
+    const eff_miss = p5l.resolveEffectiveMissPolicyName(
+        opts.p5_prefill_mode,
+        opts.p5_router_mode,
+        opts.p5_cache_policy,
+        opts.p5_miss_policy,
+    );
+    const eff_mass_milli = try p5l.encodeAdaptiveMassThresholdMilli(opts.p5_adaptive_mass_thresh);
+    const eff_adaptive_policy = if (opts.p5_adaptive_k_max == 0 and opts.p5_adaptive_k_min == 0 and eff_mass_milli == 0)
+        p5l.ADAPTIVE_POLICY_FIXED
+    else
+        try p5l.resolveAdaptivePolicyName(@tagName(opts.p5_router_mode), opts.p5_adaptive_k_min, opts.p5_adaptive_k_max, eff_mass_milli);
+
+    const sketch_cfg = if (opts.phase3_router_mode == .p6_g2b_ckv_i8)
+        try std.fmt.allocPrint(
+            allocator,
+            "sb={d},alpha={d},tau={d},kmin={d},acov={d},slack={d}",
+            .{
+                opts.p6_router_subblock_count,
+                opts.p6_router_shortlist_alpha,
+                try p6l.roundMilliStrict(opts.p6_router_submodular_tau),
+                opts.p6_router_k_min,
+                try p6l.roundMilliStrict(opts.p6_router_adaptive_cov_thresh),
+                try p6l.roundMilliStrict(opts.p6_router_evicted_slack_bias),
+            },
+        )
+    else
+        try allocator.dupe(u8, "none");
+    defer allocator.free(sketch_cfg);
+    const sketch_ver: []const u8 = if (opts.phase3_router_mode == .p6_g2b_ckv_i8) "p6_g2b_ckv_i8_v1" else "none";
+
+    const nat_chunk_u32 = std.math.cast(u32, opts.phase4_native_prefill_chunk) orelse return error.InvalidArguments;
+    const eff_meas_mode: []const u8 = if (std.mem.eql(u8, opts.p5_measurement_mode, "direct_monotonic"))
+        "isolated_gpu_lock"
+    else
+        opts.p5_measurement_mode;
+    const spec = p6l.Phase6PromotionLockSpec{
+        .build_git_sha = opts.p5_build_git_sha,
+        .build_flags = if (opts.p5_build_flags.len > 0) opts.p5_build_flags else "-Doptimize=ReleaseFast",
+        .binary_sha256 = bin_sha,
+        .native_rfrt_full_sha256 = nat_id.full_sha256,
+        .native_rfrt_manifest_sha256 = nat_id.manifest_sha256,
+        .candidate_rfrt_full_sha256 = cand_id.full_sha256,
+        .candidate_rfrt_manifest_sha256 = cand_id.manifest_sha256,
+        .tokenizer_sha256 = tok_sha,
+        .tokenizer_config_sha256 = tok_cfg_sha,
+        .chat_template_sha256 = chat_tpl_sha,
+        .chat_format_version = "qwen38_chat_v2",
+        .include_assistant_eos = opts.phase5_include_assistant_eos,
+        .dev_selection_criterion = if (opts.p5_dev_criterion.len > 0) opts.p5_dev_criterion else "phase6_dev_op_p6_bal",
+        .source_manifest_sha256 = source_sha,
+        .holdout_manifest_sha256 = holdout_data.holdout_manifest_sha256,
+        .tokens_bin_sha256 = holdout_data.tokens_bin_sha256,
+        .role_masks_bin_sha256 = holdout_data.role_masks_bin_sha256,
+        .native_f32 = .{ .kv_precision = "f32", .prefill_chunk = nat_chunk_u32 },
+        .native_i8 = .{ .kv_precision = "i8", .prefill_chunk = nat_chunk_u32 },
+        .capability = .{
+            .verifier_version = cap_lm.verifier_version,
+            .thinking_mode = @tagName(cap_lm.thinking_mode),
+            .presence_penalty_milli = cap_lm.presence_penalty_milli,
+            .max_new_tokens_math = @intCast(cap_lm.per_category_max_new_tokens[p6cap.CapabilityCategory.math.idx()]),
+            .max_new_tokens_code = @intCast(cap_lm.per_category_max_new_tokens[p6cap.CapabilityCategory.code_reasoning.idx()]),
+            .max_new_tokens_if = @intCast(cap_lm.per_category_max_new_tokens[p6cap.CapabilityCategory.instruction_following.idx()]),
+            .max_new_tokens_qa = @intCast(cap_lm.per_category_max_new_tokens[p6cap.CapabilityCategory.long_grounded_qa.idx()]),
+            .stop_tokens_csv = "<|im_end|>,<|endoftext|>",
+            .task_set_sha256 = cap_lm.task_set_sha256,
+        },
+        .needle = .{
+            .generator_version = p6n.PHASE6_NEEDLE_GENERATOR_VERSION,
+            .corpus_manifest_sha256 = holdout_data.holdout_manifest_sha256,
+            .suite_sha256 = needle_suite.suite_sha256,
+            .min_trials_per_context = @intCast(needle_suite.trials.len),
+        },
+        .required_suites = holdout_data.entries,
+        .op = .{
+            .adaptive_k_max = opts.p5_adaptive_k_max,
+            .adaptive_k_min = opts.p5_adaptive_k_min,
+            .adaptive_mass_thresh_milli = eff_mass_milli,
+            .adaptive_policy = eff_adaptive_policy,
+            .batch_size = 1,
+            .bg_adaptive_top_m = opts.phase4_bg_top_m,
+            .bg_log_w_bias_milli = try p6l.roundMilliStrict(opts.phase3_bg_log_w_bias),
+            .bg_mode = @tagName(opts.phase2_one_softmax_bg),
+            .block_size = 16,
+            .decode_mode = "rec_gen_single_token",
+            .load_drafter = false,
+            .load_mtp = false,
+            .max_context = @intCast(opts.phase2_max_context),
+            .max_verify_tokens = 1,
+            .measurement_mode = eff_meas_mode,
+            .p5_cache_policy = @tagName(opts.p5_cache_policy),
+            .p5_group_q = opts.p5_group_q,
+            .p5_max_bg_nodes = opts.p5_max_bg_nodes,
+            .p5_max_visits = opts.p5_max_visits,
+            .p5_miss_policy = eff_miss,
+            .p5_pin_sink_blocks = opts.p5_pin_sink_blocks,
+            .p5_query_pool_len = opts.p5_query_pool_len,
+            .p5_router_mode = @tagName(opts.p5_router_mode),
+            .p6_causal_turn_trigger_enabled = turn_trig.slice().len > 0,
+            .p6_causal_turn_trigger_tokens_csv = turn_trig_csv,
+            .p6_prefill_route_q = opts.p6_prefill_route_q,
+            .p6_router_sticky_beta_milli = try p6l.roundMilliStrict(opts.p6_router_sticky_beta),
+            .p6_router_sticky_gamma_milli = try p6l.roundMilliStrict(opts.p6_router_sticky_gamma),
+            .p6_router_xlayer_alpha_milli = try p6l.roundMilliStrict(opts.p6_router_xlayer_alpha),
+            .prefill_mode = @tagName(opts.p5_prefill_mode),
+            .recall_halo_blocks = opts.phase4_halo_blocks,
+            .recall_k = eff_k,
+            .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
+            .recall_repr_mode = @tagName(opts.phase4_recall_repr),
+            .recgen_cadence = 4,
+            .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
+            .retain_encoder_for_multiturn = false,
+            .router_artifact_sha256 = "none",
+            .router_inv_temp_milli = try p6l.roundMilliStrict(opts.phase3_router_inv_temp),
+            .router_min_layer_frac_milli = try p6l.roundMilliStrict(opts.phase3_router_min_layer_frac),
+            .router_mode = @tagName(opts.phase3_router_mode),
+            .router_refresh_interval = opts.phase3_router_refresh,
+            .router_sketch_config = sketch_cfg,
+            .router_sketch_version = sketch_ver,
+            .seed = opts.seed,
+            .strict_causal_invariance = true,
+            .swa_window = eff_swa,
+            .use_fused_hint8_decode = opts.phase3_fused_hint8,
+            .weight_quantization = "hint8_pc",
+        },
+        .expected_run_id = opts.phase2_run_id,
+        .expected_ledger_path = expected_ledger_path,
+    };
+
+    const written = try p6l.writePromotionLockV3File(allocator, io, out_lock_path, &spec);
+    var verified = try p6l.loadAndVerifyPhase6LockFile(allocator, io, out_lock_path);
+    defer verified.deinit();
+    if (!std.mem.eql(u8, &written.canonical_sha256, &verified.canonical_sha256)) {
+        return error.CanonicalHashMismatch;
+    }
+
+    try out.print(
+        "[P6-LOCK-V3] GENERATED & VERIFIED v{d}:\n  path={s}\n  canonical_sha256={s}\n  file_sha256={s}\n  binary_sha256={s}\n  suites={d} cap_sha={s} needle_sha={s} (trials={d})\n",
+        .{
+            verified.schema_version,
+            out_lock_path,
+            written.canonical_sha256[0..64],
+            written.file_sha256[0..64],
+            bin_sha[0..64],
+            verified.spec.required_suites.len,
+            cap_lm.task_set_sha256[0..16],
+            needle_suite.suite_sha256[0..16],
+            needle_suite.trials.len,
+        },
+    );
 }

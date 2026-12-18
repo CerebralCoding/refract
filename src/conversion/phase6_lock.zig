@@ -3,9 +3,13 @@ const Io = std.Io;
 const generation = @import("../generation/mod.zig");
 const serve = @import("../serve/mod.zig");
 const phase3_eval = @import("phase3_eval.zig");
+const phase4_corpus = @import("phase4_corpus.zig");
+const phase5_corpus = @import("phase5_corpus.zig");
 const phase5_lock = @import("phase5_lock.zig");
 const phase6_corpus = @import("phase6_corpus.zig");
 const phase6_capability = @import("phase6_capability.zig");
+
+pub const DEFAULT_NATIVE_F32_MAX_PROMPT_LEN: usize = 32768;
 
 pub const PROMOTION_LOCK_SCHEMA_VERSION_V1: u32 = phase5_lock.PROMOTION_LOCK_SCHEMA_VERSION_V1;
 pub const PROMOTION_LOCK_SCHEMA_VERSION_V2: u32 = phase5_lock.PROMOTION_LOCK_SCHEMA_VERSION;
@@ -1360,5 +1364,141 @@ pub fn verifyPhase6ConfirmationRuntime(
         .lock_file_sha256 = lock.file_sha256,
         .suite_name = su.suite_name,
         .primary_native_kv_precision = su.primary_native_kv_precision,
+    };
+}
+
+// ============================================================================
+// 6. Schema v4 Holdout Manifest -> Canonical SuiteLockEntryV3 Computation
+// ============================================================================
+
+pub const ComputedHoldoutManifestLockData = struct {
+    holdout_manifest_sha256: [64]u8,
+    tokens_bin_sha256: [64]u8,
+    role_masks_bin_sha256: [64]u8,
+    entries: []SuiteLockEntryV3,
+
+    pub fn deinit(self: *ComputedHoldoutManifestLockData, allocator: std.mem.Allocator) void {
+        for (self.entries) |e| allocator.free(e.suite_name);
+        allocator.free(self.entries);
+    }
+};
+
+/// Computes and cryptographically verifies all `SuiteLockEntryV3` combined hashes from a sealed
+/// Schema v4 `phase6_holdout_manifest.json` (pure metadata/hash computation — never evaluates or
+/// prints any holdout text; fails closed on non-holdout partition or any file/window hash mismatch).
+pub fn computePhase6HoldoutSuiteLockEntries(
+    allocator: std.mem.Allocator,
+    io: Io,
+    holdout_manifest_path: []const u8,
+    suite_names: []const []const u8,
+    include_assistant_eos: bool,
+    native_f32_max_prompt_len: usize,
+) !ComputedHoldoutManifestLockData {
+    if (suite_names.len == 0) return error.EmptySuiteBinding;
+
+    const man_bytes = try Io.Dir.cwd().readFileAlloc(io, holdout_manifest_path, allocator, .unlimited);
+    defer allocator.free(man_bytes);
+    const holdout_man_sha = phase3_eval.hashBytesHex(man_bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, man_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidPromotionLock;
+    const root = parsed.value.object;
+
+    const schema_v = root.get("schema_version") orelse return error.InvalidPromotionLock;
+    if (schema_v != .integer or schema_v.integer != phase6_corpus.PHASE6_SCHEMA_VERSION) {
+        return error.InvalidPromotionLock;
+    }
+    const part_s = switch (root.get("partition") orelse return error.InvalidPromotionLock) {
+        .string => |s| s,
+        else => return error.InvalidPromotionLock,
+    };
+    if (!std.mem.eql(u8, part_s, "holdout")) return error.HoldoutPartitionRequired;
+
+    const tok_path = switch (root.get("tokens_bin_path") orelse return error.InvalidPromotionLock) {
+        .string => |s| s,
+        else => return error.InvalidPromotionLock,
+    };
+    const decl_tok_sha = switch (root.get("tokens_bin_sha256") orelse return error.InvalidPromotionLock) {
+        .string => |s| s,
+        else => return error.InvalidPromotionLock,
+    };
+    const role_path = switch (root.get("role_masks_bin_path") orelse return error.InvalidPromotionLock) {
+        .string => |s| s,
+        else => return error.InvalidPromotionLock,
+    };
+    const decl_role_sha = switch (root.get("role_masks_bin_sha256") orelse return error.InvalidPromotionLock) {
+        .string => |s| s,
+        else => return error.InvalidPromotionLock,
+    };
+
+    const actual_tok_sha = try phase3_eval.hashFileHex(allocator, io, tok_path);
+    const actual_role_sha = try phase3_eval.hashFileHex(allocator, io, role_path);
+    if (!std.mem.eql(u8, &actual_tok_sha, decl_tok_sha) or
+        !std.mem.eql(u8, &actual_role_sha, decl_role_sha))
+    {
+        return error.CorpusIdentityMismatch;
+    }
+
+    const entries = try allocator.alloc(SuiteLockEntryV3, suite_names.len);
+    var built: usize = 0;
+    errdefer {
+        for (entries[0..built]) |e| allocator.free(e.suite_name);
+        allocator.free(entries);
+    }
+
+    for (suite_names, 0..) |sname, si| {
+        const wins = try phase6_corpus.loadPhase6ManifestSuite(allocator, io, holdout_manifest_path, sname, true);
+        defer {
+            for (wins) |*w| w.deinit(allocator);
+            allocator.free(wins);
+        }
+        if (wins.len == 0) return error.EmptySuiteBinding;
+
+        var win_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var prm_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var tgt_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var rmk_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+        const first_p = wins[0].prompt_len;
+        const first_c = wins[0].cont_len;
+        for (wins) |w| {
+            if (w.prompt_len != first_p or w.cont_len != first_c) return error.SuiteBindingMismatch;
+            const r_sha = phase5_corpus.hashRoleSliceHex(w.roles);
+            win_hasher.update(&w.window_sha256);
+            prm_hasher.update(&w.prompt_sha256);
+            tgt_hasher.update(&w.target_sha256);
+            rmk_hasher.update(&r_sha);
+        }
+
+        var wd: [32]u8 = undefined;
+        var pd: [32]u8 = undefined;
+        var td: [32]u8 = undefined;
+        var rd: [32]u8 = undefined;
+        win_hasher.final(&wd);
+        prm_hasher.final(&pd);
+        tgt_hasher.final(&td);
+        rmk_hasher.final(&rd);
+
+        entries[si] = .{
+            .suite_name = try allocator.dupe(u8, sname),
+            .window_count = wins.len,
+            .prompt_len = first_p,
+            .cont_len = first_c,
+            .primary_native_kv_precision = if (first_p <= native_f32_max_prompt_len) "f32" else "i8",
+            .include_assistant_eos = include_assistant_eos,
+            .role_mask_sha256 = phase4_corpus.digestToHex(rd),
+            .combined_window_sha256 = phase4_corpus.digestToHex(wd),
+            .combined_prompt_sha256 = phase4_corpus.digestToHex(pd),
+            .combined_target_sha256 = phase4_corpus.digestToHex(td),
+        };
+        built += 1;
+    }
+
+    return .{
+        .holdout_manifest_sha256 = holdout_man_sha,
+        .tokens_bin_sha256 = actual_tok_sha,
+        .role_masks_bin_sha256 = actual_role_sha,
+        .entries = entries,
     };
 }

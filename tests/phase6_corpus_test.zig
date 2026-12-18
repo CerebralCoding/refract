@@ -649,7 +649,8 @@ test "P6-CORPUS-capability-v2: multi-constraint IF verifier, satisfiability, mat
         } else if (t.category == .instruction_following) {
             const ifc = t.if_constraints orelse return error.TestUnexpectedResult;
             try testing.expect(ifc.forbidden_letter != 0);
-            try testing.expect(ifc.exact_word_count >= 14);
+            try testing.expectEqual(@as(usize, 0), ifc.exact_word_count);
+            try testing.expect(ifc.exact_sentence_count >= 2);
             // None of the required words may contain the forbidden letter!
             for ([_][]const u8{ ifc.required_start_token, ifc.required_end_token, ifc.required_uppercase_keyword }) |w| {
                 for (w) |ch| {

@@ -684,3 +684,110 @@ test "P6-LOCK-V3: unknown extra keys, duplicate keys, canonical hash tamper & v1
         }
     } else |_| {}
 }
+
+test "P6-LOCK-V3: Schema v4 holdout suite hash computation, f32/i8 precision threshold & round-trip seal" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const p2e = refract.conversion.phase2_eval;
+    const p3e = refract.conversion.phase3_eval;
+
+    const tmp_dir = "zig-out/test-tmp-phase6-lock-gen";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    // Write tiny synthetic tokens.bin (64 tokens) and role_masks.bin (64 bytes).
+    var toks: [64]u32 = undefined;
+    var raw_toks: [64 * 4]u8 = undefined;
+    var roles: [64]p5c.ChatTokenRole = undefined;
+    var raw_roles: [64]u8 = undefined;
+    for (0..64) |i| {
+        toks[i] = @intCast(100 + i);
+        std.mem.writeInt(u32, raw_toks[i * 4 ..][0..4], toks[i], .little);
+        roles[i] = .ordinary_content;
+        raw_roles[i] = @intFromEnum(p5c.ChatTokenRole.ordinary_content);
+    }
+    const tok_path = try std.fmt.allocPrint(allocator, "{s}/tokens.bin", .{tmp_dir});
+    defer allocator.free(tok_path);
+    const role_path = try std.fmt.allocPrint(allocator, "{s}/role_masks.bin", .{tmp_dir});
+    defer allocator.free(role_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tok_path, .data = &raw_toks });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = role_path, .data = &raw_roles });
+
+    const tok_sha = p3e.hashBytesHex(&raw_toks);
+    const role_sha = p3e.hashBytesHex(&raw_roles);
+
+    const w0_toks = toks[0..32];
+    const w0_p_sha = p2e.hashTokenSliceHex(w0_toks[0..24]);
+    const w0_t_sha = p2e.hashTokenSliceHex(w0_toks[24..32]);
+    const w0_w_sha = p2e.hashTokenSliceHex(w0_toks);
+    const w0_r_sha = p5c.hashRoleSliceHex(roles[0..32]);
+
+    const w1_toks = toks[32..64];
+    const w1_p_sha = p2e.hashTokenSliceHex(w1_toks[0..28]);
+    const w1_t_sha = p2e.hashTokenSliceHex(w1_toks[28..32]);
+    const w1_w_sha = p2e.hashTokenSliceHex(w1_toks);
+    const w1_r_sha = p5c.hashRoleSliceHex(roles[32..64]);
+
+    const hold_man_path = try std.fmt.allocPrint(allocator, "{s}/holdout_manifest.json", .{tmp_dir});
+    defer allocator.free(hold_man_path);
+    const hold_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"schema_version\":4,\"partition\":\"holdout\",\"tokens_bin_path\":\"{s}\",\"tokens_bin_sha256\":\"{s}\",\"role_masks_bin_path\":\"{s}\",\"role_masks_bin_sha256\":\"{s}\",\"windows\":[" ++
+            "{{\"window_id\":\"w0\",\"suite\":\"short_s\",\"domain\":\"fineweb_edu\",\"packing\":\"contiguous\",\"token_offset\":0,\"token_len\":32,\"role_offset\":0,\"prompt_len\":24,\"cont_len\":8,\"prompt_sha256\":\"{s}\",\"target_sha256\":\"{s}\",\"window_sha256\":\"{s}\",\"role_mask_sha256\":\"{s}\",\"doc_ids\":\"d0\",\"group_keys\":\"g0\"}}," ++
+            "{{\"window_id\":\"w1\",\"suite\":\"long_s\",\"domain\":\"dolma_books\",\"packing\":\"contiguous\",\"token_offset\":32,\"token_len\":32,\"role_offset\":32,\"prompt_len\":28,\"cont_len\":4,\"prompt_sha256\":\"{s}\",\"target_sha256\":\"{s}\",\"window_sha256\":\"{s}\",\"role_mask_sha256\":\"{s}\",\"doc_ids\":\"d1\",\"group_keys\":\"g1\"}}" ++
+            "]}}",
+        .{
+            tok_path, &tok_sha, role_path, &role_sha,
+            &w0_p_sha, &w0_t_sha, &w0_w_sha, &w0_r_sha,
+            &w1_p_sha, &w1_t_sha, &w1_w_sha, &w1_r_sha,
+        },
+    );
+    defer allocator.free(hold_json);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hold_man_path, .data = hold_json });
+
+    // Non-holdout manifest MUST fail closed with HoldoutPartitionRequired!
+    const dev_man_path = try std.fmt.allocPrint(allocator, "{s}/dev_manifest.json", .{tmp_dir});
+    defer allocator.free(dev_man_path);
+    const dev_json = try std.mem.replaceOwned(u8, allocator, hold_json, "\"partition\":\"holdout\"", "\"partition\":\"dev\"");
+    defer allocator.free(dev_json);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dev_man_path, .data = dev_json });
+    try testing.expectError(
+        error.HoldoutPartitionRequired,
+        p6l.computePhase6HoldoutSuiteLockEntries(allocator, io, dev_man_path, &.{ "short_s" }, false, 24),
+    );
+
+    // Threshold 24 -> `short_s` (prompt_len=24) binds "f32", `long_s` (prompt_len=28) binds "i8"!
+    var data = try p6l.computePhase6HoldoutSuiteLockEntries(allocator, io, hold_man_path, &.{ "short_s", "long_s" }, false, 24);
+    defer data.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2), data.entries.len);
+    try testing.expectEqualStrings("f32", data.entries[0].primary_native_kv_precision);
+    try testing.expectEqualStrings("i8", data.entries[1].primary_native_kv_precision);
+    try testing.expectEqualStrings(&tok_sha, &data.tokens_bin_sha256);
+    try testing.expectEqualStrings(&role_sha, &data.role_masks_bin_sha256);
+
+    // Round-trip seal via writePromotionLockV3File + loadAndVerifyPhase6LockFile
+    const base_suites = makeValidSuites();
+    var spec = makeValidSpecV3(&base_suites, "zig-out/phase6_confirm_ledger.jsonl");
+    spec.holdout_manifest_sha256 = data.holdout_manifest_sha256;
+    spec.tokens_bin_sha256 = data.tokens_bin_sha256;
+    spec.role_masks_bin_sha256 = data.role_masks_bin_sha256;
+    spec.required_suites = data.entries;
+    spec.op.router_mode = "p6_g2b_ckv_i8";
+    spec.op.p5_cache_policy = "causal_salience_hybrid";
+    spec.op.p6_prefill_route_q = 16;
+    spec.op.p6_causal_turn_trigger_enabled = true;
+    spec.op.p6_causal_turn_trigger_tokens_csv = "151644,151645,151667,151668";
+    spec.op.p6_router_sticky_beta_milli = 250;
+    spec.op.p6_router_xlayer_alpha_milli = 500;
+
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/phase6_promotion_lock.json", .{tmp_dir});
+    defer allocator.free(lock_path);
+    const written = try p6l.writePromotionLockV3File(allocator, io, lock_path, &spec);
+    var loaded = try p6l.loadAndVerifyPhase6LockFile(allocator, io, lock_path);
+    defer loaded.deinit();
+    try testing.expectEqualStrings(&written.canonical_sha256, &loaded.canonical_sha256);
+    try testing.expectEqual(@as(usize, 2), loaded.spec.required_suites.len);
+    try testing.expectEqualStrings("f32", loaded.spec.required_suites[0].primary_native_kv_precision);
+    try testing.expectEqualStrings("i8", loaded.spec.required_suites[1].primary_native_kv_precision);
+}
