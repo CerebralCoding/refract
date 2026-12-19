@@ -121,9 +121,14 @@ pub const QuantizedMatrixI8 = struct {
 };
 
 fn quantizeScalarI8(val: f32, inv_scale: f32) i8 {
-    const scaled = @round(val * inv_scale);
-    const clamped = std.math.clamp(scaled, -127.0, 127.0);
-    return @intFromFloat(clamped);
+    return roundToNearestEvenI8(val * inv_scale);
+}
+
+fn safeInvScaleI8(amax: f32) f32 {
+    if (amax > 0.0 and std.math.isFinite(amax)) {
+        return 127.0 / @max(amax, HINT8_SCALE_FLOOR);
+    }
+    return 0.0;
 }
 
 fn quantizeSliceI8(src: []const f32, dst: []i8) f32 {
@@ -137,7 +142,7 @@ fn quantizeSliceI8(src: []const f32, dst: []i8) f32 {
         return 0.0;
     }
     const scale: f32 = max_abs / 127.0;
-    const inv_scale: f32 = 127.0 / max_abs;
+    const inv_scale: f32 = safeInvScaleI8(max_abs);
     for (src, dst) |w, *q| {
         q.* = quantizeScalarI8(w, inv_scale);
     }
@@ -1407,4 +1412,73 @@ pub fn dequantHint8PcSplitCpu(
     }
 
     return out;
+}
+
+test "quantizeRowWiseI8 and quantizeGroupWiseI8 handle subnormal inputs without overflow or NaN" {
+    const alloc = std.testing.allocator;
+    const true_min = std.math.floatTrueMin(f32);
+    const weights = [_]f32{
+        1e-40, -1e-40, 0.0, true_min,
+        -true_min, 0.0, 0.0, 0.0,
+    };
+
+    var q_row = try quantizeRowWiseI8(alloc, &weights, 2, 4);
+    defer q_row.deinit();
+    for (q_row.scales) |s| {
+        try std.testing.expect(std.math.isFinite(s));
+        try std.testing.expect(s >= 0.0);
+    }
+    for (q_row.data) |v| {
+        try std.testing.expectEqual(@as(i8, 0), v);
+    }
+    const deq_row = try alloc.alloc(f32, weights.len);
+    defer alloc.free(deq_row);
+    try dequantizeI8(&q_row, deq_row);
+    for (deq_row) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+    }
+
+    var q_grp = try quantizeGroupWiseI8(alloc, &weights, 2, 4, 2);
+    defer q_grp.deinit();
+    for (q_grp.scales) |s| {
+        try std.testing.expect(std.math.isFinite(s));
+        try std.testing.expect(s >= 0.0);
+    }
+    for (q_grp.data) |v| {
+        try std.testing.expectEqual(@as(i8, 0), v);
+    }
+    const deq_grp = try alloc.alloc(f32, weights.len);
+    defer alloc.free(deq_grp);
+    try dequantizeI8(&q_grp, deq_grp);
+    for (deq_grp) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+    }
+}
+
+test "quantizeRowWiseI8 and quantizeGroupWiseI8 use round-to-nearest-even matching MSL rint" {
+    const alloc = std.testing.allocator;
+    // max_abs = 127.0 => inv_scale = 1.0 exactly.
+    const weights = [_]f32{ 127.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, -127.0 };
+    const expected = [_]i8{ 127, 0, 2, 2, 0, -2, -2, -127 };
+
+    var q_row = try quantizeRowWiseI8(alloc, &weights, 1, weights.len);
+    defer q_row.deinit();
+    try std.testing.expectEqualSlices(i8, &expected, q_row.data);
+
+    // Group size 8 covers the same slice with exact inv_scale = 1.0.
+    var q_grp = try quantizeGroupWiseI8(alloc, &weights, 1, weights.len, 8);
+    defer q_grp.deinit();
+    try std.testing.expectEqualSlices(i8, &expected, q_grp.data);
+}
+
+test "safeInvScaleI8 stays finite for subnormal and tiny normal amax" {
+    try std.testing.expectEqual(@as(f32, 0.0), safeInvScaleI8(0.0));
+    try std.testing.expectEqual(@as(f32, 0.0), safeInvScaleI8(-1.0));
+    try std.testing.expectEqual(@as(f32, 0.0), safeInvScaleI8(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 0.0), safeInvScaleI8(std.math.inf(f32)));
+    const inv_sub = safeInvScaleI8(std.math.floatTrueMin(f32));
+    const inv_tiny = safeInvScaleI8(1e-37);
+    try std.testing.expect(std.math.isFinite(inv_sub));
+    try std.testing.expect(std.math.isFinite(inv_tiny));
+    try std.testing.expectEqual(@as(f32, 127.0 / HINT8_SCALE_FLOOR), inv_tiny);
 }

@@ -9,6 +9,10 @@
 #endif
 using namespace metal;
 
+static inline float refract_safe_inv_scale_i8(float amax) {
+    return (amax > 0.0f && isfinite(amax)) ? precise::divide(127.0f, max(amax, 1e-20f)) : 0.0f;
+}
+
 // ============================================================================
 // Muse Glimmer 1.5 Metal 4 Compute Kernels
 //   - Affine-U8-G64 token embed + scaleless RMSNorm (`embed_norm`)
@@ -307,8 +311,8 @@ kernel void muse_qk_norm_rope_kv_write(
             v_amax = simd_max(v_amax);
             float ks = (k_amax > 0.0f) ? (k_amax / 127.0f) : 1.0f;
             float vs = (v_amax > 0.0f) ? (v_amax / 127.0f) : 1.0f;
-            float inv_ks = (k_amax > 0.0f) ? (127.0f / k_amax) : 0.0f;
-            float inv_vs = (v_amax > 0.0f) ? (127.0f / v_amax) : 0.0f;
+            float inv_ks = refract_safe_inv_scale_i8(k_amax);
+            float inv_vs = refract_safe_inv_scale_i8(v_amax);
             if (tid == 0u) {
                 k_scales[sc_base + g] = half(ks);
                 v_scales[sc_base + g] = half(vs);
@@ -1023,7 +1027,7 @@ kernel void muse_sdpa_reduce_gate_fwht_i8_pc(
         float row_amax = simd_max(a);
         if (lane == 0u) {
             out_scales[qi] = row_amax / 127.0f;
-            smem[0] = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+            smem[0] = refract_safe_inv_scale_i8(row_amax);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1209,7 +1213,7 @@ kernel void muse_post_norm_res_pre_norm_i8_pc(
         float row_amax = simd_max(a);
         if (lane == 0u) {
             out_scales[row] = row_amax / 127.0f;
-            smem_amax[0] = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+            smem_amax[0] = refract_safe_inv_scale_i8(row_amax);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1803,7 +1807,7 @@ kernel void muse_convert_bf16_to_hint8_pc(
     }
     amax = simd_max(amax);
     float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
-    float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    float inv_scale = refract_safe_inv_scale_i8(amax);
     if (lane == 0u) dst_scales[row] = scale;
 
     // Pass 2: rotate & quantize directly to i8
