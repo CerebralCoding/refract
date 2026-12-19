@@ -616,13 +616,14 @@ kernel void muse_sdpa_splitk(
         return;
     }
 
+    const float q_scale_log2 = p.inv_sqrt_hd * M_LOG2E_F;
     float q_reg[8];
     float o_acc[8];
     uint iters = (hd + 31u) >> 5;
     ulong q_base = (ulong(qi) * ulong(p.n_heads) + ulong(hi)) * ulong(hd);
     for (uint r = 0; r < iters; ++r) {
         uint j = r * 32u + lane;
-        q_reg[r] = (j < hd) ? q_buf[q_base + j] : 0.0f;
+        q_reg[r] = (j < hd) ? (q_buf[q_base + j] * q_scale_log2) : 0.0f;
         o_acc[r] = 0.0f;
     }
 
@@ -641,15 +642,25 @@ kernel void muse_sdpa_splitk(
                 uint j = r * 32u + lane;
                 if (j < hd) dot += q_reg[r] * kc[row_off + j];
             }
-            float score = simd_sum(dot) * p.inv_sqrt_hd;
-            float m_new = max(m_cur, score);
-            float alpha = (m_cur == -INFINITY) ? 0.0f : exp(m_cur - m_new);
-            float beta = exp(score - m_new);
-            l_cur = l_cur * alpha + beta;
-            m_cur = m_new;
+            float score = simd_sum(dot);
+            float alpha;
+            float beta;
+            if (l_cur == 0.0f) {
+                alpha = 0.0f;
+                beta = 1.0f;
+                m_cur = score;
+            } else {
+                float diff = score - m_cur;
+                float e = exp2(-fabs(diff));
+                bool gt = (diff > 0.0f);
+                alpha = gt ? e : 1.0f;
+                beta = gt ? 1.0f : e;
+                m_cur = gt ? score : m_cur;
+            }
+            l_cur = fma(l_cur, alpha, beta);
             for (uint r = 0; r < iters; ++r) {
                 uint j = r * 32u + lane;
-                if (j < hd) o_acc[r] = o_acc[r] * alpha + beta * vc[row_off + j];
+                if (j < hd) o_acc[r] = fma(beta, vc[row_off + j], o_acc[r] * alpha);
             }
         }
     } else if (p.kv_fmt == 1u) {
@@ -669,17 +680,27 @@ kernel void muse_sdpa_splitk(
                     dot += q_reg[r] * (float(kc[row_off + j]) * ks);
                 }
             }
-            float score = simd_sum(dot) * p.inv_sqrt_hd;
-            float m_new = max(m_cur, score);
-            float alpha = (m_cur == -INFINITY) ? 0.0f : exp(m_cur - m_new);
-            float beta = exp(score - m_new);
-            l_cur = l_cur * alpha + beta;
-            m_cur = m_new;
+            float score = simd_sum(dot);
+            float alpha;
+            float beta;
+            if (l_cur == 0.0f) {
+                alpha = 0.0f;
+                beta = 1.0f;
+                m_cur = score;
+            } else {
+                float diff = score - m_cur;
+                float e = exp2(-fabs(diff));
+                bool gt = (diff > 0.0f);
+                alpha = gt ? e : 1.0f;
+                beta = gt ? 1.0f : e;
+                m_cur = gt ? score : m_cur;
+            }
+            l_cur = fma(l_cur, alpha, beta);
             for (uint r = 0; r < iters; ++r) {
                 uint j = r * 32u + lane;
                 if (j < hd) {
                     float vs = float(v_scales[sc_off + (j >> 6)]);
-                    o_acc[r] = o_acc[r] * alpha + beta * (float(vc[row_off + j]) * vs);
+                    o_acc[r] = fma(beta, float(vc[row_off + j]) * vs, o_acc[r] * alpha);
                 }
             }
         }
@@ -702,26 +723,37 @@ kernel void muse_sdpa_splitk(
                     dot += q_reg[r] * fma(float(nib), float(sm.x), float(sm.y));
                 }
             }
-            float score = simd_sum(dot) * p.inv_sqrt_hd;
-            float m_new = max(m_cur, score);
-            float alpha = (m_cur == -INFINITY) ? 0.0f : exp(m_cur - m_new);
-            float beta = exp(score - m_new);
-            l_cur = l_cur * alpha + beta;
-            m_cur = m_new;
+            float score = simd_sum(dot);
+            float alpha;
+            float beta;
+            if (l_cur == 0.0f) {
+                alpha = 0.0f;
+                beta = 1.0f;
+                m_cur = score;
+            } else {
+                float diff = score - m_cur;
+                float e = exp2(-fabs(diff));
+                bool gt = (diff > 0.0f);
+                alpha = gt ? e : 1.0f;
+                beta = gt ? 1.0f : e;
+                m_cur = gt ? score : m_cur;
+            }
+            l_cur = fma(l_cur, alpha, beta);
             for (uint r = 0; r < iters; ++r) {
                 uint j = r * 32u + lane;
                 if (j < hd) {
                     half2 sm = vs2[sc_off + (j >> 5)];
                     uchar b = v_cache[byte_row + (j >> 1)];
                     uint nib = (uint(b) >> ((j & 1u) << 2)) & 0xFu;
-                    o_acc[r] = o_acc[r] * alpha + beta * fma(float(nib), float(sm.x), float(sm.y));
+                    o_acc[r] = fma(beta, fma(float(nib), float(sm.x), float(sm.y)), o_acc[r] * alpha);
                 }
             }
         }
     }
 
     if (lane == 0u) {
-        partial_m[ml_idx] = m_cur;
+        // Convert log2 max back to natural log for ABI compatibility with reduce kernels
+        partial_m[ml_idx] = (l_cur > 0.0f) ? (m_cur * M_LN2_F) : -INFINITY;
         partial_l[ml_idx] = l_cur;
     }
     for (uint r = 0; r < iters; ++r) {
@@ -3071,11 +3103,12 @@ kernel void muse_vision_sdpa_f32(
     uint iters = (hd + 31u) >> 5;
     ulong q_off = (ulong(qi) * ulong(p.n_heads) + ulong(hi)) * ulong(hd);
 
+    const float q_scale_log2 = p.inv_sqrt_hd * M_LOG2E_F;
     float q_reg[8];
     float o_acc[8];
     for (uint r = 0; r < iters; ++r) {
         uint j = r * 32u + lane;
-        q_reg[r] = (j < hd) ? q_buf[q_off + j] : 0.0f;
+        q_reg[r] = (j < hd) ? (q_buf[q_off + j] * q_scale_log2) : 0.0f;
         o_acc[r] = 0.0f;
     }
 
@@ -3097,15 +3130,25 @@ kernel void muse_vision_sdpa_f32(
                 uint j = r * 32u + lane;
                 if (j < hd) dot += q_reg[r] * k_buf[k_off + j];
             }
-            float score = simd_sum(dot) * p.inv_sqrt_hd;
-            float m_new = max(m_cur, score);
-            float alpha = (m_cur == -INFINITY) ? 0.0f : exp(m_cur - m_new);
-            float beta = exp(score - m_new);
-            l_cur = l_cur * alpha + beta;
-            m_cur = m_new;
+            float score = simd_sum(dot);
+            float alpha;
+            float beta;
+            if (l_cur == 0.0f) {
+                alpha = 0.0f;
+                beta = 1.0f;
+                m_cur = score;
+            } else {
+                float diff = score - m_cur;
+                float e = exp2(-fabs(diff));
+                bool gt = (diff > 0.0f);
+                alpha = gt ? e : 1.0f;
+                beta = gt ? 1.0f : e;
+                m_cur = gt ? score : m_cur;
+            }
+            l_cur = fma(l_cur, alpha, beta);
             for (uint r = 0; r < iters; ++r) {
                 uint j = r * 32u + lane;
-                if (j < hd) o_acc[r] = o_acc[r] * alpha + beta * v_buf[k_off + j];
+                if (j < hd) o_acc[r] = fma(beta, v_buf[k_off + j], o_acc[r] * alpha);
             }
         }
     }

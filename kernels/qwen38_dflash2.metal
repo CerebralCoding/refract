@@ -552,11 +552,12 @@ kernel void dflash2_noncausal_swa_sdpa_f32(
 
     const device float* q_ptr = q + ((size_t)q_pos * (size_t)p.n_heads + (size_t)h_q) * (size_t)p.head_dim;
 
+    const float q_scale_log2 = p.scale * M_LOG2E_F;
     float q_reg[8];
     float acc[8];
     for (uint r = 0u; r < 8u; ++r) {
         const uint d = simd_lane + r * 32u;
-        q_reg[r] = (d < p.head_dim) ? q_ptr[d] : 0.0f;
+        q_reg[r] = (d < p.head_dim) ? (q_ptr[d] * q_scale_log2) : 0.0f;
         acc[r] = 0.0f;
     }
 
@@ -585,10 +586,10 @@ kernel void dflash2_noncausal_swa_sdpa_f32(
                 partial += q_reg[r] * k_ptr[d];
             }
         }
-        const float score = simd_sum(partial) * p.scale;
+        const float score = simd_sum(partial);
 
         if (score > m_s) {
-            const float corr = isfinite(m_s) ? exp(m_s - score) : 0.0f;
+            const float corr = isfinite(m_s) ? exp2(m_s - score) : 0.0f;
             l_s = l_s * corr + 1.0f;
             for (uint r = 0u; r < 8u; ++r) {
                 const uint d = simd_lane + r * 32u;
@@ -598,7 +599,7 @@ kernel void dflash2_noncausal_swa_sdpa_f32(
             }
             m_s = score;
         } else {
-            const float wt = exp(score - m_s);
+            const float wt = exp2(score - m_s);
             l_s += wt;
             for (uint r = 0u; r < 8u; ++r) {
                 const uint d = simd_lane + r * 32u;
@@ -629,7 +630,7 @@ kernel void dflash2_noncausal_swa_sdpa_f32(
     float w_sg[4];
     float global_l = 0.0f;
     for (uint s = 0u; s < 4u; ++s) {
-        w_sg[s] = (sg_l[s] > 0.0f) ? exp(sg_m[s] - global_m) : 0.0f;
+        w_sg[s] = (sg_l[s] > 0.0f) ? exp2(sg_m[s] - global_m) : 0.0f;
         global_l += sg_l[s] * w_sg[s];
     }
     const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
@@ -678,11 +679,12 @@ kernel void dflash2_noncausal_swa_sdpa_f16kv(
 
     const device float* q_ptr = q + ((size_t)q_pos * (size_t)p.n_heads + (size_t)h_q) * (size_t)p.head_dim;
 
+    const float q_scale_log2 = p.scale * M_LOG2E_F;
     float q_reg[8];
     float acc[8];
     for (uint r = 0u; r < 8u; ++r) {
         const uint d = simd_lane + r * 32u;
-        q_reg[r] = (d < p.head_dim) ? q_ptr[d] : 0.0f;
+        q_reg[r] = (d < p.head_dim) ? (q_ptr[d] * q_scale_log2) : 0.0f;
         acc[r] = 0.0f;
     }
 
@@ -704,10 +706,10 @@ kernel void dflash2_noncausal_swa_sdpa_f16kv(
                     partial += q_reg[r] * float(k_ptr[d]);
                 }
             }
-            const float score = simd_sum(partial) * p.scale;
+            const float score = simd_sum(partial);
 
             if (score > m_s) {
-                const float corr = isfinite(m_s) ? exp(m_s - score) : 0.0f;
+                const float corr = isfinite(m_s) ? exp2(m_s - score) : 0.0f;
                 l_s = l_s * corr + 1.0f;
                 for (uint r = 0u; r < 8u; ++r) {
                     const uint d = simd_lane + r * 32u;
@@ -717,7 +719,7 @@ kernel void dflash2_noncausal_swa_sdpa_f16kv(
                 }
                 m_s = score;
             } else {
-                const float wt = exp(score - m_s);
+                const float wt = exp2(score - m_s);
                 l_s += wt;
                 for (uint r = 0u; r < 8u; ++r) {
                     const uint d = simd_lane + r * 32u;
@@ -739,10 +741,10 @@ kernel void dflash2_noncausal_swa_sdpa_f16kv(
                     partial += q_reg[r] * k_ptr[d];
                 }
             }
-            const float score = simd_sum(partial) * p.scale;
+            const float score = simd_sum(partial);
 
             if (score > m_s) {
-                const float corr = isfinite(m_s) ? exp(m_s - score) : 0.0f;
+                const float corr = isfinite(m_s) ? exp2(m_s - score) : 0.0f;
                 l_s = l_s * corr + 1.0f;
                 for (uint r = 0u; r < 8u; ++r) {
                     const uint d = simd_lane + r * 32u;
@@ -752,7 +754,7 @@ kernel void dflash2_noncausal_swa_sdpa_f16kv(
                 }
                 m_s = score;
             } else {
-                const float wt = exp(score - m_s);
+                const float wt = exp2(score - m_s);
                 l_s += wt;
                 for (uint r = 0u; r < 8u; ++r) {
                     const uint d = simd_lane + r * 32u;
@@ -784,7 +786,7 @@ kernel void dflash2_noncausal_swa_sdpa_f16kv(
     float w_sg[4];
     float global_l = 0.0f;
     for (uint s = 0u; s < 4u; ++s) {
-        w_sg[s] = (sg_l[s] > 0.0f) ? exp(sg_m[s] - global_m) : 0.0f;
+        w_sg[s] = (sg_l[s] > 0.0f) ? exp2(sg_m[s] - global_m) : 0.0f;
         global_l += sg_l[s] * w_sg[s];
     }
     const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
@@ -874,7 +876,8 @@ static inline void dflash2_noncausal_swa_sdpa_f16kv_nax_hd128_impl(
         return;
     }
 
-    // 1. Collaboratively load Q[32, 128] * scale -> sh.q_tile (1 float4 load per lane per row)
+    // 1. Collaboratively load Q[32, 128] * (scale * log2(e)) -> sh.q_tile (enables native exp2)
+    const float q_scale_log2 = p.scale * M_LOG2E_F;
     for (uint r = simd_id; r < 32u; r += 4u) {
         const uint m = q_row_base + r;
         threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(sh.q_tile[r]);
@@ -883,7 +886,7 @@ static inline void dflash2_noncausal_swa_sdpa_f16kv_nax_hd128_impl(
             const uint h_q = h_kv * gqa + (m % gqa);
             const size_t q_base = ((size_t)q_pos * (size_t)p.n_heads + (size_t)h_q) * 128u;
             device const float4* q4 = reinterpret_cast<device const float4*>(q + q_base);
-            dst4[simd_lane] = half4(q4[simd_lane] * p.scale);
+            dst4[simd_lane] = half4(q4[simd_lane] * q_scale_log2);
         } else {
             dst4[simd_lane] = half4(0.0h);
         }
@@ -956,8 +959,8 @@ static inline void dflash2_noncausal_swa_sdpa_f16kv_nax_hd128_impl(
             const float s = (simd_lane < tile_len) ? sh.s_nax[r][simd_lane] : -FLT_MAX;
             const float tile_max = simd_max(s);
             const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
-            const float rs = (l_i[k] > 0.0f) ? exp(m_i[k] - new_max) : 0.0f;
-            const float w = (simd_lane < tile_len) ? exp(s - new_max) : 0.0f;
+            const float rs = (l_i[k] > 0.0f) ? exp2(m_i[k] - new_max) : 0.0f;
+            const float w = (simd_lane < tile_len) ? exp2(s - new_max) : 0.0f;
             const float tile_sum = simd_sum(w);
             sh.p_nax[r][simd_lane] = half(w);
             if (simd_lane == 0u) sh.rs_tg[r] = (l_i[k] > 0.0f) ? rs : 1.0f;
@@ -1139,7 +1142,7 @@ static inline void dflash2_noncausal_swa_sdpa_split_combine_impl(
         const float ms = partial_ml[ml_off + 0u];
         const float ls = partial_ml[ml_off + 1u];
         if (ls > 0.0f) {
-            global_l += ls * exp(ms - global_m);
+            global_l += ls * exp2(ms - global_m);
         }
     }
     const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
@@ -1152,7 +1155,7 @@ static inline void dflash2_noncausal_swa_sdpa_split_combine_impl(
             const float ms = partial_ml[split_row * 2u + 0u];
             const float ls = partial_ml[split_row * 2u + 1u];
             if (ls > 0.0f) {
-                const float w = exp(ms - global_m);
+                const float w = exp2(ms - global_m);
                 acc += partial_o[split_row * (size_t)p.head_dim + (size_t)d] * w;
             }
         }
