@@ -536,12 +536,15 @@ pub const Hint8HostMatrix = struct {
                 }
             }
             const scale: f32 = if (row_max > 0.0) row_max / 127.0 else 1.0;
-            const inv_scale: f32 = if (row_max > 0.0) 127.0 / row_max else 0.0;
+            const inv_scale: f32 = core.quant.safeInvScaleI8(row_max);
             scales[r] = scale;
             const row_dst = weight[r * cols .. (r + 1) * cols];
             for (0..cols) |c| {
-                const q = @round(std.math.clamp(rot_row[c] * inv_scale, -127.0, 127.0));
-                row_dst[c] = @intFromFloat(q);
+                const scaled = rot_row[c] * inv_scale;
+                row_dst[c] = if (std.math.isFinite(scaled))
+                    @intFromFloat(@round(std.math.clamp(scaled, -127.0, 127.0)))
+                else
+                    0;
             }
         }
 

@@ -339,8 +339,8 @@ kernel void muse_qk_norm_rope_kv_write(
             va = max(va, simd_shuffle_xor(va, 1u));
             const float ks = (ka > 0.0f) ? (ka / 127.0f) : 1.0f;
             const float vs = (va > 0.0f) ? (va / 127.0f) : 1.0f;
-            const float inv_ks = (ka > 0.0f) ? (127.0f / ka) : 0.0f;
-            const float inv_vs = (va > 0.0f) ? (127.0f / va) : 0.0f;
+            const float inv_ks = refract_safe_inv_scale_i8(ka);
+            const float inv_vs = refract_safe_inv_scale_i8(va);
             if ((tid & 15u) == 0u) {
                 const uint g = tid >> 4;
                 k_scales[tok_cache * 2ul + ulong(g)] = half(ks);
@@ -2296,7 +2296,7 @@ kernel void muse_silu_mul_fwht_i8_pc(
         const float row_amax = simd_max(a);
         if (lane == 0u) {
             out_scales[row] = row_amax / 127.0f;
-            smem[0] = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+            smem[0] = refract_safe_inv_scale_i8(row_amax);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

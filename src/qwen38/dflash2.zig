@@ -1684,11 +1684,10 @@ pub const CodebookTable = union(WeightPrecision) {
                             if (av > amax) amax = av;
                         }
                         const scale: f32 = amax / 127.0;
-                        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                        const inv: f32 = core.quant.safeInvScaleI8(amax);
                         scales[r0 + ri] = scale;
                         for (row_src, 0..) |v, ci| {
-                            const scaled = std.math.clamp(v * inv, -127.0, 127.0);
-                            row_dst[ci] = @intFromFloat(@round(scaled));
+                            row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
                         }
                     }
                     r0 += take;
@@ -1741,11 +1740,10 @@ pub const CodebookTable = union(WeightPrecision) {
                             if (av > amax) amax = av;
                         }
                         const scale: f32 = amax / 127.0;
-                        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                        const inv: f32 = core.quant.safeInvScaleI8(amax);
                         scales[r0 + ri] = scale;
                         for (row_src, 0..) |v, ci| {
-                            const scaled = std.math.clamp(v * inv, -127.0, 127.0);
-                            row_dst[ci] = @intFromFloat(@round(scaled));
+                            row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
                         }
                     }
                     r0 += take;
@@ -2461,11 +2459,10 @@ pub fn quantizeRowsToI8(src: []const f32, rows: usize, cols: usize, q_dst: []i8,
             if (av > amax) amax = av;
         }
         const scale: f32 = amax / 127.0;
-        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+        const inv: f32 = core.quant.safeInvScaleI8(amax);
         scales_dst[ri] = scale;
         for (row_src, 0..) |v, ci| {
-            const scaled = std.math.clamp(v * inv, -127.0, 127.0);
-            row_dst[ci] = @intFromFloat(@round(scaled));
+            row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
         }
     }
 }
@@ -2642,11 +2639,10 @@ fn streamLinear2d(
                 if (av > amax) amax = av;
             }
             const scale: f32 = amax / 127.0;
-            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            const inv: f32 = core.quant.safeInvScaleI8(amax);
             scales[r0 + ri] = scale;
             for (row_src, 0..) |v, ci| {
-                const scaled = std.math.clamp(v * inv, -127.0, 127.0);
-                row_dst[ci] = @intFromFloat(@round(scaled));
+                row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
             }
         }
         r0 += take;
@@ -2737,11 +2733,10 @@ fn streamQ38pLinear2d(
                 if (av > amax) amax = av;
             }
             const scale: f32 = amax / 127.0;
-            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            const inv: f32 = core.quant.safeInvScaleI8(amax);
             scales[r0 + ri] = scale;
             for (row_src, 0..) |v, ci| {
-                const scaled = std.math.clamp(v * inv, -127.0, 127.0);
-                row_dst[ci] = @intFromFloat(@round(scaled));
+                row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
             }
         }
         r0 += take;

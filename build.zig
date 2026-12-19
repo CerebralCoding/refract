@@ -526,6 +526,7 @@ pub fn build(b: *std.Build) void {
 
     // `zig build test`
     const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this substring");
+    const test_filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests/all.zig"),
         .target = target,
@@ -536,12 +537,19 @@ pub fn build(b: *std.Build) void {
     });
     const tests = b.addTest(.{
         .root_module = test_mod,
-        .filters = if (test_filter) |f| &.{f} else &.{},
+        .filters = test_filters,
     });
     const run_tests = b.addRunArtifact(tests);
 
+    const refract_unit_tests = b.addTest(.{
+        .root_module = refract_mod,
+        .filters = test_filters,
+    });
+    const run_refract_unit_tests = b.addRunArtifact(refract_unit_tests);
+
     const test_step = b.step("test", "Run core Tensor ABI and Apple Silicon Metal parity tests");
     test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_refract_unit_tests.step);
 
     // `zig build bench`
     const bench_mod = b.createModule(.{

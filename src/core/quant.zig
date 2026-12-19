@@ -124,7 +124,7 @@ fn quantizeScalarI8(val: f32, inv_scale: f32) i8 {
     return roundToNearestEvenI8(val * inv_scale);
 }
 
-fn safeInvScaleI8(amax: f32) f32 {
+pub fn safeInvScaleI8(amax: f32) f32 {
     if (amax > 0.0 and std.math.isFinite(amax)) {
         return 127.0 / @max(amax, HINT8_SCALE_FLOOR);
     }
@@ -426,7 +426,7 @@ pub fn rotateHint8BlockForward(
     fwht256InPlace(dst);
 }
 
-fn roundToNearestEvenI8(x: f32) i8 {
+pub fn roundToNearestEvenI8(x: f32) i8 {
     if (!std.math.isFinite(x)) return 0;
     const clamped = std.math.clamp(x, -127.0, 127.0);
     // Exact IEEE-754 / MSL `rint` round-to-nearest-even semantics.

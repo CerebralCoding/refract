@@ -6347,9 +6347,8 @@ static inline void matmul_i8_hint8_inline_impl(
                     #pragma clang loop unroll(full)
                     for (uint i = 0u; i < 8u; ++i) local_max = max(local_max, fabs(v[i]));
                     const float block_max = simd_max(local_max);
-                    const float safe_max = max(block_max, 1e-20f);
                     const float scale = (block_max > 0.0f) ? precise::divide(block_max, 127.0f) : 0.0f;
-                    const float inv_scale = (block_max > 0.0f) ? precise::divide(127.0f, safe_max) : 0.0f;
+                    const float inv_scale = refract_safe_inv_scale_i8(block_max);
                     if (simd_lane == 0u) xs_tg[r] = scale;
                     const uint dst_off = r * 256u + simd_lane * 8u;
                     #pragma clang loop unroll(full)
@@ -6433,9 +6432,8 @@ static inline void matmul_i8_hint8_inline_impl(
                     #pragma clang loop unroll(full)
                     for (uint i = 0u; i < 8u; ++i) local_max = max(local_max, fabs(v[i]));
                     const float block_max = simd_max(local_max);
-                    const float safe_max = max(block_max, 1e-20f);
                     const float scale = (block_max > 0.0f) ? precise::divide(block_max, 127.0f) : 0.0f;
-                    const float inv_scale = (block_max > 0.0f) ? precise::divide(127.0f, safe_max) : 0.0f;
+                    const float inv_scale = refract_safe_inv_scale_i8(block_max);
                     if (simd_lane == 0u) xs_tg[r] = scale;
                     const uint dst_off = r * 256u + simd_lane * 8u;
                     #pragma clang loop unroll(full)
