@@ -809,7 +809,7 @@ pub const MuseServeEngine = struct {
             if (ds.stashed_tap_count > 0) {
                 ds.flushStashedTargetContextGpu() catch {};
             }
-            if (ds.ctx_len == prompt_prefix.len) {
+            if (ds.ctx_len > 0) {
                 if (ds.savePrefixCheckpointAt(victim) catch false) {
                     df_ckpt = victim;
                 }
@@ -1082,7 +1082,7 @@ pub const MuseServeEngine = struct {
         var emitted: usize = 0;
         var stop_reason: generation.StopReason = .max_tokens;
         if (req.max_new_tokens == 0) {
-            if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32 and (cached_tokens == 0 or req.prompt.len >= cached_tokens + 32)) {
+            if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32) {
                 _ = self.savePrefixSlot(req.prompt, first_logits, tail_saved_slot, restored_slot);
             }
             return .{ .completed = .{
@@ -1097,7 +1097,7 @@ pub const MuseServeEngine = struct {
         const first = try self.sampleFromLogits(first_logits, &sampler, &pen_state, req);
         var cur_tok = first.tok;
         if (self.isStop(req, cur_tok)) {
-            if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32 and (cached_tokens == 0 or req.prompt.len >= cached_tokens + 32)) {
+            if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32) {
                 _ = self.savePrefixSlot(req.prompt, first_logits, tail_saved_slot, restored_slot);
             }
             return .{ .completed = .{
@@ -1115,7 +1115,7 @@ pub const MuseServeEngine = struct {
 
         // Save full prefill-end snapshot while `session.pos == req.prompt.len` and `first_logits` is intact
         var prefill_end_slot: ?usize = exact_hit_slot;
-        if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32 and (cached_tokens == 0 or req.prompt.len >= cached_tokens + 32)) {
+        if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32) {
             prefill_end_slot = self.savePrefixSlot(req.prompt, first_logits, tail_saved_slot, restored_slot);
         }
 

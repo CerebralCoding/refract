@@ -2199,9 +2199,42 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
         }, &.{});
         try testing.expect(o_mt.cached_prompt_tokens >= p1.len);
 
-        // 4. Seeded stochastic determinism across partial-prefix-hit -> warm-exact-hit transition
-        // (regression test for chat/completions seed determinism with Suffix/DFlash-2 enabled)
-        var p_seed: [80]u32 = undefined;
+        // 4. Short-tail partial-prefix-hit -> warm-exact-hit determinism (both greedy & seeded stochastic):
+        // shares 40/46 tokens with p1 (`len < cached + 32`), verifying prefill_end_slot is ALWAYS saved
+        // so repeat gets an exact 46/46 hit and bit-identical trajectory (regression for chat-seed).
+        var p_short_g: [46]u32 = undefined;
+        @memcpy(p_short_g[0..40], p1[0..40]);
+        for (40..p_short_g.len) |i| p_short_g[i] = @intCast(70 + (i % 5));
+        var sg1 = Sink{ .alloc = allocator };
+        defer sg1.toks.deinit(allocator);
+        var sg2 = Sink{ .alloc = allocator };
+        defer sg2.toks.deinit(allocator);
+        const o_sg1 = try engine.runRequest(.{
+            .prompt = &p_short_g,
+            .max_new_tokens = 24,
+            .sampling = .{ .mode = .greedy, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sg1), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        const o_sg2 = try engine.runRequest(.{
+            .prompt = &p_short_g,
+            .max_new_tokens = 24,
+            .sampling = .{ .mode = .greedy, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sg2), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expect(o_sg1.cached_prompt_tokens < p_short_g.len);
+        try testing.expectEqual(p_short_g.len, o_sg2.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, sg1.toks.items, sg2.toks.items);
+
+        // 4b. Seeded stochastic determinism across short-tail partial-hit -> warm-exact-hit (`len < cached + 32`)
+        var p_seed: [48]u32 = undefined;
         @memcpy(p_seed[0..40], p1[0..40]);
         for (40..p_seed.len) |i| p_seed[i] = @intCast(50 + (i % 4));
         var st1 = Sink{ .alloc = allocator };
