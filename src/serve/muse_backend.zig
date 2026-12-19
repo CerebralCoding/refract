@@ -1687,7 +1687,7 @@ pub const MuseContinuousBatch = struct {
             if (df_opt) |df| try df.resetBatchSlot(si);
         }
 
-        const seed_val: u64 = req.sampling.seed ^ (@as(u64, @intCast(si + 1)) * 0xBF58476D1CE4E5B9);
+        const seed_val: u64 = req.sampling.seed ^ (@as(u64, @intCast(si + 1)) *% 0xBF58476D1CE4E5B9);
         self.slots[si] = .{
             .phase = .prefilling,
             .user_ctx = user_ctx,
