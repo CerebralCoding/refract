@@ -8610,6 +8610,10 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
         device const packed_char4* v4 = reinterpret_cast<device const packed_char4*>(v_fine + kv_base);
         const float4 ka = float4(char4(k4[simd_lane]));
         const float4 kb = float4(char4(k4[32u + simd_lane]));
+        const float4 va = float4(char4(v4[simd_lane]));
+        const float4 vb = float4(char4(v4[32u + simd_lane]));
+        const float4 va_s = va * vs;
+        const float4 vb_s = vb * vs;
         #pragma clang loop unroll(full)
         for (uint gh = 0u; gh < MAX_GQA; ++gh) {
             if (gh < gqa) {
@@ -8617,13 +8621,6 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
                 const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
                 sg_max[gh] = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks;
                 sg_sum[gh] = 1.0f;
-            }
-        }
-        const float4 va_s = float4(char4(v4[simd_lane])) * vs;
-        const float4 vb_s = float4(char4(v4[32u + simd_lane])) * vs;
-        #pragma clang loop unroll(full)
-        for (uint gh = 0u; gh < MAX_GQA; ++gh) {
-            if (gh < gqa) {
                 acc_a[gh] = va_s;
                 acc_b[gh] = vb_s;
             }
@@ -8638,27 +8635,17 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
         const float vs = v_scales[tok_idx];
         device const packed_char4* k4 = reinterpret_cast<device const packed_char4*>(k_fine + kv_base);
         device const packed_char4* v4 = reinterpret_cast<device const packed_char4*>(v_fine + kv_base);
-
-        // Phase 1: K dot products across all GQA heads (keeps va/vb out of registers during simd_sum).
         const float4 ka = float4(char4(k4[simd_lane]));
         const float4 kb = float4(char4(k4[32u + simd_lane]));
-        float scores[MAX_GQA];
+        const float4 va = float4(char4(v4[simd_lane]));
+        const float4 vb = float4(char4(v4[32u + simd_lane]));
+
         #pragma clang loop unroll(full)
         for (uint gh = 0u; gh < MAX_GQA; ++gh) {
             if (gh < gqa) {
                 const float4 qa = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][simd_lane * 4u]);
                 const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
-                scores[gh] = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks;
-            }
-        }
-
-        // Phase 2: V load + branchless single-exp2 online softmax update.
-        const float4 va = float4(char4(v4[simd_lane]));
-        const float4 vb = float4(char4(v4[32u + simd_lane]));
-        #pragma clang loop unroll(full)
-        for (uint gh = 0u; gh < MAX_GQA; ++gh) {
-            if (gh < gqa) {
-                const float score = scores[gh];
+                const float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks;
                 const float diff = score - sg_max[gh];
                 const float e = exp2(-fabs(diff));
                 const bool gt = (diff > 0.0f);
