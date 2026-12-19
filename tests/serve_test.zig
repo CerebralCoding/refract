@@ -2234,7 +2234,9 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
         try testing.expectEqualSlices(u32, sg1.toks.items, sg2.toks.items);
 
         // 4b. Seeded stochastic determinism across short-tail partial-hit -> warm-exact-hit (`len < cached + 32`)
-        var p_seed: [48]u32 = undefined;
+        // Uses 10 uncached tokens (> small_m_limit=8 for d=256) so partial-hit solo (W8A8) and fresh batch (W8A8)
+        // share the exact same W8A8 numeric path and remain bit-identical across solo, exact-hit, and batch slots.
+        var p_seed: [50]u32 = undefined;
         @memcpy(p_seed[0..40], p1[0..40]);
         for (40..p_seed.len) |i| p_seed[i] = @intCast(50 + (i % 4));
         var st1 = Sink{ .alloc = allocator };
@@ -2262,7 +2264,7 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
             .emitter = .{ .ctx = @ptrCast(&st2), .push_fn = Sink.push },
             .io = io,
         }, &.{});
-        try testing.expect(o_st1.cached_prompt_tokens < p_seed.len);
+        try testing.expectEqual(@as(usize, 40), o_st1.cached_prompt_tokens);
         try testing.expectEqual(p_seed.len, o_st2.cached_prompt_tokens);
         try testing.expectEqual(@as(usize, 8), st1.toks.items.len);
         try testing.expectEqualSlices(u32, st1.toks.items, st2.toks.items);
@@ -2302,7 +2304,7 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
         try testing.expect(engine.prefix_evictions >= 1);
         try testing.expect(engine.prefixCacheGpuBytes() <= engine.max_prefix_cache_gpu_bytes);
 
-        // 6. Continuous batching parity + cross-slot seeded determinism
+        // 6. Continuous batching parity + exact prefix cache hit in admitRequest (#18) + cross-slot seeded determinism
         if (comptime serve.muse_backend.has_muse_batch_slots) {
             var batch = try serve.muse_backend.MuseContinuousBatch.init(engine);
             defer batch.deinit();
@@ -2312,6 +2314,8 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
             defer b1.toks.deinit(allocator);
             var tag0: u8 = 0;
             var tag1: u8 = 1;
+            // `p_evict` is currently cached in `prefix_slots` -> MUST hit exact prefix cache (0 prefill tokens!)
+            try testing.expect(engine.hasExactPrefixCacheHit(&p_evict));
             _ = try batch.admitRequest(.{
                 .prompt = &p1,
                 .max_new_tokens = 8,
@@ -2333,16 +2337,77 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
                 .io = io,
             }, @ptrCast(&tag1));
             var fin_buf: [serve.muse_backend.MAX_BATCH_SLOTS]serve.q38p_backend.BatchStepFinished = undefined;
+            var exact_batch_cached: usize = 0;
             while (batch.active_count > 0) {
                 if (batch.nextPrefillingSlot() != null) {
-                    _ = try batch.stepPrefillBatch(128, &fin_buf);
+                    const n_fin = try batch.stepPrefillBatch(128, &fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) {
+                            exact_batch_cached = fin.outcome.cached_prompt_tokens;
+                        }
+                    }
                 }
                 if (batch.hasDecodingSlots()) {
-                    _ = try batch.stepDecode(&fin_buf);
+                    const n_fin = try batch.stepDecode(&fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) {
+                            exact_batch_cached = fin.outcome.cached_prompt_tokens;
+                        }
+                    }
                 }
             }
             try testing.expectEqualSlices(u32, s1.toks.items, b0.toks.items);
             try testing.expectEqual(@as(usize, 4), b1.toks.items.len);
+            try testing.expectEqual(p_evict.len, exact_batch_cached);
+            try testing.expectEqualSlices(u32, s_ev.toks.items, b1.toks.items[0..2]);
+
+            // Pure exact-hit burst (both slots exact cache hits -> 0 GPU prefill pass!)
+            var be0 = Sink{ .alloc = allocator };
+            defer be0.toks.deinit(allocator);
+            var be1 = Sink{ .alloc = allocator };
+            defer be1.toks.deinit(allocator);
+            _ = try batch.admitRequest(.{
+                .prompt = &p_evict,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&be0), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag0));
+            _ = try batch.admitRequest(.{
+                .prompt = &p_evict,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&be1), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag1));
+            var be0_cached: usize = 0;
+            var be1_cached: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    const n_fin = try batch.stepPrefillBatch(128, &fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag0))) be0_cached = fin.outcome.cached_prompt_tokens;
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) be1_cached = fin.outcome.cached_prompt_tokens;
+                    }
+                }
+                if (batch.hasDecodingSlots()) {
+                    const n_fin = try batch.stepDecode(&fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag0))) be0_cached = fin.outcome.cached_prompt_tokens;
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) be1_cached = fin.outcome.cached_prompt_tokens;
+                    }
+                }
+            }
+            try testing.expectEqual(p_evict.len, be0_cached);
+            try testing.expectEqual(p_evict.len, be1_cached);
+            try testing.expectEqualSlices(u32, b1.toks.items, be0.toks.items);
+            try testing.expectEqualSlices(u32, b1.toks.items, be1.toks.items);
 
             // Cross-slot seeded stochastic determinism (slot 0 vs slot 1 vs solo st1)
             var bs0 = Sink{ .alloc = allocator };

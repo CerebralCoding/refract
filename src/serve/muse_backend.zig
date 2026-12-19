@@ -23,6 +23,9 @@ pub const DEFAULT_MUSE_PREFILL_CHUNK: usize = 2048;
 pub const MAX_MUSE_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = 4;
 pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 1024;
+pub const MAX_SUFFIX_VERIFY_TOKENS: usize = 32;
+pub const SUFFIX_MAX_PROMPT_SEED: usize = 32_768;
+pub const SUFFIX_CROSS_TURN_BUDGET: usize = 32_768;
 
 pub const has_muse_kv_precision = @hasDecl(muse, "MuseKvPrecision");
 pub const has_muse_batch_slots = @hasDecl(muse.MuseMetalSession, "MAX_BATCH_SLOTS") and
@@ -31,6 +34,8 @@ pub const has_muse_batch_slots = @hasDecl(muse.MuseMetalSession, "MAX_BATCH_SLOT
 pub const has_muse_prefill_batch_slots = has_muse_batch_slots and
     @hasDecl(muse.MuseMetalSession, "prefillBatchSlots");
 pub const has_muse_snap_slack = @hasDecl(muse.MusePrefixSnapshot, "maxRollbackSlack");
+pub const has_df_fused_batch_ingest_draft = @hasDecl(qwen38.dflash2.DFlash2MetalSession, "ingestAndDraftBatchStep");
+pub const has_df_advance_batch_slot = @hasDecl(qwen38.dflash2.DFlash2MetalSession, "advanceBatchSlotContextLen");
 
 pub const MAX_BATCH_SLOTS: usize = if (has_muse_batch_slots) muse.MuseMetalSession.MAX_BATCH_SLOTS else 1;
 pub const MAX_BATCH_VERIFY_ROWS: usize = if (@hasDecl(muse.MuseMetalSession, "MAX_BATCH_VERIFY_ROWS"))
@@ -77,15 +82,16 @@ pub const MuseServeConfig = struct {
     }
 };
 
-/// Measured Apple M5 Max pure-8-bit HINT8-PC Muse Glimmer 1.5 (26.5 GB dense decode weights)
+/// Calibrated Apple M5 Max pure-8-bit HINT8-PC Muse Glimmer 1.5 (26.5 GB dense decode weights)
 /// verify step latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..15`).
-/// Because dense 30B streams all weights regardless of `M`, incremental slope is ~0.40 ms/token.
+/// Measured hardware curve: `M = 1` runs pre-rotated HINT8 GEMV (~47.0 ms turbo), `M = 2..16`
+/// shares ONE `BM = 16` W8A8 NAX tile (+2.8 ms GEMV->NAX step jump, then flat ~+0.03 ms/row).
 pub const MUSE_VERIFY_STEP_TIME_MS = [16]f64{
-    48.0, 48.4, 48.8, 49.2, 49.6, 50.0, 50.4, 50.8,
-    51.2, 51.6, 52.0, 52.4, 52.8, 53.2, 53.6, 54.0,
+    47.0, 49.8, 49.85, 49.9, 49.95, 50.0, 50.03, 50.06,
+    50.09, 50.12, 50.15, 50.18, 50.21, 50.24, 50.27, 50.30,
 };
 pub const MUSE_DRAFT_STEP_OVERHEAD_SMALL_MS: f64 = 4.6;
-pub const MUSE_DRAFT_STEP_OVERHEAD_LARGE_MS: f64 = 6.2;
+pub const MUSE_DRAFT_STEP_OVERHEAD_LARGE_MS: f64 = 5.2;
 pub const MUSE_VERIFY_CTX_COST_MS_PER_1K: f64 = 0.06;
 
 /// Ex-ante confidence- and latency-aware optimal verify width `K* in 0..min(slot_probs.len, 15)`
@@ -175,9 +181,9 @@ pub const MuseDFlash2VerifyKController = struct {
         const k_star = @min(avail, selectOptimalMuseVerifyKForContext(slot_probs[0..avail], ctx_len, eff_dl));
         if (k_star > 0) {
             self.early_exit_streak = 0;
-            const p0: f32 = if (std.math.isFinite(slot_probs[0])) slot_probs[0] else 0.0;
-            if (p0 >= 0.20) return avail;
-            return @min(avail, @max(k_star, @as(usize, 8)));
+            // M=2..16 shares one flat BM=16 NAX tile (+0.02-0.03 ms/row), so never truncate
+            // a positive-EV draft from avail down to 8 — capture full chains for free!
+            return avail;
         }
         if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
             self.early_exit_streak = 0;
@@ -354,6 +360,7 @@ pub const MuseBatchHandoverState = struct {
     spec_rng: generation.SplitMix64,
     penalty_state: generation.TokenPenaltyState,
     df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController,
+    df_k_ctrl: MuseDFlash2VerifyKController = .{},
     cached_tokens: usize,
     emitted: usize,
     next_tok: u32,
@@ -391,10 +398,12 @@ pub const MuseServeEngine = struct {
     // Suffix drafter for cascade speculative decoding
     suffix_drafter: suffix_draft.AdaptiveSuffixDrafter,
 
-    // Live session token history for zero-blit multi-turn / exact-prefix reuse
+    // Live session token history for zero-blit multi-turn / exact-prefix / sibling rollback reuse
     committed_tokens: std.ArrayList(u32) = .empty,
     committed_valid: bool = false,
     committed_df_synced: bool = false,
+    /// Lowest absolute token position whose SWA KV entry is guaranteed intact in the live session ring.
+    live_swa_valid_from: usize = 0,
 
     // LRU prefix cache (GPU-memory-bounded for 1M-context safety)
     prefix_slots: [MAX_PREFIX_SLOTS]PrefixSlot = @splat(.{}),
@@ -460,10 +469,15 @@ pub const MuseServeEngine = struct {
         else
             null;
 
-        const max_verify: usize = if (df_weights_ptr) |dfw|
+        const use_suffix_cfg = (cfg.draft_mode == .suffix or cfg.draft_mode == .cascade);
+        const base_max_verify: usize = if (df_weights_ptr) |dfw|
             @max(dflash2BlockSizeOverride(dfw.config) orelse dfw.config.block_size, muse.session.MAX_VERIFY_TOKENS)
         else
             muse.session.MAX_VERIFY_TOKENS;
+        const max_verify: usize = if (use_suffix_cfg)
+            @max(base_max_verify, MAX_SUFFIX_VERIFY_TOKENS)
+        else
+            base_max_verify;
 
         const logit_scratch = try allocator.alloc(f32, weights.config.vocab_size);
         errdefer allocator.free(logit_scratch);
@@ -472,7 +486,7 @@ pub const MuseServeEngine = struct {
         const batch_tok_flat = try allocator.alloc(u32, max_batch_toks);
         errdefer allocator.free(batch_tok_flat);
 
-        var suffix = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = 15 });
+        var suffix = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = MAX_SUFFIX_VERIFY_TOKENS - 1 });
         errdefer suffix.deinit();
 
         const budget = cfg.max_prefix_cache_gpu_bytes orelse computeDefaultPrefixCacheBudget(device);
@@ -850,6 +864,39 @@ pub const MuseServeEngine = struct {
         return .{ .tok = tok, .logprob = lp };
     }
 
+    fn noteLivePosAdvance(self: *MuseServeEngine, new_pos: usize) void {
+        const min_valid = new_pos -| self.session.swa_cap;
+        if (min_valid > self.live_swa_valid_from) {
+            self.live_swa_valid_from = min_valid;
+        }
+    }
+
+    fn canLiveRollbackTo(self: *const MuseServeEngine, target_pos: usize) bool {
+        if (target_pos > self.session.pos) return false;
+        const win_start = target_pos -| self.weights.config.sliding_window;
+        return win_start >= self.live_swa_valid_from;
+    }
+
+    fn seedSuffixDrafter(
+        self: *MuseServeEngine,
+        prompt: []const u32,
+        extra_toks: []const u32,
+    ) !void {
+        const seed_start = prompt.len -| SUFFIX_MAX_PROMPT_SEED;
+        const prompt_tail = prompt[seed_start..];
+        if (prompt_tail.len <= 4096 and
+            self.suffix_drafter.totalIndexedTokens() + prompt_tail.len + extra_toks.len <= SUFFIX_CROSS_TURN_BUDGET)
+        {
+            try self.suffix_drafter.startNewTurn();
+        } else {
+            self.suffix_drafter.resetAll();
+        }
+        try self.suffix_drafter.appendTokens(prompt_tail);
+        if (extra_toks.len > 0) {
+            try self.suffix_drafter.appendTokens(extra_toks);
+        }
+    }
+
     fn prefillBalancedWithDFlash2(
         self: *MuseServeEngine,
         tokens: []const u32,
@@ -857,19 +904,27 @@ pub const MuseServeEngine = struct {
     ) ![]const f32 {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (tokens.len <= self.session.max_batch) {
-            return self.session.prefillWithDFlash2(tokens, df_opt);
+            const lg = try self.session.prefillWithDFlash2(tokens, df_opt);
+            self.noteLivePosAdvance(self.session.pos);
+            return lg;
         }
+        const saved_taps = self.session.num_tap_layers;
+        defer self.session.num_tap_layers = saved_taps;
+        const keep_from: usize = if (df_opt) |df| (tokens.len -| df.ring_cap) else tokens.len;
+
         var off: usize = 0;
         var last_logits: []const f32 = &.{};
         while (off < tokens.len) {
             const take = q4_backend.nextBalancedChunkLen(tokens.len - off, self.session.max_batch);
             const chunk_end = off + take;
             const is_last = (chunk_end == tokens.len);
+            const want_taps = (df_opt != null and chunk_end > keep_from);
+            self.session.num_tap_layers = if (want_taps) saved_taps else 0;
             if (try self.session.prefillChunk(tokens[off..chunk_end], is_last)) |lg| {
                 last_logits = lg;
             }
+            self.noteLivePosAdvance(self.session.pos);
             if (df_opt) |df| {
-                const keep_from = tokens.len -| df.ring_cap;
                 if (chunk_end > keep_from) {
                     const skip_in_chunk = keep_from -| off;
                     if (skip_in_chunk > 0) df.advanceContextLen(skip_in_chunk);
@@ -928,35 +983,123 @@ pub const MuseServeEngine = struct {
         // `ds.prefix_checkpoints`!); use `ds.resetLiveContext()` whenever we reset live state!
         var cached_tokens: usize = 0;
         var exact_hit_slot: ?usize = null;
+        var need_restore_exact_slot: ?usize = null;
         var restored_slot: ?usize = null;
         const df_ptr: ?*qwen38.dflash2.DFlash2MetalSession = if (self.df_session != null) &self.df_session.? else null;
         var df_synced = false;
 
         if (muse_images.len == 0) {
-            // 1. Check live resident session first (zero-blit multi-turn extension!)
+            // 1. Check live resident session first (zero-blit exact repeat, multi-turn extension, or lossless SWA rollback!)
             const live_ok = self.committed_valid and self.committed_tokens.items.len > 0 and self.session.pos == self.committed_tokens.items.len;
             const live_common = if (live_ok) commonPrefixLen(self.committed_tokens.items, req.prompt) else 0;
-            const live_usable: usize = if (live_common >= 32 and live_common < req.prompt.len and live_common == self.committed_tokens.items.len)
-                live_common
+            const slot_hit = self.findBestPrefixSlot(req.prompt);
+
+            // Zero-blit exact warm hit: live KV already covers `req.prompt` losslessly AND `slot_hit` holds `first_logits`!
+            const live_exact_hit = live_ok and
+                live_common == req.prompt.len and
+                slot_hit != null and
+                slot_hit.?.exact and
+                self.canLiveRollbackTo(req.prompt.len);
+
+            const live_partial_target: usize = if (live_ok and live_common >= 32)
+                @min(live_common, req.prompt.len - 1)
+            else
+                0;
+            const live_usable: usize = if (live_partial_target >= 32 and self.canLiveRollbackTo(live_partial_target))
+                live_partial_target
             else
                 0;
 
-            const slot_hit = self.findBestPrefixSlot(req.prompt);
-            const use_live = (live_usable > 0) and (slot_hit == null or (!slot_hit.?.exact and live_usable >= slot_hit.?.matched));
+            const use_live_partial = !live_exact_hit and
+                (live_usable > 0) and
+                (slot_hit == null or (!slot_hit.?.exact and live_usable >= slot_hit.?.matched));
 
-            if (use_live) {
+            if (live_exact_hit) {
+                const hit = slot_hit.?;
+                const slot = &self.prefix_slots[hit.idx];
                 self.prefix_hits += 1;
+                self.prefix_clock += 1;
+                slot.last_used = self.prefix_clock;
+                const exact_no_rollback = (self.committed_tokens.items.len == req.prompt.len);
+                if (!exact_no_rollback) {
+                    self.session.rollbackTo(req.prompt.len);
+                    self.committed_tokens.shrinkRetainingCapacity(req.prompt.len);
+                }
+                if (df_ptr) |ds| {
+                    if (exact_no_rollback) {
+                        if (ds.stashed_tap_count > 0) {
+                            ds.flushStashedTargetContextGpu() catch {
+                                ds.resetLiveContext();
+                                self.committed_df_synced = false;
+                            };
+                        }
+                        if (self.committed_df_synced and ds.ctx_len == req.prompt.len) {
+                            df_synced = true;
+                        } else if (slot.df_ckpt_slot) |ck| {
+                            if (ds.restorePrefixCheckpointAt(ck)) |_| {
+                                df_synced = true;
+                            } else |_| {
+                                ds.resetLiveContext();
+                                df_synced = false;
+                            }
+                        } else {
+                            ds.resetLiveContext();
+                            df_synced = false;
+                        }
+                    } else if (slot.df_ckpt_slot) |ck| {
+                        if (ds.restorePrefixCheckpointAt(ck)) |_| {
+                            df_synced = true;
+                        } else |_| {
+                            ds.resetLiveContext();
+                            df_synced = false;
+                        }
+                    } else {
+                        ds.resetLiveContext();
+                        df_synced = false;
+                    }
+                }
+                cached_tokens = req.prompt.len;
+                restored_slot = hit.idx;
+                exact_hit_slot = hit.idx;
+                self.cached_prompt_tokens += cached_tokens;
+            } else if (use_live_partial) {
+                self.prefix_hits += 1;
+                const no_rollback = (self.committed_tokens.items.len == live_usable);
+                if (!no_rollback) {
+                    self.session.rollbackTo(live_usable);
+                    self.committed_tokens.shrinkRetainingCapacity(live_usable);
+                }
                 cached_tokens = live_usable;
                 self.cached_prompt_tokens += cached_tokens;
                 if (df_ptr) |ds| {
-                    if (ds.stashed_tap_count > 0) {
-                        ds.flushStashedTargetContextGpu() catch {
+                    if (no_rollback) {
+                        if (ds.stashed_tap_count > 0) {
+                            ds.flushStashedTargetContextGpu() catch {
+                                ds.resetLiveContext();
+                                self.committed_df_synced = false;
+                            };
+                        }
+                        if (self.committed_df_synced and ds.ctx_len == cached_tokens) {
+                            df_synced = true;
+                        } else {
                             ds.resetLiveContext();
-                            self.committed_df_synced = false;
-                        };
-                    }
-                    if (self.committed_df_synced and ds.ctx_len == cached_tokens) {
-                        df_synced = true;
+                            df_synced = false;
+                        }
+                    } else if (slot_hit != null and
+                        slot_hit.?.matched == live_usable and
+                        self.prefix_slots[slot_hit.?.idx].tokens.len == live_usable and
+                        self.prefix_slots[slot_hit.?.idx].df_ckpt_slot != null)
+                    {
+                        const slot = &self.prefix_slots[slot_hit.?.idx];
+                        self.prefix_clock += 1;
+                        slot.last_used = self.prefix_clock;
+                        restored_slot = slot_hit.?.idx;
+                        if (ds.restorePrefixCheckpointAt(slot.df_ckpt_slot.?)) |_| {
+                            df_synced = true;
+                        } else |_| {
+                            ds.resetLiveContext();
+                            df_synced = false;
+                        }
                     } else {
                         ds.resetLiveContext();
                         df_synced = false;
@@ -967,37 +1110,47 @@ pub const MuseServeEngine = struct {
                 self.prefix_clock += 1;
                 const slot = &self.prefix_slots[hit.idx];
                 slot.last_used = self.prefix_clock;
-                self.session.reset();
-                try self.session.restorePrefixSnapshot(&slot.snap.?);
-                const full_snap_match = (hit.matched == slot.tokens.len);
-                if (!full_snap_match) {
-                    self.session.rollbackTo(hit.matched);
-                }
-                self.committed_tokens.clearRetainingCapacity();
-                try self.committed_tokens.appendSlice(self.allocator, req.prompt[0..hit.matched]);
-                self.committed_valid = true;
+                if (hit.exact) {
+                    // Defer GPU KV + DFlash-2 restore until AFTER token 0 is sampled & pushed from `first_logits`!
+                    need_restore_exact_slot = hit.idx;
+                    cached_tokens = hit.matched;
+                    restored_slot = hit.idx;
+                    exact_hit_slot = hit.idx;
+                    self.cached_prompt_tokens += cached_tokens;
+                } else {
+                    self.session.reset();
+                    try self.session.restorePrefixSnapshot(&slot.snap.?);
+                    self.live_swa_valid_from = slot.snap.?.pos -| mc.sliding_window;
+                    const full_snap_match = (hit.matched == slot.tokens.len);
+                    if (!full_snap_match) {
+                        self.session.rollbackTo(hit.matched);
+                    }
+                    self.committed_tokens.clearRetainingCapacity();
+                    try self.committed_tokens.appendSlice(self.allocator, req.prompt[0..hit.matched]);
+                    self.committed_valid = true;
 
-                if (df_ptr) |ds| {
-                    if (full_snap_match and slot.df_ckpt_slot != null) {
-                        if (ds.restorePrefixCheckpointAt(slot.df_ckpt_slot.?)) |_| {
-                            df_synced = true;
-                        } else |_| {
+                    if (df_ptr) |ds| {
+                        if (full_snap_match and slot.df_ckpt_slot != null) {
+                            if (ds.restorePrefixCheckpointAt(slot.df_ckpt_slot.?)) |_| {
+                                df_synced = true;
+                            } else |_| {
+                                ds.resetLiveContext();
+                                df_synced = false;
+                            }
+                        } else {
+                            // Partial rollback: reset live DFlash-2 ring only (preserving other slots' checkpoints!)
                             ds.resetLiveContext();
                             df_synced = false;
                         }
-                    } else {
-                        // Partial rollback: reset live DFlash-2 ring only (preserving other slots' checkpoints!)
-                        ds.resetLiveContext();
-                        df_synced = false;
                     }
+                    cached_tokens = hit.matched;
+                    restored_slot = hit.idx;
+                    self.cached_prompt_tokens += cached_tokens;
                 }
-                cached_tokens = hit.matched;
-                restored_slot = hit.idx;
-                if (hit.exact) exact_hit_slot = hit.idx;
-                self.cached_prompt_tokens += cached_tokens;
             } else {
                 self.prefix_misses += 1;
                 self.session.reset();
+                self.live_swa_valid_from = 0;
                 self.committed_tokens.clearRetainingCapacity();
                 self.committed_valid = true;
                 if (df_ptr) |ds| ds.resetLiveContext();
@@ -1006,6 +1159,7 @@ pub const MuseServeEngine = struct {
         } else {
             self.prefix_misses += 1;
             self.session.reset();
+            self.live_swa_valid_from = 0;
             self.committed_tokens.clearRetainingCapacity();
             self.committed_valid = false;
             if (df_ptr) |ds| ds.resetLiveContext();
@@ -1028,6 +1182,7 @@ pub const MuseServeEngine = struct {
             ) orelse break :blk null;
             const abs_split = cached_tokens + rel;
             if (abs_split <= cached_tokens or abs_split >= req.prompt.len) break :blk null;
+            if (self.estimateSnapshotGpuBytes(abs_split) > self.max_prefix_cache_gpu_bytes) break :blk null;
             if (self.findExactPrefixSlot(req.prompt[0..abs_split]) != null) break :blk null;
             break :blk abs_split;
         };
@@ -1035,20 +1190,26 @@ pub const MuseServeEngine = struct {
         // Prefill uncached suffix (with optional tail-split checkpoint), multimodal prompt, or reuse exact cached logits
         const first_logits: []const f32 = if (exact_hit_slot) |si|
             self.prefix_slots[si].first_logits
-        else if (muse_images.len > 0)
-            try self.session.prefillMultimodal(req.prompt, muse_images, df_ptr)
-        else blk: {
+        else if (muse_images.len > 0) blk: {
+            const lg = try self.session.prefillMultimodal(req.prompt, muse_images, df_ptr);
+            self.noteLivePosAdvance(self.session.pos);
+            break :blk lg;
+        } else blk: {
             if (tail_split_abs) |ts| {
                 // Prefill [cached_tokens .. ts) without computing logits, capture tail-split checkpoint, then [ts .. end)
                 const seg1 = req.prompt[cached_tokens..ts];
                 if (seg1.len > 0) {
+                    const saved_taps = self.session.num_tap_layers;
+                    defer self.session.num_tap_layers = saved_taps;
+                    const keep_from: usize = if (df_ptr) |ds| (seg1.len -| ds.ring_cap) else seg1.len;
                     var off: usize = 0;
                     while (off < seg1.len) {
                         const take = q4_backend.nextBalancedChunkLen(seg1.len - off, self.session.max_batch);
                         const chunk_end = off + take;
+                        self.session.num_tap_layers = if (df_ptr != null and chunk_end > keep_from) saved_taps else 0;
                         _ = try self.session.prefillChunk(seg1[off..chunk_end], false);
+                        self.noteLivePosAdvance(self.session.pos);
                         if (df_ptr) |ds| {
-                            const keep_from = seg1.len -| ds.ring_cap;
                             if (chunk_end > keep_from) {
                                 const skip_in_chunk = keep_from -| off;
                                 if (skip_in_chunk > 0) ds.advanceContextLen(skip_in_chunk);
@@ -1062,6 +1223,7 @@ pub const MuseServeEngine = struct {
                         }
                         off += take;
                     }
+                    self.session.num_tap_layers = saved_taps;
                     try self.committed_tokens.appendSlice(self.allocator, seg1);
                     tail_saved_slot = self.savePrefixSlot(req.prompt[0..ts], null, restored_slot, null);
                 }
@@ -1113,18 +1275,58 @@ pub const MuseServeEngine = struct {
         emitted += 1;
         self.total_tokens_emitted += 1;
 
-        // Save full prefill-end snapshot while `session.pos == req.prompt.len` and `first_logits` is intact
-        var prefill_end_slot: ?usize = exact_hit_slot;
-        if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32) {
-            prefill_end_slot = self.savePrefixSlot(req.prompt, first_logits, tail_saved_slot, restored_slot);
+        // Complete deferred non-live exact-hit GPU KV + DFlash-2 restore only if decoding continues past token 0
+        if (need_restore_exact_slot) |si| {
+            if (emitted < req.max_new_tokens) {
+                const slot = &self.prefix_slots[si];
+                self.session.reset();
+                try self.session.restorePrefixSnapshot(&slot.snap.?);
+                self.live_swa_valid_from = slot.snap.?.pos -| mc.sliding_window;
+                self.committed_tokens.clearRetainingCapacity();
+                try self.committed_tokens.appendSlice(self.allocator, req.prompt);
+                self.committed_valid = true;
+                if (df_ptr) |ds| {
+                    if (slot.df_ckpt_slot) |ck| {
+                        if (ds.restorePrefixCheckpointAt(ck)) |_| {
+                            df_synced = true;
+                        } else |_| {
+                            ds.resetLiveContext();
+                            df_synced = false;
+                        }
+                    } else {
+                        ds.resetLiveContext();
+                        df_synced = false;
+                    }
+                    self.committed_df_synced = (ds.ctx_len == self.session.pos);
+                }
+            }
+            need_restore_exact_slot = null;
         }
 
-        // Seed suffix drafter after token 0 is already streamed to client
+        // Defer synchronous cold prefix-cache snapshot + CPU suffix automaton build past Step 1 so
+        // hidden Muse channel headers (`to=self<|message|>`) + first visible SSE tokens stream with
+        // zero snapshot-allocation or SAM-build stall inside TTFT!
+        const first_emitted_tok = cur_tok;
+        var prefill_end_slot: ?usize = exact_hit_slot;
+        var pending_save_prefill_end = false;
+        if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32) {
+            const can_defer_save = (emitted < req.max_new_tokens) and
+                (self.session.swa_cap >= mc.sliding_window + self.session.session_cfg.max_verify_tokens) and
+                (self.estimateSnapshotGpuBytes(req.prompt.len) <= self.max_prefix_cache_gpu_bytes);
+            if (can_defer_save) {
+                @memcpy(self.logit_scratch[0..mc.vocab_size], first_logits[0..mc.vocab_size]);
+                pending_save_prefill_end = true;
+            } else {
+                prefill_end_slot = self.savePrefixSlot(req.prompt, first_logits, tail_saved_slot, restored_slot);
+            }
+        }
+
+        // Seed suffix drafter immediately in suffix-only mode, or lazily right after Step 1 in cascade mode.
         const use_suffix = (self.config.draft_mode == .suffix or self.config.draft_mode == .cascade);
-        if (use_suffix) {
-            self.suffix_drafter.resetAll();
-            try self.suffix_drafter.appendTokens(req.prompt);
-            try self.suffix_drafter.appendToken(cur_tok);
+        var suffix_seeded = false;
+        if (use_suffix and df_ptr == null) {
+            try self.seedSuffixDrafter(req.prompt, &.{first_emitted_tok});
+            suffix_seeded = true;
         }
 
         // Configure adaptive DFlash-2 draft vocabulary window (3.0x smaller lm_head on Muse 202K vocab!)
@@ -1163,6 +1365,15 @@ pub const MuseServeEngine = struct {
             if (comptime has_muse_batch_slots) {
                 if (waiting_peers) |wp| {
                     if (wp.load(.acquire) > 0 and muse_images.len == 0) {
+                        if (pending_save_prefill_end) {
+                            const saved_cur_pos = self.session.pos;
+                            if (self.canLiveRollbackTo(req.prompt.len)) {
+                                self.session.pos = req.prompt.len;
+                                prefill_end_slot = self.savePrefixSlot(req.prompt, self.logit_scratch[0..mc.vocab_size], tail_saved_slot, restored_slot);
+                                self.session.pos = saved_cur_pos;
+                            }
+                            pending_save_prefill_end = false;
+                        }
                         if (df_ptr) |ds| {
                             if (ds.stashed_tap_count > 0) try ds.flushStashedTargetContextGpu();
                             if (pending_df_ingest_n > 0) {
@@ -1183,6 +1394,7 @@ pub const MuseServeEngine = struct {
                             .spec_rng = spec_rng,
                             .penalty_state = handed_pen,
                             .df_vocab_ctrl = df_vocab_ctrl,
+                            .df_k_ctrl = df_k_ctrl,
                             .cached_tokens = cached_tokens,
                             .emitted = emitted,
                             .next_tok = cur_tok,
@@ -1192,8 +1404,9 @@ pub const MuseServeEngine = struct {
                 }
             }
 
-            if (can_spec and emitted + 2 <= req.max_new_tokens and self.session.pos + 16 < self.config.max_context_tokens) {
-                var verify_buf: [17]u32 = undefined;
+            const rem_ctx_draft: usize = (self.config.max_context_tokens - 1) -| self.session.pos -| 1;
+            if (can_spec and emitted + 2 <= req.max_new_tokens and rem_ctx_draft >= 1) {
+                var verify_buf: [MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
                 verify_buf[0] = cur_tok;
                 var draft_len: usize = 0;
                 var used_suffix = false;
@@ -1202,18 +1415,27 @@ pub const MuseServeEngine = struct {
                 var step_df_eff_dl: usize = 0;
                 var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
 
-                // 1. Try SuffixDecoding first (free CPU draft on repetitive/code/JSON spans)
-                if (use_suffix) {
+                // 1. Try SuffixDecoding first (free CPU draft on repetitive/code/JSON spans; up to 31 tokens
+                //    when high-confidence so dense 30B amortizes 26.5 GB weights over up to 32 tokens!)
+                if (use_suffix and suffix_seeded) {
+                    const suf_cfg_cap: usize = if (self.config.draft_k >= 15)
+                        MAX_SUFFIX_VERIFY_TOKENS - 1
+                    else
+                        self.config.draft_k;
                     const max_suf = @min(
-                        @min(self.config.draft_k, self.session.session_cfg.max_verify_tokens - 1),
-                        req.max_new_tokens - emitted - 1,
+                        @min(suf_cfg_cap, self.session.session_cfg.max_verify_tokens - 1),
+                        @min(req.max_new_tokens - emitted - 1, rem_ctx_draft),
                     );
                     const min_suf: usize = if (df_ptr != null) df_k_ctrl.adaptiveCascadeMinSuffix(3) else 2;
                     if (max_suf >= min_suf) {
                         const prop = self.suffix_drafter.propose(max_suf);
                         if (prop.shouldUse() and prop.len >= min_suf) {
-                            @memcpy(verify_buf[1 .. 1 + prop.len], prop.slice());
-                            draft_len = prop.len;
+                            const use_len: usize = if (prop.len > 15 and !(prop.confidence >= 0.75 or prop.warm_cursor_hit))
+                                15
+                            else
+                                prop.len;
+                            @memcpy(verify_buf[1 .. 1 + use_len], prop.slice()[0..use_len]);
+                            draft_len = use_len;
                             used_suffix = true;
                         }
                     }
@@ -1224,7 +1446,7 @@ pub const MuseServeEngine = struct {
                     if (df_ptr) |ds| {
                         const df_cap = @min(
                             @min(self.config.draft_k, self.session.session_cfg.max_verify_tokens - 1),
-                            @min(ds.draftLen(), req.max_new_tokens - emitted - 1),
+                            @min(ds.draftLen(), @min(req.max_new_tokens - emitted - 1, rem_ctx_draft)),
                         );
                         step_df_cap = df_cap;
                         if (df_cap >= 1 and !df_k_ctrl.shouldSkipDraft()) {
@@ -1301,9 +1523,10 @@ pub const MuseServeEngine = struct {
                         accepted = v_out.accepted_count;
                         bonus_tok = v_out.next_token;
                     }
+                    self.noteLivePosAdvance(saved_pos + verify_n);
 
                     // Coalesce all accepted draft tokens + bonus token into ONE emitter.pushBatch call!
-                    var burst_toks: [17]u32 = undefined;
+                    var burst_toks: [MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
                     var burst_len: usize = 0;
                     var emitted_drafts: usize = 0;
                     var hit_eos = false;
@@ -1320,7 +1543,7 @@ pub const MuseServeEngine = struct {
                         burst_len += 1;
                         emitted_drafts += 1;
                         df_vocab_ctrl.observeToken(target_tok);
-                        if (use_suffix) try self.suffix_drafter.appendToken(target_tok);
+                        if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(target_tok);
                         cur_tok = target_tok;
                         if (emitted + burst_len >= req.max_new_tokens) {
                             stop_in_drafts = true;
@@ -1335,7 +1558,7 @@ pub const MuseServeEngine = struct {
                             burst_toks[burst_len] = bonus_tok;
                             burst_len += 1;
                             df_vocab_ctrl.observeToken(bonus_tok);
-                            if (use_suffix) try self.suffix_drafter.appendToken(bonus_tok);
+                            if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(bonus_tok);
                             cur_tok = bonus_tok;
                         }
                     }
@@ -1356,6 +1579,25 @@ pub const MuseServeEngine = struct {
                         try self.committed_tokens.appendSlice(self.allocator, verify_buf[0..kept]);
                     }
                     if (df_ptr != null) pending_df_ingest_n = kept;
+
+                    // Flush deferred prefill-end snapshot & lazy suffix seeding now that first visible burst is out!
+                    if (pending_save_prefill_end) {
+                        const post_step1_pos = self.session.pos;
+                        if (self.canLiveRollbackTo(req.prompt.len)) {
+                            self.session.pos = req.prompt.len;
+                            prefill_end_slot = self.savePrefixSlot(req.prompt, self.logit_scratch[0..mc.vocab_size], tail_saved_slot, restored_slot);
+                            self.session.pos = post_step1_pos;
+                        }
+                        pending_save_prefill_end = false;
+                    }
+                    if (use_suffix and !suffix_seeded and !hit_eos and emitted < req.max_new_tokens) {
+                        var seed_extra: [MAX_SUFFIX_VERIFY_TOKENS + 2]u32 = undefined;
+                        seed_extra[0] = first_emitted_tok;
+                        @memcpy(seed_extra[1 .. 1 + burst_len], burst_toks[0..burst_len]);
+                        try self.seedSuffixDrafter(req.prompt, seed_extra[0 .. 1 + burst_len]);
+                        suffix_seeded = true;
+                    }
+
                     if (hit_eos) {
                         stop_reason = .eos;
                         break;
@@ -1374,37 +1616,69 @@ pub const MuseServeEngine = struct {
                 pending_df_ingest_n = 0;
             }
             const fed_tok = cur_tok;
+            var step_hit_eos = false;
             if (can_fast_greedy) {
                 cur_tok = try self.session.stepGreedy(fed_tok);
+                self.noteLivePosAdvance(self.session.pos);
                 if (self.committed_valid) try self.committed_tokens.append(self.allocator, fed_tok);
                 if (df_ptr != null) pending_df_ingest_n = 1;
                 if (self.isStop(req, cur_tok)) {
-                    stop_reason = .eos;
-                    break;
+                    step_hit_eos = true;
+                } else {
+                    try req.emitter.push(cur_tok, null);
+                    df_vocab_ctrl.observeToken(cur_tok);
+                    if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
+                    emitted += 1;
+                    self.total_tokens_emitted += 1;
                 }
-                try req.emitter.push(cur_tok, null);
-                df_vocab_ctrl.observeToken(cur_tok);
-                if (use_suffix) try self.suffix_drafter.appendToken(cur_tok);
-                emitted += 1;
-                self.total_tokens_emitted += 1;
             } else {
                 const logits = try self.session.step(fed_tok);
+                self.noteLivePosAdvance(self.session.pos);
                 if (self.committed_valid) try self.committed_tokens.append(self.allocator, fed_tok);
                 if (df_ptr != null) pending_df_ingest_n = 1;
                 const next = try self.sampleFromLogits(logits, &sampler, &pen_state, req);
                 cur_tok = next.tok;
                 if (self.isStop(req, cur_tok)) {
-                    stop_reason = .eos;
-                    break;
+                    step_hit_eos = true;
+                } else {
+                    try req.emitter.push(cur_tok, next.logprob);
+                    df_vocab_ctrl.observeToken(cur_tok);
+                    if (req.mask) |m| m.advanceToken(cur_tok);
+                    if (req.sampling.hasPenalties()) try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+                    if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
+                    emitted += 1;
+                    self.total_tokens_emitted += 1;
                 }
-                try req.emitter.push(cur_tok, next.logprob);
-                df_vocab_ctrl.observeToken(cur_tok);
-                if (req.mask) |m| m.advanceToken(cur_tok);
-                if (req.sampling.hasPenalties()) try pen_state.recordGeneratedToken(self.allocator, cur_tok);
-                if (use_suffix) try self.suffix_drafter.appendToken(cur_tok);
-                emitted += 1;
-                self.total_tokens_emitted += 1;
             }
+
+            if (pending_save_prefill_end) {
+                const post_step1_pos = self.session.pos;
+                if (self.canLiveRollbackTo(req.prompt.len)) {
+                    self.session.pos = req.prompt.len;
+                    prefill_end_slot = self.savePrefixSlot(req.prompt, self.logit_scratch[0..mc.vocab_size], tail_saved_slot, restored_slot);
+                    self.session.pos = post_step1_pos;
+                }
+                pending_save_prefill_end = false;
+            }
+            if (use_suffix and !suffix_seeded and !step_hit_eos and emitted < req.max_new_tokens) {
+                try self.seedSuffixDrafter(req.prompt, &.{ first_emitted_tok, cur_tok });
+                suffix_seeded = true;
+            }
+            if (step_hit_eos) {
+                stop_reason = .eos;
+                break;
+            }
+        }
+
+        // Flush deferred prefill-end snapshot if the request exited before Step 1 (e.g., max_new_tokens == 1)
+        if (pending_save_prefill_end) {
+            const cur_pos = self.session.pos;
+            if (self.canLiveRollbackTo(req.prompt.len)) {
+                self.session.pos = req.prompt.len;
+                prefill_end_slot = self.savePrefixSlot(req.prompt, self.logit_scratch[0..mc.vocab_size], tail_saved_slot, restored_slot);
+                self.session.pos = cur_pos;
+            }
+            pending_save_prefill_end = false;
         }
 
         // Flush any deferred DFlash-2 taps so live session & decode-end checkpoint stay 100% synced
@@ -1455,12 +1729,13 @@ pub const MuseServeEngine = struct {
 };
 
 /// True Continuous Batched Speculative Engine for Muse Glimmer 1.5 (`B = 1..MAX_BATCH_SLOTS`):
-/// - Packs multi-slot prefill (`stepPrefillBatch`) across all admitted prompts into ONE dense pass.
-/// - Reuses saved prefix snapshots via `restorePrefixSnapshotToSlot` + DFlash-2 batch checkpoint blit.
-/// - Runs Tier-1 per-slot SuffixDecoding + Tier-2 Batched DFlash-2 (`draftBatchStep` with merged
-///   `AdaptiveDraftVocabController`) + Batched Continuous Speculative Verification
-///   (`verifyBatchSlotsGreedy` / `verifyBatchSlots` packing up to `MAX_BATCH_VERIFY_ROWS = 64` rows
-///   into ONE `BM = 64` W8A8 NAX weight sweep!) + O(1) pure-KV `rollbackBatchSlot`!
+/// - Packs multi-slot prefill (`stepPrefillBatch`) across all admitted prompts into ONE dense pass,
+///   skipping redundant DFlash-2 tap capture/ingest for chunks outside `ring_cap`.
+/// - Reuses BOTH exact (0 prefill tokens via saved `first_logits`!) and partial prefix snapshots
+///   directly into batch slots via `restorePrefixSnapshotToSlot` + DFlash-2 batch checkpoint blit.
+/// - Runs Tier-1 per-slot adaptive SuffixDecoding + Tier-2 per-slot `MuseDFlash2VerifyKController`
+///   with dynamic `MAX_BATCH_VERIFY_ROWS = 64` water-filling + single-CB fused `ingestAndDraftBatchStep`
+///   (or `draftBatchStep` fallback) + ONE `BM = 64` W8A8 NAX verify pass + O(1) pure-KV rollback!
 /// - Keeps the main single-stream session and 4-slot prefix cache completely intact!
 pub const MuseContinuousBatch = struct {
     const Phase = enum {
@@ -1478,6 +1753,8 @@ pub const MuseContinuousBatch = struct {
         penalty_state: generation.TokenPenaltyState = .{},
         suffix: ?generation.AdaptiveSuffixDrafter = null,
         df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController = undefined,
+        df_k_ctrl: MuseDFlash2VerifyKController = .{},
+        exact_hit_slot: ?usize = null,
         cached_tokens: usize = 0,
         prefill_off: usize = 0,
         emitted: usize = 0,
@@ -1488,6 +1765,10 @@ pub const MuseContinuousBatch = struct {
     engine: *MuseServeEngine,
     slots: [MAX_BATCH_SLOTS]Slot = @splat(.{}),
     active_count: usize = 0,
+    pending_ing_slots: [MAX_BATCH_SLOTS]usize = @splat(0),
+    pending_ing_row_offs: [MAX_BATCH_SLOTS]usize = @splat(0),
+    pending_ing_counts: [MAX_BATCH_SLOTS]usize = @splat(0),
+    pending_ing_n: usize = 0,
 
     pub fn init(engine: *MuseServeEngine) !MuseContinuousBatch {
         if (!has_muse_batch_slots) return error.InvalidConfig;
@@ -1495,10 +1776,36 @@ pub const MuseContinuousBatch = struct {
     }
 
     pub fn deinit(self: *MuseContinuousBatch) void {
+        self.pending_ing_n = 0;
         for (0..MAX_BATCH_SLOTS) |si| {
             if (self.slots[si].phase != .empty) {
                 self.releaseSlot(si);
             }
+        }
+    }
+
+    fn flushPendingBatchIngest(self: *MuseContinuousBatch) !void {
+        if (self.pending_ing_n == 0) return;
+        const n_raw = self.pending_ing_n;
+        self.pending_ing_n = 0;
+        const df = self.activeDFlash2() orelse return;
+        const tb = if (self.engine.session.tap_hidden_buf) |*b| b else return;
+
+        var slots: [MAX_BATCH_SLOTS]usize = undefined;
+        var offs: [MAX_BATCH_SLOTS]usize = undefined;
+        var cnts: [MAX_BATCH_SLOTS]usize = undefined;
+        var n: usize = 0;
+        for (0..n_raw) |i| {
+            const si = self.pending_ing_slots[i];
+            if (si < MAX_BATCH_SLOTS and self.slots[si].phase == .decoding and self.slots[si].has_df_state) {
+                slots[n] = si;
+                offs[n] = self.pending_ing_row_offs[i];
+                cnts[n] = self.pending_ing_counts[i];
+                n += 1;
+            }
+        }
+        if (n > 0) {
+            try df.ingestBatchTargetContextGpu(slots[0..n], tb, offs[0..n], cnts[0..n]);
         }
     }
 
@@ -1535,6 +1842,7 @@ pub const MuseContinuousBatch = struct {
         sl.penalty_state = .{};
         if (sl.suffix) |*suf| suf.deinit();
         sl.suffix = null;
+        sl.exact_hit_slot = null;
         sl.phase = .empty;
         sl.user_ctx = null;
         if (comptime has_muse_batch_slots) {
@@ -1551,6 +1859,7 @@ pub const MuseContinuousBatch = struct {
     }
 
     pub fn failAllActive(self: *MuseContinuousBatch, out_ctxs: *[MAX_BATCH_SLOTS]*anyopaque) usize {
+        self.pending_ing_n = 0;
         var n: usize = 0;
         for (0..MAX_BATCH_SLOTS) |si| {
             if (self.failSlot(si)) |ctx| {
@@ -1570,9 +1879,10 @@ pub const MuseContinuousBatch = struct {
         var suf_opt: ?generation.AdaptiveSuffixDrafter = null;
         errdefer if (suf_opt) |*s| s.deinit();
         if (self.useSuffix()) {
-            var suf = try generation.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = 15 });
+            var suf = try generation.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = MAX_SUFFIX_VERIFY_TOKENS - 1 });
             errdefer suf.deinit();
-            try suf.appendTokens(handover.req.prompt);
+            const seed_start = handover.req.prompt.len -| SUFFIX_MAX_PROMPT_SEED;
+            try suf.appendTokens(handover.req.prompt[seed_start..]);
             try suf.appendToken(handover.next_tok);
             suf_opt = suf;
         }
@@ -1586,6 +1896,8 @@ pub const MuseContinuousBatch = struct {
             .penalty_state = handover.penalty_state,
             .suffix = suf_opt,
             .df_vocab_ctrl = handover.df_vocab_ctrl,
+            .df_k_ctrl = handover.df_k_ctrl,
+            .exact_hit_slot = null,
             .cached_tokens = handover.cached_tokens,
             .prefill_off = handover.req.prompt.len,
             .emitted = handover.emitted,
@@ -1598,7 +1910,8 @@ pub const MuseContinuousBatch = struct {
     }
 
     /// Validates and admits a text-only request into the first free batch slot,
-    /// reusing any matching prefix-cache snapshot directly into that slot!
+    /// reusing ANY matching prefix-cache snapshot (both exact 0-prefill hits via saved `first_logits`
+    /// and strict/partial prefix hits!) directly into that slot!
     pub fn admitRequest(self: *MuseContinuousBatch, req: Q38pRunRequest, user_ctx: *anyopaque) !usize {
         if (!has_muse_batch_slots) return error.InvalidConfig;
         if (req.prompt.len == 0) return error.EmptyPrompt;
@@ -1624,16 +1937,18 @@ pub const MuseContinuousBatch = struct {
             try pen_state.recordPromptTokens(self.engine.allocator, req.prompt);
         }
 
+        const df_opt = self.activeDFlash2();
         var suf_opt: ?generation.AdaptiveSuffixDrafter = null;
         errdefer if (suf_opt) |*s| s.deinit();
         if (self.useSuffix()) {
-            var suf = try generation.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = 15 });
+            var suf = try generation.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = MAX_SUFFIX_VERIFY_TOKENS - 1 });
             errdefer suf.deinit();
-            try suf.appendTokens(req.prompt);
+            const batch_seed_cap: usize = if (df_opt != null) 4096 else SUFFIX_MAX_PROMPT_SEED;
+            const seed_start = req.prompt.len -| batch_seed_cap;
+            try suf.appendTokens(req.prompt[seed_start..]);
             suf_opt = suf;
         }
 
-        const df_opt = self.activeDFlash2();
         var spec_buf: [8]u32 = undefined;
         const specials = buildMuseSpecialTokens(
             mc,
@@ -1649,13 +1964,33 @@ pub const MuseContinuousBatch = struct {
         errdefer sess.releaseBatchSlot(si);
 
         var cached_toks: usize = 0;
+        var exact_slot: ?usize = null;
         var has_df_state = (df_opt != null);
 
-        // Reuse any matching non-exact (strict prefix) cached snapshot directly into this batch slot!
+        // Reuse BOTH exact (0 prefill tokens!) and partial cached snapshots directly into this batch slot!
         if (comptime @hasDecl(muse.MuseMetalSession, "restorePrefixSnapshotToSlot")) {
             if (self.engine.findBestPrefixSlot(req.prompt)) |hit| {
-                if (!hit.exact and hit.matched < req.prompt.len) {
-                    const pslot = &self.engine.prefix_slots[hit.idx];
+                const pslot = &self.engine.prefix_slots[hit.idx];
+                if (hit.exact and hit.matched == req.prompt.len and pslot.first_logits.len == mc.vocab_size) {
+                    self.engine.prefix_hits += 1;
+                    self.engine.prefix_clock += 1;
+                    pslot.last_used = self.engine.prefix_clock;
+                    try sess.restorePrefixSnapshotToSlot(si, &pslot.snap.?);
+                    cached_toks = req.prompt.len;
+                    exact_slot = hit.idx;
+                    self.engine.cached_prompt_tokens += cached_toks;
+                    if (df_opt) |df| {
+                        if (pslot.df_ckpt_slot) |ck| {
+                            df.restorePrefixCheckpointToBatchSlot(ck, si) catch {
+                                try df.resetBatchSlot(si);
+                                has_df_state = false;
+                            };
+                        } else {
+                            try df.resetBatchSlot(si);
+                            has_df_state = false;
+                        }
+                    }
+                } else if (!hit.exact and hit.matched < req.prompt.len) {
                     self.engine.prefix_hits += 1;
                     self.engine.prefix_clock += 1;
                     pslot.last_used = self.engine.prefix_clock;
@@ -1701,6 +2036,8 @@ pub const MuseContinuousBatch = struct {
             .penalty_state = pen_state,
             .suffix = suf_opt,
             .df_vocab_ctrl = df_vctrl,
+            .df_k_ctrl = .{},
+            .exact_hit_slot = exact_slot,
             .cached_tokens = cached_toks,
             .prefill_off = cached_toks,
             .emitted = 0,
@@ -1753,16 +2090,62 @@ pub const MuseContinuousBatch = struct {
         return .{ .tok = tok, .lp = lp };
     }
 
-    /// Packed multi-slot prefill step: concatenates all `.prefilling` slots up to `total_budget`
-    /// into ONE `prefillBatchSlots` dense pass (reading 26.5 GB weights ONCE across all prompts!),
-    /// ingests tapped hidden states into DFlash-2 batch slots, and immediately emits token 0 for
-    /// every prompt that finishes in this step.
+    /// Resolves token 0 for a slot whose prefill just completed (or hit an exact prefix snapshot)
+    /// and transitions it to `.decoding` or finishes it immediately.
+    fn completePrefillSlotWithLogits(
+        self: *MuseContinuousBatch,
+        si: usize,
+        row_lg: []const f32,
+        finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished,
+        fin_count: *usize,
+    ) !void {
+        const sess = &self.engine.session;
+        const sl = &self.slots[si];
+        sl.exact_hit_slot = null;
+
+        if (sl.req.max_new_tokens == 0) {
+            finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
+            fin_count.* += 1;
+            return;
+        }
+        if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+            finished_out[fin_count.*] = self.finishSlot(si, .cancelled);
+            fin_count.* += 1;
+            return;
+        }
+
+        const first = try self.sampleSlotFromLogits(sl, row_lg);
+        if (self.engine.isStop(sl.req, first.tok)) {
+            finished_out[fin_count.*] = self.finishSlot(si, .eos);
+            fin_count.* += 1;
+            return;
+        }
+        try sl.req.emitter.push(first.tok, first.lp);
+        sl.emitted += 1;
+        self.engine.total_tokens_emitted += 1;
+        try self.observeEmittedToken(sl, first.tok, true);
+        if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.max_seq) {
+            finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
+            fin_count.* += 1;
+            return;
+        }
+        sl.phase = .decoding;
+    }
+
+    /// Packed multi-slot prefill step:
+    /// - Resolves exact prefix-cache hits with ZERO GPU prefill tokens using saved `first_logits`!
+    /// - Concatenates all remaining `.prefilling` slots up to `total_budget` into ONE `prefillBatchSlots`
+    ///   dense pass (reading 26.5 GB weights ONCE across all prompts!), skipping DFlash-2 tap capture
+    ///   and ingest on early chunks strictly outside `ring_cap`!
     pub fn stepPrefillBatch(
         self: *MuseContinuousBatch,
         total_budget: usize,
         finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished,
     ) !usize {
         if (!has_muse_batch_slots) return 0;
+
+        const sess = &self.engine.session;
+        const vocab_size = self.engine.weights.config.vocab_size;
 
         var fin_count: usize = 0;
         var slot_ids: [MAX_BATCH_SLOTS]usize = undefined;
@@ -1777,15 +2160,26 @@ pub const MuseContinuousBatch = struct {
                 fin_count += 1;
                 continue;
             }
+            if (sl.exact_hit_slot) |ei| {
+                const pslot = &self.engine.prefix_slots[ei];
+                if (pslot.valid and pslot.first_logits.len == vocab_size) {
+                    try self.completePrefillSlotWithLogits(si, pslot.first_logits, finished_out, &fin_count);
+                    continue;
+                }
+                sl.exact_hit_slot = null;
+            }
+            if (sl.prefill_off >= sl.req.prompt.len) continue;
             slot_ids[n_pref] = si;
             sum_rem += (sl.req.prompt.len - sl.prefill_off);
             n_pref += 1;
         }
         if (n_pref == 0) return fin_count;
 
-        const sess = &self.engine.session;
-        const vocab_size = self.engine.weights.config.vocab_size;
+        // Flush any deferred decode taps before `prefillBatchSlots` overwrites `sess.tap_hidden_buf`!
+        try self.flushPendingBatchIngest();
+
         const budget = @max(n_pref, @min(total_budget, @min(sess.max_batch, self.engine.batch_tok_flat.len)));
+        const df_opt = self.activeDFlash2();
 
         if (comptime has_muse_prefill_batch_slots) {
             if (sum_rem > budget and n_pref > 1) {
@@ -1807,6 +2201,7 @@ pub const MuseContinuousBatch = struct {
             var comp_lg: [MAX_BATCH_SLOTS]bool = undefined;
             var row_offs: [MAX_BATCH_SLOTS]usize = undefined;
             var used_m: usize = 0;
+            var any_in_df_win = false;
 
             for (0..n_pref) |bi| {
                 const si = slot_ids[bi];
@@ -1823,7 +2218,19 @@ pub const MuseContinuousBatch = struct {
                 lens[bi] = take;
                 @memcpy(self.engine.batch_tok_flat[used_m .. used_m + take], sl.req.prompt[sl.prefill_off .. sl.prefill_off + take]);
                 comp_lg[bi] = (sl.prefill_off + take == sl.req.prompt.len);
+                if (df_opt) |df| {
+                    if (sl.has_df_state) {
+                        const keep_from = sl.req.prompt.len -| df.ring_cap;
+                        if (sl.prefill_off + take > keep_from) any_in_df_win = true;
+                    }
+                }
                 used_m += take;
+            }
+
+            const saved_taps = sess.num_tap_layers;
+            defer sess.num_tap_layers = saved_taps;
+            if (df_opt != null and !any_in_df_win and has_df_advance_batch_slot) {
+                sess.num_tap_layers = 0;
             }
 
             const all_logits = try sess.prefillBatchSlots(
@@ -1832,10 +2239,39 @@ pub const MuseContinuousBatch = struct {
                 lens[0..n_pref],
                 comp_lg[0..n_pref],
             );
+            sess.num_tap_layers = saved_taps;
 
-            if (self.activeDFlash2()) |df| {
+            if (df_opt) |df| {
                 if (sess.tap_hidden_buf) |*tb| {
-                    try df.ingestBatchTargetContextGpu(slot_ids[0..n_pref], tb, row_offs[0..n_pref], lens[0..n_pref]);
+                    if (comptime has_df_advance_batch_slot) {
+                        var ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
+                        var ing_offs: [MAX_BATCH_SLOTS]usize = undefined;
+                        var ing_lens: [MAX_BATCH_SLOTS]usize = undefined;
+                        var n_ing: usize = 0;
+                        for (0..n_pref) |bi| {
+                            const si = slot_ids[bi];
+                            const sl = &self.slots[si];
+                            if (!sl.has_df_state) continue;
+                            const start = sl.prefill_off;
+                            const end = start + lens[bi];
+                            const keep_from = sl.req.prompt.len -| df.ring_cap;
+                            if (end <= keep_from) {
+                                try df.advanceBatchSlotContextLen(si, lens[bi]);
+                            } else {
+                                const skip = keep_from -| start;
+                                if (skip > 0) try df.advanceBatchSlotContextLen(si, skip);
+                                ing_slots[n_ing] = si;
+                                ing_offs[n_ing] = row_offs[bi] + skip;
+                                ing_lens[n_ing] = lens[bi] - skip;
+                                n_ing += 1;
+                            }
+                        }
+                        if (n_ing > 0) {
+                            try df.ingestBatchTargetContextGpu(ing_slots[0..n_ing], tb, ing_offs[0..n_ing], ing_lens[0..n_ing]);
+                        }
+                    } else {
+                        try df.ingestBatchTargetContextGpu(slot_ids[0..n_pref], tb, row_offs[0..n_pref], lens[0..n_pref]);
+                    }
                 }
             }
 
@@ -1848,34 +2284,7 @@ pub const MuseContinuousBatch = struct {
 
                 const row_lg = all_logits[lg_idx * vocab_size ..][0..vocab_size];
                 lg_idx += 1;
-
-                if (sl.req.max_new_tokens == 0) {
-                    finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                    fin_count += 1;
-                    continue;
-                }
-                if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
-                    finished_out[fin_count] = self.finishSlot(si, .cancelled);
-                    fin_count += 1;
-                    continue;
-                }
-
-                const first = try self.sampleSlotFromLogits(sl, row_lg);
-                if (self.engine.isStop(sl.req, first.tok)) {
-                    finished_out[fin_count] = self.finishSlot(si, .eos);
-                    fin_count += 1;
-                    continue;
-                }
-                try sl.req.emitter.push(first.tok, first.lp);
-                sl.emitted += 1;
-                self.engine.total_tokens_emitted += 1;
-                try self.observeEmittedToken(sl, first.tok, true);
-                if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.max_seq) {
-                    finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                    fin_count += 1;
-                    continue;
-                }
-                sl.phase = .decoding;
+                try self.completePrefillSlotWithLogits(si, row_lg, finished_out, &fin_count);
             }
             return fin_count;
         } else {
@@ -1886,43 +2295,24 @@ pub const MuseContinuousBatch = struct {
             const take = @min(rem, budget);
             const is_last = (sl.prefill_off + take == sl.req.prompt.len);
             const lg_opt = try sess.prefillSlotChunk(si, sl.req.prompt[sl.prefill_off .. sl.prefill_off + take], is_last);
-            if (self.activeDFlash2()) |df| {
+            if (df_opt) |df| {
                 if (sess.tap_hidden_buf) |*tb| {
                     try df.ingestBatchTargetContextGpu(&.{si}, tb, &.{0}, &.{take});
                 }
             }
             sl.prefill_off += take;
             if (!is_last) return fin_count;
-            if (sl.req.max_new_tokens == 0) {
-                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                fin_count += 1;
-                return fin_count;
-            }
-            const first = try self.sampleSlotFromLogits(sl, lg_opt.?);
-            if (self.engine.isStop(sl.req, first.tok)) {
-                finished_out[fin_count] = self.finishSlot(si, .eos);
-                fin_count += 1;
-                return fin_count;
-            }
-            try sl.req.emitter.push(first.tok, first.lp);
-            sl.emitted += 1;
-            self.engine.total_tokens_emitted += 1;
-            try self.observeEmittedToken(sl, first.tok, true);
-            if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.max_seq) {
-                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                fin_count += 1;
-                return fin_count;
-            }
-            sl.phase = .decoding;
+            try self.completePrefillSlotWithLogits(si, lg_opt.?, finished_out, &fin_count);
             return fin_count;
         }
     }
 
     /// Executes ONE Batched Continuous Speculative Verification step across all active `.decoding` slots:
-    /// - Packs `B` streams into `<= MAX_BATCH_VERIFY_ROWS` (64) rows -> ONE `BM = 64` W8A8 NAX sweep!
-    /// - Tier-1 CPU SuffixDecoding + Tier-2 single-CB Batched DFlash-2 (`draftBatchStep` with merged
-    ///   adaptive vocab window!) -> ONE 52-layer Muse verify pass -> O(1) pure-KV rollback ->
-    ///   coalesced `emitter.pushBatch` -> batched DFlash-2 tap ingest!
+    /// - Per-slot `MuseDFlash2VerifyKController` + adaptive SuffixDecoding + dynamic `MAX_BATCH_VERIFY_ROWS`
+    ///   (64) water-filling so high-EMA / suffix slots claim unused verify rows from novel / finishing slots!
+    /// - Single-CB fused `ingestAndDraftBatchStep` (when available) or `draftBatchStep` with merged
+    ///   `AdaptiveDraftVocabController` -> ONE 52-layer Muse verify sweep -> O(1) pure-KV rollback ->
+    ///   coalesced `emitter.pushBatch`!
     pub fn stepDecode(self: *MuseContinuousBatch, finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished) !usize {
         if (!has_muse_batch_slots) return 0;
 
@@ -1960,22 +2350,91 @@ pub const MuseContinuousBatch = struct {
             saved_pos[b_len] = cur_p;
             b_len += 1;
         }
-        if (b_len == 0) return fin_count;
+        if (b_len == 0) {
+            self.pending_ing_n = 0;
+            return fin_count;
+        }
 
-        // Pack all `b_len` streams into ONE `BM = 64` NAX tile (`B=2 -> k<=15`, `B=4 -> k<=15 (M=64)`, `B=8 -> k<=7 (M=64)`)
-        const global_k_cap: usize = @min(
-            self.engine.config.draft_k,
-            @min(
-                self.engine.session.session_cfg.max_verify_tokens - 1,
-                (MAX_BATCH_VERIFY_ROWS / b_len) -| 1,
-            ),
-        );
-
-        var verify_bufs: [MAX_BATCH_SLOTS][17]u32 = undefined;
+        // Phase 1: Per-slot SuffixDecoding + desired draft widths (`want_k`), then water-fill
+        // the `MAX_BATCH_VERIFY_ROWS - b_len` verify row budget across all active slots!
+        var verify_bufs: [MAX_BATCH_SLOTS][MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
         var slot_k: [MAX_BATCH_SLOTS]usize = @splat(0);
-        var slot_max_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var want_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_df_cap: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_used_suffix: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_want_df: [MAX_BATCH_SLOTS]bool = @splat(false);
         var slot_used_df: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_df_eff_dl: [MAX_BATCH_SLOTS]usize = @splat(0);
         var slot_df_res: [MAX_BATCH_SLOTS]qwen38.dflash2.DFlash2DraftResult = undefined;
+
+        const max_v_per_slot = self.engine.session.session_cfg.max_verify_tokens - 1;
+        const suf_cfg_cap: usize = if (self.engine.config.draft_k >= 15)
+            MAX_SUFFIX_VERIFY_TOKENS - 1
+        else
+            self.engine.config.draft_k;
+
+        for (0..b_len) |bi| {
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
+            verify_bufs[bi][0] = sl.next_tok;
+
+            const seeded_stochastic = (sl.req.sampling.mode != .greedy and sl.req.sampling.seed != 0);
+            const can_spec = !seeded_stochastic and (sl.req.mask == null) and !sl.req.return_logprobs and !sl.req.sampling.hasPenalties() and
+                (self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
+            if (!can_spec or max_v_per_slot == 0) continue;
+
+            const rem_gen = sl.req.max_new_tokens - sl.emitted;
+            const rem_ctx = (sess.max_seq - 1) -| saved_pos[bi];
+            const hard_cap = @min(max_v_per_slot, @min(rem_gen, rem_ctx) -| 1);
+            if (hard_cap == 0) continue;
+
+            if (sl.suffix) |*suf| {
+                const max_suf = @min(suf_cfg_cap, hard_cap);
+                const min_suf: usize = if (df_opt != null and sl.has_df_state)
+                    sl.df_k_ctrl.adaptiveCascadeMinSuffix(3)
+                else
+                    2;
+                if (max_suf >= min_suf) {
+                    const prop = suf.propose(max_suf);
+                    if (prop.shouldUse() and prop.len >= min_suf) {
+                        const use_len: usize = if (prop.len > 15 and !(prop.confidence >= 0.75 or prop.warm_cursor_hit))
+                            15
+                        else
+                            prop.len;
+                        @memcpy(verify_bufs[bi][1 .. 1 + use_len], prop.slice()[0..use_len]);
+                        want_k[bi] = use_len;
+                        slot_used_suffix[bi] = true;
+                        continue;
+                    }
+                }
+            }
+
+            if (sl.has_df_state) {
+                if (df_opt) |df| {
+                    const df_cap = @min(@min(self.engine.config.draft_k, df.draftLen()), hard_cap);
+                    slot_df_cap[bi] = df_cap;
+                    if (df_cap > 0 and !sl.df_k_ctrl.shouldSkipDraft()) {
+                        want_k[bi] = sl.df_k_ctrl.draftLimit(df_cap);
+                        slot_want_df[bi] = true;
+                    }
+                }
+            }
+        }
+
+        // Water-fill `MAX_BATCH_VERIFY_ROWS - b_len` rows fairly across all wanting slots!
+        var alloc_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var rem_budget: usize = MAX_BATCH_VERIFY_ROWS -| b_len;
+        while (rem_budget > 0) {
+            var progressed = false;
+            for (0..b_len) |bi| {
+                if (alloc_k[bi] < want_k[bi] and rem_budget > 0) {
+                    alloc_k[bi] += 1;
+                    rem_budget -= 1;
+                    progressed = true;
+                }
+            }
+            if (!progressed) break;
+        }
 
         var df_req_slots: [MAX_BATCH_SLOTS]usize = undefined;
         var df_req_bi: [MAX_BATCH_SLOTS]usize = undefined;
@@ -1987,47 +2446,26 @@ pub const MuseContinuousBatch = struct {
         var merged_win: ?qwen38.dflash2.DFlash2DraftVocabWindow = null;
 
         for (0..b_len) |bi| {
-            const si = slot_ids[bi];
-            const sl = &self.slots[si];
-            verify_bufs[bi][0] = sl.next_tok;
-
-            const seeded_stochastic = (sl.req.sampling.mode != .greedy and sl.req.sampling.seed != 0);
-            const can_spec = !seeded_stochastic and (sl.req.mask == null) and !sl.req.return_logprobs and !sl.req.sampling.hasPenalties() and
-                (self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
-            if (!can_spec or global_k_cap == 0) continue;
-
-            const rem_gen = sl.req.max_new_tokens - sl.emitted;
-            const rem_ctx = (sess.max_seq - 1) -| saved_pos[bi];
-            const cap = @min(global_k_cap, @min(rem_gen, rem_ctx) -| 1);
-            if (cap == 0) continue;
-            slot_max_k[bi] = cap;
-
-            var got_suffix = false;
-            if (sl.suffix) |*suf| {
-                const prop = suf.propose(cap);
-                if (prop.shouldUse() and (prop.len >= 4 or (df_opt == null and prop.len >= 2))) {
-                    @memcpy(verify_bufs[bi][1 .. 1 + prop.len], prop.slice());
-                    slot_k[bi] = prop.len;
-                    got_suffix = true;
+            if (slot_used_suffix[bi]) {
+                if (alloc_k[bi] >= 2) {
+                    slot_k[bi] = alloc_k[bi];
+                } else {
+                    slot_used_suffix[bi] = false;
                 }
-            }
-
-            if (!got_suffix and sl.has_df_state) {
-                if (df_opt) |df| {
-                    const k_here = @min(cap, df.draftLen());
-                    if (k_here > 0) {
-                        df_req_slots[n_df_req] = si;
-                        df_req_bi[n_df_req] = bi;
-                        df_req_anchors[n_df_req] = sl.next_tok;
-                        const is_g = (sl.req.sampling.mode == .greedy);
-                        df_req_samplings[n_df_req] = if (is_g) null else sl.req.sampling;
-                        df_req_rngs[n_df_req] = if (is_g) null else &sl.spec_rng;
-                        if (k_here > df_batch_max_k) df_batch_max_k = k_here;
-                        const w = sl.df_vocab_ctrl.currentWindow();
-                        merged_win = if (merged_win) |mw| mergeVocabWindow(mw, w) else w;
-                        n_df_req += 1;
-                    }
-                }
+            } else if (slot_want_df[bi] and alloc_k[bi] > 0) {
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                df_req_slots[n_df_req] = si;
+                df_req_bi[n_df_req] = bi;
+                df_req_anchors[n_df_req] = sl.next_tok;
+                const is_g = (sl.req.sampling.mode == .greedy);
+                df_req_samplings[n_df_req] = if (is_g) null else sl.req.sampling;
+                df_req_rngs[n_df_req] = if (is_g) null else &sl.spec_rng;
+                slot_df_eff_dl[bi] = alloc_k[bi];
+                if (alloc_k[bi] > df_batch_max_k) df_batch_max_k = alloc_k[bi];
+                const w = sl.df_vocab_ctrl.currentWindow();
+                merged_win = if (merged_win) |mw| mergeVocabWindow(mw, w) else w;
+                n_df_req += 1;
             }
         }
 
@@ -2037,25 +2475,75 @@ pub const MuseContinuousBatch = struct {
             defer df.setDraftVocabWindow(.full);
             var df_out: [MAX_BATCH_SLOTS]qwen38.dflash2.DFlash2DraftResult = undefined;
             const shared_ref = sess.sharedDFlash2Ref(&self.engine.lm_head_view);
-            try df.draftBatchStep(
-                df_req_slots[0..n_df_req],
-                df_req_anchors[0..n_df_req],
-                df_batch_max_k,
-                shared_ref,
-                df_req_samplings[0..n_df_req],
-                df_req_rngs[0..n_df_req],
-                df_out[0..n_df_req],
-            );
+
+            if (comptime has_df_fused_batch_ingest_draft) {
+                var act_ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
+                var act_ing_offs: [MAX_BATCH_SLOTS]usize = undefined;
+                var act_ing_cnts: [MAX_BATCH_SLOTS]usize = undefined;
+                var n_act_ing: usize = 0;
+                const n_raw = self.pending_ing_n;
+                self.pending_ing_n = 0;
+                for (0..n_raw) |i| {
+                    const psi = self.pending_ing_slots[i];
+                    if (psi < MAX_BATCH_SLOTS and self.slots[psi].phase == .decoding and self.slots[psi].has_df_state) {
+                        act_ing_slots[n_act_ing] = psi;
+                        act_ing_offs[n_act_ing] = self.pending_ing_row_offs[i];
+                        act_ing_cnts[n_act_ing] = self.pending_ing_counts[i];
+                        n_act_ing += 1;
+                    }
+                }
+                const tb_ptr: *const metal.Buffer = if (sess.tap_hidden_buf) |*tb| tb else &df.ctx_taps_buf;
+                try df.ingestAndDraftBatchStep(
+                    act_ing_slots[0..n_act_ing],
+                    tb_ptr,
+                    act_ing_offs[0..n_act_ing],
+                    act_ing_cnts[0..n_act_ing],
+                    df_req_slots[0..n_df_req],
+                    df_req_anchors[0..n_df_req],
+                    df_batch_max_k,
+                    shared_ref,
+                    df_req_samplings[0..n_df_req],
+                    df_req_rngs[0..n_df_req],
+                    df_out[0..n_df_req],
+                );
+            } else {
+                try self.flushPendingBatchIngest();
+                try df.draftBatchStep(
+                    df_req_slots[0..n_df_req],
+                    df_req_anchors[0..n_df_req],
+                    df_batch_max_k,
+                    shared_ref,
+                    df_req_samplings[0..n_df_req],
+                    df_req_rngs[0..n_df_req],
+                    df_out[0..n_df_req],
+                );
+            }
+
             for (0..n_df_req) |di| {
                 const bi = df_req_bi[di];
-                const k_take = @min(df_out[di].len, slot_max_k[bi]);
-                if (k_take > 0) {
-                    @memcpy(verify_bufs[bi][1 .. 1 + k_take], df_out[di].tokens[0..k_take]);
-                    slot_k[bi] = k_take;
-                    slot_used_df[bi] = true;
-                    slot_df_res[bi] = df_out[di];
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                const avail = @min(df_out[di].len, alloc_k[bi]);
+                if (avail > 0) {
+                    const k_take = sl.df_k_ctrl.resolveVerifyKForContext(
+                        df_out[di].slot_probs[0..avail],
+                        avail,
+                        saved_pos[bi],
+                        slot_df_eff_dl[bi],
+                    );
+                    if (k_take > 0) {
+                        @memcpy(verify_bufs[bi][1 .. 1 + k_take], df_out[di].tokens[0..k_take]);
+                        slot_k[bi] = k_take;
+                        slot_used_df[bi] = true;
+                        slot_df_res[bi] = df_out[di];
+                    } else {
+                        sl.df_k_ctrl.recordEarlyExit(slot_df_cap[bi]);
+                    }
                 }
             }
+        } else {
+            // Flush any deferred taps before `verifyBatchSlots*` overwrites `sess.tap_hidden_buf`!
+            try self.flushPendingBatchIngest();
         }
 
         // Pack flat tokens + lens for ONE 52-layer Muse batched verify sweep!
@@ -2144,11 +2632,14 @@ pub const MuseContinuousBatch = struct {
 
             self.engine.spec_accepted += accepted;
             if (sl.suffix) |*suf| {
-                if (k_b > 0 and !slot_used_df[bi]) suf.recordOutcome(k_b, accepted);
+                if (k_b > 0 and slot_used_suffix[bi]) suf.recordOutcome(k_b, accepted);
+            }
+            if (slot_used_df[bi]) {
+                sl.df_k_ctrl.recordVerifiedStep(slot_df_eff_dl[bi], k_b, accepted, slot_df_cap[bi]);
             }
 
-            var burst_toks: [17]u32 = undefined;
-            var burst_lps: [17]generation.TokenLogprob = undefined;
+            var burst_toks: [MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
+            var burst_lps: [MAX_SUFFIX_VERIFY_TOKENS + 1]generation.TokenLogprob = undefined;
             var burst_len: usize = 0;
             var emitted_drafts: usize = 0;
             var stop_reason_opt: ?generation.StopReason = null;
@@ -2208,7 +2699,13 @@ pub const MuseContinuousBatch = struct {
 
         if (df_opt) |df| {
             if (n_ing > 0) {
-                if (sess.tap_hidden_buf) |*tb| {
+                if (comptime has_df_fused_batch_ingest_draft) {
+                    // Defer tap ingest to fuse into next step's single-CB `ingestAndDraftBatchStep`!
+                    @memcpy(self.pending_ing_slots[0..n_ing], ing_slots[0..n_ing]);
+                    @memcpy(self.pending_ing_row_offs[0..n_ing], ing_row_offs[0..n_ing]);
+                    @memcpy(self.pending_ing_counts[0..n_ing], ing_counts[0..n_ing]);
+                    self.pending_ing_n = n_ing;
+                } else if (sess.tap_hidden_buf) |*tb| {
                     try df.ingestBatchTargetContextGpu(ing_slots[0..n_ing], tb, ing_row_offs[0..n_ing], ing_counts[0..n_ing]);
                 }
             }
@@ -2268,4 +2765,10 @@ test "MuseDFlash2VerifyKController and Muse special-token adaptive vocab window"
     kctrl.recordVerifiedStep(4, 4, 4, 15);
     try std.testing.expect(!kctrl.shouldSkipDraft());
     try std.testing.expect(kctrl.cur_k >= 10);
+
+    // 3. Flat M=2..16 curve: low-EV draft early-exits to fast M=1 GEMV, positive-EV verifies full avail
+    const low_probs = [_]f32{ 0.02, 0.02, 0.02, 0.02 };
+    try std.testing.expectEqual(@as(usize, 0), kctrl.resolveVerifyKForContext(&low_probs, 4, 512, 4));
+    const med_probs = [_]f32{ 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12 };
+    try std.testing.expectEqual(@as(usize, 15), kctrl.resolveVerifyKForContext(&med_probs, 15, 512, 15));
 }

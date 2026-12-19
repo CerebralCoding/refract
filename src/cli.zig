@@ -3775,19 +3775,27 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
     }
 
     const use_suffix = (eff_draft_mode == .suffix or eff_draft_mode == .cascade);
+    const max_suf_verify = serve.muse_backend.MAX_SUFFIX_VERIFY_TOKENS;
     var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (use_suffix)
-        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = 15 })
+        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = max_suf_verify - 1 })
     else
         null;
     defer if (suffix_drafter) |*sd| sd.deinit();
-    if (suffix_drafter) |*sd| try sd.appendTokens(effective_prompt);
+    if (suffix_drafter) |*sd| {
+        const seed_start = effective_prompt.len -| serve.muse_backend.SUFFIX_MAX_PROMPT_SEED;
+        try sd.appendTokens(effective_prompt[seed_start..]);
+    }
 
-    const max_verify: usize = if (df_sess) |*ds|
+    const base_max_verify: usize = if (df_sess) |*ds|
         @max(ds.weights.config.block_size, muse.session.MAX_VERIFY_TOKENS)
     else if (use_suffix)
         muse.session.MAX_VERIFY_TOKENS
     else
         1;
+    const max_verify: usize = if (use_suffix)
+        @max(base_max_verify, max_suf_verify)
+    else
+        base_max_verify;
     const req_max_seq = @max(opts.max_context, effective_prompt.len + opts.max_tokens + 32);
     var muse_sess_cfg = muse.MuseSessionConfig{
         .max_seq = req_max_seq,
@@ -3871,8 +3879,9 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
         defer if (df_ptr) |ds| ds.setDraftVocabWindow(.full);
 
         while (generated.items.len < opts.max_tokens and sess.pos + 1 < req_max_seq) {
-            if (can_spec and generated.items.len + 2 <= opts.max_tokens and sess.pos + max_verify < req_max_seq) {
-                var verify_buf: [17]u32 = undefined;
+            const rem_ctx_draft: usize = (req_max_seq - 1) -| sess.pos -| 1;
+            if (can_spec and generated.items.len + 2 <= opts.max_tokens and rem_ctx_draft >= 1) {
+                var verify_buf: [serve.muse_backend.MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
                 verify_buf[0] = cur_tok;
                 var draft_len: usize = 0;
                 var used_suffix = false;
@@ -3883,20 +3892,28 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
 
                 const t_d0 = metal.profiler.hostTimeNs();
                 if (suffix_drafter) |*sd| {
-                    const max_suf = @min(@min(opts.draft_k, max_verify - 1), remain - 1);
+                    const suf_cfg_cap: usize = if (opts.draft_k >= 15)
+                        serve.muse_backend.MAX_SUFFIX_VERIFY_TOKENS - 1
+                    else
+                        opts.draft_k;
+                    const max_suf = @min(@min(suf_cfg_cap, max_verify - 1), @min(remain - 1, rem_ctx_draft));
                     const min_suf: usize = if (df_ptr != null) df_k_ctrl.adaptiveCascadeMinSuffix(3) else 2;
                     if (max_suf >= min_suf) {
                         const prop = sd.propose(max_suf);
                         if (prop.shouldUse() and prop.len >= min_suf) {
-                            @memcpy(verify_buf[1 .. 1 + prop.len], prop.slice());
-                            draft_len = prop.len;
+                            const use_len: usize = if (prop.len > 15 and !(prop.confidence >= 0.75 or prop.warm_cursor_hit))
+                                15
+                            else
+                                prop.len;
+                            @memcpy(verify_buf[1 .. 1 + use_len], prop.slice()[0..use_len]);
+                            draft_len = use_len;
                             used_suffix = true;
                         }
                     }
                 }
                 if (draft_len == 0) {
                     if (df_ptr) |ds| {
-                        const df_cap = @min(@min(opts.draft_k, max_verify - 1), @min(ds.draftLen(), remain - 1));
+                        const df_cap = @min(@min(opts.draft_k, max_verify - 1), @min(ds.draftLen(), @min(remain - 1, rem_ctx_draft)));
                         step_df_cap = df_cap;
                         if (df_cap >= 1 and !df_k_ctrl.shouldSkipDraft()) {
                             const eff_dl = df_k_ctrl.draftLimit(df_cap);

@@ -3709,7 +3709,7 @@ pub const RefractServer = struct {
                     (pending.items[0].muse_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
                 if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
                     const start_ns = self.monotonicNs();
-                    const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
+                    const hard_deadline_ns = start_ns + 25 * std.time.ns_per_ms;
                     var last_activity_ns = start_ns;
                     var max_seen_peers = peers_init;
                     while (!self.stopping.load(.acquire) and pending.items.len < muse_backend.MAX_BATCH_SLOTS) {
@@ -3724,7 +3724,7 @@ pub const RefractServer = struct {
                             last_activity_ns = now_ns;
                         }
                         const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2)
-                            1_200_000
+                            2_800_000
                         else
                             1_000_000;
                         const quiet_deadline_ns = last_activity_ns + quiet_ns;
