@@ -33,6 +33,7 @@ pub const MuseServeConfig = struct {
 
 const PrefixSlot = struct {
     tokens: []u32 = &.{},
+    first_logits: []f32 = &.{},
     snap: ?muse.MusePrefixSnapshot = null,
     df_ckpt_slot: ?usize = null,
     last_used: u64 = 0,
@@ -40,6 +41,7 @@ const PrefixSlot = struct {
 
     fn deinit(self: *PrefixSlot, allocator: std.mem.Allocator) void {
         if (self.snap) |*s| s.deinit();
+        if (self.first_logits.len > 0) allocator.free(self.first_logits);
         if (self.tokens.len > 0) allocator.free(self.tokens);
         self.* = .{};
     }
@@ -265,24 +267,38 @@ pub const MuseServeEngine = struct {
         };
     }
 
-    fn findBestPrefixSlot(self: *const MuseServeEngine, prompt: []const u32) ?struct { idx: usize, matched: usize } {
+    fn findBestPrefixSlot(self: *const MuseServeEngine, prompt: []const u32) ?struct { idx: usize, matched: usize, exact: bool } {
         if (prompt.len < 16) return null;
+        const max_rollback = self.session.max_batch;
         var best_idx: ?usize = null;
         var best_len: usize = 0;
+        var best_exact = false;
         for (&self.prefix_slots, 0..) |*sl, si| {
-            if (!sl.valid or sl.tokens.len == 0 or sl.tokens.len >= prompt.len) continue;
-            if (std.mem.eql(u32, sl.tokens, prompt[0..sl.tokens.len])) {
-                if (sl.tokens.len > best_len) {
-                    best_len = sl.tokens.len;
-                    best_idx = si;
-                }
+            if (!sl.valid or sl.tokens.len == 0) continue;
+            const lim = @min(sl.tokens.len, prompt.len);
+            var common: usize = 0;
+            while (common < lim and sl.tokens[common] == prompt[common]) : (common += 1) {}
+            if (common < 32) continue;
+
+            // Exact full-prompt match (reuse saved `first_logits` directly!)
+            if (common == prompt.len and common == sl.tokens.len and sl.first_logits.len == self.weights.config.vocab_size) {
+                return .{ .idx = si, .matched = common, .exact = true };
+            }
+            // Partial or extension match: ensure at least 1 uncached token remains and SWA rollback is lossless
+            const usable = @min(common, prompt.len - 1);
+            if (usable < 32) continue;
+            if (sl.tokens.len - usable > max_rollback) continue;
+            if (usable > best_len) {
+                best_len = usable;
+                best_idx = si;
+                best_exact = false;
             }
         }
-        if (best_idx) |i| return .{ .idx = i, .matched = best_len };
+        if (best_idx) |i| return .{ .idx = i, .matched = best_len, .exact = best_exact };
         return null;
     }
 
-    fn savePrefixSlot(self: *MuseServeEngine, prompt_prefix: []const u32) void {
+    fn savePrefixSlot(self: *MuseServeEngine, prompt_prefix: []const u32, first_logits: []const f32) void {
         if (prompt_prefix.len < 32) return;
         // Skip if exact match already cached
         for (&self.prefix_slots) |*sl| {
@@ -316,6 +332,12 @@ pub const MuseServeEngine = struct {
             tmp.deinit();
             return;
         };
+        const lg_copy = self.allocator.dupe(f32, first_logits) catch {
+            self.allocator.free(toks);
+            var tmp = snap;
+            tmp.deinit();
+            return;
+        };
         self.prefix_clock += 1;
         var df_ckpt: ?usize = null;
         if (self.df_session) |*ds| {
@@ -325,6 +347,7 @@ pub const MuseServeEngine = struct {
         }
         self.prefix_slots[victim] = .{
             .tokens = toks,
+            .first_logits = lg_copy,
             .snap = snap,
             .df_ckpt_slot = df_ckpt,
             .last_used = self.prefix_clock,
@@ -377,6 +400,7 @@ pub const MuseServeEngine = struct {
 
         // Prefix cache lookup (text-only prompts)
         var cached_tokens: usize = 0;
+        var exact_hit_slot: ?usize = null;
         var df_ptr: ?*qwen38.dflash2.DFlash2MetalSession = if (self.df_session != null) &self.df_session.? else null;
         self.session.reset();
         if (df_ptr) |ds| ds.reset();
@@ -385,19 +409,26 @@ pub const MuseServeEngine = struct {
             if (self.findBestPrefixSlot(req.prompt)) |hit| {
                 self.prefix_hits += 1;
                 self.prefix_clock += 1;
-                self.prefix_slots[hit.idx].last_used = self.prefix_clock;
-                try self.session.restorePrefixSnapshot(&self.prefix_slots[hit.idx].snap.?);
+                const slot = &self.prefix_slots[hit.idx];
+                slot.last_used = self.prefix_clock;
+                try self.session.restorePrefixSnapshot(&slot.snap.?);
+                const full_snap_match = (hit.matched == slot.tokens.len);
+                if (!full_snap_match) {
+                    self.session.rollbackTo(hit.matched);
+                }
                 if (df_ptr) |ds| {
-                    if (self.prefix_slots[hit.idx].df_ckpt_slot) |slot_id| {
-                        ds.restorePrefixCheckpointAt(slot_id) catch {
+                    if (full_snap_match and slot.df_ckpt_slot != null) {
+                        ds.restorePrefixCheckpointAt(slot.df_ckpt_slot.?) catch {
                             ds.reset();
                             df_ptr = null;
                         };
                     } else {
-                        df_ptr = null;
+                        // Partial rollback: reset DFlash-2 ring so it ingests the uncached tail cleanly
+                        ds.reset();
                     }
                 }
                 cached_tokens = hit.matched;
+                if (hit.exact) exact_hit_slot = hit.idx;
                 self.cached_prompt_tokens += cached_tokens;
             } else {
                 self.prefix_misses += 1;
@@ -406,16 +437,17 @@ pub const MuseServeEngine = struct {
             self.prefix_misses += 1;
         }
 
-        // Prefill uncached suffix (or multimodal prompt)
-        const suffix_prompt = req.prompt[cached_tokens..];
-        const first_logits = if (muse_images.len > 0)
+        // Prefill uncached suffix (or multimodal prompt), or reuse exact cached logits
+        const first_logits: []const f32 = if (exact_hit_slot) |si|
+            self.prefix_slots[si].first_logits
+        else if (muse_images.len > 0)
             try self.session.prefillMultimodal(req.prompt, muse_images, df_ptr)
         else
-            try self.session.prefillWithDFlash2(suffix_prompt, df_ptr);
+            try self.session.prefillWithDFlash2(req.prompt[cached_tokens..], df_ptr);
 
-        // Save prefix snapshot for future turns (text-only, prefix excluding last token or full prompt)
-        if (muse_images.len == 0 and req.prompt.len >= 32 and cached_tokens == 0) {
-            self.savePrefixSlot(req.prompt);
+        // Save prefix snapshot for future turns / exact repeats / sibling questions
+        if (muse_images.len == 0 and exact_hit_slot == null and req.prompt.len >= 32 and (cached_tokens == 0 or req.prompt.len >= cached_tokens + 32)) {
+            self.savePrefixSlot(req.prompt, first_logits);
         }
 
         // Seed suffix drafter from prompt

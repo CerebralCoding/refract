@@ -206,7 +206,7 @@ pub const ChatTemplate = struct {
     /// to the exact enum values accepted by this template (e.g. Qwen3.8 accepts `xhigh`/`medium`/`low`
     /// while Qwen4 accepts `off`/`low`/`high`).
     pub fn normalizeReasoningEffort(self: *const ChatTemplate, raw: []const u8) []const u8 {
-        if (std.ascii.eqlIgnoreCase(raw, "none")) {
+        if (std.ascii.eqlIgnoreCase(raw, "none") or std.ascii.eqlIgnoreCase(raw, "off")) {
             if (astStmtsContainExactStrLit(self.compiled.stmts, "off")) return "off";
             if (astStmtsContainExactStrLit(self.compiled.stmts, "none")) return "none";
             if (astStmtsContainExactStrLit(self.compiled.stmts, "low")) return "low";
