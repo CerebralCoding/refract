@@ -3759,7 +3759,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
 
     const use_suffix = (eff_draft_mode == .suffix or eff_draft_mode == .cascade);
     var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (use_suffix)
-        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = 7 })
+        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = 15 })
     else
         null;
     defer if (suffix_drafter) |*sd| sd.deinit();
@@ -3768,7 +3768,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
     const max_verify: usize = if (df_sess) |*ds|
         @max(ds.weights.config.block_size, muse.session.MAX_VERIFY_TOKENS)
     else if (use_suffix)
-        8
+        muse.session.MAX_VERIFY_TOKENS
     else
         1;
     const req_max_seq = @max(opts.max_context, effective_prompt.len + opts.max_tokens + 32);
@@ -3836,6 +3836,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
         var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
         const shared_ref = sess.sharedDFlash2Ref(&lm_head_view);
         var pending_df_ingest_n: usize = 0;
+        var df_k_ctrl = serve.q38p_backend.Q38DFlash2VerifyKController{};
 
         while (generated.items.len < opts.max_tokens and sess.pos + 1 < req_max_seq) {
             if (can_spec and generated.items.len + 2 <= opts.max_tokens and sess.pos + max_verify < req_max_seq) {
@@ -3843,48 +3844,60 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                 verify_buf[0] = cur_tok;
                 var draft_len: usize = 0;
                 var used_suffix = false;
+                var used_dflash2 = false;
+                var step_df_cap: usize = 0;
+                var step_df_eff_dl: usize = 0;
                 const remain = opts.max_tokens - generated.items.len;
 
                 const t_d0 = metal.profiler.hostTimeNs();
                 if (suffix_drafter) |*sd| {
-                    const max_suf = @min(@as(usize, 7), remain - 1);
-                    const prop = sd.propose(max_suf);
-                    if (prop.shouldUse() and prop.len >= 3) {
-                        @memcpy(verify_buf[1 .. 1 + prop.len], prop.slice());
-                        draft_len = prop.len;
-                        used_suffix = true;
-                        if (df_ptr) |ds| {
-                            if (ds.stashed_tap_count > 0) try ds.flushStashedTargetContextGpu();
-                            if (pending_df_ingest_n > 0) {
-                                if (sess.tappedHiddenRange(pending_df_ingest_n)) |tr| {
-                                    try ds.ingestTargetContextGpu(tr, pending_df_ingest_n, false);
-                                }
-                                pending_df_ingest_n = 0;
-                            }
+                    const max_suf = @min(@min(opts.draft_k, max_verify - 1), remain - 1);
+                    const min_suf: usize = if (df_ptr != null) df_k_ctrl.adaptiveCascadeMinSuffix(3) else 2;
+                    if (max_suf >= min_suf) {
+                        const prop = sd.propose(max_suf);
+                        if (prop.shouldUse() and prop.len >= min_suf) {
+                            @memcpy(verify_buf[1 .. 1 + prop.len], prop.slice());
+                            draft_len = prop.len;
+                            used_suffix = true;
                         }
                     }
                 }
                 if (draft_len == 0) {
                     if (df_ptr) |ds| {
-                        const max_k = @min(@min(opts.draft_k, max_verify - 1), @min(ds.draftLen(), remain - 1));
-                        if (max_k >= 1) {
+                        const df_cap = @min(@min(opts.draft_k, max_verify - 1), @min(ds.draftLen(), remain - 1));
+                        step_df_cap = df_cap;
+                        if (df_cap >= 1 and !df_k_ctrl.shouldSkipDraft()) {
+                            const eff_dl = df_k_ctrl.draftLimit(df_cap);
+                            step_df_eff_dl = eff_dl;
                             const df_res = if (pending_df_ingest_n > 0 or ds.stashed_tap_count > 0) blk: {
                                 const tr = if (pending_df_ingest_n > 0)
                                     (sess.tappedHiddenRange(pending_df_ingest_n) orelse metal.BufferSlice.whole(&ds.ctx_taps_buf))
                                 else
                                     metal.BufferSlice.whole(&ds.ctx_taps_buf);
-                                const r = try ds.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, shared_ref, null, null, max_k);
+                                const r = try ds.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, shared_ref, null, null, eff_dl);
                                 pending_df_ingest_n = 0;
                                 break :blk r;
-                            } else try ds.draftStepWithLimit(cur_tok, shared_ref, null, null, max_k);
+                            } else try ds.draftStepWithLimit(cur_tok, shared_ref, null, null, eff_dl);
 
-                            const take = @min(max_k, df_res.len);
-                            if (take > 0) {
-                                @memcpy(verify_buf[1 .. 1 + take], df_res.slice()[0..take]);
-                                draft_len = take;
+                            const avail_df = @min(df_res.len, eff_dl);
+                            const k = df_k_ctrl.resolveVerifyKForContext(df_res.slot_probs[0..avail_df], avail_df, sess.pos, eff_dl);
+                            if (k > 0) {
+                                @memcpy(verify_buf[1 .. 1 + k], df_res.slice()[0..k]);
+                                draft_len = k;
+                                used_dflash2 = true;
+                            } else {
+                                df_k_ctrl.recordEarlyExit(df_cap);
                             }
                         }
                     }
+                }
+                if (pending_df_ingest_n > 0) {
+                    if (df_ptr) |ds| {
+                        if (sess.tappedHiddenRange(pending_df_ingest_n)) |tr| {
+                            try ds.stashTargetContextGpu(tr, pending_df_ingest_n);
+                        }
+                    }
+                    pending_df_ingest_n = 0;
                 }
                 spec_draft_ns += metal.profiler.hostTimeNs() -| t_d0;
 
@@ -3892,15 +3905,12 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                     const saved_pos = sess.pos;
                     const verify_n = 1 + draft_len;
                     const t_v0 = metal.profiler.hostTimeNs();
-                    const all_logits = try sess.verifyTokens(verify_buf[0..verify_n]);
-                    const vocab = weights.config.vocab_size;
+                    const target_toks = try sess.verifyTokensGreedy(verify_buf[0..verify_n]);
 
                     var accepted: usize = 0;
-                    var bonus_tok: u32 = 0;
                     var hit_eos = false;
                     for (0..verify_n) |vi| {
-                        const row_lg = all_logits[vi * vocab .. (vi + 1) * vocab];
-                        const target_tok = argmaxF32(row_lg);
+                        const target_tok = target_toks[vi];
                         if (vi < draft_len and target_tok == verify_buf[vi + 1]) {
                             accepted += 1;
                             if (!opts.ignore_eos and weights.config.isStopToken(target_tok)) {
@@ -3912,13 +3922,12 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                             cur_tok = target_tok;
                             if (generated.items.len >= opts.max_tokens) break;
                         } else {
-                            bonus_tok = target_tok;
-                            if (!opts.ignore_eos and weights.config.isStopToken(bonus_tok)) {
+                            if (!opts.ignore_eos and weights.config.isStopToken(target_tok)) {
                                 hit_eos = true;
                             } else if (generated.items.len < opts.max_tokens) {
-                                try generated.append(alloc, bonus_tok);
-                                if (suffix_drafter) |*sd| try sd.appendToken(bonus_tok);
-                                cur_tok = bonus_tok;
+                                try generated.append(alloc, target_tok);
+                                if (suffix_drafter) |*sd| try sd.appendToken(target_tok);
+                                cur_tok = target_tok;
                             }
                             break;
                         }
@@ -3933,24 +3942,28 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                     if (used_suffix) {
                         if (suffix_drafter) |*sd| sd.recordOutcome(draft_len, accepted);
                     }
+                    if (used_dflash2) df_k_ctrl.recordVerifiedStep(step_df_eff_dl, draft_len, accepted, step_df_cap);
                     if (df_ptr != null) pending_df_ingest_n = kept;
                     if (hit_eos) break;
                     continue;
                 }
             }
 
-            if (df_ptr) |ds| {
-                if (ds.stashed_tap_count > 0) try ds.flushStashedTargetContextGpu();
-                if (pending_df_ingest_n > 0) {
+            if (pending_df_ingest_n > 0) {
+                if (df_ptr) |ds| {
                     if (sess.tappedHiddenRange(pending_df_ingest_n)) |tr| {
-                        try ds.ingestTargetContextGpu(tr, pending_df_ingest_n, false);
+                        try ds.stashTargetContextGpu(tr, pending_df_ingest_n);
                     }
-                    pending_df_ingest_n = 0;
                 }
+                pending_df_ingest_n = 0;
             }
-            const lg = try sess.step(cur_tok);
+            const nt = if (sampling.mode == .greedy)
+                try sess.stepGreedy(cur_tok)
+            else blk: {
+                const lg = try sess.step(cur_tok);
+                break :blk try sampleNext(alloc, lg, &sampler, sampling.mode);
+            };
             if (df_ptr != null) pending_df_ingest_n = 1;
-            const nt = try sampleNext(alloc, lg, &sampler, sampling.mode);
             if (!opts.ignore_eos and weights.config.isStopToken(nt)) break;
             try generated.append(alloc, nt);
             if (suffix_drafter) |*sd| try sd.appendToken(nt);

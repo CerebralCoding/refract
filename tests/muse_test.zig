@@ -314,6 +314,151 @@ test "muse: Metal 4 GPU vs FP64 CPU Oracle text parity (SWA wrap, NoPE, NAX pref
     }
 }
 
+test "muse: Metal 4 NAX GQA-16 hd=128 FlashAttention SDPA (direct + Split-K), fused reduce+gate+FWHT, fused post/pre-norm, and GPU greedy argmax parity" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var muse_k = try muse.MuseKernelLib.init(&device);
+    defer muse_k.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+
+    // 4 layers: [SWA(64)+RoPE x 3, Full+NoPE], GQA=16 (16 Q heads, 1 KV head), head_dim=128, hidden=512
+    const n_layers: usize = 4;
+    const lts = try alloc.alloc(muse.LayerType, n_layers);
+    const thetas = alloc.alloc(f32, n_layers) catch |err| {
+        alloc.free(lts);
+        return err;
+    };
+    for (0..n_layers) |li| {
+        if (li == n_layers - 1) {
+            lts[li] = .full_attention;
+            thetas[li] = 0.0;
+        } else {
+            lts[li] = .sliding_attention;
+            thetas[li] = 500_000.0;
+        }
+    }
+
+    var cfg = muse.MuseConfig{
+        .allocator = alloc,
+        .vocab_size = 128,
+        .hidden_size = 512,
+        .intermediate_size = 512,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 1,
+        .head_dim = 128,
+        .sliding_window = 64,
+        .rms_norm_eps = 1e-5,
+        .post_norm_eps = 1e-8,
+        .qk_scale_factor = 3.87,
+        .output_multiplier = 0.19611613513818404,
+        .final_logit_softcapping = 20.0,
+        .rope_theta = 500_000.0,
+        .max_position_embeddings = 1024,
+        .tie_word_embeddings = false,
+        .bos_token_id = 120,
+        .eos_token_id = 121,
+        .pad_token_id = 122,
+        .stop_token_ids = .{ 121, 123, 0, 0 },
+        .stop_token_count = 2,
+        .layer_types = lts,
+        .layer_rope_theta = thetas,
+        .has_vision = false,
+        .vision_config = .{},
+        .image_token_id = 124,
+        .video_token_id = 125,
+        .image_start_token_id = 126,
+        .image_end_token_id = 127,
+        .has_dflash2 = false,
+    };
+    defer cfg.deinit();
+
+    var host = try muse.MuseHostWeights.initSynthetic(alloc, cfg, 0x99_1280);
+    defer host.deinit();
+    var gpu_w = try muse.MuseMetalWeights.uploadFromHost(alloc, &device, &host);
+    defer gpu_w.deinit();
+
+    // 300-token prompt (> 256 so Split-K triggers at decode/verify, > 64 so SWA wraps, chunk=96 > 64 so direct NAX prefill triggers!)
+    var prompt: [300]u32 = undefined;
+    for (&prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 37 + 11) % 118);
+    }
+    const verify_seq = [_]u32{ 4, 19, 63, 102, 15, 87 };
+
+    const argmaxSlice = struct {
+        fn call(xs: []const f32) u32 {
+            var bi: usize = 0;
+            var bv: f32 = xs[0];
+            for (xs[1..], 1..) |v, i| {
+                if (v > bv) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            return @intCast(bi);
+        }
+    }.call;
+
+    var cpu_sess = try muse.MuseCpuSession.init(alloc, &host, 512);
+    defer cpu_sess.deinit();
+    var cpu_pre_copy: [128]f32 = undefined;
+    @memcpy(&cpu_pre_copy, try cpu_sess.prefill(&prompt));
+    var cpu_ver_lg: [verify_seq.len][128]f32 = undefined;
+    for (verify_seq, 0..) |tok, vi| {
+        const lg = try cpu_sess.stepToken(tok, true);
+        @memcpy(&cpu_ver_lg[vi], lg);
+    }
+
+    inline for (.{ metal.KvPrecision.f32, metal.KvPrecision.i8 }) |kv_prec| {
+        var gpu_sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+            .max_seq = 512,
+            .max_prefill_chunk = 96,
+            .max_verify_tokens = 16,
+            .kv_precision = kv_prec,
+        });
+        defer gpu_sess.deinit();
+
+        const min_cos: f64 = if (kv_prec == .f32) 0.995 else 0.990;
+
+        // 1. Multi-chunk prefill: 96 + 96 + 96 (direct NAX SDPA) + 12 (Split-K NAX SDPA + fused reduce+gate+FWHT I8)
+        const gpu_pre_lg = try gpu_sess.prefill(&prompt);
+        try testing.expect(cosineSimilarity(&cpu_pre_copy, gpu_pre_lg) > min_cos);
+
+        var snap = try gpu_sess.savePrefixSnapshot(alloc);
+        defer snap.deinit();
+
+        // 2. Single-token decode M=1 (Split-K NAX SDPA + fused reduce+gate+FWHT F32 + fused post/pre-norm F32)
+        const gpu_step0_lg = try gpu_sess.step(verify_seq[0]);
+        try testing.expect(cosineSimilarity(&cpu_ver_lg[0], gpu_step0_lg) > min_cos);
+        const expected_step0_tok = argmaxSlice(gpu_step0_lg);
+
+        // 3. stepGreedy() exact match vs argmax(step())
+        try gpu_sess.restorePrefixSnapshot(&snap);
+        const greedy_step0_tok = try gpu_sess.stepGreedy(verify_seq[0]);
+        try testing.expectEqual(expected_step0_tok, greedy_step0_tok);
+
+        // 4. Parallel verifyTokens(M=6) (Split-K NAX SDPA + fused reduce+gate+FWHT I8 + fused post/pre-norm I8)
+        // W8A8 NAX quantizes activations to per-row INT8 across 4 layers + lm_head vs FP64 CPU oracle.
+        const ver_min_cos: f64 = if (kv_prec == .f32) 0.990 else 0.985;
+        try gpu_sess.restorePrefixSnapshot(&snap);
+        const gpu_ver_all = try gpu_sess.verifyTokens(&verify_seq);
+        var expected_ver_toks: [verify_seq.len]u32 = undefined;
+        for (0..verify_seq.len) |vi| {
+            const row = gpu_ver_all[vi * cfg.vocab_size .. (vi + 1) * cfg.vocab_size];
+            try testing.expect(cosineSimilarity(&cpu_ver_lg[vi], row) > ver_min_cos);
+            expected_ver_toks[vi] = argmaxSlice(row);
+        }
+
+        // 5. verifyTokensGreedy(M=6) exact match on ALL 6 rows vs argmax(verifyTokens())
+        try gpu_sess.restorePrefixSnapshot(&snap);
+        const greedy_ver_toks = try gpu_sess.verifyTokensGreedy(&verify_seq);
+        try testing.expectEqualSlices(u32, &expected_ver_toks, greedy_ver_toks);
+    }
+}
+
 test "muse: Metal 4 GPU vs FP64 CPU Oracle Vision Tower parity (non-square grid + ij pos + 2D RoPE + multimodal prefill)" {
     const alloc = testing.allocator;
 

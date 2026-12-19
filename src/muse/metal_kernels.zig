@@ -64,6 +64,35 @@ const MusePostNormParams = extern struct {
     _pad0: u32 = 0,
 };
 
+const MuseReduceGateFwhtParams = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    num_splits: u32,
+    q_dim: u32,
+    num_blocks: u32,
+    seed: u32,
+    _pad0: u32 = 0,
+};
+
+const MuseFusedPostPreNormParams = extern struct {
+    seq_len: u32,
+    hidden_size: u32,
+    num_blocks: u32,
+    seed: u32,
+    post_eps: f32,
+    pre_eps: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+const MuseArgmaxParams = extern struct {
+    rows: u32,
+    vocab_size: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 const MuseLogitPostParams = extern struct {
     count: u32,
     output_multiplier: f32,
@@ -155,6 +184,15 @@ pub const MuseKernelLib = struct {
     qk_norm_rope_kv_write: Pipeline,
     sdpa_splitk: Pipeline,
     sdpa_reduce: Pipeline,
+    sdpa_nax_hd128_f32: ?Pipeline,
+    sdpa_nax_hd128_i8: ?Pipeline,
+    sdpa_nax_hd128_splitk_f32: ?Pipeline,
+    sdpa_nax_hd128_splitk_i8: ?Pipeline,
+    sdpa_reduce_gate_fwht_f32: Pipeline,
+    sdpa_reduce_gate_fwht_i8_pc: Pipeline,
+    post_norm_res_pre_norm_rot_f32: Pipeline,
+    post_norm_res_pre_norm_i8_pc: Pipeline,
+    argmax_rows_f32: Pipeline,
     post_norm_add_residual: Pipeline,
     logit_scale_softcap: Pipeline,
     copy_tap_hidden: Pipeline,
@@ -182,6 +220,28 @@ pub const MuseKernelLib = struct {
         errdefer p_splitk.deinit();
         var p_reduce = try lib.createPipeline("muse_sdpa_reduce");
         errdefer p_reduce.deinit();
+
+        const supports_nax = device.info.supports_apple10 and device.info.supports_metal4;
+        var p_nax_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_f32") catch null else null;
+        errdefer if (p_nax_f32) |*p| p.deinit();
+        var p_nax_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_i8") catch null else null;
+        errdefer if (p_nax_i8) |*p| p.deinit();
+        var p_nax_sk_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_f32") catch null else null;
+        errdefer if (p_nax_sk_f32) |*p| p.deinit();
+        var p_nax_sk_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_i8") catch null else null;
+        errdefer if (p_nax_sk_i8) |*p| p.deinit();
+
+        var p_rgf_f32 = try lib.createPipeline("muse_sdpa_reduce_gate_fwht_f32");
+        errdefer p_rgf_f32.deinit();
+        var p_rgf_i8 = try lib.createPipeline("muse_sdpa_reduce_gate_fwht_i8_pc");
+        errdefer p_rgf_i8.deinit();
+        var p_ppn_f32 = try lib.createPipeline("muse_post_norm_res_pre_norm_rot_f32");
+        errdefer p_ppn_f32.deinit();
+        var p_ppn_i8 = try lib.createPipeline("muse_post_norm_res_pre_norm_i8_pc");
+        errdefer p_ppn_i8.deinit();
+        var p_argmax = try lib.createPipeline("muse_argmax_rows_f32");
+        errdefer p_argmax.deinit();
+
         var p_post = try lib.createPipeline("muse_post_norm_add_residual");
         errdefer p_post.deinit();
         var p_logit = try lib.createPipeline("muse_logit_scale_softcap");
@@ -213,6 +273,15 @@ pub const MuseKernelLib = struct {
             .qk_norm_rope_kv_write = p_qk,
             .sdpa_splitk = p_splitk,
             .sdpa_reduce = p_reduce,
+            .sdpa_nax_hd128_f32 = p_nax_f32,
+            .sdpa_nax_hd128_i8 = p_nax_i8,
+            .sdpa_nax_hd128_splitk_f32 = p_nax_sk_f32,
+            .sdpa_nax_hd128_splitk_i8 = p_nax_sk_i8,
+            .sdpa_reduce_gate_fwht_f32 = p_rgf_f32,
+            .sdpa_reduce_gate_fwht_i8_pc = p_rgf_i8,
+            .post_norm_res_pre_norm_rot_f32 = p_ppn_f32,
+            .post_norm_res_pre_norm_i8_pc = p_ppn_i8,
+            .argmax_rows_f32 = p_argmax,
             .post_norm_add_residual = p_post,
             .logit_scale_softcap = p_logit,
             .copy_tap_hidden = p_tap,
@@ -241,6 +310,15 @@ pub const MuseKernelLib = struct {
         self.copy_tap_hidden.deinit();
         self.logit_scale_softcap.deinit();
         self.post_norm_add_residual.deinit();
+        self.argmax_rows_f32.deinit();
+        self.post_norm_res_pre_norm_i8_pc.deinit();
+        self.post_norm_res_pre_norm_rot_f32.deinit();
+        self.sdpa_reduce_gate_fwht_i8_pc.deinit();
+        self.sdpa_reduce_gate_fwht_f32.deinit();
+        if (self.sdpa_nax_hd128_splitk_i8) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_splitk_f32) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_i8) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_f32) |*p| p.deinit();
         self.sdpa_reduce.deinit();
         self.sdpa_splitk.deinit();
         self.qk_norm_rope_kv_write.deinit();
@@ -412,6 +490,400 @@ pub const MuseKernelLib = struct {
             .{ 32, 1, 1 },
             &.{ partial_out.binding(0), partial_m.binding(1), partial_l.binding(2), attn_out.binding(3) },
             &.{BytesBinding.fromValue(MuseSdpaParams, &params, 4)},
+        );
+    }
+
+    pub fn hasSdpaNaxHd128(self: *const MuseKernelLib) bool {
+        return self.sdpa_nax_hd128_f32 != null and
+            self.sdpa_nax_hd128_i8 != null and
+            self.sdpa_nax_hd128_splitk_f32 != null and
+            self.sdpa_nax_hd128_splitk_i8 != null;
+    }
+
+    fn naxSdpaGridShape(seq_len: usize, n_heads: usize, n_kv_heads: usize) struct { n_h_groups: usize, num_q_tiles: usize } {
+        const gqa = n_heads / n_kv_heads;
+        const heads_per_tg: usize = if (gqa <= 32 and (32 % gqa) == 0)
+            gqa
+        else if (gqa % 16 == 0)
+            16
+        else if (gqa % 8 == 0)
+            8
+        else
+            1;
+        const toks_per_tg: usize = 32 / heads_per_tg;
+        return .{
+            .n_h_groups = n_heads / heads_per_tg,
+            .num_q_tiles = (seq_len + toks_per_tg - 1) / toks_per_tg,
+        };
+    }
+
+    /// Direct Metal 4 NAX GQA-grouped FlashAttention SDPA (`head_dim == 128`, no split-K buffer).
+    pub fn encodeSdpaNaxHd128(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        attn_out: BufferSlice,
+        seq_len: usize,
+        start_pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        kv_cap: usize,
+        sliding_window: usize,
+        kv_is_i8: bool,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseSdpaParams{
+            .seq_len = try checkedU32(seq_len),
+            .start_pos = try checkedU32(start_pos),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = 128,
+            .kv_cap = try checkedU32(kv_cap),
+            .sliding_window = try checkedU32(sliding_window),
+            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .num_splits = 1,
+            .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, 128.0)),
+        };
+        const g = naxSdpaGridShape(seq_len, n_heads, n_kv_heads);
+        if (kv_is_i8) {
+            const pipe = &(self.sdpa_nax_hd128_i8 orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q_buf.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    k_scales.binding(3),
+                    v_scales.binding(4),
+                    attn_out.binding(5),
+                },
+                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+            );
+        } else {
+            const pipe = &(self.sdpa_nax_hd128_f32 orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q_buf.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    attn_out.binding(3),
+                },
+                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 4)},
+            );
+        }
+    }
+
+    /// Split-K Metal 4 NAX GQA-grouped FlashAttention SDPA (`head_dim == 128`).
+    /// Writes partials to `(partial_out, partial_m, partial_l)`; caller follows with a barrier + reduce (or fused reduce+gate+FWHT).
+    pub fn encodeSdpaNaxHd128SplitK(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_m: BufferSlice,
+        partial_l: BufferSlice,
+        seq_len: usize,
+        start_pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        kv_cap: usize,
+        sliding_window: usize,
+        kv_is_i8: bool,
+        num_splits: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseSdpaParams{
+            .seq_len = try checkedU32(seq_len),
+            .start_pos = try checkedU32(start_pos),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = 128,
+            .kv_cap = try checkedU32(kv_cap),
+            .sliding_window = try checkedU32(sliding_window),
+            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .num_splits = try checkedU32(num_splits),
+            .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, 128.0)),
+        };
+        const g = naxSdpaGridShape(seq_len, n_heads, n_kv_heads);
+        if (kv_is_i8) {
+            const pipe = &(self.sdpa_nax_hd128_splitk_i8 orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(g.n_h_groups), @intCast(num_splits), @intCast(g.num_q_tiles) },
+                .{ 128, 1, 1 },
+                &.{
+                    q_buf.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    k_scales.binding(3),
+                    v_scales.binding(4),
+                    partial_out.binding(5),
+                    partial_m.binding(6),
+                    partial_l.binding(7),
+                },
+                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
+            );
+        } else {
+            const pipe = &(self.sdpa_nax_hd128_splitk_f32 orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(g.n_h_groups), @intCast(num_splits), @intCast(g.num_q_tiles) },
+                .{ 128, 1, 1 },
+                &.{
+                    q_buf.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    partial_out.binding(3),
+                    partial_m.binding(4),
+                    partial_l.binding(5),
+                },
+                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+            );
+        }
+    }
+
+    pub fn encodeSdpaReduce(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_m: BufferSlice,
+        partial_l: BufferSlice,
+        attn_out: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseSdpaParams{
+            .seq_len = try checkedU32(seq_len),
+            .start_pos = 0,
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = 1,
+            .head_dim = try checkedU32(head_dim),
+            .kv_cap = 1,
+            .sliding_window = 0,
+            .kv_is_i8 = 0,
+            .num_splits = try checkedU32(num_splits),
+            .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce,
+            .{ @intCast(n_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ partial_out.binding(0), partial_m.binding(1), partial_l.binding(2), attn_out.binding(3) },
+            &.{BytesBinding.fromValue(MuseSdpaParams, &params, 4)},
+        );
+    }
+
+    pub fn canFuseReduceGateFwht(self: *const MuseKernelLib, n_heads: usize, head_dim: usize, use_i8: bool) bool {
+        const q_dim = n_heads * head_dim;
+        if (q_dim == 0 or (q_dim % config_mod.HINT8_BLOCK_SIZE) != 0 or (head_dim % 8) != 0) return false;
+        const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
+        if (num_blocks == 0 or num_blocks > 32) return false;
+        const max_tg = if (use_i8)
+            self.sdpa_reduce_gate_fwht_i8_pc.max_total_threads_per_threadgroup
+        else
+            self.sdpa_reduce_gate_fwht_f32.max_total_threads_per_threadgroup;
+        return @as(u64, @intCast(num_blocks * 32)) <= max_tg;
+    }
+
+    pub fn encodeSdpaReduceGateFwhtF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_m: BufferSlice,
+        partial_l: BufferSlice,
+        gate_buf: BufferSlice,
+        out_rot: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const q_dim = n_heads * head_dim;
+        const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseReduceGateFwhtParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = try checkedU32(num_splits),
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce_gate_fwht_f32,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ @intCast(num_blocks * 32), 1, 1 },
+            &.{ partial_out.binding(0), partial_m.binding(1), partial_l.binding(2), gate_buf.binding(3), out_rot.binding(4) },
+            &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeSdpaReduceGateFwhtI8Pc(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_m: BufferSlice,
+        partial_l: BufferSlice,
+        gate_buf: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const q_dim = n_heads * head_dim;
+        const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseReduceGateFwhtParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = try checkedU32(num_splits),
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce_gate_fwht_i8_pc,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ @intCast(num_blocks * 32), 1, 1 },
+            &.{
+                partial_out.binding(0),
+                partial_m.binding(1),
+                partial_l.binding(2),
+                gate_buf.binding(3),
+                out_i8.binding(4),
+                out_scales.binding(5),
+            },
+            &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 6)},
+        );
+    }
+
+    pub fn canFusePostPreNorm(self: *const MuseKernelLib, hidden_size: usize, use_i8: bool) bool {
+        if (hidden_size == 0 or (hidden_size % config_mod.HINT8_BLOCK_SIZE) != 0) return false;
+        const num_blocks = hidden_size / config_mod.HINT8_BLOCK_SIZE;
+        if (num_blocks == 0 or num_blocks > 32) return false;
+        const max_tg = if (use_i8)
+            self.post_norm_res_pre_norm_i8_pc.max_total_threads_per_threadgroup
+        else
+            self.post_norm_res_pre_norm_rot_f32.max_total_threads_per_threadgroup;
+        return @as(u64, @intCast(num_blocks * 32)) <= max_tg;
+    }
+
+    pub fn encodePostNormResPreNormRotF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        residual: BufferSlice,
+        branch: BufferSlice,
+        post_norm_w: BufferSlice,
+        pre_norm_w: BufferSlice,
+        out_rot: BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        post_eps: f32,
+        pre_eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const num_blocks = hidden_size / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseFusedPostPreNormParams{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+            .post_eps = post_eps,
+            .pre_eps = pre_eps,
+        };
+        try enc.dispatchThreadgroups(
+            &self.post_norm_res_pre_norm_rot_f32,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ @intCast(num_blocks * 32), 1, 1 },
+            &.{ residual.binding(0), branch.binding(1), post_norm_w.binding(2), pre_norm_w.binding(3), out_rot.binding(4) },
+            &.{BytesBinding.fromValue(MuseFusedPostPreNormParams, &params, 5)},
+        );
+    }
+
+    pub fn encodePostNormResPreNormI8Pc(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        residual: BufferSlice,
+        branch: BufferSlice,
+        post_norm_w: BufferSlice,
+        pre_norm_w: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        post_eps: f32,
+        pre_eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const num_blocks = hidden_size / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseFusedPostPreNormParams{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+            .post_eps = post_eps,
+            .pre_eps = pre_eps,
+        };
+        try enc.dispatchThreadgroups(
+            &self.post_norm_res_pre_norm_i8_pc,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ @intCast(num_blocks * 32), 1, 1 },
+            &.{
+                residual.binding(0),
+                branch.binding(1),
+                post_norm_w.binding(2),
+                pre_norm_w.binding(3),
+                out_i8.binding(4),
+                out_scales.binding(5),
+            },
+            &.{BytesBinding.fromValue(MuseFusedPostPreNormParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeArgmaxRowsF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        out_tokens: BufferSlice,
+        rows: usize,
+        vocab_size: usize,
+    ) MetalError!void {
+        if (rows == 0 or vocab_size == 0) return;
+        const params = MuseArgmaxParams{
+            .rows = try checkedU32(rows),
+            .vocab_size = try checkedU32(vocab_size),
+        };
+        const tg: u64 = @min(@as(u64, 256), self.argmax_rows_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.argmax_rows_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{ logits.binding(0), out_tokens.binding(1) },
+            &.{BytesBinding.fromValue(MuseArgmaxParams, &params, 2)},
         );
     }
 

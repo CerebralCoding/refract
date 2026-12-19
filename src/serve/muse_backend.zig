@@ -26,7 +26,7 @@ pub const MuseServeConfig = struct {
     prefill_chunk: usize = DEFAULT_MUSE_PREFILL_CHUNK,
     kv_precision: KvPrecision = .i8,
     draft_mode: DraftMode = .cascade,
-    draft_k: usize = 7,
+    draft_k: usize = 15,
     dflash2_dir: ?[]const u8 = null,
     verify_checksum: bool = false,
 };
@@ -138,7 +138,7 @@ pub const MuseServeEngine = struct {
         const logit_scratch = try allocator.alloc(f32, weights.config.vocab_size);
         errdefer allocator.free(logit_scratch);
 
-        var suffix = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = 7 });
+        var suffix = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = 15 });
         errdefer suffix.deinit();
 
         self.* = .{
@@ -483,10 +483,12 @@ pub const MuseServeEngine = struct {
         if (use_suffix) try self.suffix_drafter.appendToken(cur_tok);
         emitted += 1;
 
-        const can_spec = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties() and
-            req.sampling.mode == .greedy and (df_ptr != null or use_suffix));
+        const can_fast_greedy = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties() and
+            req.sampling.mode == .greedy);
+        const can_spec = (can_fast_greedy and (df_ptr != null or use_suffix));
         const shared_ref = self.session.sharedDFlash2Ref(&self.lm_head_view);
         var pending_df_ingest_n: usize = 0;
+        var df_k_ctrl = q38p_backend.Q38DFlash2VerifyKController{};
 
         while (emitted < req.max_new_tokens) {
             if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
@@ -503,68 +505,82 @@ pub const MuseServeEngine = struct {
                 verify_buf[0] = cur_tok;
                 var draft_len: usize = 0;
                 var used_suffix = false;
+                var used_dflash2 = false;
+                var step_df_cap: usize = 0;
+                var step_df_eff_dl: usize = 0;
 
-                // 1. Try SuffixDecoding first (free CPU draft on repetitive/code spans)
+                // 1. Try SuffixDecoding first (free CPU draft on repetitive/code/JSON spans)
                 if (use_suffix) {
-                    const max_suf = @min(@as(usize, 7), req.max_new_tokens - emitted - 1);
-                    const prop = self.suffix_drafter.propose(max_suf);
-                    if (prop.shouldUse() and prop.len >= 3) {
-                        @memcpy(verify_buf[1 .. 1 + prop.len], prop.slice());
-                        draft_len = prop.len;
-                        used_suffix = true;
-                        if (df_ptr) |ds| {
-                            if (ds.stashed_tap_count > 0) try ds.flushStashedTargetContextGpu();
-                            if (pending_df_ingest_n > 0) {
-                                if (self.session.tappedHiddenRange(pending_df_ingest_n)) |tr| {
-                                    try ds.ingestTargetContextGpu(tr, pending_df_ingest_n, false);
-                                }
-                                pending_df_ingest_n = 0;
-                            }
+                    const max_suf = @min(
+                        @min(self.config.draft_k, self.session.session_cfg.max_verify_tokens - 1),
+                        req.max_new_tokens - emitted - 1,
+                    );
+                    const min_suf: usize = if (df_ptr != null) df_k_ctrl.adaptiveCascadeMinSuffix(3) else 2;
+                    if (max_suf >= min_suf) {
+                        const prop = self.suffix_drafter.propose(max_suf);
+                        if (prop.shouldUse() and prop.len >= min_suf) {
+                            @memcpy(verify_buf[1 .. 1 + prop.len], prop.slice());
+                            draft_len = prop.len;
+                            used_suffix = true;
                         }
                     }
                 }
 
-                // 2. Otherwise use DFlash-2 block-diffusion drafter
+                // 2. Otherwise use DFlash-2 block-diffusion drafter with adaptive verify-K control
                 if (draft_len == 0) {
                     if (df_ptr) |ds| {
-                        const max_k = @min(
+                        const df_cap = @min(
                             @min(self.config.draft_k, self.session.session_cfg.max_verify_tokens - 1),
                             @min(ds.draftLen(), req.max_new_tokens - emitted - 1),
                         );
-                        if (max_k >= 1) {
+                        step_df_cap = df_cap;
+                        if (df_cap >= 1 and !df_k_ctrl.shouldSkipDraft()) {
+                            const eff_dl = df_k_ctrl.draftLimit(df_cap);
+                            step_df_eff_dl = eff_dl;
                             const df_res = if (pending_df_ingest_n > 0 or ds.stashed_tap_count > 0) blk: {
                                 const tr = if (pending_df_ingest_n > 0)
                                     (self.session.tappedHiddenRange(pending_df_ingest_n) orelse metal.BufferSlice.whole(&ds.ctx_taps_buf))
                                 else
                                     metal.BufferSlice.whole(&ds.ctx_taps_buf);
-                                const r = try ds.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, shared_ref, null, null, max_k);
+                                const r = try ds.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, shared_ref, null, null, eff_dl);
                                 pending_df_ingest_n = 0;
                                 break :blk r;
-                            } else try ds.draftStepWithLimit(cur_tok, shared_ref, null, null, max_k);
+                            } else try ds.draftStepWithLimit(cur_tok, shared_ref, null, null, eff_dl);
 
-                            const take = @min(max_k, df_res.len);
-                            if (take > 0) {
-                                @memcpy(verify_buf[1 .. 1 + take], df_res.slice()[0..take]);
-                                draft_len = take;
+                            const avail_df = @min(df_res.len, eff_dl);
+                            const k = df_k_ctrl.resolveVerifyKForContext(df_res.slot_probs[0..avail_df], avail_df, self.session.pos, eff_dl);
+                            if (k > 0) {
+                                @memcpy(verify_buf[1 .. 1 + k], df_res.slice()[0..k]);
+                                draft_len = k;
+                                used_dflash2 = true;
+                            } else {
+                                df_k_ctrl.recordEarlyExit(df_cap);
                             }
                         }
                     }
                 }
 
+                // Async tap stash on suffix hit or skipped/early-exit M=1 step (zero extra DFlash-2 forward!)
+                if (pending_df_ingest_n > 0) {
+                    if (df_ptr) |ds| {
+                        if (self.session.tappedHiddenRange(pending_df_ingest_n)) |tr| {
+                            try ds.stashTargetContextGpu(tr, pending_df_ingest_n);
+                        }
+                    }
+                    pending_df_ingest_n = 0;
+                }
+
                 if (draft_len > 0) {
                     const saved_pos = self.session.pos;
                     const verify_n = 1 + draft_len;
-                    const all_logits = try self.session.verifyTokens(verify_buf[0..verify_n]);
+                    const target_toks = try self.session.verifyTokensGreedy(verify_buf[0..verify_n]);
                     self.spec_proposed += draft_len;
 
                     var accepted: usize = 0;
-                    var bonus_tok: u32 = 0;
                     var hit_eos = false;
-                    const vocab = mc.vocab_size;
 
                     for (0..verify_n) |vi| {
-                        const row_logits = all_logits[vi * vocab .. (vi + 1) * vocab];
-                        const target_tok = argmaxF32(row_logits);
+                        const target_tok = target_toks[vi];
                         if (vi < draft_len and target_tok == verify_buf[vi + 1]) {
                             accepted += 1;
                             if (self.isStop(req, target_tok)) {
@@ -577,14 +593,13 @@ pub const MuseServeEngine = struct {
                             cur_tok = target_tok;
                             if (emitted >= req.max_new_tokens) break;
                         } else {
-                            bonus_tok = target_tok;
-                            if (self.isStop(req, bonus_tok)) {
+                            if (self.isStop(req, target_tok)) {
                                 hit_eos = true;
                             } else if (emitted < req.max_new_tokens) {
-                                try req.emitter.push(bonus_tok, null);
-                                if (use_suffix) try self.suffix_drafter.appendToken(bonus_tok);
+                                try req.emitter.push(target_tok, null);
+                                if (use_suffix) try self.suffix_drafter.appendToken(target_tok);
                                 emitted += 1;
-                                cur_tok = bonus_tok;
+                                cur_tok = target_tok;
                             }
                             break;
                         }
@@ -592,6 +607,7 @@ pub const MuseServeEngine = struct {
 
                     self.spec_accepted += accepted;
                     if (used_suffix) self.suffix_drafter.recordOutcome(draft_len, accepted);
+                    if (used_dflash2) df_k_ctrl.recordVerifiedStep(step_df_eff_dl, draft_len, accepted, step_df_cap);
                     const kept = 1 + accepted;
                     self.session.rollbackTo(saved_pos + kept);
                     if (df_ptr != null) pending_df_ingest_n = kept;
@@ -603,29 +619,40 @@ pub const MuseServeEngine = struct {
                 }
             }
 
-            // Standard single-token decode step
-            if (df_ptr) |ds| {
-                if (ds.stashed_tap_count > 0) try ds.flushStashedTargetContextGpu();
-                if (pending_df_ingest_n > 0) {
+            // Standard single-token decode step (async tap stash if DFlash-2 active)
+            if (pending_df_ingest_n > 0) {
+                if (df_ptr) |ds| {
                     if (self.session.tappedHiddenRange(pending_df_ingest_n)) |tr| {
-                        try ds.ingestTargetContextGpu(tr, pending_df_ingest_n, false);
+                        try ds.stashTargetContextGpu(tr, pending_df_ingest_n);
                     }
-                    pending_df_ingest_n = 0;
                 }
+                pending_df_ingest_n = 0;
             }
-            const logits = try self.session.step(cur_tok);
-            if (df_ptr != null) pending_df_ingest_n = 1;
-            const next = try self.sampleFromLogits(logits, &sampler, &pen_state, req);
-            cur_tok = next.tok;
-            if (self.isStop(req, cur_tok)) {
-                stop_reason = .eos;
-                break;
+            if (can_fast_greedy) {
+                cur_tok = try self.session.stepGreedy(cur_tok);
+                if (df_ptr != null) pending_df_ingest_n = 1;
+                if (self.isStop(req, cur_tok)) {
+                    stop_reason = .eos;
+                    break;
+                }
+                try req.emitter.push(cur_tok, null);
+                if (use_suffix) try self.suffix_drafter.appendToken(cur_tok);
+                emitted += 1;
+            } else {
+                const logits = try self.session.step(cur_tok);
+                if (df_ptr != null) pending_df_ingest_n = 1;
+                const next = try self.sampleFromLogits(logits, &sampler, &pen_state, req);
+                cur_tok = next.tok;
+                if (self.isStop(req, cur_tok)) {
+                    stop_reason = .eos;
+                    break;
+                }
+                try req.emitter.push(cur_tok, next.logprob);
+                if (req.mask) |m| m.advanceToken(cur_tok);
+                if (req.sampling.hasPenalties()) try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+                if (use_suffix) try self.suffix_drafter.appendToken(cur_tok);
+                emitted += 1;
             }
-            try req.emitter.push(cur_tok, next.logprob);
-            if (req.mask) |m| m.advanceToken(cur_tok);
-            if (req.sampling.hasPenalties()) try pen_state.recordGeneratedToken(self.allocator, cur_tok);
-            if (use_suffix) try self.suffix_drafter.appendToken(cur_tok);
-            emitted += 1;
         }
 
         return .{
@@ -641,15 +668,3 @@ pub const MuseServeEngine = struct {
         return total;
     }
 };
-
-fn argmaxF32(xs: []const f32) u32 {
-    var bi: usize = 0;
-    var bv: f32 = xs[0];
-    for (xs[1..], 1..) |v, i| {
-        if (v > bv) {
-            bv = v;
-            bi = i;
-        }
-    }
-    return @intCast(bi);
-}
