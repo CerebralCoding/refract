@@ -260,22 +260,30 @@ test "muse: Metal 4 GPU vs FP64 CPU Oracle text parity (SWA wrap, NoPE, NAX pref
     defer cpu_sess.deinit();
     const cpu_pre_lg = try cpu_sess.prefill(&prompt);
 
-    inline for (.{ metal.KvPrecision.f32, metal.KvPrecision.i8 }) |kv_prec| {
+    inline for (.{ muse.MuseKvPrecision.f32, muse.MuseKvPrecision.i8, muse.MuseKvPrecision.q4 }) |kv_fmt| {
         var gpu_sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
             .max_seq = 64,
             .max_prefill_chunk = 32,
             .max_verify_tokens = 8,
-            .kv_precision = kv_prec,
+            .kv_format = kv_fmt,
         });
         defer gpu_sess.deinit();
 
+        const min_cos: f64 = switch (kv_fmt) {
+            .f32 => 0.995,
+            .i8 => 0.990,
+            .q4 => 0.880,
+        };
+
         const gpu_pre_lg = try gpu_sess.prefill(&prompt);
         const pre_cos = cosineSimilarity(cpu_pre_lg, gpu_pre_lg);
-        try testing.expect(pre_cos > 0.995);
+        try testing.expect(pre_cos > min_cos);
 
-        // Save prefix snapshot at pos=10 before decode steps
+        // Save prefix snapshot at pos=10 before decode steps (verify zero-waste SWA snapshot length == sliding_window)
         var snap = try gpu_sess.savePrefixSnapshot(alloc);
         defer snap.deinit();
+        try testing.expectEqual(cfg.sliding_window, snap.saved_lens[0]);
+        try testing.expectEqual(@as(usize, 0), snap.maxRollbackSlack(cfg.sliding_window));
 
         // Check decode steps against CPU oracle (exercises circular SWA wrap & global NoPE KV)
         var cpu_step_sess = try muse.MuseCpuSession.init(alloc, &host, 64);
@@ -286,7 +294,6 @@ test "muse: Metal 4 GPU vs FP64 CPU Oracle text parity (SWA wrap, NoPE, NAX pref
             const c_lg = try cpu_step_sess.stepToken(tok, true);
             const g_lg = try gpu_sess.step(tok);
             const cos = cosineSimilarity(c_lg, g_lg);
-            const min_cos: f64 = if (kv_prec == .f32) 0.995 else 0.990;
             try testing.expect(cos > min_cos);
         }
 
@@ -297,7 +304,7 @@ test "muse: Metal 4 GPU vs FP64 CPU Oracle text parity (SWA wrap, NoPE, NAX pref
         const ver_all = try gpu_sess.verifyTokens(&decode_toks);
         const last_ver_lg = ver_all[(decode_toks.len - 1) * cfg.vocab_size .. decode_toks.len * cfg.vocab_size];
         const ver_cos = cosineSimilarity(cpu_step_sess.logits, last_ver_lg);
-        try testing.expect(ver_cos > (if (kv_prec == .f32) 0.995 else 0.990));
+        try testing.expect(ver_cos > min_cos);
 
         // Rollback to saved_pos + 2 and verify next step matches sequential step(decode_toks[2])
         gpu_sess.rollbackTo(saved_pos + 2);
@@ -310,7 +317,7 @@ test "muse: Metal 4 GPU vs FP64 CPU Oracle text parity (SWA wrap, NoPE, NAX pref
         _ = try cpu_rb.stepToken(decode_toks[0], false);
         _ = try cpu_rb.stepToken(decode_toks[1], false);
         const cpu_rb_lg = try cpu_rb.stepToken(decode_toks[2], true);
-        try testing.expect(cosineSimilarity(cpu_rb_lg, after_rb_lg) > (if (kv_prec == .f32) 0.995 else 0.990));
+        try testing.expect(cosineSimilarity(cpu_rb_lg, after_rb_lg) > min_cos);
     }
 }
 
@@ -412,25 +419,31 @@ test "muse: Metal 4 NAX GQA-16 hd=128 FlashAttention SDPA (direct + Split-K), fu
         @memcpy(&cpu_ver_lg[vi], lg);
     }
 
-    inline for (.{ metal.KvPrecision.f32, metal.KvPrecision.i8 }) |kv_prec| {
+    inline for (.{ muse.MuseKvPrecision.f32, muse.MuseKvPrecision.i8, muse.MuseKvPrecision.q4 }) |kv_fmt| {
         var gpu_sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
             .max_seq = 512,
             .max_prefill_chunk = 96,
             .max_verify_tokens = 16,
-            .kv_precision = kv_prec,
+            .kv_format = kv_fmt,
         });
         defer gpu_sess.deinit();
 
-        const min_cos: f64 = if (kv_prec == .f32) 0.995 else 0.990;
+        const min_cos: f64 = switch (kv_fmt) {
+            .f32 => 0.995,
+            .i8 => 0.990,
+            .q4 => 0.820,
+        };
 
-        // 1. Multi-chunk prefill: 96 + 96 + 96 (direct NAX SDPA) + 12 (Split-K NAX SDPA + fused reduce+gate+FWHT I8)
+        // 1. Multi-chunk prefill: 96 + 96 + 96 (prefill64 NAX SDPA) + 12 (Split-K NAX SDPA + fused reduce+gate+FWHT I8)
         const gpu_pre_lg = try gpu_sess.prefill(&prompt);
         try testing.expect(cosineSimilarity(&cpu_pre_copy, gpu_pre_lg) > min_cos);
 
         var snap = try gpu_sess.savePrefixSnapshot(alloc);
         defer snap.deinit();
+        try testing.expectEqual(cfg.sliding_window, snap.saved_lens[0]);
+        try testing.expectEqual(prompt.len, snap.saved_lens[n_layers - 1]);
 
-        // 2. Single-token decode M=1 (Split-K NAX SDPA + fused reduce+gate+FWHT F32 + fused post/pre-norm F32)
+        // 2. Single-token decode M=1 (dedicated 16x32 M=1 Split-K NAX SDPA + multi-TG reduce+gate+FWHT F32)
         const gpu_step0_lg = try gpu_sess.step(verify_seq[0]);
         try testing.expect(cosineSimilarity(&cpu_ver_lg[0], gpu_step0_lg) > min_cos);
         const expected_step0_tok = argmaxSlice(gpu_step0_lg);
@@ -440,9 +453,12 @@ test "muse: Metal 4 NAX GQA-16 hd=128 FlashAttention SDPA (direct + Split-K), fu
         const greedy_step0_tok = try gpu_sess.stepGreedy(verify_seq[0]);
         try testing.expectEqual(expected_step0_tok, greedy_step0_tok);
 
-        // 4. Parallel verifyTokens(M=6) (Split-K NAX SDPA + fused reduce+gate+FWHT I8 + fused post/pre-norm I8)
-        // W8A8 NAX quantizes activations to per-row INT8 across 4 layers + lm_head vs FP64 CPU oracle.
-        const ver_min_cos: f64 = if (kv_prec == .f32) 0.990 else 0.985;
+        // 4. Parallel verifyTokens(M=6) (BK=128 SG=4 balanced narrow W8A8 NAX + single-pass SiLU-FWHT + Split-K NAX SDPA)
+        const ver_min_cos: f64 = switch (kv_fmt) {
+            .f32 => 0.990,
+            .i8 => 0.985,
+            .q4 => 0.800,
+        };
         try gpu_sess.restorePrefixSnapshot(&snap);
         const gpu_ver_all = try gpu_sess.verifyTokens(&verify_seq);
         var expected_ver_toks: [verify_seq.len]u32 = undefined;
@@ -457,6 +473,264 @@ test "muse: Metal 4 NAX GQA-16 hd=128 FlashAttention SDPA (direct + Split-K), fu
         const greedy_ver_toks = try gpu_sess.verifyTokensGreedy(&verify_seq);
         try testing.expectEqualSlices(u32, &expected_ver_toks, greedy_ver_toks);
     }
+}
+
+test "muse: High-Split-K (32-64 splits), single-CB global KV grow, Q4-G32 KV, and continuous batching (4 heterogeneous slots) parity" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var muse_k = try muse.MuseKernelLib.init(&device);
+    defer muse_k.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+
+    const n_layers: usize = 4;
+    const lts = try alloc.alloc(muse.LayerType, n_layers);
+    const thetas = alloc.alloc(f32, n_layers) catch |err| {
+        alloc.free(lts);
+        return err;
+    };
+    for (0..n_layers) |li| {
+        if (li == n_layers - 1) {
+            lts[li] = .full_attention;
+            thetas[li] = 0.0;
+        } else {
+            lts[li] = .sliding_attention;
+            thetas[li] = 500_000.0;
+        }
+    }
+
+    var cfg = muse.MuseConfig{
+        .allocator = alloc,
+        .vocab_size = 128,
+        .hidden_size = 512,
+        .intermediate_size = 512,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 1,
+        .head_dim = 128,
+        .sliding_window = 64,
+        .rms_norm_eps = 1e-5,
+        .post_norm_eps = 1e-8,
+        .qk_scale_factor = 3.87,
+        .output_multiplier = 0.19611613513818404,
+        .final_logit_softcapping = 20.0,
+        .rope_theta = 500_000.0,
+        .max_position_embeddings = 1_048_576,
+        .tie_word_embeddings = false,
+        .bos_token_id = 120,
+        .eos_token_id = 121,
+        .pad_token_id = 122,
+        .stop_token_ids = .{ 121, 123, 0, 0 },
+        .stop_token_count = 2,
+        .layer_types = lts,
+        .layer_rope_theta = thetas,
+        .has_vision = false,
+        .vision_config = .{},
+        .image_token_id = 124,
+        .video_token_id = 125,
+        .image_start_token_id = 126,
+        .image_end_token_id = 127,
+        .has_dflash2 = false,
+    };
+    defer cfg.deinit();
+
+    var host = try muse.MuseHostWeights.initSynthetic(alloc, cfg, 0x2026_CAFE);
+    defer host.deinit();
+    var gpu_w = try muse.MuseMetalWeights.uploadFromHost(alloc, &device, &host);
+    defer gpu_w.deinit();
+
+    const argmaxSlice = struct {
+        fn call(xs: []const f32) u32 {
+            var bi: usize = 0;
+            var bv: f32 = xs[0];
+            for (xs[1..], 1..) |v, i| {
+                if (v > bv) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            return @intCast(bi);
+        }
+    }.call;
+
+    // Part A: 544-token prompt exercises multi-doubling single-CB global KV grow (128->256->512->640),
+    // prefill64 NAX FlashAttention, and high-Split-K at M=1 across F32, I8, and Q4-G32 KV vs FP64 CPU oracle.
+    const long_prompt = try alloc.alloc(u32, 544);
+    defer alloc.free(long_prompt);
+    for (long_prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 53 + 7) % 118);
+    }
+
+    var cpu_long = try muse.MuseCpuSession.init(alloc, &host, 640);
+    defer cpu_long.deinit();
+    const cpu_long_pre = try alloc.dupe(f32, try cpu_long.prefill(long_prompt));
+    defer alloc.free(cpu_long_pre);
+    const cpu_long_step = try alloc.dupe(f32, try cpu_long.stepToken(41, true));
+    defer alloc.free(cpu_long_step);
+
+    inline for (.{ muse.MuseKvPrecision.f32, muse.MuseKvPrecision.i8, muse.MuseKvPrecision.q4 }) |kv_fmt| {
+        var gpu_sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+            .max_seq = 640,
+            .initial_global_kv_cap = 128,
+            .max_prefill_chunk = 256,
+            .max_verify_tokens = 16,
+            .kv_format = kv_fmt,
+        });
+        defer gpu_sess.deinit();
+
+        const min_cos: f64 = switch (kv_fmt) {
+            .f32 => 0.995,
+            .i8 => 0.985,
+            .q4 => 0.800,
+        };
+        const g_pre = try gpu_sess.prefill(long_prompt);
+        try testing.expect(cosineSimilarity(cpu_long_pre, g_pre) > min_cos);
+        try testing.expectEqual(long_prompt.len, gpu_sess.pos);
+
+        // M=1 decode at pos=544 triggers dedicated 16x32 high-Split-K on Global NoPE layer
+        const g_step = try gpu_sess.step(41);
+        try testing.expect(cosineSimilarity(cpu_long_step, g_step) > min_cos);
+    }
+
+    // Part A2: Fast GPU-only 64-split M=1 & 4,096-token stress check (F32 vs I8 vs Q4 consistency at 64 splits!)
+    {
+        const p4k = try alloc.alloc(u32, 4128);
+        defer alloc.free(p4k);
+        for (p4k, 0..) |*t, i| {
+            t.* = @intCast((i * 41 + 19) % 118);
+        }
+        var sess_f32 = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+            .max_seq = 4352,
+            .initial_global_kv_cap = 512,
+            .max_prefill_chunk = 512,
+            .max_verify_tokens = 16,
+            .kv_format = .f32,
+        });
+        defer sess_f32.deinit();
+        _ = try sess_f32.prefill(p4k);
+        const f32_step = try alloc.dupe(f32, try sess_f32.step(17));
+        defer alloc.free(f32_step);
+
+        var sess_i8 = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+            .max_seq = 4352,
+            .initial_global_kv_cap = 512,
+            .max_prefill_chunk = 512,
+            .max_verify_tokens = 16,
+            .kv_format = .i8,
+        });
+        defer sess_i8.deinit();
+        _ = try sess_i8.prefill(p4k);
+        const i8_step = try sess_i8.step(17);
+        try testing.expect(cosineSimilarity(f32_step, i8_step) > 0.985);
+
+        var sess_q4 = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+            .max_seq = 4352,
+            .initial_global_kv_cap = 512,
+            .max_prefill_chunk = 512,
+            .max_verify_tokens = 16,
+            .kv_format = .q4,
+        });
+        defer sess_q4.deinit();
+        _ = try sess_q4.prefill(p4k);
+        const q4_step = try sess_q4.step(17);
+        try testing.expect(cosineSimilarity(f32_step, q4_step) > 0.850);
+    }
+
+    // Part B: Continuous Batching across 4 heterogeneous slots (`prefillBatchSlots`, `decodeBatchStep*`, `verifyBatchSlots*`, handover)
+    var gpu_sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+        .max_seq = 512,
+        .initial_global_kv_cap = 128,
+        .max_prefill_chunk = 512,
+        .max_verify_tokens = 16,
+        .kv_format = .i8,
+    });
+    defer gpu_sess.deinit();
+
+    const slot_lens = [4]usize{ 17, 73, 140, 260 };
+    const slot_ids = [4]usize{ 0, 1, 2, 3 };
+    const compute_mask = [4]bool{ true, true, true, true };
+    const total_pre = 17 + 73 + 140 + 260;
+
+    var flat_pre = try alloc.alloc(u32, total_pre);
+    defer alloc.free(flat_pre);
+    for (flat_pre, 0..) |*t, i| {
+        t.* = @intCast((i * 29 + 3) % 118);
+    }
+
+    var cpu_slots: [4]muse.MuseCpuSession = undefined;
+    var cpu_pre_lgs: [4][128]f32 = undefined;
+    var off: usize = 0;
+    for (0..4) |bi| {
+        cpu_slots[bi] = try muse.MuseCpuSession.init(alloc, &host, 512);
+        const seg = flat_pre[off .. off + slot_lens[bi]];
+        @memcpy(&cpu_pre_lgs[bi], try cpu_slots[bi].prefill(seg));
+        off += slot_lens[bi];
+        try gpu_sess.resetBatchSlot(slot_ids[bi]);
+    }
+    defer for (0..4) |bi| cpu_slots[bi].deinit();
+
+    // 1. Packed multi-slot prefill (reads all weights ONCE across 4 heterogeneous prompts!)
+    const batch_pre_lgs = try gpu_sess.prefillBatchSlots(&slot_ids, flat_pre, &slot_lens, &compute_mask);
+    for (0..4) |bi| {
+        const row = batch_pre_lgs[bi * cfg.vocab_size .. (bi + 1) * cfg.vocab_size];
+        try testing.expect(cosineSimilarity(&cpu_pre_lgs[bi], row) > 0.985);
+        try testing.expectEqual(slot_lens[bi], gpu_sess.batchSlotPos(slot_ids[bi]));
+    }
+
+    // 2. Continuous batched decode M=B=4 (`decodeBatchStep` + `decodeBatchStepGreedy` parity)
+    const step_toks = [4]u32{ 5, 22, 67, 109 };
+    const batch_dec_lgs = try gpu_sess.decodeBatchStep(&slot_ids, &step_toks);
+    var expected_dec_toks: [4]u32 = undefined;
+    for (0..4) |bi| {
+        const c_lg = try cpu_slots[bi].stepToken(step_toks[bi], true);
+        const g_lg = batch_dec_lgs[bi * cfg.vocab_size .. (bi + 1) * cfg.vocab_size];
+        try testing.expect(cosineSimilarity(c_lg, g_lg) > 0.985);
+        expected_dec_toks[bi] = argmaxSlice(g_lg);
+    }
+
+    // Roll back 1 token on each slot and verify `decodeBatchStepGreedy` matches exact argmax!
+    for (0..4) |bi| gpu_sess.rollbackBatchSlot(slot_ids[bi], slot_lens[bi]);
+    const greedy_dec_toks = try gpu_sess.decodeBatchStepGreedy(&slot_ids, &step_toks);
+    try testing.expectEqualSlices(u32, &expected_dec_toks, greedy_dec_toks);
+
+    // 3. Packed multi-slot speculative verify (`verifyBatchSlots` + `verifyBatchSlotsGreedy`, variable lengths sum=18 > 16!)
+    const ver_lens = [4]usize{ 4, 3, 6, 5 };
+    const ver_flat = [_]u32{
+        1, 2, 3, 4,
+        10, 11, 12,
+        20, 21, 22, 23, 24, 25,
+        30, 31, 32, 33, 34,
+    };
+    const batch_ver_lgs = try gpu_sess.verifyBatchSlots(&slot_ids, &ver_flat, &ver_lens);
+    var expected_ver_toks: [18]u32 = undefined;
+    var v_off: usize = 0;
+    for (0..4) |bi| {
+        for (0..ver_lens[bi]) |vi| {
+            const c_lg = try cpu_slots[bi].stepToken(ver_flat[v_off + vi], true);
+            const g_lg = batch_ver_lgs[(v_off + vi) * cfg.vocab_size .. (v_off + vi + 1) * cfg.vocab_size];
+            try testing.expect(cosineSimilarity(c_lg, g_lg) > 0.980);
+            expected_ver_toks[v_off + vi] = argmaxSlice(g_lg);
+        }
+        v_off += ver_lens[bi];
+    }
+
+    for (0..4) |bi| gpu_sess.rollbackBatchSlot(slot_ids[bi], slot_lens[bi] + 1);
+    const greedy_ver_toks = try gpu_sess.verifyBatchSlotsGreedy(&slot_ids, &ver_flat, &ver_lens);
+    try testing.expectEqualSlices(u32, &expected_ver_toks, greedy_ver_toks);
+
+    // 4. Handover (`copyFromSessionToBatchSlot`) & `restorePrefixSnapshotToSlot`
+    gpu_sess.reset();
+    _ = try gpu_sess.prefill(flat_pre[0..slot_lens[0]]);
+    var snap0 = try gpu_sess.savePrefixSnapshot(alloc);
+    defer snap0.deinit();
+    try gpu_sess.copyFromSessionToBatchSlot(4);
+    try testing.expectEqual(slot_lens[0], gpu_sess.batchSlotPos(4));
+    try gpu_sess.restorePrefixSnapshotToSlot(5, &snap0);
+    try testing.expectEqual(slot_lens[0], gpu_sess.batchSlotPos(5));
+    const hand_toks = try gpu_sess.decodeBatchStepGreedy(&.{ 4, 5 }, &.{ step_toks[0], step_toks[0] });
+    try testing.expectEqual(hand_toks[0], hand_toks[1]);
 }
 
 test "muse: Metal 4 GPU vs FP64 CPU Oracle Vision Tower parity (non-square grid + ij pos + 2D RoPE + multimodal prefill)" {

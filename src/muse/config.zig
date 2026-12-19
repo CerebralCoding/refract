@@ -4,9 +4,42 @@ const metal = @import("../metal/mod.zig");
 const core = @import("../core/mod.zig");
 
 pub const AFFINE_GROUP_SIZE: usize = 64;
+pub const KV_Q4_GROUP_SIZE: usize = 32;
 pub const HINT8_BLOCK_SIZE: usize = metal.int8_kernels.w8a8_hadamard_block_size;
 pub const HINT8_SEED: u32 = metal.int8_kernels.default_hadamard_seed;
 pub const MAX_VISION_LAYERS: usize = 64;
+
+/// KV cache precision for Muse Glimmer 1.5 sessions:
+/// - `.f32`: Exact FP32 (unit/parity tests)
+/// - `.i8`: Symmetric INT8 Group-64 (`132 B/tok/head` @ hd=128 -> 6.70 GiB @ 1M Global KV)
+/// - `.q4`: Asymmetric INT4 Group-32 (`80 B/tok/head` @ hd=128 -> 4.06 GiB @ 1M Global KV)
+pub const MuseKvPrecision = enum(u8) {
+    f32 = 0,
+    i8 = 1,
+    q4 = 2,
+
+    pub fn name(self: MuseKvPrecision) []const u8 {
+        return switch (self) {
+            .f32 => "f32",
+            .i8 => "i8",
+            .q4 => "q4",
+        };
+    }
+
+    pub fn fromMetalKvPrecision(p: metal.KvPrecision) MuseKvPrecision {
+        return switch (p) {
+            .f32 => .f32,
+            .i8 => .i8,
+        };
+    }
+
+    pub fn toMetalKvPrecision(self: MuseKvPrecision) metal.KvPrecision {
+        return switch (self) {
+            .f32 => .f32,
+            .i8, .q4 => .i8,
+        };
+    }
+};
 
 pub const MuseError = error{
     InvalidConfig,

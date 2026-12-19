@@ -9,6 +9,7 @@ pub const convert = @import("convert.zig");
 
 pub const MuseConfig = config.MuseConfig;
 pub const MuseVisionConfig = config.MuseVisionConfig;
+pub const MuseKvPrecision = config.MuseKvPrecision;
 pub const MuseError = config.MuseError;
 pub const LayerType = config.LayerType;
 pub const VisionLayerType = config.VisionLayerType;
@@ -23,6 +24,8 @@ pub const MusePreprocessedImage = vision.MusePreprocessedImage;
 pub const MuseSessionConfig = session.MuseSessionConfig;
 pub const MuseMetalSession = session.MuseMetalSession;
 pub const MusePrefixSnapshot = session.MusePrefixSnapshot;
+pub const MAX_BATCH_SLOTS = session.MAX_BATCH_SLOTS;
+pub const MAX_BATCH_VERIFY_ROWS = session.MAX_BATCH_VERIFY_ROWS;
 pub const ConvertOptions = convert.ConvertOptions;
 pub const ConvertReport = convert.ConvertReport;
 pub const convertMuseDirToRfrt = convert.convertMuseDirToRfrt;

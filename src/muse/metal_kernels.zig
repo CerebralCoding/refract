@@ -35,11 +35,11 @@ const MuseQkRopeKvParams = extern struct {
     head_dim: u32,
     kv_cap: u32,
     is_sliding: u32,
-    kv_is_i8: u32,
+    kv_fmt: u32,
     rms_eps: f32,
     qk_scale: f32,
     rope_theta: f32,
-    _pad0: u32 = 0,
+    kv_cap_mask: u32 = 0,
 };
 
 const MuseSdpaParams = extern struct {
@@ -50,11 +50,42 @@ const MuseSdpaParams = extern struct {
     head_dim: u32,
     kv_cap: u32,
     sliding_window: u32,
-    kv_is_i8: u32,
+    kv_fmt: u32,
     num_splits: u32,
     inv_sqrt_hd: f32,
+    kv_cap_mask: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+const MuseW8A8NarrowParams = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    num_k128: u32,
+    flags: u32 = 0,
     _pad0: u32 = 0,
     _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const MuseW8A8NarrowStacked4Params = extern struct {
+    m: u32,
+    k: u32,
+    num_k128: u32,
+    num_slices: u32,
+    slice_rows: [4]u32,
+    scale_offsets: [4]u32,
+    out_mode: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const MuseSiluFwhtParams = extern struct {
+    seq_len: u32,
+    dim: u32,
+    num_blocks: u32,
+    seed: u32,
 };
 
 const MusePostNormParams = extern struct {
@@ -177,17 +208,36 @@ fn divCeilU64(num: u64, den: u64) u64 {
     return (num + den - 1) / den;
 }
 
+fn pow2MaskU32(val: usize) u32 {
+    if (val > 0 and (val & (val - 1)) == 0) {
+        return std.math.cast(u32, val - 1) orelse 0;
+    }
+    return 0;
+}
+
 pub const MuseKernelLib = struct {
     library: Library,
     embed_a8g64_norm: Pipeline,
     scatter_vision_embeds: Pipeline,
+    gather_rows_f32: Pipeline,
     qk_norm_rope_kv_write: Pipeline,
     sdpa_splitk: Pipeline,
     sdpa_reduce: Pipeline,
     sdpa_nax_hd128_f32: ?Pipeline,
     sdpa_nax_hd128_i8: ?Pipeline,
+    sdpa_nax_hd128_q4: ?Pipeline,
+    sdpa_nax_hd128_prefill64_f32: ?Pipeline,
+    sdpa_nax_hd128_prefill64_i8: ?Pipeline,
+    sdpa_nax_hd128_prefill64_q4: ?Pipeline,
     sdpa_nax_hd128_splitk_f32: ?Pipeline,
     sdpa_nax_hd128_splitk_i8: ?Pipeline,
+    sdpa_nax_hd128_splitk_q4: ?Pipeline,
+    sdpa_nax_hd128_m1_splitk_f32: ?Pipeline,
+    sdpa_nax_hd128_m1_splitk_i8: ?Pipeline,
+    sdpa_nax_hd128_m1_splitk_q4: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_bk128_sg4: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4: ?Pipeline,
+    silu_mul_fwht_i8_pc: Pipeline,
     sdpa_reduce_gate_fwht_f32: Pipeline,
     sdpa_reduce_gate_fwht_i8_pc: Pipeline,
     post_norm_res_pre_norm_rot_f32: Pipeline,
@@ -214,6 +264,8 @@ pub const MuseKernelLib = struct {
         errdefer p_embed.deinit();
         var p_scatter = try lib.createPipeline("muse_scatter_vision_embeds");
         errdefer p_scatter.deinit();
+        var p_gather = try lib.createPipeline("muse_gather_rows_f32");
+        errdefer p_gather.deinit();
         var p_qk = try lib.createPipeline("muse_qk_norm_rope_kv_write");
         errdefer p_qk.deinit();
         var p_splitk = try lib.createPipeline("muse_sdpa_splitk");
@@ -226,11 +278,33 @@ pub const MuseKernelLib = struct {
         errdefer if (p_nax_f32) |*p| p.deinit();
         var p_nax_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_i8") catch null else null;
         errdefer if (p_nax_i8) |*p| p.deinit();
+        var p_nax_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_q4") catch null else null;
+        errdefer if (p_nax_q4) |*p| p.deinit();
+        var p_nax_p64_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64_f32") catch null else null;
+        errdefer if (p_nax_p64_f32) |*p| p.deinit();
+        var p_nax_p64_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64_i8") catch null else null;
+        errdefer if (p_nax_p64_i8) |*p| p.deinit();
+        var p_nax_p64_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64_q4") catch null else null;
+        errdefer if (p_nax_p64_q4) |*p| p.deinit();
         var p_nax_sk_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_f32") catch null else null;
         errdefer if (p_nax_sk_f32) |*p| p.deinit();
         var p_nax_sk_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_i8") catch null else null;
         errdefer if (p_nax_sk_i8) |*p| p.deinit();
+        var p_nax_sk_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_q4") catch null else null;
+        errdefer if (p_nax_sk_q4) |*p| p.deinit();
+        var p_nax_m1_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_f32") catch null else null;
+        errdefer if (p_nax_m1_f32) |*p| p.deinit();
+        var p_nax_m1_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_i8") catch null else null;
+        errdefer if (p_nax_m1_i8) |*p| p.deinit();
+        var p_nax_m1_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_q4") catch null else null;
+        errdefer if (p_nax_m1_q4) |*p| p.deinit();
+        var p_w8a8_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_bk128_sg4_f32") catch null else null;
+        errdefer if (p_w8a8_bk128) |*p| p.deinit();
+        var p_w8a8_s4_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4_f32") catch null else null;
+        errdefer if (p_w8a8_s4_bk128) |*p| p.deinit();
 
+        var p_silu_fwht = try lib.createPipeline("muse_silu_mul_fwht_i8_pc");
+        errdefer p_silu_fwht.deinit();
         var p_rgf_f32 = try lib.createPipeline("muse_sdpa_reduce_gate_fwht_f32");
         errdefer p_rgf_f32.deinit();
         var p_rgf_i8 = try lib.createPipeline("muse_sdpa_reduce_gate_fwht_i8_pc");
@@ -270,13 +344,25 @@ pub const MuseKernelLib = struct {
             .library = lib,
             .embed_a8g64_norm = p_embed,
             .scatter_vision_embeds = p_scatter,
+            .gather_rows_f32 = p_gather,
             .qk_norm_rope_kv_write = p_qk,
             .sdpa_splitk = p_splitk,
             .sdpa_reduce = p_reduce,
             .sdpa_nax_hd128_f32 = p_nax_f32,
             .sdpa_nax_hd128_i8 = p_nax_i8,
+            .sdpa_nax_hd128_q4 = p_nax_q4,
+            .sdpa_nax_hd128_prefill64_f32 = p_nax_p64_f32,
+            .sdpa_nax_hd128_prefill64_i8 = p_nax_p64_i8,
+            .sdpa_nax_hd128_prefill64_q4 = p_nax_p64_q4,
             .sdpa_nax_hd128_splitk_f32 = p_nax_sk_f32,
             .sdpa_nax_hd128_splitk_i8 = p_nax_sk_i8,
+            .sdpa_nax_hd128_splitk_q4 = p_nax_sk_q4,
+            .sdpa_nax_hd128_m1_splitk_f32 = p_nax_m1_f32,
+            .sdpa_nax_hd128_m1_splitk_i8 = p_nax_m1_i8,
+            .sdpa_nax_hd128_m1_splitk_q4 = p_nax_m1_q4,
+            .matmul_i8_w8a8_nax_pc_narrow_bk128_sg4 = p_w8a8_bk128,
+            .matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4 = p_w8a8_s4_bk128,
+            .silu_mul_fwht_i8_pc = p_silu_fwht,
             .sdpa_reduce_gate_fwht_f32 = p_rgf_f32,
             .sdpa_reduce_gate_fwht_i8_pc = p_rgf_i8,
             .post_norm_res_pre_norm_rot_f32 = p_ppn_f32,
@@ -315,13 +401,25 @@ pub const MuseKernelLib = struct {
         self.post_norm_res_pre_norm_rot_f32.deinit();
         self.sdpa_reduce_gate_fwht_i8_pc.deinit();
         self.sdpa_reduce_gate_fwht_f32.deinit();
+        self.silu_mul_fwht_i8_pc.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_bk128_sg4) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_m1_splitk_q4) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_m1_splitk_i8) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_m1_splitk_f32) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_splitk_q4) |*p| p.deinit();
         if (self.sdpa_nax_hd128_splitk_i8) |*p| p.deinit();
         if (self.sdpa_nax_hd128_splitk_f32) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_prefill64_q4) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_prefill64_i8) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_prefill64_f32) |*p| p.deinit();
+        if (self.sdpa_nax_hd128_q4) |*p| p.deinit();
         if (self.sdpa_nax_hd128_i8) |*p| p.deinit();
         if (self.sdpa_nax_hd128_f32) |*p| p.deinit();
         self.sdpa_reduce.deinit();
         self.sdpa_splitk.deinit();
         self.qk_norm_rope_kv_write.deinit();
+        self.gather_rows_f32.deinit();
         self.scatter_vision_embeds.deinit();
         self.embed_a8g64_norm.deinit();
         self.library.deinit();
@@ -379,6 +477,30 @@ pub const MuseKernelLib = struct {
         );
     }
 
+    pub fn encodeGatherRowsF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        src_h: BufferSlice,
+        row_indices: BufferSlice,
+        dst_h: BufferSlice,
+        num_rows: usize,
+        hidden_size: usize,
+    ) MetalError!void {
+        if (num_rows == 0) return;
+        const params = MuseScatterParams{
+            .num_slots = try checkedU32(num_rows),
+            .hidden_size = try checkedU32(hidden_size),
+        };
+        const work_x: u64 = if ((hidden_size & 3) == 0) @intCast(hidden_size >> 2) else @intCast(hidden_size);
+        try enc.dispatchThreadgroups(
+            &self.gather_rows_f32,
+            .{ divCeilU64(work_x, 256), @intCast(num_rows), 1 },
+            .{ 256, 1, 1 },
+            &.{ src_h.binding(0), row_indices.binding(1), dst_h.binding(2) },
+            &.{BytesBinding.fromValue(MuseScatterParams, &params, 3)},
+        );
+    }
+
     pub fn encodeQkNormRopeKvWrite(
         self: *const MuseKernelLib,
         enc: *ComputeEncoder,
@@ -389,6 +511,7 @@ pub const MuseKernelLib = struct {
         v_cache: BufferSlice,
         k_scales: BufferSlice,
         v_scales: BufferSlice,
+        rope_inv_freq: BufferSlice,
         seq_len: usize,
         start_pos: usize,
         n_heads: usize,
@@ -396,7 +519,7 @@ pub const MuseKernelLib = struct {
         head_dim: usize,
         kv_cap: usize,
         is_sliding: bool,
-        kv_is_i8: bool,
+        kv_fmt: config_mod.MuseKvPrecision,
         rms_eps: f32,
         qk_scale: f32,
         rope_theta: f32,
@@ -410,10 +533,11 @@ pub const MuseKernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .kv_cap = try checkedU32(kv_cap),
             .is_sliding = if (is_sliding) 1 else 0,
-            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .kv_fmt = @intFromEnum(kv_fmt),
             .rms_eps = rms_eps,
             .qk_scale = qk_scale,
             .rope_theta = rope_theta,
+            .kv_cap_mask = if (is_sliding) pow2MaskU32(kv_cap) else 0,
         };
         try enc.dispatchThreadgroups(
             &self.qk_norm_rope_kv_write,
@@ -427,8 +551,9 @@ pub const MuseKernelLib = struct {
                 v_cache.binding(4),
                 k_scales.binding(5),
                 v_scales.binding(6),
+                rope_inv_freq.binding(7),
             },
-            &.{BytesBinding.fromValue(MuseQkRopeKvParams, &params, 7)},
+            &.{BytesBinding.fromValue(MuseQkRopeKvParams, &params, 8)},
         );
     }
 
@@ -451,7 +576,7 @@ pub const MuseKernelLib = struct {
         head_dim: usize,
         kv_cap: usize,
         sliding_window: usize,
-        kv_is_i8: bool,
+        kv_fmt: config_mod.MuseKvPrecision,
         num_splits: usize,
     ) MetalError!void {
         if (seq_len == 0) return;
@@ -463,9 +588,10 @@ pub const MuseKernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .kv_cap = try checkedU32(kv_cap),
             .sliding_window = try checkedU32(sliding_window),
-            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .kv_fmt = @intFromEnum(kv_fmt),
             .num_splits = try checkedU32(num_splits),
             .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .kv_cap_mask = if (sliding_window > 0) pow2MaskU32(kv_cap) else 0,
         };
         try enc.dispatchThreadgroups(
             &self.sdpa_splitk,
@@ -496,8 +622,27 @@ pub const MuseKernelLib = struct {
     pub fn hasSdpaNaxHd128(self: *const MuseKernelLib) bool {
         return self.sdpa_nax_hd128_f32 != null and
             self.sdpa_nax_hd128_i8 != null and
+            self.sdpa_nax_hd128_q4 != null and
             self.sdpa_nax_hd128_splitk_f32 != null and
-            self.sdpa_nax_hd128_splitk_i8 != null;
+            self.sdpa_nax_hd128_splitk_i8 != null and
+            self.sdpa_nax_hd128_splitk_q4 != null;
+    }
+
+    pub fn hasSdpaNaxHd128Prefill64(self: *const MuseKernelLib) bool {
+        return self.sdpa_nax_hd128_prefill64_f32 != null and
+            self.sdpa_nax_hd128_prefill64_i8 != null and
+            self.sdpa_nax_hd128_prefill64_q4 != null;
+    }
+
+    pub fn hasSdpaNaxHd128M1SplitK(self: *const MuseKernelLib) bool {
+        return self.sdpa_nax_hd128_m1_splitk_f32 != null and
+            self.sdpa_nax_hd128_m1_splitk_i8 != null and
+            self.sdpa_nax_hd128_m1_splitk_q4 != null;
+    }
+
+    pub fn hasW8A8NarrowBk128Sg4(self: *const MuseKernelLib) bool {
+        return self.matmul_i8_w8a8_nax_pc_narrow_bk128_sg4 != null and
+            self.matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4 != null;
     }
 
     fn naxSdpaGridShape(seq_len: usize, n_heads: usize, n_kv_heads: usize) struct { n_h_groups: usize, num_q_tiles: usize } {
@@ -517,7 +662,26 @@ pub const MuseKernelLib = struct {
         };
     }
 
-    /// Direct Metal 4 NAX GQA-grouped FlashAttention SDPA (`head_dim == 128`, no split-K buffer).
+    fn naxSdpaPrefill64GridShape(seq_len: usize, n_heads: usize, n_kv_heads: usize) struct { n_h_groups: usize, num_q_tiles: usize } {
+        const gqa = n_heads / n_kv_heads;
+        const heads_per_tg: usize = if (gqa <= 64 and (64 % gqa) == 0)
+            gqa
+        else if (gqa % 32 == 0)
+            32
+        else if (gqa % 16 == 0)
+            16
+        else if (gqa % 8 == 0)
+            8
+        else
+            1;
+        const toks_per_tg: usize = 64 / heads_per_tg;
+        return .{
+            .n_h_groups = n_heads / heads_per_tg,
+            .num_q_tiles = (seq_len + toks_per_tg - 1) / toks_per_tg,
+        };
+    }
+
+    /// Direct Metal 4 NAX GQA-grouped FlashAttention SDPA (`head_dim == 128`, 32 Q-rows x 32 KV-tokens).
     pub fn encodeSdpaNaxHd128(
         self: *const MuseKernelLib,
         enc: *ComputeEncoder,
@@ -533,7 +697,7 @@ pub const MuseKernelLib = struct {
         n_kv_heads: usize,
         kv_cap: usize,
         sliding_window: usize,
-        kv_is_i8: bool,
+        kv_fmt: config_mod.MuseKvPrecision,
     ) MetalError!void {
         if (seq_len == 0) return;
         const params = MuseSdpaParams{
@@ -544,46 +708,116 @@ pub const MuseKernelLib = struct {
             .head_dim = 128,
             .kv_cap = try checkedU32(kv_cap),
             .sliding_window = try checkedU32(sliding_window),
-            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .kv_fmt = @intFromEnum(kv_fmt),
             .num_splits = 1,
             .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, 128.0)),
+            .kv_cap_mask = if (sliding_window > 0) pow2MaskU32(kv_cap) else 0,
         };
         const g = naxSdpaGridShape(seq_len, n_heads, n_kv_heads);
-        if (kv_is_i8) {
-            const pipe = &(self.sdpa_nax_hd128_i8 orelse return error.Metal4Unavailable);
-            try enc.dispatchThreadgroups(
-                pipe,
-                .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
-                .{ 128, 1, 1 },
-                &.{
-                    q_buf.binding(0),
-                    k_cache.binding(1),
-                    v_cache.binding(2),
-                    k_scales.binding(3),
-                    v_scales.binding(4),
-                    attn_out.binding(5),
-                },
-                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
-            );
-        } else {
-            const pipe = &(self.sdpa_nax_hd128_f32 orelse return error.Metal4Unavailable);
-            try enc.dispatchThreadgroups(
-                pipe,
-                .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
-                .{ 128, 1, 1 },
-                &.{
-                    q_buf.binding(0),
-                    k_cache.binding(1),
-                    v_cache.binding(2),
-                    attn_out.binding(3),
-                },
-                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 4)},
-            );
+        switch (kv_fmt) {
+            .f32 => {
+                const pipe = &(self.sdpa_nax_hd128_f32 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), attn_out.binding(3) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 4)},
+                );
+            },
+            .i8 => {
+                const pipe = &(self.sdpa_nax_hd128_i8 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), attn_out.binding(5) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+                );
+            },
+            .q4 => {
+                const pipe = &(self.sdpa_nax_hd128_q4 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), attn_out.binding(5) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+                );
+            },
+        }
+    }
+
+    /// Prefill-specialized Metal 4 NAX GQA-grouped FlashAttention SDPA (`head_dim == 128`, 64 Q-rows x 32 KV-tokens, 8 SGs).
+    /// Halves K & V cache DRAM reads per query token during prefill!
+    pub fn encodeSdpaNaxHd128Prefill64(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        attn_out: BufferSlice,
+        seq_len: usize,
+        start_pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        kv_cap: usize,
+        sliding_window: usize,
+        kv_fmt: config_mod.MuseKvPrecision,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseSdpaParams{
+            .seq_len = try checkedU32(seq_len),
+            .start_pos = try checkedU32(start_pos),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = 128,
+            .kv_cap = try checkedU32(kv_cap),
+            .sliding_window = try checkedU32(sliding_window),
+            .kv_fmt = @intFromEnum(kv_fmt),
+            .num_splits = 1,
+            .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, 128.0)),
+            .kv_cap_mask = if (sliding_window > 0) pow2MaskU32(kv_cap) else 0,
+        };
+        const g = naxSdpaPrefill64GridShape(seq_len, n_heads, n_kv_heads);
+        switch (kv_fmt) {
+            .f32 => {
+                const pipe = &(self.sdpa_nax_hd128_prefill64_f32 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                    .{ 256, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), attn_out.binding(3) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 4)},
+                );
+            },
+            .i8 => {
+                const pipe = &(self.sdpa_nax_hd128_prefill64_i8 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                    .{ 256, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), attn_out.binding(5) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+                );
+            },
+            .q4 => {
+                const pipe = &(self.sdpa_nax_hd128_prefill64_q4 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(g.num_q_tiles), 1 },
+                    .{ 256, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), attn_out.binding(5) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+                );
+            },
         }
     }
 
     /// Split-K Metal 4 NAX GQA-grouped FlashAttention SDPA (`head_dim == 128`).
-    /// Writes partials to `(partial_out, partial_m, partial_l)`; caller follows with a barrier + reduce (or fused reduce+gate+FWHT).
+    /// Auto-routes `seq_len == 1` (with `n_heads % 16 == 0` and `gqa % 16 == 0`) to the 14.1 KiB `16x32` M=1 kernel!
     pub fn encodeSdpaNaxHd128SplitK(
         self: *const MuseKernelLib,
         enc: *ComputeEncoder,
@@ -601,7 +835,7 @@ pub const MuseKernelLib = struct {
         n_kv_heads: usize,
         kv_cap: usize,
         sliding_window: usize,
-        kv_is_i8: bool,
+        kv_fmt: config_mod.MuseKvPrecision,
         num_splits: usize,
     ) MetalError!void {
         if (seq_len == 0) return;
@@ -613,46 +847,216 @@ pub const MuseKernelLib = struct {
             .head_dim = 128,
             .kv_cap = try checkedU32(kv_cap),
             .sliding_window = try checkedU32(sliding_window),
-            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .kv_fmt = @intFromEnum(kv_fmt),
             .num_splits = try checkedU32(num_splits),
             .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, 128.0)),
+            .kv_cap_mask = if (sliding_window > 0) pow2MaskU32(kv_cap) else 0,
         };
-        const g = naxSdpaGridShape(seq_len, n_heads, n_kv_heads);
-        if (kv_is_i8) {
-            const pipe = &(self.sdpa_nax_hd128_splitk_i8 orelse return error.Metal4Unavailable);
-            try enc.dispatchThreadgroups(
-                pipe,
-                .{ @intCast(g.n_h_groups), @intCast(num_splits), @intCast(g.num_q_tiles) },
-                .{ 128, 1, 1 },
-                &.{
-                    q_buf.binding(0),
-                    k_cache.binding(1),
-                    v_cache.binding(2),
-                    k_scales.binding(3),
-                    v_scales.binding(4),
-                    partial_out.binding(5),
-                    partial_m.binding(6),
-                    partial_l.binding(7),
+        const gqa = n_heads / n_kv_heads;
+        if (seq_len == 1 and (n_heads % 16) == 0 and (gqa % 16) == 0 and self.hasSdpaNaxHd128M1SplitK()) {
+            const n_h_groups = n_heads / 16;
+            switch (kv_fmt) {
+                .f32 => {
+                    const pipe = &(self.sdpa_nax_hd128_m1_splitk_f32 orelse return error.Metal4Unavailable);
+                    try enc.dispatchThreadgroups(
+                        pipe,
+                        .{ @intCast(n_h_groups), @intCast(num_splits), 1 },
+                        .{ 128, 1, 1 },
+                        &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), partial_out.binding(3), partial_m.binding(4), partial_l.binding(5) },
+                        &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+                    );
                 },
-                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
-            );
-        } else {
-            const pipe = &(self.sdpa_nax_hd128_splitk_f32 orelse return error.Metal4Unavailable);
-            try enc.dispatchThreadgroups(
-                pipe,
-                .{ @intCast(g.n_h_groups), @intCast(num_splits), @intCast(g.num_q_tiles) },
-                .{ 128, 1, 1 },
-                &.{
-                    q_buf.binding(0),
-                    k_cache.binding(1),
-                    v_cache.binding(2),
-                    partial_out.binding(3),
-                    partial_m.binding(4),
-                    partial_l.binding(5),
+                .i8 => {
+                    const pipe = &(self.sdpa_nax_hd128_m1_splitk_i8 orelse return error.Metal4Unavailable);
+                    try enc.dispatchThreadgroups(
+                        pipe,
+                        .{ @intCast(n_h_groups), @intCast(num_splits), 1 },
+                        .{ 128, 1, 1 },
+                        &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_m.binding(6), partial_l.binding(7) },
+                        &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
+                    );
                 },
-                &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
-            );
+                .q4 => {
+                    const pipe = &(self.sdpa_nax_hd128_m1_splitk_q4 orelse return error.Metal4Unavailable);
+                    try enc.dispatchThreadgroups(
+                        pipe,
+                        .{ @intCast(n_h_groups), @intCast(num_splits), 1 },
+                        .{ 128, 1, 1 },
+                        &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_m.binding(6), partial_l.binding(7) },
+                        &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
+                    );
+                },
+            }
+            return;
         }
+        const g = naxSdpaGridShape(seq_len, n_heads, n_kv_heads);
+        switch (kv_fmt) {
+            .f32 => {
+                const pipe = &(self.sdpa_nax_hd128_splitk_f32 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(num_splits), @intCast(g.num_q_tiles) },
+                    .{ 128, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), partial_out.binding(3), partial_m.binding(4), partial_l.binding(5) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
+                );
+            },
+            .i8 => {
+                const pipe = &(self.sdpa_nax_hd128_splitk_i8 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(num_splits), @intCast(g.num_q_tiles) },
+                    .{ 128, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_m.binding(6), partial_l.binding(7) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
+                );
+            },
+            .q4 => {
+                const pipe = &(self.sdpa_nax_hd128_splitk_q4 orelse return error.Metal4Unavailable);
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(g.n_h_groups), @intCast(num_splits), @intCast(g.num_q_tiles) },
+                    .{ 128, 1, 1 },
+                    &.{ q_buf.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_m.binding(6), partial_l.binding(7) },
+                    &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
+                );
+            },
+        }
+    }
+
+    /// Balanced BLOCK_K=128, NUM_SGS=4 (8 KiB SRAM) Narrow W8A8 NAX GEMM for `M < 48` & `K % 512 == 0`.
+    pub fn encodeMatmulI8W8A8PcNarrowBk128Sg4(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % 128) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.matmul_i8_w8a8_nax_pc_narrow_bk128_sg4 orelse return error.Metal4Unavailable);
+        const padded_m = std.mem.alignForward(usize, m, 16);
+        const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
+        const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
+        const params = MuseW8A8NarrowParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_k128 = try checkedU32(k / 128),
+            .flags = (if (bias != null) @as(u32, 1) else 0) | x_padded_flag,
+        };
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ divCeilU64(@intCast(n), 32), divCeilU64(@intCast(m), 16), 1 },
+            .{ 128, 1, 1 },
+            &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), bias_slice.binding(4), out_f32.binding(5) },
+            &.{BytesBinding.fromValue(MuseW8A8NarrowParams, &params, 6)},
+        );
+    }
+
+    /// Balanced BLOCK_K=128, NUM_SGS=4 (8 KiB SRAM) Stacked-4 Narrow W8A8 NAX GEMM for `M < 48` & `K % 512 == 0`.
+    pub fn encodeMatmulI8W8A8PcNarrowStacked4Bk128Sg4(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        if (m == 0 or num_slices == 0 or num_slices > 4) return;
+        if (k == 0 or (k % 128) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4 orelse return error.Metal4Unavailable);
+        var total_n: usize = 0;
+        var sr_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        var so_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..num_slices) |i| {
+            total_n += slice_rows[i];
+            sr_u32[i] = try checkedU32(slice_rows[i]);
+            so_u32[i] = try checkedU32(scale_elem_offsets[i]);
+        }
+        if (total_n == 0) return;
+        const padded_m = std.mem.alignForward(usize, m, 16);
+        const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
+        const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
+        const params = MuseW8A8NarrowStacked4Params{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_k128 = try checkedU32(k / 128),
+            .num_slices = try checkedU32(num_slices),
+            .slice_rows = sr_u32,
+            .scale_offsets = so_u32,
+            .out_mode = (if (contiguous_out) @as(u32, 1) else 0) | x_padded_flag,
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ divCeilU64(@intCast(total_n), 32), divCeilU64(@intCast(m), 16), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x_i8.binding(0),
+                x_scales.binding(1),
+                w_stacked.binding(2),
+                s_stacked.binding(3),
+                out0.binding(4),
+                (out1 orelse out0).binding(5),
+                (out2 orelse out0).binding(6),
+                (out3 orelse out0).binding(7),
+            },
+            &.{BytesBinding.fromValue(MuseW8A8NarrowStacked4Params, &params, 8)},
+        );
+    }
+
+    pub fn canSinglePassSiluFwhtI8Pc(self: *const MuseKernelLib, dim: usize) bool {
+        if (dim == 0 or (dim % config_mod.HINT8_BLOCK_SIZE) != 0) return false;
+        const num_blocks = dim / config_mod.HINT8_BLOCK_SIZE;
+        if (num_blocks == 0 or num_blocks > 96) return false;
+        const num_sgs = (num_blocks + 2) / 3;
+        return @as(u64, @intCast(num_sgs * 32)) <= self.silu_mul_fwht_i8_pc.max_total_threads_per_threadgroup;
+    }
+
+    pub fn encodeSiluMulFwhtI8Pc(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        gate_buf: BufferSlice,
+        up_buf: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        seq_len: usize,
+        dim: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const num_blocks = dim / config_mod.HINT8_BLOCK_SIZE;
+        const num_sgs = (num_blocks + 2) / 3;
+        const params = MuseSiluFwhtParams{
+            .seq_len = try checkedU32(seq_len),
+            .dim = try checkedU32(dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.silu_mul_fwht_i8_pc,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ @intCast(num_sgs * 32), 1, 1 },
+            &.{ gate_buf.binding(0), up_buf.binding(1), out_i8.binding(2), out_scales.binding(3) },
+            &.{BytesBinding.fromValue(MuseSiluFwhtParams, &params, 4)},
+        );
     }
 
     pub fn encodeSdpaReduce(
@@ -676,9 +1080,10 @@ pub const MuseKernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .kv_cap = 1,
             .sliding_window = 0,
-            .kv_is_i8 = 0,
+            .kv_fmt = 0,
             .num_splits = try checkedU32(num_splits),
             .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .kv_cap_mask = 0,
         };
         try enc.dispatchThreadgroups(
             &self.sdpa_reduce,
@@ -693,12 +1098,10 @@ pub const MuseKernelLib = struct {
         const q_dim = n_heads * head_dim;
         if (q_dim == 0 or (q_dim % config_mod.HINT8_BLOCK_SIZE) != 0 or (head_dim % 8) != 0) return false;
         const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
-        if (num_blocks == 0 or num_blocks > 32) return false;
-        const max_tg = if (use_i8)
-            self.sdpa_reduce_gate_fwht_i8_pc.max_total_threads_per_threadgroup
-        else
-            self.sdpa_reduce_gate_fwht_f32.max_total_threads_per_threadgroup;
-        return @as(u64, @intCast(num_blocks * 32)) <= max_tg;
+        if (num_blocks == 0) return false;
+        if (!use_i8) return true;
+        if (num_blocks > 32) return false;
+        return @as(u64, @intCast(num_blocks * 32)) <= self.sdpa_reduce_gate_fwht_i8_pc.max_total_threads_per_threadgroup;
     }
 
     pub fn encodeSdpaReduceGateFwhtF32(
@@ -729,8 +1132,8 @@ pub const MuseKernelLib = struct {
         };
         try enc.dispatchThreadgroups(
             &self.sdpa_reduce_gate_fwht_f32,
-            .{ @intCast(seq_len), 1, 1 },
-            .{ @intCast(num_blocks * 32), 1, 1 },
+            .{ @intCast(num_blocks), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
             &.{ partial_out.binding(0), partial_m.binding(1), partial_l.binding(2), gate_buf.binding(3), out_rot.binding(4) },
             &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 5)},
         );
@@ -877,7 +1280,7 @@ pub const MuseKernelLib = struct {
             .rows = try checkedU32(rows),
             .vocab_size = try checkedU32(vocab_size),
         };
-        const tg: u64 = @min(@as(u64, 256), self.argmax_rows_f32.max_total_threads_per_threadgroup);
+        const tg: u64 = @min(@as(u64, 1024), self.argmax_rows_f32.max_total_threads_per_threadgroup);
         try enc.dispatchThreadgroups(
             &self.argmax_rows_f32,
             .{ @intCast(rows), 1, 1 },
@@ -929,7 +1332,7 @@ pub const MuseKernelLib = struct {
         };
         try enc.dispatchThreadgroups(
             &self.logit_scale_softcap,
-            .{ divCeilU64(@intCast(count), 256), 1, 1 },
+            .{ divCeilU64(@intCast(count), 1024), 1, 1 },
             .{ 256, 1, 1 },
             &.{logits.binding(0)},
             &.{BytesBinding.fromValue(MuseLogitPostParams, &params, 1)},
