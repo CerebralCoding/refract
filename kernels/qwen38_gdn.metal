@@ -8307,11 +8307,12 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
     const ulong head_tok_base = (ulong)kv_head * (ulong)p.max_seq;
     const uint num_chunks = (p.head_dim + 31u) >> 5;
 
+    const float q_scale_log2 = p.scale * M_LOG2E_F;
     float q_reg[8];
     float acc[8];
     for (uint c = 0u; c < num_chunks; ++c) {
         const uint d = c * 32u + simd_lane;
-        q_reg[c] = (d < p.head_dim) ? (q[q_base + d] * p.scale) : 0.0f;
+        q_reg[c] = (d < p.head_dim) ? (q[q_base + d] * q_scale_log2) : 0.0f;
         acc[c] = 0.0f;
     }
 
@@ -8329,6 +8330,8 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
             const ulong tok_idx = head_tok_base + (ulong)tp;
             float partial = 0.0f;
             float v_val[8];
+            float k_scale = 1.0f;
+            float v_scale = 1.0f;
 
             if (KV_FMT == 0) {
                 const ulong kv_base = tok_idx * (ulong)p.head_dim;
@@ -8343,13 +8346,13 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
                 }
             } else if (KV_FMT == 1) {
                 const ulong kv_base = tok_idx * (ulong)p.head_dim;
-                const float ks = k_scales[tok_idx];
-                const float vs = v_scales[tok_idx];
+                k_scale = k_scales[tok_idx];
+                v_scale = v_scales[tok_idx];
                 for (uint c = 0u; c < num_chunks; ++c) {
                     const uint d = c * 32u + simd_lane;
                     if (d < p.head_dim) {
-                        partial += q_reg[c] * ((float)k_i8[kv_base + d] * ks);
-                        v_val[c] = (float)v_i8[kv_base + d] * vs;
+                        partial += q_reg[c] * (float)k_i8[kv_base + d];
+                        v_val[c] = (float)v_i8[kv_base + d];
                     } else {
                         v_val[c] = 0.0f;
                     }
@@ -8368,21 +8371,27 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
                 }
             }
 
-            const float score = simd_sum(partial);
+            const float score = (KV_FMT == 1) ? (simd_sum(partial) * k_scale) : simd_sum(partial);
             if (!sg_active) {
                 sg_max = score;
                 sg_sum = 1.0f;
-                for (uint c = 0u; c < num_chunks; ++c) acc[c] = v_val[c];
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    acc[c] = (KV_FMT == 1) ? (v_val[c] * v_scale) : v_val[c];
+                }
                 sg_active = true;
             } else {
-                const float new_max = max(sg_max, score);
-                const float rescale = exp(sg_max - new_max);
-                const float weight = exp(score - new_max);
-                sg_sum = sg_sum * rescale + weight;
+                // Branchless single-exp2 online softmax: preserves ILP across chunks.
+                const float diff = score - sg_max;
+                const float e = exp2(-fabs(diff));
+                const bool gt = (diff > 0.0f);
+                const float rescale = gt ? e : 1.0f;
+                const float weight = gt ? 1.0f : e;
+                const float w_v = (KV_FMT == 1) ? (weight * v_scale) : weight;
+                sg_sum = fma(sg_sum, rescale, weight);
                 for (uint c = 0u; c < num_chunks; ++c) {
-                    acc[c] = fma(weight, v_val[c], acc[c] * rescale);
+                    acc[c] = fma(w_v, v_val[c], acc[c] * rescale);
                 }
-                sg_max = new_max;
+                sg_max = gt ? score : sg_max;
             }
         }
     }
@@ -8405,14 +8414,15 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
         float g_sum = 0.0f;
         for (uint s = 0u; s < simd_groups; ++s) {
             if (sh.tg_sum[s] > 0.0f) {
-                const float f = exp(sh.tg_max[s] - g_max);
+                const float f = exp2(sh.tg_max[s] - g_max);
                 sh.tg_factor[s] = f;
                 g_sum += sh.tg_sum[s] * f;
             } else {
                 sh.tg_factor[s] = 0.0f;
             }
         }
-        partial_ml[part_slot * 2ul + 0ul] = any ? g_max : -FLT_MAX;
+        // Convert max log-score back to natural-log units for `qwen38_block_sparse_splitk_merge`.
+        partial_ml[part_slot * 2ul + 0ul] = any ? (g_max * M_LN2_F) : -FLT_MAX;
         partial_ml[part_slot * 2ul + 1ul] = g_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -8570,9 +8580,10 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
     }
 
     // 1. Collaboratively load all `gqa` query heads [gqa, 256] * scale into sh.q_tg
+    const float q_scale_log2 = p.scale * M_LOG2E_F;
     for (uint gh = 0u; gh < gqa; ++gh) {
         const ulong q_base = ((ulong)q_idx * (ulong)p.n_heads + (ulong)(h_base + gh)) * 256ul;
-        sh.q_tg[gh][lid] = q[q_base + lid] * p.scale;
+        sh.q_tg[gh][lid] = q[q_base + lid] * q_scale_log2;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -8587,50 +8598,64 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
         sg_max[gh] = -FLT_MAX;
         sg_sum[gh] = 0.0f;
     }
-    bool sg_active = false;
-
     const ulong head_tok_base = (ulong)kv_head * (ulong)p.max_seq;
-    for (uint tp = t_begin + simd_id; tp < t_end; tp += simd_groups) {
+    uint tp = t_begin + simd_id;
+    const bool sg_active = (tp < t_end);
+    if (sg_active) {
         const ulong tok_idx = head_tok_base + (ulong)tp;
         const ulong kv_base = tok_idx * 256ul;
         const float ks = k_scales[tok_idx];
         const float vs = v_scales[tok_idx];
-
         device const packed_char4* k4 = reinterpret_cast<device const packed_char4*>(k_fine + kv_base);
         device const packed_char4* v4 = reinterpret_cast<device const packed_char4*>(v_fine + kv_base);
-        const float4 ka = float4(char4(k4[simd_lane])) * ks;
-        const float4 kb = float4(char4(k4[32u + simd_lane])) * ks;
-        const float4 va = float4(char4(v4[simd_lane])) * vs;
-        const float4 vb = float4(char4(v4[32u + simd_lane])) * vs;
-
-        if (!sg_active) {
-            #pragma clang loop unroll(full)
-            for (uint gh = 0u; gh < MAX_GQA; ++gh) {
-                if (gh < gqa) {
-                    const float4 qa = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][simd_lane * 4u]);
-                    const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
-                    sg_max[gh] = simd_sum(dot(qa, ka) + dot(qb, kb));
-                    sg_sum[gh] = 1.0f;
-                    acc_a[gh] = va;
-                    acc_b[gh] = vb;
-                }
+        const float4 ka = float4(char4(k4[simd_lane]));
+        const float4 kb = float4(char4(k4[32u + simd_lane]));
+        const float4 va = float4(char4(v4[simd_lane]));
+        const float4 vb = float4(char4(v4[32u + simd_lane]));
+        const float4 va_s = va * vs;
+        const float4 vb_s = vb * vs;
+        #pragma clang loop unroll(full)
+        for (uint gh = 0u; gh < MAX_GQA; ++gh) {
+            if (gh < gqa) {
+                const float4 qa = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][simd_lane * 4u]);
+                const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
+                sg_max[gh] = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks;
+                sg_sum[gh] = 1.0f;
+                acc_a[gh] = va_s;
+                acc_b[gh] = vb_s;
             }
-            sg_active = true;
-        } else {
-            #pragma clang loop unroll(full)
-            for (uint gh = 0u; gh < MAX_GQA; ++gh) {
-                if (gh < gqa) {
-                    const float4 qa = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][simd_lane * 4u]);
-                    const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
-                    const float score = simd_sum(dot(qa, ka) + dot(qb, kb));
-                    const float new_max = max(sg_max[gh], score);
-                    const float rescale = exp(sg_max[gh] - new_max);
-                    const float weight = exp(score - new_max);
-                    sg_sum[gh] = sg_sum[gh] * rescale + weight;
-                    acc_a[gh] = fma(weight, va, acc_a[gh] * rescale);
-                    acc_b[gh] = fma(weight, vb, acc_b[gh] * rescale);
-                    sg_max[gh] = new_max;
-                }
+        }
+        tp += simd_groups;
+    }
+
+    for (; tp < t_end; tp += simd_groups) {
+        const ulong tok_idx = head_tok_base + (ulong)tp;
+        const ulong kv_base = tok_idx * 256ul;
+        const float ks = k_scales[tok_idx];
+        const float vs = v_scales[tok_idx];
+        device const packed_char4* k4 = reinterpret_cast<device const packed_char4*>(k_fine + kv_base);
+        device const packed_char4* v4 = reinterpret_cast<device const packed_char4*>(v_fine + kv_base);
+        const float4 ka = float4(char4(k4[simd_lane]));
+        const float4 kb = float4(char4(k4[32u + simd_lane]));
+        const float4 va = float4(char4(v4[simd_lane]));
+        const float4 vb = float4(char4(v4[32u + simd_lane]));
+
+        #pragma clang loop unroll(full)
+        for (uint gh = 0u; gh < MAX_GQA; ++gh) {
+            if (gh < gqa) {
+                const float4 qa = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][simd_lane * 4u]);
+                const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
+                const float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks;
+                const float diff = score - sg_max[gh];
+                const float e = exp2(-fabs(diff));
+                const bool gt = (diff > 0.0f);
+                const float rescale = gt ? e : 1.0f;
+                const float weight = gt ? 1.0f : e;
+                const float w_v = weight * vs;
+                sg_sum[gh] = fma(sg_sum[gh], rescale, weight);
+                acc_a[gh] = fma(w_v, va, acc_a[gh] * rescale);
+                acc_b[gh] = fma(w_v, vb, acc_b[gh] * rescale);
+                sg_max[gh] = gt ? score : sg_max[gh];
             }
         }
     }
@@ -8659,7 +8684,7 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
         float g_sum = 0.0f;
         for (uint s = 0u; s < simd_groups; ++s) {
             if (sh.tg_sum[gh][s] > 0.0f) {
-                const float f = exp(sh.tg_max[gh][s] - g_max);
+                const float f = exp2(sh.tg_max[gh][s] - g_max);
                 sh.tg_factor[gh][s] = f;
                 g_sum += sh.tg_sum[gh][s] * f;
             } else {
@@ -8670,7 +8695,8 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
         if (num_splits > 1u) {
             const ulong slot_idx = (ulong)q_idx * (ulong)p.n_heads + (ulong)(h_base + gh);
             const ulong part_slot = slot_idx * (ulong)num_splits + (ulong)split_id;
-            partial_ml[part_slot * 2ul + 0ul] = any ? g_max : -FLT_MAX;
+            // Convert max log-score back to natural-log units for `qwen38_block_sparse_splitk_merge`.
+            partial_ml[part_slot * 2ul + 0ul] = any ? (g_max * M_LN2_F) : -FLT_MAX;
             partial_ml[part_slot * 2ul + 1ul] = g_sum;
         }
     }
