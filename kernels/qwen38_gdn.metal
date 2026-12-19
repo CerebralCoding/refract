@@ -9,6 +9,10 @@
 #endif
 using namespace metal;
 
+static inline float refract_safe_inv_scale_i8(float amax) {
+    return (amax > 0.0f && isfinite(amax)) ? precise::divide(127.0f, max(amax, 1e-20f)) : 0.0f;
+}
+
 // ---------------------------------------------------------------------------
 // Parameter blocks (explicit 4/8-byte aligned ABI matching src/qwen38/gdn_metal.zig)
 // ---------------------------------------------------------------------------
@@ -284,7 +288,13 @@ kernel void qwen38_gdn_conv1d_silu_out_f32(
 // Helper: numerically stable FP32 softplus(x) = x > 20 ? x : log(1 + exp(x))
 // ---------------------------------------------------------------------------
 static inline float stable_softplus_f32(float x) {
-    return (x > 20.0f) ? x : log(1.0f + exp(x));
+    if (x > 20.0f) return x;
+    if (x < -3.0f) {
+        // For x < -3.0f, u = exp(x) < 0.05f; avoid cancellation/log rounding in log(1.0f + u).
+        const float u = exp(x);
+        return u * fma(u, fma(u, fma(u, fma(u, 0.2f, -0.25f), 1.0f / 3.0f), -0.5f), 1.0f);
+    }
+    return log(1.0f + exp(x));
 }
 
 // ---------------------------------------------------------------------------
@@ -1875,8 +1885,8 @@ kernel void qwen38_full_kv_prep_i8(
 
     const float ks = (k_max > 0.0f) ? (k_max / 127.0f) : 1.0f;
     const float vs = (v_max > 0.0f) ? (v_max / 127.0f) : 1.0f;
-    const float inv_ks = (k_max > 0.0f) ? (127.0f / k_max) : 0.0f;
-    const float inv_vs = (v_max > 0.0f) ? (127.0f / v_max) : 0.0f;
+    const float inv_ks = refract_safe_inv_scale_i8(k_max);
+    const float inv_vs = refract_safe_inv_scale_i8(v_max);
 
     if (simd_lane == 0u) {
         k_scales[dst_tok] = ks;
@@ -3437,7 +3447,7 @@ static inline void qwen38_fwht256_quantize_store(
     }
     const float block_max = simd_max(local_max);
     const float scale = block_max * (1.0f / 127.0f);
-    const float inv_scale = (block_max > 0.0f) ? (127.0f / block_max) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(block_max);
 
     const char4 q0 = char4(
         static_cast<int8_t>(clamp(rint(v[0] * inv_scale), -127.0f, 127.0f)),
@@ -3695,8 +3705,8 @@ kernel void qwen38_kv_write_i8(
 
     const float ks = (k_max > 0.0f) ? (k_max / 127.0f) : 1.0f;
     const float vs = (v_max > 0.0f) ? (v_max / 127.0f) : 1.0f;
-    const float inv_ks = (k_max > 0.0f) ? (127.0f / k_max) : 0.0f;
-    const float inv_vs = (v_max > 0.0f) ? (127.0f / v_max) : 0.0f;
+    const float inv_ks = refract_safe_inv_scale_i8(k_max);
+    const float inv_vs = refract_safe_inv_scale_i8(v_max);
 
     if (simd_lane == 0u) {
         k_scales[dst_tok] = ks;
