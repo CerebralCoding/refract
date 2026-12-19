@@ -937,3 +937,222 @@ test "muse: real Muse-Glimmer-1.5-30B config.json, tokenizer.json, and chat_temp
     try testing.expect(std.mem.indexOf(u8, rendered.text, "What is 2 + 2?") != null);
     try testing.expect(std.mem.indexOf(u8, rendered.text, "assistant") != null);
 }
+
+test "muse: Metal 4 NAX Vision FlashAttention (hd=96) Window & Full Attention vs FP64 CPU Oracle" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var muse_k = try muse.MuseKernelLib.init(&device);
+    defer muse_k.deinit();
+
+    // Non-square grid exercising all 4 unequal window tiles (32x32, 32x8, 4x32, 4x8) AND 1440-patch full attention.
+    const gh: usize = 36;
+    const gw: usize = 40;
+    const n_patches: usize = gh * gw;
+    const n_heads: usize = 4;
+    const hd: usize = 96;
+    const dv: usize = n_heads * hd;
+    const win_patches: usize = 32;
+    const total: usize = n_patches * dv;
+
+    const q_host = try alloc.alloc(f32, total);
+    defer alloc.free(q_host);
+    const k_host = try alloc.alloc(f32, total);
+    defer alloc.free(k_host);
+    const v_host = try alloc.alloc(f32, total);
+    defer alloc.free(v_host);
+
+    var prng = std.Random.DefaultPrng.init(0x96_0512);
+    const rand = prng.random();
+    for (0..total) |i| {
+        q_host[i] = (rand.float(f32) * 2.0 - 1.0) * 1.1;
+        k_host[i] = (rand.float(f32) * 2.0 - 1.0) * 1.1;
+        v_host[i] = (rand.float(f32) * 2.0 - 1.0) * 1.1;
+    }
+
+    var q_buf = try device.allocShared(total * @sizeOf(f32));
+    defer q_buf.deinit();
+    var k_buf = try device.allocShared(total * @sizeOf(f32));
+    defer k_buf.deinit();
+    var v_buf = try device.allocShared(total * @sizeOf(f32));
+    defer v_buf.deinit();
+    var out_nax_buf = try device.allocShared(total * @sizeOf(f32));
+    defer out_nax_buf.deinit();
+    var out_scalar_buf = try device.allocShared(total * @sizeOf(f32));
+    defer out_scalar_buf.deinit();
+
+    @memcpy(try q_buf.asSliceMut(f32), q_host);
+    @memcpy(try k_buf.asSliceMut(f32), k_host);
+    @memcpy(try v_buf.asSliceMut(f32), v_host);
+
+    const cpu_out = try alloc.alloc(f32, total);
+    defer alloc.free(cpu_out);
+    const scores = try alloc.alloc(f64, n_patches);
+    defer alloc.free(scores);
+    const inv_sqrt_hd: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
+
+    inline for (.{ true, false }) |is_window| {
+        // Strict FP64 CPU reference for window (32x32) and full bidirectional attention
+        for (0..n_patches) |qi| {
+            const qr = qi / gw;
+            const qc = qi % gw;
+            const wr0 = if (is_window) (qr / win_patches) * win_patches else 0;
+            const wr1 = if (is_window) @min(gh, wr0 + win_patches) else gh;
+            const wc0 = if (is_window) (qc / win_patches) * win_patches else 0;
+            const wc1 = if (is_window) @min(gw, wc0 + win_patches) else gw;
+
+            for (0..n_heads) |h| {
+                const q_base = qi * dv + h * hd;
+                var max_s: f64 = -std.math.inf(f64);
+                var n_keys: usize = 0;
+                for (wr0..wr1) |kr| {
+                    for (wc0..wc1) |kc| {
+                        const ki = kr * gw + kc;
+                        const k_base = ki * dv + h * hd;
+                        var dot: f64 = 0.0;
+                        for (0..hd) |d| {
+                            dot += @as(f64, q_host[q_base + d]) * @as(f64, k_host[k_base + d]);
+                        }
+                        const s = dot * inv_sqrt_hd;
+                        scores[n_keys] = s;
+                        if (s > max_s) max_s = s;
+                        n_keys += 1;
+                    }
+                }
+                var sum_e: f64 = 0.0;
+                for (0..n_keys) |idx| {
+                    const e = @exp(scores[idx] - max_s);
+                    scores[idx] = e;
+                    sum_e += e;
+                }
+                const inv_sum = 1.0 / sum_e;
+                var acc: [hd]f64 = @splat(0.0);
+                var idx: usize = 0;
+                for (wr0..wr1) |kr| {
+                    for (wc0..wc1) |kc| {
+                        const ki = kr * gw + kc;
+                        const v_base = ki * dv + h * hd;
+                        const w = scores[idx] * inv_sum;
+                        idx += 1;
+                        for (0..hd) |d| {
+                            acc[d] += w * @as(f64, v_host[v_base + d]);
+                        }
+                    }
+                }
+                for (0..hd) |d| {
+                    cpu_out[q_base + d] = @floatCast(acc[d]);
+                }
+            }
+        }
+
+        var cb = try device.beginCommandBuffer();
+        defer cb.deinit();
+        var enc = try cb.beginComputeEncoder();
+        try muse_k.encodeVisionSdpa(
+            &enc,
+            metal.BufferSlice.whole(&q_buf),
+            metal.BufferSlice.whole(&k_buf),
+            metal.BufferSlice.whole(&v_buf),
+            metal.BufferSlice.whole(&out_nax_buf),
+            n_patches,
+            gh,
+            gw,
+            n_heads,
+            hd,
+            win_patches,
+            is_window,
+        );
+        try muse_k.encodeVisionSdpaScalar(
+            &enc,
+            metal.BufferSlice.whole(&q_buf),
+            metal.BufferSlice.whole(&k_buf),
+            metal.BufferSlice.whole(&v_buf),
+            metal.BufferSlice.whole(&out_scalar_buf),
+            n_patches,
+            gh,
+            gw,
+            n_heads,
+            hd,
+            win_patches,
+            is_window,
+        );
+        enc.end();
+        _ = try cb.commitAndWait(null, "muse_test_vis_sdpa_nax_hd96");
+
+        const gpu_nax = try out_nax_buf.asSliceConst(f32);
+        const gpu_scalar = try out_scalar_buf.asSliceConst(f32);
+        try testing.expect(cosineSimilarity(cpu_out, gpu_nax) > 0.9999);
+        try testing.expect(maxAbsDiff(cpu_out, gpu_nax) < 2e-3);
+        try testing.expect(cosineSimilarity(gpu_scalar, gpu_nax) > 0.9999);
+    }
+}
+
+test "muse: Split-V GPU greedy argmax (vocab >= 16384) exact parity vs CPU including ties" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var muse_k = try muse.MuseKernelLib.init(&device);
+    defer muse_k.deinit();
+
+    const vocab: usize = 20_003; // non-multiple of 4, >= 16384 so Split-V triggers
+    const max_rows: usize = 17;
+    const splits: usize = 32;
+
+    const host_logits = try alloc.alloc(f32, max_rows * vocab);
+    defer alloc.free(host_logits);
+    var prng = std.Random.DefaultPrng.init(0xA9_0017);
+    const rand = prng.random();
+    for (host_logits) |*v| {
+        v.* = (rand.float(f32) * 2.0 - 1.0) * 10.0;
+    }
+    // Inject deliberate exact ties across split boundaries to verify smallest-index tie-breaking
+    host_logits[0 * vocab + 1234] = 15.25;
+    host_logits[0 * vocab + 18999] = 15.25;
+    host_logits[5 * vocab + 20002] = 19.5; // very last tail element (non-vec4)
+    host_logits[16 * vocab + 0] = 20.0; // index 0
+
+    var logits_buf = try device.allocShared(max_rows * vocab * @sizeOf(f32));
+    defer logits_buf.deinit();
+    var part_v_buf = try device.allocShared(max_rows * splits * @sizeOf(f32));
+    defer part_v_buf.deinit();
+    var part_i_buf = try device.allocShared(max_rows * splits * @sizeOf(u32));
+    defer part_i_buf.deinit();
+    var out_tok_buf = try device.allocShared(max_rows * @sizeOf(u32));
+    defer out_tok_buf.deinit();
+
+    @memcpy(try logits_buf.asSliceMut(f32), host_logits);
+
+    inline for (.{ @as(usize, 1), max_rows }) |rows| {
+        var cb = try device.beginCommandBuffer();
+        defer cb.deinit();
+        var enc = try cb.beginComputeEncoder();
+        try muse_k.encodeArgmaxRowsSplitVF32(
+            &enc,
+            metal.BufferSlice.whole(&logits_buf),
+            metal.BufferSlice.whole(&part_v_buf),
+            metal.BufferSlice.whole(&part_i_buf),
+            metal.BufferSlice.whole(&out_tok_buf),
+            rows,
+            vocab,
+            splits,
+        );
+        enc.end();
+        _ = try cb.commitAndWait(null, "muse_test_argmax_splitv");
+
+        const got = (try out_tok_buf.asSliceConst(u32))[0..rows];
+        for (0..rows) |r| {
+            const row = host_logits[r * vocab .. (r + 1) * vocab];
+            var best_i: usize = 0;
+            var best_v: f32 = row[0];
+            for (row[1..], 1..) |v, i| {
+                if (v > best_v) {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            try testing.expectEqual(@as(u32, @intCast(best_i)), got[r]);
+        }
+    }
+}

@@ -266,7 +266,7 @@ pub fn encodeImageMetal(
 
     var cb = try device.beginCommandBuffer();
     defer cb.deinit();
-    var enc = try cb.beginComputeEncoder();
+    var enc = try cb.beginComputeEncoderConcurrent();
 
     // 1. Patch embed + ij bilinear pos_embed + ln_pre
     try muse_k.encodeVisionPatchPosLn(
@@ -293,32 +293,58 @@ pub fn encodeImageMetal(
     const x_i8_s = BufferSlice.whole(&x_i8_buf);
     const x_sc_s = BufferSlice.whole(&x_sc_buf);
 
+    const use_vis_nax = (n_patches > 1 and int8_k.hasW8A8PcNax());
+    const can_fuse_ln = (use_vis_nax and muse_k.canFuseVisionLnFwht(dv));
+    const can_fuse_gelu = (use_vis_nax and muse_k.canFuseVisionGeluFwht(dff_v));
+
     // 2. 50 Vision Transformer blocks
-    for (vw.layers, 0..) |*vl, vli| {
-        try muse_k.encodeVisionLayerNorm(
+    if (can_fuse_ln and vw.layers.len > 0) {
+        const vl0 = &vw.layers[0];
+        try muse_k.encodeVisionLnFwhtI8Pc(
             &enc,
             BufferSlice.whole(&h_buf),
-            BufferSlice.whole(&vl.norm1_w),
-            BufferSlice.whole(&vl.norm1_b),
-            BufferSlice.whole(&norm_buf),
+            BufferSlice.whole(&vl0.norm1_w),
+            BufferSlice.whole(&vl0.norm1_b),
+            x_i8_s,
+            x_sc_s,
             n_patches,
             dv,
             vc.layer_norm_eps,
+            vl0.q_proj.seed,
         );
         enc.memoryBarrier();
+    }
 
-        if (n_patches > 1 and int8_k.hasW8A8PcNax()) {
-            try int8_k.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&norm_buf), x_i8_s, x_sc_s, n_patches, dv, vl.q_proj.seed);
-            enc.memoryBarrier();
+    for (vw.layers, 0..) |*vl, vli| {
+        if (can_fuse_ln) {
             try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.q_proj.weightsSlice(), vl.q_proj.scalesSlice(), BufferSlice.whole(&vl.q_bias), BufferSlice.whole(&q_buf), n_patches, dv, dv);
             try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.k_proj.weightsSlice(), vl.k_proj.scalesSlice(), BufferSlice.whole(&vl.k_bias), BufferSlice.whole(&k_buf), n_patches, dv, dv);
             try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.v_proj.weightsSlice(), vl.v_proj.scalesSlice(), BufferSlice.whole(&vl.v_bias), BufferSlice.whole(&v_buf), n_patches, dv, dv);
         } else {
-            try int8_k.encodeRotateHint8B256(&enc, BufferSlice.whole(&norm_buf), x_rot_s, n_patches, dv, vl.q_proj.seed);
+            try muse_k.encodeVisionLayerNorm(
+                &enc,
+                BufferSlice.whole(&h_buf),
+                BufferSlice.whole(&vl.norm1_w),
+                BufferSlice.whole(&vl.norm1_b),
+                BufferSlice.whole(&norm_buf),
+                n_patches,
+                dv,
+                vc.layer_norm_eps,
+            );
             enc.memoryBarrier();
-            try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.q_proj.weightsSlice(), vl.q_proj.scalesSlice(), BufferSlice.whole(&vl.q_bias), BufferSlice.whole(&q_buf), n_patches, dv, dv);
-            try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.k_proj.weightsSlice(), vl.k_proj.scalesSlice(), BufferSlice.whole(&vl.k_bias), BufferSlice.whole(&k_buf), n_patches, dv, dv);
-            try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.v_proj.weightsSlice(), vl.v_proj.scalesSlice(), BufferSlice.whole(&vl.v_bias), BufferSlice.whole(&v_buf), n_patches, dv, dv);
+            if (use_vis_nax) {
+                try int8_k.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&norm_buf), x_i8_s, x_sc_s, n_patches, dv, vl.q_proj.seed);
+                enc.memoryBarrier();
+                try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.q_proj.weightsSlice(), vl.q_proj.scalesSlice(), BufferSlice.whole(&vl.q_bias), BufferSlice.whole(&q_buf), n_patches, dv, dv);
+                try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.k_proj.weightsSlice(), vl.k_proj.scalesSlice(), BufferSlice.whole(&vl.k_bias), BufferSlice.whole(&k_buf), n_patches, dv, dv);
+                try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.v_proj.weightsSlice(), vl.v_proj.scalesSlice(), BufferSlice.whole(&vl.v_bias), BufferSlice.whole(&v_buf), n_patches, dv, dv);
+            } else {
+                try int8_k.encodeRotateHint8B256(&enc, BufferSlice.whole(&norm_buf), x_rot_s, n_patches, dv, vl.q_proj.seed);
+                enc.memoryBarrier();
+                try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.q_proj.weightsSlice(), vl.q_proj.scalesSlice(), BufferSlice.whole(&vl.q_bias), BufferSlice.whole(&q_buf), n_patches, dv, dv);
+                try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.k_proj.weightsSlice(), vl.k_proj.scalesSlice(), BufferSlice.whole(&vl.k_bias), BufferSlice.whole(&k_buf), n_patches, dv, dv);
+                try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.v_proj.weightsSlice(), vl.v_proj.scalesSlice(), BufferSlice.whole(&vl.v_bias), BufferSlice.whole(&v_buf), n_patches, dv, dv);
+            }
         }
         enc.memoryBarrier();
 
@@ -352,28 +378,70 @@ pub fn encodeImageMetal(
 
         try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&attn_buf), x_rot_s, x_i8_s, x_sc_s, vl.o_proj.weightsSlice(), vl.o_proj.scalesSlice(), BufferSlice.whole(&vl.o_bias), BufferSlice.whole(&proj_buf), n_patches, dv, dv, vl.o_proj.seed);
         enc.memoryBarrier();
-        try muse_k.encodeAddInplace(&enc, BufferSlice.whole(&h_buf), BufferSlice.whole(&proj_buf), n_patches * dv);
+
+        if (can_fuse_ln) {
+            try muse_k.encodeVisionAddLnFwhtI8Pc(
+                &enc,
+                BufferSlice.whole(&h_buf),
+                BufferSlice.whole(&proj_buf),
+                BufferSlice.whole(&vl.norm2_w),
+                BufferSlice.whole(&vl.norm2_b),
+                x_i8_s,
+                x_sc_s,
+                n_patches,
+                dv,
+                vc.layer_norm_eps,
+                vl.fc1.seed,
+            );
+            enc.memoryBarrier();
+            try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.fc1.weightsSlice(), vl.fc1.scalesSlice(), BufferSlice.whole(&vl.fc1_bias), BufferSlice.whole(&mlp_buf), n_patches, dff_v, dv);
+        } else {
+            try muse_k.encodeAddInplace(&enc, BufferSlice.whole(&h_buf), BufferSlice.whole(&proj_buf), n_patches * dv);
+            enc.memoryBarrier();
+            try muse_k.encodeVisionLayerNorm(
+                &enc,
+                BufferSlice.whole(&h_buf),
+                BufferSlice.whole(&vl.norm2_w),
+                BufferSlice.whole(&vl.norm2_b),
+                BufferSlice.whole(&norm_buf),
+                n_patches,
+                dv,
+                vc.layer_norm_eps,
+            );
+            enc.memoryBarrier();
+            try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&norm_buf), x_rot_s, x_i8_s, x_sc_s, vl.fc1.weightsSlice(), vl.fc1.scalesSlice(), BufferSlice.whole(&vl.fc1_bias), BufferSlice.whole(&mlp_buf), n_patches, dff_v, dv, vl.fc1.seed);
+        }
         enc.memoryBarrier();
 
-        try muse_k.encodeVisionLayerNorm(
-            &enc,
-            BufferSlice.whole(&h_buf),
-            BufferSlice.whole(&vl.norm2_w),
-            BufferSlice.whole(&vl.norm2_b),
-            BufferSlice.whole(&norm_buf),
-            n_patches,
-            dv,
-            vc.layer_norm_eps,
-        );
+        if (can_fuse_gelu) {
+            try muse_k.encodeVisionGeluFwhtI8Pc(&enc, BufferSlice.whole(&mlp_buf), x_i8_s, x_sc_s, n_patches, dff_v, vl.fc2.seed);
+            enc.memoryBarrier();
+            try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.fc2.weightsSlice(), vl.fc2.scalesSlice(), BufferSlice.whole(&vl.fc2_bias), BufferSlice.whole(&proj_buf), n_patches, dv, dff_v);
+        } else {
+            try muse_k.encodeVisionGeluExact(&enc, BufferSlice.whole(&mlp_buf), n_patches * dff_v);
+            enc.memoryBarrier();
+            try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&mlp_buf), x_rot_s, x_i8_s, x_sc_s, vl.fc2.weightsSlice(), vl.fc2.scalesSlice(), BufferSlice.whole(&vl.fc2_bias), BufferSlice.whole(&proj_buf), n_patches, dv, dff_v, vl.fc2.seed);
+        }
         enc.memoryBarrier();
 
-        try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&norm_buf), x_rot_s, x_i8_s, x_sc_s, vl.fc1.weightsSlice(), vl.fc1.scalesSlice(), BufferSlice.whole(&vl.fc1_bias), BufferSlice.whole(&mlp_buf), n_patches, dff_v, dv, vl.fc1.seed);
-        enc.memoryBarrier();
-        try muse_k.encodeVisionGeluExact(&enc, BufferSlice.whole(&mlp_buf), n_patches * dff_v);
-        enc.memoryBarrier();
-        try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&mlp_buf), x_rot_s, x_i8_s, x_sc_s, vl.fc2.weightsSlice(), vl.fc2.scalesSlice(), BufferSlice.whole(&vl.fc2_bias), BufferSlice.whole(&proj_buf), n_patches, dv, dff_v, vl.fc2.seed);
-        enc.memoryBarrier();
-        try muse_k.encodeAddInplace(&enc, BufferSlice.whole(&h_buf), BufferSlice.whole(&proj_buf), n_patches * dv);
+        if (can_fuse_ln and vli + 1 < vw.layers.len) {
+            const next_vl = &vw.layers[vli + 1];
+            try muse_k.encodeVisionAddLnFwhtI8Pc(
+                &enc,
+                BufferSlice.whole(&h_buf),
+                BufferSlice.whole(&proj_buf),
+                BufferSlice.whole(&next_vl.norm1_w),
+                BufferSlice.whole(&next_vl.norm1_b),
+                x_i8_s,
+                x_sc_s,
+                n_patches,
+                dv,
+                vc.layer_norm_eps,
+                next_vl.q_proj.seed,
+            );
+        } else {
+            try muse_k.encodeAddInplace(&enc, BufferSlice.whole(&h_buf), BufferSlice.whole(&proj_buf), n_patches * dv);
+        }
         enc.memoryBarrier();
     }
 
