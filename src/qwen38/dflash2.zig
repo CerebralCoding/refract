@@ -417,6 +417,7 @@ pub const DFlash2KernelLib = struct {
     nax_f16_i8_16x32_f32: ?Pipeline,
     nax_f16_i8_qkv_16x32_f32: ?Pipeline,
     nax_f16_i8_swiglu_16x64_f16: ?Pipeline,
+    nax_i8_w8a8_pc_16x32_sg4_k128_f32: ?Pipeline,
     device_supports_nax: bool,
 
     fn createOptionalPipeline(library: *const Library, name: [:0]const u8) MetalError!?Pipeline {
@@ -519,6 +520,12 @@ pub const DFlash2KernelLib = struct {
             null;
         errdefer if (nax_f16_i8_swiglu_16x64_f16) |*p| p.deinit();
 
+        var nax_i8_w8a8_pc_16x32_sg4_k128_f32: ?Pipeline = if (hw_nax)
+            try createOptionalPipeline(&library, "dflash2_nax_i8_w8a8_pc_16x32_sg4_k128_f32")
+        else
+            null;
+        errdefer if (nax_i8_w8a8_pc_16x32_sg4_k128_f32) |*p| p.deinit();
+
         return .{
             .library = library,
             .dyn_conv2_f32 = dyn_conv2_f32,
@@ -544,11 +551,13 @@ pub const DFlash2KernelLib = struct {
             .nax_f16_i8_16x32_f32 = nax_f16_i8_16x32_f32,
             .nax_f16_i8_qkv_16x32_f32 = nax_f16_i8_qkv_16x32_f32,
             .nax_f16_i8_swiglu_16x64_f16 = nax_f16_i8_swiglu_16x64_f16,
+            .nax_i8_w8a8_pc_16x32_sg4_k128_f32 = nax_i8_w8a8_pc_16x32_sg4_k128_f32,
             .device_supports_nax = hw_nax,
         };
     }
 
     pub fn deinit(self: *DFlash2KernelLib) void {
+        if (self.nax_i8_w8a8_pc_16x32_sg4_k128_f32) |*p| p.deinit();
         if (self.nax_f16_i8_swiglu_16x64_f16) |*p| p.deinit();
         if (self.nax_f16_i8_qkv_16x32_f32) |*p| p.deinit();
         if (self.nax_f16_i8_16x32_f32) |*p| p.deinit();
@@ -588,6 +597,40 @@ pub const DFlash2KernelLib = struct {
             self.nax_f16_i8_16x32_f32 != null and
             self.nax_f16_i8_qkv_16x32_f32 != null and
             self.nax_f16_i8_swiglu_16x64_f16 != null;
+    }
+
+    pub fn hasNaxW8A8PcSg4K128(self: *const DFlash2KernelLib) bool {
+        return self.device_supports_nax and self.nax_i8_w8a8_pc_16x32_sg4_k128_f32 != null;
+    }
+
+    pub fn encodeNaxW8A8PcSg4K128(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0 or k == 0) return;
+        const pipe = &(self.nax_i8_w8a8_pc_16x32_sg4_k128_f32 orelse return error.Metal4Unavailable);
+        const params = DFlash2NaxM16Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+        };
+        const gx: u64 = @intCast((n + 31) / 32);
+        const gy: u64 = @intCast((m + 15) / 16);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ gx, gy, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), out_f32.binding(4) },
+            &.{BytesBinding.fromValue(DFlash2NaxM16Params, &params, 5)},
+        );
     }
 
     pub fn encodeDynConv2(
@@ -4129,13 +4172,19 @@ pub const DFlash2MetalSession = struct {
         self.allocator.free(self.kv_rings);
     }
 
-    pub fn reset(self: *DFlash2MetalSession) void {
+    /// Resets live streaming context (`ctx_len`, stashed taps, undo state, vocab window)
+    /// WITHOUT invalidating saved `prefix_checkpoints[0..MAX_DFLASH2_PREFIX_CHECKPOINTS]`.
+    pub fn resetLiveContext(self: *DFlash2MetalSession) void {
         self.waitInFlightStash() catch {};
         self.ctx_len = 0;
         self.stashed_tap_count = 0;
         self.undo_base_ctx_len = null;
         self.undo_count = 0;
         self.draft_vocab_window = .full;
+    }
+
+    pub fn reset(self: *DFlash2MetalSession) void {
+        self.resetLiveContext();
         for (&self.prefix_checkpoints) |*ckpt| {
             ckpt.valid = false;
             ckpt.saved_ctx_len = 0;
@@ -4488,6 +4537,22 @@ pub const DFlash2MetalSession = struct {
                 w.i8.weightsSlice(),
                 w.i8.scalesSlice(),
                 null,
+                out,
+                count,
+                n,
+                k,
+            );
+        }
+        if (x_f16 != null and
+            w.* == .i8 and !w.i8.is_hint8 and w.i8.scheme == .per_row and
+            self.max_ctx_chunk >= 16 and count >= 5 and count <= 16 and
+            self.dflash2_kernels.hasNaxM16() and (n % 32) == 0 and (k % 64) == 0)
+        {
+            return self.dflash2_kernels.encodeNaxM16(
+                enc,
+                x_f16.?,
+                w.i8.weightsSlice(),
+                w.i8.scalesSlice(),
                 out,
                 count,
                 n,
@@ -5618,33 +5683,61 @@ pub const DFlash2MetalSession = struct {
                             lm_h.i8.hint8_seed,
                         );
                         enc.memoryBarrier();
-                        try ik.encodeMatmulI8W8A8Pc(
-                            enc,
-                            BufferSlice.whole(&self.lm_x_i8.?),
-                            BufferSlice.whole(&self.lm_x_scales.?),
-                            lm_h.i8.weightsSlice(),
-                            lm_h.i8.scalesSlice(),
-                            null,
-                            out_prefix,
-                            dl,
-                            v_range.prefix,
-                            d,
-                        );
-                        if (v_range.tail_len > 0) {
-                            const w_tail = BufferSlice.at(&lm_h.i8.weights, lm_h.i8.weights_offset + @as(u64, @intCast(v_range.tail_start * d)));
-                            const s_tail = BufferSlice.at(&lm_h.i8.scales, lm_h.i8.scales_offset + @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32));
+                        if (dl < 48 and (d % 512) == 0 and (d % 1024) != 0 and (v_range.prefix % 32) == 0 and self.dflash2_kernels.hasNaxW8A8PcSg4K128()) {
+                            try self.dflash2_kernels.encodeNaxW8A8PcSg4K128(
+                                enc,
+                                BufferSlice.whole(&self.lm_x_i8.?),
+                                BufferSlice.whole(&self.lm_x_scales.?),
+                                lm_h.i8.weightsSlice(),
+                                lm_h.i8.scalesSlice(),
+                                out_prefix,
+                                dl,
+                                v_range.prefix,
+                                d,
+                            );
+                        } else {
                             try ik.encodeMatmulI8W8A8Pc(
                                 enc,
                                 BufferSlice.whole(&self.lm_x_i8.?),
                                 BufferSlice.whole(&self.lm_x_scales.?),
-                                w_tail,
-                                s_tail,
+                                lm_h.i8.weightsSlice(),
+                                lm_h.i8.scalesSlice(),
                                 null,
-                                out_tail,
+                                out_prefix,
                                 dl,
-                                v_range.tail_len,
+                                v_range.prefix,
                                 d,
                             );
+                        }
+                        if (v_range.tail_len > 0) {
+                            const w_tail = BufferSlice.at(&lm_h.i8.weights, lm_h.i8.weights_offset + @as(u64, @intCast(v_range.tail_start * d)));
+                            const s_tail = BufferSlice.at(&lm_h.i8.scales, lm_h.i8.scales_offset + @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32));
+                            if (dl < 48 and (d % 512) == 0 and (d % 1024) != 0 and (v_range.tail_len % 32) == 0 and self.dflash2_kernels.hasNaxW8A8PcSg4K128()) {
+                                try self.dflash2_kernels.encodeNaxW8A8PcSg4K128(
+                                    enc,
+                                    BufferSlice.whole(&self.lm_x_i8.?),
+                                    BufferSlice.whole(&self.lm_x_scales.?),
+                                    w_tail,
+                                    s_tail,
+                                    out_tail,
+                                    dl,
+                                    v_range.tail_len,
+                                    d,
+                                );
+                            } else {
+                                try ik.encodeMatmulI8W8A8Pc(
+                                    enc,
+                                    BufferSlice.whole(&self.lm_x_i8.?),
+                                    BufferSlice.whole(&self.lm_x_scales.?),
+                                    w_tail,
+                                    s_tail,
+                                    null,
+                                    out_tail,
+                                    dl,
+                                    v_range.tail_len,
+                                    d,
+                                );
+                            }
                         }
                     } else {
                         try ik.encodeFwhtQuantizeI8B256(
@@ -6197,6 +6290,43 @@ pub const DFlash2MetalSession = struct {
         _ = try cmd.commitAndWait(null, "dflash2_handover_to_batch");
     }
 
+    /// Blits a saved prefix checkpoint (`ckpt_slot`) directly into `batch_slots[batch_slot]`
+    /// in ONE GPU command buffer without disturbing the main live session.
+    pub fn restorePrefixCheckpointToBatchSlot(
+        self: *DFlash2MetalSession,
+        ckpt_slot: usize,
+        batch_slot: usize,
+    ) DFlash2Error!void {
+        if (ckpt_slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return error.InvalidConfig;
+        if (!self.prefix_checkpoints[ckpt_slot].valid or self.prefix_checkpoints[ckpt_slot].saved_ctx_len == 0) {
+            return error.InvalidConfig;
+        }
+        try self.ensureBatchSlot(batch_slot);
+        const saved_len = self.prefix_checkpoints[ckpt_slot].saved_ctx_len;
+        const sl = &self.batch_slots[batch_slot].?;
+        const kv_dim = self.weights.config.kvDim();
+        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+        const copy_slots = @min(saved_len, self.ring_cap);
+        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            for (self.kv_rings, 0..) |*ring, li| {
+                const kc = &(ring.k_ckpts[ckpt_slot] orelse return error.InvalidConfig);
+                const vc = &(ring.v_ckpts[ckpt_slot] orelse return error.InvalidConfig);
+                const dst_r = &sl.kv_rings[li];
+                try blit.copy(kc, 0, &dst_r.k_ring, 0, copy_bytes);
+                try blit.copy(vc, 0, &dst_r.v_ring, 0, copy_bytes);
+            }
+            blit.end();
+        }
+        _ = try cmd.commitAndWait(null, "dflash2_restore_ckpt_to_batch");
+        sl.ctx_len = saved_len;
+    }
+
     fn ensureBatchScratch(self: *DFlash2MetalSession) DFlash2Error!*BatchScratch {
         if (self.batch_scratch == null) {
             self.batch_scratch = try BatchScratch.init(self);
@@ -6689,11 +6819,19 @@ pub const DFlash2MetalSession = struct {
                         if (is_pc) {
                             try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&bs.noise_normed_buf), BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), total_dl, d, lm_h.i8.hint8_seed);
                             enc.memoryBarrier();
-                            try ik.encodeMatmulI8W8A8Pc(&enc, BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), lm_h.i8.weightsSlice(), lm_h.i8.scalesSlice(), null, out_prefix, total_dl, v_range.prefix, d);
+                            if (total_dl < 48 and (d % 512) == 0 and (d % 1024) != 0 and (v_range.prefix % 32) == 0 and self.dflash2_kernels.hasNaxW8A8PcSg4K128()) {
+                                try self.dflash2_kernels.encodeNaxW8A8PcSg4K128(&enc, BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), lm_h.i8.weightsSlice(), lm_h.i8.scalesSlice(), out_prefix, total_dl, v_range.prefix, d);
+                            } else {
+                                try ik.encodeMatmulI8W8A8Pc(&enc, BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), lm_h.i8.weightsSlice(), lm_h.i8.scalesSlice(), null, out_prefix, total_dl, v_range.prefix, d);
+                            }
                             if (v_range.tail_len > 0) {
                                 const w_tail = BufferSlice.at(&lm_h.i8.weights, lm_h.i8.weights_offset + @as(u64, @intCast(v_range.tail_start * d)));
                                 const s_tail = BufferSlice.at(&lm_h.i8.scales, lm_h.i8.scales_offset + @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32));
-                                try ik.encodeMatmulI8W8A8Pc(&enc, BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), w_tail, s_tail, null, out_tail, total_dl, v_range.tail_len, d);
+                                if (total_dl < 48 and (d % 512) == 0 and (d % 1024) != 0 and (v_range.tail_len % 32) == 0 and self.dflash2_kernels.hasNaxW8A8PcSg4K128()) {
+                                    try self.dflash2_kernels.encodeNaxW8A8PcSg4K128(&enc, BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), w_tail, s_tail, out_tail, total_dl, v_range.tail_len, d);
+                                } else {
+                                    try ik.encodeMatmulI8W8A8Pc(&enc, BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), w_tail, s_tail, null, out_tail, total_dl, v_range.tail_len, d);
+                                }
                             }
                         } else {
                             try ik.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&bs.noise_normed_buf), BufferSlice.whole(&bs.lm_x_i8.?), BufferSlice.whole(&bs.lm_x_scales.?), total_dl, d, lm_h.i8.hint8_seed);

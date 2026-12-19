@@ -3643,51 +3643,351 @@ pub const RefractServer = struct {
         }
     }
 
+    fn updateHealthMuse(
+        self: *RefractServer,
+        active_count: usize,
+        queued_pending: usize,
+        total_served: u64,
+        engine: *muse_backend.MuseServeEngine,
+    ) void {
+        const snap = engine.statsSnapshot();
+        const cache_bytes = engine.prefixCacheGpuBytes();
+        self.stats_mutex.lockUncancelable(self.io);
+        defer self.stats_mutex.unlock(self.io);
+        self.health = .{
+            .active_requests = active_count,
+            .queued_requests = queued_pending,
+            .prefix_cache_entries = snap.cached_prefix_slots,
+            .prefix_cache_hits = snap.prefix_reuse_hits,
+            .prefix_cache_misses = snap.prefix_reuse_misses,
+            .prefix_cache_evictions = engine.prefix_evictions,
+            .prefix_cache_gpu_bytes = cache_bytes,
+            .cached_prompt_tokens = snap.total_cached_prompt_tokens,
+            .total_requests_served = total_served,
+            .spec_proposed = snap.total_spec_proposed,
+            .spec_accepted = snap.total_spec_accepted,
+        };
+    }
+
+    /// Dedicated GPU worker thread for `Muse Glimmer 1.5` serving:
+    /// - Single-stream (`in_flight == 1`): 0 ms coalescing delay, runs on the full-speed
+    ///   `DFlash-2 + Suffix` + 4-slot GPU-budgeted prefix cache + tail-split path!
+    /// - Multi-stream burst (`in_flight >= 2` or `pending >= 2`) or mid-flight peer arrival:
+    ///   runs true continuous batched speculative decode (`MuseContinuousBatch`, `B = 2..8`) +
+    ///   packed multi-slot prefill over the lazy batch-slot pool without evicting the prefix cache!
     fn gpuWorkerMainMuse(self: *RefractServer, engine: *muse_backend.MuseServeEngine) void {
+        var pending: std.ArrayList(*GenerationJob) = .empty;
+        defer pending.deinit(self.allocator);
+
         var total_served: u64 = 0;
+        const can_batch = engine.supportsContinuousBatching();
+
         while (true) {
             self.worker_mutex.lockUncancelable(self.io);
-            while (self.inbox.items.len == 0 and !self.stopping.load(.acquire)) {
+            while (self.inbox.items.len == 0 and pending.items.len == 0 and !self.stopping.load(.acquire)) {
                 self.worker_cond.waitUncancelable(self.io, &self.worker_mutex);
             }
-            if (self.stopping.load(.acquire) and self.inbox.items.len == 0) {
-                self.worker_mutex.unlock(self.io);
-                return;
+            if (self.inbox.items.len > 0) {
+                for (self.inbox.items) |job| {
+                    pending.append(self.allocator, job) catch {
+                        job.markFailed("Out of memory queuing request");
+                    };
+                }
+                self.inbox.clearRetainingCapacity();
+                self.inbox_len_atomic.store(0, .release);
+                self.worker_pending_count.store(pending.items.len, .release);
             }
-            const job = self.inbox.orderedRemove(0);
-            self.inbox_len_atomic.store(self.inbox.items.len, .release);
+
+            // Adaptive burst-coalescing window (0.000 ms for single-stream & exact prefix cache hits).
+            if (can_batch and !self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < muse_backend.MAX_BATCH_SLOTS) {
+                const peers_init: usize = @min(
+                    self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                    muse_backend.MAX_BATCH_SLOTS,
+                );
+                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
+                    (pending.items.len >= 2 or
+                    (pending.items[0].muse_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
+                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
+                    const start_ns = self.monotonicNs();
+                    const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
+                    var last_activity_ns = start_ns;
+                    var max_seen_peers = peers_init;
+                    while (!self.stopping.load(.acquire) and pending.items.len < muse_backend.MAX_BATCH_SLOTS) {
+                        const now_ns = self.monotonicNs();
+                        if (now_ns >= hard_deadline_ns) break;
+                        const peers_now: usize = @min(
+                            self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                            muse_backend.MAX_BATCH_SLOTS,
+                        );
+                        if (peers_now > max_seen_peers) {
+                            max_seen_peers = peers_now;
+                            last_activity_ns = now_ns;
+                        }
+                        const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2)
+                            1_200_000
+                        else
+                            1_000_000;
+                        const quiet_deadline_ns = last_activity_ns + quiet_ns;
+                        if (pending.items.len >= peers_now and now_ns >= quiet_deadline_ns) break;
+                        const target_deadline_ns = if (pending.items.len < peers_now)
+                            hard_deadline_ns
+                        else
+                            @min(quiet_deadline_ns, hard_deadline_ns);
+                        const rem_ns: i64 = @intCast(@max(@as(i96, 100_000), @min(target_deadline_ns - now_ns, 250_000)));
+                        self.worker_cond.waitTimeout(self.io, &self.worker_mutex, .{
+                            .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake },
+                        }) catch {};
+                        if (self.inbox.items.len > 0) {
+                            for (self.inbox.items) |job| {
+                                pending.append(self.allocator, job) catch {
+                                    job.markFailed("Out of memory queuing request");
+                                };
+                            }
+                            self.inbox.clearRetainingCapacity();
+                            self.inbox_len_atomic.store(0, .release);
+                            self.worker_pending_count.store(pending.items.len, .release);
+                            last_activity_ns = self.monotonicNs();
+                        }
+                    }
+                }
+            }
+
+            const is_stopping = self.stopping.load(.acquire);
             self.worker_mutex.unlock(self.io);
 
-            if (job.cancel_requested.load(.acquire) or self.stopping.load(.acquire)) {
-                job.markDone(.cancelled, 0);
+            if (is_stopping) {
+                for (pending.items) |job| job.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                self.updateHealthMuse(0, 0, total_served, engine);
+                break;
+            }
+
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+
+            while (pending.items.len > 0 and pending.items[0].cancel_requested.load(.acquire)) {
+                const cj = pending.orderedRemove(0);
+                cj.markDone(.cancelled, 0);
+                self.worker_pending_count.store(pending.items.len, .release);
+            }
+            if (pending.items.len == 0) {
+                self.updateHealthMuse(0, 0, total_served, engine);
                 continue;
             }
 
-            const run_req = self.buildEngineRunRequest(job);
-            if (engine.runRequest(run_req, job.muse_images)) |outcome| {
-                total_served += 1;
-                job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
-            } else |err| {
-                failJobWithEngineError(job, err);
+            if (can_batch) {
+                var batchable_count: usize = 0;
+                for (pending.items) |pj| {
+                    if (pj.muse_images.len == 0 and !pj.cancel_requested.load(.acquire)) {
+                        batchable_count += 1;
+                    }
+                }
+                if (batchable_count >= 2) {
+                    self.runMuseContinuousBatch(engine, &pending, &total_served, null, null);
+                    continue;
+                }
             }
 
-            const snap = engine.statsSnapshot();
-            self.stats_mutex.lockUncancelable(self.io);
-            self.health = .{
-                .active_requests = 0,
-                .queued_requests = self.inbox_len_atomic.load(.acquire),
-                .prefix_cache_entries = snap.cached_prefix_slots,
-                .prefix_cache_hits = snap.prefix_reuse_hits,
-                .prefix_cache_misses = snap.prefix_reuse_misses,
-                .prefix_cache_evictions = engine.prefix_evictions,
-                .prefix_cache_gpu_bytes = 0,
-                .cached_prompt_tokens = snap.total_cached_prompt_tokens,
-                .total_requests_served = total_served,
-                .spec_proposed = snap.total_spec_proposed,
-                .spec_accepted = snap.total_spec_accepted,
-            };
-            self.stats_mutex.unlock(self.io);
+            const job = pending.orderedRemove(0);
+            self.worker_pending_count.store(pending.items.len, .release);
+
+            if (job.cancel_requested.load(.acquire)) {
+                job.markDone(.cancelled, 0);
+                self.updateHealthMuse(0, pending.items.len, total_served, engine);
+                continue;
+            }
+
+            self.updateHealthMuse(1, pending.items.len, total_served, engine);
+            const run_req = self.buildEngineRunRequest(job);
+
+            if (!can_batch or job.muse_images.len > 0) {
+                if (engine.runRequest(run_req, job.muse_images)) |outcome| {
+                    total_served += 1;
+                    job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+                } else |err| {
+                    total_served += 1;
+                    failJobWithEngineError(job, err);
+                }
+                self.updateHealthMuse(0, pending.items.len, total_served, engine);
+                continue;
+            }
+
+            if (engine.runRequestWithPeerWatch(run_req, job.muse_images, &self.inbox_len_atomic)) |step_out| {
+                switch (step_out) {
+                    .completed => |outcome| {
+                        total_served += 1;
+                        job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+                        self.updateHealthMuse(0, pending.items.len, total_served, engine);
+                    },
+                    .handed_over => |handover_val| {
+                        var handover = handover_val;
+                        self.runMuseContinuousBatch(engine, &pending, &total_served, &handover, job);
+                    },
+                }
+            } else |err| {
+                total_served += 1;
+                failJobWithEngineError(job, err);
+                self.updateHealthMuse(0, pending.items.len, total_served, engine);
+            }
         }
+    }
+
+    fn runMuseContinuousBatch(
+        self: *RefractServer,
+        engine: *muse_backend.MuseServeEngine,
+        pending: *std.ArrayList(*GenerationJob),
+        total_served: *u64,
+        initial_handover: ?*muse_backend.MuseBatchHandoverState,
+        handover_job: ?*GenerationJob,
+    ) void {
+        var batch = muse_backend.MuseContinuousBatch.init(engine) catch |err| {
+            if (initial_handover) |ho| {
+                ho.deinit(self.allocator);
+                total_served.* += 1;
+                failJobWithEngineError(handover_job.?, err);
+            } else if (pending.items.len > 0) {
+                const job = pending.orderedRemove(0);
+                self.worker_pending_count.store(pending.items.len, .release);
+                total_served.* += 1;
+                failJobWithEngineError(job, err);
+            }
+            return;
+        };
+        defer batch.deinit();
+        var inbox_local: std.ArrayList(*GenerationJob) = .empty;
+        defer inbox_local.deinit(self.allocator);
+
+        if (initial_handover) |ho| {
+            const hjob = handover_job.?;
+            _ = batch.adoptHandover(ho, @ptrCast(hjob)) catch |err| {
+                ho.deinit(self.allocator);
+                total_served.* += 1;
+                failJobWithEngineError(hjob, err);
+                return;
+            };
+        }
+
+        var initial_burst_prefill = (initial_handover == null);
+
+        while (true) {
+            const step_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(step_pool);
+
+            const is_stopping = self.drainInboxToPending(&inbox_local, pending);
+            if (is_stopping) {
+                var active_ctxs: [muse_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                const n_act = batch.failAllActive(&active_ctxs);
+                for (active_ctxs[0..n_act]) |ctx| {
+                    const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                    job.markFailed("Server shutting down");
+                }
+                for (pending.items) |pj| pj.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                break;
+            }
+
+            while (batch.hasFreeSlot()) {
+                var pick_idx: ?usize = null;
+                for (pending.items, 0..) |pj, pi| {
+                    if (pj.muse_images.len == 0) {
+                        pick_idx = pi;
+                        break;
+                    }
+                }
+                const pi = pick_idx orelse break;
+                const job = pending.orderedRemove(pi);
+                self.worker_pending_count.store(pending.items.len, .release);
+
+                if (job.cancel_requested.load(.acquire)) {
+                    job.markDone(.cancelled, 0);
+                    continue;
+                }
+
+                const run_req = self.buildEngineRunRequest(job);
+                _ = batch.admitRequest(run_req, @ptrCast(job)) catch |err| {
+                    total_served.* += 1;
+                    failJobWithEngineError(job, err);
+                    continue;
+                };
+            }
+
+            if (batch.active_count == 0) break;
+
+            self.updateHealthMuse(batch.active_count, pending.items.len, total_served.*, engine);
+
+            const has_pref = (batch.nextPrefillingSlot() != null);
+            if (initial_burst_prefill and has_pref) {
+                var finished_pref: [muse_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+                if (batch.stepPrefillBatch(engine.config.prefill_chunk, &finished_pref)) |n_fin| {
+                    for (finished_pref[0..n_fin]) |fin| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                        total_served.* += 1;
+                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                    }
+                } else |err| {
+                    var active_ctxs: [muse_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                    const n_act = batch.failAllActive(&active_ctxs);
+                    for (active_ctxs[0..n_act]) |ctx| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                        total_served.* += 1;
+                        failJobWithEngineError(job, err);
+                    }
+                    break;
+                }
+                if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                    continue;
+                }
+                initial_burst_prefill = false;
+            } else if (has_pref) {
+                initial_burst_prefill = false;
+                var finished_pref: [muse_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+                if (batch.stepPrefillBatch(muse_backend.BATCH_INTERLEAVE_PREFILL_CHUNK, &finished_pref)) |n_fin| {
+                    for (finished_pref[0..n_fin]) |fin| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                        total_served.* += 1;
+                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                    }
+                } else |err| {
+                    var active_ctxs: [muse_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                    const n_act = batch.failAllActive(&active_ctxs);
+                    for (active_ctxs[0..n_act]) |ctx| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                        total_served.* += 1;
+                        failJobWithEngineError(job, err);
+                    }
+                    break;
+                }
+            } else {
+                initial_burst_prefill = false;
+            }
+
+            if (batch.hasDecodingSlots()) {
+                if (self.config.test_tick_delay_ms > 0) {
+                    self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
+                }
+                var finished_buf: [muse_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+                if (batch.stepDecode(&finished_buf)) |n_fin| {
+                    for (finished_buf[0..n_fin]) |fin| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                        total_served.* += 1;
+                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                    }
+                } else |err| {
+                    var active_ctxs: [muse_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                    const n_act = batch.failAllActive(&active_ctxs);
+                    for (active_ctxs[0..n_act]) |ctx| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                        total_served.* += 1;
+                        failJobWithEngineError(job, err);
+                    }
+                    break;
+                }
+            }
+        }
+
+        self.updateHealthMuse(0, pending.items.len, total_served.*, engine);
     }
 
     fn makeJobEmitter(job: *GenerationJob) q38p_backend.TokenEmitter {

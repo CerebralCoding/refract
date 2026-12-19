@@ -107,6 +107,7 @@ pub const ServeOpts = struct {
     model_id: ?[]const u8 = null,
     quant: ?metal.photon_weights.WeightPrecision = null,
     kv_quant: ?metal.KvPrecision = null,
+    muse_kv_format: ?serve.muse_backend.MuseKvFormat = null,
     max_concurrency: usize = 8,
     max_context_tokens: usize = 4096,
     max_context_explicit: bool = false,
@@ -317,6 +318,7 @@ pub const GenerateMuseOpts = struct {
     max_context: usize = 32768,
     prefill_chunk: usize = serve.muse_backend.DEFAULT_MUSE_PREFILL_CHUNK,
     kv_quant: metal.KvPrecision = .i8,
+    kv_format: serve.muse_backend.MuseKvFormat = .i8,
     draft_mode: qwen38.DraftMode = .cascade,
     draft_mode_explicit: bool = false,
     dflash2_dir: ?[]const u8 = null,
@@ -426,6 +428,13 @@ fn parseQuant(text: []const u8) CliError!metal.photon_weights.WeightPrecision {
 fn parseKvQuant(text: []const u8) CliError!metal.KvPrecision {
     if (std.mem.eql(u8, text, "f32")) return .f32;
     if (std.mem.eql(u8, text, "i8")) return .i8;
+    return error.InvalidArgument;
+}
+
+fn parseMuseKvFormat(text: []const u8) CliError!serve.muse_backend.MuseKvFormat {
+    if (std.mem.eql(u8, text, "q4")) return .q4;
+    if (std.mem.eql(u8, text, "i8")) return .i8;
+    if (std.mem.eql(u8, text, "f32")) return .f32;
     return error.InvalidArgument;
 }
 
@@ -634,7 +643,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
                 opts.quant = try parseQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
-                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+                const raw_kv = try nextValue(args, &i);
+                const mf = try parseMuseKvFormat(raw_kv);
+                opts.muse_kv_format = mf;
+                opts.kv_quant = if (mf == .f32) .f32 else .i8;
             } else if (std.mem.eql(u8, flag, "--max-concurrency")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -1336,7 +1348,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 if (val == 0) return error.InvalidArgument;
                 opts.prefill_chunk = val;
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
-                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+                const mf = try parseMuseKvFormat(try nextValue(args, &i));
+                opts.kv_format = mf;
+                opts.kv_quant = if (mf == .f32) .f32 else .i8;
             } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
@@ -1457,7 +1471,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-mtp|--include-mtp] [--gptq] [--gptq-scope trunk|all] [--calib-tokens 512] [--calib-file <path>] [--gptq-damp 0.01]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
         \\  refract convert-muse --source <hf_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-vision]
-        \\  refract generate-muse --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 128] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|suffix|none] [--draft-k 15] [--ignore-eos]
+        \\  refract generate-muse --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 128] [--max-context 32768] [--kv-quant q4|i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|suffix|none] [--draft-k 15] [--ignore-eos]
         \\  refract eval-ppl --model <path.rfrt> --tokenizer <tok.json> --text-file <path> [--max-tokens 512] [--kv-quant i8|f32]
         \\
         \\Generate options:
@@ -3453,6 +3467,8 @@ fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     else
         serve.muse_backend.DEFAULT_MUSE_PREFILL_CHUNK;
     const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
+    const effective_muse_kv: serve.muse_backend.MuseKvFormat = opts.muse_kv_format orelse
+        (if (effective_kv_quant == .f32) .f32 else .i8);
     const has_dflash2_dir = opts.dflash2_model_path != null;
     const effective_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
         opts.draft_mode
@@ -3476,6 +3492,7 @@ fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .max_context_tokens = effective_max_ctx,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
+        .kv_format = effective_muse_kv,
         .draft_mode = effective_draft_mode,
         .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, default_muse_k) else default_muse_k,
         .dflash2_dir = opts.dflash2_model_path,
@@ -3750,7 +3767,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                 &df_k.?,
                 dfw,
                 .{
-                    .max_ctx_chunk = 256,
+                    .max_ctx_chunk = @min(opts.prefill_chunk, @as(usize, 1024)),
                     .allocate_logits_buffer = true,
                 },
             );
@@ -3772,12 +3789,16 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
     else
         1;
     const req_max_seq = @max(opts.max_context, effective_prompt.len + opts.max_tokens + 32);
-    var sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &weights, .{
+    var muse_sess_cfg = muse.MuseSessionConfig{
         .max_seq = req_max_seq,
         .max_prefill_chunk = opts.prefill_chunk,
         .max_verify_tokens = max_verify,
         .kv_precision = opts.kv_quant,
-    });
+    };
+    if (comptime @hasField(muse.MuseSessionConfig, "kv_format")) {
+        muse_sess_cfg.kv_format = opts.kv_format;
+    }
+    var sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &weights, muse_sess_cfg);
     defer sess.deinit();
 
     if (df_sess) |*ds| {
@@ -3836,7 +3857,18 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
         var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
         const shared_ref = sess.sharedDFlash2Ref(&lm_head_view);
         var pending_df_ingest_n: usize = 0;
-        var df_k_ctrl = serve.q38p_backend.Q38DFlash2VerifyKController{};
+        var df_k_ctrl = serve.muse_backend.MuseDFlash2VerifyKController{};
+        var spec_toks_buf: [8]u32 = undefined;
+        const special_toks = serve.muse_backend.buildMuseSpecialTokens(
+            &weights.config,
+            null,
+            if (df_ptr) |ds| ds.weights.config.mask_token_id else null,
+            &spec_toks_buf,
+        );
+        var df_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(weights.config.vocab_size, special_toks);
+        df_vocab_ctrl.observePromptTail(effective_prompt);
+        df_vocab_ctrl.observeToken(first_tok);
+        defer if (df_ptr) |ds| ds.setDraftVocabWindow(.full);
 
         while (generated.items.len < opts.max_tokens and sess.pos + 1 < req_max_seq) {
             if (can_spec and generated.items.len + 2 <= opts.max_tokens and sess.pos + max_verify < req_max_seq) {
@@ -3869,6 +3901,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                         if (df_cap >= 1 and !df_k_ctrl.shouldSkipDraft()) {
                             const eff_dl = df_k_ctrl.draftLimit(df_cap);
                             step_df_eff_dl = eff_dl;
+                            ds.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                             const df_res = if (pending_df_ingest_n > 0 or ds.stashed_tap_count > 0) blk: {
                                 const tr = if (pending_df_ingest_n > 0)
                                     (sess.tappedHiddenRange(pending_df_ingest_n) orelse metal.BufferSlice.whole(&ds.ctx_taps_buf))
@@ -3918,6 +3951,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                                 break;
                             }
                             try generated.append(alloc, target_tok);
+                            df_vocab_ctrl.observeToken(target_tok);
                             if (suffix_drafter) |*sd| try sd.appendToken(target_tok);
                             cur_tok = target_tok;
                             if (generated.items.len >= opts.max_tokens) break;
@@ -3926,6 +3960,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                                 hit_eos = true;
                             } else if (generated.items.len < opts.max_tokens) {
                                 try generated.append(alloc, target_tok);
+                                df_vocab_ctrl.observeToken(target_tok);
                                 if (suffix_drafter) |*sd| try sd.appendToken(target_tok);
                                 cur_tok = target_tok;
                             }
@@ -3966,6 +4001,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
             if (df_ptr != null) pending_df_ingest_n = 1;
             if (!opts.ignore_eos and weights.config.isStopToken(nt)) break;
             try generated.append(alloc, nt);
+            df_vocab_ctrl.observeToken(nt);
             if (suffix_drafter) |*sd| try sd.appendToken(nt);
             cur_tok = nt;
         }
@@ -4010,7 +4046,7 @@ pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
                 mean_acc,
                 formatMs(spec_draft_ns),
                 formatMs(spec_verify_ns),
-                @tagName(opts.kv_quant),
+                opts.kv_format.name(),
                 drv_gib,
             },
         );

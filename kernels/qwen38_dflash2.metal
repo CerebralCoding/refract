@@ -1857,4 +1857,89 @@ kernel void dflash2_nax_f16_i8_swiglu_16x64_f16(
         }
     }
 }
+
+// 7d. Zero-Imbalance 4-SG Split-K (`BLOCK_K=128`, `8 KiB` TG SRAM = 2x TG residency)
+//     Static-Slice W8A8 Per-Channel NAX Linear (`16x32`) for `K % 512 == 0` (e.g. Muse `K=6656`,
+//     where `26` blocks of 256 suffer 25% 8-SG imbalance, while `52` blocks of 128 divide evenly
+//     into `13` blocks per SG with 0% imbalance!).
+//     Grid: (N / 32, ceil(M / 16), 1), TG: (128, 1, 1) = 4 SGs.
+kernel void dflash2_nax_i8_w8a8_pc_16x32_sg4_k128_f32(
+    device const int8_t* x_i8 [[buffer(0)]],
+    device const float* x_scales [[buffer(1)]],
+    device const int8_t* w_i8 [[buffer(2)]],
+    device const float* w_scales [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant DFlash2NaxM16Params& p [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int TILE_M = 16;
+    constexpr int TILE_N = 32;
+    constexpr int BLOCK_K = 128;
+    constexpr uint NUM_SGS = 4u;
+    constexpr uint TILE_ELEMS = 16u * 32u;
+
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
+    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const int M = static_cast<int>(p.m);
+    const int N = static_cast<int>(p.n);
+    const int K = static_cast<int>(p.k);
+    if (block_n >= N || block_m >= M || K < BLOCK_K) return;
+
+    const int M_eff = (M + 15) & ~15;
+    const uint num_blocks = static_cast<uint>(K / BLOCK_K);
+
+    threadgroup int32_t tg_partials[NUM_SGS * TILE_ELEMS]; // 8 KiB
+    threadgroup int32_t* sg_dst = tg_partials + simd_id * TILE_ELEMS;
+
+    constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M, TILE_N, BLOCK_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_mac = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M, TILE_N, BLOCK_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroup> op_mul;
+    mpp::tensor_ops::matmul2d<desc_mac, execution_simdgroup> op_mac;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M_eff));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+
+    auto sA0 = tA.template slice<BLOCK_K, TILE_M>(static_cast<int>(simd_id * 128u), block_m);
+    auto sB0 = tB.template slice<BLOCK_K, TILE_N>(static_cast<int>(simd_id * 128u), block_n);
+    auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int32_t>();
+    op_mul.run(sA0, sB0, cT);
+
+    for (uint g = simd_id + NUM_SGS; g < num_blocks; g += NUM_SGS) {
+        const int k0 = static_cast<int>(g * 128u);
+        auto sA = tA.template slice<BLOCK_K, TILE_M>(k0, block_m);
+        auto sB = tB.template slice<BLOCK_K, TILE_N>(k0, block_n);
+        op_mac.run(sA, sB, cT);
+    }
+
+    auto tPart = tensor<threadgroup int32_t, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
+        sg_dst, extents<int32_t, TILE_N, TILE_M>());
+    cT.store(tPart);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col = tid & 31u;
+    const uint row0 = tid >> 5; // 0..3
+    const uint gn = static_cast<uint>(block_n) + col;
+    if (gn < p.n) {
+        const float ws = w_scales[gn];
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 4u; ++it) {
+            const uint r = row0 + it * NUM_SGS;
+            const uint gm = static_cast<uint>(block_m) + r;
+            if (gm < p.m) {
+                const uint off = r * 32u + col;
+                const int32_t total = (tg_partials[0u * TILE_ELEMS + off] + tg_partials[1u * TILE_ELEMS + off]) +
+                                      (tg_partials[2u * TILE_ELEMS + off] + tg_partials[3u * TILE_ELEMS + off]);
+                out[(size_t)gm * (size_t)p.n + (size_t)gn] = float(total) * (x_scales[gm] * ws);
+            }
+        }
+    }
+}
 #endif

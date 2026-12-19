@@ -2289,3 +2289,218 @@ test "DFLASH2-6: FP16 KV ring wraparound/rollback, DFlash2PrefixCheckpoint, NAX 
     try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }
+
+test "DFLASH2-7: Muse K=6656 W8A8 PC sg4_k128 NAX parity, resetLiveContext/batch ckpt, MuseDFlash2VerifyKController & CLI q4/1M" {
+    const allocator = testing.allocator;
+    const serve = refract.serve;
+    const muse = refract.muse;
+    const cli = refract.cli;
+
+    // 1. Muse special-token adaptive vocab window + MuseDFlash2VerifyKController
+    {
+        const lts = try allocator.alloc(muse.LayerType, 4);
+        defer allocator.free(lts);
+        @memset(lts, .sliding_attention);
+        lts[3] = .full_attention;
+        const thetas = try allocator.alloc(f32, 4);
+        defer allocator.free(thetas);
+        @memset(thetas, 500_000.0);
+        thetas[3] = 0.0;
+
+        const mc = muse.MuseConfig{
+            .allocator = allocator,
+            .layer_types = lts,
+            .layer_rope_theta = thetas,
+        };
+        var spec_buf: [8]u32 = undefined;
+        const specials = serve.muse_backend.buildMuseSpecialTokens(&mc, 200_008, 201_818, &spec_buf);
+        var vctrl = dflash2.AdaptiveDraftVocabController.init(mc.vocab_size, specials);
+        try testing.expectEqual(@as(usize, 65_536), vctrl.compact_prefix);
+        try testing.expectEqual(@as(usize, 199_936), vctrl.tail_start);
+        const prompt_tail = [_]u32{ 200_000, 120, 450, 9000, 200_008, 200_018, 201_818 };
+        vctrl.observePromptTail(&prompt_tail);
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.compact, vctrl.tier);
+
+        var kctrl = serve.muse_backend.MuseDFlash2VerifyKController{};
+        try testing.expectEqual(@as(usize, 15), kctrl.draftLimit(15));
+        try testing.expectEqual(@as(usize, 4), kctrl.adaptiveCascadeMinSuffix(3));
+        for (0..6) |_| kctrl.recordVerifiedStep(15, 15, 11, 15);
+        try testing.expectEqual(@as(usize, 15), kctrl.draftLimit(15));
+        try testing.expectEqual(@as(usize, 6), kctrl.adaptiveCascadeMinSuffix(3));
+        for (0..10) |_| kctrl.recordVerifiedStep(kctrl.draftLimit(15), 4, 0, 15);
+        try testing.expectEqual(@as(usize, 4), kctrl.draftLimit(15));
+        try testing.expectEqual(@as(usize, 3), kctrl.adaptiveCascadeMinSuffix(3));
+        try testing.expect(kctrl.shouldSkipDraft());
+        kctrl.recordVerifiedStep(4, 4, 4, 15);
+        try testing.expect(!kctrl.shouldSkipDraft());
+        try testing.expect(kctrl.cur_k >= 10);
+    }
+
+    // 2. CLI parsing for `--kv-quant q4|i8|f32` and `--max-context 1048576` on serve & generate-muse
+    {
+        const serve_args = [_][]const u8{
+            "serve",
+            "--model",
+            "muse.rfrt",
+            "--max-context",
+            "1048576",
+            "--kv-quant",
+            "q4",
+        };
+        const cmd_s = try cli.parseArgs(&serve_args);
+        try testing.expectEqual(@as(usize, 1_048_576), cmd_s.serve.max_context_tokens);
+        try testing.expectEqual(serve.muse_backend.MuseKvFormat.q4, cmd_s.serve.muse_kv_format.?);
+
+        const gen_args = [_][]const u8{
+            "generate-muse",
+            "--model",
+            "muse.rfrt",
+            "--tokenizer",
+            "tok.json",
+            "--prompt",
+            "hi",
+            "--max-context",
+            "1048576",
+            "--kv-quant",
+            "q4",
+        };
+        const cmd_g = try cli.parseArgs(&gen_args);
+        try testing.expectEqual(@as(usize, 1_048_576), cmd_g.generate_muse.max_context);
+        try testing.expectEqual(serve.muse_backend.MuseKvFormat.q4, cmd_g.generate_muse.kv_format);
+    }
+
+    // 3. GPU parity: `dflash2_nax_i8_w8a8_pc_16x32_sg4_k128_f32` vs `Int8KernelLib.encodeMatmulI8W8A8Pc`
+    //    at Muse's exact `K = 6656` (26 blocks of 256 -> 52 blocks of 128) for both M=15 and M=31!
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+    var df_k = try dflash2.DFlash2KernelLib.init(&device);
+    defer df_k.deinit();
+
+    const base_buffers = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    if (df_k.hasNaxW8A8PcSg4K128() and int8_k.hasW8A8PcNax()) {
+        const k_dim: usize = 6656;
+        const n_dim: usize = 256;
+        for ([_]usize{ 15, 31 }) |m_dim| {
+            const m_pad = std.mem.alignForward(usize, m_dim, 16);
+            var x_buf = try device.allocShared(m_pad * k_dim);
+            defer x_buf.deinit();
+            var xs_buf = try device.allocShared(m_pad * @sizeOf(f32));
+            defer xs_buf.deinit();
+            var w_buf = try device.allocShared(n_dim * k_dim);
+            defer w_buf.deinit();
+            var ws_buf = try device.allocShared(n_dim * @sizeOf(f32));
+            defer ws_buf.deinit();
+            var out_ref = try device.allocShared(m_dim * n_dim * @sizeOf(f32));
+            defer out_ref.deinit();
+            var out_sg4 = try device.allocShared(m_dim * n_dim * @sizeOf(f32));
+            defer out_sg4.deinit();
+
+            var rng = SplitMix64.init(0x5512_6656 + m_dim);
+            const x_s = try x_buf.asSliceMut(i8);
+            for (x_s) |*v| v.* = @intCast(@as(i32, @intCast(rng.nextU64() % 255)) - 127);
+            const xs_s = try xs_buf.asSliceMut(f32);
+            for (xs_s, 0..) |*v, i| v.* = 0.004 + 0.001 * @as(f32, @floatFromInt(i % 7));
+            const w_s = try w_buf.asSliceMut(i8);
+            for (w_s) |*v| v.* = @intCast(@as(i32, @intCast(rng.nextU64() % 255)) - 127);
+            const ws_s = try ws_buf.asSliceMut(f32);
+            for (ws_s, 0..) |*v, i| v.* = 0.003 + 0.0005 * @as(f32, @floatFromInt(i % 11));
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+            try int8_k.encodeMatmulI8W8A8Pc(
+                &enc,
+                metal.BufferSlice.whole(&x_buf),
+                metal.BufferSlice.whole(&xs_buf),
+                metal.BufferSlice.whole(&w_buf),
+                metal.BufferSlice.whole(&ws_buf),
+                null,
+                metal.BufferSlice.whole(&out_ref),
+                m_dim,
+                n_dim,
+                k_dim,
+            );
+            try df_k.encodeNaxW8A8PcSg4K128(
+                &enc,
+                metal.BufferSlice.whole(&x_buf),
+                metal.BufferSlice.whole(&xs_buf),
+                metal.BufferSlice.whole(&w_buf),
+                metal.BufferSlice.whole(&ws_buf),
+                metal.BufferSlice.whole(&out_sg4),
+                m_dim,
+                n_dim,
+                k_dim,
+            );
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_sg4_k128_parity");
+
+            const diff = maxAbsDiff(try out_ref.asSliceConst(f32), try out_sg4.asSliceConst(f32));
+            const cos = cosineSim(try out_ref.asSliceConst(f32), try out_sg4.asSliceConst(f32));
+            try testing.expect(diff <= 1e-4 and cos >= 0.999999);
+        }
+    }
+
+    // 4. Verify `resetLiveContext()` preserves saved prefix checkpoints AND `restorePrefixCheckpointToBatchSlot()` works
+    {
+        var photon_k = try metal.PhotonKernelLib.init(&device);
+        defer photon_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        const tiny_cfg = dflash2.DFlash2Config{
+            .vocab_size = 64,
+            .hidden_size = 64,
+            .intermediate_size = 128,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 16,
+            .sliding_window = 32,
+            .num_target_layers = 8,
+            .block_size = 4,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 63,
+            .selector_rank = 16,
+            .selector_top_k = 4,
+            .num_target_taps = 2,
+            .target_layer_ids = .{ 1, 5, 0, 0, 0, 0, 0, 0 },
+        };
+        var host_w = try dflash2.DFlash2HostWeights.initSynthetic(allocator, tiny_cfg, 0xCAFE_1234);
+        defer host_w.deinit();
+        var metal_w = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host_w, .i8, .private);
+        defer metal_w.deinit();
+        var sess = try dflash2.DFlash2MetalSession.init(allocator, &device, &photon_k, &q38_k, &int8_k, &df_k, &metal_w, .{
+            .max_ctx_chunk = 16,
+            .allocate_logits_buffer = false,
+        });
+        defer sess.deinit();
+
+        const taps = try allocator.alloc(f32, 6 * tiny_cfg.fcInDim());
+        defer allocator.free(taps);
+        for (taps, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.05;
+
+        try sess.ingestTargetContextHost(taps, 6, false);
+        try testing.expect(try sess.savePrefixCheckpointAt(1));
+        try testing.expectEqual(@as(?usize, 6), sess.prefixCheckpointPosAt(1));
+
+        // resetLiveContext clears live ctx_len WITHOUT wiping prefix_checkpoints[1]!
+        sess.resetLiveContext();
+        try testing.expectEqual(@as(usize, 0), sess.ctx_len);
+        try testing.expectEqual(@as(?usize, 6), sess.prefixCheckpointPosAt(1));
+
+        // Restore checkpoint into live session AND into batch slot 2 cleanly
+        try sess.restorePrefixCheckpointAt(1);
+        try testing.expectEqual(@as(usize, 6), sess.ctx_len);
+        try sess.restorePrefixCheckpointToBatchSlot(1, 2);
+        try testing.expectEqual(@as(usize, 6), sess.batchSlotCtxLen(2));
+    }
+
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}
