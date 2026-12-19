@@ -25,7 +25,6 @@ pub const MAX_PREFIX_SLOTS: usize = 4;
 pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 1024;
 pub const MAX_SUFFIX_VERIFY_TOKENS: usize = 32;
 pub const SUFFIX_MAX_PROMPT_SEED: usize = 32_768;
-pub const SUFFIX_CROSS_TURN_BUDGET: usize = 32_768;
 
 pub const has_muse_kv_precision = @hasDecl(muse, "MuseKvPrecision");
 pub const has_muse_batch_slots = @hasDecl(muse.MuseMetalSession, "MAX_BATCH_SLOTS") and
@@ -882,15 +881,11 @@ pub const MuseServeEngine = struct {
         prompt: []const u32,
         extra_toks: []const u32,
     ) !void {
+        // Always reset per request so prior independent requests never leak generated spans
+        // into a subsequent request's SAM (preserving 100% byte-exact determinism across repeats).
+        self.suffix_drafter.resetAll();
         const seed_start = prompt.len -| SUFFIX_MAX_PROMPT_SEED;
         const prompt_tail = prompt[seed_start..];
-        if (prompt_tail.len <= 4096 and
-            self.suffix_drafter.totalIndexedTokens() + prompt_tail.len + extra_toks.len <= SUFFIX_CROSS_TURN_BUDGET)
-        {
-            try self.suffix_drafter.startNewTurn();
-        } else {
-            self.suffix_drafter.resetAll();
-        }
         try self.suffix_drafter.appendTokens(prompt_tail);
         if (extra_toks.len > 0) {
             try self.suffix_drafter.appendTokens(extra_toks);
@@ -2391,7 +2386,10 @@ pub const MuseContinuousBatch = struct {
             if (sl.suffix) |*suf| {
                 const max_suf = @min(suf_cfg_cap, hard_cap);
                 const min_suf: usize = if (df_opt != null and sl.has_df_state)
-                    sl.df_k_ctrl.adaptiveCascadeMinSuffix(3)
+                    (if (b_len >= 2)
+                        @max(sl.df_k_ctrl.adaptiveCascadeMinSuffix(4), @as(usize, 4))
+                    else
+                        sl.df_k_ctrl.adaptiveCascadeMinSuffix(3))
                 else
                     2;
                 if (max_suf >= min_suf) {
@@ -2413,7 +2411,15 @@ pub const MuseContinuousBatch = struct {
                 if (df_opt) |df| {
                     const df_cap = @min(@min(self.engine.config.draft_k, df.draftLen()), hard_cap);
                     slot_df_cap[bi] = df_cap;
-                    if (df_cap > 0 and !sl.df_k_ctrl.shouldSkipDraft()) {
+                    // In B >= 2 batches, DFlash-2 and BM=64 verify already run for peer slots, so
+                    // skipping/shrinking a slot saves 0 ms while creating a 1-tok/step straggler.
+                    // Reserve skip/draftLimit strictly for solo B == 1 tail steps.
+                    if (b_len >= 2) {
+                        if (df_cap > 0) {
+                            want_k[bi] = df_cap;
+                            slot_want_df[bi] = true;
+                        }
+                    } else if (df_cap > 0 and !sl.df_k_ctrl.shouldSkipDraft()) {
                         want_k[bi] = sl.df_k_ctrl.draftLimit(df_cap);
                         slot_want_df[bi] = true;
                     }
@@ -2525,12 +2531,15 @@ pub const MuseContinuousBatch = struct {
                 const sl = &self.slots[si];
                 const avail = @min(df_out[di].len, alloc_k[bi]);
                 if (avail > 0) {
-                    const k_take = sl.df_k_ctrl.resolveVerifyKForContext(
-                        df_out[di].slot_probs[0..avail],
-                        avail,
-                        saved_pos[bi],
-                        slot_df_eff_dl[bi],
-                    );
+                    const k_take: usize = if (b_len >= 2)
+                        avail
+                    else
+                        sl.df_k_ctrl.resolveVerifyKForContext(
+                            df_out[di].slot_probs[0..avail],
+                            avail,
+                            saved_pos[bi],
+                            slot_df_eff_dl[bi],
+                        );
                     if (k_take > 0) {
                         @memcpy(verify_bufs[bi][1 .. 1 + k_take], df_out[di].tokens[0..k_take]);
                         slot_k[bi] = k_take;
