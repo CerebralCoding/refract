@@ -476,6 +476,12 @@ test "muse: Metal 4 NAX GQA-16 hd=128 FlashAttention SDPA (direct + Split-K), fu
 }
 
 test "muse: High-Split-K (32-64 splits), single-CB global KV grow, Q4-G32 KV, and continuous batching (4 heterogeneous slots) parity" {
+    comptime {
+        if (!@hasDecl(muse.MuseMetalSession, "MAX_BATCH_SLOTS")) @compileError("MuseMetalSession.MAX_BATCH_SLOTS missing");
+        if (!@hasDecl(muse.MuseMetalSession, "MAX_BATCH_VERIFY_ROWS")) @compileError("MuseMetalSession.MAX_BATCH_VERIFY_ROWS missing");
+        if (muse.MuseMetalSession.MAX_BATCH_SLOTS != 8) @compileError("unexpected MAX_BATCH_SLOTS");
+        if (muse.MuseMetalSession.MAX_BATCH_VERIFY_ROWS < 64) @compileError("unexpected MAX_BATCH_VERIFY_ROWS");
+    }
     const alloc = testing.allocator;
 
     var device = try metal.Device.initDefault();

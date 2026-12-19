@@ -25,8 +25,8 @@ const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
 pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
 pub const INITIAL_GLOBAL_KV_CAP: usize = 4096;
 pub const MAX_VERIFY_TOKENS: usize = 16;
-pub const MAX_BATCH_SLOTS: usize = 8;
-pub const MAX_BATCH_VERIFY_ROWS: usize = 64;
+pub const MAX_BATCH_SLOTS: usize = MuseMetalSession.MAX_BATCH_SLOTS;
+pub const MAX_BATCH_VERIFY_ROWS: usize = MuseMetalSession.MAX_BATCH_VERIFY_ROWS;
 pub const MAX_TAP_LAYERS: usize = qwen38.dflash2.MAX_DFLASH2_TAPS;
 const SDPA_MAX_SPLITS: usize = 64;
 const SDPA_SPLITK_MAX_M: usize = 64;
@@ -276,6 +276,9 @@ const BatchSlotState = struct {
 };
 
 pub const MuseMetalSession = struct {
+    pub const MAX_BATCH_SLOTS: usize = 8;
+    pub const MAX_BATCH_VERIFY_ROWS: usize = 64;
+
     allocator: std.mem.Allocator,
     device: *Device,
     muse_k: *const MuseKernelLib,
@@ -293,7 +296,7 @@ pub const MuseMetalSession = struct {
     pos: usize = 0,
 
     kv: []LayerKvState,
-    batch_slots: [MAX_BATCH_SLOTS]?BatchSlotState = @splat(null),
+    batch_slots: [MuseMetalSession.MAX_BATCH_SLOTS]?BatchSlotState = @splat(null),
 
     // Precomputed FP64-rounded per-layer RoPE inv_freq [num_layers, head_dim / 2] f32
     rope_inv_freq_buf: Buffer,
@@ -348,7 +351,7 @@ pub const MuseMetalSession = struct {
         const kv_fmt = cfg.resolvedKvFormat();
         const max_seq = @max(cfg.max_seq, 64);
         const max_verify = @max(cfg.max_verify_tokens, 1);
-        const max_batch_verify_rows = @max(max_verify, MAX_BATCH_VERIFY_ROWS);
+        const max_batch_verify_rows = @max(max_verify, MuseMetalSession.MAX_BATCH_VERIFY_ROWS);
         const max_batch = @max(cfg.max_prefill_chunk, max_batch_verify_rows);
         const init_global_cap = @min(max_seq, cfg.initial_global_kv_cap orelse INITIAL_GLOBAL_KV_CAP);
         const swa_cap = computeSwaCap(mc.sliding_window, mc.sliding_window + max_batch);
@@ -398,7 +401,7 @@ pub const MuseMetalSession = struct {
         errdefer tok_buf.deinit();
         var img_slot_buf = try device.allocShared(max_batch * @sizeOf(u32));
         errdefer img_slot_buf.deinit();
-        var gather_row_buf = try device.allocShared(MAX_BATCH_SLOTS * @sizeOf(u32));
+        var gather_row_buf = try device.allocShared(MuseMetalSession.MAX_BATCH_SLOTS * @sizeOf(u32));
         errdefer gather_row_buf.deinit();
         var h_buf = try device.allocPrivate(max_batch * d * @sizeOf(f32));
         errdefer h_buf.deinit();
@@ -618,7 +621,7 @@ pub const MuseMetalSession = struct {
     // ------------------------------------------------------------------------
 
     fn ensureBatchSlot(self: *MuseMetalSession, slot_idx: usize) !*BatchSlotState {
-        if (slot_idx >= MAX_BATCH_SLOTS) return error.InvalidConfig;
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return error.InvalidConfig;
         if (self.batch_slots[slot_idx] == null) {
             self.batch_slots[slot_idx] = try BatchSlotState.init(
                 self.allocator,
@@ -639,7 +642,7 @@ pub const MuseMetalSession = struct {
     }
 
     pub fn releaseBatchSlot(self: *MuseMetalSession, slot_idx: usize) void {
-        if (slot_idx >= MAX_BATCH_SLOTS) return;
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return;
         if (self.batch_slots[slot_idx]) |*sl| {
             sl.pos = 0;
             sl.active = false;
@@ -647,13 +650,13 @@ pub const MuseMetalSession = struct {
     }
 
     pub fn batchSlotPos(self: *const MuseMetalSession, slot_idx: usize) usize {
-        if (slot_idx >= MAX_BATCH_SLOTS) return 0;
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return 0;
         if (self.batch_slots[slot_idx]) |*sl| return sl.pos;
         return 0;
     }
 
     pub fn rollbackBatchSlot(self: *MuseMetalSession, slot_idx: usize, new_pos: usize) void {
-        if (slot_idx >= MAX_BATCH_SLOTS) return;
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return;
         if (self.batch_slots[slot_idx]) |*sl| {
             if (new_pos <= sl.pos) sl.pos = new_pos;
         }
@@ -1458,20 +1461,20 @@ pub const MuseMetalSession = struct {
     ) !usize {
         const b_len = slot_indices.len;
         if (b_len == 0) return error.EmptyPrompt;
-        if (b_len > MAX_BATCH_SLOTS or lens.len != b_len) return error.InvalidConfig;
+        if (b_len > MuseMetalSession.MAX_BATCH_SLOTS or lens.len != b_len) return error.InvalidConfig;
         if (logit_mode == .selected_last_per_slot) {
             if (compute_logits_mask == null or compute_logits_mask.?.len != b_len) return error.InvalidConfig;
         }
 
         const mc = &self.weights.config;
-        var slot_pos: [MAX_BATCH_SLOTS]usize = undefined;
-        var row_off: [MAX_BATCH_SLOTS]usize = undefined;
-        var gather_rows: [MAX_BATCH_SLOTS]u32 = undefined;
+        var slot_pos: [MuseMetalSession.MAX_BATCH_SLOTS]usize = undefined;
+        var row_off: [MuseMetalSession.MAX_BATCH_SLOTS]usize = undefined;
+        var gather_rows: [MuseMetalSession.MAX_BATCH_SLOTS]u32 = undefined;
         var total_m: usize = 0;
         var n_logits: usize = 0;
 
         for (slot_indices, 0..) |si, bi| {
-            if (si >= MAX_BATCH_SLOTS) return error.InvalidConfig;
+            if (si >= MuseMetalSession.MAX_BATCH_SLOTS) return error.InvalidConfig;
             for (slot_indices[0..bi]) |prev| {
                 if (prev == si) return error.InvalidConfig;
             }
@@ -1972,8 +1975,8 @@ pub const MuseMetalSession = struct {
         slot_indices: []const usize,
         tokens: []const u32,
     ) ![]const f32 {
-        if (slot_indices.len > MAX_BATCH_SLOTS or tokens.len != slot_indices.len) return error.InvalidConfig;
-        var ones: [MAX_BATCH_SLOTS]usize = @splat(1);
+        if (slot_indices.len > MuseMetalSession.MAX_BATCH_SLOTS or tokens.len != slot_indices.len) return error.InvalidConfig;
+        var ones: [MuseMetalSession.MAX_BATCH_SLOTS]usize = @splat(1);
         const n_logits = try self.runBatchInternal(
             slot_indices,
             tokens,
@@ -1993,8 +1996,8 @@ pub const MuseMetalSession = struct {
         slot_indices: []const usize,
         tokens: []const u32,
     ) ![]const u32 {
-        if (slot_indices.len > MAX_BATCH_SLOTS or tokens.len != slot_indices.len) return error.InvalidConfig;
-        var ones: [MAX_BATCH_SLOTS]usize = @splat(1);
+        if (slot_indices.len > MuseMetalSession.MAX_BATCH_SLOTS or tokens.len != slot_indices.len) return error.InvalidConfig;
+        var ones: [MuseMetalSession.MAX_BATCH_SLOTS]usize = @splat(1);
         const n_rows = try self.runBatchInternal(
             slot_indices,
             tokens,
