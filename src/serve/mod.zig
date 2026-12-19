@@ -7,6 +7,7 @@ pub const auth = @import("auth.zig");
 pub const metrics = @import("metrics.zig");
 pub const q38p_backend = @import("q38p_backend.zig");
 pub const q4_backend = @import("q4_backend.zig");
+pub const muse_backend = @import("muse_backend.zig");
 pub const server = @import("server.zig");
 pub const chat = @import("chat.zig");
 
@@ -61,6 +62,9 @@ pub const Q38pServeEngine = q38p_backend.Q38pServeEngine;
 
 pub const Qwen4ServeConfig = q4_backend.Qwen4ServeConfig;
 pub const Qwen4ServeEngine = q4_backend.Qwen4ServeEngine;
+
+pub const MuseServeConfig = muse_backend.MuseServeConfig;
+pub const MuseServeEngine = muse_backend.MuseServeEngine;
 
 pub const ServerConfig = server.ServerConfig;
 pub const HealthSnapshot = server.HealthSnapshot;

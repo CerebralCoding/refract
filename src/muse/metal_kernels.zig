@@ -1,0 +1,738 @@
+const std = @import("std");
+const core = @import("../core/mod.zig");
+const metal = @import("../metal/mod.zig");
+const config_mod = @import("config.zig");
+
+const Device = metal.Device;
+const Library = metal.Library;
+const Pipeline = metal.Pipeline;
+const ComputeEncoder = metal.ComputeEncoder;
+const BufferSlice = metal.BufferSlice;
+const BytesBinding = metal.BytesBinding;
+const MetalError = core.MetalError;
+
+pub const MUSE_GLIMMER_METALLIB_BYTES: []const u8 = @embedFile("muse_glimmer_metallib");
+
+const MuseEmbedParams = extern struct {
+    seq_len: u32,
+    hidden_size: u32,
+    groups: u32,
+    eps: f32,
+};
+
+const MuseScatterParams = extern struct {
+    num_slots: u32,
+    hidden_size: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+const MuseQkRopeKvParams = extern struct {
+    seq_len: u32,
+    start_pos: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    kv_cap: u32,
+    is_sliding: u32,
+    kv_is_i8: u32,
+    rms_eps: f32,
+    qk_scale: f32,
+    rope_theta: f32,
+    _pad0: u32 = 0,
+};
+
+const MuseSdpaParams = extern struct {
+    seq_len: u32,
+    start_pos: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    kv_cap: u32,
+    sliding_window: u32,
+    kv_is_i8: u32,
+    num_splits: u32,
+    inv_sqrt_hd: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+const MusePostNormParams = extern struct {
+    seq_len: u32,
+    hidden_size: u32,
+    eps: f32,
+    _pad0: u32 = 0,
+};
+
+const MuseLogitPostParams = extern struct {
+    count: u32,
+    output_multiplier: f32,
+    softcap: f32,
+    _pad0: u32 = 0,
+};
+
+const MuseTapCopyParams = extern struct {
+    seq_len: u32,
+    hidden_size: u32,
+    num_taps: u32,
+    tap_idx: u32,
+};
+
+const MuseVisPatchParams = extern struct {
+    num_patches: u32,
+    patch_in: u32,
+    dv: u32,
+    gh: u32,
+    gw: u32,
+    pos_h: u32,
+    pos_w: u32,
+    use_ij: u32,
+    ln_eps: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const MuseVisLnParams = extern struct {
+    rows: u32,
+    dim: u32,
+    eps: f32,
+    _pad0: u32 = 0,
+};
+
+const MuseVisRopeParams = extern struct {
+    num_patches: u32,
+    gw: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rope_theta: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const MuseVisSdpaParams = extern struct {
+    num_patches: u32,
+    gh: u32,
+    gw: u32,
+    n_heads: u32,
+    head_dim: u32,
+    win_patches: u32,
+    is_window: u32,
+    inv_sqrt_hd: f32,
+};
+
+const MusePixelShuffleParams = extern struct {
+    gh_m: u32,
+    gw_m: u32,
+    gw: u32,
+    dv: u32,
+    merge_size: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const MuseConvertHint8Params = extern struct {
+    rows: u32,
+    cols: u32,
+    num_blocks: u32,
+    seed: u32,
+};
+
+fn checkedU32(val: usize) MetalError!u32 {
+    return std.math.cast(u32, val) orelse error.InvalidThreadgroupSize;
+}
+
+fn divCeilU64(num: u64, den: u64) u64 {
+    return (num + den - 1) / den;
+}
+
+pub const MuseKernelLib = struct {
+    library: Library,
+    embed_a8g64_norm: Pipeline,
+    scatter_vision_embeds: Pipeline,
+    qk_norm_rope_kv_write: Pipeline,
+    sdpa_splitk: Pipeline,
+    sdpa_reduce: Pipeline,
+    post_norm_add_residual: Pipeline,
+    logit_scale_softcap: Pipeline,
+    copy_tap_hidden: Pipeline,
+    vision_patch_pos_ln: Pipeline,
+    vision_layernorm_f32: Pipeline,
+    vision_2d_rope_f32: Pipeline,
+    vision_sdpa_f32: Pipeline,
+    vision_gelu_exact_f32: Pipeline,
+    add_inplace_f32: Pipeline,
+    vision_pixel_shuffle_f32: Pipeline,
+    scaleless_rmsnorm_f32: Pipeline,
+    convert_bf16_to_hint8_pc: Pipeline,
+
+    pub fn init(device: *Device) MetalError!MuseKernelLib {
+        var lib = try device.loadLibraryFromData(MUSE_GLIMMER_METALLIB_BYTES);
+        errdefer lib.deinit();
+
+        var p_embed = try lib.createPipeline("muse_embed_a8g64_norm");
+        errdefer p_embed.deinit();
+        var p_scatter = try lib.createPipeline("muse_scatter_vision_embeds");
+        errdefer p_scatter.deinit();
+        var p_qk = try lib.createPipeline("muse_qk_norm_rope_kv_write");
+        errdefer p_qk.deinit();
+        var p_splitk = try lib.createPipeline("muse_sdpa_splitk");
+        errdefer p_splitk.deinit();
+        var p_reduce = try lib.createPipeline("muse_sdpa_reduce");
+        errdefer p_reduce.deinit();
+        var p_post = try lib.createPipeline("muse_post_norm_add_residual");
+        errdefer p_post.deinit();
+        var p_logit = try lib.createPipeline("muse_logit_scale_softcap");
+        errdefer p_logit.deinit();
+        var p_tap = try lib.createPipeline("muse_copy_tap_hidden");
+        errdefer p_tap.deinit();
+        var p_vpatch = try lib.createPipeline("muse_vision_patch_pos_ln");
+        errdefer p_vpatch.deinit();
+        var p_vln = try lib.createPipeline("muse_vision_layernorm_f32");
+        errdefer p_vln.deinit();
+        var p_vrope = try lib.createPipeline("muse_vision_2d_rope_f32");
+        errdefer p_vrope.deinit();
+        var p_vsdpa = try lib.createPipeline("muse_vision_sdpa_f32");
+        errdefer p_vsdpa.deinit();
+        var p_vgelu = try lib.createPipeline("muse_vision_gelu_exact_f32");
+        errdefer p_vgelu.deinit();
+        var p_add = try lib.createPipeline("muse_add_inplace_f32");
+        errdefer p_add.deinit();
+        var p_vshuf = try lib.createPipeline("muse_vision_pixel_shuffle_f32");
+        errdefer p_vshuf.deinit();
+        var p_srms = try lib.createPipeline("muse_scaleless_rmsnorm_f32");
+        errdefer p_srms.deinit();
+        const p_conv = try lib.createPipeline("muse_convert_bf16_to_hint8_pc");
+
+        return .{
+            .library = lib,
+            .embed_a8g64_norm = p_embed,
+            .scatter_vision_embeds = p_scatter,
+            .qk_norm_rope_kv_write = p_qk,
+            .sdpa_splitk = p_splitk,
+            .sdpa_reduce = p_reduce,
+            .post_norm_add_residual = p_post,
+            .logit_scale_softcap = p_logit,
+            .copy_tap_hidden = p_tap,
+            .vision_patch_pos_ln = p_vpatch,
+            .vision_layernorm_f32 = p_vln,
+            .vision_2d_rope_f32 = p_vrope,
+            .vision_sdpa_f32 = p_vsdpa,
+            .vision_gelu_exact_f32 = p_vgelu,
+            .add_inplace_f32 = p_add,
+            .vision_pixel_shuffle_f32 = p_vshuf,
+            .scaleless_rmsnorm_f32 = p_srms,
+            .convert_bf16_to_hint8_pc = p_conv,
+        };
+    }
+
+    pub fn deinit(self: *MuseKernelLib) void {
+        self.convert_bf16_to_hint8_pc.deinit();
+        self.scaleless_rmsnorm_f32.deinit();
+        self.vision_pixel_shuffle_f32.deinit();
+        self.add_inplace_f32.deinit();
+        self.vision_gelu_exact_f32.deinit();
+        self.vision_sdpa_f32.deinit();
+        self.vision_2d_rope_f32.deinit();
+        self.vision_layernorm_f32.deinit();
+        self.vision_patch_pos_ln.deinit();
+        self.copy_tap_hidden.deinit();
+        self.logit_scale_softcap.deinit();
+        self.post_norm_add_residual.deinit();
+        self.sdpa_reduce.deinit();
+        self.sdpa_splitk.deinit();
+        self.qk_norm_rope_kv_write.deinit();
+        self.scatter_vision_embeds.deinit();
+        self.embed_a8g64_norm.deinit();
+        self.library.deinit();
+    }
+
+    pub fn encodeEmbedA8G64Norm(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        token_ids: BufferSlice,
+        w_u8: BufferSlice,
+        scales_bf16: BufferSlice,
+        biases_bf16: BufferSlice,
+        out_h: BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseEmbedParams{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .groups = try checkedU32(hidden_size / config_mod.AFFINE_GROUP_SIZE),
+            .eps = eps,
+        };
+        const tg: u64 = @min(@as(u64, 256), self.embed_a8g64_norm.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.embed_a8g64_norm,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{ token_ids.binding(0), w_u8.binding(1), scales_bf16.binding(2), biases_bf16.binding(3), out_h.binding(4) },
+            &.{BytesBinding.fromValue(MuseEmbedParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeScatterVisionEmbeds(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        slot_indices: BufferSlice,
+        img_embeds: BufferSlice,
+        hidden: BufferSlice,
+        num_slots: usize,
+        hidden_size: usize,
+    ) MetalError!void {
+        if (num_slots == 0) return;
+        const params = MuseScatterParams{
+            .num_slots = try checkedU32(num_slots),
+            .hidden_size = try checkedU32(hidden_size),
+        };
+        try enc.dispatchThreadgroups(
+            &self.scatter_vision_embeds,
+            .{ divCeilU64(@intCast(hidden_size), 256), @intCast(num_slots), 1 },
+            .{ 256, 1, 1 },
+            &.{ slot_indices.binding(0), img_embeds.binding(1), hidden.binding(2) },
+            &.{BytesBinding.fromValue(MuseScatterParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeQkNormRopeKvWrite(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_buf: BufferSlice,
+        v_buf: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        seq_len: usize,
+        start_pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        kv_cap: usize,
+        is_sliding: bool,
+        kv_is_i8: bool,
+        rms_eps: f32,
+        qk_scale: f32,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseQkRopeKvParams{
+            .seq_len = try checkedU32(seq_len),
+            .start_pos = try checkedU32(start_pos),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .kv_cap = try checkedU32(kv_cap),
+            .is_sliding = if (is_sliding) 1 else 0,
+            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .rms_eps = rms_eps,
+            .qk_scale = qk_scale,
+            .rope_theta = rope_theta,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qk_norm_rope_kv_write,
+            .{ @intCast(n_heads + n_kv_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                q_buf.binding(0),
+                k_buf.binding(1),
+                v_buf.binding(2),
+                k_cache.binding(3),
+                v_cache.binding(4),
+                k_scales.binding(5),
+                v_scales.binding(6),
+            },
+            &.{BytesBinding.fromValue(MuseQkRopeKvParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeSdpa(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_m: BufferSlice,
+        partial_l: BufferSlice,
+        attn_out: BufferSlice,
+        seq_len: usize,
+        start_pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        kv_cap: usize,
+        sliding_window: usize,
+        kv_is_i8: bool,
+        num_splits: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseSdpaParams{
+            .seq_len = try checkedU32(seq_len),
+            .start_pos = try checkedU32(start_pos),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .kv_cap = try checkedU32(kv_cap),
+            .sliding_window = try checkedU32(sliding_window),
+            .kv_is_i8 = if (kv_is_i8) 1 else 0,
+            .num_splits = try checkedU32(num_splits),
+            .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_splitk,
+            .{ @intCast(n_heads), @intCast(num_splits), @intCast(seq_len) },
+            .{ 32, 1, 1 },
+            &.{
+                q_buf.binding(0),
+                k_cache.binding(1),
+                v_cache.binding(2),
+                k_scales.binding(3),
+                v_scales.binding(4),
+                partial_out.binding(5),
+                partial_m.binding(6),
+                partial_l.binding(7),
+            },
+            &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce,
+            .{ @intCast(n_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ partial_out.binding(0), partial_m.binding(1), partial_l.binding(2), attn_out.binding(3) },
+            &.{BytesBinding.fromValue(MuseSdpaParams, &params, 4)},
+        );
+    }
+
+    pub fn encodePostNormAddResidual(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        residual: BufferSlice,
+        branch: BufferSlice,
+        norm_w: BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MusePostNormParams{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .eps = eps,
+        };
+        const tg: u64 = @min(@as(u64, 256), self.post_norm_add_residual.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.post_norm_add_residual,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{ residual.binding(0), branch.binding(1), norm_w.binding(2) },
+            &.{BytesBinding.fromValue(MusePostNormParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeLogitScaleSoftcap(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        count: usize,
+        output_multiplier: f32,
+        softcap: f32,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = MuseLogitPostParams{
+            .count = try checkedU32(count),
+            .output_multiplier = output_multiplier,
+            .softcap = softcap,
+        };
+        try enc.dispatchThreadgroups(
+            &self.logit_scale_softcap,
+            .{ divCeilU64(@intCast(count), 256), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{logits.binding(0)},
+            &.{BytesBinding.fromValue(MuseLogitPostParams, &params, 1)},
+        );
+    }
+
+    pub fn encodeCopyTapHidden(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        src_h: BufferSlice,
+        dst_taps: BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        num_taps: usize,
+        tap_idx: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MuseTapCopyParams{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .num_taps = try checkedU32(num_taps),
+            .tap_idx = try checkedU32(tap_idx),
+        };
+        try enc.dispatchThreadgroups(
+            &self.copy_tap_hidden,
+            .{ divCeilU64(@intCast(hidden_size), 256), @intCast(seq_len), 1 },
+            .{ 256, 1, 1 },
+            &.{ src_h.binding(0), dst_taps.binding(1) },
+            &.{BytesBinding.fromValue(MuseTapCopyParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeVisionPatchPosLn(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        patches: BufferSlice,
+        patch_w: BufferSlice,
+        pos_table: BufferSlice,
+        ln_w: BufferSlice,
+        ln_b: BufferSlice,
+        out_h: BufferSlice,
+        num_patches: usize,
+        patch_in: usize,
+        dv: usize,
+        gh: usize,
+        gw: usize,
+        pos_h: usize,
+        pos_w: usize,
+        use_ij: bool,
+        ln_eps: f32,
+    ) MetalError!void {
+        if (num_patches == 0) return;
+        const params = MuseVisPatchParams{
+            .num_patches = try checkedU32(num_patches),
+            .patch_in = try checkedU32(patch_in),
+            .dv = try checkedU32(dv),
+            .gh = try checkedU32(gh),
+            .gw = try checkedU32(gw),
+            .pos_h = try checkedU32(pos_h),
+            .pos_w = try checkedU32(pos_w),
+            .use_ij = if (use_ij) 1 else 0,
+            .ln_eps = ln_eps,
+        };
+        const tg: u64 = @min(@as(u64, 256), self.vision_patch_pos_ln.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.vision_patch_pos_ln,
+            .{ @intCast(num_patches), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{ patches.binding(0), patch_w.binding(1), pos_table.binding(2), ln_w.binding(3), ln_b.binding(4), out_h.binding(5) },
+            &.{BytesBinding.fromValue(MuseVisPatchParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeVisionLayerNorm(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        b: BufferSlice,
+        y: BufferSlice,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const params = MuseVisLnParams{
+            .rows = try checkedU32(rows),
+            .dim = try checkedU32(dim),
+            .eps = eps,
+        };
+        const tg: u64 = @min(@as(u64, 256), self.vision_layernorm_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.vision_layernorm_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{ x.binding(0), w.binding(1), b.binding(2), y.binding(3) },
+            &.{BytesBinding.fromValue(MuseVisLnParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeVision2dRope(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_buf: BufferSlice,
+        num_patches: usize,
+        gw: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (num_patches == 0) return;
+        const params = MuseVisRopeParams{
+            .num_patches = try checkedU32(num_patches),
+            .gw = try checkedU32(gw),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_theta = rope_theta,
+        };
+        try enc.dispatchThreadgroups(
+            &self.vision_2d_rope_f32,
+            .{ @intCast(n_heads), @intCast(num_patches), 1 },
+            .{ 32, 1, 1 },
+            &.{ q_buf.binding(0), k_buf.binding(1) },
+            &.{BytesBinding.fromValue(MuseVisRopeParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeVisionSdpa(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_buf: BufferSlice,
+        v_buf: BufferSlice,
+        out_buf: BufferSlice,
+        num_patches: usize,
+        gh: usize,
+        gw: usize,
+        n_heads: usize,
+        head_dim: usize,
+        win_patches: usize,
+        is_window: bool,
+    ) MetalError!void {
+        if (num_patches == 0) return;
+        const params = MuseVisSdpaParams{
+            .num_patches = try checkedU32(num_patches),
+            .gh = try checkedU32(gh),
+            .gw = try checkedU32(gw),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .win_patches = try checkedU32(win_patches),
+            .is_window = if (is_window) 1 else 0,
+            .inv_sqrt_hd = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.vision_sdpa_f32,
+            .{ @intCast(n_heads), @intCast(num_patches), 1 },
+            .{ 32, 1, 1 },
+            &.{ q_buf.binding(0), k_buf.binding(1), v_buf.binding(2), out_buf.binding(3) },
+            &.{BytesBinding.fromValue(MuseVisSdpaParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeVisionGeluExact(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const n = try checkedU32(count);
+        try enc.dispatchThreadgroups(
+            &self.vision_gelu_exact_f32,
+            .{ divCeilU64(@intCast(count), 256), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{x.binding(0)},
+            &.{BytesBinding.fromValue(u32, &n, 1)},
+        );
+    }
+
+    pub fn encodeAddInplace(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        dst: BufferSlice,
+        src: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const n = try checkedU32(count);
+        try enc.dispatchThreadgroups(
+            &self.add_inplace_f32,
+            .{ divCeilU64(@intCast(count), 256), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ dst.binding(0), src.binding(1) },
+            &.{BytesBinding.fromValue(u32, &n, 2)},
+        );
+    }
+
+    pub fn encodeVisionPixelShuffle(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        src: BufferSlice,
+        dst: BufferSlice,
+        gh_m: usize,
+        gw_m: usize,
+        gw: usize,
+        dv: usize,
+        merge_size: usize,
+    ) MetalError!void {
+        const out_dim = merge_size * merge_size * dv;
+        const num_tok = gh_m * gw_m;
+        if (num_tok == 0 or out_dim == 0) return;
+        const params = MusePixelShuffleParams{
+            .gh_m = try checkedU32(gh_m),
+            .gw_m = try checkedU32(gw_m),
+            .gw = try checkedU32(gw),
+            .dv = try checkedU32(dv),
+            .merge_size = try checkedU32(merge_size),
+        };
+        try enc.dispatchThreadgroups(
+            &self.vision_pixel_shuffle_f32,
+            .{ divCeilU64(@intCast(out_dim), 256), @intCast(num_tok), 1 },
+            .{ 256, 1, 1 },
+            &.{ src.binding(0), dst.binding(1) },
+            &.{BytesBinding.fromValue(MusePixelShuffleParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeScalelessRmsNorm(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const params = MusePostNormParams{
+            .seq_len = try checkedU32(rows),
+            .hidden_size = try checkedU32(dim),
+            .eps = eps,
+        };
+        const tg: u64 = @min(@as(u64, 256), self.scaleless_rmsnorm_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.scaleless_rmsnorm_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{x.binding(0)},
+            &.{BytesBinding.fromValue(MusePostNormParams, &params, 1)},
+        );
+    }
+
+    pub fn encodeConvertBf16ToHint8Pc(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        src_bf16: BufferSlice,
+        dst_i8: BufferSlice,
+        dst_scales: BufferSlice,
+        rows: usize,
+        cols: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const params = MuseConvertHint8Params{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .num_blocks = try checkedU32(cols / config_mod.HINT8_BLOCK_SIZE),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.convert_bf16_to_hint8_pc,
+            .{ @intCast(rows), 1, 1 },
+            .{ 32, 1, 1 },
+            &.{ src_bf16.binding(0), dst_i8.binding(1), dst_scales.binding(2) },
+            &.{BytesBinding.fromValue(MuseConvertHint8Params, &params, 3)},
+        );
+    }
+};

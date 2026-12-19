@@ -57,8 +57,8 @@ pub fn build(b: *std.Build) void {
     // Compile kernels/probe.metal -> probe.air -> probe.metallib via Xcode Metal toolchain.
     const compile_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -71,8 +71,8 @@ pub fn build(b: *std.Build) void {
 
     const link_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -87,8 +87,8 @@ pub fn build(b: *std.Build) void {
     // Use -fno-fast-math so FP32 transcendental/reduction parity against the CPU oracle is strict.
     const compile_photon_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -102,8 +102,8 @@ pub fn build(b: *std.Build) void {
 
     const link_photon_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -119,8 +119,8 @@ pub fn build(b: *std.Build) void {
     // cleanly under both -std=metal4.0 (macOS 26.0+) and -std=metal4.1 (macOS 27.0+).
     const compile_int8_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -134,8 +134,8 @@ pub fn build(b: *std.Build) void {
 
     const link_int8_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -150,8 +150,8 @@ pub fn build(b: *std.Build) void {
     // Use -fno-fast-math for strict FP32 gradient parity against the CPU autograd oracle.
     const compile_train_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -165,8 +165,8 @@ pub fn build(b: *std.Build) void {
 
     const link_train_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -181,8 +181,8 @@ pub fn build(b: *std.Build) void {
     // Use -fno-fast-math for strict FP32 parity against the pure-Zig SigLIP ViT CPU oracle.
     const compile_vision_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -196,8 +196,8 @@ pub fn build(b: *std.Build) void {
 
     const link_vision_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -212,8 +212,8 @@ pub fn build(b: *std.Build) void {
     // Use -fno-fast-math so FP32 Gated DeltaNet recurrence & partial RoPE parity against CPU oracle is strict.
     const compile_qwen38_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -227,8 +227,8 @@ pub fn build(b: *std.Build) void {
 
     const link_qwen38_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -243,8 +243,8 @@ pub fn build(b: *std.Build) void {
     // Use -fno-fast-math for strict FP32 parity against the DFlash-2 FP64 CPU reference oracle.
     const compile_dflash2_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -258,8 +258,8 @@ pub fn build(b: *std.Build) void {
 
     const link_dflash2_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -274,8 +274,8 @@ pub fn build(b: *std.Build) void {
     // Use -fno-fast-math for strict FP32 parity against the Qwen4 FP64 CPU reference oracle.
     const compile_qwen4_air = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
         metal_min_flag,
@@ -289,8 +289,8 @@ pub fn build(b: *std.Build) void {
 
     const link_qwen4_metallib = b.addSystemCommand(&.{
         "xcrun",
-        "--toolchain",
-        "Metal",
+        "--sdk",
+        "macosx",
         "metal",
         metal_min_flag,
     });
@@ -300,6 +300,37 @@ pub fn build(b: *std.Build) void {
 
     const install_qwen4_metallib = b.addInstallFile(qwen4_moe_metallib, "share/refract/qwen4_moe.metallib");
     b.getInstallStep().dependOn(&install_qwen4_metallib.step);
+
+    // Compile kernels/muse_glimmer.metal -> muse_glimmer.air -> muse_glimmer.metallib via Xcode Metal toolchain.
+    // Use -fno-fast-math for strict FP32 parity against the Muse Glimmer FP64 CPU reference oracle.
+    const compile_muse_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O2",
+        "-fno-fast-math",
+        "-c",
+    });
+    compile_muse_air.addFileArg(b.path("kernels/muse_glimmer.metal"));
+    compile_muse_air.addArg("-o");
+    const muse_glimmer_air = compile_muse_air.addOutputFileArg("muse_glimmer.air");
+
+    const link_muse_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        metal_min_flag,
+    });
+    link_muse_metallib.addFileArg(muse_glimmer_air);
+    link_muse_metallib.addArg("-o");
+    const muse_glimmer_metallib = link_muse_metallib.addOutputFileArg("muse_glimmer.metallib");
+
+    const install_muse_metallib = b.addInstallFile(muse_glimmer_metallib, "share/refract/muse_glimmer.metallib");
+    b.getInstallStep().dependOn(&install_muse_metallib.step);
 
     const default_version: []const u8 = @import("build.zig.zon").version;
     const refract_version = b.option(
@@ -415,6 +446,9 @@ pub fn build(b: *std.Build) void {
     });
     refract_mod.addAnonymousImport("qwen4_moe_metallib", .{
         .root_source_file = qwen4_moe_metallib,
+    });
+    refract_mod.addAnonymousImport("muse_glimmer_metallib", .{
+        .root_source_file = muse_glimmer_metallib,
     });
 
     // CLI executable (`refract`).
