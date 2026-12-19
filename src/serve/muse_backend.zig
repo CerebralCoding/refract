@@ -1141,8 +1141,9 @@ pub const MuseServeEngine = struct {
         defer if (df_ptr) |ds| ds.setDraftVocabWindow(.full);
 
         const greedy = (req.sampling.mode == .greedy);
+        const seeded_stochastic = (!greedy and req.sampling.seed != 0);
         const can_fast_greedy = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties() and greedy);
-        const can_stoch_spec = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties() and !greedy);
+        const can_stoch_spec = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties() and !greedy and !seeded_stochastic);
         const can_spec = ((can_fast_greedy or can_stoch_spec) and (df_ptr != null or use_suffix));
         const shared_ref = self.session.sharedDFlash2Ref(&self.lm_head_view);
         var pending_df_ingest_n: usize = 0;
@@ -1687,7 +1688,10 @@ pub const MuseContinuousBatch = struct {
             if (df_opt) |df| try df.resetBatchSlot(si);
         }
 
-        const seed_val: u64 = req.sampling.seed ^ (@as(u64, @intCast(si + 1)) *% 0xBF58476D1CE4E5B9);
+        const seed_val: u64 = if (req.sampling.seed != 0)
+            req.sampling.seed
+        else
+            (@as(u64, @intCast(si + 1)) *% 0xBF58476D1CE4E5B9);
         self.slots[si] = .{
             .phase = .prefilling,
             .user_ctx = user_ctx,
@@ -1987,7 +1991,8 @@ pub const MuseContinuousBatch = struct {
             const sl = &self.slots[si];
             verify_bufs[bi][0] = sl.next_tok;
 
-            const can_spec = (sl.req.mask == null) and !sl.req.return_logprobs and !sl.req.sampling.hasPenalties() and
+            const seeded_stochastic = (sl.req.sampling.mode != .greedy and sl.req.sampling.seed != 0);
+            const can_spec = !seeded_stochastic and (sl.req.mask == null) and !sl.req.return_logprobs and !sl.req.sampling.hasPenalties() and
                 (self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
             if (!can_spec or global_k_cap == 0) continue;
 

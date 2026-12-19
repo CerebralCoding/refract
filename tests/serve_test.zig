@@ -2079,9 +2079,10 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
     {
         const n_layers: usize = 4;
         const lts = try allocator.alloc(muse.LayerType, n_layers);
-        errdefer allocator.free(lts);
-        const thetas = try allocator.alloc(f32, n_layers);
-        errdefer allocator.free(thetas);
+        const thetas = allocator.alloc(f32, n_layers) catch |err| {
+            allocator.free(lts);
+            return err;
+        };
         for (0..n_layers) |li| {
             if (li == n_layers - 1) {
                 lts[li] = .full_attention;
@@ -2198,15 +2199,19 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
         }, &.{});
         try testing.expect(o_mt.cached_prompt_tokens >= p1.len);
 
-        // 4. Stochastic speculative decode (temp=0.7, top_p=0.9) is deterministic for same seed
+        // 4. Seeded stochastic determinism across partial-prefix-hit -> warm-exact-hit transition
+        // (regression test for chat/completions seed determinism with Suffix/DFlash-2 enabled)
+        var p_seed: [80]u32 = undefined;
+        @memcpy(p_seed[0..40], p1[0..40]);
+        for (40..p_seed.len) |i| p_seed[i] = @intCast(50 + (i % 4));
         var st1 = Sink{ .alloc = allocator };
         defer st1.toks.deinit(allocator);
         var st2 = Sink{ .alloc = allocator };
         defer st2.toks.deinit(allocator);
         const samp = generation.SamplingConfig{ .mode = .stochastic, .temperature = 0.7, .top_p = 0.9, .seed = 0x1234 };
-        _ = try engine.runRequest(.{
-            .prompt = &p1,
-            .max_new_tokens = 6,
+        const o_st1 = try engine.runRequest(.{
+            .prompt = &p_seed,
+            .max_new_tokens = 8,
             .sampling = samp,
             .ignore_eos = true,
             .cancel_requested = &cancel,
@@ -2214,9 +2219,9 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
             .emitter = .{ .ctx = @ptrCast(&st1), .push_fn = Sink.push },
             .io = io,
         }, &.{});
-        _ = try engine.runRequest(.{
-            .prompt = &p1,
-            .max_new_tokens = 6,
+        const o_st2 = try engine.runRequest(.{
+            .prompt = &p_seed,
+            .max_new_tokens = 8,
             .sampling = samp,
             .ignore_eos = true,
             .cancel_requested = &cancel,
@@ -2224,8 +2229,25 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
             .emitter = .{ .ctx = @ptrCast(&st2), .push_fn = Sink.push },
             .io = io,
         }, &.{});
-        try testing.expectEqual(@as(usize, 6), st1.toks.items.len);
+        try testing.expect(o_st1.cached_prompt_tokens < p_seed.len);
+        try testing.expectEqual(p_seed.len, o_st2.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 8), st1.toks.items.len);
         try testing.expectEqualSlices(u32, st1.toks.items, st2.toks.items);
+
+        // 4b. Unseeded stochastic speculative decode (seed = 0) remains active and leak-free
+        var st_unseeded = Sink{ .alloc = allocator };
+        defer st_unseeded.toks.deinit(allocator);
+        _ = try engine.runRequest(.{
+            .prompt = &p1,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .stochastic, .temperature = 0.7, .top_p = 0.9, .seed = 0 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&st_unseeded), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 6), st_unseeded.toks.items.len);
 
         // 5. Prefix cache GPU RAM budget eviction (1M-context OOM safety)
         const one_slot_bytes = engine.prefixCacheGpuBytes() / @max(@as(u64, 1), engine.statsSnapshot().cached_prefix_slots);
@@ -2247,7 +2269,7 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
         try testing.expect(engine.prefix_evictions >= 1);
         try testing.expect(engine.prefixCacheGpuBytes() <= engine.max_prefix_cache_gpu_bytes);
 
-        // 6. Continuous batching parity (auto-enabled once MuseMetalSession batch-slot pool is merged)
+        // 6. Continuous batching parity + cross-slot seeded determinism
         if (comptime serve.muse_backend.has_muse_batch_slots) {
             var batch = try serve.muse_backend.MuseContinuousBatch.init(engine);
             defer batch.deinit();
@@ -2288,6 +2310,42 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
             }
             try testing.expectEqualSlices(u32, s1.toks.items, b0.toks.items);
             try testing.expectEqual(@as(usize, 4), b1.toks.items.len);
+
+            // Cross-slot seeded stochastic determinism (slot 0 vs slot 1 vs solo st1)
+            var bs0 = Sink{ .alloc = allocator };
+            defer bs0.toks.deinit(allocator);
+            var bs1 = Sink{ .alloc = allocator };
+            defer bs1.toks.deinit(allocator);
+            _ = try batch.admitRequest(.{
+                .prompt = &p_seed,
+                .max_new_tokens = 8,
+                .sampling = samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&bs0), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag0));
+            _ = try batch.admitRequest(.{
+                .prompt = &p_seed,
+                .max_new_tokens = 8,
+                .sampling = samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&bs1), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag1));
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    _ = try batch.stepPrefillBatch(128, &fin_buf);
+                }
+                if (batch.hasDecodingSlots()) {
+                    _ = try batch.stepDecode(&fin_buf);
+                }
+            }
+            try testing.expectEqualSlices(u32, st1.toks.items, bs0.toks.items);
+            try testing.expectEqualSlices(u32, st1.toks.items, bs1.toks.items);
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
