@@ -61,6 +61,34 @@ pub const Buffer = struct {
         };
     }
 
+    /// Creates a zero-copy shared Metal buffer backed by an existing page-aligned host mapping
+    /// (e.g. `mmap`ed weights/Engram tables). Caller must keep the host mapping alive until `deinit()`.
+    pub fn initNoCopy(device: *Device, pointer: *anyopaque, length: usize) MetalError!Buffer {
+        if (length == 0) return error.BufferAllocationFailed;
+        const len_u64: u64 = @intCast(length);
+        if (len_u64 > device.info.max_buffer_length) {
+            return error.BufferSizeExceedsDeviceMax;
+        }
+
+        const handle = c.refract_metal_buffer_create_no_copy(device.handle, pointer, len_u64) orelse
+            return error.BufferAllocationFailed;
+
+        const logical = c.refract_metal_buffer_length(handle);
+        const allocated = c.refract_metal_buffer_allocated_size(handle);
+        const gpu_addr = c.refract_metal_buffer_gpu_address(handle);
+
+        device.recordBufferAlloc(.shared, logical, allocated);
+
+        return .{
+            .device = device,
+            .handle = handle,
+            .storage_mode = .shared,
+            .logical_bytes = logical,
+            .allocated_bytes = allocated,
+            .gpu_address = gpu_addr,
+        };
+    }
+
     pub fn deinit(self: *Buffer) void {
         if (self.handle == null) return;
         c.refract_metal_buffer_release_on_device(self.device.handle, self.handle);

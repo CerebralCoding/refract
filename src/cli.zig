@@ -3312,6 +3312,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     var reader = try qwen4.Q4RfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path);
     const vocab_size: u32 = @intCast(reader.header.config.vocab_size);
     const has_dflash2_in_file = reader.header.hasDFlash2();
+    const has_mtp_in_file = reader.header.hasMtp();
     reader.deinit();
 
     const effective_max_ctx: usize = if (opts.max_context_explicit)
@@ -3338,13 +3339,13 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     }
     const effective_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
         opts.draft_mode
-    else if (has_dflash2_dir or has_dflash2_in_file)
+    else if (has_dflash2_dir or has_dflash2_in_file or has_mtp_in_file)
         .cascade
     else
         .none;
-    if (effective_draft_mode == .cascade and !has_dflash2_dir and !has_dflash2_in_file) {
+    if (effective_draft_mode == .cascade and !has_dflash2_dir and !has_dflash2_in_file and !has_mtp_in_file) {
         try out.print(
-            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2 in '{s}' or --dflash2-dir <path>.\n",
+            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2/MTP in '{s}' or --dflash2-dir <path>.\n",
             .{opts.model_path},
         );
         try out.flush();
@@ -3412,7 +3413,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, vision={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, mtp={}, vision={}, ple_gpu={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -3422,7 +3423,9 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             effective_prefill_chunk,
             effective_draft_mode.name(),
             engine.hasDFlash2(),
+            engine.hasMtp(),
             engine.hasVision(),
+            engine.hasGpuEngram(),
             engine.hasPle(),
             engine.kvQuantName(),
             load_ms,
@@ -4145,6 +4148,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         return err;
     };
     defer weights.deinit();
+    try weights.ensureMtpCoarseLmHead(&device, &q4_kernels);
     if (weights.engram_mmap) |*mm| {
         mm.startBackgroundWarmup();
     }

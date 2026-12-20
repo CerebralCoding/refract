@@ -1220,15 +1220,15 @@ pub fn convertMlxDirToRfrtWithOpts(
         else
             "mtp.layers.0.self_attn.q_norm.weight";
         fold_flags.mtp_norm = fold_flags.hc_norm or try probeShouldFoldOne(allocator, &idx, mtp_probe);
-        fold_flags.mtp_qk_norm = if (idx.get("mtp.layers.0.self_attn.q_norm.weight") != null)
+        fold_flags.mtp_qk_norm = fold_flags.qk_norm or (if (idx.get("mtp.layers.0.self_attn.q_norm.weight") != null)
             try probeShouldFoldOne(allocator, &idx, "mtp.layers.0.self_attn.q_norm.weight")
         else
-            fold_flags.mtp_norm;
+            fold_flags.mtp_norm);
         const mtp_idx_probe = if (idx.get("mtp.layers.0.self_attn.indexer.q_layernorm.weight") != null)
             "mtp.layers.0.self_attn.indexer.q_layernorm.weight"
         else
             "mtp.layers.0.self_attn.indexer.k_layernorm.weight";
-        fold_flags.mtp_idx_norm = try probeShouldFoldOne(allocator, &idx, mtp_idx_probe);
+        fold_flags.mtp_idx_norm = fold_flags.idx_norm or try probeShouldFoldOne(allocator, &idx, mtp_idx_probe);
     }
     const mtp_fold_one = fold_flags.mtp_norm;
     if (opts.log_progress) {

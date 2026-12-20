@@ -156,6 +156,34 @@ const ArgmaxParams = extern struct {
     _pad1: u32 = 0,
 };
 
+const PleEngramGatherParams = extern struct {
+    w_off: [16]u64 = @splat(0),
+    s_off: [16]u64 = @splat(0),
+    b_off: [16]u64 = @splat(0),
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    groups_per_row: u32,
+};
+
+const Coarse2LmHeadParams = extern struct {
+    vocab_size: u32,
+    d: u32,
+    groups: u32,
+    top_k: u32,
+};
+
+const MtpSampleStepParams = extern struct {
+    top_k_cand: u32,
+    top_k_out: u32,
+    step_idx: u32,
+    is_stochastic: u32,
+    inv_temp: f32,
+    top_p: f32,
+    min_p: f32,
+    u_rand: f32,
+};
+
 const PleConvParams = extern struct {
     seq_len: u32,
     hc_dim: u32,
@@ -511,6 +539,7 @@ pub const Qwen4KernelLib = struct {
     h8_mv_hc_inject: Pipeline,
     h8_m2_hc_inject: Pipeline,
     h8_smallm_hc_inject: Pipeline,
+    ple_engram_gather_a8g64: Pipeline,
     ple_gate: Pipeline,
     ple_dilated_conv1d_add: Pipeline,
     ple_dilated_conv1d_add_f16: Pipeline,
@@ -631,6 +660,13 @@ pub const Qwen4KernelLib = struct {
     topk_splitv_stage2_f32: Pipeline,
     topk_splitv_stats_stage1_f32: Pipeline,
     topk_splitv_stats_stage2_f32: Pipeline,
+    hint8_to_coarse2_g64: Pipeline,
+    coarse2_lm_head_f32: Pipeline,
+    hint8_rescore_candidates_f32: Pipeline,
+    rescore_sort_topk_f32: Pipeline,
+    coarse2_lm_head_topk_stage1_f32: Pipeline,
+    coarse2_topk_stage2_f32: Pipeline,
+    rescore_sort_sample_mtp_f32: Pipeline,
     has_nax: bool,
 
     pub fn init(device: *Device) MetalError!Qwen4KernelLib {
@@ -728,6 +764,8 @@ pub const Qwen4KernelLib = struct {
         errdefer m2_inj.deinit();
         var sm_inj = try Pipeline.init(device, &library, "qwen4_h8_smallm_hc_inject_f32");
         errdefer sm_inj.deinit();
+        var ple_gather = try Pipeline.init(device, &library, "qwen4_ple_engram_gather_a8g64");
+        errdefer ple_gather.deinit();
         var ple_g = try Pipeline.init(device, &library, "qwen4_ple_gate");
         errdefer ple_g.deinit();
         var ple_c = try Pipeline.init(device, &library, "qwen4_ple_dilated_conv1d_add");
@@ -1005,7 +1043,21 @@ pub const Qwen4KernelLib = struct {
         errdefer topk_s2_p.deinit();
         var topk_st1_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stats_stage1_f32");
         errdefer topk_st1_p.deinit();
-        const topk_st2_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stats_stage2_f32");
+        var topk_st2_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stats_stage2_f32");
+        errdefer topk_st2_p.deinit();
+        var h8_to_c2_p = try Pipeline.init(device, &library, "qwen4_hint8_to_coarse2_g64");
+        errdefer h8_to_c2_p.deinit();
+        var c2_lm_p = try Pipeline.init(device, &library, "qwen4_coarse2_lm_head_f32");
+        errdefer c2_lm_p.deinit();
+        var h8_rescore_p = try Pipeline.init(device, &library, "qwen4_hint8_rescore_candidates_f32");
+        errdefer h8_rescore_p.deinit();
+        var rescore_sort_p = try Pipeline.init(device, &library, "qwen4_rescore_sort_topk_f32");
+        errdefer rescore_sort_p.deinit();
+        var c2_tk1_p = try Pipeline.init(device, &library, "qwen4_coarse2_lm_head_topk_stage1_f32");
+        errdefer c2_tk1_p.deinit();
+        var c2_tk2_p = try Pipeline.init(device, &library, "qwen4_coarse2_topk_stage2_f32");
+        errdefer c2_tk2_p.deinit();
+        const rescore_samp_p = try Pipeline.init(device, &library, "qwen4_rescore_sort_sample_mtp_f32");
 
         return .{
             .library = library,
@@ -1045,6 +1097,7 @@ pub const Qwen4KernelLib = struct {
             .h8_mv_hc_inject = mv_inj,
             .h8_m2_hc_inject = m2_inj,
             .h8_smallm_hc_inject = sm_inj,
+            .ple_engram_gather_a8g64 = ple_gather,
             .ple_gate = ple_g,
             .ple_dilated_conv1d_add = ple_c,
             .ple_dilated_conv1d_add_f16 = ple_c_f16,
@@ -1165,6 +1218,13 @@ pub const Qwen4KernelLib = struct {
             .topk_splitv_stage2_f32 = topk_s2_p,
             .topk_splitv_stats_stage1_f32 = topk_st1_p,
             .topk_splitv_stats_stage2_f32 = topk_st2_p,
+            .hint8_to_coarse2_g64 = h8_to_c2_p,
+            .coarse2_lm_head_f32 = c2_lm_p,
+            .hint8_rescore_candidates_f32 = h8_rescore_p,
+            .rescore_sort_topk_f32 = rescore_sort_p,
+            .coarse2_lm_head_topk_stage1_f32 = c2_tk1_p,
+            .coarse2_topk_stage2_f32 = c2_tk2_p,
+            .rescore_sort_sample_mtp_f32 = rescore_samp_p,
             .has_nax = supports_nax and moe_grp_gu_nax != null and moe_grp_dn_nax_pc != null,
         };
     }
@@ -1174,6 +1234,13 @@ pub const Qwen4KernelLib = struct {
     }
 
     pub fn deinit(self: *Qwen4KernelLib) void {
+        self.rescore_sort_sample_mtp_f32.deinit();
+        self.coarse2_topk_stage2_f32.deinit();
+        self.coarse2_lm_head_topk_stage1_f32.deinit();
+        self.rescore_sort_topk_f32.deinit();
+        self.hint8_rescore_candidates_f32.deinit();
+        self.coarse2_lm_head_f32.deinit();
+        self.hint8_to_coarse2_g64.deinit();
         self.topk_splitv_stats_stage2_f32.deinit();
         self.topk_splitv_stats_stage1_f32.deinit();
         self.topk_splitv_stage2_f32.deinit();
@@ -1294,6 +1361,7 @@ pub const Qwen4KernelLib = struct {
         self.ple_dilated_conv1d_add_f16.deinit();
         self.ple_dilated_conv1d_add.deinit();
         self.ple_gate.deinit();
+        self.ple_engram_gather_a8g64.deinit();
         self.h8_smallm_hc_inject.deinit();
         self.h8_m2_hc_inject.deinit();
         self.h8_mv_hc_inject.deinit();
@@ -7005,6 +7073,242 @@ pub const Qwen4KernelLib = struct {
                 out_sum_exp.binding(8),
             },
             &.{BytesBinding.fromValue(TopKSplitVStatsParams, &params, 9)},
+        );
+    }
+
+    pub fn encodePleEngramGatherA8G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        engram_raw: BufferSlice,
+        row_ids: BufferSlice,
+        out_f32: BufferSlice,
+        weight_offs: []const usize,
+        scales_offs: []const usize,
+        biases_offs: []const usize,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        groups_per_row: usize,
+    ) MetalError!void {
+        if (seq_len == 0 or n_heads == 0 or n_heads > 16) return error.InvalidThreadgroupSize;
+        var params = PleEngramGatherParams{
+            .seq_len = @intCast(seq_len),
+            .n_heads = @intCast(n_heads),
+            .head_dim = @intCast(head_dim),
+            .groups_per_row = @intCast(groups_per_row),
+        };
+        for (0..n_heads) |h| {
+            params.w_off[h] = @intCast(weight_offs[h]);
+            params.s_off[h] = @intCast(scales_offs[h]);
+            params.b_off[h] = @intCast(biases_offs[h]);
+        }
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), 128);
+        try enc.dispatchThreadgroups(
+            &self.ple_engram_gather_a8g64,
+            .{ @intCast(n_heads), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ engram_raw.binding(0), row_ids.binding(1), out_f32.binding(2) },
+            &.{BytesBinding.fromValue(PleEngramGatherParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeHint8ToCoarse2G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+    ) MetalError!void {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Coarse2LmHeadParams{
+            .vocab_size = @intCast(vocab_size),
+            .d = @intCast(d),
+            .groups = @intCast(d / 64),
+            .top_k = 0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.hint8_to_coarse2_g64,
+            .{ @intCast(vocab_size), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ lm_w.binding(0), lm_s.binding(1), coarse_w.binding(2), coarse_sb.binding(3) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeCoarse2LmHeadF32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        logits_out: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+    ) MetalError!void {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Coarse2LmHeadParams{
+            .vocab_size = @intCast(vocab_size),
+            .d = @intCast(d),
+            .groups = @intCast(d / 64),
+            .top_k = 0,
+        };
+        const gx: u64 = (@as(u64, @intCast(vocab_size)) + 15) / 16;
+        try enc.dispatchThreadgroups(
+            &self.coarse2_lm_head_f32,
+            .{ gx, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), coarse_w.binding(1), coarse_sb.binding(2), logits_out.binding(3) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeHint8RescoreCandidatesAndSortF32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        cand_ids: BufferSlice,
+        rescored_vals: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        argmax_id_out: BufferSlice,
+        argmax_prob_out: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (top_k == 0 or top_k > TOPK_SPLITV_MAX_K or (d % 16) != 0) return error.InvalidThreadgroupSize;
+        const params = Coarse2LmHeadParams{
+            .vocab_size = @intCast(vocab_size),
+            .d = @intCast(d),
+            .groups = @intCast(d / 64),
+            .top_k = @intCast(top_k),
+        };
+        try enc.dispatchThreadgroups(
+            &self.hint8_rescore_candidates_f32,
+            .{ @intCast(top_k), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), lm_w.binding(1), lm_s.binding(2), cand_ids.binding(3), rescored_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &params, 5)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.rescore_sort_topk_f32,
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            &.{
+                cand_ids.binding(0),
+                rescored_vals.binding(1),
+                out_ids.binding(2),
+                out_vals.binding(3),
+                out_flags.binding(4),
+                argmax_id_out.binding(5),
+                argmax_prob_out.binding(6),
+            },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &params, 7)},
+        );
+    }
+
+    pub const COARSE2_STAGE1_CANDS: usize = 512 * 4;
+
+    /// Fused 2-bit Coarse LM Head + Top-32 selection + Exact HINT8 rescore + In-kernel Greedy/Stochastic
+    /// Sampler & next-token chaining (ZERO `logits_buf` write, ZERO CPU sync between MTP steps!).
+    pub fn encodeCoarse2FusedRescoreAndSampleMtp(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        cand_ids: BufferSlice,
+        rescored_vals: BufferSlice,
+        next_tok_buf: BufferSlice,
+        out_tokens: BufferSlice,
+        out_top1_probs: BufferSlice,
+        out_topk_ids: BufferSlice,
+        out_topk_probs: BufferSlice,
+        out_topk_lens: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+        k_cands: usize,
+        k_out: usize,
+        step_idx: usize,
+        is_stochastic: bool,
+        inv_temp: f32,
+        top_p: f32,
+        min_p: f32,
+        u_rand: f32,
+    ) MetalError!void {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or k_cands == 0 or k_cands > 32) {
+            return error.InvalidThreadgroupSize;
+        }
+        const c_params = Coarse2LmHeadParams{
+            .vocab_size = @intCast(vocab_size),
+            .d = @intCast(d),
+            .groups = @intCast(d / 64),
+            .top_k = @intCast(k_cands),
+        };
+        // 1. Fused Coarse2 GEMV + per-SG Top-4 (128 TGs x 4 SGs = 512 SGs -> 2048 candidates)
+        try enc.dispatchThreadgroups(
+            &self.coarse2_lm_head_topk_stage1_f32,
+            .{ 128, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), coarse_w.binding(1), coarse_sb.binding(2), part_ids.binding(3), part_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
+        );
+        enc.memoryBarrier();
+        // 2. 1-TG Global Top-K (`<= 32`) reduction over 2048 candidates
+        try enc.dispatchThreadgroups(
+            &self.coarse2_topk_stage2_f32,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_ids.binding(0), part_vals.binding(1), cand_ids.binding(2) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 3)},
+        );
+        enc.memoryBarrier();
+        // 3. Exact HINT8 rescore of Top-K candidates
+        try enc.dispatchThreadgroups(
+            &self.hint8_rescore_candidates_f32,
+            .{ @intCast(k_cands), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), lm_w.binding(1), lm_s.binding(2), cand_ids.binding(3), rescored_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
+        );
+        enc.memoryBarrier();
+        // 4. 1-SG Sort + Greedy/Stochastic Sampler + Next-token write into `next_tok_buf[0]`
+        const s_params = MtpSampleStepParams{
+            .top_k_cand = @intCast(k_cands),
+            .top_k_out = @intCast(@min(k_out, k_cands)),
+            .step_idx = @intCast(step_idx),
+            .is_stochastic = if (is_stochastic) 1 else 0,
+            .inv_temp = inv_temp,
+            .top_p = top_p,
+            .min_p = min_p,
+            .u_rand = u_rand,
+        };
+        try enc.dispatchThreadgroups(
+            &self.rescore_sort_sample_mtp_f32,
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            &.{
+                cand_ids.binding(0),
+                rescored_vals.binding(1),
+                next_tok_buf.binding(2),
+                out_tokens.binding(3),
+                out_top1_probs.binding(4),
+                out_topk_ids.binding(5),
+                out_topk_probs.binding(6),
+                out_topk_lens.binding(7),
+            },
+            &.{BytesBinding.fromValue(MtpSampleStepParams, &s_params, 8)},
         );
     }
 };

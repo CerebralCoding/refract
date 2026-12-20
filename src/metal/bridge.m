@@ -772,6 +772,29 @@ RefractMetalBuffer refract_metal_buffer_create(
     }
 }
 
+RefractMetalBuffer refract_metal_buffer_create_no_copy(
+    RefractMetalDevice device,
+    void *pointer,
+    uint64_t length
+) {
+    if (device == NULL || pointer == NULL || length == 0) {
+        return NULL;
+    }
+    @autoreleasepool {
+        RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
+        MTLResourceOptions opts = MTLResourceHazardTrackingModeUntracked | MTLResourceStorageModeShared;
+        id<MTLBuffer> buf = [dev_box->dev newBufferWithBytesNoCopy:pointer
+                                                            length:(NSUInteger)length
+                                                           options:opts
+                                                       deallocator:nil];
+        if (buf == nil) {
+            return NULL;
+        }
+        dev_box_add_residency(dev_box, buf);
+        return (RefractMetalBuffer)CFBridgingRetain(buf);
+    }
+}
+
 void refract_metal_buffer_release(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return;

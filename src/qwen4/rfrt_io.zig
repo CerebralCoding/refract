@@ -577,13 +577,16 @@ pub const Qwen4EngramMmap = struct {
 
         const page_size: u64 = std.heap.pageSize();
         const aligned_base: u64 = min_off & ~(page_size - 1);
-        const map_len: usize = @intCast(max_end - aligned_base);
+        const raw_span: usize = @intCast(max_end - aligned_base);
+        const map_len: usize = std.mem.alignForward(usize, raw_span, @intCast(page_size));
 
+        // MAP_PRIVATE + PROT_READ|PROT_WRITE allows zero-copy Metal `newBufferWithBytesNoCopy` on
+        // read-only `.rfrt` file descriptors with zero copy-on-write dirtying (GPU/CPU only read).
         const raw_map = std.posix.mmap(
             null,
             map_len,
-            .{ .READ = true },
-            .{ .TYPE = .SHARED },
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE },
             rfrt.file.handle,
             @intCast(aligned_base),
         ) catch return error.MmapFailed;
@@ -696,6 +699,28 @@ pub const Qwen4EngramMmap = struct {
         }
 
         engram_pool.runBatch(self, tokens, init_prev[0..hist_len], out_f32);
+    }
+
+    /// Computes `[tokens.len * n_heads]` row indices for GPU-side zero-copy Engram gather
+    /// without touching the 20.3 GiB table, advancing `prev_tokens` in place!
+    pub fn hashBatchToRowIds(
+        self: *const Qwen4EngramMmap,
+        tokens: []const u32,
+        prev_tokens: []u32,
+        out_row_ids: []u32,
+    ) void {
+        const n_heads = self.hash_spec.ngram_heads;
+        const hist_len = self.hash_spec.ngram_size - 1;
+        std.debug.assert(prev_tokens.len == hist_len);
+        std.debug.assert(out_row_ids.len == tokens.len * n_heads);
+        var rows: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
+        for (tokens, 0..) |tok, ti| {
+            self.hash_spec.hashStep(tok, prev_tokens, rows[0..n_heads]);
+            for (0..hist_len - 1) |i| prev_tokens[i] = prev_tokens[i + 1];
+            prev_tokens[hist_len - 1] = tok;
+            const dst = out_row_ids[ti * n_heads ..][0..n_heads];
+            for (0..n_heads) |h| dst[h] = @intCast(rows[h]);
+        }
     }
 
     fn lookupRange(

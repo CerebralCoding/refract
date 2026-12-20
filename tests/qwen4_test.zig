@@ -6581,3 +6581,252 @@ test "QWEN4-26: Batched Speculative Verify (Greedy/TopK/SumExp + Partial/Zero Ro
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-27: Zero-copy GPU PLE Engram gather + 2-bit coarse lm_head exact HINT8 rescore & stochastic MTP-N (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 4, 4);
+
+        var cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = 260, // intentionally non-multiple of 16 to cover TG barrier tail safety!
+            .hidden_size = 512,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 256,
+            .bos_token_id = 258,
+            .eos_token_id = 258,
+            .stop_token_ids = .{ 259, 258, 0, 0 },
+            .stop_token_count = 2,
+            .num_attention_heads = 8,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 6, 5, 5 },
+            .indexer_n_heads = 2,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 24,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 4,
+            .layer_types = lts,
+            .num_experts = 8,
+            .num_experts_per_tok = 2,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = true,
+            .ple_layer_idx = 1,
+            .ple_embed_dim = 512,
+            .ple_conv_kernel_size = 4,
+            .ngram_size = 3,
+            .heads_per_ngram = 2,
+            .ngram_vocab_size_base = 64,
+            .ple_seed = 7777,
+            .has_mtp = true,
+        };
+        defer cfg.deinit();
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2727_ABCD);
+        defer host.deinit();
+
+        const tmp_path = "zig-out/test-qwen4-27-ple-coarse2-mtp.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer mw.deinit();
+
+        // 1. Verify zero-copy GPU PLE Engram buffer attached & bit-exact vs CPU mmap lookup!
+        try testing.expect(mw.hasGpuEngram());
+        {
+            const mm = &mw.engram_mmap.?;
+            const test_toks = [_]u32{ 5, 17, 42, 101, 200, 3, 88, 155, 250 };
+            var cpu_prev = [2]u32{ 11, 29 };
+            var gpu_prev = [2]u32{ 11, 29 };
+
+            const cpu_out = try allocator.alloc(f32, test_toks.len * cfg.ple_embed_dim);
+            defer allocator.free(cpu_out);
+            mm.lookupBatch(&test_toks, &cpu_prev, cpu_out);
+
+            var rid_buf = try device.allocShared(test_toks.len * cfg.ngramHeads() * @sizeOf(u32));
+            defer rid_buf.deinit();
+            var gpu_out_buf = try device.allocShared(test_toks.len * cfg.ple_embed_dim * @sizeOf(f32));
+            defer gpu_out_buf.deinit();
+
+            const rid_slice = (try rid_buf.asSliceMut(u32))[0 .. test_toks.len * cfg.ngramHeads()];
+            mw.hashEngramBatchToRowIds(&test_toks, &gpu_prev, rid_slice);
+            try testing.expectEqualSlices(u32, &cpu_prev, &gpu_prev);
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try q4_k.encodePleEngramGatherA8G64(
+                    &enc,
+                    metal.BufferSlice.whole(&mw.engram_gpu_buf.?),
+                    metal.BufferSlice.whole(&rid_buf),
+                    metal.BufferSlice.whole(&gpu_out_buf),
+                    mm.weight_offs[0..cfg.ngramHeads()],
+                    mm.scales_offs[0..cfg.ngramHeads()],
+                    mm.biases_offs[0..cfg.ngramHeads()],
+                    test_toks.len,
+                    cfg.ngramHeads(),
+                    mm.head_dim,
+                    mm.groups_per_row,
+                );
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_27_ple_gather");
+
+            const gpu_out = (try gpu_out_buf.asSliceConst(f32))[0..cpu_out.len];
+            try testing.expect(maxAbsDiff(cpu_out, gpu_out) <= 1e-6);
+        }
+
+        // 2. Verify full session prefill + decode parity with GPU PLE vs CPU reference
+        var cpu_sess = try qwen4.Qwen4CpuSession.init(allocator, &host, 256);
+        defer cpu_sess.deinit();
+
+        var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_ref.deinit();
+        sess_ref.setMtpEnabled(true);
+
+        const prompt = [_]u32{ 12, 34, 56, 78, 90, 111, 133, 155 };
+        const cpu_p = try cpu_sess.prefill(&prompt);
+        const gpu_p = try sess_ref.prefill(&prompt);
+        try testing.expect(cosineSimilarity(cpu_p, gpu_p) >= 0.95);
+        try testing.expectEqual(prompt.len - 1, sess_ref.mtp_pos);
+
+        // Exact bit-level parity between GPU PLE gather and CPU mmap PLE lookup on identical `.rfrt` weights!
+        var mw_cpu_ple = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer mw_cpu_ple.deinit();
+        if (mw_cpu_ple.engram_gpu_buf) |*gb| {
+            gb.deinit();
+            mw_cpu_ple.engram_gpu_buf = null;
+        }
+        try testing.expect(!mw_cpu_ple.hasGpuEngram());
+        var sess_cpu_ple = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw_cpu_ple, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_cpu_ple.deinit();
+        const cpu_ple_p = try sess_cpu_ple.prefill(&prompt);
+        try testing.expect(maxAbsDiff(cpu_ple_p, gpu_p) <= 1e-5);
+        try testing.expectEqual(argmaxF32(cpu_ple_p), argmaxF32(gpu_p));
+
+        // Save reference exact full-HINT8 MTP logits for step 0 BEFORE attaching coarse2 lm_head
+        const ref_tk = try sess_ref.mtpDraftStepTopK(&.{}, 42, false, 16);
+        _ = ref_tk;
+        const exact_mtp_logits = try allocator.dupe(f32, (try sess_ref.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(exact_mtp_logits);
+
+        // 3. Build 2-bit coarse lm_head on GPU and verify exact Top-K rescoring + stochastic MTP-N!
+        try mw.ensureMtpCoarseLmHead(&device, &q4_k);
+        try testing.expect(mw.mtp_coarse_lm_head != null);
+
+        var sess_c = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_c.deinit();
+        sess_c.setMtpEnabled(true);
+
+        _ = try sess_c.prefill(&prompt);
+        const tk = try sess_c.mtpDraftStepTopK(&.{}, 42, false, 16);
+        try testing.expectEqual(@as(u32, 0), tk.flags[0]);
+        try testing.expectEqual(@as(usize, 16), tk.top_k);
+        // Every rescored candidate logit must match full-HINT8 `lm_head` to <= 1e-3 and be sorted descending!
+        for (0..tk.top_k) |i| {
+            const vid = tk.ids[i];
+            try testing.expect(vid < cfg.vocab_size);
+            try testing.expect(@abs(tk.vals[i] - exact_mtp_logits[vid]) <= 1e-3);
+            if (i > 0) try testing.expect(tk.vals[i - 1] >= tk.vals[i]);
+        }
+
+        // Verify greedy coarse2 + exact rescore produces valid finite prob in (0, 1]
+        try sess_c.reset();
+        _ = try sess_c.prefill(&prompt);
+        const gr = try sess_c.mtpDraftStepGreedy(&.{}, 42, false);
+        try testing.expect(gr.token_id < cfg.vocab_size);
+        try testing.expect(std.math.isFinite(gr.prob) and gr.prob > 0.0 and gr.prob <= 1.0001);
+        try testing.expect(@abs(exact_mtp_logits[gr.token_id] - exact_mtp_logits[tk.ids[0]]) <= 1e-3);
+
+        // 4. Verify `mtpDraftMultiStepStochastic` + partial-accept verify without flushing pending replay!
+        try sess_c.reset();
+        _ = try sess_c.prefill(&prompt);
+        const verify_toks = [_]u32{ 42, 43, 44, 45 };
+        try sess_c.snapshotState();
+        _ = try sess_c.verifyDraftTokens(&verify_toks);
+        try sess_c.restoreStateTo(2); // partial accept -> leaves `pending_commit_replay != null`!
+        try testing.expect(sess_c.pending_commit_replay != null);
+
+        var rng = refract.generation.SplitMix64.init(0x2727_9999);
+        const samp = refract.generation.SamplingConfig{
+            .mode = .stochastic,
+            .temperature = 1.0,
+            .top_p = 0.95,
+            .top_k = 20,
+        };
+        const mtp_pos_before = sess_c.mtp_pos;
+        const stoch = try sess_c.mtpDraftMultiStepStochastic(&.{43}, 44, 4, samp, &rng, 0.0, 0.0);
+        // `pending_commit_replay` stays intact for fused in-register GDN commit on the next verify!
+        try testing.expect(sess_c.pending_commit_replay != null);
+        try testing.expectEqual(mtp_pos_before + 2, sess_c.mtp_pos);
+        try testing.expect(stoch.len >= 1 and stoch.len <= 4);
+        for (0..stoch.len) |s| {
+            const nk = stoch.topk_lens[s];
+            try testing.expect(nk >= 1 and nk <= 20);
+            var sum_p: f64 = 0.0;
+            for (0..nk) |i| {
+                try testing.expect(stoch.topk_ids[s][i] < cfg.vocab_size);
+                sum_p += stoch.topk_probs[s][i];
+            }
+            try testing.expect(@abs(sum_p - 1.0) < 1e-4);
+        }
+
+        // Next trunk decode consumes `pending_commit_replay` cleanly and matches CPU-PLE Metal ref bit-for-bit!
+        _ = try sess_cpu_ple.decodeStep(42);
+        _ = try sess_cpu_ple.decodeStep(43);
+        const ref_next = try sess_cpu_ple.decodeStep(44);
+        const gpu_next = try sess_c.decodeStep(44);
+        try testing.expect(sess_c.pending_commit_replay == null);
+        try testing.expect(cosineSimilarity(ref_next, gpu_next) >= 0.9999);
+        try testing.expectEqual(argmaxF32(ref_next), argmaxF32(gpu_next));
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

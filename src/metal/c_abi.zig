@@ -91,6 +91,11 @@ pub extern "c" fn refract_metal_buffer_create(
     length: u64,
     storage_mode: StorageMode,
 ) BufferHandle;
+pub extern "c" fn refract_metal_buffer_create_no_copy(
+    device: DeviceHandle,
+    pointer: *anyopaque,
+    length: u64,
+) BufferHandle;
 pub extern "c" fn refract_metal_buffer_release(buffer: BufferHandle) void;
 pub extern "c" fn refract_metal_buffer_release_on_device(device: DeviceHandle, buffer: BufferHandle) void;
 pub extern "c" fn refract_metal_buffer_contents(buffer: BufferHandle) ?*anyopaque;
