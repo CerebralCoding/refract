@@ -27,7 +27,8 @@ pub const GUEST_MAX_SHARED_PREFIX: usize = 128;
 
 pub const MAX_PREFIX_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_PREFIX_CHECKPOINTS;
 pub const MAX_BATCH_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_BATCH_SLOTS;
-pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 1024;
+pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 512;
+pub const BATCH_INTERLEAVE_DECODE_STEPS: usize = 4;
 
 pub const BatchStepFinished = struct {
     slot_idx: usize,
@@ -4895,11 +4896,10 @@ pub const Q38pContinuousBatch = struct {
         const was_exact = (sl.exact_hit_slot != null);
         sl.exact_hit_slot = null;
 
-        if (!was_exact and sl.req.prompt.len >= 512) {
-            self.saveBatchSlotPrefixCheckpoint(si, row_lg) catch {};
-        }
-
         if (sl.req.max_new_tokens == 0) {
+            if (!was_exact and sl.req.prompt.len >= 512) {
+                self.saveBatchSlotPrefixCheckpoint(si, row_lg) catch {};
+            }
             finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
             fin_count.* += 1;
             return;
@@ -4912,6 +4912,9 @@ pub const Q38pContinuousBatch = struct {
 
         const first = try self.sampleSlotFromLogits(sl, row_lg);
         try self.recordEmittedToken(sl, first.tok, first.lp);
+        if (!was_exact and sl.req.prompt.len >= 512) {
+            self.saveBatchSlotPrefixCheckpoint(si, row_lg) catch {};
+        }
         if (isStopToken(sl.req, first.tok)) {
             finished_out[fin_count.*] = self.finishSlot(si, .eos);
             fin_count.* += 1;

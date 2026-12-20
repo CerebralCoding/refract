@@ -4642,6 +4642,8 @@ pub const RefractServer = struct {
             self.updateHealthEngine(batch.active_count, pending.items.len, total_served.*, engine);
 
             const has_pref = (batch.nextPrefillingSlot() != null);
+            const had_decoders_before_pref = batch.hasDecodingSlots();
+            var did_interleaved_prefill = false;
             if (initial_burst_prefill and has_pref) {
                 var finished_pref: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk_tokens, &finished_pref)) |n_fin| {
@@ -4666,8 +4668,13 @@ pub const RefractServer = struct {
                 initial_burst_prefill = false;
             } else if (has_pref) {
                 initial_burst_prefill = false;
+                const pref_budget = if (had_decoders_before_pref)
+                    q38p_backend.BATCH_INTERLEAVE_PREFILL_CHUNK
+                else
+                    engine.config.prefill_chunk_tokens;
+                did_interleaved_prefill = had_decoders_before_pref;
                 var finished_pref: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
-                if (batch.stepPrefillBatch(q38p_backend.BATCH_INTERLEAVE_PREFILL_CHUNK, &finished_pref)) |n_fin| {
+                if (batch.stepPrefillBatch(pref_budget, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
                         const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
                         total_served.* += 1;
@@ -4688,26 +4695,39 @@ pub const RefractServer = struct {
             }
 
             if (batch.hasDecodingSlots()) {
-                if (self.config.test_tick_delay_ms > 0) {
-                    self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
-                }
-                var finished_buf: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
-                if (batch.stepDecode(&finished_buf)) |n_fin| {
-                    for (finished_buf[0..n_fin]) |fin| {
-                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
-                        total_served.* += 1;
-                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                // Prevent long concurrent prefills (e.g. 5K+ tool output) from starving active
+                // streaming decoders (e.g. `title-fork` on a 15s deadline) by granting a small
+                // multi-step decode burst after each interleaved prefill chunk.
+                const decode_burst: usize = if (did_interleaved_prefill and batch.nextPrefillingSlot() != null)
+                    q38p_backend.BATCH_INTERLEAVE_DECODE_STEPS
+                else
+                    1;
+                var decode_err = false;
+                var dstep: usize = 0;
+                while (dstep < decode_burst and batch.hasDecodingSlots() and !self.stopping.load(.acquire)) : (dstep += 1) {
+                    if (self.config.test_tick_delay_ms > 0) {
+                        self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
                     }
-                } else |err| {
-                    var active_ctxs: [q38p_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
-                    const n_act = batch.failAllActive(&active_ctxs);
-                    for (active_ctxs[0..n_act]) |ctx| {
-                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
-                        total_served.* += 1;
-                        failJobWithEngineError(job, err);
+                    var finished_buf: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+                    if (batch.stepDecode(&finished_buf)) |n_fin| {
+                        for (finished_buf[0..n_fin]) |fin| {
+                            const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                            total_served.* += 1;
+                            job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                        }
+                    } else |err| {
+                        var active_ctxs: [q38p_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                        const n_act = batch.failAllActive(&active_ctxs);
+                        for (active_ctxs[0..n_act]) |ctx| {
+                            const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                            total_served.* += 1;
+                            failJobWithEngineError(job, err);
+                        }
+                        decode_err = true;
+                        break;
                     }
-                    break;
                 }
+                if (decode_err) break;
             }
         }
 
