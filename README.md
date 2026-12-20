@@ -14,7 +14,7 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 - **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation (`refract-train`, `refract-convert`).
 
 > [!WARNING]
-> **Experimental / Pre-Release Software (`0.5.1-experimental`)**
+> **Experimental / Pre-Release Software (`0.5.2-experimental`)**
 >
 > Refract is an **experimental research inference engine** under active development and is **not production-ready**. CLI flags, HTTP/SSE serving endpoints, internal Zig/Metal APIs, and the `RFRT v1` binary checkpoint format may change without notice prior to `1.0`.
 >
@@ -44,21 +44,20 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 
 ## Verified Apple M5 Max Benchmarks
 
-### 1. `Qwen4-35B-A3B` Pure 8-Bit Showdown (`llmprobe`, Apple M5 Max 128 GiB)
+### 1. `Qwen4-35B-A3B` Pure 8-Bit Showdown (`llmprobe v0.6.21`, Apple M5 Max 128 GiB)
 
-Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `prefill_chunk = 8,192`, `1M` max context, `kv_quant = 8`) comparing **Refract ([CerebralCoding/Qwen4-35B-A3B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen4-35B-A3B-Refract-HINT8): official BF16-derived `HINT8-PC` + embedded `DFlash-2-Agent` + SuffixDecoding cascade, `34.01 GiB` GPU weights, `956.2 ms` cold load, `20 GiB` CPU-mmap Engram)** against **`mlx-serve 26.12.3` ([ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit](https://huggingface.co/ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit): 8-bit Affine-G64 + MTP-6 + PLD)**:
+Head-to-head `llmprobe` benchmark (192-token forced decode, `prefill_chunk = 8,192`, `kv_quant = i8`, `--max-concurrency 8`) comparing **Refract `0.5.2-experimental` ([CerebralCoding/Qwen4-35B-A3B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen4-35B-A3B-Refract-HINT8): official BF16-derived `HINT8-PC` + embedded `DFlash-2-Agent` + SuffixDecoding cascade, batched continuous speculative decode, 8-slot self-contained prefix cache, `33.93 GiB` GPU weights, `961.7 ms` cold load, `20 GiB` CPU-mmap Engram)** against **`mlx-serve 26.12.3` ([ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit](https://huggingface.co/ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit): 8-bit Affine-G64 + MTP-6 + PLD)**:
 
-| Metric | Refract (`HINT8-PC` + `DFlash-2` cascade) | `mlx-serve 26.12.3` (`8-bit` + MTP/PLD) | Delta |
-|---|---:|---:|---:|
-| Short-prompt decode (median) | **`175.7 tok/s`** (`187.1` max, `188.8` steady) | `173.2 tok/s` | **`+1.4%`** med / **`+8.0%`** max |
-| Short-prompt TTFT (median) | **`62 ms`** | `85 ms` | **`1.37×` faster** |
-| Prefill (`10.4K` prompt, median) | **`6,552.2 tok/s`** | `5,895.3 tok/s` | **`+11.1%`** |
-| Unseen prefill (`6.9K` prompt, median) | **`6,751.2 tok/s`** | `6,052.2 tok/s` | **`+11.5%`** |
-| Speculative decode (predictable / novel) | **`443.0`** / **`138.1 tok/s`** (`3.21×`) | `370.9` / `135.3 tok/s` (`2.74×`) | **`+19.4%`** / **`+2.1%`** |
-| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`2 ms`** (`817×`) / **`79 ms`** (`20.9×`) | `56 ms` (`32.1×`) / `131 ms` (`13.9×`) | **`28×`** / **`1.66×`** |
-| Concurrent batching (`4` / `8` streams agg.) | **`250.5`** / **`340.0 tok/s`** | `202.9` / `264.2 tok/s` | **`+23.5%`** / **`+28.7%`** |
-| Context scaling `16K` (decode / prefill / spec) | `140.2` / **`6,534`** / **`286.1 tok/s`** | **`140.7`** / `5,927` / `163.8 tok/s` | `-0.4%` / **`+10.2%`** / **`+74.7%`** |
-| Load stability (`loadDrift`) | **`+7.5%`** (`175.7 → 188.8`, `steady`) | `+1.8%` (`steady`) | — |
+| Metric | Refract `0.5.2` (Greedy `t=0`) | Refract `0.5.2` (Creative `t=1.0, top_p=0.95`) | `mlx-serve 26.12.3` (Greedy) | Greedy Delta |
+|---|---:|---:|---:|---:|
+| Short-prompt decode (median) | **`177.0 tok/s`** (`184.6` max) | **`177.5 tok/s`** (`179.7` max) | `173.2 tok/s` | **`+2.2%`** |
+| Short-prompt TTFT (median) | **`68 ms`** | **`68 ms`** | `85 ms` | **`1.25×` faster** |
+| Prefill (`10.4K` prompt, median) | **`6,626.0 tok/s`** | **`6,649.0 tok/s`** | `5,895.3 tok/s` | **`+12.4%`** |
+| Unseen prefill (`6.9K` prompt, median) | **`6,742.4 tok/s`** | **`6,867.1 tok/s`** (`6,882.3` max) | `6,052.2 tok/s` | **`+11.4%`** |
+| Speculative decode (predictable / novel) | **`412.4`** / `131.3 tok/s` (`3.14×`) | **`393.8`** / `127.5 tok/s` (`3.09×`) | `370.9` / **`135.3 tok/s`** (`2.74×`) | **`+11.2%`** / `-3.0%` |
+| Prefix cache warm TTFT (`10.6K` exact / next-turn) | **`3 ms`** (`540.3×`) / **`88 ms`** (`18.7×`) | **`3 ms`** (`537.7×`) / **`85 ms`** (`19.2×`) | `56 ms` (`32.1×`) / `131 ms` (`13.9×`) | **`18.7×`** / **`1.49×`** |
+| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`327.6`** / **`474.1`** / **`475.6`** / **`504.3 tok/s`** (`480.8–837.6` dec sum) | **`275.1`** / **`383.2`** / **`354.0`** / **`497.7 tok/s`** (`374.6–753.0` dec sum) | `136.4` / `202.9` / `249.5` / `264.2 tok/s` | **`1.91×–2.40×`** |
+| Context scaling `16K` (decode / prefill) | **`156.0`** / **`6,634 tok/s`** | `115.3` / **`6,612 tok/s`** | `140.7` / `5,927 tok/s` | **`+10.9%`** / **`+11.9%`** |
 
 ### 2. `Qwen3.8-27B` Pure 8-Bit Showdown (`llmprobe`, Apple M5 Max 128 GiB)
 
