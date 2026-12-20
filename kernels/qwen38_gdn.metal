@@ -682,7 +682,7 @@ kernel void qwen38_gdn_verify_pingpong_hd128_f32(
         const float4 nw4 = reinterpret_cast<device const float4*>(norm_w)[simd_lane];
         const ulong out_off = (ulong)simd_id * (ulong)val_dim + (ulong)(h_v * 128u);
         const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-        const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+        const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp2(-zv * M_LOG2E_F))) : (zv / (1.0f + exp2(-zv * M_LOG2E_F)));
         reinterpret_cast<device float4*>(out + out_off)[simd_lane] = (ov * inv_rms * nw4) * gate_z;
     }
 }
@@ -1218,7 +1218,7 @@ static inline void qwen38_gdn_prefill_wy_hd128_impl(
             const uint t = c0 + r;
             const ulong out_off = (ulong)t * (ulong)val_dim + (ulong)(h_v * 128u);
             const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-            const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+            const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp2(-zv * M_LOG2E_F))) : (zv / (1.0f + exp2(-zv * M_LOG2E_F)));
             const float4 res = (ov * inv_rms * nw4) * gate_z;
             store_gdn_vec4(out + out_off, simd_lane, res);
         }
@@ -3528,8 +3528,8 @@ kernel void qwen38_silu_mul_fwht_i8_b256(
     const float4 u0 = float4(*(device const packed_float4*)(up + off));
     const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
 
-    const float4 s0 = (g0 / (1.0f + exp(-g0))) * u0;
-    const float4 s1 = (g1 / (1.0f + exp(-g1))) * u1;
+    const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+    const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
 
     float v[8] = {
         s0.x * qwen38_hadamard_sign_f32(col_base + 0u, p.seed),
@@ -4595,8 +4595,8 @@ static inline void qwen38_block_sparse_sdpa_prefill_impl(
                     const float s = (simd_lane < my_tile_len) ? s_row[r] : -FLT_MAX;
                     const float tile_max = simd_max(s);
                     const float new_max = (l_i[r] > 0.0f) ? max(m_i[r], tile_max) : tile_max;
-                    const float rs = (l_i[r] > 0.0f) ? exp(m_i[r] - new_max) : 0.0f;
-                    const float w = (simd_lane < my_tile_len) ? exp(s - new_max) : 0.0f;
+                    const float rs = (l_i[r] > 0.0f) ? exp2((m_i[r] - new_max) * M_LOG2E_F) : 0.0f;
+                    const float w = (simd_lane < my_tile_len) ? exp2((s - new_max) * M_LOG2E_F) : 0.0f;
                     const float tile_sum = simd_sum(w);
                     if (simd_lane < 16u) s_tile[simd_id][r][simd_lane] = w;
                     if (l_i[r] > 0.0f && rs != 1.0f) need_rescale = true;
@@ -4879,7 +4879,7 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
                 if (simd_lane == 0u) {
                     sh.inv_q[r] = iq;
                     sh.inv_k[r] = ik;
-                    sh.beta_c[r] = 1.0f / (1.0f + exp(-b_in[t * p.num_v_heads + h_v]));
+                    sh.beta_c[r] = 1.0f / (1.0f + exp2(-b_in[t * p.num_v_heads + h_v] * M_LOG2E_F));
                     sh.g_raw[r] = -exp_a_log * stable_softplus_f32(a_in[t * p.num_v_heads + h_v] + dt_b);
                 }
             } else {
@@ -4900,11 +4900,11 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
             for (uint r = 0u; r < C; ++r) {
                 acc_g += sh.g_raw[r];
                 sh.G_c[r] = acc_g;
-                sh.exp_G[r] = exp(acc_g);
+                sh.exp_G[r] = exp2(acc_g * M_LOG2E_F);
             }
             const float G_last = acc_g;
             for (uint r = 0u; r < C; ++r) {
-                sh.exp_Glast_m_G[r] = exp(G_last - sh.G_c[r]);
+                sh.exp_Glast_m_G[r] = exp2((G_last - sh.G_c[r]) * M_LOG2E_F);
             }
             for (uint r = C; r < GDN_WY64_CHUNK; ++r) {
                 sh.G_c[r] = G_last;
@@ -4923,7 +4923,7 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
                     const uint r = (uint)idx[1];
                     const uint u = (uint)idx[0];
                     if (r < C && u < r) {
-                        cT_kk[i] = -sh.beta_c[r] * exp(sh.G_c[r] - sh.G_c[u]) * cT_kk[i];
+                        cT_kk[i] = -sh.beta_c[r] * exp2((sh.G_c[r] - sh.G_c[u]) * M_LOG2E_F) * cT_kk[i];
                     } else {
                         cT_kk[i] = (r == u) ? 1.0f : 0.0f;
                     }
@@ -5187,7 +5187,7 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
                         const uint r = (uint)idx[1];
                         const uint u = (uint)idx[0];
                         sh.bankB[r][u] = (r < C && u <= r)
-                            ? half(cT_qk[i] * exp(sh.G_c[r] - sh.G_c[u]))
+                            ? half(cT_qk[i] * exp2((sh.G_c[r] - sh.G_c[u]) * M_LOG2E_F))
                             : half(0.0h);
                     }
                 }
@@ -5220,7 +5220,7 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
                     const float inv_rms = rsqrt(tot_o_sq * (1.0f / 128.0f) + p.norm_eps);
                     const ulong out_off = (ulong)(c0 + r) * (ulong)val_dim + (ulong)(h_v * 128u);
                     const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-                    const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+                    const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp2(-zv * M_LOG2E_F))) : (zv / (1.0f + exp2(-zv * M_LOG2E_F)));
                     const float4 res = (ov * inv_rms * nw4) * gate_z;
                     store_gdn_vec4(out + out_off, simd_lane, res);
                 }
@@ -5709,7 +5709,7 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
                 const float inv_rms = rsqrt(tot_o_sq * (1.0f / 128.0f) + p.norm_eps);
                 const ulong out_off = (ulong)(c0 + r) * (ulong)val_dim + (ulong)(h_v * 128u);
                 const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-                const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+                const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp2(-zv * M_LOG2E_F))) : (zv / (1.0f + exp2(-zv * M_LOG2E_F)));
                 const float4 res = (ov * inv_rms * nw4) * gate_z;
                 store_gdn_vec4(out + out_off, simd_lane, res);
             }
@@ -5929,7 +5929,7 @@ kernel void qwen38_gdn_wy64_par_stage1_nax(
             }
             if (simd_lane == 0u) {
                 sh.inv_k[r] = ik;
-                sh.beta_c[r] = 1.0f / (1.0f + exp(-b_in[(ulong)t * (ulong)p.num_v_heads + h_v]));
+                sh.beta_c[r] = 1.0f / (1.0f + exp2(-b_in[(ulong)t * (ulong)p.num_v_heads + h_v] * M_LOG2E_F));
                 sh.g_raw[r] = -exp_a_log * stable_softplus_f32(a_in[(ulong)t * (ulong)p.num_v_heads + h_v] + dt_b);
             }
         } else {
@@ -5976,15 +5976,15 @@ kernel void qwen38_gdn_wy64_par_stage1_nax(
         const float G_last = (C > 32u) ? (sh.g_raw[C - 1u] + g_half) : sh.G_c[C - 1u];
         if (lid < 64u) {
             const float gc = (lid < C) ? ((lid >= 32u) ? (sh.g_raw[lid] + g_half) : sh.G_c[lid]) : G_last;
-            const float eg = (lid < C) ? exp(gc) : 0.0f;
-            const float eglm = (lid < C) ? exp(G_last - gc) : 0.0f;
+            const float eg = (lid < C) ? exp2(gc * M_LOG2E_F) : 0.0f;
+            const float eglm = (lid < C) ? exp2((G_last - gc) * M_LOG2E_F) : 0.0f;
             sh.G_c[lid] = gc;
             sh.exp_G[lid] = eg;
             meta_out->G_c[lid] = gc;
             meta_out->exp_G[lid] = eg;
             meta_out->exp_Glast_m_G[lid] = eglm;
             if (lid == 0u) {
-                meta_out->decay_chunk = exp(G_last);
+                meta_out->decay_chunk = exp2(G_last * M_LOG2E_F);
                 meta_out->chunk_len = C;
             }
         }
@@ -5997,7 +5997,7 @@ kernel void qwen38_gdn_wy64_par_stage1_nax(
                 const uint r = (uint)idx[1];
                 const uint u = (uint)idx[0];
                 if (r < C && u < r) {
-                    cT_kk[i] = -sh.beta_c[r] * exp(sh.G_c[r] - sh.G_c[u]) * cT_kk[i];
+                    cT_kk[i] = -sh.beta_c[r] * exp2((sh.G_c[r] - sh.G_c[u]) * M_LOG2E_F) * cT_kk[i];
                 } else {
                     cT_kk[i] = (r == u) ? 1.0f : 0.0f;
                 }
@@ -6424,7 +6424,7 @@ static inline void qwen38_gdn_wy64_par_stage3_impl(
                 auto idx = cT_qk.get_multidimensional_index(i);
                 const uint r = (uint)idx[1];
                 const uint u = (uint)idx[0];
-                sh.u.qk_h[r][u] = (r < C && u <= r) ? half(cT_qk[i] * exp(sh.G_c[r] - sh.G_c[u])) : half(0.0h);
+                sh.u.qk_h[r][u] = (r < C && u <= r) ? half(cT_qk[i] * exp2((sh.G_c[r] - sh.G_c[u]) * M_LOG2E_F)) : half(0.0h);
             }
         }
     }
@@ -6467,7 +6467,7 @@ static inline void qwen38_gdn_wy64_par_stage3_impl(
                 const float inv_rms = rsqrt(tot_o_sq * (1.0f / 128.0f) + p.norm_eps);
                 const ulong out_off = (ulong)(c0 + r) * (ulong)val_dim + (ulong)(h_v * 128u);
                 const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-                const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+                const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp2(-zv * M_LOG2E_F))) : (zv / (1.0f + exp2(-zv * M_LOG2E_F)));
                 const float4 res = (ov * inv_rms * nw4) * gate_z;
                 store_gdn_vec4(out + out_off, simd_lane, res);
             }
@@ -7038,8 +7038,8 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
                     const float s = (simd_lane < my_tile_len) ? s_row[k] : -FLT_MAX;
                     const float tile_max = simd_max(s);
                     const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
-                    const float rs = (l_i[k] > 0.0f) ? exp(m_i[k] - new_max) : 0.0f;
-                    const float w = (simd_lane < my_tile_len) ? exp(s - new_max) : 0.0f;
+                    const float rs = (l_i[k] > 0.0f) ? exp2((m_i[k] - new_max) * M_LOG2E_F) : 0.0f;
+                    const float w = (simd_lane < my_tile_len) ? exp2((s - new_max) * M_LOG2E_F) : 0.0f;
                     const float tile_sum = simd_sum(w);
                     sh.sp.p_nax[r][simd_lane] = half(w);
                     if (simd_lane == 0u) sh.rs_tg[r] = (l_i[k] > 0.0f) ? rs : 1.0f;
@@ -7306,8 +7306,8 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
                     const float s = (simd_lane < my_tile_len) ? s_row[r] : -FLT_MAX;
                     const float tile_max = simd_max(s);
                     const float new_max = (l_i[r] > 0.0f) ? max(m_i[r], tile_max) : tile_max;
-                    const float rs = (l_i[r] > 0.0f) ? exp(m_i[r] - new_max) : 0.0f;
-                    const float w = (simd_lane < my_tile_len) ? exp(s - new_max) : 0.0f;
+                    const float rs = (l_i[r] > 0.0f) ? exp2((m_i[r] - new_max) * M_LOG2E_F) : 0.0f;
+                    const float w = (simd_lane < my_tile_len) ? exp2((s - new_max) * M_LOG2E_F) : 0.0f;
                     const float tile_sum = simd_sum(w);
                     sh.sp.p_h[simd_id][r][simd_lane] = half(w);
                     if (l_i[r] > 0.0f && rs != 1.0f) need_rescale = true;
@@ -7737,8 +7737,8 @@ static inline void qwen38_dense_sdpa_prefill_gqa_nax_impl(
                 const float s = (simd_lane < my_tile_len) ? s_row[k] : -FLT_MAX;
                 const float tile_max = simd_max(s);
                 const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
-                const float rs = (l_i[k] > 0.0f) ? exp(m_i[k] - new_max) : 0.0f;
-                const float w = (simd_lane < my_tile_len) ? exp(s - new_max) : 0.0f;
+                const float rs = (l_i[k] > 0.0f) ? exp2((m_i[k] - new_max) * M_LOG2E_F) : 0.0f;
+                const float w = (simd_lane < my_tile_len) ? exp2((s - new_max) * M_LOG2E_F) : 0.0f;
                 const float tile_sum = simd_sum(w);
                 sh.sp.p_nax[r][simd_lane] = half(w);
                 if (simd_lane == 0u) sh.rs_tg[r] = (l_i[k] > 0.0f) ? rs : 1.0f;
@@ -8013,8 +8013,8 @@ static inline void qwen38_dense_sdpa_gqa32_nax_impl(
                 const float s = (simd_lane < my_tile_len) ? s_row[k] : -FLT_MAX;
                 const float tile_max = simd_max(s);
                 const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
-                const float rs = (l_i[k] > 0.0f) ? exp(m_i[k] - new_max) : 0.0f;
-                const float w = (simd_lane < my_tile_len) ? exp(s - new_max) : 0.0f;
+                const float rs = (l_i[k] > 0.0f) ? exp2((m_i[k] - new_max) * M_LOG2E_F) : 0.0f;
+                const float w = (simd_lane < my_tile_len) ? exp2((s - new_max) * M_LOG2E_F) : 0.0f;
                 const float tile_sum = simd_sum(w);
                 if (simd_lane < 16u) sh.sp.p_nax[r][simd_lane] = half(w);
                 if (simd_lane == 0u) sh.rs_tg[r] = (l_i[k] > 0.0f) ? rs : 1.0f;
@@ -8835,7 +8835,7 @@ kernel void qwen38_block_sparse_splitk_merge(
         const float ls = partial_ml[ml_base + (ulong)s * 2ul + 1ul];
         if (ls > 0.0f) {
             const float ms = partial_ml[ml_base + (ulong)s * 2ul + 0ul];
-            const float f = exp(ms - g_max);
+            const float f = exp2((ms - g_max) * M_LOG2E_F);
             g_sum += ls * f;
             const ulong part_idx = ((ulong)slot_idx * (ulong)num_splits + (ulong)s) * (ulong)p.head_dim + (ulong)d;
             acc = fma(partial_out[part_idx], f, acc);
@@ -9166,5 +9166,665 @@ kernel void qwen38_topk_splitv_stage2_f32(
         const uint w = win_id_sh;
         if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
         if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
+    }
+}
+
+// ============================================================================
+// Split-V GPU Top-K + Full-Vocab `sum_exp(inv_temp * (z - max_z))`
+// Eliminates full-vocab CPU logit scans for `top_p < 1.0` / `min_p > 0.0`!
+// ============================================================================
+
+struct Q38TopKSplitVStatsParams {
+    uint m;
+    uint vocab_size;
+    uint top_k;      // 1..64
+    uint num_splits; // 8
+    float inv_temp;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+kernel void qwen38_topk_splitv_stats_stage1_f32(
+    device const float* logits           [[buffer(0)]],
+    device uint* part_ids                [[buffer(1)]],
+    device float* part_vals              [[buffer(2)]],
+    device uint* part_flags              [[buffer(3)]],
+    device float* part_max               [[buffer(4)]],
+    device float* part_sum_exp           [[buffer(5)]],
+    constant Q38TopKSplitVStatsParams& p [[buffer(6)]],
+    uint2 tg_id                          [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint simd_lane                       [[thread_index_in_simdgroup]],
+    uint simd_id                         [[simdgroup_index_in_threadgroup]])
+{
+    const uint split = tg_id.x;
+    const uint row = tg_id.y;
+    const uint K = p.top_k;
+    if (row >= p.m || split >= p.num_splits || K == 0u || K > 64u) return;
+
+    const uint chunk = (p.vocab_size + p.num_splits - 1u) / p.num_splits;
+    const uint v_beg = split * chunk;
+    const uint v_end = min(v_beg + chunk, p.vocab_size);
+    const ulong out_base = ((ulong)row * (ulong)p.num_splits + (ulong)split) * (ulong)K;
+
+    if (v_beg >= v_end) {
+        if (tid == 0u) {
+            part_flags[row * p.num_splits + split] = 0u;
+            part_max[row * p.num_splits + split] = -INFINITY;
+            part_sum_exp[row * p.num_splits + split] = 0.0f;
+        }
+        for (uint r = tid; r < K; r += 256u) {
+            part_ids[out_base + r] = 0xffffffffu;
+            part_vals[out_base + r] = -INFINITY;
+        }
+        return;
+    }
+
+    device const float* src = logits + (ulong)row * (ulong)p.vocab_size;
+
+    float t_max_v = -INFINITY;
+    uint t_max_id = 0xffffffffu;
+    uint local_nf = 0u;
+    for (uint v = v_beg + tid; v < v_end; v += 256u) {
+        const float lv = src[v];
+        if (!isfinite(lv)) {
+            local_nf = 1u;
+        } else if (lv > t_max_v || (lv == t_max_v && v < t_max_id)) {
+            t_max_v = lv;
+            t_max_id = v;
+        }
+    }
+
+    threadgroup uint tg_nf[8];
+    threadgroup float red_v[8];
+    threadgroup uint red_id[8];
+    threadgroup float red_se[8];
+    threadgroup float win_v_sh;
+    threadgroup uint win_id_sh;
+    threadgroup atomic_uint cand_cnt;
+    threadgroup float cand_v[512];
+    threadgroup uint cand_id[512];
+
+    const uint sg_nf = simd_max(local_nf);
+    if (simd_lane == 0u) tg_nf[simd_id] = sg_nf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint any_nf = tg_nf[0] | tg_nf[1] | tg_nf[2] | tg_nf[3] | tg_nf[4] | tg_nf[5] | tg_nf[6] | tg_nf[7];
+    if (any_nf != 0u) {
+        if (tid == 0u) {
+            part_flags[row * p.num_splits + split] = 1u;
+            part_max[row * p.num_splits + split] = -INFINITY;
+            part_sum_exp[row * p.num_splits + split] = 0.0f;
+        }
+        return;
+    }
+
+    float my_v = t_max_v;
+    uint my_id = t_max_id;
+    float cutoff_v = -INFINITY;
+    uint cutoff_id = 0xffffffffu;
+    float split_max = -INFINITY;
+    const uint k_bound = min(K, min(256u, v_end - v_beg));
+
+    for (uint r = 0u; r < k_bound; ++r) {
+        const float sm = simd_max(my_v);
+        const uint si = simd_min((my_v == sm) ? my_id : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_v_sh = gm;
+                win_id_sh = gi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cutoff_v = win_v_sh;
+        cutoff_id = win_id_sh;
+        if (r == 0u) split_max = cutoff_v;
+        if (my_id == cutoff_id) {
+            my_v = -INFINITY;
+            my_id = 0xffffffffu;
+        }
+    }
+
+    if (tid == 0u) atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_temp_log2e = p.inv_temp * M_LOG2E_F;
+    float local_se = 0.0f;
+    for (uint v = v_beg + tid; v < v_end; v += 256u) {
+        const float lv = src[v];
+        local_se += exp2((lv - split_max) * inv_temp_log2e);
+        if (lv > cutoff_v || (lv == cutoff_v && v <= cutoff_id)) {
+            const uint idx = atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
+            if (idx < 512u) {
+                cand_v[idx] = lv;
+                cand_id[idx] = v;
+            }
+        }
+    }
+    const float sg_se = simd_sum(local_se);
+    if (simd_lane == 0u) red_se[simd_id] = sg_se;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        part_max[row * p.num_splits + split] = split_max;
+        part_sum_exp[row * p.num_splits + split] =
+            (red_se[0] + red_se[1]) + (red_se[2] + red_se[3]) + (red_se[4] + red_se[5]) + (red_se[6] + red_se[7]);
+    }
+
+    const uint total_cands = atomic_load_explicit(&cand_cnt, memory_order_relaxed);
+    if (total_cands > 512u) {
+        if (tid == 0u) part_flags[row * p.num_splits + split] = 2u;
+        return;
+    }
+    if (tid == 0u) part_flags[row * p.num_splits + split] = 0u;
+
+    float cv0 = (tid < total_cands) ? cand_v[tid] : -INFINITY;
+    uint ci0 = (tid < total_cands) ? cand_id[tid] : 0xffffffffu;
+    float cv1 = (tid + 256u < total_cands) ? cand_v[tid + 256u] : -INFINITY;
+    uint ci1 = (tid + 256u < total_cands) ? cand_id[tid + 256u] : 0xffffffffu;
+
+    for (uint r = 0u; r < K; ++r) {
+        const bool pick1 = (cv1 > cv0) || (cv1 == cv0 && ci1 < ci0);
+        const float bv = pick1 ? cv1 : cv0;
+        const uint bi = pick1 ? ci1 : ci0;
+
+        const float sm = simd_max(bv);
+        const uint si = simd_min((bv == sm) ? bi : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_v_sh = gm;
+                win_id_sh = gi;
+                part_ids[out_base + r] = gi;
+                part_vals[out_base + r] = gm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint w = win_id_sh;
+        if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
+        if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
+    }
+}
+
+kernel void qwen38_topk_splitv_stats_stage2_f32(
+    device const uint* part_ids          [[buffer(0)]],
+    device const float* part_vals        [[buffer(1)]],
+    device const uint* part_flags        [[buffer(2)]],
+    device const float* part_max         [[buffer(3)]],
+    device const float* part_sum_exp     [[buffer(4)]],
+    device uint* out_ids                 [[buffer(5)]],
+    device float* out_vals               [[buffer(6)]],
+    device uint* out_flags               [[buffer(7)]],
+    device float* out_sum_exp            [[buffer(8)]],
+    constant Q38TopKSplitVStatsParams& p [[buffer(9)]],
+    uint2 tg_id                          [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint simd_lane                       [[thread_index_in_simdgroup]],
+    uint simd_id                         [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tg_id.y;
+    const uint K = p.top_k;
+    if (row >= p.m || K == 0u || K > 64u) return;
+
+    uint flags = 0u;
+    for (uint s = 0u; s < p.num_splits; ++s) {
+        flags |= part_flags[row * p.num_splits + s];
+    }
+    if (tid == 0u) {
+        out_flags[row] = flags;
+        if (flags != 0u) out_sum_exp[row] = 0.0f;
+    }
+    if (flags != 0u) return;
+
+    const uint total = p.num_splits * K;
+    const ulong in_base = (ulong)row * (ulong)total;
+    const ulong out_base = (ulong)row * (ulong)K;
+
+    float cv0 = (tid < total) ? part_vals[in_base + tid] : -INFINITY;
+    uint ci0 = (tid < total) ? part_ids[in_base + tid] : 0xffffffffu;
+    float cv1 = (tid + 256u < total) ? part_vals[in_base + tid + 256u] : -INFINITY;
+    uint ci1 = (tid + 256u < total) ? part_ids[in_base + tid + 256u] : 0xffffffffu;
+
+    threadgroup float red_v[8];
+    threadgroup uint red_id[8];
+    threadgroup uint win_id_sh;
+    threadgroup float global_max_sh;
+
+    for (uint r = 0u; r < K; ++r) {
+        const bool pick1 = (cv1 > cv0) || (cv1 == cv0 && ci1 < ci0);
+        const float bv = pick1 ? cv1 : cv0;
+        const uint bi = pick1 ? ci1 : ci0;
+
+        const float sm = simd_max(bv);
+        const uint si = simd_min((bv == sm) ? bi : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_id_sh = gi;
+                if (r == 0u) global_max_sh = gm;
+                out_ids[out_base + r] = gi;
+                out_vals[out_base + r] = gm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint w = win_id_sh;
+        if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
+        if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
+    }
+
+    if (tid == 0u) {
+        const float gmax = global_max_sh;
+        float total_se = 0.0f;
+        for (uint s = 0u; s < p.num_splits; ++s) {
+            const float sm = part_max[row * p.num_splits + s];
+            const float se = part_sum_exp[row * p.num_splits + s];
+            if (se > 0.0f) {
+                total_se += se * exp2((sm - gmax) * (p.inv_temp * M_LOG2E_F));
+            }
+        }
+        out_sum_exp[row] = total_se;
+    }
+}
+
+// ============================================================================
+// 2-Bit Affine-G64 Coarse LM Head + Exact Top-32 Per-Row INT8 Rescore
+// + Single-CB GPU Greedy/Stochastic MTP-N Sampler (3.2x less DRAM per step!)
+// ============================================================================
+
+struct Q38Coarse2LmHeadParams {
+    uint vocab_size;
+    uint d;          // multiple of 64 (5120 for Qwen3.8-27B)
+    uint groups;     // d / 64 (80 for Qwen3.8-27B)
+    uint top_k;      // <= 32
+};
+
+struct Q38MtpSampleStepParams {
+    uint top_k_cand;     // <= 32
+    uint top_k_out;      // <= 32
+    uint step_idx;       // 0..7
+    uint is_stochastic;  // 0 = greedy, 1 = stochastic
+    float inv_temp;
+    float top_p;
+    float min_p;
+    float u_rand;
+};
+
+static inline float q38_dot_f32x16_u4(float4 x0, float4 x1, float4 x2, float4 x3, uint4 w) {
+    const char4 c0 = as_type<char4>(w.x);
+    const char4 c1 = as_type<char4>(w.y);
+    const char4 c2 = as_type<char4>(w.z);
+    const char4 c3 = as_type<char4>(w.w);
+    return dot(x0, float4(c0)) + dot(x1, float4(c1)) + dot(x2, float4(c2)) + dot(x3, float4(c3));
+}
+
+// One-time GPU quantization of per-row INT8 `lm_head` [V, D] -> 2-bit Affine-G64 (~397 MiB @ 248K x 5120).
+// Grid: (V, 1, 1), TG: (128, 1, 1) -> 4 SGs, each SG loops over groups of 64.
+kernel void qwen38_i8_to_coarse2_g64(
+    device const char* lm_w              [[buffer(0)]],
+    device const float* lm_s             [[buffer(1)]],
+    device uchar* coarse_w               [[buffer(2)]], // [V, D / 4]
+    device half2* coarse_sb              [[buffer(3)]], // [V, D / 64]
+    constant Q38Coarse2LmHeadParams& p   [[buffer(4)]],
+    uint r                               [[threadgroup_position_in_grid]],
+    uint simd_lane                       [[thread_index_in_simdgroup]],
+    uint simd_id                         [[simdgroup_index_in_threadgroup]])
+{
+    if (r >= p.vocab_size) return;
+    const float row_sc = lm_s[r];
+    device const char* src = lm_w + (ulong)r * (ulong)p.d;
+    device uchar* dst_w = coarse_w + (ulong)r * (ulong)(p.d >> 2);
+    device half2* dst_sb = coarse_sb + (ulong)r * (ulong)p.groups;
+
+    for (uint g = simd_id; g < p.groups; g += 4u) {
+        const uint off = g * 64u + simd_lane * 2u;
+        const float e0 = (float)src[off + 0u] * row_sc;
+        const float e1 = (float)src[off + 1u] * row_sc;
+        const float wmin = simd_min(min(e0, e1));
+        const float wmax = simd_max(max(e0, e1));
+        const float sc = (wmax - wmin) * (1.0f / 3.0f);
+        const float inv_sc = (sc > 1e-12f) ? (1.0f / sc) : 0.0f;
+
+        const uint q0 = (uint)clamp((int)rint((e0 - wmin) * inv_sc), 0, 3);
+        const uint q1 = (uint)clamp((int)rint((e1 - wmin) * inv_sc), 0, 3);
+        const uint q2 = simd_shuffle_xor(q0, 1u);
+        const uint q3 = simd_shuffle_xor(q1, 1u);
+        if ((simd_lane & 1u) == 0u) {
+            dst_w[g * 16u + (simd_lane >> 1)] = (uchar)(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6));
+        }
+        if (simd_lane == 0u) {
+            dst_sb[g] = half2((half)sc, (half)wmin);
+        }
+    }
+}
+
+// Fused 2-bit Coarse LM Head GEMV + per-SG Top-4 Candidate Extraction (ZERO logits_buf DRAM write!).
+// Caches x[D <= 5120] in 10 KiB FP16 TG SRAM and precomputes per-group x_sum[80] once per TG!
+// Grid: (128, 1, 1), TG: (128, 1, 1) -> 512 SGs striped across V, emitting 512 * 4 = 2048 candidates.
+kernel void qwen38_coarse2_lm_head_topk_stage1_f32(
+    device const float* x_in             [[buffer(0)]],
+    device const uchar* coarse_w         [[buffer(1)]],
+    device const half2* coarse_sb        [[buffer(2)]],
+    device uint* part_ids                [[buffer(3)]], // [2048]
+    device float* part_vals              [[buffer(4)]], // [2048]
+    constant Q38Coarse2LmHeadParams& p   [[buffer(5)]],
+    uint tg_id                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint simd_lane                       [[thread_index_in_simdgroup]],
+    uint simd_id                         [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup half tg_x[5120];
+    threadgroup float tg_xsum[80];
+    const uint groups = p.groups;
+    const bool use_tg = (p.d <= 5120u && groups <= 80u);
+    if (use_tg) {
+        for (uint i = tid; i < p.d; i += 128u) {
+            tg_x[i] = half(x_in[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = simd_id; g < groups; g += 4u) {
+            const uint base = g * 64u + simd_lane * 2u;
+            const float s = simd_sum(float(tg_x[base]) + float(tg_x[base + 1u]));
+            if (simd_lane == 0u) tg_xsum[g] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint sg_global = tg_id * 4u + simd_id;
+    const uint num_sgs = 512u;
+    const uint row_bytes = p.d >> 2;
+
+    float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
+    uint bi0 = 0xffffffffu, bi1 = 0xffffffffu, bi2 = 0xffffffffu, bi3 = 0xffffffffu;
+
+    for (uint r = sg_global; r < p.vocab_size; r += num_sgs) {
+        device const uint4* rw = reinterpret_cast<device const uint4*>(coarse_w + (ulong)r * (ulong)row_bytes);
+        device const half2* rsb = coarse_sb + (ulong)r * (ulong)groups;
+        float acc = 0.0f;
+        for (uint g = simd_lane; g < groups; g += 32u) {
+            const uint4 w4 = rw[g];
+            const half2 sb = rsb[g];
+            const float sc = (float)sb.x;
+            const float bi = (float)sb.y;
+            const uint x_off = g * 64u;
+            float dq = 0.0f;
+            float xs = use_tg ? tg_xsum[g] : 0.0f;
+            const uint words[4] = { w4.x, w4.y, w4.z, w4.w };
+            for (uint wi = 0u; wi < 4u; ++wi) {
+                uint word = words[wi];
+                const uint base_i = x_off + wi * 16u;
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 16u; ++j) {
+                    const float xv = use_tg ? float(tg_x[base_i + j]) : x_in[base_i + j];
+                    if (!use_tg) xs += xv;
+                    dq = fma((float)(word & 3u), xv, dq);
+                    word >>= 2;
+                }
+            }
+            acc += fma(dq, sc, bi * xs);
+        }
+        const float dot_val = simd_sum(acc);
+        if (simd_lane == 0u && dot_val > bv3) {
+            if (dot_val > bv0) {
+                bv3 = bv2; bi3 = bi2;
+                bv2 = bv1; bi2 = bi1;
+                bv1 = bv0; bi1 = bi0;
+                bv0 = dot_val; bi0 = r;
+            } else if (dot_val > bv1) {
+                bv3 = bv2; bi3 = bi2;
+                bv2 = bv1; bi2 = bi1;
+                bv1 = dot_val; bi1 = r;
+            } else if (dot_val > bv2) {
+                bv3 = bv2; bi3 = bi2;
+                bv2 = dot_val; bi2 = r;
+            } else {
+                bv3 = dot_val; bi3 = r;
+            }
+        }
+    }
+
+    if (simd_lane == 0u) {
+        const uint out_off = sg_global * 4u;
+        part_ids[out_off + 0u] = bi0; part_vals[out_off + 0u] = bv0;
+        part_ids[out_off + 1u] = bi1; part_vals[out_off + 1u] = bv1;
+        part_ids[out_off + 2u] = bi2; part_vals[out_off + 2u] = bv2;
+        part_ids[out_off + 3u] = bi3; part_vals[out_off + 3u] = bv3;
+    }
+}
+
+// Fast 1-TG Global Top-K (K <= 32) reduction over 2048 Stage-1 coarse candidates.
+// Grid: (1, 1, 1), TG: (256, 1, 1).
+kernel void qwen38_coarse2_topk_stage2_f32(
+    device const uint* part_ids          [[buffer(0)]],
+    device const float* part_vals        [[buffer(1)]],
+    device uint* out_cand_ids            [[buffer(2)]],
+    constant Q38Coarse2LmHeadParams& p   [[buffer(3)]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint simd_lane                       [[thread_index_in_simdgroup]],
+    uint simd_id                         [[simdgroup_index_in_threadgroup]])
+{
+    const uint K = p.top_k;
+    if (K == 0u || K > 32u) return;
+
+    float v[8];
+    uint id[8];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = tid + j * 256u;
+        v[j] = part_vals[idx];
+        id[j] = part_ids[idx];
+    }
+
+    threadgroup float red_v[8];
+    threadgroup uint red_id[8];
+    threadgroup uint win_id_sh;
+
+    for (uint r = 0u; r < K; ++r) {
+        float bv = v[0];
+        uint bi = id[0];
+        #pragma clang loop unroll(full)
+        for (uint j = 1u; j < 8u; ++j) {
+            if (v[j] > bv || (v[j] == bv && id[j] < bi)) {
+                bv = v[j];
+                bi = id[j];
+            }
+        }
+        const float sm = simd_max(bv);
+        const uint si = simd_min((bv == sm) ? bi : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_id_sh = gi;
+                out_cand_ids[r] = gi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint w = win_id_sh;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            if (id[j] == w) {
+                v[j] = -INFINITY;
+                id[j] = 0xffffffffu;
+            }
+        }
+    }
+}
+
+// Exact per-row INT8 rescoring of Top-K coarse candidate rows (K <= 32).
+// Grid: (K, 1, 1), TG: (128, 1, 1) -> 4 SGs per candidate row.
+kernel void qwen38_i8_rescore_candidates_f32(
+    device const float* x_in             [[buffer(0)]],
+    device const char* lm_w              [[buffer(1)]],
+    device const float* lm_s             [[buffer(2)]],
+    device const uint* cand_ids          [[buffer(3)]],
+    device float* rescored_vals          [[buffer(4)]],
+    constant Q38Coarse2LmHeadParams& p   [[buffer(5)]],
+    uint k_idx                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint simd_lane                       [[thread_index_in_simdgroup]],
+    uint simd_id                         [[simdgroup_index_in_threadgroup]])
+{
+    if (k_idx >= p.top_k) return;
+    const uint vid = cand_ids[k_idx];
+    if (vid >= p.vocab_size) {
+        if (tid == 0u) rescored_vals[k_idx] = -INFINITY;
+        return;
+    }
+
+    device const float4* x4 = reinterpret_cast<device const float4*>(x_in);
+    device const uint4* w4 = reinterpret_cast<device const uint4*>(lm_w + (ulong)vid * (ulong)p.d);
+    const uint n16 = p.d >> 4;
+
+    float acc = 0.0f;
+    for (uint i = tid; i < n16; i += 128u) {
+        const uint xo = i << 2;
+        acc += q38_dot_f32x16_u4(x4[xo + 0u], x4[xo + 1u], x4[xo + 2u], x4[xo + 3u], w4[i]);
+    }
+    const float sg = simd_sum(acc);
+    threadgroup float sg_sum[4];
+    if (simd_lane == 0u) sg_sum[simd_id] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        const float tot = (sg_sum[0] + sg_sum[1]) + (sg_sum[2] + sg_sum[3]);
+        rescored_vals[k_idx] = tot * lm_s[vid];
+    }
+}
+
+// 1-SG Rescore Sort + Exact Greedy/Stochastic Sampler + Next-Token Chaining for Single-CB MTP-N!
+// Grid: (1, 1, 1), TG: (32, 1, 1).
+kernel void qwen38_rescore_sort_sample_mtp_f32(
+    device const uint* cand_ids          [[buffer(0)]],
+    device const float* rescored_vals    [[buffer(1)]],
+    device uint* next_tok_buf            [[buffer(2)]],
+    device uint* out_tokens              [[buffer(3)]], // [8]
+    device float* out_top1_probs         [[buffer(4)]], // [8]
+    device uint* out_topk_ids            [[buffer(5)]], // [8 * 32]
+    device float* out_topk_probs         [[buffer(6)]], // [8 * 32]
+    device uint* out_topk_lens           [[buffer(7)]], // [8]
+    constant Q38MtpSampleStepParams& p   [[buffer(8)]],
+    uint simd_lane                       [[thread_index_in_simdgroup]])
+{
+    const uint K = p.top_k_cand;
+    if (K == 0u || K > 32u) return;
+
+    float v = (simd_lane < K) ? rescored_vals[simd_lane] : -INFINITY;
+    uint id = (simd_lane < K) ? cand_ids[simd_lane] : 0xffffffffu;
+
+    threadgroup uint s_id[32];
+    threadgroup float s_val[32];
+
+    for (uint r = 0u; r < K; ++r) {
+        const float gm = simd_max(v);
+        const uint gi = simd_min((v == gm) ? id : 0xffffffffu);
+        if (simd_lane == 0u) {
+            s_id[r] = gi;
+            s_val[r] = gm;
+        }
+        if (id == gi) {
+            v = -INFINITY;
+            id = 0xffffffffu;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n_in = min(K, max(1u, p.top_k_out));
+    const float gmax = s_val[0];
+    const float inv_t_log2 = ((p.is_stochastic != 0u) ? p.inv_temp : 1.0f) * M_LOG2E_F;
+    const float w_lane = (simd_lane < n_in && isfinite(s_val[simd_lane]))
+        ? exp2((s_val[simd_lane] - gmax) * inv_t_log2)
+        : 0.0f;
+    const float w_sum = simd_sum(w_lane);
+
+    threadgroup float tg_w[32];
+    tg_w[simd_lane] = w_lane;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_lane == 0u) {
+        const uint base_out = p.step_idx * 32u;
+        if (p.is_stochastic == 0u || !(w_sum > 0.0f) || !isfinite(w_sum)) {
+            const uint tok = (s_id[0] != 0xffffffffu) ? s_id[0] : 0u;
+            const float top1_p = (w_sum > 0.0f && isfinite(w_sum)) ? (tg_w[0] / w_sum) : 0.0f;
+            next_tok_buf[0] = tok;
+            out_tokens[p.step_idx] = tok;
+            out_top1_probs[p.step_idx] = top1_p;
+            out_topk_ids[base_out] = tok;
+            out_topk_probs[base_out] = 1.0f;
+            out_topk_lens[p.step_idx] = 1u;
+            return;
+        }
+
+        uint n_eff = n_in;
+        if (p.min_p > 0.0f) {
+            const float thresh = tg_w[0] * p.min_p;
+            uint keep = 1u;
+            while (keep < n_eff && tg_w[keep] >= thresh) ++keep;
+            n_eff = keep;
+        }
+        if (p.top_p > 0.0f && p.top_p < 1.0f) {
+            float csum = 0.0f;
+            uint keep = 0u;
+            while (keep < n_eff) {
+                csum += tg_w[keep] / w_sum;
+                ++keep;
+                if (csum >= p.top_p) break;
+            }
+            n_eff = max(1u, min(keep, n_eff));
+        }
+
+        float eff_sum = 0.0f;
+        for (uint i = 0u; i < n_eff; ++i) eff_sum += tg_w[i];
+        const float inv_eff = (eff_sum > 0.0f) ? (1.0f / eff_sum) : 0.0f;
+
+        float cdf = 0.0f;
+        uint picked = n_eff - 1u;
+        bool found = false;
+        for (uint i = 0u; i < n_eff; ++i) {
+            const float pi = tg_w[i] * inv_eff;
+            out_topk_ids[base_out + i] = s_id[i];
+            out_topk_probs[base_out + i] = pi;
+            cdf += pi;
+            if (!found && p.u_rand <= cdf) {
+                picked = i;
+                found = true;
+            }
+        }
+        const uint tok = (s_id[picked] != 0xffffffffu) ? s_id[picked] : 0u;
+        next_tok_buf[0] = tok;
+        out_tokens[p.step_idx] = tok;
+        out_top1_probs[p.step_idx] = tg_w[0] * inv_eff;
+        out_topk_lens[p.step_idx] = n_eff;
     }
 }

@@ -1899,6 +1899,7 @@ pub const Qwen38HybridPhotonSession = struct {
     pub const DraftPenEntry = metal_mod.DraftPenEntry;
     pub const VerifyPenaltySpec = metal_mod.VerifyPenaltySpec;
     pub const VerifyTopKResult = metal_mod.VerifyTopKResult;
+    pub const VerifyTopKStatsResult = metal_mod.VerifyTopKStatsResult;
 
     const BatchSlotState = struct {
         active: bool = false,
@@ -2592,9 +2593,17 @@ pub const Qwen38HybridPhotonSession = struct {
     }
 
     fn ensureVerifyTopKBuffers(self: *Qwen38HybridPhotonSession) MetalRuntimeError!void {
-        if (self.verify_topk_bufs == null) {
-            self.verify_topk_bufs = try metal_mod.VerifyTopKBuffers.init(self.device, self.max_verify_tokens);
+        try self.ensureVerifyTopKBuffersFor(self.max_verify_tokens);
+    }
+
+    fn ensureVerifyTopKBuffersFor(self: *Qwen38HybridPhotonSession, min_rows: usize) MetalRuntimeError!void {
+        const want = @max(self.max_verify_tokens, min_rows);
+        if (self.verify_topk_bufs) |*tb| {
+            if (tb.m_cap >= want) return;
+            tb.deinit();
+            self.verify_topk_bufs = null;
         }
+        self.verify_topk_bufs = try metal_mod.VerifyTopKBuffers.init(self.device, want);
     }
 
     /// Fast greedy multi-token verification (`M = K + 1 <= max_verify_tokens`): fuses batched
@@ -2685,6 +2694,78 @@ pub const Qwen38HybridPhotonSession = struct {
             .ids = (try tb.out_ids.asSliceConst(u32))[0 .. m * top_k],
             .vals = (try tb.out_vals.asSliceConst(f32))[0 .. m * top_k],
             .flags = (try tb.out_flags.asSliceConst(u32))[0..m],
+            .logits = (try self.verify_logits_buf.?.asSliceConst(f32))[0..total],
+            .top_k = top_k,
+        };
+    }
+
+    /// Fast GPU-assisted stochastic verification with full-vocab `sum_exp` (`top_p < 1.0` / `min_p > 0.0`).
+    /// Eliminates up to 15.9 MB/step CPU FP32 logit scans on OpenAI default `top_p=0.95` requests!
+    pub fn verifyDraftTokensTopKWithSumExp(
+        self: *Qwen38HybridPhotonSession,
+        tokens: []const u32,
+        top_k: usize,
+        temperature: f32,
+        penalty_opt: ?VerifyPenaltySpec,
+    ) MetalRuntimeError!VerifyTopKStatsResult {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        if (tokens.len > self.max_verify_tokens) return error.ContextLengthExceeded;
+        if (self.pos + tokens.len > self.max_seq) return error.ContextLengthExceeded;
+
+        try self.ensureSpeculativeBuffers();
+        try self.ensureVerifyTopKBuffers();
+        const snap = &self.hybrid_snapshot.?;
+        if (!snap.valid or snap.saved_pos != self.pos) {
+            try self.snapshotState();
+        }
+        @memcpy(snap.verify_tokens[0..tokens.len], tokens);
+
+        const tb = &self.verify_topk_bufs.?;
+        var post_op: metal_mod.PostVerifyOp = .{ .topk_stats = .{
+            .top_k = top_k,
+            .inv_temp = 1.0 / temperature,
+            .apply_penalties = false,
+            .num_base_pen = 0,
+            .num_draft_pen = 0,
+            .rep_penalty = 1.0,
+            .pres_penalty = 0.0,
+            .freq_penalty = 0.0,
+        } };
+        if (penalty_opt) |pen| {
+            if (pen.base_entries.len > MAX_GPU_PENALTY_BASE or pen.draft_entries.len > MAX_GPU_PENALTY_DRAFT) {
+                return error.InvalidConfig;
+            }
+            if (pen.base_entries.len > 0) {
+                const dst = try tb.pen_base.asSliceMut(PenEntry);
+                @memcpy(dst[0..pen.base_entries.len], pen.base_entries);
+            }
+            if (pen.draft_entries.len > 0) {
+                const dst = try tb.pen_draft.asSliceMut(DraftPenEntry);
+                @memcpy(dst[0..pen.draft_entries.len], pen.draft_entries);
+            }
+            post_op.topk_stats.apply_penalties = (pen.base_entries.len > 0 or pen.draft_entries.len > 0);
+            post_op.topk_stats.num_base_pen = pen.base_entries.len;
+            post_op.topk_stats.num_draft_pen = pen.draft_entries.len;
+            post_op.topk_stats.rep_penalty = pen.rep_penalty;
+            post_op.topk_stats.pres_penalty = pen.pres_penalty;
+            post_op.topk_stats.freq_penalty = pen.freq_penalty;
+        }
+
+        try self.runChunkInternal(tokens, true, post_op, true, 0, &snap.gdn, null);
+
+        snap.last_verify_m = tokens.len;
+        snap.gdn.last_verify_m = tokens.len;
+        self.last_chunk_len = tokens.len;
+        self.last_all_logits = true;
+        const m = tokens.len;
+        const total = m * self.weights.config.vocab_size;
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. m * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. m * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..m],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..m],
             .logits = (try self.verify_logits_buf.?.asSliceConst(f32))[0..total],
             .top_k = top_k,
         };
@@ -4866,6 +4947,43 @@ pub const Qwen38HybridPhotonSession = struct {
                             tk.top_k,
                         );
                     },
+                    .topk_stats => |tks| {
+                        const tb = &self.verify_topk_bufs.?;
+                        enc.memoryBarrier();
+                        if (tks.apply_penalties) {
+                            try self.qwen38_kernels.encodeApplyPenaltiesVerifyF32(
+                                &enc,
+                                logits_dst,
+                                BufferSlice.whole(&tb.pen_base),
+                                BufferSlice.whole(&tb.pen_draft),
+                                seq_len,
+                                cfg.vocab_size,
+                                tks.num_base_pen,
+                                tks.num_draft_pen,
+                                tks.rep_penalty,
+                                tks.pres_penalty,
+                                tks.freq_penalty,
+                            );
+                            enc.memoryBarrier();
+                        }
+                        try self.qwen38_kernels.encodeTopkSplitVStatsF32(
+                            &enc,
+                            logits_dst,
+                            BufferSlice.whole(&tb.part_ids),
+                            BufferSlice.whole(&tb.part_vals),
+                            BufferSlice.whole(&tb.part_flags),
+                            BufferSlice.whole(&tb.part_max),
+                            BufferSlice.whole(&tb.part_sum_exp),
+                            BufferSlice.whole(&tb.out_ids),
+                            BufferSlice.whole(&tb.out_vals),
+                            BufferSlice.whole(&tb.out_flags),
+                            BufferSlice.whole(&tb.out_sum_exp),
+                            seq_len,
+                            cfg.vocab_size,
+                            tks.top_k,
+                            tks.inv_temp,
+                        );
+                    },
                 }
             } else {
                 const last_row_off: u64 = @intCast((seq_len - 1) * d * @sizeOf(f32));
@@ -5231,7 +5349,7 @@ pub const Qwen38HybridPhotonSession = struct {
         tokens_list: []const []const u32,
         compute_logits: []const bool,
     ) MetalRuntimeError![]const f32 {
-        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, compute_logits, false, false, false);
+        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, compute_logits, false, .none, false);
         if (res.n_logits == 0) return &.{};
         return (try self.batch_logits_buf.?.asSliceConst(f32))[0 .. res.n_logits * self.weights.config.vocab_size];
     }
@@ -5259,7 +5377,7 @@ pub const Qwen38HybridPhotonSession = struct {
         slot_indices: []const usize,
         tokens_list: []const []const u32,
     ) MetalRuntimeError![]const u32 {
-        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, null, true, true, true);
+        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, null, true, .argmax, true);
         return (try self.batch_argmax_out.?.asSliceConst(u32))[0..res.total_m];
     }
 
@@ -5270,8 +5388,74 @@ pub const Qwen38HybridPhotonSession = struct {
         slot_indices: []const usize,
         tokens_list: []const []const u32,
     ) MetalRuntimeError![]const f32 {
-        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, null, true, false, true);
+        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, null, true, .none, true);
         return (try self.batch_logits_buf.?.asSliceConst(f32))[0 .. res.total_m * self.weights.config.vocab_size];
+    }
+
+    /// Batched GPU Split-V Top-K speculative verification (`top_k in 1..64`, zero penalties):
+    /// eliminates up to `63.6 MB/step` of CPU FP32 logit scans during concurrent stochastic decode!
+    pub fn verifyBatchSlotsTopK(
+        self: *Qwen38HybridPhotonSession,
+        slot_indices: []const usize,
+        tokens_list: []const []const u32,
+        top_k: usize,
+    ) MetalRuntimeError!VerifyTopKResult {
+        if (top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        var sum_m: usize = 0;
+        for (tokens_list) |ts| sum_m += ts.len;
+        try self.ensureVerifyTopKBuffersFor(@max(@as(usize, 1), sum_m));
+        const tb = &self.verify_topk_bufs.?;
+        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, null, true, .{ .topk = .{
+            .top_k = top_k,
+            .apply_penalties = false,
+            .num_base_pen = 0,
+            .num_draft_pen = 0,
+            .rep_penalty = 1.0,
+            .pres_penalty = 0.0,
+            .freq_penalty = 0.0,
+        } }, true);
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. res.total_m * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. res.total_m * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..res.total_m],
+            .logits = (try self.batch_logits_buf.?.asSliceConst(f32))[0 .. res.total_m * self.weights.config.vocab_size],
+            .top_k = top_k,
+        };
+    }
+
+    /// Batched GPU Split-V Top-K + full-vocab `sum_exp` speculative verification (`top_p < 1.0` / `min_p > 0.0`):
+    /// eliminates full-vocab CPU logit scans for concurrent creative / OpenAI default `top_p=0.95` batches!
+    pub fn verifyBatchSlotsTopKWithSumExp(
+        self: *Qwen38HybridPhotonSession,
+        slot_indices: []const usize,
+        tokens_list: []const []const u32,
+        top_k: usize,
+        temperature: f32,
+    ) MetalRuntimeError!VerifyTopKStatsResult {
+        if (top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        var sum_m: usize = 0;
+        for (tokens_list) |ts| sum_m += ts.len;
+        try self.ensureVerifyTopKBuffersFor(@max(@as(usize, 1), sum_m));
+        const tb = &self.verify_topk_bufs.?;
+        const res = try self.forwardBatchSlotsInternal(slot_indices, tokens_list, null, true, .{ .topk_stats = .{
+            .top_k = top_k,
+            .inv_temp = 1.0 / temperature,
+            .apply_penalties = false,
+            .num_base_pen = 0,
+            .num_draft_pen = 0,
+            .rep_penalty = 1.0,
+            .pres_penalty = 0.0,
+            .freq_penalty = 0.0,
+        } }, true);
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. res.total_m * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. res.total_m * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..res.total_m],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..res.total_m],
+            .logits = (try self.batch_logits_buf.?.asSliceConst(f32))[0 .. res.total_m * self.weights.config.vocab_size],
+            .top_k = top_k,
+        };
     }
 
     /// Plain continuous batched decode (`M = B` rows, 1 token per slot), GPU argmax.
@@ -5309,7 +5493,7 @@ pub const Qwen38HybridPhotonSession = struct {
         tokens_list: []const []const u32,
         compute_logits_opt: ?[]const bool,
         all_logits: bool,
-        greedy_argmax: bool,
+        post_op: metal_mod.PostVerifyOp,
         speculative_verify: bool,
     ) MetalRuntimeError!BatchForwardCounts {
         if (!self.supportsBatchSlots()) return error.InvalidConfig;
@@ -5381,7 +5565,7 @@ pub const Qwen38HybridPhotonSession = struct {
         }
         if (total_m > self.max_batch_chunk) return error.ContextLengthExceeded;
         if (n_logits > 0) try self.ensureBatchLogitsBuffer(n_logits);
-        if (greedy_argmax and n_logits > 0) try self.ensureBatchArgmaxBuffers(n_logits);
+        if (post_op == .argmax and n_logits > 0) try self.ensureBatchArgmaxBuffers(n_logits);
 
         const tok_dst = try self.tok_buf.asSliceMut(u32);
         for (tokens_list, 0..) |toks, bi| {
@@ -6223,17 +6407,58 @@ pub const Qwen38HybridPhotonSession = struct {
             } else {
                 try self.photon_kernels.encodeLinear(&enc, norm_dst, BufferSlice.whole(&self.weights.embed_tokens), null, logits_dst, n_logits, cfg.vocab_size, d);
             }
-            if (greedy_argmax) {
-                enc.memoryBarrier();
-                try self.photon_kernels.encodeArgmaxBatched(
-                    &enc,
-                    logits_dst,
-                    BufferSlice.whole(&self.batch_argmax_vals.?),
-                    BufferSlice.whole(&self.batch_argmax_idxs.?),
-                    BufferSlice.whole(&self.batch_argmax_out.?),
-                    n_logits,
-                    cfg.vocab_size,
-                );
+            switch (post_op) {
+                .none => {},
+                .argmax => {
+                    enc.memoryBarrier();
+                    try self.photon_kernels.encodeArgmaxBatched(
+                        &enc,
+                        logits_dst,
+                        BufferSlice.whole(&self.batch_argmax_vals.?),
+                        BufferSlice.whole(&self.batch_argmax_idxs.?),
+                        BufferSlice.whole(&self.batch_argmax_out.?),
+                        n_logits,
+                        cfg.vocab_size,
+                    );
+                },
+                .topk => |tk| {
+                    const tb = &self.verify_topk_bufs.?;
+                    enc.memoryBarrier();
+                    try self.qwen38_kernels.encodeTopkSplitVF32(
+                        &enc,
+                        logits_dst,
+                        BufferSlice.whole(&tb.part_ids),
+                        BufferSlice.whole(&tb.part_vals),
+                        BufferSlice.whole(&tb.part_flags),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        n_logits,
+                        cfg.vocab_size,
+                        tk.top_k,
+                    );
+                },
+                .topk_stats => |tks| {
+                    const tb = &self.verify_topk_bufs.?;
+                    enc.memoryBarrier();
+                    try self.qwen38_kernels.encodeTopkSplitVStatsF32(
+                        &enc,
+                        logits_dst,
+                        BufferSlice.whole(&tb.part_ids),
+                        BufferSlice.whole(&tb.part_vals),
+                        BufferSlice.whole(&tb.part_flags),
+                        BufferSlice.whole(&tb.part_max),
+                        BufferSlice.whole(&tb.part_sum_exp),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        BufferSlice.whole(&tb.out_sum_exp),
+                        n_logits,
+                        cfg.vocab_size,
+                        tks.top_k,
+                        tks.inv_temp,
+                    );
+                },
             }
         }
 

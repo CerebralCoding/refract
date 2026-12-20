@@ -1036,7 +1036,7 @@ pub const MuseServeEngine = struct {
             },
             .q4 => blk: {
                 const n_groups: u64 = (hd + 31) / 32;
-                break :blk 2 * kv_heads * ((hd / 2) + n_groups * @sizeOf(f16));
+                break :blk 2 * kv_heads * ((hd / 2) + n_groups * 2 * @sizeOf(f16));
             },
         };
         return (@as(u64, @intCast(n_swa)) * swa_len + @as(u64, @intCast(n_full)) * global_len) * bytes_per_tok_layer;
@@ -3472,12 +3472,68 @@ pub const MuseContinuousBatch = struct {
             self.engine.spec_proposed += slot_k[bi];
         }
 
+        // Detect uniform GPU-eligible stochastic verify across all active batch slots
+        // (eliminates up to 51.7 MB/step CPU FP32 logit scans during concurrent creative/top_p decode!).
+        var batch_gpu_mode: enum { greedy, topk, topk_stats, logits } = if (all_fast_greedy) .greedy else .logits;
+        var batch_gpu_topk_k: usize = 0;
+        var batch_gpu_temp: f32 = 1.0;
+        if (!all_fast_greedy) {
+            var all_topk_ok = true;
+            var all_stats_ok = true;
+            var first_temp: ?f32 = null;
+            var max_explicit_k: usize = 0;
+            for (0..b_len) |bi| {
+                const sl = &self.slots[slot_ids[bi]];
+                const sc = sl.req.sampling;
+                if (sl.req.return_logprobs or sc.mode == .greedy or sc.hasPenalties()) {
+                    all_topk_ok = false;
+                    all_stats_ok = false;
+                    break;
+                }
+                const ek = sc.top_k orelse 0;
+                if (ek >= 2 and ek <= muse.metal_kernels.TOPK_SPLITV_MAX_K) {
+                    if (ek > max_explicit_k) max_explicit_k = ek;
+                    all_stats_ok = false;
+                } else if (sc.top_k == null and (sc.top_p < 1.0 or sc.min_p > 0.0) and std.math.isFinite(sc.temperature) and sc.temperature > 0.0) {
+                    all_topk_ok = false;
+                    if (first_temp) |ft| {
+                        if (ft != sc.temperature) all_stats_ok = false;
+                    } else {
+                        first_temp = sc.temperature;
+                    }
+                } else {
+                    all_topk_ok = false;
+                    all_stats_ok = false;
+                    break;
+                }
+            }
+            if (all_topk_ok and max_explicit_k >= 2) {
+                batch_gpu_mode = .topk;
+                batch_gpu_topk_k = max_explicit_k;
+            } else if (all_stats_ok and first_temp != null) {
+                batch_gpu_mode = .topk_stats;
+                batch_gpu_topk_k = muse.metal_kernels.TOPK_SPLITV_MAX_K;
+                batch_gpu_temp = first_temp.?;
+            }
+        }
+
         var argmax_all: []const u32 = &.{};
         var logits_all: []const f32 = &.{};
-        if (all_fast_greedy) {
-            argmax_all = try sess.verifyBatchSlotsGreedy(slot_ids[0..b_len], flat_toks[0..total_m], lens[0..b_len]);
-        } else {
-            logits_all = try sess.verifyBatchSlots(slot_ids[0..b_len], flat_toks[0..total_m], lens[0..b_len]);
+        var topk_res_opt: ?muse.session.VerifyTopKResult = null;
+        var topk_stats_opt: ?muse.session.VerifyTopKStatsResult = null;
+        switch (batch_gpu_mode) {
+            .greedy => {
+                argmax_all = try sess.verifyBatchSlotsGreedy(slot_ids[0..b_len], flat_toks[0..total_m], lens[0..b_len]);
+            },
+            .topk => {
+                topk_res_opt = try sess.verifyBatchSlotsTopK(slot_ids[0..b_len], flat_toks[0..total_m], lens[0..b_len], batch_gpu_topk_k);
+            },
+            .topk_stats => {
+                topk_stats_opt = try sess.verifyBatchSlotsTopKWithSumExp(slot_ids[0..b_len], flat_toks[0..total_m], lens[0..b_len], batch_gpu_topk_k, batch_gpu_temp);
+            },
+            .logits => {
+                logits_all = try sess.verifyBatchSlots(slot_ids[0..b_len], flat_toks[0..total_m], lens[0..b_len]);
+            },
         }
 
         var ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
@@ -3497,10 +3553,67 @@ pub const MuseContinuousBatch = struct {
             var bonus_lp: ?generation.TokenLogprob = null;
             var pen_recorded_in_verify = false;
 
-            if (all_fast_greedy) {
+            if (batch_gpu_mode == .greedy) {
                 const row_am = argmax_all[ro .. ro + m_b];
                 while (accepted < k_b and row_am[accepted] == verify_bufs[bi][1 + accepted]) : (accepted += 1) {}
                 bonus_tok = row_am[accepted];
+            } else if (batch_gpu_mode == .topk_stats) {
+                const tks = topk_stats_opt.?;
+                const tk = tks.top_k;
+                var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                const sparse_opt: ?[]const speculative.SparseDraftDist = if (k_b > 0 and slot_used_df[bi] and slot_df_res[bi].top_k > 0) sblk: {
+                    for (0..k_b) |j| {
+                        sparse_dists[j] = .{
+                            .ids = slot_df_res[bi].topk_ids[j][0..slot_df_res[bi].top_k],
+                            .probs = slot_df_res[bi].topk_probs[j][0..slot_df_res[bi].top_k],
+                        };
+                    }
+                    break :sblk sparse_dists[0..k_b];
+                } else null;
+                const v_out = try speculative.verifySparseStochasticFromTopKWithSumExp(
+                    self.engine.allocator,
+                    verify_bufs[bi][1 .. 1 + k_b],
+                    sparse_opt,
+                    tks.ids[ro * tk .. (ro + m_b) * tk],
+                    tks.vals[ro * tk .. (ro + m_b) * tk],
+                    tks.flags[ro .. ro + m_b],
+                    tks.sum_exp[ro .. ro + m_b],
+                    tk,
+                    tks.logits[ro * vocab_size .. (ro + m_b) * vocab_size],
+                    vocab_size,
+                    sl.req.sampling,
+                    if (k_b == 0) &sl.sampler.rng else &sl.spec_rng,
+                );
+                accepted = v_out.accepted_count;
+                bonus_tok = v_out.next_token;
+            } else if (batch_gpu_mode == .topk) {
+                const tkr = topk_res_opt.?;
+                const tk = tkr.top_k;
+                var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                const sparse_opt: ?[]const speculative.SparseDraftDist = if (k_b > 0 and slot_used_df[bi] and slot_df_res[bi].top_k > 0) sblk: {
+                    for (0..k_b) |j| {
+                        sparse_dists[j] = .{
+                            .ids = slot_df_res[bi].topk_ids[j][0..slot_df_res[bi].top_k],
+                            .probs = slot_df_res[bi].topk_probs[j][0..slot_df_res[bi].top_k],
+                        };
+                    }
+                    break :sblk sparse_dists[0..k_b];
+                } else null;
+                const v_out = try speculative.verifySparseStochasticFromTopK(
+                    self.engine.allocator,
+                    verify_bufs[bi][1 .. 1 + k_b],
+                    sparse_opt,
+                    tkr.ids[ro * tk .. (ro + m_b) * tk],
+                    tkr.vals[ro * tk .. (ro + m_b) * tk],
+                    tkr.flags[ro .. ro + m_b],
+                    tk,
+                    tkr.logits[ro * vocab_size .. (ro + m_b) * vocab_size],
+                    vocab_size,
+                    sl.req.sampling,
+                    if (k_b == 0) &sl.sampler.rng else &sl.spec_rng,
+                );
+                accepted = v_out.accepted_count;
+                bonus_tok = v_out.next_token;
             } else {
                 const slot_logits = logits_all[ro * vocab_size .. (ro + m_b) * vocab_size];
                 const slot_has_pen = sl.req.sampling.hasPenalties();

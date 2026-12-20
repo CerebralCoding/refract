@@ -15839,11 +15839,11 @@ kernel void qwen4_argmax_prob_splitv_stage1_f32(
     const float smax = smax_sh[0];
     float local_sum = 0.0f;
     for (uint i = tid; i < n4; i += 256u) {
-        const float4 v = src4[i] - float4(smax);
-        local_sum += exp(v.x) + exp(v.y) + exp(v.z) + exp(v.w);
+        const float4 v = (src4[i] - float4(smax)) * M_LOG2E_F;
+        local_sum += exp2(v.x) + exp2(v.y) + exp2(v.z) + exp2(v.w);
     }
     for (uint v = v_end4 + tid; v < v_end; v += 256u) {
-        local_sum += exp(src[v] - smax);
+        local_sum += exp2((src[v] - smax) * M_LOG2E_F);
     }
     const float sg_sum = simd_sum(local_sum);
     if (simd_lane == 0u) tg_v[simd_id] = sg_sum;
@@ -15881,7 +15881,7 @@ kernel void qwen4_argmax_prob_splitv_stage2_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float gmax = max(tg_v[0], tg_v[1]);
-    const float scaled_se = (se > 0.0f) ? (se * exp(v - gmax)) : 0.0f;
+    const float scaled_se = (se > 0.0f) ? (se * exp2((v - gmax) * M_LOG2E_F)) : 0.0f;
     const float sg_se = simd_sum(scaled_se);
     threadgroup float tg_se[2];
     if (simd_lane == 0u) tg_se[simd_id] = sg_se;

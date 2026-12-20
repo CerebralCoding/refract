@@ -41,8 +41,8 @@ inline fn applyMuseLogitPostF32(raw: f32, output_multiplier: f32, softcap: f32) 
     return @floatCast(v);
 }
 const SDPA_MAX_SPLITS: usize = 64;
-const SDPA_SPLITK_MAX_M: usize = 64;
-const SDPA_SPLITK_BUDGET: usize = 512; // total (M * num_splits) rows in partial buffers (~8 MiB @ hd=128, H=32)
+const SDPA_SPLITK_MAX_M: usize = 256;
+const SDPA_SPLITK_BUDGET: usize = 1024; // total (M * num_splits) rows in partial buffers (~16 MiB @ hd=128, H=32)
 const ARGMAX_SPLITV_SPLITS: usize = 32;
 
 pub const VerifyPenaltySpec = struct {
@@ -1862,7 +1862,7 @@ pub const MuseMetalSession = struct {
         lens: []const usize,
         logit_mode: BatchLogitMode,
         compute_logits_mask: ?[]const bool,
-        greedy_argmax_only: bool,
+        post_op: PostVerifyOp,
         capture_taps: bool,
     ) !usize {
         const b_len = slot_indices.len;
@@ -2346,7 +2346,6 @@ pub const MuseMetalSession = struct {
                 try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
             }
             enc.memoryBarrier();
-            const post_op: PostVerifyOp = if (greedy_argmax_only) .argmax else .logits;
             switch (post_op) {
                 .argmax => {
                     if (mc.output_multiplier <= 0.0) {
@@ -2552,7 +2551,7 @@ pub const MuseMetalSession = struct {
             lens,
             .selected_last_per_slot,
             compute_logits,
-            false,
+            .logits,
             self.num_tap_layers > 0,
         );
         if (n_logits == 0) return &.{};
@@ -2574,7 +2573,7 @@ pub const MuseMetalSession = struct {
             ones[0..slot_indices.len],
             .all_rows,
             null,
-            false,
+            .logits,
             self.num_tap_layers > 0,
         );
         return (try self.logits_buf.asSliceConst(f32))[0 .. n_logits * self.weights.config.vocab_size];
@@ -2595,7 +2594,7 @@ pub const MuseMetalSession = struct {
             ones[0..slot_indices.len],
             .all_rows,
             null,
-            true,
+            .argmax,
             self.num_tap_layers > 0,
         );
         return (try self.argmax_out_buf.asSliceConst(u32))[0..n_rows];
@@ -2615,7 +2614,7 @@ pub const MuseMetalSession = struct {
             lens,
             .all_rows,
             null,
-            false,
+            .logits,
             self.num_tap_layers > 0,
         );
         return (try self.logits_buf.asSliceConst(f32))[0 .. n_rows * self.weights.config.vocab_size];
@@ -2636,10 +2635,107 @@ pub const MuseMetalSession = struct {
             lens,
             .all_rows,
             null,
-            true,
+            .argmax,
             self.num_tap_layers > 0,
         );
         return (try self.argmax_out_buf.asSliceConst(u32))[0..n_rows];
+    }
+
+    /// Packed multi-slot GPU Split-V Top-K speculative verification (`top_k in 1..64`, zero penalties):
+    /// eliminates up to `51.7 MB` of CPU FP32 logit scanning per batched stochastic step!
+    pub fn verifyBatchSlotsTopK(
+        self: *MuseMetalSession,
+        slot_indices: []const usize,
+        tokens_flat: []const u32,
+        lens: []const usize,
+        top_k: usize,
+    ) !VerifyTopKResult {
+        if (top_k == 0 or top_k > metal_kernels.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        const n_rows = try self.runBatchInternal(
+            slot_indices,
+            tokens_flat,
+            lens,
+            .all_rows,
+            null,
+            .{ .topk = .{
+                .top_k = top_k,
+                .apply_penalties = false,
+                .num_base_pen = 0,
+                .num_draft_pen = 0,
+                .rep_penalty = 1.0,
+                .pres_penalty = 0.0,
+                .freq_penalty = 0.0,
+            } },
+            self.num_tap_layers > 0,
+        );
+        const mc = &self.weights.config;
+        const out_vals_mut = (try tb.out_vals.asSliceMut(f32))[0 .. n_rows * top_k];
+        const out_flags = (try tb.out_flags.asSliceConst(u32))[0..n_rows];
+        const logits_mut = (try self.logits_buf.asSliceMut(f32))[0 .. n_rows * mc.vocab_size];
+        if (mc.output_multiplier > 0.0) {
+            for (0..n_rows) |r| {
+                const fl = out_flags[r];
+                if ((fl & 1) != 0) continue;
+                if ((fl & 2) != 0) {
+                    const row = logits_mut[r * mc.vocab_size .. (r + 1) * mc.vocab_size];
+                    for (row) |*lv| lv.* = applyMuseLogitPostF32(lv.*, mc.output_multiplier, mc.final_logit_softcapping);
+                } else {
+                    const vrow = out_vals_mut[r * top_k .. (r + 1) * top_k];
+                    for (vrow) |*lv| lv.* = applyMuseLogitPostF32(lv.*, mc.output_multiplier, mc.final_logit_softcapping);
+                }
+            }
+        }
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. n_rows * top_k],
+            .vals = out_vals_mut,
+            .flags = out_flags,
+            .logits = logits_mut,
+            .top_k = top_k,
+        };
+    }
+
+    /// Packed multi-slot GPU Split-V Top-K + full-vocab `sum_exp` speculative verification (`top_k in 1..64`):
+    /// eliminates full-vocab CPU logit scans for batched `top_p < 1.0` / `min_p > 0.0` (e.g. `T=1.0, top_p=0.95`).
+    pub fn verifyBatchSlotsTopKWithSumExp(
+        self: *MuseMetalSession,
+        slot_indices: []const usize,
+        tokens_flat: []const u32,
+        lens: []const usize,
+        top_k: usize,
+        temperature: f32,
+    ) !VerifyTopKStatsResult {
+        if (top_k == 0 or top_k > metal_kernels.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        const n_rows = try self.runBatchInternal(
+            slot_indices,
+            tokens_flat,
+            lens,
+            .all_rows,
+            null,
+            .{ .topk_stats = .{
+                .top_k = top_k,
+                .inv_temp = 1.0 / temperature,
+                .apply_penalties = false,
+                .num_base_pen = 0,
+                .num_draft_pen = 0,
+                .rep_penalty = 1.0,
+                .pres_penalty = 0.0,
+                .freq_penalty = 0.0,
+            } },
+            self.num_tap_layers > 0,
+        );
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. n_rows * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. n_rows * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..n_rows],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..n_rows],
+            .logits = (try self.logits_buf.asSliceConst(f32))[0 .. n_rows * self.weights.config.vocab_size],
+            .top_k = top_k,
+        };
     }
 
     pub fn prefill(self: *MuseMetalSession, tokens: []const u32) ![]const f32 {

@@ -4509,11 +4509,11 @@ pub const RefractServer = struct {
             }
 
             if (batchable_count >= 2) {
-                self.runQ38pContinuousBatch(engine, &pending, &total_served);
+                self.runQ38pContinuousBatch(engine, &pending, &total_served, null, null);
                 continue;
             }
 
-            // Single-stream fast path (`B = 1`)
+            // Single-stream fast path (`B = 1`) with mid-flight handover when a concurrent peer arrives!
             const job = pending.orderedRemove(0);
             self.worker_pending_count.store(pending.items.len, .release);
 
@@ -4525,14 +4525,35 @@ pub const RefractServer = struct {
 
             self.updateHealthEngine(1, pending.items.len, total_served, engine);
             const run_req = self.buildEngineRunRequest(job);
-            if (engine.runRequest(run_req)) |outcome| {
-                total_served += 1;
-                job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+            if (!engine.supportsContinuousBatching() or job.q38p_images.len > 0) {
+                if (engine.runRequest(run_req)) |outcome| {
+                    total_served += 1;
+                    job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+                } else |err| {
+                    total_served += 1;
+                    failJobWithEngineError(job, err);
+                }
+                self.updateHealthEngine(0, pending.items.len, total_served, engine);
+                continue;
+            }
+
+            if (engine.runRequestWithPeerWatch(run_req, &self.inbox_len_atomic)) |step_out| {
+                switch (step_out) {
+                    .completed => |outcome| {
+                        total_served += 1;
+                        job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+                        self.updateHealthEngine(0, pending.items.len, total_served, engine);
+                    },
+                    .handed_over => |handover_val| {
+                        var handover = handover_val;
+                        self.runQ38pContinuousBatch(engine, &pending, &total_served, &handover, job);
+                    },
+                }
             } else |err| {
                 total_served += 1;
                 failJobWithEngineError(job, err);
+                self.updateHealthEngine(0, pending.items.len, total_served, engine);
             }
-            self.updateHealthEngine(0, pending.items.len, total_served, engine);
         }
     }
 
@@ -4541,9 +4562,15 @@ pub const RefractServer = struct {
         engine: *q38p_backend.Q38pServeEngine,
         pending: *std.ArrayList(*GenerationJob),
         total_served: *u64,
+        initial_handover: ?*q38p_backend.Q38pServeEngine.Q38pBatchHandoverState,
+        handover_job: ?*GenerationJob,
     ) void {
         var batch = q38p_backend.Q38pContinuousBatch.init(engine) catch |err| {
-            if (pending.items.len > 0) {
+            if (initial_handover) |ho| {
+                ho.deinit(self.allocator);
+                total_served.* += 1;
+                failJobWithEngineError(handover_job.?, err);
+            } else if (pending.items.len > 0) {
                 const job = pending.orderedRemove(0);
                 self.worker_pending_count.store(pending.items.len, .release);
                 total_served.* += 1;
@@ -4554,7 +4581,18 @@ pub const RefractServer = struct {
         defer batch.deinit();
         var inbox_local: std.ArrayList(*GenerationJob) = .empty;
         defer inbox_local.deinit(self.allocator);
-        var initial_burst_prefill = true;
+
+        if (initial_handover) |ho| {
+            const hjob = handover_job.?;
+            _ = batch.adoptHandover(ho, @ptrCast(hjob)) catch |err| {
+                ho.deinit(self.allocator);
+                total_served.* += 1;
+                failJobWithEngineError(hjob, err);
+                return;
+            };
+        }
+
+        var initial_burst_prefill = (initial_handover == null);
 
         while (true) {
             const step_pool = metal.c_abi.refract_metal_autorelease_pool_push();

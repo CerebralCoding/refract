@@ -959,7 +959,7 @@ kernel void muse_sdpa_reduce(
         for (uint sp = 0; sp < p.num_splits; ++sp) {
             const float l_sp = partial_l[base_ml + sp];
             if (l_sp > 0.0f) {
-                const float w = exp(partial_m[base_ml + sp] - m_max);
+                const float w = exp2((partial_m[base_ml + sp] - m_max) * M_LOG2E_F);
                 l_sum += l_sp * w;
                 const device float4* po4 = reinterpret_cast<device const float4*>(partial_out + (base_ml + sp) * 128ul);
                 acc = fma(w, po4[lane], acc);
@@ -973,7 +973,7 @@ kernel void muse_sdpa_reduce(
     float l_sum = 0.0f;
     for (uint sp = 0; sp < p.num_splits; ++sp) {
         const float l_sp = partial_l[base_ml + sp];
-        if (l_sp > 0.0f) l_sum += l_sp * exp(partial_m[base_ml + sp] - m_max);
+        if (l_sp > 0.0f) l_sum += l_sp * exp2((partial_m[base_ml + sp] - m_max) * M_LOG2E_F);
     }
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     for (uint j = lane; j < hd; j += 32u) {
@@ -981,7 +981,7 @@ kernel void muse_sdpa_reduce(
         for (uint sp = 0; sp < p.num_splits; ++sp) {
             const float l_sp = partial_l[base_ml + sp];
             if (l_sp > 0.0f) {
-                const float w = exp(partial_m[base_ml + sp] - m_max);
+                const float w = exp2((partial_m[base_ml + sp] - m_max) * M_LOG2E_F);
                 acc += w * partial_out[(base_ml + sp) * ulong(hd) + j];
             }
         }
@@ -3691,8 +3691,8 @@ kernel void muse_silu_mul_fwht_i8_pc(
         const float4 g1 = *reinterpret_cast<device const float4*>(gate_buf + off + 4ul);
         const float4 u0 = *reinterpret_cast<device const float4*>(up_buf + off);
         const float4 u1 = *reinterpret_cast<device const float4*>(up_buf + off + 4ul);
-        const float4 s0 = (g0 / (float4(1.0f) + exp(-g0))) * u0;
-        const float4 s1 = (g1 / (float4(1.0f) + exp(-g1))) * u1;
+        const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+        const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
 
         v[cnt][0] = s0.x * hadamard_sign_f32(c0 + 0u, p.seed);
         v[cnt][1] = s0.y * hadamard_sign_f32(c0 + 1u, p.seed);
@@ -3777,7 +3777,7 @@ kernel void muse_sdpa_reduce_gate_fwht_f32(
     for (uint sp = 0; sp < p.num_splits; ++sp) {
         const float l_sp = partial_l[base_ml + sp];
         if (l_sp > 0.0f) {
-            const float w = exp(partial_m[base_ml + sp] - m_max);
+            const float w = exp2((partial_m[base_ml + sp] - m_max) * M_LOG2E_F);
             l_sum += l_sp * w;
             const ulong po_off = (base_ml + sp) * ulong(p.head_dim) + ulong(d0);
             a0 = fma(w, *reinterpret_cast<device const float4*>(partial_out + po_off), a0);
@@ -3789,8 +3789,8 @@ kernel void muse_sdpa_reduce_gate_fwht_f32(
     const ulong row_base = ulong(qi) * ulong(p.q_dim);
     const float4 g0 = *reinterpret_cast<device const float4*>(gate_buf + row_base + ulong(c0));
     const float4 g1 = *reinterpret_cast<device const float4*>(gate_buf + row_base + ulong(c0) + 4ul);
-    const float4 s0 = (a0 * inv_l) / (float4(1.0f) + exp(-g0));
-    const float4 s1 = (a1 * inv_l) / (float4(1.0f) + exp(-g1));
+    const float4 s0 = (a0 * inv_l) / (float4(1.0f) + exp2(-g0 * M_LOG2E_F));
+    const float4 s1 = (a1 * inv_l) / (float4(1.0f) + exp2(-g1 * M_LOG2E_F));
 
     float v[8] = {
         s0.x * hadamard_sign_f32(c0 + 0u, p.seed),
@@ -3836,7 +3836,7 @@ kernel void muse_sdpa_reduce_gate_fwht_i8_pc(
     for (uint sp = 0; sp < p.num_splits; ++sp) {
         const float l_sp = partial_l[base_ml + sp];
         if (l_sp > 0.0f) {
-            const float w = exp(partial_m[base_ml + sp] - m_max);
+            const float w = exp2((partial_m[base_ml + sp] - m_max) * M_LOG2E_F);
             l_sum += l_sp * w;
             const ulong po_off = (base_ml + sp) * ulong(p.head_dim) + ulong(d0);
             a0 = fma(w, *reinterpret_cast<device const float4*>(partial_out + po_off), a0);
@@ -3848,8 +3848,8 @@ kernel void muse_sdpa_reduce_gate_fwht_i8_pc(
     const ulong row_base = ulong(qi) * ulong(p.q_dim);
     const float4 g0 = *reinterpret_cast<device const float4*>(gate_buf + row_base + ulong(c0));
     const float4 g1 = *reinterpret_cast<device const float4*>(gate_buf + row_base + ulong(c0) + 4ul);
-    const float4 s0 = (a0 * inv_l) / (float4(1.0f) + exp(-g0));
-    const float4 s1 = (a1 * inv_l) / (float4(1.0f) + exp(-g1));
+    const float4 s0 = (a0 * inv_l) / (float4(1.0f) + exp2(-g0 * M_LOG2E_F));
+    const float4 s1 = (a1 * inv_l) / (float4(1.0f) + exp2(-g1 * M_LOG2E_F));
 
     float v[8] = {
         s0.x * hadamard_sign_f32(c0 + 0u, p.seed),
@@ -5882,10 +5882,11 @@ kernel void muse_topk_splitv_stats_stage1_f32(
     if (tid == 0u) atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const float inv_temp_log2e = p.inv_temp * M_LOG2E_F;
     float local_se = 0.0f;
     for (uint v = v_beg + tid; v < v_end; v += 256u) {
         const float lv = src[v];
-        local_se += exp((lv - split_max) * p.inv_temp);
+        local_se += exp2((lv - split_max) * inv_temp_log2e);
         if (lv > cutoff_v || (lv == cutoff_v && v <= cutoff_id)) {
             const uint idx = atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
             if (idx < 512u) {
@@ -6028,7 +6029,7 @@ kernel void muse_topk_splitv_stats_stage2_f32(
             const float sm = part_max[row * p.num_splits + s];
             const float se = part_sum_exp[row * p.num_splits + s];
             if (se > 0.0f) {
-                total_se += se * exp((sm - gmax) * p.inv_temp);
+                total_se += se * exp2((sm - gmax) * (p.inv_temp * M_LOG2E_F));
             }
         }
         out_sum_exp[row] = total_se;

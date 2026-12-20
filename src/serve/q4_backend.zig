@@ -2742,9 +2742,6 @@ pub const Qwen4ServeEngine = struct {
                 try self.active_tokens.appendSlice(self.allocator, uncached[appended_uncached_off..]);
             }
             std.debug.assert(sess.pos == self.active_tokens.items.len);
-            // Save prefill boundary checkpoint + logits so exact repeats hit 100% (`0` prefill tokens)
-            // and multi-turn re-renders still get an exact prefix-cache hit on the full prior prompt!
-            prefill_slot_idx = try self.saveActiveCheckpoint(tail_slot_idx, self.active_slot_idx, self.logits_scratch);
         }
 
         var sampler = try generation.Sampler.init(req.sampling);
@@ -2832,6 +2829,12 @@ pub const Qwen4ServeEngine = struct {
                 }
                 if (in_think) think_tokens_emitted += 1;
             }
+        }
+
+        // Save prefill boundary checkpoint + logits AFTER emitting Token 0 so cold TTFT
+        // never waits on the checkpoint blit (GPU state is still at exact prefill boundary).
+        if (!is_guest and !has_images) {
+            prefill_slot_idx = try self.saveActiveCheckpoint(tail_slot_idx, self.active_slot_idx, self.logits_scratch);
         }
 
         // Maintain cross-turn suffix history & optional diff/JSON shadow views AFTER emitting token 0.

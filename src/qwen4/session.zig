@@ -7762,7 +7762,7 @@ pub const Qwen4MetalSession = struct {
 
                 const can_fuse_merge_gate_fwht = !use_f16_hyper and !self.useW8A8Nax(seq_len) and seq_len <= 8 and
                     cfg.head_dim == 256 and (cfg.qDim() % HINT8_BLOCK_SIZE) == 0;
-                const can_fuse_merge_gate_fwht_i8 = self.useW8A8Nax(seq_len) and seq_len <= 8 and
+                const can_fuse_merge_gate_fwht_i8 = self.useW8A8Nax(seq_len) and seq_len <= 16 and
                     (cfg.qDim() % HINT8_BLOCK_SIZE) == 0 and
                     self.qwen4_kernels.canUseQsaSdpaSplitKMergeGateFwhtI8(cfg.num_attention_heads, cfg.head_dim);
                 var qsa_x_rot_ready = false;
@@ -7865,7 +7865,7 @@ pub const Qwen4MetalSession = struct {
 
                     const max_sel = cfg.indexerBlockTopK() + 1;
                     const qsa_bq = Qwen4KernelLib.qsaBatchedQFactor(cfg.num_attention_heads, cfg.num_key_value_heads);
-                    if (seq_len > 8 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNaxBq4(
+                    if (seq_len > 16 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNaxBq4(
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
@@ -7905,7 +7905,7 @@ pub const Qwen4MetalSession = struct {
                             qsa_bq * max_sel,
                             qsa_bq,
                         );
-                    } else if (seq_len > 8 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNax(
+                    } else if (seq_len > 16 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNax(
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
@@ -7932,7 +7932,7 @@ pub const Qwen4MetalSession = struct {
                             qs.padded_seq,
                             max_sel,
                         );
-                    } else if (seq_len <= 8 and Qwen4KernelLib.canUseQsaSdpaSplitKGqa2I8(
+                    } else if (seq_len <= 16 and Qwen4KernelLib.canUseQsaSdpaSplitKGqa2I8(
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
@@ -8005,7 +8005,7 @@ pub const Qwen4MetalSession = struct {
                             }
                         }
                     } else {
-                        const splits: usize = if (seq_len <= 8) QSA_DECODE_SPLITS else 1;
+                        const splits: usize = if (seq_len <= 16) QSA_DECODE_SPLITS else 1;
                         try self.qwen4_kernels.encodeQsaSdpaSplitKStage1(
                             enc,
                             BufferSlice.whole(&self.q_buf),
@@ -10919,21 +10919,48 @@ pub const Qwen4MetalSession = struct {
                         }
                     }
                 }
+                var all_merged = any_merge;
+                if (all_merged) {
+                    for (0..slot_indices.len) |bi| {
+                        if (slot_splits[bi] <= 1) {
+                            all_merged = false;
+                            break;
+                        }
+                    }
+                }
+                const fused_packed_merge_i8 = all_merged and self.useW8A8Nax(total_m) and
+                    (cfg.qDim() % HINT8_BLOCK_SIZE) == 0 and
+                    self.qwen4_kernels.canUseQsaSdpaSplitKMergeGateFwhtI8(cfg.num_attention_heads, cfg.head_dim);
                 if (any_merge) {
                     enc.memoryBarrier();
                     for (slot_indices, 0..) |_, bi| {
                         if (slot_splits[bi] <= 1) continue;
                         const ro64: u64 = @intCast(row_off[bi]);
-                        try self.qwen4_kernels.encodeQsaSdpaSplitKMerge(
-                            enc,
-                            BufferSlice.at(&self.sdpa_partial_out, ro64 * row_pout_bytes),
-                            BufferSlice.at(&self.sdpa_partial_ml, ro64 * row_pml_bytes),
-                            BufferSlice.at(&self.attn_out, ro64 * q_row_bytes),
-                            lens[bi],
-                            cfg.num_attention_heads,
-                            cfg.head_dim,
-                            slot_splits[bi],
-                        );
+                        if (fused_packed_merge_i8) {
+                            try self.qwen4_kernels.encodeQsaSdpaSplitKMergeGateFwhtI8(
+                                enc,
+                                BufferSlice.at(&self.sdpa_partial_out, ro64 * row_pout_bytes),
+                                BufferSlice.at(&self.sdpa_partial_ml, ro64 * row_pml_bytes),
+                                BufferSlice.at(&self.gate_buf, ro64 * q_row_bytes),
+                                BufferSlice.at(&self.x_i8_buf, ro64 * @as(u64, cfg.qDim())),
+                                BufferSlice.at(&self.x_scales_buf, ro64 * @sizeOf(f32)),
+                                lens[bi],
+                                cfg.num_attention_heads,
+                                cfg.head_dim,
+                                slot_splits[bi],
+                            );
+                        } else {
+                            try self.qwen4_kernels.encodeQsaSdpaSplitKMerge(
+                                enc,
+                                BufferSlice.at(&self.sdpa_partial_out, ro64 * row_pout_bytes),
+                                BufferSlice.at(&self.sdpa_partial_ml, ro64 * row_pml_bytes),
+                                BufferSlice.at(&self.attn_out, ro64 * q_row_bytes),
+                                lens[bi],
+                                cfg.num_attention_heads,
+                                cfg.head_dim,
+                                slot_splits[bi],
+                            );
+                        }
                     }
                 }
                 enc.memoryBarrier();
@@ -10977,16 +11004,18 @@ pub const Qwen4MetalSession = struct {
                     }
                     enc.memoryBarrier();
                 } else if (self.useW8A8Nax(total_m) and (cfg.qDim() % HINT8_BLOCK_SIZE) == 0) {
-                    try self.qwen4_kernels.encodeAttnSigmoidGateFwhtI8(
-                        enc,
-                        BufferSlice.whole(&self.attn_out),
-                        BufferSlice.whole(&self.gate_buf),
-                        BufferSlice.whole(&self.x_i8_buf),
-                        BufferSlice.whole(&self.x_scales_buf),
-                        total_m,
-                        cfg.qDim(),
-                    );
-                    enc.memoryBarrier();
+                    if (!fused_packed_merge_i8) {
+                        try self.qwen4_kernels.encodeAttnSigmoidGateFwhtI8(
+                            enc,
+                            BufferSlice.whole(&self.attn_out),
+                            BufferSlice.whole(&self.gate_buf),
+                            BufferSlice.whole(&self.x_i8_buf),
+                            BufferSlice.whole(&self.x_scales_buf),
+                            total_m,
+                            cfg.qDim(),
+                        );
+                        enc.memoryBarrier();
+                    }
                     if (total_m <= 32 and (aw.o_proj.rows_per_expert % 32) == 0 and
                         self.qwen4_kernels.matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32 != null)
                     {
