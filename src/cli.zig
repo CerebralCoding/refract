@@ -4145,6 +4145,9 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         return err;
     };
     defer weights.deinit();
+    if (weights.engram_mmap) |*mm| {
+        mm.startBackgroundWarmup();
+    }
     const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
 
     var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, @intCast(weights.config.vocab_size), out);
@@ -4379,17 +4382,18 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             .{
                 .max_ctx_chunk = 256,
                 .allocate_logits_buffer = true,
+                .block_size_override = serve.q4_backend.dflash2BlockSizeOverride(df_weights.?.config),
             },
         );
     }
 
     var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (cascade_active)
-        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = 7 })
+        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = qwen4.session.MAX_VERIFY_TOKENS - 1 })
     else
         null;
     defer if (suffix_drafter) |*sd| sd.deinit();
 
-    const max_verify: usize = if (cascade_active) 8 else 1;
+    const max_verify: usize = if (cascade_active) qwen4.session.MAX_VERIFY_TOKENS else 1;
     const req_max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
         .max_seq = req_max_seq,
@@ -4567,6 +4571,27 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             const target_shared = try sess.sharedDFlash2Ref(&lm_head_view);
             var pending_df_ingest_n: usize = 0;
             var df_k_ctrl = serve.q4_backend.DFlash2VerifyKController{};
+            var df_vocab_specials: [6]u32 = undefined;
+            var df_vocab_special_n: usize = 0;
+            df_vocab_specials[df_vocab_special_n] = weights.config.eos_token_id;
+            df_vocab_special_n += 1;
+            for (weights.config.stop_token_ids[0..weights.config.stop_token_count]) |st| {
+                if (df_vocab_special_n < df_vocab_specials.len) {
+                    df_vocab_specials[df_vocab_special_n] = st;
+                    df_vocab_special_n += 1;
+                }
+            }
+            if (df_vocab_special_n < df_vocab_specials.len) {
+                df_vocab_specials[df_vocab_special_n] = df.weights.config.mask_token_id;
+                df_vocab_special_n += 1;
+            }
+            var df_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(
+                weights.config.vocab_size,
+                df_vocab_specials[0..df_vocab_special_n],
+            );
+            df_vocab_ctrl.observePromptTail(effective_prompt);
+            df_vocab_ctrl.observeToken(first_tok);
+            defer df.setDraftVocabWindow(.full);
 
             while (generated.items.len < opts.max_tokens) {
                 const remain = opts.max_tokens - generated.items.len;
@@ -4587,14 +4612,14 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     break;
                 }
 
-                var draft_buf: [8]u32 = undefined;
+                var draft_buf: [qwen4.session.MAX_VERIFY_TOKENS]u32 = undefined;
                 var draft_len: usize = 0;
                 var df_eff_dl: usize = 0;
                 var used_suffix = false;
 
                 const t_d0 = metal.profiler.hostTimeNs();
                 if (suffix_drafter) |*sd| {
-                    const prop = sd.propose(@min(max_k, 7));
+                    const prop = sd.propose(@min(max_k, qwen4.session.MAX_VERIFY_TOKENS - 1));
                     if (prop.shouldUse() and prop.len >= 3) {
                         @memcpy(draft_buf[0..prop.len], prop.slice());
                         draft_len = prop.len;
@@ -4615,9 +4640,10 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                             pending_df_ingest_n = 0;
                         }
                     } else {
-                        const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
+                        const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else @min(max_k, df.draftLen());
                         const eff_dl = if (opts.draft_k_explicit) k_cap else df_k_ctrl.draftLimit(k_cap);
                         df_eff_dl = eff_dl;
+                        df.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                         const df_res = if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) blk: {
                             const tr = if (pending_df_ingest_n > 0)
                                 (sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
@@ -4651,12 +4677,13 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     pending_df_ingest_n = 1;
                     if (isStop(&weights.config, nt, opts.ignore_eos)) break;
                     try generated.append(alloc, nt);
+                    df_vocab_ctrl.observeToken(nt);
                     if (suffix_drafter) |*sd| try sd.appendToken(nt);
                     cur_tok = nt;
                     continue;
                 }
 
-                var verify_in: [9]u32 = undefined;
+                var verify_in: [qwen4.session.MAX_VERIFY_TOKENS + 1]u32 = undefined;
                 verify_in[0] = cur_tok;
                 @memcpy(verify_in[1 .. 1 + draft_len], draft_buf[0..draft_len]);
 
@@ -4700,12 +4727,14 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                         break;
                     }
                     try generated.append(alloc, draft_buf[ai]);
+                    df_vocab_ctrl.observeToken(draft_buf[ai]);
                     if (suffix_drafter) |*sd| try sd.appendToken(draft_buf[ai]);
                     if (generated.items.len >= opts.max_tokens) break;
                 }
                 if (hit_stop or generated.items.len >= opts.max_tokens) break;
                 if (isStop(&weights.config, ver.next_token, opts.ignore_eos)) break;
                 try generated.append(alloc, ver.next_token);
+                df_vocab_ctrl.observeToken(ver.next_token);
                 if (suffix_drafter) |*sd| try sd.appendToken(ver.next_token);
                 cur_tok = ver.next_token;
             }

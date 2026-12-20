@@ -1061,7 +1061,7 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             try testing.expectEqual(@as(usize, 520), out_m2.cached_prompt_tokens);
             try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
 
-            // Restore to `520` on a divergent branch -> deeper checkpoint at `528` MUST be invalidated!
+            // Restore to `520` on a divergent branch: self-contained checkpoints (`528`) now SURVIVE!
             var main_prompt3: [524]u32 = undefined;
             @memcpy(main_prompt3[0..520], &main_prompt);
             for (main_prompt3[520..], 0..) |*p, i| p.* = @intCast(70 + i);
@@ -1079,15 +1079,15 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
                 .io = io,
             });
             try testing.expectEqual(@as(usize, 520), out_m3.cached_prompt_tokens);
-            for (engine.prefix_slots) |sl| {
-                if (sl.valid) {
+            for (engine.prefix_slots, 0..) |sl, si| {
+                if (sl.valid and !engine.session.prefixCheckpointHasQsaKv(si)) {
                     try testing.expect(sl.tokens.items.len <= engine.active_tokens.items.len);
                     try testing.expect(sl.tokens.items.len < 528);
                 }
             }
 
             // Full reset on large disjoint prompt (`300 * 2 > 524` -> bypasses GuestScope, resets main):
-            // all prior checkpoints (`520`, `524`) MUST be invalidated!
+            // self-contained checkpoints (`520`, `528`, `524`) SURVIVE disjoint prompts and give exact cache hits!
             var reset_prompt: [300]u32 = undefined;
             for (&reset_prompt, 0..) |*p, i| p.* = @intCast(90 + (i % 20));
             var sink_rst = Sink{ .alloc = allocator };
@@ -1104,12 +1104,31 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             });
             try testing.expect(!out_rst.used_guest_scope);
             try testing.expectEqual(@as(usize, 0), out_rst.cached_prompt_tokens);
-            for (engine.prefix_slots) |sl| {
-                if (sl.valid) {
+            try testing.expect(engine.session.prefixKvBytesUsed() > 0);
+            for (engine.prefix_slots, 0..) |sl, si| {
+                if (sl.valid and !engine.session.prefixCheckpointHasQsaKv(si)) {
                     try testing.expect(sl.tokens.items.len <= engine.active_tokens.items.len);
                     try testing.expectEqualSlices(u32, engine.active_tokens.items[0..sl.tokens.items.len], sl.tokens.items);
                 }
             }
+
+            // Re-querying `main_prompt2` after the disjoint `reset_prompt` MUST hit the surviving self-contained
+            // checkpoint with `cached_prompt_tokens == 528` and bit-identical greedy tokens!
+            var sink_m2_re = Sink{ .alloc = allocator };
+            defer sink_m2_re.toks.deinit(allocator);
+            const out_m2_re = try engine.runRequest(.{
+                .prompt = &main_prompt2,
+                .max_new_tokens = 3,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_m2_re), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expect(!out_m2_re.used_guest_scope);
+            try testing.expectEqual(@as(usize, 528), out_m2_re.cached_prompt_tokens);
+            try testing.expectEqualSlices(u32, sink_m2.toks.items, sink_m2_re.toks.items);
         }
     }
     // (d) 0 GPU buffer leaks across all sessions, guest sessions, checkpoints, and resets!
@@ -6337,6 +6356,228 @@ test "QWEN4-24: QSA tail+scratch, tiled idx_scores (>256), non-aligned checkpoin
             try testing.expectEqual(@as(usize, 60), out_ref.tokens_emitted);
             try testing.expectEqualSlices(u32, sink_ref.toks.items, sink_spill.toks.items);
         }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-26: Batched Speculative Verify (Greedy/TopK/SumExp + Partial/Zero Rollback) & Batch-Slot Self-Contained Prefix Restore (0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 8, 4);
+        var cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 512,
+            .num_hidden_layers = 8,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 256,
+            .bos_token_id = 126,
+            .eos_token_id = 126,
+            .stop_token_ids = .{ 127, 126, 0, 0 },
+            .stop_token_count = 2,
+            .num_attention_heads = 8,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 6, 5, 5 },
+            .indexer_n_heads = 2,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 24,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 4,
+            .layer_types = lts,
+            .num_experts = 16,
+            .num_experts_per_tok = 4,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = true,
+            .ple_layer_idx = 1,
+            .ple_embed_dim = 512,
+            .ple_conv_kernel_size = 4,
+            .ngram_size = 3,
+            .heads_per_ngram = 2,
+            .ngram_vocab_size_base = 64,
+            .ple_seed = 4321,
+        };
+        defer cfg.deinit();
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2626_9001);
+        defer host.deinit();
+        var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw.deinit();
+
+        var sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 16,
+            .kv_precision = .i8,
+            .use_wy64_prefill = true,
+        });
+        defer sess.deinit();
+
+        var ref0 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 16,
+            .kv_precision = .i8,
+            .use_wy64_prefill = true,
+        });
+        defer ref0.deinit();
+
+        var ref1 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 16,
+            .kv_precision = .i8,
+            .use_wy64_prefill = true,
+        });
+        defer ref1.deinit();
+
+        // 1. Save a self-contained prefix checkpoint on main session, reset main, then restore directly into Batch Slot 0!
+        var shared_prefix: [24]u32 = undefined;
+        for (&shared_prefix, 0..) |*t, i| t.* = @intCast((i * 5 + 3) % 100);
+        _ = try sess.prefill(&shared_prefix);
+        try sess.savePrefixCheckpoint(0);
+        try testing.expect(sess.prefixCheckpointHasQsaKv(0));
+        try sess.reset();
+
+        // Reference session 0 prefills `shared_prefix` + suffix0; Batch Slot 0 restores ckpt 0 + suffix0!
+        const suffix0 = [_]u32{ 11, 22, 33, 44 };
+        const prompt1 = [_]u32{ 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61 };
+
+        _ = try ref0.prefill(&shared_prefix);
+        const ref0_pre = try allocator.dupe(f32, try ref0.prefill(&suffix0));
+        defer allocator.free(ref0_pre);
+        const ref1_pre = try allocator.dupe(f32, try ref1.prefill(&prompt1));
+        defer allocator.free(ref1_pre);
+
+        try sess.restorePrefixCheckpointToBatchSlot(0, 0);
+        try testing.expectEqual(shared_prefix.len, sess.batchSlotPos(0));
+        const slot0_pre = (try sess.prefillSlotChunk(0, &suffix0, true)).?;
+        try testing.expect(cosineSimilarity(ref0_pre, slot0_pre) >= 0.9999);
+        try testing.expectEqual(argmaxF32(ref0_pre), argmaxF32(slot0_pre));
+
+        try sess.resetBatchSlot(1);
+        const slot1_pre = (try sess.prefillSlotChunk(1, &prompt1, true)).?;
+        try testing.expect(cosineSimilarity(ref1_pre, slot1_pre) >= 0.9999);
+        try testing.expectEqual(argmaxF32(ref1_pre), argmaxF32(slot1_pre));
+
+        // 2. Step A: Batched verify greedy with mixed widths (Slot 0: M=4 partial accept=2 -> deferred replay;
+        //    Slot 1: M=3 full accept=3 -> O(1) ping-pong swap!)
+        const v0_a = [_]u32{ 7, 13, 19, 23 };
+        const v1_a = [_]u32{ 31, 37, 41 };
+        const am_a = try sess.verifyBatchSlotsGreedy(&.{ 0, 1 }, &.{ &v0_a, &v1_a });
+        try testing.expectEqual(@as(usize, 7), am_a.len);
+
+        // Compare against independent reference sessions advancing `v0_a[0..2]` and `v1_a[0..3]`
+        var ref0_am_a: [4]u32 = undefined;
+        try ref0.snapshotState();
+        const ref0_lg_a = try ref0.verifyDraftTokens(&v0_a);
+        for (0..4) |r| ref0_am_a[r] = argmaxF32(ref0_lg_a[r * cfg.vocab_size ..][0..cfg.vocab_size]);
+        try ref0.restoreStateTo(2);
+
+        var ref1_am_a: [3]u32 = undefined;
+        try ref1.snapshotState();
+        const ref1_lg_a = try ref1.verifyDraftTokens(&v1_a);
+        for (0..3) |r| ref1_am_a[r] = argmaxF32(ref1_lg_a[r * cfg.vocab_size ..][0..cfg.vocab_size]);
+        try ref1.restoreStateTo(3);
+
+        try testing.expectEqualSlices(u32, &ref0_am_a, am_a[0..4]);
+        try testing.expectEqualSlices(u32, &ref1_am_a, am_a[4..7]);
+
+        try sess.commitBatchSlotVerify(0, 2); // partial accept -> deferred replay!
+        try sess.commitBatchSlotVerify(1, 3); // full accept -> O(1) swap!
+        try testing.expectEqual(ref0.pos, sess.batchSlotPos(0));
+        try testing.expectEqual(ref1.pos, sess.batchSlotPos(1));
+
+        // 3. Step B: Immediately verify again (`verifyBatchSlotsTopK`, k=8) — triggers Slot 0 deferred replay!
+        //    Slot 0: M=2 -> zero-draft accept (`consumed=1`); Slot 1: M=1 -> direct M=1 advance!
+        const v0_b = [_]u32{ 43, 47 };
+        const v1_b = [_]u32{53};
+        const tk_b = try sess.verifyBatchSlotsTopK(&.{ 0, 1 }, &.{ &v0_b, &v1_b }, 8);
+        try testing.expectEqual(@as(usize, 3), tk_b.flags.len);
+        try testing.expectEqual(@as(usize, 8), tk_b.top_k);
+
+        try ref0.snapshotState();
+        const ref0_lg_b = try ref0.verifyDraftTokens(&v0_b);
+        const ref0_b0 = try allocator.dupe(f32, ref0_lg_b[0..cfg.vocab_size]);
+        defer allocator.free(ref0_b0);
+        const ref0_b1 = try allocator.dupe(f32, ref0_lg_b[cfg.vocab_size .. 2 * cfg.vocab_size]);
+        defer allocator.free(ref0_b1);
+        try ref0.restoreStateTo(1);
+
+        const ref1_b0 = try allocator.dupe(f32, try ref1.decodeStep(v1_b[0]));
+        defer allocator.free(ref1_b0);
+
+        try testing.expect(cosineSimilarity(ref0_b0, tk_b.logits[0..cfg.vocab_size]) >= 0.999);
+        try testing.expect(cosineSimilarity(ref0_b1, tk_b.logits[cfg.vocab_size .. 2 * cfg.vocab_size]) >= 0.999);
+        try testing.expect(cosineSimilarity(ref1_b0, tk_b.logits[2 * cfg.vocab_size .. 3 * cfg.vocab_size]) >= 0.997);
+        try testing.expectEqual(argmaxF32(ref0_b0), tk_b.ids[0]);
+        try testing.expectEqual(argmaxF32(ref0_b1), tk_b.ids[8]);
+        try testing.expectEqual(argmaxF32(ref1_b0), tk_b.ids[16]);
+
+        try sess.commitBatchSlotVerify(0, 1); // partial accept = 1 -> deferred replay!
+        try sess.commitBatchSlotVerify(1, 1); // M=1 no-op!
+        try testing.expectEqual(ref0.pos, sess.batchSlotPos(0));
+        try testing.expectEqual(ref1.pos, sess.batchSlotPos(1));
+
+        // 4. Step C: `verifyBatchSlotsTopKWithSumExp` (T=1.0, k=16) verifies exact `sum_exp` + Slot 0 replay!
+        const v0_c = [_]u32{ 59, 61, 67 };
+        const v1_c = [_]u32{ 71, 73 };
+        const se_c = try sess.verifyBatchSlotsTopKWithSumExp(&.{ 0, 1 }, &.{ &v0_c, &v1_c }, 16, 1.0);
+        try testing.expectEqual(@as(usize, 5), se_c.sum_exp.len);
+
+        try ref0.snapshotState();
+        const ref0_lg_c = try ref0.verifyDraftTokens(&v0_c);
+        try testing.expect(cosineSimilarity(ref0_lg_c[0..cfg.vocab_size], se_c.logits[0..cfg.vocab_size]) >= 0.996);
+        try testing.expect(cosineSimilarity(ref0_lg_c[2 * cfg.vocab_size .. 3 * cfg.vocab_size], se_c.logits[2 * cfg.vocab_size .. 3 * cfg.vocab_size]) >= 0.996);
+        try testing.expectEqual(argmaxF32(ref0_lg_c[2 * cfg.vocab_size .. 3 * cfg.vocab_size]), argmaxF32(se_c.logits[2 * cfg.vocab_size .. 3 * cfg.vocab_size]));
+        try ref0.restoreStateTo(3);
+
+        try ref1.snapshotState();
+        const ref1_lg_c = try ref1.verifyDraftTokens(&v1_c);
+        try testing.expect(cosineSimilarity(ref1_lg_c[0..cfg.vocab_size], se_c.logits[3 * cfg.vocab_size .. 4 * cfg.vocab_size]) >= 0.996);
+        try testing.expect(cosineSimilarity(ref1_lg_c[cfg.vocab_size .. 2 * cfg.vocab_size], se_c.logits[4 * cfg.vocab_size .. 5 * cfg.vocab_size]) >= 0.996);
+        try testing.expectEqual(argmaxF32(ref1_lg_c[cfg.vocab_size .. 2 * cfg.vocab_size]), argmaxF32(se_c.logits[4 * cfg.vocab_size .. 5 * cfg.vocab_size]));
+        try ref1.restoreStateTo(2);
+
+        // Verify `sum_exp` matches exact CPU shifted sum_exp for every row
+        for (0..5) |r| {
+            const row = se_c.logits[r * cfg.vocab_size ..][0..cfg.vocab_size];
+            var rmax: f32 = -std.math.inf(f32);
+            for (row) |v| rmax = @max(rmax, v);
+            var cpu_se: f64 = 0.0;
+            for (row) |v| cpu_se += @exp(@as(f64, v - rmax));
+            const rel = @abs(@as(f64, se_c.sum_exp[r]) - cpu_se) / @max(cpu_se, 1e-6);
+            try testing.expect(rel < 1e-4);
+        }
+
+        try sess.commitBatchSlotVerify(0, 3);
+        try sess.commitBatchSlotVerify(1, 2);
+        sess.releaseBatchSlot(0);
+        sess.releaseBatchSlot(1);
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }

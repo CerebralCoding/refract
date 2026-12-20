@@ -3813,7 +3813,7 @@ pub const TargetSharedRef = struct {
     lm_head: ?*const MetalLinearWeight,
 };
 
-pub const MAX_DFLASH2_PREFIX_CHECKPOINTS: usize = 4;
+pub const MAX_DFLASH2_PREFIX_CHECKPOINTS: usize = 8;
 
 const MetalKvRing = struct {
     k_ring: Buffer, // [ring_cap, kv_dim] f16 (or f32 in strict parity mode)

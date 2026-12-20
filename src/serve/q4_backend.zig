@@ -23,7 +23,61 @@ pub const DEFAULT_QWEN4_PREFILL_CHUNK: usize = 8192;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
 pub const MAX_BATCH_SLOTS: usize = qwen4.session.MAX_BATCH_SLOTS;
+pub const MAX_BATCH_VERIFY_ROWS: usize = qwen4.session.MAX_BATCH_VERIFY_ROWS;
 pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 2048;
+
+fn mergeVocabWindow(
+    a: qwen38.dflash2.DFlash2DraftVocabWindow,
+    b: qwen38.dflash2.DFlash2DraftVocabWindow,
+) qwen38.dflash2.DFlash2DraftVocabWindow {
+    if (a.prefix_len == 0 or b.prefix_len == 0) return .full;
+    return .{
+        .prefix_len = @max(a.prefix_len, b.prefix_len),
+        .tail_start = @min(a.tail_start, b.tail_start),
+    };
+}
+
+fn buildQwen4SpecialTokens(
+    cfg: *const qwen4.Qwen4Config,
+    req_eos: ?u32,
+    df_mask: ?u32,
+    out_buf: *[7]u32,
+) []const u32 {
+    var n: usize = 0;
+    out_buf[n] = cfg.eos_token_id;
+    n += 1;
+    for (cfg.stop_token_ids[0..cfg.stop_token_count]) |st| {
+        if (n < out_buf.len) {
+            out_buf[n] = st;
+            n += 1;
+        }
+    }
+    if (req_eos) |eos| {
+        if (n < out_buf.len) {
+            out_buf[n] = eos;
+            n += 1;
+        }
+    }
+    if (df_mask) |m| {
+        if (n < out_buf.len) {
+            out_buf[n] = m;
+            n += 1;
+        }
+    }
+    return out_buf[0..n];
+}
+
+fn argmaxSliceF32(row: []const f32) u32 {
+    var best_idx: usize = 0;
+    var best_val: f32 = -std.math.inf(f32);
+    for (row, 0..) |v, i| {
+        if (v > best_val) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    return @intCast(best_idx);
+}
 
 /// Handover state emitted when a single-stream request yields mid-decode so it can seamlessly
 /// continue in Batch Slot 0 alongside newly arrived concurrent requests.
@@ -31,7 +85,11 @@ pub const BatchHandoverState = struct {
     slot_idx: usize,
     req: Q38pRunRequest,
     sampler: generation.Sampler,
+    spec_rng: generation.SplitMix64 = generation.SplitMix64.init(1),
     penalty_state: generation.TokenPenaltyState,
+    df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController = qwen38.dflash2.AdaptiveDraftVocabController.init(0, &.{}),
+    df_k_ctrl: DFlash2VerifyKController = .{},
+    has_df_state: bool = false,
     cached_tokens: usize,
     emitted: usize,
     next_tok: u32,
@@ -56,9 +114,10 @@ pub const BatchStepFinished = struct {
     outcome: Q38pRunOutcome,
 };
 
-/// Continuous batched MoE decode + interleaved chunked prefill coordinator for `Qwen4ServeEngine`.
+/// Continuous batched MoE speculative decode + interleaved chunked prefill coordinator for `Qwen4ServeEngine`.
 /// Operates exclusively on `Qwen4MetalSession`'s lazy `BatchSlotPool` (`0..MAX_BATCH_SLOTS-1`),
-/// preserving the main session's prefix cache & DFlash-2 state completely untouched.
+/// reusing self-contained prefix cache checkpoints in `admitRequest` and running fused batched
+/// SuffixDecoding + DFlash-2 speculative verification with GPU Split-V Argmax/Top-K!
 pub const Qwen4ContinuousBatch = struct {
     const Phase = enum {
         empty,
@@ -71,7 +130,13 @@ pub const Qwen4ContinuousBatch = struct {
         user_ctx: ?*anyopaque = null,
         req: Q38pRunRequest = undefined,
         sampler: generation.Sampler = undefined,
+        spec_rng: generation.SplitMix64 = generation.SplitMix64.init(1),
         penalty_state: generation.TokenPenaltyState = .{},
+        suffix: ?suffix_draft.AdaptiveSuffixDrafter = null,
+        df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController = qwen38.dflash2.AdaptiveDraftVocabController.init(0, &.{}),
+        df_k_ctrl: DFlash2VerifyKController = .{},
+        has_df_state: bool = false,
+        exact_hit_slot: ?usize = null,
         cached_tokens: usize = 0,
         prefill_off: usize = 0,
         emitted: usize = 0,
@@ -85,16 +150,76 @@ pub const Qwen4ContinuousBatch = struct {
     engine: *Qwen4ServeEngine,
     slots: [MAX_BATCH_SLOTS]Slot = @splat(.{}),
     active_count: usize = 0,
+    taps_configured: bool = false,
+    pending_ing_slots: [MAX_BATCH_SLOTS]usize = undefined,
+    pending_ing_row_offs: [MAX_BATCH_SLOTS]usize = undefined,
+    pending_ing_counts: [MAX_BATCH_SLOTS]usize = undefined,
+    pending_ing_n: usize = 0,
 
     pub fn init(engine: *Qwen4ServeEngine) Qwen4ContinuousBatch {
         return .{ .engine = engine };
     }
 
     pub fn deinit(self: *Qwen4ContinuousBatch) void {
+        self.pending_ing_n = 0;
+        if (self.taps_configured) {
+            self.engine.session.setHiddenTapLayers(&.{}) catch {};
+            self.taps_configured = false;
+        }
+        if (self.activeDFlash2()) |df| {
+            df.setDraftVocabWindow(.full);
+        }
         for (0..MAX_BATCH_SLOTS) |si| {
             if (self.slots[si].phase != .empty) {
                 self.releaseSlot(si);
             }
+        }
+    }
+
+    fn activeDFlash2(self: *Qwen4ContinuousBatch) ?*qwen38.dflash2.DFlash2MetalSession {
+        if (self.engine.config.draft_mode != .cascade) return null;
+        if (self.engine.dflash2_session) |*df| return df;
+        return null;
+    }
+
+    fn useSuffix(self: *const Qwen4ContinuousBatch) bool {
+        return self.engine.config.draft_mode == .cascade;
+    }
+
+    fn ensureTapsConfigured(self: *Qwen4ContinuousBatch) !void {
+        if (self.taps_configured) return;
+        const df = self.activeDFlash2() orelse return;
+        const tids = df.weights.config.targetLayers();
+        if (tids.len == 0 or tids.len > qwen4.session.MAX_TAP_LAYERS) return error.InvalidConfig;
+        var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
+        for (tids, 0..) |tid, ti| tap_u16[ti] = @intCast(tid);
+        try self.engine.session.setHiddenTapLayers(tap_u16[0..tids.len]);
+        self.taps_configured = true;
+    }
+
+    fn flushPendingBatchIngest(self: *Qwen4ContinuousBatch) !void {
+        const n_raw = self.pending_ing_n;
+        self.pending_ing_n = 0;
+        if (n_raw == 0) return;
+        const df = self.activeDFlash2() orelse return;
+        const sess = &self.engine.session;
+        const tb = &(sess.tap_hidden_buf orelse return);
+
+        var ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
+        var ing_offs: [MAX_BATCH_SLOTS]usize = undefined;
+        var ing_cnts: [MAX_BATCH_SLOTS]usize = undefined;
+        var n_act: usize = 0;
+        for (0..n_raw) |i| {
+            const si = self.pending_ing_slots[i];
+            if (si < MAX_BATCH_SLOTS and self.slots[si].phase == .decoding and self.slots[si].has_df_state) {
+                ing_slots[n_act] = si;
+                ing_offs[n_act] = self.pending_ing_row_offs[i];
+                ing_cnts[n_act] = self.pending_ing_counts[i];
+                n_act += 1;
+            }
+        }
+        if (n_act > 0) {
+            try df.ingestBatchTargetContextGpu(ing_slots[0..n_act], tb, ing_offs[0..n_act], ing_cnts[0..n_act]);
         }
     }
 
@@ -119,10 +244,16 @@ pub const Qwen4ContinuousBatch = struct {
     fn releaseSlot(self: *Qwen4ContinuousBatch, slot_idx: usize) void {
         const sl = &self.slots[slot_idx];
         if (sl.phase == .empty) return;
+        if (sl.suffix) |*suf| {
+            suf.deinit();
+            sl.suffix = null;
+        }
         sl.penalty_state.deinit(self.engine.allocator);
         sl.penalty_state = .{};
         sl.phase = .empty;
         sl.user_ctx = null;
+        sl.has_df_state = false;
+        sl.exact_hit_slot = null;
         self.engine.session.releaseBatchSlot(slot_idx);
         self.active_count -= 1;
     }
@@ -150,12 +281,31 @@ pub const Qwen4ContinuousBatch = struct {
     pub fn adoptHandover(self: *Qwen4ContinuousBatch, handover: *BatchHandoverState, user_ctx: *anyopaque) !usize {
         const si = handover.slot_idx;
         if (si >= MAX_BATCH_SLOTS or self.slots[si].phase != .empty) return error.InvalidConfig;
+        try self.ensureTapsConfigured();
+
+        var suf_opt: ?suffix_draft.AdaptiveSuffixDrafter = null;
+        errdefer if (suf_opt) |*s| s.deinit();
+        if (self.useSuffix()) {
+            var suf = try suffix_draft.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = QWEN4_MAX_VERIFY - 1 });
+            errdefer suf.deinit();
+            const seed_start = handover.req.prompt.len -| 4096;
+            try suf.appendTokens(handover.req.prompt[seed_start..]);
+            try suf.appendToken(handover.next_tok);
+            suf_opt = suf;
+        }
+
         self.slots[si] = .{
             .phase = .decoding,
             .user_ctx = user_ctx,
             .req = handover.req,
             .sampler = handover.sampler,
+            .spec_rng = handover.spec_rng,
             .penalty_state = handover.penalty_state,
+            .suffix = suf_opt,
+            .df_vocab_ctrl = handover.df_vocab_ctrl,
+            .df_k_ctrl = handover.df_k_ctrl,
+            .has_df_state = handover.has_df_state,
+            .exact_hit_slot = null,
             .cached_tokens = handover.cached_tokens,
             .prefill_off = handover.req.prompt.len,
             .emitted = handover.emitted,
@@ -170,11 +320,14 @@ pub const Qwen4ContinuousBatch = struct {
         return si;
     }
 
-    /// Validates and admits a text-only request into the first free batch slot (phase = `.prefilling`).
+    /// Validates and admits a text-only request into the first free batch slot (phase = `.prefilling`),
+    /// reusing ANY matching self-contained prefix checkpoint (both exact 0-prefill hits and strict
+    /// prefix hits!) directly into that slot!
     pub fn admitRequest(self: *Qwen4ContinuousBatch, req: Q38pRunRequest, user_ctx: *anyopaque) !usize {
         if (req.prompt.len == 0) return error.EmptyPrompt;
         if (req.preprocessed_images.len > 0) return error.InvalidConfig;
-        const vocab_size = self.engine.weights.config.vocab_size;
+        const cfg = &self.engine.weights.config;
+        const vocab_size = cfg.vocab_size;
         for (req.prompt) |tok| {
             if (tok >= vocab_size) return error.InvalidTokenId;
         }
@@ -188,6 +341,7 @@ pub const Qwen4ContinuousBatch = struct {
             }
         }
         const si = free_si orelse return error.InvalidConfig;
+        try self.ensureTapsConfigured();
 
         const sampler = try generation.Sampler.init(req.sampling);
         var pen_state = generation.TokenPenaltyState{};
@@ -196,17 +350,93 @@ pub const Qwen4ContinuousBatch = struct {
             try pen_state.recordPromptTokens(self.engine.allocator, req.prompt);
         }
 
-        try self.engine.session.resetBatchSlot(si);
-        errdefer self.engine.session.releaseBatchSlot(si);
+        const df_opt = self.activeDFlash2();
+        var suf_opt: ?suffix_draft.AdaptiveSuffixDrafter = null;
+        errdefer if (suf_opt) |*s| s.deinit();
+        if (self.useSuffix()) {
+            var suf = try suffix_draft.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = QWEN4_MAX_VERIFY - 1 });
+            errdefer suf.deinit();
+            const seed_cap: usize = if (df_opt != null) 4096 else 32_768;
+            const seed_start = req.prompt.len -| seed_cap;
+            try suf.appendTokens(req.prompt[seed_start..]);
+            suf_opt = suf;
+        }
 
+        var spec_buf: [7]u32 = undefined;
+        const specials = buildQwen4SpecialTokens(
+            cfg,
+            req.eos_token_id,
+            if (df_opt) |df| df.weights.config.mask_token_id else null,
+            &spec_buf,
+        );
+        var df_vctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(vocab_size, specials);
+        df_vctrl.observePromptTail(req.prompt);
+
+        const sess = &self.engine.session;
+        try sess.resetBatchSlot(si);
+        errdefer sess.releaseBatchSlot(si);
+
+        var cached_toks: usize = 0;
+        var exact_slot: ?usize = null;
+        var has_df_state = (df_opt != null);
+
+        // Scan self-contained prefix checkpoints (`has_qsa_kv == true`) for exact or strict prefix match!
+        var best_ck: ?usize = null;
+        var best_len: usize = 0;
+        var best_exact = false;
+        for (self.engine.prefix_slots, 0..) |psl, ci| {
+            if (!psl.valid or psl.tokens.items.len == 0 or !sess.prefixCheckpointHasQsaKv(ci)) continue;
+            const lcp = Qwen4ServeEngine.longestCommonPrefix(psl.tokens.items, req.prompt);
+            const is_strict = (lcp == psl.tokens.items.len and lcp < req.prompt.len);
+            const is_exact = (lcp == psl.tokens.items.len and lcp == req.prompt.len and psl.has_prefill_logits);
+            if ((is_strict or is_exact) and lcp > best_len) {
+                best_len = lcp;
+                best_ck = ci;
+                best_exact = is_exact;
+            }
+        }
+
+        if (best_ck) |ci| {
+            try sess.restorePrefixCheckpointToBatchSlot(si, ci);
+            self.engine.prefix_use_counter += 1;
+            self.engine.prefix_slots[ci].last_used_seq = self.engine.prefix_use_counter;
+            cached_toks = best_len;
+            if (best_exact) exact_slot = ci;
+            self.engine.prefix_reuse_hits += 1;
+            self.engine.total_cached_prompt_tokens += cached_toks;
+            if (df_opt) |df| {
+                if (df.prefixCheckpointPosAt(ci) == best_len) {
+                    df.restorePrefixCheckpointToBatchSlot(ci, si) catch {
+                        try df.resetBatchSlot(si);
+                        has_df_state = false;
+                    };
+                } else {
+                    try df.resetBatchSlot(si);
+                    has_df_state = false;
+                }
+            }
+        } else {
+            if (df_opt) |df| try df.resetBatchSlot(si);
+        }
+
+        const seed_val: u64 = if (req.sampling.seed != 0)
+            req.sampling.seed
+        else
+            (@as(u64, @intCast(si + 1)) *% 0xBF58476D1CE4E5B9);
         self.slots[si] = .{
             .phase = .prefilling,
             .user_ctx = user_ctx,
             .req = req,
             .sampler = sampler,
+            .spec_rng = generation.SplitMix64.init(seed_val),
             .penalty_state = pen_state,
-            .cached_tokens = 0,
-            .prefill_off = 0,
+            .suffix = suf_opt,
+            .df_vocab_ctrl = df_vctrl,
+            .df_k_ctrl = .{},
+            .has_df_state = has_df_state,
+            .exact_hit_slot = exact_slot,
+            .cached_tokens = cached_toks,
+            .prefill_off = cached_toks,
             .emitted = 0,
             .next_tok = 0,
             .think_forced_close = false,
@@ -250,14 +480,13 @@ pub const Qwen4ContinuousBatch = struct {
         };
     }
 
-    fn recordEmittedToken(self: *Qwen4ContinuousBatch, sl: *Slot, tok: u32, lp: ?generation.TokenLogprob) !void {
-        try sl.req.emitter.push(tok, lp);
-        if (sl.req.sampling.hasPenalties()) {
+    fn observeEmittedToken(self: *Qwen4ContinuousBatch, sl: *Slot, tok: u32, record_pen: bool) !void {
+        if (record_pen and sl.req.sampling.hasPenalties()) {
             try sl.penalty_state.recordGeneratedToken(self.engine.allocator, tok);
         }
         if (sl.req.mask) |m| m.advanceToken(tok);
-        sl.emitted += 1;
-        self.engine.total_tokens_emitted += 1;
+        if (sl.suffix) |*suf| try suf.appendToken(tok);
+        sl.df_vocab_ctrl.observeToken(tok);
         sl.next_tok = tok;
         if (sl.req.think_budget) |tb| {
             if (tb.think_open_token_id) |oid| {
@@ -270,6 +499,48 @@ pub const Qwen4ContinuousBatch = struct {
         }
     }
 
+    fn recordEmittedToken(self: *Qwen4ContinuousBatch, sl: *Slot, tok: u32, lp: ?generation.TokenLogprob) !void {
+        try sl.req.emitter.push(tok, lp);
+        sl.emitted += 1;
+        self.engine.total_tokens_emitted += 1;
+        try self.observeEmittedToken(sl, tok, true);
+    }
+
+    fn completePrefillSlotWithLogits(
+        self: *Qwen4ContinuousBatch,
+        si: usize,
+        row_lg: []const f32,
+        finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished,
+        fin_count: *usize,
+    ) !void {
+        const sess = &self.engine.session;
+        const sl = &self.slots[si];
+        sl.exact_hit_slot = null;
+        if (sl.req.max_new_tokens == 0) {
+            finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
+            fin_count.* += 1;
+            return;
+        }
+        if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+            finished_out[fin_count.*] = self.finishSlot(si, .cancelled);
+            fin_count.* += 1;
+            return;
+        }
+        const first = try self.sampleSlotFromLogits(sl, row_lg);
+        if (self.engine.isStopToken(first.tok, sl.req)) {
+            finished_out[fin_count.*] = self.finishSlot(si, .eos);
+            fin_count.* += 1;
+            return;
+        }
+        try self.recordEmittedToken(sl, first.tok, first.lp);
+        if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+            finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
+            fin_count.* += 1;
+            return;
+        }
+        sl.phase = .decoding;
+    }
+
     /// Advances one chunk of prefill for `slot_idx`. On the final chunk, samples and immediately
     /// emits token 0 so TTFT is minimized, then promotes the slot to `.decoding` (or finishes it).
     pub fn stepPrefillChunk(self: *Qwen4ContinuousBatch, slot_idx: usize, chunk_limit: usize) !?BatchStepFinished {
@@ -278,46 +549,71 @@ pub const Qwen4ContinuousBatch = struct {
         if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
             return self.finishSlot(slot_idx, .cancelled);
         }
+        const vocab_size = self.engine.weights.config.vocab_size;
+        if (sl.exact_hit_slot) |ei| {
+            const pslot = &self.engine.prefix_slots[ei];
+            if (pslot.valid and pslot.has_prefill_logits and pslot.prefill_logits.len == vocab_size) {
+                var tmp_fin: [MAX_BATCH_SLOTS]BatchStepFinished = undefined;
+                var n_fin: usize = 0;
+                try self.completePrefillSlotWithLogits(slot_idx, pslot.prefill_logits, &tmp_fin, &n_fin);
+                return if (n_fin > 0) tmp_fin[0] else null;
+            }
+            sl.exact_hit_slot = null;
+        }
 
+        try self.flushPendingBatchIngest();
         const sess = &self.engine.session;
         const cap = @max(@as(usize, 1), @min(chunk_limit, sess.scfg.max_prefill_chunk));
         const remaining = sl.req.prompt.len - sl.prefill_off;
         const take = nextBalancedChunkLen(remaining, cap);
-        const next_off = sl.prefill_off + take;
+        const start_off = sl.prefill_off;
+        const next_off = start_off + take;
         const is_last = (next_off == sl.req.prompt.len);
 
-        const lg_opt = try sess.prefillSlotChunk(slot_idx, sl.req.prompt[sl.prefill_off..next_off], is_last);
+        const df_opt = self.activeDFlash2();
+        const saved_taps = sess.num_tap_layers;
+        defer sess.num_tap_layers = saved_taps;
+        if (df_opt) |df| {
+            const keep_from = sl.req.prompt.len -| df.ring_cap;
+            if (!sl.has_df_state or next_off <= keep_from) {
+                sess.num_tap_layers = 0;
+            }
+        }
+
+        const lg_opt = try sess.prefillSlotChunk(slot_idx, sl.req.prompt[start_off..next_off], is_last);
+        sess.num_tap_layers = saved_taps;
+
+        if (df_opt) |df| {
+            if (sl.has_df_state) {
+                const keep_from = sl.req.prompt.len -| df.ring_cap;
+                if (next_off <= keep_from) {
+                    try df.advanceBatchSlotContextLen(slot_idx, take);
+                } else if (sess.tap_hidden_buf) |*tb| {
+                    const skip = keep_from -| start_off;
+                    if (skip > 0) try df.advanceBatchSlotContextLen(slot_idx, skip);
+                    try df.ingestBatchTargetContextGpu(&.{slot_idx}, tb, &.{skip}, &.{take - skip});
+                }
+            }
+        }
+
         sl.prefill_off = next_off;
         if (!is_last) return null;
 
-        if (sl.req.max_new_tokens == 0) {
-            return self.finishSlot(slot_idx, .max_tokens);
-        }
-        if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
-            return self.finishSlot(slot_idx, .cancelled);
-        }
-
-        const first = try self.sampleSlotFromLogits(sl, lg_opt.?);
-        if (self.engine.isStopToken(first.tok, sl.req)) {
-            return self.finishSlot(slot_idx, .eos);
-        }
-        try self.recordEmittedToken(sl, first.tok, first.lp);
-        if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(slot_idx) + 1 >= sess.scfg.max_seq) {
-            return self.finishSlot(slot_idx, .max_tokens);
-        }
-        sl.phase = .decoding;
-        return null;
+        var tmp_fin: [MAX_BATCH_SLOTS]BatchStepFinished = undefined;
+        var n_fin: usize = 0;
+        try self.completePrefillSlotWithLogits(slot_idx, lg_opt.?, &tmp_fin, &n_fin);
+        return if (n_fin > 0) tmp_fin[0] else null;
     }
 
-    /// Packed multi-slot prefill step: when `>= 2` slots are `.prefilling`, concatenates their
-    /// chunks into ONE `prefillBatchSlots` forward pass so all 35 GiB of MoE/dense weights and
-    /// `lm_head` are read ONCE across all concurrent prompts! Immediately emits token 0 for every
-    /// prompt that finishes in this step.
+    /// Packed multi-slot prefill step: resolves exact prefix-cache hits with 0 GPU prefill tokens,
+    /// concatenates remaining `.prefilling` chunks into ONE `prefillBatchSlots` forward pass (reading
+    /// 35 GiB weights ONCE across all concurrent prompts!), and streams in-window hidden taps into DFlash-2!
     pub fn stepPrefillBatch(
         self: *Qwen4ContinuousBatch,
         total_budget: usize,
         finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished,
     ) !usize {
+        const vocab_size = self.engine.weights.config.vocab_size;
         var fin_count: usize = 0;
         var slot_ids: [MAX_BATCH_SLOTS]usize = undefined;
         var n_pref: usize = 0;
@@ -331,6 +627,15 @@ pub const Qwen4ContinuousBatch = struct {
                 fin_count += 1;
                 continue;
             }
+            if (sl.exact_hit_slot) |ei| {
+                const pslot = &self.engine.prefix_slots[ei];
+                if (pslot.valid and pslot.has_prefill_logits and pslot.prefill_logits.len == vocab_size) {
+                    try self.completePrefillSlotWithLogits(si, pslot.prefill_logits, finished_out, &fin_count);
+                    continue;
+                }
+                sl.exact_hit_slot = null;
+            }
+            if (sl.prefill_off >= sl.req.prompt.len) continue;
             slot_ids[n_pref] = si;
             sum_rem += (sl.req.prompt.len - sl.prefill_off);
             n_pref += 1;
@@ -344,17 +649,12 @@ pub const Qwen4ContinuousBatch = struct {
             return fin_count;
         }
 
+        try self.flushPendingBatchIngest();
+
         const sess = &self.engine.session;
-        const vocab_size = self.engine.weights.config.vocab_size;
         const budget = @max(n_pref, @min(total_budget, sess.max_batch));
+        const df_opt = self.activeDFlash2();
 
-        var tok_slices: [MAX_BATCH_SLOTS][]const u32 = undefined;
-        var comp_lg: [MAX_BATCH_SLOTS]bool = undefined;
-        var used_m: usize = 0;
-
-        // When total remaining prompt tokens exceed `budget`, sort shortest-remaining-first
-        // and pack greedily (leaving >= 1 token per remaining slot) so short prompts finish
-        // and emit token 0 on pass 1 while utilizing 100% of the budget.
         if (sum_rem > budget) {
             for (1..n_pref) |i| {
                 const key_si = slot_ids[i];
@@ -370,6 +670,13 @@ pub const Qwen4ContinuousBatch = struct {
             }
         }
 
+        var tok_slices: [MAX_BATCH_SLOTS][]const u32 = undefined;
+        var comp_lg: [MAX_BATCH_SLOTS]bool = undefined;
+        var row_offs: [MAX_BATCH_SLOTS]usize = undefined;
+        var lens: [MAX_BATCH_SLOTS]usize = undefined;
+        var used_m: usize = 0;
+        var any_in_df_win = false;
+
         for (0..n_pref) |bi| {
             const si = slot_ids[bi];
             const sl = &self.slots[si];
@@ -381,60 +688,93 @@ pub const Qwen4ContinuousBatch = struct {
                 const max_here = budget - used_m - slots_left;
                 break :blk @min(rem, max_here);
             };
+            row_offs[bi] = used_m;
+            lens[bi] = take;
             tok_slices[bi] = sl.req.prompt[sl.prefill_off .. sl.prefill_off + take];
             comp_lg[bi] = (sl.prefill_off + take == sl.req.prompt.len);
+            if (df_opt) |df| {
+                if (sl.has_df_state) {
+                    const keep_from = sl.req.prompt.len -| df.ring_cap;
+                    if (sl.prefill_off + take > keep_from) any_in_df_win = true;
+                }
+            }
             used_m += take;
         }
 
+        const saved_taps = sess.num_tap_layers;
+        defer sess.num_tap_layers = saved_taps;
+        if (df_opt != null and !any_in_df_win) {
+            sess.num_tap_layers = 0;
+        }
+
         const all_logits = try sess.prefillBatchSlots(slot_ids[0..n_pref], tok_slices[0..n_pref], comp_lg[0..n_pref]);
+        sess.num_tap_layers = saved_taps;
+
+        if (df_opt) |df| {
+            if (sess.tap_hidden_buf) |*tb| {
+                var ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
+                var ing_offs: [MAX_BATCH_SLOTS]usize = undefined;
+                var ing_lens: [MAX_BATCH_SLOTS]usize = undefined;
+                var n_ing: usize = 0;
+                for (0..n_pref) |bi| {
+                    const si = slot_ids[bi];
+                    const sl = &self.slots[si];
+                    if (!sl.has_df_state) continue;
+                    const start = sl.prefill_off;
+                    const end = start + lens[bi];
+                    const keep_from = sl.req.prompt.len -| df.ring_cap;
+                    if (end <= keep_from) {
+                        try df.advanceBatchSlotContextLen(si, lens[bi]);
+                    } else {
+                        const skip = keep_from -| start;
+                        if (skip > 0) try df.advanceBatchSlotContextLen(si, skip);
+                        ing_slots[n_ing] = si;
+                        ing_offs[n_ing] = row_offs[bi] + skip;
+                        ing_lens[n_ing] = lens[bi] - skip;
+                        n_ing += 1;
+                    }
+                }
+                if (n_ing > 0) {
+                    try df.ingestBatchTargetContextGpu(ing_slots[0..n_ing], tb, ing_offs[0..n_ing], ing_lens[0..n_ing]);
+                }
+            }
+        }
+
         var lg_idx: usize = 0;
         for (0..n_pref) |bi| {
             const si = slot_ids[bi];
             const sl = &self.slots[si];
-            sl.prefill_off += tok_slices[bi].len;
+            sl.prefill_off += lens[bi];
             if (!comp_lg[bi]) continue;
 
             const row_lg = all_logits[lg_idx * vocab_size ..][0..vocab_size];
             lg_idx += 1;
-
-            if (sl.req.max_new_tokens == 0) {
-                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                fin_count += 1;
-                continue;
-            }
-            if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
-                finished_out[fin_count] = self.finishSlot(si, .cancelled);
-                fin_count += 1;
-                continue;
-            }
-            const first = try self.sampleSlotFromLogits(sl, row_lg);
-            if (self.engine.isStopToken(first.tok, sl.req)) {
-                finished_out[fin_count] = self.finishSlot(si, .eos);
-                fin_count += 1;
-                continue;
-            }
-            try self.recordEmittedToken(sl, first.tok, first.lp);
-            if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
-                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                fin_count += 1;
-                continue;
-            }
-            sl.phase = .decoding;
+            try self.completePrefillSlotWithLogits(si, row_lg, finished_out, &fin_count);
         }
         return fin_count;
     }
 
-    /// Executes one true continuous batched MoE decode step across all active `.decoding` slots (`B in 1..8`).
-    /// Returns the number of slots that finished during this step, written into `finished_out[0..count]`.
+    /// Executes ONE Batched Continuous Speculative Verification step across all active `.decoding` slots:
+    /// 1. Per-slot Tier-1 SuffixDecoding + Tier-2 fused single-CB Batched DFlash-2 (`ingestAndDraftBatchStep`)
+    ///    with MoE-calibrated draft caps (`B=1: 7..15`, `B=2: 7`, `B=3..4: 5`, `B=5..8: 3`).
+    /// 2. ONE 40-layer Qwen4 MoE verify pass with GPU Split-V Argmax (`greedy`), GPU Split-V Top-K (`top_k`),
+    ///    GPU Split-V Top-K + `sum_exp` (`top_p`/`min_p`), or full FP32 fallback (penalties/logprobs/mask).
+    /// 3. Per-slot exact greedy/lossless-stochastic verification, O(1) ping-pong `commitBatchSlotVerify`,
+    ///    coalesced `emitter.pushBatch`, and deferred tap tracking for the next fused DFlash-2 step!
     pub fn stepDecode(self: *Qwen4ContinuousBatch, finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished) !usize {
         const sess = &self.engine.session;
         const vocab_size = self.engine.weights.config.vocab_size;
+        const df_opt = self.activeDFlash2();
 
         var fin_count: usize = 0;
         var slot_ids: [MAX_BATCH_SLOTS]usize = undefined;
-        var cur_toks: [MAX_BATCH_SLOTS]u32 = undefined;
+        var saved_pos: [MAX_BATCH_SLOTS]usize = undefined;
         var b_len: usize = 0;
         var all_fast_greedy = true;
+        var all_uniform_topk = true;
+        var uniform_topk_k: usize = 0;
+        var all_uniform_sumexp = true;
+        var uniform_temp: f32 = 0.0;
 
         for (0..MAX_BATCH_SLOTS) |si| {
             const sl = &self.slots[si];
@@ -445,7 +785,8 @@ pub const Qwen4ContinuousBatch = struct {
                 fin_count += 1;
                 continue;
             }
-            if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+            const cur_p = sess.batchSlotPos(si);
+            if (sl.emitted >= sl.req.max_new_tokens or cur_p + 1 >= sess.scfg.max_seq) {
                 finished_out[fin_count] = self.finishSlot(si, .max_tokens);
                 fin_count += 1;
                 continue;
@@ -456,19 +797,31 @@ pub const Qwen4ContinuousBatch = struct {
                 if (sl.in_think and sl.think_tokens_emitted >= tb.max_thinking_tokens and tb.close_tokens.len > 0) {
                     sl.in_think = false;
                     sl.think_forced_close = true;
+                    try self.flushPendingBatchIngest();
                     _ = try sess.prefillSlotChunk(si, &.{sl.next_tok}, false);
+                    if (df_opt) |df| {
+                        if (sl.has_df_state) {
+                            if (sess.tap_hidden_buf) |*tb_buf| {
+                                try df.ingestBatchTargetContextGpu(&.{si}, tb_buf, &.{0}, &.{1});
+                            }
+                        }
+                    }
                     var hit_limit = false;
                     for (tb.close_tokens, 0..) |ct, ci| {
                         if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
                             hit_limit = true;
                             break;
                         }
-                        try sl.req.emitter.push(ct, null);
-                        sl.emitted += 1;
-                        self.engine.total_tokens_emitted += 1;
-                        sl.next_tok = ct;
+                        try self.recordEmittedToken(sl, ct, null);
                         const is_last_close = (ci + 1 == tb.close_tokens.len);
                         const lg_opt = try sess.prefillSlotChunk(si, &.{ct}, is_last_close);
+                        if (df_opt) |df| {
+                            if (sl.has_df_state) {
+                                if (sess.tap_hidden_buf) |*tb_buf| {
+                                    try df.ingestBatchTargetContextGpu(&.{si}, tb_buf, &.{0}, &.{1});
+                                }
+                            }
+                        }
                         if (is_last_close) {
                             @memcpy(self.engine.logits_scratch, lg_opt.?);
                         }
@@ -493,17 +846,255 @@ pub const Qwen4ContinuousBatch = struct {
                 }
             }
 
-            if (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or sl.req.return_logprobs or sl.req.mask != null) {
+            const s_cfg = sl.req.sampling;
+            const no_extra = !s_cfg.hasPenalties() and !sl.req.return_logprobs and sl.req.mask == null;
+            if (!no_extra or s_cfg.mode != .greedy) {
                 all_fast_greedy = false;
             }
+            if (!no_extra or s_cfg.mode != .stochastic) {
+                all_uniform_topk = false;
+                all_uniform_sumexp = false;
+            } else {
+                if (s_cfg.top_k) |tk| {
+                    if (tk >= 2 and tk <= qwen4.metal_kernels.TOPK_SPLITV_MAX_K) {
+                        if (uniform_topk_k == 0) {
+                            uniform_topk_k = tk;
+                        } else if (uniform_topk_k != tk) {
+                            all_uniform_topk = false;
+                        }
+                    } else {
+                        all_uniform_topk = false;
+                    }
+                    all_uniform_sumexp = false;
+                } else {
+                    all_uniform_topk = false;
+                    if (s_cfg.top_p < 1.0 or s_cfg.min_p > 0.0) {
+                        if (uniform_temp == 0.0) {
+                            uniform_temp = s_cfg.temperature;
+                        } else if (uniform_temp != s_cfg.temperature) {
+                            all_uniform_sumexp = false;
+                        }
+                    } else {
+                        all_uniform_sumexp = false;
+                    }
+                }
+            }
+
             slot_ids[b_len] = si;
-            cur_toks[b_len] = sl.next_tok;
+            saved_pos[b_len] = cur_p;
             b_len += 1;
         }
 
-        if (b_len == 0) return fin_count;
+        if (b_len == 0) {
+            self.pending_ing_n = 0;
+            return fin_count;
+        }
 
-        if (all_fast_greedy) {
+        // Phase 1: Per-slot draft planning (Tier-1 Suffix + Tier-2 Batched DFlash-2) with MoE-calibrated width caps
+        const moe_k_cap: usize = switch (b_len) {
+            1, 2 => @min(QWEN4_MAX_VERIFY - 1, @max(@as(usize, 7), self.engine.config.draft_k)),
+            3, 4 => 7,
+            5, 6 => 5,
+            else => 4,
+        };
+        const max_verify_m = @min(QWEN4_MAX_VERIFY, sess.scfg.max_verify_tokens);
+        const hard_k_max = @min(moe_k_cap, max_verify_m -| 1);
+
+        var verify_bufs: [MAX_BATCH_SLOTS][QWEN4_MAX_VERIFY]u32 = undefined;
+        var slot_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var want_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_df_cap: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_used_suffix: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_want_df: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_used_df: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_df_eff_dl: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_df_res: [MAX_BATCH_SLOTS]qwen38.dflash2.DFlash2DraftResult = undefined;
+
+        for (0..b_len) |bi| {
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
+            verify_bufs[bi][0] = sl.next_tok;
+
+            const can_spec = (self.engine.config.draft_mode == .cascade) and
+                sl.req.mask == null and !sl.req.return_logprobs and sl.req.think_budget == null;
+            if (!can_spec or hard_k_max == 0) continue;
+
+            const rem_gen = sl.req.max_new_tokens - sl.emitted;
+            const rem_ctx = (sess.scfg.max_seq - 1) -| saved_pos[bi];
+            const slot_cap = @min(hard_k_max, @min(rem_gen, rem_ctx) -| 1);
+            if (slot_cap == 0) continue;
+
+            if (sl.suffix) |*suf| {
+                const max_suf = @min(max_verify_m -| 1, @min(rem_gen, rem_ctx) -| 1);
+                const min_suf: usize = if (df_opt != null and sl.has_df_state) 3 else 2;
+                if (max_suf >= min_suf) {
+                    const prop = suf.propose(max_suf);
+                    if (prop.shouldUse() and prop.len >= min_suf) {
+                        @memcpy(verify_bufs[bi][1 .. 1 + prop.len], prop.slice());
+                        want_k[bi] = prop.len;
+                        slot_used_suffix[bi] = true;
+                        continue;
+                    }
+                }
+            }
+
+            if (sl.has_df_state) {
+                if (df_opt) |df| {
+                    const df_cap = @min(@min(self.engine.config.draft_k, df.draftLen()), slot_cap);
+                    slot_df_cap[bi] = df_cap;
+                    if (b_len >= 2) {
+                        if (df_cap > 0) {
+                            want_k[bi] = df_cap;
+                            slot_want_df[bi] = true;
+                        }
+                    } else if (df_cap > 0 and !sl.df_k_ctrl.shouldSkipDraft()) {
+                        want_k[bi] = sl.df_k_ctrl.draftLimit(df_cap);
+                        slot_want_df[bi] = true;
+                    }
+                }
+            }
+        }
+
+        // Water-fill `MAX_BATCH_VERIFY_ROWS - b_len` rows fairly across all wanting slots!
+        var alloc_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var rem_budget: usize = MAX_BATCH_VERIFY_ROWS -| b_len;
+        while (rem_budget > 0) {
+            var progressed = false;
+            for (0..b_len) |bi| {
+                if (alloc_k[bi] < want_k[bi] and rem_budget > 0) {
+                    alloc_k[bi] += 1;
+                    rem_budget -= 1;
+                    progressed = true;
+                }
+            }
+            if (!progressed) break;
+        }
+
+        var df_req_slots: [MAX_BATCH_SLOTS]usize = undefined;
+        var df_req_bi: [MAX_BATCH_SLOTS]usize = undefined;
+        var df_req_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
+        var df_req_samplings: [MAX_BATCH_SLOTS]?generation.SamplingConfig = undefined;
+        var df_req_rngs: [MAX_BATCH_SLOTS]?*generation.SplitMix64 = undefined;
+        var n_df_req: usize = 0;
+        var df_batch_max_k: usize = 0;
+        var merged_win: ?qwen38.dflash2.DFlash2DraftVocabWindow = null;
+
+        for (0..b_len) |bi| {
+            if (slot_used_suffix[bi]) {
+                if (alloc_k[bi] >= 2) {
+                    slot_k[bi] = alloc_k[bi];
+                } else {
+                    slot_used_suffix[bi] = false;
+                }
+            } else if (slot_want_df[bi] and alloc_k[bi] > 0) {
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                df_req_slots[n_df_req] = si;
+                df_req_bi[n_df_req] = bi;
+                df_req_anchors[n_df_req] = sl.next_tok;
+                const is_g = (sl.req.sampling.mode == .greedy);
+                df_req_samplings[n_df_req] = if (is_g) null else sl.req.sampling;
+                df_req_rngs[n_df_req] = if (is_g) null else &sl.spec_rng;
+                slot_df_eff_dl[bi] = alloc_k[bi];
+                if (alloc_k[bi] > df_batch_max_k) df_batch_max_k = alloc_k[bi];
+                const w = sl.df_vocab_ctrl.currentWindow();
+                merged_win = if (merged_win) |mw| mergeVocabWindow(mw, w) else w;
+                n_df_req += 1;
+            }
+        }
+
+        if (n_df_req > 0) {
+            const df = df_opt.?;
+            df.setDraftVocabWindow(merged_win orelse .full);
+            defer df.setDraftVocabWindow(.full);
+            var df_out: [MAX_BATCH_SLOTS]qwen38.dflash2.DFlash2DraftResult = undefined;
+            var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
+            const shared_ref = try sess.sharedDFlash2Ref(&lm_head_view);
+
+            var act_ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
+            var act_ing_offs: [MAX_BATCH_SLOTS]usize = undefined;
+            var act_ing_cnts: [MAX_BATCH_SLOTS]usize = undefined;
+            var n_act_ing: usize = 0;
+            const n_raw = self.pending_ing_n;
+            self.pending_ing_n = 0;
+            for (0..n_raw) |i| {
+                const psi = self.pending_ing_slots[i];
+                if (psi < MAX_BATCH_SLOTS and self.slots[psi].phase == .decoding and self.slots[psi].has_df_state) {
+                    act_ing_slots[n_act_ing] = psi;
+                    act_ing_offs[n_act_ing] = self.pending_ing_row_offs[i];
+                    act_ing_cnts[n_act_ing] = self.pending_ing_counts[i];
+                    n_act_ing += 1;
+                }
+            }
+            const tb_ptr: *const metal.Buffer = if (sess.tap_hidden_buf) |*tb| tb else &df.ctx_taps_buf;
+            try df.ingestAndDraftBatchStep(
+                act_ing_slots[0..n_act_ing],
+                tb_ptr,
+                act_ing_offs[0..n_act_ing],
+                act_ing_cnts[0..n_act_ing],
+                df_req_slots[0..n_df_req],
+                df_req_anchors[0..n_df_req],
+                df_batch_max_k,
+                shared_ref,
+                df_req_samplings[0..n_df_req],
+                df_req_rngs[0..n_df_req],
+                df_out[0..n_df_req],
+            );
+
+            for (0..n_df_req) |di| {
+                const bi = df_req_bi[di];
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                const avail = @min(df_out[di].len, alloc_k[bi]);
+                if (avail > 0) {
+                    const k_take: usize = if (b_len == 1)
+                        sl.df_k_ctrl.resolveVerifyKForContext(df_out[di].slot_probs[0..avail], avail, saved_pos[bi])
+                    else blk: {
+                        // In B >= 2 MoE batches, trim hopeless tail drafts (cumulative prob < 0.08)
+                        // so novel slots don't bloat total M and expert fan-out for peer streams!
+                        var k_keep: usize = 0;
+                        var cum_p: f32 = 1.0;
+                        for (0..avail) |j| {
+                            const p = if (std.math.isFinite(df_out[di].slot_probs[j])) df_out[di].slot_probs[j] else 0.0;
+                            cum_p *= p;
+                            if (j == 0 and p < 0.12) break;
+                            if (j > 0 and cum_p < 0.08) break;
+                            k_keep = j + 1;
+                        }
+                        break :blk k_keep;
+                    };
+                    if (k_take > 0) {
+                        @memcpy(verify_bufs[bi][1 .. 1 + k_take], df_out[di].tokens[0..k_take]);
+                        slot_k[bi] = k_take;
+                        slot_used_df[bi] = true;
+                        slot_df_res[bi] = df_out[di];
+                    } else if (b_len == 1) {
+                        sl.df_k_ctrl.recordEarlyExit(slot_df_cap[bi]);
+                    }
+                }
+            }
+        } else {
+            try self.flushPendingBatchIngest();
+        }
+
+        // Phase 2: Pack verification slices and run ONE 40-layer Qwen4 MoE verify pass!
+        var tok_slices: [MAX_BATCH_SLOTS][]const u32 = undefined;
+        var row_offs: [MAX_BATCH_SLOTS]usize = undefined;
+        var total_m: usize = 0;
+        var any_spec = false;
+        for (0..b_len) |bi| {
+            row_offs[bi] = total_m;
+            const m_b = 1 + slot_k[bi];
+            tok_slices[bi] = verify_bufs[bi][0..m_b];
+            total_m += m_b;
+            if (slot_k[bi] > 0) any_spec = true;
+            self.engine.total_spec_proposed += slot_k[bi];
+        }
+
+        // Pure M=1 fallback path when no slot has drafts AND DFlash-2 isn't capturing taps
+        if (!any_spec and df_opt == null and all_fast_greedy) {
+            var cur_toks: [MAX_BATCH_SLOTS]u32 = undefined;
+            for (0..b_len) |bi| cur_toks[bi] = verify_bufs[bi][0];
             const argmax_toks = try sess.decodeBatchStepGreedy(slot_ids[0..b_len], cur_toks[0..b_len]);
             for (0..b_len) |bi| {
                 const si = slot_ids[bi];
@@ -520,29 +1111,252 @@ pub const Qwen4ContinuousBatch = struct {
                     fin_count += 1;
                 }
             }
+            return fin_count;
+        }
+
+        var argmax_all: []const u32 = &.{};
+        var topk_res: ?qwen4.session.VerifyTopKResult = null;
+        var sumexp_res: ?qwen4.session.VerifyTopKStatsResult = null;
+        var logits_all: []const f32 = &.{};
+
+        if (all_fast_greedy) {
+            argmax_all = try sess.verifyBatchSlotsGreedy(slot_ids[0..b_len], tok_slices[0..b_len]);
+        } else if (all_uniform_topk and uniform_topk_k >= 2) {
+            topk_res = try sess.verifyBatchSlotsTopK(slot_ids[0..b_len], tok_slices[0..b_len], uniform_topk_k);
+        } else if (all_uniform_sumexp and uniform_temp > 0.0) {
+            sumexp_res = try sess.verifyBatchSlotsTopKWithSumExp(
+                slot_ids[0..b_len],
+                tok_slices[0..b_len],
+                qwen4.metal_kernels.TOPK_SPLITV_MAX_K,
+                uniform_temp,
+            );
         } else {
-            const all_logits = try sess.decodeBatchStep(slot_ids[0..b_len], cur_toks[0..b_len]);
-            for (0..b_len) |bi| {
-                const si = slot_ids[bi];
-                const sl = &self.slots[si];
-                const row_lg = all_logits[bi * vocab_size ..][0..vocab_size];
-                const sampled = try self.sampleSlotFromLogits(sl, row_lg);
-                if (self.engine.isStopToken(sampled.tok, sl.req)) {
-                    finished_out[fin_count] = self.finishSlot(si, .eos);
-                    fin_count += 1;
-                    continue;
+            logits_all = try sess.verifyBatchSlots(slot_ids[0..b_len], tok_slices[0..b_len]);
+        }
+
+        // Phase 3: Per-slot verification, commitBatchSlotVerify, coalesced emission, and deferred DFlash-2 taps
+        var n_ing: usize = 0;
+
+        for (0..b_len) |bi| {
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
+            const k_b = slot_k[bi];
+            const ro = row_offs[bi];
+            const m_b = 1 + k_b;
+
+            var accepted: usize = 0;
+            var bonus_tok: u32 = 0;
+            var bonus_lp: ?generation.TokenLogprob = null;
+            var pen_recorded_in_verify = false;
+
+            if (all_fast_greedy) {
+                const row_am = argmax_all[ro .. ro + m_b];
+                while (accepted < k_b and row_am[accepted] == verify_bufs[bi][1 + accepted]) : (accepted += 1) {}
+                bonus_tok = row_am[accepted];
+            } else if (topk_res) |tk| {
+                const tk_k = tk.top_k;
+                var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                const sparse_opt: ?[]const speculative.SparseDraftDist = if (k_b > 0 and slot_used_df[bi] and slot_df_res[bi].top_k > 0) sblk: {
+                    for (0..k_b) |j| {
+                        sparse_dists[j] = .{
+                            .ids = slot_df_res[bi].topk_ids[j][0..slot_df_res[bi].top_k],
+                            .probs = slot_df_res[bi].topk_probs[j][0..slot_df_res[bi].top_k],
+                        };
+                    }
+                    break :sblk sparse_dists[0..k_b];
+                } else null;
+                const v_out = try speculative.verifySparseStochasticFromTopK(
+                    self.engine.allocator,
+                    verify_bufs[bi][1 .. 1 + k_b],
+                    sparse_opt,
+                    tk.ids[ro * tk_k .. (ro + m_b) * tk_k],
+                    tk.vals[ro * tk_k .. (ro + m_b) * tk_k],
+                    tk.flags[ro .. ro + m_b],
+                    tk_k,
+                    tk.logits[ro * vocab_size .. (ro + m_b) * vocab_size],
+                    vocab_size,
+                    sl.req.sampling,
+                    &sl.spec_rng,
+                );
+                accepted = v_out.accepted_count;
+                bonus_tok = v_out.next_token;
+            } else if (sumexp_res) |sr| {
+                const tk_k = sr.top_k;
+                var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                const sparse_opt: ?[]const speculative.SparseDraftDist = if (k_b > 0 and slot_used_df[bi] and slot_df_res[bi].top_k > 0) sblk: {
+                    for (0..k_b) |j| {
+                        sparse_dists[j] = .{
+                            .ids = slot_df_res[bi].topk_ids[j][0..slot_df_res[bi].top_k],
+                            .probs = slot_df_res[bi].topk_probs[j][0..slot_df_res[bi].top_k],
+                        };
+                    }
+                    break :sblk sparse_dists[0..k_b];
+                } else null;
+                const v_out = try speculative.verifySparseStochasticFromTopKWithSumExp(
+                    self.engine.allocator,
+                    verify_bufs[bi][1 .. 1 + k_b],
+                    sparse_opt,
+                    sr.ids[ro * tk_k .. (ro + m_b) * tk_k],
+                    sr.vals[ro * tk_k .. (ro + m_b) * tk_k],
+                    sr.flags[ro .. ro + m_b],
+                    sr.sum_exp[ro .. ro + m_b],
+                    tk_k,
+                    sr.logits[ro * vocab_size .. (ro + m_b) * vocab_size],
+                    vocab_size,
+                    sl.req.sampling,
+                    &sl.spec_rng,
+                );
+                accepted = v_out.accepted_count;
+                bonus_tok = v_out.next_token;
+            } else {
+                const slot_logits = logits_all[ro * vocab_size .. (ro + m_b) * vocab_size];
+                const slot_has_pen = sl.req.sampling.hasPenalties();
+                if (k_b == 0) {
+                    const sampled = try self.sampleSlotFromLogits(sl, slot_logits[0..vocab_size]);
+                    bonus_tok = sampled.tok;
+                    bonus_lp = sampled.lp;
+                } else if (sl.req.sampling.mode == .greedy) {
+                    if (slot_has_pen) {
+                        const v_out = try verifyGreedyWithPenalties(
+                            self.engine.allocator,
+                            verify_bufs[bi][1 .. 1 + k_b],
+                            slot_logits,
+                            vocab_size,
+                            sl.req.sampling,
+                            &sl.penalty_state,
+                            self.engine.logits_scratch,
+                        );
+                        accepted = v_out.accepted_count;
+                        bonus_tok = v_out.next_token;
+                        pen_recorded_in_verify = true;
+                    } else {
+                        while (accepted < k_b) : (accepted += 1) {
+                            const am = argmaxSliceF32(slot_logits[accepted * vocab_size ..][0..vocab_size]);
+                            if (am != verify_bufs[bi][1 + accepted]) {
+                                bonus_tok = am;
+                                break;
+                            }
+                        }
+                        if (accepted == k_b) {
+                            bonus_tok = argmaxSliceF32(slot_logits[k_b * vocab_size ..][0..vocab_size]);
+                        }
+                    }
+                } else {
+                    var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                    const sparse_opt: ?[]const speculative.SparseDraftDist = if (slot_used_df[bi] and slot_df_res[bi].top_k > 0) sblk: {
+                        for (0..k_b) |j| {
+                            sparse_dists[j] = .{
+                                .ids = slot_df_res[bi].topk_ids[j][0..slot_df_res[bi].top_k],
+                                .probs = slot_df_res[bi].topk_probs[j][0..slot_df_res[bi].top_k],
+                            };
+                        }
+                        break :sblk sparse_dists[0..k_b];
+                    } else null;
+                    const v_out = if (slot_has_pen) pblk: {
+                        pen_recorded_in_verify = true;
+                        break :pblk try verifySparseStochasticWithPenalties(
+                            self.engine.allocator,
+                            verify_bufs[bi][1 .. 1 + k_b],
+                            sparse_opt,
+                            slot_logits,
+                            vocab_size,
+                            sl.req.sampling,
+                            &sl.penalty_state,
+                            self.engine.logits_scratch,
+                            &sl.spec_rng,
+                        );
+                    } else try speculative.verifySparseStochastic(
+                        self.engine.allocator,
+                        verify_bufs[bi][1 .. 1 + k_b],
+                        sparse_opt,
+                        slot_logits,
+                        vocab_size,
+                        sl.req.sampling,
+                        &sl.spec_rng,
+                    );
+                    accepted = v_out.accepted_count;
+                    bonus_tok = v_out.next_token;
                 }
-                try self.recordEmittedToken(sl, sampled.tok, sampled.lp);
-                if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
-                    finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                    fin_count += 1;
+            }
+
+            self.engine.total_spec_accepted += accepted;
+            if (slot_used_suffix[bi]) {
+                if (sl.suffix) |*suf| suf.recordOutcome(k_b, accepted);
+            }
+            if (slot_used_df[bi]) {
+                sl.df_k_ctrl.recordVerifiedStep(slot_df_eff_dl[bi], k_b, accepted, slot_df_cap[bi]);
+            }
+
+            // Build coalesced emission burst (accepted drafts + bonus token, stopping cleanly on EOS / limits)
+            var burst_toks: [QWEN4_MAX_VERIFY]u32 = undefined;
+            var burst_lps: [QWEN4_MAX_VERIFY]generation.TokenLogprob = undefined;
+            var burst_len: usize = 0;
+            var emitted_drafts: usize = 0;
+            var stop_idx: ?usize = null;
+
+            for (0..accepted) |j| {
+                const tok = verify_bufs[bi][1 + j];
+                if (self.engine.isStopToken(tok, sl.req)) {
+                    stop_idx = j;
+                    break;
                 }
+                burst_toks[burst_len] = tok;
+                burst_len += 1;
+                emitted_drafts += 1;
+                try self.observeEmittedToken(sl, tok, !pen_recorded_in_verify);
+                if (sl.emitted + burst_len >= sl.req.max_new_tokens) break;
+            }
+
+            const commit_n = if (stop_idx) |stp| (1 + stp + 1) else (1 + emitted_drafts);
+            try sess.commitBatchSlotVerify(si, commit_n);
+
+            const will_emit_bonus = (stop_idx == null) and
+                (sl.emitted + burst_len < sl.req.max_new_tokens) and
+                !self.engine.isStopToken(bonus_tok, sl.req);
+            if (will_emit_bonus) {
+                burst_toks[burst_len] = bonus_tok;
+                if (bonus_lp) |lp| burst_lps[burst_len] = lp;
+                burst_len += 1;
+                try self.observeEmittedToken(sl, bonus_tok, true);
+            }
+
+            if (burst_len > 0) {
+                try sl.req.emitter.pushBatch(
+                    burst_toks[0..burst_len],
+                    if (sl.req.return_logprobs and k_b == 0) burst_lps[0..burst_len] else null,
+                );
+                sl.emitted += burst_len;
+                self.engine.total_tokens_emitted += burst_len;
+            }
+
+            if (stop_idx != null or (!will_emit_bonus and sl.emitted < sl.req.max_new_tokens)) {
+                finished_out[fin_count] = self.finishSlot(si, .eos);
+                fin_count += 1;
+            } else if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                fin_count += 1;
+            } else if (df_opt != null and sl.has_df_state) {
+                self.pending_ing_slots[n_ing] = si;
+                self.pending_ing_row_offs[n_ing] = ro;
+                self.pending_ing_counts[n_ing] = commit_n;
+                n_ing += 1;
             }
         }
 
+        self.pending_ing_n = n_ing;
         return fin_count;
     }
 };
+
+pub fn dflash2BlockSizeOverride(cfg: qwen38.dflash2.DFlash2Config) ?usize {
+    if (cfg.hidden_size >= 1024 and
+        cfg.sliding_window >= qwen38.dflash2.MAX_DFLASH2_BLOCK and
+        cfg.block_size < qwen38.dflash2.MAX_DFLASH2_BLOCK)
+    {
+        return qwen38.dflash2.MAX_DFLASH2_BLOCK;
+    }
+    return null;
+}
 
 pub const Qwen4ServeConfig = struct {
     max_context_tokens: usize = DEFAULT_QWEN4_MAX_CONTEXT,
@@ -550,14 +1364,17 @@ pub const Qwen4ServeConfig = struct {
     prefill_chunk: usize = DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_precision: KvPrecision = .i8,
     draft_mode: DraftMode = .cascade,
-    draft_k: usize = 7,
+    draft_k: usize = 15,
     dflash2_dir: ?[]const u8 = null,
     use_wy64_prefill: bool = true,
 };
 
-/// Measured Apple M5 Max pure-8-bit (`HINT8-PC` + indirect MoE) Qwen4-35B-A3B short-context
-/// verify step latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..7`).
-pub const VERIFY_STEP_TIME_MS = [8]f64{ 5.85, 8.05, 10.40, 12.10, 13.50, 14.80, 16.00, 17.10 };
+/// Measured Apple M5 Max pure-8-bit (`HINT8-PC` + indirect MoE / W8A8 NAX BM=16) Qwen4-35B-A3B
+/// short-context verify step latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..15`).
+pub const VERIFY_STEP_TIME_MS = [16]f64{
+    5.85,  8.05,  10.40, 12.10, 13.50, 14.80, 16.00, 17.10,
+    18.15, 19.15, 20.10, 21.00, 21.85, 22.65, 23.40, 24.10,
+};
 
 /// Sunk post-Wave-3A fused DFlash-2 draft step overhead (ms) already paid before
 /// `selectOptimalVerifyK` runs (`ingestAndDraft` ~2.02 ms + ~0.03 ms selector).
@@ -699,6 +1516,7 @@ pub const DFlash2VerifyKController = struct {
     pub const DRAFT_LIMIT_FLOOR: usize = 4;
     pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 2;
     pub const NOVEL_SKIP_STEPS: usize = 2;
+    pub const SUSTAINED_NOVEL_SKIP_STEPS: usize = 4;
     pub const MTP_PROBE_INTERVAL: usize = 6;
 
     cur_k: usize = 4,
@@ -800,7 +1618,10 @@ pub const DFlash2VerifyKController = struct {
         self.consecutive_zeros += 1;
         self.novel_miss_streak += 1;
         if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
-            self.skip_draft_remaining = NOVEL_SKIP_STEPS;
+            self.skip_draft_remaining = if (self.consecutive_zeros >= 4 and self.ema_df_accepted < 0.45)
+                SUSTAINED_NOVEL_SKIP_STEPS
+            else
+                NOVEL_SKIP_STEPS;
             self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
         }
         const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
@@ -827,33 +1648,47 @@ pub const DFlash2VerifyKController = struct {
         }
         const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
-        if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
+        // Qwen4's embedded DFlash-2 is trained at `block_size = 8` (`eff_dl <= 7`); crossing to
+        // extrapolated `B = 16` (`eff_dl > 7`) doubles draft work, so only cross when a step
+        // genuinely saturates `B = 8` (`accepted >= 6`), and snap back to `<= 7` when `accepted < 5`.
+        const b8_cap: usize = @min(max_k, @as(usize, 7));
+        if (accepted >= 6 and ((accepted >= eff_dl and eff_dl > 0) or accepted >= draft_len)) {
             self.consecutive_zeros = 0;
             self.novel_miss_streak = 0;
             self.skip_draft_remaining = 0;
-            self.cur_k = @min(max_k, clamped_k + 3);
+            self.cur_k = @min(max_k, clamped_k + 4);
+        } else if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
+            self.consecutive_zeros = 0;
+            self.novel_miss_streak = 0;
+            self.skip_draft_remaining = 0;
+            self.cur_k = @min(b8_cap, clamped_k + 3);
         } else if (accepted >= draft_len) {
             self.consecutive_zeros = 0;
             self.novel_miss_streak = 0;
             self.skip_draft_remaining = 0;
             const headroom = @max(floor, accepted + 2);
             const blended = (clamped_k + accepted + 2) / 2;
-            self.cur_k = @min(max_k, @max(headroom, blended));
+            const next_k = @min(max_k, @max(headroom, blended));
+            self.cur_k = if (accepted < 5) @min(b8_cap, next_k) else next_k;
         } else if (accepted == 0) {
             self.consecutive_zeros += 1;
             self.novel_miss_streak += 1;
             if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
-                self.skip_draft_remaining = NOVEL_SKIP_STEPS;
+                self.skip_draft_remaining = if (self.consecutive_zeros >= 4 and self.ema_df_accepted < 0.45)
+                    SUSTAINED_NOVEL_SKIP_STEPS
+                else
+                    NOVEL_SKIP_STEPS;
                 self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
             }
-            self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
+            self.cur_k = @min(b8_cap, @max(floor, clamped_k -| 1));
         } else {
             self.consecutive_zeros = 0;
             self.novel_miss_streak = 0;
             self.skip_draft_remaining = 0;
             const headroom = @max(floor, accepted + 2);
             const blended = (clamped_k + accepted + 2) / 2;
-            self.cur_k = @min(max_k, @max(headroom, blended));
+            const next_k = @min(max_k, @max(headroom, blended));
+            self.cur_k = if (accepted < 5) @min(b8_cap, next_k) else next_k;
         }
     }
 
@@ -1069,6 +1904,7 @@ pub const Qwen4ServeEngine = struct {
                 .{
                     .max_ctx_chunk = 256,
                     .allocate_logits_buffer = true,
+                    .block_size_override = dflash2BlockSizeOverride(self.dflash2_weights.?.config),
                 },
             );
         }
@@ -1125,6 +1961,7 @@ pub const Qwen4ServeEngine = struct {
             .{
                 .max_ctx_chunk = 256,
                 .allocate_logits_buffer = true,
+                .block_size_override = dflash2BlockSizeOverride(self.dflash2_weights.?.config),
             },
         );
         self.config.draft_mode = draft_mode;
@@ -1264,23 +2101,30 @@ pub const Qwen4ServeEngine = struct {
         return 0;
     }
 
-    fn invalidateAllPrefixSlots(self: *Qwen4ServeEngine) void {
-        for (&self.prefix_slots) |*sl| {
+    /// Invalidates ONLY prefix slots that lack a self-contained QSA KV snapshot (`!has_qsa_kv`).
+    /// Self-contained slots survive disjoint requests (e.g. `title-generator` or branch switches)
+    /// completely intact so multi-turn `omp` sessions never lose their warm 12K+ prefix cache!
+    fn invalidateNonSelfContainedPrefixSlots(self: *Qwen4ServeEngine) void {
+        for (&self.prefix_slots, 0..) |*sl, si| {
+            if (!sl.valid) continue;
+            if (self.session.prefixCheckpointHasQsaKv(si)) continue;
             sl.tokens.clearRetainingCapacity();
             sl.has_prefill_logits = false;
             sl.valid = false;
             sl.last_used_seq = 0;
+            self.session.invalidatePrefixCheckpoint(si);
         }
         self.active_slot_idx = null;
     }
 
     fn invalidateDeeperPrefixSlots(self: *Qwen4ServeEngine, max_keep_pos: usize) void {
-        for (&self.prefix_slots) |*sl| {
-            if (sl.valid and sl.tokens.items.len > max_keep_pos) {
+        for (&self.prefix_slots, 0..) |*sl, si| {
+            if (sl.valid and sl.tokens.items.len > max_keep_pos and !self.session.prefixCheckpointHasQsaKv(si)) {
                 sl.tokens.clearRetainingCapacity();
                 sl.has_prefill_logits = false;
                 sl.valid = false;
                 sl.last_used_seq = 0;
+                self.session.invalidatePrefixCheckpoint(si);
             }
         }
     }
@@ -1436,6 +2280,7 @@ pub const Qwen4ServeEngine = struct {
                     .{
                         .max_ctx_chunk = 256,
                         .allocate_logits_buffer = true,
+                        .block_size_override = dflash2BlockSizeOverride(self.dflash2_weights.?.config),
                     },
                 );
             }
@@ -1569,7 +2414,7 @@ pub const Qwen4ServeEngine = struct {
         } else {
             try self.session.reset();
             self.active_tokens.clearRetainingCapacity();
-            self.invalidateAllPrefixSlots();
+            self.invalidateNonSelfContainedPrefixSlots();
             self.suffix_drafter.resetAll();
             if (self.dflash2_session) |*df| df.reset();
             self.dflash2_synced = (!has_images and self.dflash2_session != null);
@@ -2035,7 +2880,7 @@ pub const Qwen4ServeEngine = struct {
                     if (self.dflash2_session) |*df| df.reset();
                     self.dflash2_synced = false;
                     self.active_tokens.clearRetainingCapacity();
-                    self.invalidateAllPrefixSlots();
+                    self.invalidateNonSelfContainedPrefixSlots();
 
                     sess = &self.session;
                     is_guest = false;
@@ -2077,6 +2922,7 @@ pub const Qwen4ServeEngine = struct {
                 if (waiting_peers) |wp| {
                     if (wp.load(.acquire) > 0) {
                         if (handover_out) |ho| {
+                            var handover_df = false;
                             if (keep_dflash2_synced) {
                                 if (df_opt.?.stashed_tap_count > 0) {
                                     try df_opt.?.flushStashedTargetContextGpu();
@@ -2086,13 +2932,24 @@ pub const Qwen4ServeEngine = struct {
                                     try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
                                     pending_df_ingest_n = 0;
                                 }
+                                if (!is_guest) {
+                                    if (df_opt.?.handoverMainToBatchSlot(0)) {
+                                        handover_df = true;
+                                    } else |_| {
+                                        handover_df = false;
+                                    }
+                                }
                             }
                             try self.session.copyFromSessionToBatchSlot(0, sess);
                             ho.* = .{
                                 .slot_idx = 0,
                                 .req = req,
                                 .sampler = sampler,
+                                .spec_rng = sampler.rng,
                                 .penalty_state = penalty_state,
+                                .df_vocab_ctrl = df_vocab_ctrl,
+                                .df_k_ctrl = df_k_ctrl,
+                                .has_df_state = handover_df,
                                 .cached_tokens = cached_tokens,
                                 .emitted = emitted,
                                 .next_tok = next_tok,
