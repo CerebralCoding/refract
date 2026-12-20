@@ -1156,3 +1156,266 @@ test "muse: Split-V GPU greedy argmax (vocab >= 16384) exact parity vs CPU inclu
         }
     }
 }
+
+test "muse: ChatTemplate detects <atem:function_calls> XML tools and <|patch|> multimodal" {
+    const alloc = testing.allocator;
+
+    var muse_tpl = try serve.template.ChatTemplate.compileSource(
+        alloc,
+        "{% if tools %}<atem:function_calls></atem:function_calls>{% endif %}{% for m in messages %}<|patch|>{{ m.content }}{% endfor %}",
+        null,
+        null,
+    );
+    defer muse_tpl.deinit();
+    try testing.expect(muse_tpl.usesXmlToolCalls());
+    try testing.expect(muse_tpl.supportsMultimodalContent());
+
+    var qwen_tpl = try serve.template.ChatTemplate.compileSource(
+        alloc,
+        "{% if tools %}<tool_call><function=foo></function></tool_call>{% endif %}{{ messages[0].content }}",
+        null,
+        null,
+    );
+    defer qwen_tpl.deinit();
+    try testing.expect(qwen_tpl.usesXmlToolCalls());
+    try testing.expect(!qwen_tpl.supportsMultimodalContent());
+
+    var json_tpl = try serve.template.ChatTemplate.compileSource(
+        alloc,
+        "{% if tools %}<tool_call>{\"name\":\"foo\"}</tool_call>{% endif %}{{ messages[0].content }}",
+        null,
+        null,
+    );
+    defer json_tpl.deinit();
+    try testing.expect(!json_tpl.usesXmlToolCalls());
+    try testing.expect(!json_tpl.supportsMultimodalContent());
+}
+
+test "muse: GPU Split-V Top-K, Top-K+sum_exp, and verify penalties exact parity vs CPU" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var muse_k = try muse.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+
+        const vocab: usize = 20_003; // non-multiple of 4
+        const rows: usize = 5;
+        const top_k: usize = 32;
+        const splits = muse.metal_kernels.TOPK_SPLITV_SPLITS;
+        const rep_penalty: f32 = 1.15;
+        const pres_penalty: f32 = 0.6;
+        const freq_penalty: f32 = 0.25;
+        const inv_temp: f32 = 1.0 / 0.8;
+
+        const base_logits = try alloc.alloc(f32, rows * vocab);
+        defer alloc.free(base_logits);
+        const cpu_logits = try alloc.alloc(f32, rows * vocab);
+        defer alloc.free(cpu_logits);
+        var prng = std.Random.DefaultPrng.init(0x5EED_CAFE);
+        const rand = prng.random();
+        for (base_logits) |*v| {
+            v.* = (rand.float(f32) * 2.0 - 1.0) * 6.0;
+        }
+        // Inject ties across split boundaries + positive & negative penalized entries.
+        base_logits[0 * vocab + 77] = 9.5;
+        base_logits[0 * vocab + 19_001] = 9.5;
+        base_logits[2 * vocab + 123] = -4.0;
+        base_logits[4 * vocab + 20_002] = 11.25;
+        @memcpy(cpu_logits, base_logits);
+
+        // Base penalty entries (tokens unmodified by draft prefix: 123 prompt-only, 500 gen_count=1).
+        // Tokens appearing in the draft prefix (77, 20_002) are masked out of base_entries and emitted
+        // per-row in draft_entries by IncrementalVerifyPenaltyCache so base and draft writes are disjoint.
+        const base_entries = [_]muse.metal_kernels.PenEntry{
+            .{ .token_id = 123, .count_and_prompt = 0x8000_0000 },
+            .{ .token_id = 500, .count_and_prompt = 1 },
+        };
+        const draft_entries = [_]muse.metal_kernels.DraftPenEntry{
+            .{ .row = 0, .token_id = 77, .count_and_prompt = 2 | 0x8000_0000 },
+            .{ .row = 1, .token_id = 77, .count_and_prompt = 2 | 0x8000_0000 },
+            .{ .row = 2, .token_id = 77, .count_and_prompt = 3 | 0x8000_0000 },
+            .{ .row = 3, .token_id = 77, .count_and_prompt = 3 | 0x8000_0000 },
+            .{ .row = 4, .token_id = 77, .count_and_prompt = 3 | 0x8000_0000 },
+            .{ .row = 4, .token_id = 20_002, .count_and_prompt = 1 },
+        };
+
+        // Exact CPU penalty reference matching muse_apply_penalties_verify_f32.
+        for (0..rows) |r| {
+            for (base_entries) |be| {
+                const count: u32 = be.count_and_prompt & 0x7FFF_FFFF;
+                const in_prompt: bool = (be.count_and_prompt & 0x8000_0000) != 0;
+                const idx = r * vocab + be.token_id;
+                var v = cpu_logits[idx];
+                if (rep_penalty != 1.0 and (count > 0 or in_prompt)) {
+                    v = if (v > 0.0) v / rep_penalty else v * rep_penalty;
+                }
+                if (count > 0) {
+                    v -= pres_penalty + freq_penalty * @as(f32, @floatFromInt(count));
+                }
+                cpu_logits[idx] = v;
+            }
+        }
+        // Apply draft overrides from base_logits (exact match with kernel order: draft overwrites base on same (row,tok)).
+        for (draft_entries) |de| {
+            const count: u32 = de.count_and_prompt & 0x7FFF_FFFF;
+            const in_prompt: bool = (de.count_and_prompt & 0x8000_0000) != 0;
+            const idx = @as(usize, de.row) * vocab + de.token_id;
+            var v = base_logits[idx];
+            if (rep_penalty != 1.0 and (count > 0 or in_prompt)) {
+                v = if (v > 0.0) v / rep_penalty else v * rep_penalty;
+            }
+            if (count > 0) {
+                v -= pres_penalty + freq_penalty * @as(f32, @floatFromInt(count));
+            }
+            cpu_logits[idx] = v;
+        }
+
+        var logits_buf = try device.allocShared(rows * vocab * @sizeOf(f32));
+        defer logits_buf.deinit();
+        var base_buf = try device.allocShared(base_entries.len * @sizeOf(muse.metal_kernels.PenEntry));
+        defer base_buf.deinit();
+        var draft_buf = try device.allocShared(draft_entries.len * @sizeOf(muse.metal_kernels.DraftPenEntry));
+        defer draft_buf.deinit();
+
+        var part_ids = try device.allocShared(rows * splits * top_k * @sizeOf(u32));
+        defer part_ids.deinit();
+        var part_vals = try device.allocShared(rows * splits * top_k * @sizeOf(f32));
+        defer part_vals.deinit();
+        var part_flags = try device.allocShared(rows * splits * @sizeOf(u32));
+        defer part_flags.deinit();
+        var part_max = try device.allocShared(rows * splits * @sizeOf(f32));
+        defer part_max.deinit();
+        var part_sum_exp = try device.allocShared(rows * splits * @sizeOf(f32));
+        defer part_sum_exp.deinit();
+
+        var out_ids = try device.allocShared(rows * top_k * @sizeOf(u32));
+        defer out_ids.deinit();
+        var out_vals = try device.allocShared(rows * top_k * @sizeOf(f32));
+        defer out_vals.deinit();
+        var out_flags = try device.allocShared(rows * @sizeOf(u32));
+        defer out_flags.deinit();
+        var out_sum_exp = try device.allocShared(rows * @sizeOf(f32));
+        defer out_sum_exp.deinit();
+
+        @memcpy(try logits_buf.asSliceMut(f32), base_logits);
+        @memcpy(try base_buf.asSliceMut(muse.metal_kernels.PenEntry), &base_entries);
+        @memcpy(try draft_buf.asSliceMut(muse.metal_kernels.DraftPenEntry), &draft_entries);
+
+        // Apply penalties + TopK + sum_exp on GPU in one command buffer.
+        {
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try muse_k.encodeApplyPenaltiesVerifyF32(
+                &enc,
+                metal.BufferSlice.whole(&logits_buf),
+                metal.BufferSlice.whole(&base_buf),
+                metal.BufferSlice.whole(&draft_buf),
+                rows,
+                vocab,
+                base_entries.len,
+                draft_entries.len,
+                rep_penalty,
+                pres_penalty,
+                freq_penalty,
+            );
+            enc.memoryBarrier();
+            try muse_k.encodeTopkSplitVStatsF32(
+                &enc,
+                metal.BufferSlice.whole(&logits_buf),
+                metal.BufferSlice.whole(&part_ids),
+                metal.BufferSlice.whole(&part_vals),
+                metal.BufferSlice.whole(&part_flags),
+                metal.BufferSlice.whole(&part_max),
+                metal.BufferSlice.whole(&part_sum_exp),
+                metal.BufferSlice.whole(&out_ids),
+                metal.BufferSlice.whole(&out_vals),
+                metal.BufferSlice.whole(&out_flags),
+                metal.BufferSlice.whole(&out_sum_exp),
+                rows,
+                vocab,
+                top_k,
+                inv_temp,
+            );
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_test_pen_topk_stats");
+        }
+
+        const gpu_logits = try logits_buf.asSliceConst(f32);
+        try testing.expect(maxAbsDiff(cpu_logits, gpu_logits) < 1e-5);
+
+        const got_ids = try out_ids.asSliceConst(u32);
+        const got_vals = try out_vals.asSliceConst(f32);
+        const got_flags = try out_flags.asSliceConst(u32);
+        const got_sum = try out_sum_exp.asSliceConst(f32);
+
+        // Verify Top-K ordering, ties, non-finite flag == 0, and sum_exp against CPU.
+        const Pair = struct { id: u32, val: f32 };
+        const row_pairs = try alloc.alloc(Pair, vocab);
+        defer alloc.free(row_pairs);
+        for (0..rows) |r| {
+            try testing.expectEqual(@as(u32, 0), got_flags[r]);
+            const row = cpu_logits[r * vocab .. (r + 1) * vocab];
+            for (row, 0..) |v, i| row_pairs[i] = .{ .id = @intCast(i), .val = v };
+            std.mem.sort(Pair, row_pairs, {}, struct {
+                fn lessThan(_: void, a: Pair, b: Pair) bool {
+                    if (a.val != b.val) return a.val > b.val;
+                    return a.id < b.id;
+                }
+            }.lessThan);
+            const max_v = row_pairs[0].val;
+            var cpu_sum: f64 = 0.0;
+            for (row) |v| {
+                cpu_sum += @exp(@as(f64, v - max_v) * @as(f64, inv_temp));
+            }
+            for (0..top_k) |k| {
+                try testing.expectEqual(row_pairs[k].id, got_ids[r * top_k + k]);
+                try testing.expectApproxEqAbs(row_pairs[k].val, got_vals[r * top_k + k], 1e-5);
+            }
+            const rel_err = @abs(@as(f64, got_sum[r]) - cpu_sum) / @max(cpu_sum, 1e-9);
+            try testing.expect(rel_err < 1e-4);
+        }
+
+        // Also verify Top-K without stats matches exact same Top-K IDs/values.
+        {
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try muse_k.encodeTopkSplitVF32(
+                &enc,
+                metal.BufferSlice.whole(&logits_buf),
+                metal.BufferSlice.whole(&part_ids),
+                metal.BufferSlice.whole(&part_vals),
+                metal.BufferSlice.whole(&part_flags),
+                metal.BufferSlice.whole(&out_ids),
+                metal.BufferSlice.whole(&out_vals),
+                metal.BufferSlice.whole(&out_flags),
+                rows,
+                vocab,
+                top_k,
+            );
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_test_topk_splitv");
+        }
+        const got_ids2 = try out_ids.asSliceConst(u32);
+        const got_flags2 = try out_flags.asSliceConst(u32);
+        for (0..rows) |r| {
+            try testing.expectEqual(@as(u32, 0), got_flags2[r]);
+            const row = cpu_logits[r * vocab .. (r + 1) * vocab];
+            for (row, 0..) |v, i| row_pairs[i] = .{ .id = @intCast(i), .val = v };
+            std.mem.sort(Pair, row_pairs, {}, struct {
+                fn lessThan(_: void, a: Pair, b: Pair) bool {
+                    if (a.val != b.val) return a.val > b.val;
+                    return a.id < b.id;
+                }
+            }.lessThan);
+            for (0..top_k) |k| {
+                try testing.expectEqual(row_pairs[k].id, got_ids2[r * top_k + k]);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

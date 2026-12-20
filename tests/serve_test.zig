@@ -2444,6 +2444,71 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
             }
             try testing.expectEqualSlices(u32, st1.toks.items, bs0.toks.items);
             try testing.expectEqualSlices(u32, st1.toks.items, bs1.toks.items);
+
+            // Greedy + penalties parity across solo GPU penalty verify path and continuous batching
+            const pen_samp = generation.SamplingConfig{
+                .mode = .greedy,
+                .presence_penalty = 0.6,
+                .frequency_penalty = 0.25,
+                .repetition_penalty = 1.15,
+            };
+            var sp_solo = Sink{ .alloc = allocator };
+            defer sp_solo.toks.deinit(allocator);
+            const o_sp_solo = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = pen_samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_solo), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 12), o_sp_solo.tokens_emitted);
+
+            var sp_batch = Sink{ .alloc = allocator };
+            defer sp_batch.toks.deinit(allocator);
+            _ = try batch.admitRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = pen_samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_batch), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag0));
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    _ = try batch.stepPrefillBatch(128, &fin_buf);
+                }
+                if (batch.hasDecodingSlots()) {
+                    _ = try batch.stepDecode(&fin_buf);
+                }
+            }
+            try testing.expectEqualSlices(u32, sp_solo.toks.items, sp_batch.toks.items);
+
+            // Unseeded stochastic + penalties (exercises GPU Top-K + sum_exp + penalty verify path)
+            var sp_stoch = Sink{ .alloc = allocator };
+            defer sp_stoch.toks.deinit(allocator);
+            const o_sp_stoch = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = .{
+                    .mode = .stochastic,
+                    .temperature = 0.9,
+                    .top_p = 0.95,
+                    .top_k = 32,
+                    .presence_penalty = 0.5,
+                    .repetition_penalty = 1.1,
+                },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_stoch), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 12), o_sp_stoch.tokens_emitted);
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);

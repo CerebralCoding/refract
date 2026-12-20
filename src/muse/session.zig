@@ -28,10 +28,136 @@ pub const MAX_VERIFY_TOKENS: usize = 16;
 pub const MAX_BATCH_SLOTS: usize = MuseMetalSession.MAX_BATCH_SLOTS;
 pub const MAX_BATCH_VERIFY_ROWS: usize = MuseMetalSession.MAX_BATCH_VERIFY_ROWS;
 pub const MAX_TAP_LAYERS: usize = qwen38.dflash2.MAX_DFLASH2_TAPS;
+pub const MAX_GPU_PENALTY_BASE: usize = 32_768;
+pub const MAX_GPU_PENALTY_DRAFT: usize = 512;
 const SDPA_MAX_SPLITS: usize = 64;
 const SDPA_SPLITK_MAX_M: usize = 64;
 const SDPA_SPLITK_BUDGET: usize = 512; // total (M * num_splits) rows in partial buffers (~8 MiB @ hd=128, H=32)
 const ARGMAX_SPLITV_SPLITS: usize = 32;
+
+pub const VerifyPenaltySpec = struct {
+    base_entries: []const metal_kernels.PenEntry = &.{},
+    draft_entries: []const metal_kernels.DraftPenEntry = &.{},
+    rep_penalty: f32 = 1.0,
+    pres_penalty: f32 = 0.0,
+    freq_penalty: f32 = 0.0,
+};
+
+pub const VerifyTopKResult = struct {
+    ids: []const u32,
+    vals: []const f32,
+    flags: []const u32,
+    logits: []const f32,
+    top_k: usize,
+};
+
+pub const VerifyTopKStatsResult = struct {
+    ids: []const u32,
+    vals: []const f32,
+    flags: []const u32,
+    sum_exp: []const f32,
+    logits: []const f32,
+    top_k: usize,
+};
+
+const VerifyTopKBuffers = struct {
+    part_ids: Buffer,
+    part_vals: Buffer,
+    part_flags: Buffer,
+    part_max: Buffer,
+    part_sum_exp: Buffer,
+    out_ids: Buffer,
+    out_vals: Buffer,
+    out_flags: Buffer,
+    out_sum_exp: Buffer,
+    pen_base: Buffer,
+    pen_draft: Buffer,
+
+    fn init(device: *Device, max_rows: usize) MetalError!VerifyTopKBuffers {
+        const splits = metal_kernels.TOPK_SPLITV_SPLITS;
+        const max_k = metal_kernels.TOPK_SPLITV_MAX_K;
+        var part_ids = try device.allocPrivate(max_rows * splits * max_k * @sizeOf(u32));
+        errdefer part_ids.deinit();
+        var part_vals = try device.allocPrivate(max_rows * splits * max_k * @sizeOf(f32));
+        errdefer part_vals.deinit();
+        var part_flags = try device.allocPrivate(max_rows * splits * @sizeOf(u32));
+        errdefer part_flags.deinit();
+        var part_max = try device.allocPrivate(max_rows * splits * @sizeOf(f32));
+        errdefer part_max.deinit();
+        var part_sum_exp = try device.allocPrivate(max_rows * splits * @sizeOf(f32));
+        errdefer part_sum_exp.deinit();
+        var out_ids = try device.allocShared(max_rows * max_k * @sizeOf(u32));
+        errdefer out_ids.deinit();
+        var out_vals = try device.allocShared(max_rows * max_k * @sizeOf(f32));
+        errdefer out_vals.deinit();
+        var out_flags = try device.allocShared(max_rows * @sizeOf(u32));
+        errdefer out_flags.deinit();
+        var out_sum_exp = try device.allocShared(max_rows * @sizeOf(f32));
+        errdefer out_sum_exp.deinit();
+        var pen_base = try device.allocShared(MAX_GPU_PENALTY_BASE * @sizeOf(metal_kernels.PenEntry));
+        errdefer pen_base.deinit();
+        const pen_draft = try device.allocShared(MAX_GPU_PENALTY_DRAFT * @sizeOf(metal_kernels.DraftPenEntry));
+        return .{
+            .part_ids = part_ids,
+            .part_vals = part_vals,
+            .part_flags = part_flags,
+            .part_max = part_max,
+            .part_sum_exp = part_sum_exp,
+            .out_ids = out_ids,
+            .out_vals = out_vals,
+            .out_flags = out_flags,
+            .out_sum_exp = out_sum_exp,
+            .pen_base = pen_base,
+            .pen_draft = pen_draft,
+        };
+    }
+
+    fn deinit(self: *VerifyTopKBuffers) void {
+        self.pen_draft.deinit();
+        self.pen_base.deinit();
+        self.out_sum_exp.deinit();
+        self.out_flags.deinit();
+        self.out_vals.deinit();
+        self.out_ids.deinit();
+        self.part_sum_exp.deinit();
+        self.part_max.deinit();
+        self.part_flags.deinit();
+        self.part_vals.deinit();
+        self.part_ids.deinit();
+    }
+};
+
+const PostVerifyOp = union(enum) {
+    logits,
+    argmax,
+    argmax_pen: struct {
+        apply_penalties: bool,
+        num_base_pen: usize,
+        num_draft_pen: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    },
+    topk: struct {
+        top_k: usize,
+        apply_penalties: bool,
+        num_base_pen: usize,
+        num_draft_pen: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    },
+    topk_stats: struct {
+        top_k: usize,
+        inv_temp: f32,
+        apply_penalties: bool,
+        num_base_pen: usize,
+        num_draft_pen: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    },
+};
 
 pub const MuseSessionConfig = struct {
     max_seq: usize = 32768,
@@ -330,11 +456,12 @@ pub const MuseMetalSession = struct {
     sdpa_partial_m: Buffer, // [sdpa_partial_budget, n_heads] f32
     sdpa_partial_l: Buffer, // [sdpa_partial_budget, n_heads] f32
 
-    // Final logits & fast GPU greedy argmax (shared for host readback)
+    // Final logits & fast GPU greedy argmax / Split-V Top-K + penalties (shared for host readback)
     logits_buf: Buffer, // [max_batch_verify_rows, vocab_size] f32
     argmax_out_buf: Buffer, // [max_batch_verify_rows] u32
     argmax_part_v_buf: Buffer, // [max_batch_verify_rows, ARGMAX_SPLITV_SPLITS] f32
     argmax_part_i_buf: Buffer, // [max_batch_verify_rows, ARGMAX_SPLITV_SPLITS] u32
+    verify_topk_bufs: ?VerifyTopKBuffers = null,
     dummy_scale_buf: Buffer, // 64 bytes dummy binding when KV is f32
 
     // Optional DFlash-2 tap capture
@@ -516,6 +643,7 @@ pub const MuseMetalSession = struct {
             }
         }
         if (self.tap_hidden_buf) |*b| b.deinit();
+        if (self.verify_topk_bufs) |*tb| tb.deinit();
         self.dummy_scale_buf.deinit();
         self.argmax_part_i_buf.deinit();
         self.argmax_part_v_buf.deinit();
@@ -1033,6 +1161,54 @@ pub const MuseMetalSession = struct {
         return @min(max_splits_budget, @min(desired_splits, max_useful_splits));
     }
 
+    fn ensureVerifyTopKBuffers(self: *MuseMetalSession) MetalError!void {
+        if (self.verify_topk_bufs == null) {
+            self.verify_topk_bufs = try VerifyTopKBuffers.init(self.device, self.max_batch_verify_rows);
+        }
+    }
+
+    fn stageVerifyPenalties(
+        tb: *VerifyTopKBuffers,
+        penalty_opt: ?VerifyPenaltySpec,
+    ) !struct {
+        apply_penalties: bool,
+        num_base_pen: usize,
+        num_draft_pen: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    } {
+        if (penalty_opt) |pen| {
+            if (pen.base_entries.len > MAX_GPU_PENALTY_BASE or pen.draft_entries.len > MAX_GPU_PENALTY_DRAFT) {
+                return error.InvalidConfig;
+            }
+            if (pen.base_entries.len > 0) {
+                const dst = try tb.pen_base.asSliceMut(metal_kernels.PenEntry);
+                @memcpy(dst[0..pen.base_entries.len], pen.base_entries);
+            }
+            if (pen.draft_entries.len > 0) {
+                const dst = try tb.pen_draft.asSliceMut(metal_kernels.DraftPenEntry);
+                @memcpy(dst[0..pen.draft_entries.len], pen.draft_entries);
+            }
+            return .{
+                .apply_penalties = (pen.base_entries.len > 0 or pen.draft_entries.len > 0),
+                .num_base_pen = pen.base_entries.len,
+                .num_draft_pen = pen.draft_entries.len,
+                .rep_penalty = pen.rep_penalty,
+                .pres_penalty = pen.pres_penalty,
+                .freq_penalty = pen.freq_penalty,
+            };
+        }
+        return .{
+            .apply_penalties = false,
+            .num_base_pen = 0,
+            .num_draft_pen = 0,
+            .rep_penalty = 1.0,
+            .pres_penalty = 0.0,
+            .freq_penalty = 0.0,
+        };
+    }
+
     // ------------------------------------------------------------------------
     // Core Single-Stream Forward (`runChunkForKv`)
     // ------------------------------------------------------------------------
@@ -1043,7 +1219,7 @@ pub const MuseMetalSession = struct {
         pos_ptr: *usize,
         tokens: []const u32,
         compute_logits_rows: usize, // 0 = no logits, 1 = last token only, tokens.len = all tokens (verify)
-        greedy_argmax_only: bool,
+        post_op: PostVerifyOp,
         capture_taps: bool,
         img_slots_slice: ?[]const u32,
         img_embeds_buf: ?*const Buffer,
@@ -1470,8 +1646,30 @@ pub const MuseMetalSession = struct {
                 try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
             }
             enc.memoryBarrier();
-            if (greedy_argmax_only) {
-                if (mc.output_multiplier <= 0.0) {
+            switch (post_op) {
+                .argmax => {
+                    if (mc.output_multiplier <= 0.0) {
+                        try self.muse_k.encodeLogitScaleSoftcap(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            compute_logits_rows * mc.vocab_size,
+                            mc.output_multiplier,
+                            mc.final_logit_softcapping,
+                        );
+                        enc.memoryBarrier();
+                    }
+                    try self.muse_k.encodeArgmaxRowsSplitVF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        ARGMAX_SPLITV_SPLITS,
+                    );
+                },
+                .argmax_pen => |ap| {
                     try self.muse_k.encodeLogitScaleSoftcap(
                         &enc,
                         BufferSlice.whole(&self.logits_buf),
@@ -1479,26 +1677,128 @@ pub const MuseMetalSession = struct {
                         mc.output_multiplier,
                         mc.final_logit_softcapping,
                     );
+                    if (ap.apply_penalties) {
+                        enc.memoryBarrier();
+                        const tb = &self.verify_topk_bufs.?;
+                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.pen_base),
+                            BufferSlice.whole(&tb.pen_draft),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            ap.num_base_pen,
+                            ap.num_draft_pen,
+                            ap.rep_penalty,
+                            ap.pres_penalty,
+                            ap.freq_penalty,
+                        );
+                    }
                     enc.memoryBarrier();
-                }
-                try self.muse_k.encodeArgmaxRowsSplitVF32(
-                    &enc,
-                    BufferSlice.whole(&self.logits_buf),
-                    BufferSlice.whole(&self.argmax_part_v_buf),
-                    BufferSlice.whole(&self.argmax_part_i_buf),
-                    BufferSlice.whole(&self.argmax_out_buf),
-                    compute_logits_rows,
-                    mc.vocab_size,
-                    ARGMAX_SPLITV_SPLITS,
-                );
-            } else {
-                try self.muse_k.encodeLogitScaleSoftcap(
-                    &enc,
-                    BufferSlice.whole(&self.logits_buf),
-                    compute_logits_rows * mc.vocab_size,
-                    mc.output_multiplier,
-                    mc.final_logit_softcapping,
-                );
+                    try self.muse_k.encodeArgmaxRowsSplitVF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        ARGMAX_SPLITV_SPLITS,
+                    );
+                },
+                .topk => |tk| {
+                    try self.muse_k.encodeLogitScaleSoftcap(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        compute_logits_rows * mc.vocab_size,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                    const tb = &self.verify_topk_bufs.?;
+                    if (tk.apply_penalties) {
+                        enc.memoryBarrier();
+                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.pen_base),
+                            BufferSlice.whole(&tb.pen_draft),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tk.num_base_pen,
+                            tk.num_draft_pen,
+                            tk.rep_penalty,
+                            tk.pres_penalty,
+                            tk.freq_penalty,
+                        );
+                    }
+                    enc.memoryBarrier();
+                    try self.muse_k.encodeTopkSplitVF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&tb.part_ids),
+                        BufferSlice.whole(&tb.part_vals),
+                        BufferSlice.whole(&tb.part_flags),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        tk.top_k,
+                    );
+                },
+                .topk_stats => |tks| {
+                    try self.muse_k.encodeLogitScaleSoftcap(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        compute_logits_rows * mc.vocab_size,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                    const tb = &self.verify_topk_bufs.?;
+                    if (tks.apply_penalties) {
+                        enc.memoryBarrier();
+                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.pen_base),
+                            BufferSlice.whole(&tb.pen_draft),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tks.num_base_pen,
+                            tks.num_draft_pen,
+                            tks.rep_penalty,
+                            tks.pres_penalty,
+                            tks.freq_penalty,
+                        );
+                    }
+                    enc.memoryBarrier();
+                    try self.muse_k.encodeTopkSplitVStatsF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&tb.part_ids),
+                        BufferSlice.whole(&tb.part_vals),
+                        BufferSlice.whole(&tb.part_flags),
+                        BufferSlice.whole(&tb.part_max),
+                        BufferSlice.whole(&tb.part_sum_exp),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        BufferSlice.whole(&tb.out_sum_exp),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        tks.top_k,
+                        tks.inv_temp,
+                    );
+                },
+                .logits => {
+                    try self.muse_k.encodeLogitScaleSoftcap(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        compute_logits_rows * mc.vocab_size,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                },
             }
         }
 
@@ -2011,8 +2311,31 @@ pub const MuseMetalSession = struct {
                 try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
             }
             enc.memoryBarrier();
-            if (greedy_argmax_only) {
-                if (mc.output_multiplier <= 0.0) {
+            const post_op: PostVerifyOp = if (greedy_argmax_only) .argmax else .logits;
+            switch (post_op) {
+                .argmax => {
+                    if (mc.output_multiplier <= 0.0) {
+                        try self.muse_k.encodeLogitScaleSoftcap(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            compute_logits_rows * mc.vocab_size,
+                            mc.output_multiplier,
+                            mc.final_logit_softcapping,
+                        );
+                        enc.memoryBarrier();
+                    }
+                    try self.muse_k.encodeArgmaxRowsSplitVF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        ARGMAX_SPLITV_SPLITS,
+                    );
+                },
+                .argmax_pen => |ap| {
                     try self.muse_k.encodeLogitScaleSoftcap(
                         &enc,
                         BufferSlice.whole(&self.logits_buf),
@@ -2020,26 +2343,128 @@ pub const MuseMetalSession = struct {
                         mc.output_multiplier,
                         mc.final_logit_softcapping,
                     );
+                    if (ap.apply_penalties) {
+                        enc.memoryBarrier();
+                        const tb = &self.verify_topk_bufs.?;
+                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.pen_base),
+                            BufferSlice.whole(&tb.pen_draft),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            ap.num_base_pen,
+                            ap.num_draft_pen,
+                            ap.rep_penalty,
+                            ap.pres_penalty,
+                            ap.freq_penalty,
+                        );
+                    }
                     enc.memoryBarrier();
-                }
-                try self.muse_k.encodeArgmaxRowsSplitVF32(
-                    &enc,
-                    BufferSlice.whole(&self.logits_buf),
-                    BufferSlice.whole(&self.argmax_part_v_buf),
-                    BufferSlice.whole(&self.argmax_part_i_buf),
-                    BufferSlice.whole(&self.argmax_out_buf),
-                    compute_logits_rows,
-                    mc.vocab_size,
-                    ARGMAX_SPLITV_SPLITS,
-                );
-            } else {
-                try self.muse_k.encodeLogitScaleSoftcap(
-                    &enc,
-                    BufferSlice.whole(&self.logits_buf),
-                    compute_logits_rows * mc.vocab_size,
-                    mc.output_multiplier,
-                    mc.final_logit_softcapping,
-                );
+                    try self.muse_k.encodeArgmaxRowsSplitVF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        ARGMAX_SPLITV_SPLITS,
+                    );
+                },
+                .topk => |tk| {
+                    try self.muse_k.encodeLogitScaleSoftcap(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        compute_logits_rows * mc.vocab_size,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                    const tb = &self.verify_topk_bufs.?;
+                    if (tk.apply_penalties) {
+                        enc.memoryBarrier();
+                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.pen_base),
+                            BufferSlice.whole(&tb.pen_draft),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tk.num_base_pen,
+                            tk.num_draft_pen,
+                            tk.rep_penalty,
+                            tk.pres_penalty,
+                            tk.freq_penalty,
+                        );
+                    }
+                    enc.memoryBarrier();
+                    try self.muse_k.encodeTopkSplitVF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&tb.part_ids),
+                        BufferSlice.whole(&tb.part_vals),
+                        BufferSlice.whole(&tb.part_flags),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        tk.top_k,
+                    );
+                },
+                .topk_stats => |tks| {
+                    try self.muse_k.encodeLogitScaleSoftcap(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        compute_logits_rows * mc.vocab_size,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                    const tb = &self.verify_topk_bufs.?;
+                    if (tks.apply_penalties) {
+                        enc.memoryBarrier();
+                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.pen_base),
+                            BufferSlice.whole(&tb.pen_draft),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tks.num_base_pen,
+                            tks.num_draft_pen,
+                            tks.rep_penalty,
+                            tks.pres_penalty,
+                            tks.freq_penalty,
+                        );
+                    }
+                    enc.memoryBarrier();
+                    try self.muse_k.encodeTopkSplitVStatsF32(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&tb.part_ids),
+                        BufferSlice.whole(&tb.part_vals),
+                        BufferSlice.whole(&tb.part_flags),
+                        BufferSlice.whole(&tb.part_max),
+                        BufferSlice.whole(&tb.part_sum_exp),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        BufferSlice.whole(&tb.out_sum_exp),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        tks.top_k,
+                        tks.inv_temp,
+                    );
+                },
+                .logits => {
+                    try self.muse_k.encodeLogitScaleSoftcap(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        compute_logits_rows * mc.vocab_size,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                },
             }
         }
 
@@ -2058,7 +2483,7 @@ pub const MuseMetalSession = struct {
     // ------------------------------------------------------------------------
 
     pub fn prefillChunk(self: *MuseMetalSession, tokens: []const u32, compute_logits: bool) !?[]const f32 {
-        try self.runChunkForKv(self.kv, &self.pos, tokens, if (compute_logits) 1 else 0, false, self.num_tap_layers > 0, null, null, 0);
+        try self.runChunkForKv(self.kv, &self.pos, tokens, if (compute_logits) 1 else 0, .logits, self.num_tap_layers > 0, null, null, 0);
         if (!compute_logits) return null;
         return (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size];
     }
@@ -2066,7 +2491,7 @@ pub const MuseMetalSession = struct {
     pub fn prefillSlotChunk(self: *MuseMetalSession, slot_idx: usize, tokens: []const u32, compute_logits: bool) !?[]const f32 {
         const sl = try self.ensureBatchSlot(slot_idx);
         if (!sl.active) return error.InvalidConfig;
-        try self.runChunkForKv(sl.kv, &sl.pos, tokens, if (compute_logits) 1 else 0, false, self.num_tap_layers > 0, null, null, 0);
+        try self.runChunkForKv(sl.kv, &sl.pos, tokens, if (compute_logits) 1 else 0, .logits, self.num_tap_layers > 0, null, null, 0);
         if (!compute_logits) return null;
         return (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size];
     }
@@ -2248,7 +2673,7 @@ pub const MuseMetalSession = struct {
                 &self.pos,
                 chunk,
                 if (is_last) 1 else 0,
-                false,
+                .logits,
                 want_taps,
                 if (chunk_slots > 0) slot_scratch[0..chunk_slots] else null,
                 if (chunk_slots > 0) &all_img_embeds else null,
@@ -2292,7 +2717,7 @@ pub const MuseMetalSession = struct {
             const chunk_end = off + take;
             const is_last = (chunk_end == prompt_tokens.len);
             const want_taps = if (df_opt) |df| (chunk_end > (prompt_tokens.len -| df.ring_cap)) else false;
-            try self.runChunkForKv(self.kv, &self.pos, prompt_tokens[off..chunk_end], if (is_last) 1 else 0, false, want_taps, null, null, 0);
+            try self.runChunkForKv(self.kv, &self.pos, prompt_tokens[off..chunk_end], if (is_last) 1 else 0, .logits, want_taps, null, null, 0);
             if (is_last) {
                 last_logits = (try self.logits_buf.asSliceConst(f32))[0..mc.vocab_size];
             }
@@ -2317,29 +2742,170 @@ pub const MuseMetalSession = struct {
     /// Single-token autoregressive decode step returning full FP32 logits.
     pub fn step(self: *MuseMetalSession, tok: u32) ![]const f32 {
         const arr = [1]u32{tok};
-        try self.runChunkForKv(self.kv, &self.pos, &arr, 1, false, self.num_tap_layers > 0, null, null, 0);
+        try self.runChunkForKv(self.kv, &self.pos, &arr, 1, .logits, self.num_tap_layers > 0, null, null, 0);
         return (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size];
     }
 
     /// Single-token greedy decode step computing argmax directly on GPU (skips softcap & CPU logit scan).
     pub fn stepGreedy(self: *MuseMetalSession, tok: u32) !u32 {
         const arr = [1]u32{tok};
-        try self.runChunkForKv(self.kv, &self.pos, &arr, 1, true, self.num_tap_layers > 0, null, null, 0);
+        try self.runChunkForKv(self.kv, &self.pos, &arr, 1, .argmax, self.num_tap_layers > 0, null, null, 0);
         return (try self.argmax_out_buf.asSliceConst(u32))[0];
+    }
+
+    /// Single-token greedy decode step applying exact HF/OpenAI penalties + GPU Split-V argmax.
+    pub fn stepGreedyWithPenalties(self: *MuseMetalSession, tok: u32, penalty_opt: ?VerifyPenaltySpec) !u32 {
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        const ps = try stageVerifyPenalties(tb, penalty_opt);
+        const arr = [1]u32{tok};
+        try self.runChunkForKv(self.kv, &self.pos, &arr, 1, .{ .argmax_pen = .{
+            .apply_penalties = ps.apply_penalties,
+            .num_base_pen = ps.num_base_pen,
+            .num_draft_pen = ps.num_draft_pen,
+            .rep_penalty = ps.rep_penalty,
+            .pres_penalty = ps.pres_penalty,
+            .freq_penalty = ps.freq_penalty,
+        } }, self.num_tap_layers > 0, null, null, 0);
+        return (try self.argmax_out_buf.asSliceConst(u32))[0];
+    }
+
+    /// Single-token M=1 decode step computing GPU Split-V Top-K + full-vocab `sum_exp` (+ optional penalties).
+    pub fn stepTopKWithSumExp(
+        self: *MuseMetalSession,
+        tok: u32,
+        top_k: usize,
+        temperature: f32,
+        penalty_opt: ?VerifyPenaltySpec,
+    ) !VerifyTopKStatsResult {
+        if (top_k == 0 or top_k > metal_kernels.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        const ps = try stageVerifyPenalties(tb, penalty_opt);
+        const arr = [1]u32{tok};
+        try self.runChunkForKv(self.kv, &self.pos, &arr, 1, .{ .topk_stats = .{
+            .top_k = top_k,
+            .inv_temp = 1.0 / temperature,
+            .apply_penalties = ps.apply_penalties,
+            .num_base_pen = ps.num_base_pen,
+            .num_draft_pen = ps.num_draft_pen,
+            .rep_penalty = ps.rep_penalty,
+            .pres_penalty = ps.pres_penalty,
+            .freq_penalty = ps.freq_penalty,
+        } }, self.num_tap_layers > 0, null, null, 0);
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0..top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0..top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..1],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..1],
+            .logits = (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size],
+            .top_k = top_k,
+        };
     }
 
     /// Parallel speculative verification for `tokens.len <= max_verify_tokens` (e.g. DFlash-2 block-16).
     /// Returns flat `[tokens.len * vocab_size]` logits; caller rolls back via `rollbackTo(saved_pos + accepted)`.
     pub fn verifyTokens(self: *MuseMetalSession, tokens: []const u32) ![]const f32 {
         if (tokens.len == 0 or tokens.len > self.max_batch_verify_rows) return error.InvalidConfig;
-        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, false, self.num_tap_layers > 0, null, null, 0);
+        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, .logits, self.num_tap_layers > 0, null, null, 0);
         return (try self.logits_buf.asSliceConst(f32))[0 .. tokens.len * self.weights.config.vocab_size];
     }
 
     /// Parallel greedy speculative verification computing per-row argmax directly on GPU (`tokens.len * 4 B` readback).
     pub fn verifyTokensGreedy(self: *MuseMetalSession, tokens: []const u32) ![]const u32 {
         if (tokens.len == 0 or tokens.len > self.max_batch_verify_rows) return error.InvalidConfig;
-        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, true, self.num_tap_layers > 0, null, null, 0);
+        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, .argmax, self.num_tap_layers > 0, null, null, 0);
         return (try self.argmax_out_buf.asSliceConst(u32))[0..tokens.len];
+    }
+
+    /// Parallel greedy speculative verification with exact GPU HF/OpenAI penalties + GPU Split-V argmax.
+    pub fn verifyTokensGreedyWithPenalties(
+        self: *MuseMetalSession,
+        tokens: []const u32,
+        penalty_opt: ?VerifyPenaltySpec,
+    ) ![]const u32 {
+        if (tokens.len == 0 or tokens.len > self.max_batch_verify_rows) return error.InvalidConfig;
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        const ps = try stageVerifyPenalties(tb, penalty_opt);
+        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, .{ .argmax_pen = .{
+            .apply_penalties = ps.apply_penalties,
+            .num_base_pen = ps.num_base_pen,
+            .num_draft_pen = ps.num_draft_pen,
+            .rep_penalty = ps.rep_penalty,
+            .pres_penalty = ps.pres_penalty,
+            .freq_penalty = ps.freq_penalty,
+        } }, self.num_tap_layers > 0, null, null, 0);
+        return (try self.argmax_out_buf.asSliceConst(u32))[0..tokens.len];
+    }
+
+    /// Fast GPU-assisted stochastic multi-token verification (`top_k in 1..64`):
+    /// optionally applies exact HF/OpenAI penalties in-place on GPU, then runs spill-free
+    /// Split-V GPU Top-K so CPU reads `< 8 KB` instead of scanning up to `12.9 MB` of 202K logits!
+    pub fn verifyTokensTopK(
+        self: *MuseMetalSession,
+        tokens: []const u32,
+        top_k: usize,
+        penalty_opt: ?VerifyPenaltySpec,
+    ) !VerifyTopKResult {
+        if (tokens.len == 0 or tokens.len > self.max_batch_verify_rows) return error.InvalidConfig;
+        if (top_k == 0 or top_k > metal_kernels.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        const ps = try stageVerifyPenalties(tb, penalty_opt);
+        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, .{ .topk = .{
+            .top_k = top_k,
+            .apply_penalties = ps.apply_penalties,
+            .num_base_pen = ps.num_base_pen,
+            .num_draft_pen = ps.num_draft_pen,
+            .rep_penalty = ps.rep_penalty,
+            .pres_penalty = ps.pres_penalty,
+            .freq_penalty = ps.freq_penalty,
+        } }, self.num_tap_layers > 0, null, null, 0);
+        const m = tokens.len;
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. m * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. m * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..m],
+            .logits = (try self.logits_buf.asSliceConst(f32))[0 .. m * self.weights.config.vocab_size],
+            .top_k = top_k,
+        };
+    }
+
+    /// GPU Split-V Top-K + full-vocab `sum_exp(inv_temp * (z - max_z))` speculative verification.
+    /// Eliminates full-vocab CPU scans for `top_p < 1.0` / `min_p > 0.0` (with or without penalties)!
+    pub fn verifyTokensTopKWithSumExp(
+        self: *MuseMetalSession,
+        tokens: []const u32,
+        top_k: usize,
+        temperature: f32,
+        penalty_opt: ?VerifyPenaltySpec,
+    ) !VerifyTopKStatsResult {
+        if (tokens.len == 0 or tokens.len > self.max_batch_verify_rows) return error.InvalidConfig;
+        if (top_k == 0 or top_k > metal_kernels.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        const ps = try stageVerifyPenalties(tb, penalty_opt);
+        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, .{ .topk_stats = .{
+            .top_k = top_k,
+            .inv_temp = 1.0 / temperature,
+            .apply_penalties = ps.apply_penalties,
+            .num_base_pen = ps.num_base_pen,
+            .num_draft_pen = ps.num_draft_pen,
+            .rep_penalty = ps.rep_penalty,
+            .pres_penalty = ps.pres_penalty,
+            .freq_penalty = ps.freq_penalty,
+        } }, self.num_tap_layers > 0, null, null, 0);
+        const m = tokens.len;
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. m * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. m * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..m],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..m],
+            .logits = (try self.logits_buf.asSliceConst(f32))[0 .. m * self.weights.config.vocab_size],
+            .top_k = top_k,
+        };
     }
 };

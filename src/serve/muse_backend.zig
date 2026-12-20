@@ -320,6 +320,355 @@ fn argmaxSliceF32(row: []const f32) u32 {
     return @intCast(best_idx);
 }
 
+fn hasActivePenaltyEntries(
+    penalty_state: *const generation.TokenPenaltyState,
+    cfg: generation.SamplingConfig,
+) bool {
+    return penalty_state.hasApplicableEntries(cfg);
+}
+
+fn verifyGreedyWithPenalties(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: generation.SamplingConfig,
+    penalty_state: *generation.TokenPenaltyState,
+    pen_row: []f32,
+) speculative.SpeculativeError!speculative.VerifyOutcome {
+    const k = draft_tokens.len;
+    if (vocab_size == 0) return error.EmptyLogits;
+    if (target_logits.len != (k + 1) * vocab_size or pen_row.len != vocab_size) {
+        return error.LogitsShapeMismatch;
+    }
+
+    for (0..k) |i| {
+        const row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+        const eff_row: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+            @memcpy(pen_row, row);
+            penalty_state.applyInPlace(sampling_cfg, pen_row);
+            break :blk pen_row;
+        } else row;
+        const target_tok = try generation.sampleGreedy(eff_row);
+        if (draft_tokens[i] != target_tok) {
+            return .{
+                .accepted_count = i,
+                .next_token = target_tok,
+                .all_accepted = false,
+            };
+        }
+        try penalty_state.recordGeneratedToken(allocator, draft_tokens[i]);
+    }
+
+    const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+    const eff_bonus: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+        @memcpy(pen_row, bonus_row);
+        penalty_state.applyInPlace(sampling_cfg, pen_row);
+        break :blk pen_row;
+    } else bonus_row;
+    const bonus_tok = try generation.sampleGreedy(eff_bonus);
+    return .{
+        .accepted_count = k,
+        .next_token = bonus_tok,
+        .all_accepted = true,
+    };
+}
+
+fn verifySparseStochasticWithPenalties(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    sparse_dists: ?[]const speculative.SparseDraftDist,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: generation.SamplingConfig,
+    penalty_state: *generation.TokenPenaltyState,
+    pen_row: []f32,
+    rng: *generation.SplitMix64,
+) speculative.SpeculativeError!speculative.VerifyOutcome {
+    const k = draft_tokens.len;
+    if (vocab_size == 0) return error.EmptyLogits;
+    if (target_logits.len != (k + 1) * vocab_size or pen_row.len != vocab_size) {
+        return error.LogitsShapeMismatch;
+    }
+    if (sparse_dists) |sd| {
+        if (sd.len != k) return error.LogitsShapeMismatch;
+    }
+    try sampling_cfg.validate();
+
+    const needs_filter = sampling_cfg.top_k != null or sampling_cfg.top_p < 1.0 or sampling_cfg.min_p > 0.0;
+
+    if (needs_filter) {
+        var active: std.ArrayList(speculative.SparseProb) = .empty;
+        defer active.deinit(allocator);
+        try active.ensureTotalCapacity(allocator, 256);
+
+        for (0..k) |i| {
+            const x = draft_tokens[i];
+            if (x >= vocab_size) return error.TokenOutOfRange;
+            if (sparse_dists) |sd| {
+                if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
+            }
+
+            const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+            const eff_row: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+                @memcpy(pen_row, t_row);
+                penalty_state.applyInPlace(sampling_cfg, pen_row);
+                break :blk pen_row;
+            } else t_row;
+
+            try speculative.extractFilteredSupport(allocator, eff_row, sampling_cfg, &active);
+
+            const pd = speculative.draftProbAt(sparse_dists, i, x, x);
+            const pt = speculative.lookupSparseProb(active.items, x);
+            const accept_p: f64 = if (pd <= 0.0)
+                (if (pt > 0.0) 1.0 else 0.0)
+            else
+                @min(1.0, pt / pd);
+
+            if (rng.nextUnitF64() < accept_p) {
+                try penalty_state.recordGeneratedToken(allocator, x);
+                continue;
+            }
+
+            const next_tok = speculative.sampleSparseResidual(active.items, sparse_dists, i, x, rng.nextUnitF64());
+            return .{
+                .accepted_count = i,
+                .next_token = next_tok,
+                .all_accepted = false,
+            };
+        }
+
+        const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+        const eff_bonus: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+            @memcpy(pen_row, bonus_row);
+            penalty_state.applyInPlace(sampling_cfg, pen_row);
+            break :blk pen_row;
+        } else bonus_row;
+        try speculative.extractFilteredSupport(allocator, eff_bonus, sampling_cfg, &active);
+        const bonus_tok = speculative.sampleFromSparse(active.items, rng.nextUnitF64());
+        return .{
+            .accepted_count = k,
+            .next_token = bonus_tok,
+            .all_accepted = true,
+        };
+    }
+
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(sampling_cfg.temperature));
+    for (0..k) |i| {
+        const x = draft_tokens[i];
+        if (x >= vocab_size) return error.TokenOutOfRange;
+        if (sparse_dists) |sd| {
+            if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
+        }
+
+        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+        const eff_row: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+            @memcpy(pen_row, t_row);
+            penalty_state.applyInPlace(sampling_cfg, pen_row);
+            break :blk pen_row;
+        } else t_row;
+
+        var max_logit: f32 = -std.math.inf(f32);
+        for (eff_row) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+            if (v > max_logit) max_logit = v;
+        }
+        const max_f64: f64 = @floatCast(max_logit);
+        var sum_exp: f64 = 0.0;
+        for (eff_row) |v| {
+            sum_exp += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+        }
+        if (sum_exp <= 0.0 or !std.math.isFinite(sum_exp)) return error.NonFiniteLogits;
+
+        const pt = @exp((@as(f64, @floatCast(eff_row[x])) - max_f64) * inv_temp) / sum_exp;
+        const pd = speculative.draftProbAt(sparse_dists, i, x, x);
+        const accept_p: f64 = if (pd <= 0.0)
+            (if (pt > 0.0) 1.0 else 0.0)
+        else
+            @min(1.0, pt / pd);
+
+        if (rng.nextUnitF64() < accept_p) {
+            try penalty_state.recordGeneratedToken(allocator, x);
+            continue;
+        }
+
+        const next_tok = try speculative.sampleDenseResidual(
+            allocator,
+            eff_row,
+            max_f64,
+            inv_temp,
+            sum_exp,
+            sparse_dists,
+            i,
+            x,
+            rng.nextUnitF64(),
+        );
+        return .{
+            .accepted_count = i,
+            .next_token = next_tok,
+            .all_accepted = false,
+        };
+    }
+
+    const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+    const eff_bonus: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+        @memcpy(pen_row, bonus_row);
+        penalty_state.applyInPlace(sampling_cfg, pen_row);
+        break :blk pen_row;
+    } else bonus_row;
+    const bonus_tok = try speculative.sampleDenseSoftmax(eff_bonus, inv_temp, rng.nextUnitF64());
+    return .{
+        .accepted_count = k,
+        .next_token = bonus_tok,
+        .all_accepted = true,
+    };
+}
+
+/// Incrementally maintained GPU penalty table (`PenEntry` array + O(1) token->index map)
+/// for zero-CPU-scan GPU Top-K / GPU argmax verification with exact HF/OpenAI penalties.
+const IncrementalVerifyPenaltyCache = struct {
+    entries: std.ArrayList(muse.metal_kernels.PenEntry) = .empty,
+    tok_to_idx: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    do_rep: bool = false,
+    do_pres: bool = false,
+    do_freq: bool = false,
+
+    const MaskSave = struct {
+        indices: [MAX_SUFFIX_VERIFY_TOKENS]u32 = undefined,
+        saved_toks: [MAX_SUFFIX_VERIFY_TOKENS]u32 = undefined,
+        len: usize = 0,
+    };
+
+    fn init(
+        allocator: std.mem.Allocator,
+        penalty_state: *const generation.TokenPenaltyState,
+        cfg: generation.SamplingConfig,
+    ) !IncrementalVerifyPenaltyCache {
+        var self = IncrementalVerifyPenaltyCache{
+            .do_rep = cfg.repetition_penalty != 1.0,
+            .do_pres = cfg.presence_penalty != 0.0,
+            .do_freq = cfg.frequency_penalty != 0.0,
+        };
+        errdefer self.deinit(allocator);
+        if (!self.do_rep and !self.do_pres and !self.do_freq) return self;
+
+        const est_cap = (if (self.do_rep) penalty_state.prompt_seen.count() else 0) + penalty_state.generated_counts.count();
+        try self.entries.ensureTotalCapacity(allocator, est_cap + 64);
+        try self.tok_to_idx.ensureTotalCapacity(allocator, @intCast(@min(est_cap + 64, std.math.maxInt(u32))));
+
+        if (self.do_rep) {
+            var pit = penalty_state.prompt_seen.keyIterator();
+            while (pit.next()) |tok_ptr| {
+                const tok = tok_ptr.*;
+                const idx: u32 = @intCast(self.entries.items.len);
+                try self.entries.append(allocator, .{ .token_id = tok, .count_and_prompt = 0x8000_0000 });
+                try self.tok_to_idx.put(allocator, tok, idx);
+            }
+        }
+        var git = penalty_state.generated_counts.iterator();
+        while (git.next()) |entry| {
+            const tok = entry.key_ptr.*;
+            const cnt = entry.value_ptr.*;
+            if (cnt == 0) continue;
+            if (self.tok_to_idx.get(tok)) |idx| {
+                self.entries.items[idx].count_and_prompt |= @min(cnt, 0x7fff_ffff);
+            } else {
+                const idx: u32 = @intCast(self.entries.items.len);
+                try self.entries.append(allocator, .{ .token_id = tok, .count_and_prompt = @min(cnt, 0x7fff_ffff) });
+                try self.tok_to_idx.put(allocator, tok, idx);
+            }
+        }
+        return self;
+    }
+
+    fn deinit(self: *IncrementalVerifyPenaltyCache, allocator: std.mem.Allocator) void {
+        self.tok_to_idx.deinit(allocator);
+        self.entries.deinit(allocator);
+    }
+
+    fn recordGenerated(self: *IncrementalVerifyPenaltyCache, allocator: std.mem.Allocator, tok: u32) !void {
+        if (!self.do_rep and !self.do_pres and !self.do_freq) return;
+        if (self.tok_to_idx.get(tok)) |idx| {
+            const cur = self.entries.items[idx].count_and_prompt;
+            const flag = cur & 0x8000_0000;
+            const cnt = @min((cur & 0x7fff_ffff) +| 1, 0x7fff_ffff);
+            self.entries.items[idx].count_and_prompt = flag | cnt;
+        } else {
+            const idx: u32 = @intCast(self.entries.items.len);
+            try self.entries.append(allocator, .{ .token_id = tok, .count_and_prompt = 1 });
+            try self.tok_to_idx.put(allocator, tok, idx);
+        }
+    }
+
+    fn prepareDraftEntries(
+        self: *IncrementalVerifyPenaltyCache,
+        draft_tokens: []const u32,
+        m: usize,
+        draft_out: []muse.metal_kernels.DraftPenEntry,
+        draft_len_out: *usize,
+        mask_out: *MaskSave,
+    ) bool {
+        draft_len_out.* = 0;
+        mask_out.len = 0;
+        if (!self.do_rep and !self.do_pres and !self.do_freq) return true;
+
+        var uniq_draft: [MAX_SUFFIX_VERIFY_TOKENS]u32 = undefined;
+        var n_ud: usize = 0;
+        for (draft_tokens) |dt| {
+            var exists = false;
+            for (uniq_draft[0..n_ud]) |u| {
+                if (u == dt) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                if (n_ud >= uniq_draft.len) return false;
+                uniq_draft[n_ud] = dt;
+                n_ud += 1;
+            }
+        }
+
+        for (uniq_draft[0..n_ud]) |dtok| {
+            var cnt: u32 = 0;
+            var in_p: u32 = 0;
+            if (self.tok_to_idx.get(dtok)) |idx| {
+                const cp = self.entries.items[idx].count_and_prompt;
+                cnt = cp & 0x7fff_ffff;
+                in_p = cp & 0x8000_0000;
+                mask_out.indices[mask_out.len] = idx;
+                mask_out.saved_toks[mask_out.len] = dtok;
+                mask_out.len += 1;
+                self.entries.items[idx].token_id = std.math.maxInt(u32);
+            }
+            for (0..m) |row| {
+                if (row > 0 and draft_tokens[row - 1] == dtok) {
+                    cnt = @min(cnt +| 1, 0x7fff_ffff);
+                }
+                if (cnt > 0 or in_p != 0) {
+                    if (draft_len_out.* >= draft_out.len) {
+                        self.restoreMasked(mask_out);
+                        return false;
+                    }
+                    draft_out[draft_len_out.*] = .{
+                        .row = @intCast(row),
+                        .token_id = dtok,
+                        .count_and_prompt = in_p | cnt,
+                    };
+                    draft_len_out.* += 1;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn restoreMasked(self: *IncrementalVerifyPenaltyCache, mask: *const MaskSave) void {
+        for (0..mask.len) |i| {
+            self.entries.items[mask.indices[i]].token_id = mask.saved_toks[i];
+        }
+    }
+};
+
 fn computeDefaultPrefixCacheBudget(device: *const Device) u64 {
     const min_budget: u64 = 256 * 1024 * 1024; // 256 MiB
     const max_budget: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
@@ -1338,13 +1687,30 @@ pub const MuseServeEngine = struct {
         defer if (df_ptr) |ds| ds.setDraftVocabWindow(.full);
 
         const greedy = (req.sampling.mode == .greedy);
+        const has_penalties = req.sampling.hasPenalties();
         const seeded_stochastic = (!greedy and req.sampling.seed != 0);
-        const can_fast_greedy = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties() and greedy);
-        const can_stoch_spec = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties() and !greedy and !seeded_stochastic);
-        const can_spec = ((can_fast_greedy or can_stoch_spec) and (df_ptr != null or use_suffix));
+        const can_fast_greedy = (req.mask == null and !req.return_logprobs and !has_penalties and greedy);
+        const can_greedy_pen_spec = (req.mask == null and !req.return_logprobs and has_penalties and greedy);
+        const can_stoch_spec = (req.mask == null and !req.return_logprobs and !greedy and !seeded_stochastic);
+        const can_spec = ((can_fast_greedy or can_greedy_pen_spec or can_stoch_spec) and (df_ptr != null or use_suffix));
         const shared_ref = self.session.sharedDFlash2Ref(&self.lm_head_view);
         var pending_df_ingest_n: usize = 0;
         var df_k_ctrl = MuseDFlash2VerifyKController{};
+
+        var pen_cache = if (has_penalties and req.mask == null and !req.return_logprobs)
+            try IncrementalVerifyPenaltyCache.init(self.allocator, &pen_state, req.sampling)
+        else
+            IncrementalVerifyPenaltyCache{};
+        defer pen_cache.deinit(self.allocator);
+
+        const pen_row: []f32 = if (has_penalties and can_spec)
+            try self.allocator.alloc(f32, mc.vocab_size)
+        else
+            &.{};
+        defer if (pen_row.len > 0) self.allocator.free(pen_row);
+
+        var m1_sparse_scratch: std.ArrayList(speculative.SparseProb) = .empty;
+        defer m1_sparse_scratch.deinit(self.allocator);
 
         while (emitted < req.max_new_tokens) {
             if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
@@ -1490,12 +1856,45 @@ pub const MuseServeEngine = struct {
 
                     var accepted: usize = 0;
                     var bonus_tok: u32 = 0;
+                    var cpu_recorded_accepted_pen = false;
                     if (can_fast_greedy) {
                         const target_toks = try self.session.verifyTokensGreedy(verify_buf[0..verify_n]);
                         while (accepted < draft_len and target_toks[accepted] == verify_buf[1 + accepted]) : (accepted += 1) {}
                         bonus_tok = target_toks[accepted];
+                    } else if (greedy) {
+                        var draft_pen_buf: [muse.session.MAX_GPU_PENALTY_DRAFT]muse.metal_kernels.DraftPenEntry = undefined;
+                        var draft_pen_len: usize = 0;
+                        var mask_save = IncrementalVerifyPenaltyCache.MaskSave{};
+                        const can_gpu_pen = pen_cache.entries.items.len <= muse.session.MAX_GPU_PENALTY_BASE and
+                            pen_cache.prepareDraftEntries(verify_buf[1 .. 1 + draft_len], verify_n, &draft_pen_buf, &draft_pen_len, &mask_save);
+                        defer pen_cache.restoreMasked(&mask_save);
+                        if (can_gpu_pen) {
+                            const pen_spec: muse.session.VerifyPenaltySpec = .{
+                                .base_entries = pen_cache.entries.items,
+                                .draft_entries = draft_pen_buf[0..draft_pen_len],
+                                .rep_penalty = req.sampling.repetition_penalty,
+                                .pres_penalty = req.sampling.presence_penalty,
+                                .freq_penalty = req.sampling.frequency_penalty,
+                            };
+                            const target_toks = try self.session.verifyTokensGreedyWithPenalties(verify_buf[0..verify_n], pen_spec);
+                            while (accepted < draft_len and target_toks[accepted] == verify_buf[1 + accepted]) : (accepted += 1) {}
+                            bonus_tok = target_toks[accepted];
+                        } else {
+                            const target_logits = try self.session.verifyTokens(verify_buf[0..verify_n]);
+                            const v_out = try verifyGreedyWithPenalties(
+                                self.allocator,
+                                verify_buf[1 .. 1 + draft_len],
+                                target_logits,
+                                mc.vocab_size,
+                                req.sampling,
+                                &pen_state,
+                                pen_row,
+                            );
+                            accepted = v_out.accepted_count;
+                            bonus_tok = v_out.next_token;
+                            cpu_recorded_accepted_pen = true;
+                        }
                     } else {
-                        const target_logits = try self.session.verifyTokens(verify_buf[0..verify_n]);
                         var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
                         const sparse_opt: ?[]const speculative.SparseDraftDist = if (used_dflash2 and step_df_res.top_k > 0) sblk: {
                             for (0..draft_len) |j| {
@@ -1506,17 +1905,106 @@ pub const MuseServeEngine = struct {
                             }
                             break :sblk sparse_dists[0..draft_len];
                         } else null;
-                        const v_out = try speculative.verifySparseStochastic(
-                            self.allocator,
-                            verify_buf[1 .. 1 + draft_len],
-                            sparse_opt,
-                            target_logits,
-                            mc.vocab_size,
-                            req.sampling,
-                            &spec_rng,
-                        );
-                        accepted = v_out.accepted_count;
-                        bonus_tok = v_out.next_token;
+
+                        const explicit_top_k: usize = req.sampling.top_k orelse 0;
+                        const want_sum_exp_topk = (req.sampling.top_k == null) and
+                            (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
+                        const gpu_topk_k: usize = if (explicit_top_k >= 2 and explicit_top_k <= muse.metal_kernels.TOPK_SPLITV_MAX_K)
+                            explicit_top_k
+                        else if (want_sum_exp_topk)
+                            muse.metal_kernels.TOPK_SPLITV_MAX_K
+                        else
+                            0;
+                        const pen_fits_base = !has_penalties or pen_cache.entries.items.len <= muse.session.MAX_GPU_PENALTY_BASE;
+                        var can_gpu_topk = (gpu_topk_k >= 2 and pen_fits_base);
+
+                        var draft_pen_buf: [muse.session.MAX_GPU_PENALTY_DRAFT]muse.metal_kernels.DraftPenEntry = undefined;
+                        var draft_pen_len: usize = 0;
+                        var mask_save = IncrementalVerifyPenaltyCache.MaskSave{};
+                        var pen_spec_opt: ?muse.session.VerifyPenaltySpec = null;
+
+                        if (can_gpu_topk and has_penalties) {
+                            if (pen_cache.prepareDraftEntries(verify_buf[1 .. 1 + draft_len], verify_n, &draft_pen_buf, &draft_pen_len, &mask_save)) {
+                                pen_spec_opt = .{
+                                    .base_entries = pen_cache.entries.items,
+                                    .draft_entries = draft_pen_buf[0..draft_pen_len],
+                                    .rep_penalty = req.sampling.repetition_penalty,
+                                    .pres_penalty = req.sampling.presence_penalty,
+                                    .freq_penalty = req.sampling.frequency_penalty,
+                                };
+                            } else {
+                                can_gpu_topk = false;
+                            }
+                        }
+                        defer pen_cache.restoreMasked(&mask_save);
+
+                        if (can_gpu_topk) {
+                            const v_out = if (want_sum_exp_topk) sblk: {
+                                const tk_res = try self.session.verifyTokensTopKWithSumExp(
+                                    verify_buf[0..verify_n],
+                                    gpu_topk_k,
+                                    req.sampling.temperature,
+                                    pen_spec_opt,
+                                );
+                                break :sblk try speculative.verifySparseStochasticFromTopKWithSumExp(
+                                    self.allocator,
+                                    verify_buf[1 .. 1 + draft_len],
+                                    sparse_opt,
+                                    tk_res.ids,
+                                    tk_res.vals,
+                                    tk_res.flags,
+                                    tk_res.sum_exp,
+                                    tk_res.top_k,
+                                    tk_res.logits,
+                                    mc.vocab_size,
+                                    req.sampling,
+                                    &spec_rng,
+                                );
+                            } else tblk: {
+                                const tk_res = try self.session.verifyTokensTopK(verify_buf[0..verify_n], gpu_topk_k, pen_spec_opt);
+                                break :tblk try speculative.verifySparseStochasticFromTopK(
+                                    self.allocator,
+                                    verify_buf[1 .. 1 + draft_len],
+                                    sparse_opt,
+                                    tk_res.ids,
+                                    tk_res.vals,
+                                    tk_res.flags,
+                                    tk_res.top_k,
+                                    tk_res.logits,
+                                    mc.vocab_size,
+                                    req.sampling,
+                                    &spec_rng,
+                                );
+                            };
+                            accepted = v_out.accepted_count;
+                            bonus_tok = v_out.next_token;
+                        } else {
+                            const target_logits = try self.session.verifyTokens(verify_buf[0..verify_n]);
+                            const v_out = if (has_penalties) pblk: {
+                                cpu_recorded_accepted_pen = true;
+                                break :pblk try verifySparseStochasticWithPenalties(
+                                    self.allocator,
+                                    verify_buf[1 .. 1 + draft_len],
+                                    sparse_opt,
+                                    target_logits,
+                                    mc.vocab_size,
+                                    req.sampling,
+                                    &pen_state,
+                                    pen_row,
+                                    &spec_rng,
+                                );
+                            } else try speculative.verifySparseStochastic(
+                                self.allocator,
+                                verify_buf[1 .. 1 + draft_len],
+                                sparse_opt,
+                                target_logits,
+                                mc.vocab_size,
+                                req.sampling,
+                                &spec_rng,
+                            );
+                            accepted = v_out.accepted_count;
+                            bonus_tok = v_out.next_token;
+                        }
                     }
                     self.noteLivePosAdvance(saved_pos + verify_n);
 
@@ -1538,6 +2026,10 @@ pub const MuseServeEngine = struct {
                         burst_len += 1;
                         emitted_drafts += 1;
                         df_vocab_ctrl.observeToken(target_tok);
+                        if (has_penalties) {
+                            if (!cpu_recorded_accepted_pen) try pen_state.recordGeneratedToken(self.allocator, target_tok);
+                            try pen_cache.recordGenerated(self.allocator, target_tok);
+                        }
                         if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(target_tok);
                         cur_tok = target_tok;
                         if (emitted + burst_len >= req.max_new_tokens) {
@@ -1553,6 +2045,10 @@ pub const MuseServeEngine = struct {
                             burst_toks[burst_len] = bonus_tok;
                             burst_len += 1;
                             df_vocab_ctrl.observeToken(bonus_tok);
+                            if (has_penalties) {
+                                try pen_state.recordGeneratedToken(self.allocator, bonus_tok);
+                                try pen_cache.recordGenerated(self.allocator, bonus_tok);
+                            }
                             if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(bonus_tok);
                             cur_tok = bonus_tok;
                         }
@@ -1612,6 +2108,17 @@ pub const MuseServeEngine = struct {
             }
             const fed_tok = cur_tok;
             var step_hit_eos = false;
+            const m1_pen_fits = !has_penalties or pen_cache.entries.items.len <= muse.session.MAX_GPU_PENALTY_BASE;
+            const m1_explicit_topk: usize = if (!greedy) (req.sampling.top_k orelse 0) else 0;
+            const m1_want_sumexp = !greedy and (req.sampling.top_k == null) and (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
+            const m1_gpu_topk_k: usize = if (m1_explicit_topk >= 2 and m1_explicit_topk <= muse.metal_kernels.TOPK_SPLITV_MAX_K)
+                m1_explicit_topk
+            else if (m1_want_sumexp)
+                muse.metal_kernels.TOPK_SPLITV_MAX_K
+            else
+                0;
+            const can_m1_gpu_topk = (can_stoch_spec and m1_gpu_topk_k >= 2 and m1_pen_fits);
+
             if (can_fast_greedy) {
                 cur_tok = try self.session.stepGreedy(fed_tok);
                 self.noteLivePosAdvance(self.session.pos);
@@ -1622,6 +2129,70 @@ pub const MuseServeEngine = struct {
                 } else {
                     try req.emitter.push(cur_tok, null);
                     df_vocab_ctrl.observeToken(cur_tok);
+                    if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
+                    emitted += 1;
+                    self.total_tokens_emitted += 1;
+                }
+            } else if (can_greedy_pen_spec and m1_pen_fits) {
+                const pen_spec: muse.session.VerifyPenaltySpec = .{
+                    .base_entries = pen_cache.entries.items,
+                    .draft_entries = &.{},
+                    .rep_penalty = req.sampling.repetition_penalty,
+                    .pres_penalty = req.sampling.presence_penalty,
+                    .freq_penalty = req.sampling.frequency_penalty,
+                };
+                cur_tok = try self.session.stepGreedyWithPenalties(fed_tok, pen_spec);
+                self.noteLivePosAdvance(self.session.pos);
+                if (self.committed_valid) try self.committed_tokens.append(self.allocator, fed_tok);
+                if (df_ptr != null) pending_df_ingest_n = 1;
+                if (self.isStop(req, cur_tok)) {
+                    step_hit_eos = true;
+                } else {
+                    try req.emitter.push(cur_tok, null);
+                    df_vocab_ctrl.observeToken(cur_tok);
+                    try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+                    try pen_cache.recordGenerated(self.allocator, cur_tok);
+                    if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
+                    emitted += 1;
+                    self.total_tokens_emitted += 1;
+                }
+            } else if (can_m1_gpu_topk) {
+                const pen_spec_opt: ?muse.session.VerifyPenaltySpec = if (has_penalties) .{
+                    .base_entries = pen_cache.entries.items,
+                    .draft_entries = &.{},
+                    .rep_penalty = req.sampling.repetition_penalty,
+                    .pres_penalty = req.sampling.presence_penalty,
+                    .freq_penalty = req.sampling.frequency_penalty,
+                } else null;
+                const tk_res = try self.session.stepTopKWithSumExp(fed_tok, m1_gpu_topk_k, req.sampling.temperature, pen_spec_opt);
+                self.noteLivePosAdvance(self.session.pos);
+                if (self.committed_valid) try self.committed_tokens.append(self.allocator, fed_tok);
+                if (df_ptr != null) pending_df_ingest_n = 1;
+                const ok = try speculative.tryBuildSparseSupportFromTopKWithSumExp(
+                    self.allocator,
+                    tk_res.ids,
+                    tk_res.vals,
+                    tk_res.flags[0],
+                    tk_res.sum_exp[0],
+                    req.sampling,
+                    &m1_sparse_scratch,
+                );
+                cur_tok = if (ok)
+                    speculative.sampleFromSparse(m1_sparse_scratch.items, spec_rng.nextUnitF64())
+                else blk: {
+                    // `tk_res.logits` already has GPU penalties applied in-place!
+                    try speculative.extractFilteredSupport(self.allocator, tk_res.logits, req.sampling, &m1_sparse_scratch);
+                    break :blk speculative.sampleFromSparse(m1_sparse_scratch.items, spec_rng.nextUnitF64());
+                };
+                if (self.isStop(req, cur_tok)) {
+                    step_hit_eos = true;
+                } else {
+                    try req.emitter.push(cur_tok, null);
+                    df_vocab_ctrl.observeToken(cur_tok);
+                    if (has_penalties) {
+                        try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+                        try pen_cache.recordGenerated(self.allocator, cur_tok);
+                    }
                     if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
                     emitted += 1;
                     self.total_tokens_emitted += 1;
@@ -1639,7 +2210,10 @@ pub const MuseServeEngine = struct {
                     try req.emitter.push(cur_tok, next.logprob);
                     df_vocab_ctrl.observeToken(cur_tok);
                     if (req.mask) |m| m.advanceToken(cur_tok);
-                    if (req.sampling.hasPenalties()) try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+                    if (has_penalties) {
+                        try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+                        if (req.mask == null and !req.return_logprobs) try pen_cache.recordGenerated(self.allocator, cur_tok);
+                    }
                     if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
                     emitted += 1;
                     self.total_tokens_emitted += 1;
@@ -2374,7 +2948,7 @@ pub const MuseContinuousBatch = struct {
             verify_bufs[bi][0] = sl.next_tok;
 
             const seeded_stochastic = (sl.req.sampling.mode != .greedy and sl.req.sampling.seed != 0);
-            const can_spec = !seeded_stochastic and (sl.req.mask == null) and !sl.req.return_logprobs and !sl.req.sampling.hasPenalties() and
+            const can_spec = !seeded_stochastic and (sl.req.mask == null) and !sl.req.return_logprobs and
                 (self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
             if (!can_spec or max_v_per_slot == 0) continue;
 
@@ -2592,6 +3166,7 @@ pub const MuseContinuousBatch = struct {
             var accepted: usize = 0;
             var bonus_tok: u32 = 0;
             var bonus_lp: ?generation.TokenLogprob = null;
+            var pen_recorded_in_verify = false;
 
             if (all_fast_greedy) {
                 const row_am = argmax_all[ro .. ro + m_b];
@@ -2599,20 +3174,36 @@ pub const MuseContinuousBatch = struct {
                 bonus_tok = row_am[accepted];
             } else {
                 const slot_logits = logits_all[ro * vocab_size .. (ro + m_b) * vocab_size];
+                const slot_has_pen = sl.req.sampling.hasPenalties();
                 if (k_b == 0) {
                     const sampled = try self.sampleSlotFromLogits(sl, slot_logits[0..vocab_size]);
                     bonus_tok = sampled.tok;
                     bonus_lp = sampled.lp;
                 } else if (sl.req.sampling.mode == .greedy) {
-                    while (accepted < k_b) : (accepted += 1) {
-                        const am = argmaxSliceF32(slot_logits[accepted * vocab_size ..][0..vocab_size]);
-                        if (am != verify_bufs[bi][1 + accepted]) {
-                            bonus_tok = am;
-                            break;
+                    if (slot_has_pen) {
+                        const v_out = try verifyGreedyWithPenalties(
+                            self.engine.allocator,
+                            verify_bufs[bi][1 .. 1 + k_b],
+                            slot_logits,
+                            vocab_size,
+                            sl.req.sampling,
+                            &sl.penalty_state,
+                            self.engine.logit_scratch[0..vocab_size],
+                        );
+                        accepted = v_out.accepted_count;
+                        bonus_tok = v_out.next_token;
+                        pen_recorded_in_verify = true;
+                    } else {
+                        while (accepted < k_b) : (accepted += 1) {
+                            const am = argmaxSliceF32(slot_logits[accepted * vocab_size ..][0..vocab_size]);
+                            if (am != verify_bufs[bi][1 + accepted]) {
+                                bonus_tok = am;
+                                break;
+                            }
                         }
-                    }
-                    if (accepted == k_b) {
-                        bonus_tok = argmaxSliceF32(slot_logits[k_b * vocab_size ..][0..vocab_size]);
+                        if (accepted == k_b) {
+                            bonus_tok = argmaxSliceF32(slot_logits[k_b * vocab_size ..][0..vocab_size]);
+                        }
                     }
                 } else {
                     var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
@@ -2625,7 +3216,20 @@ pub const MuseContinuousBatch = struct {
                         }
                         break :sblk sparse_dists[0..k_b];
                     } else null;
-                    const v_out = try speculative.verifySparseStochastic(
+                    const v_out = if (slot_has_pen) pblk: {
+                        pen_recorded_in_verify = true;
+                        break :pblk try verifySparseStochasticWithPenalties(
+                            self.engine.allocator,
+                            verify_bufs[bi][1 .. 1 + k_b],
+                            sparse_opt,
+                            slot_logits,
+                            vocab_size,
+                            sl.req.sampling,
+                            &sl.penalty_state,
+                            self.engine.logit_scratch[0..vocab_size],
+                            &sl.spec_rng,
+                        );
+                    } else try speculative.verifySparseStochastic(
                         self.engine.allocator,
                         verify_bufs[bi][1 .. 1 + k_b],
                         sparse_opt,
@@ -2662,7 +3266,7 @@ pub const MuseContinuousBatch = struct {
                 burst_toks[burst_len] = tok;
                 burst_len += 1;
                 emitted_drafts += 1;
-                try self.observeEmittedToken(sl, tok, true);
+                try self.observeEmittedToken(sl, tok, !pen_recorded_in_verify);
                 if (sl.emitted + burst_len >= sl.req.max_new_tokens) {
                     stop_reason_opt = .max_tokens;
                     break;

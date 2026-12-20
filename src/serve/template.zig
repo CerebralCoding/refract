@@ -190,15 +190,18 @@ pub const ChatTemplate = struct {
     }
 
     /// Walks the compiled Jinja AST (never raw source, so comments cannot trigger false positives)
-    /// to detect XML `<function=...>` tool-call templates such as Qwen3.8-27B / Qwen3.5.
+    /// to detect XML tool-call templates such as Qwen3.8/Qwen4 (`<function=`) and Muse Glimmer 1.5
+    /// (`<atem:function_calls>`).
     pub fn usesXmlToolCalls(self: *const ChatTemplate) bool {
-        return astStmtsContainLiteral(self.compiled.stmts, "<function=");
+        return astStmtsContainLiteral(self.compiled.stmts, "<function=") or
+            astStmtsContainLiteral(self.compiled.stmts, "<atem:function_calls>");
     }
 
     /// Walks the compiled Jinja AST to detect multimodal chat templates (such as Qwen3.8-27B /
-    /// Qwen3.5) that accept OpenAI list-typed `message.content` parts and render `<|image_pad|>`.
+    /// Qwen3.5 / Muse Glimmer 1.5) that accept OpenAI list-typed `message.content` parts.
     pub fn supportsMultimodalContent(self: *const ChatTemplate) bool {
         return astStmtsContainLiteral(self.compiled.stmts, "<|image_pad|>") or
+            astStmtsContainLiteral(self.compiled.stmts, "<|patch|>") or
             astStmtsContainLiteral(self.compiled.stmts, "image_url");
     }
 

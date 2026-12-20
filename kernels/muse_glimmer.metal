@@ -5448,3 +5448,589 @@ kernel void muse_convert_bf16_to_hint8_pc(
         }
     }
 }
+
+// ============================================================================
+// 7. GPU Speculative Penalty Application & Split-V Top-K (+ Full-Vocab SumExp)
+// ============================================================================
+
+struct MusePenEntry {
+    uint token_id;
+    uint count_and_prompt; // bits 0..30 = generated count, bit 31 = in_prompt
+};
+
+struct MuseDraftPenEntry {
+    uint row;
+    uint token_id;
+    uint count_and_prompt;
+    uint _pad;
+};
+
+struct MuseApplyPenaltiesParams {
+    uint m;
+    uint vocab_size;
+    uint num_base;
+    uint num_draft;
+    float rep_penalty;
+    float pres_penalty;
+    float freq_penalty;
+    uint _pad;
+};
+
+static inline void muse_apply_penalty_scalar(
+    device float* ptr,
+    uint count_and_prompt,
+    float rp,
+    float pp,
+    float fp)
+{
+    float v = *ptr;
+    if (!isfinite(v)) return;
+    const uint cnt = count_and_prompt & 0x7fffffffu;
+    const bool in_prompt = (count_and_prompt & 0x80000000u) != 0u;
+    if (rp != 1.0f && (in_prompt || cnt > 0u)) {
+        v = (v > 0.0f) ? (v / rp) : (v * rp);
+    }
+    if (cnt > 0u) {
+        if (pp != 0.0f) v -= pp;
+        if (fp != 0.0f) v -= fp * (float)cnt;
+    }
+    *ptr = v;
+}
+
+kernel void muse_apply_penalties_verify_f32(
+    device float* logits                        [[buffer(0)]],
+    device const MusePenEntry* base_entries     [[buffer(1)]],
+    device const MuseDraftPenEntry* draft_ents  [[buffer(2)]],
+    constant MuseApplyPenaltiesParams& p        [[buffer(3)]],
+    uint gid                                    [[thread_position_in_grid]])
+{
+    const uint total_base = p.num_base * p.m;
+    if (gid < total_base) {
+        const uint row = gid / p.num_base;
+        const uint bi = gid - row * p.num_base;
+        const MusePenEntry e = base_entries[bi];
+        if (e.token_id < p.vocab_size) {
+            muse_apply_penalty_scalar(
+                logits + (ulong)row * (ulong)p.vocab_size + (ulong)e.token_id,
+                e.count_and_prompt,
+                p.rep_penalty,
+                p.pres_penalty,
+                p.freq_penalty);
+        }
+    }
+    if (gid < p.num_draft) {
+        const MuseDraftPenEntry de = draft_ents[gid];
+        if (de.row < p.m && de.token_id < p.vocab_size) {
+            muse_apply_penalty_scalar(
+                logits + (ulong)de.row * (ulong)p.vocab_size + (ulong)de.token_id,
+                de.count_and_prompt,
+                p.rep_penalty,
+                p.pres_penalty,
+                p.freq_penalty);
+        }
+    }
+}
+
+struct MuseTopKSplitVParams {
+    uint m;
+    uint vocab_size;
+    uint top_k;      // 1..64
+    uint num_splits; // 8
+};
+
+kernel void muse_topk_splitv_stage1_f32(
+    device const float* logits       [[buffer(0)]],
+    device uint* part_ids            [[buffer(1)]],
+    device float* part_vals          [[buffer(2)]],
+    device uint* part_flags          [[buffer(3)]],
+    constant MuseTopKSplitVParams& p [[buffer(4)]],
+    uint2 tg_id                      [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint split = tg_id.x;
+    const uint row = tg_id.y;
+    const uint K = p.top_k;
+    if (row >= p.m || split >= p.num_splits || K == 0u || K > 64u) return;
+
+    const uint chunk = (p.vocab_size + p.num_splits - 1u) / p.num_splits;
+    const uint v_beg = split * chunk;
+    const uint v_end = min(v_beg + chunk, p.vocab_size);
+    const ulong out_base = ((ulong)row * (ulong)p.num_splits + (ulong)split) * (ulong)K;
+
+    if (v_beg >= v_end) {
+        if (tid == 0u) part_flags[row * p.num_splits + split] = 0u;
+        for (uint r = tid; r < K; r += 256u) {
+            part_ids[out_base + r] = 0xffffffffu;
+            part_vals[out_base + r] = -INFINITY;
+        }
+        return;
+    }
+
+    device const float* src = logits + (ulong)row * (ulong)p.vocab_size;
+
+    float t_max_v = -INFINITY;
+    uint t_max_id = 0xffffffffu;
+    uint local_nf = 0u;
+    for (uint v = v_beg + tid; v < v_end; v += 256u) {
+        const float lv = src[v];
+        if (!isfinite(lv)) {
+            local_nf = 1u;
+        } else if (lv > t_max_v || (lv == t_max_v && v < t_max_id)) {
+            t_max_v = lv;
+            t_max_id = v;
+        }
+    }
+
+    threadgroup uint tg_nf[8];
+    threadgroup float red_v[8];
+    threadgroup uint red_id[8];
+    threadgroup float win_v_sh;
+    threadgroup uint win_id_sh;
+    threadgroup atomic_uint cand_cnt;
+    threadgroup float cand_v[512];
+    threadgroup uint cand_id[512];
+
+    const uint sg_nf = simd_max(local_nf);
+    if (simd_lane == 0u) tg_nf[simd_id] = sg_nf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint any_nf = tg_nf[0] | tg_nf[1] | tg_nf[2] | tg_nf[3] | tg_nf[4] | tg_nf[5] | tg_nf[6] | tg_nf[7];
+    if (any_nf != 0u) {
+        if (tid == 0u) part_flags[row * p.num_splits + split] = 1u;
+        return;
+    }
+
+    float my_v = t_max_v;
+    uint my_id = t_max_id;
+    float cutoff_v = -INFINITY;
+    uint cutoff_id = 0xffffffffu;
+    const uint k_bound = min(K, min(256u, v_end - v_beg));
+
+    for (uint r = 0u; r < k_bound; ++r) {
+        const float sm = simd_max(my_v);
+        const uint si = simd_min((my_v == sm) ? my_id : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_v_sh = gm;
+                win_id_sh = gi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cutoff_v = win_v_sh;
+        cutoff_id = win_id_sh;
+        if (my_id == cutoff_id) {
+            my_v = -INFINITY;
+            my_id = 0xffffffffu;
+        }
+    }
+
+    if (tid == 0u) atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint v = v_beg + tid; v < v_end; v += 256u) {
+        const float lv = src[v];
+        if (lv > cutoff_v || (lv == cutoff_v && v <= cutoff_id)) {
+            const uint idx = atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
+            if (idx < 512u) {
+                cand_v[idx] = lv;
+                cand_id[idx] = v;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint total_cands = atomic_load_explicit(&cand_cnt, memory_order_relaxed);
+    if (total_cands > 512u) {
+        if (tid == 0u) part_flags[row * p.num_splits + split] = 2u;
+        return;
+    }
+    if (tid == 0u) part_flags[row * p.num_splits + split] = 0u;
+
+    float cv0 = (tid < total_cands) ? cand_v[tid] : -INFINITY;
+    uint ci0 = (tid < total_cands) ? cand_id[tid] : 0xffffffffu;
+    float cv1 = (tid + 256u < total_cands) ? cand_v[tid + 256u] : -INFINITY;
+    uint ci1 = (tid + 256u < total_cands) ? cand_id[tid + 256u] : 0xffffffffu;
+
+    for (uint r = 0u; r < K; ++r) {
+        const bool pick1 = (cv1 > cv0) || (cv1 == cv0 && ci1 < ci0);
+        const float bv = pick1 ? cv1 : cv0;
+        const uint bi = pick1 ? ci1 : ci0;
+
+        const float sm = simd_max(bv);
+        const uint si = simd_min((bv == sm) ? bi : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_v_sh = gm;
+                win_id_sh = gi;
+                part_ids[out_base + r] = gi;
+                part_vals[out_base + r] = gm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint w = win_id_sh;
+        if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
+        if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
+    }
+}
+
+kernel void muse_topk_splitv_stage2_f32(
+    device const uint* part_ids      [[buffer(0)]],
+    device const float* part_vals    [[buffer(1)]],
+    device const uint* part_flags    [[buffer(2)]],
+    device uint* out_ids             [[buffer(3)]],
+    device float* out_vals           [[buffer(4)]],
+    device uint* out_flags           [[buffer(5)]],
+    constant MuseTopKSplitVParams& p [[buffer(6)]],
+    uint2 tg_id                      [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tg_id.y;
+    const uint K = p.top_k;
+    if (row >= p.m || K == 0u || K > 64u) return;
+
+    uint flags = 0u;
+    for (uint s = 0u; s < p.num_splits; ++s) {
+        flags |= part_flags[row * p.num_splits + s];
+    }
+    if (tid == 0u) out_flags[row] = flags;
+    if (flags != 0u) return;
+
+    const uint total = p.num_splits * K;
+    const ulong in_base = (ulong)row * (ulong)total;
+    const ulong out_base = (ulong)row * (ulong)K;
+
+    float cv0 = (tid < total) ? part_vals[in_base + tid] : -INFINITY;
+    uint ci0 = (tid < total) ? part_ids[in_base + tid] : 0xffffffffu;
+    float cv1 = (tid + 256u < total) ? part_vals[in_base + tid + 256u] : -INFINITY;
+    uint ci1 = (tid + 256u < total) ? part_ids[in_base + tid + 256u] : 0xffffffffu;
+
+    threadgroup float red_v[8];
+    threadgroup uint red_id[8];
+    threadgroup uint win_id_sh;
+
+    for (uint r = 0u; r < K; ++r) {
+        const bool pick1 = (cv1 > cv0) || (cv1 == cv0 && ci1 < ci0);
+        const float bv = pick1 ? cv1 : cv0;
+        const uint bi = pick1 ? ci1 : ci0;
+
+        const float sm = simd_max(bv);
+        const uint si = simd_min((bv == sm) ? bi : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_id_sh = gi;
+                out_ids[out_base + r] = gi;
+                out_vals[out_base + r] = gm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint w = win_id_sh;
+        if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
+        if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
+    }
+}
+
+struct MuseTopKSplitVStatsParams {
+    uint m;
+    uint vocab_size;
+    uint top_k;      // 1..64
+    uint num_splits; // 8
+    float inv_temp;  // 1.0 / temperature
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+kernel void muse_topk_splitv_stats_stage1_f32(
+    device const float* logits            [[buffer(0)]],
+    device uint* part_ids                 [[buffer(1)]],
+    device float* part_vals               [[buffer(2)]],
+    device uint* part_flags               [[buffer(3)]],
+    device float* part_max                [[buffer(4)]],
+    device float* part_sum_exp            [[buffer(5)]],
+    constant MuseTopKSplitVStatsParams& p [[buffer(6)]],
+    uint2 tg_id                           [[threadgroup_position_in_grid]],
+    uint tid                              [[thread_index_in_threadgroup]],
+    uint simd_lane                        [[thread_index_in_simdgroup]],
+    uint simd_id                          [[simdgroup_index_in_threadgroup]])
+{
+    const uint split = tg_id.x;
+    const uint row = tg_id.y;
+    const uint K = p.top_k;
+    if (row >= p.m || split >= p.num_splits || K == 0u || K > 64u) return;
+
+    const uint chunk = (p.vocab_size + p.num_splits - 1u) / p.num_splits;
+    const uint v_beg = split * chunk;
+    const uint v_end = min(v_beg + chunk, p.vocab_size);
+    const ulong out_base = ((ulong)row * (ulong)p.num_splits + (ulong)split) * (ulong)K;
+
+    if (v_beg >= v_end) {
+        if (tid == 0u) {
+            part_flags[row * p.num_splits + split] = 0u;
+            part_max[row * p.num_splits + split] = -INFINITY;
+            part_sum_exp[row * p.num_splits + split] = 0.0f;
+        }
+        for (uint r = tid; r < K; r += 256u) {
+            part_ids[out_base + r] = 0xffffffffu;
+            part_vals[out_base + r] = -INFINITY;
+        }
+        return;
+    }
+
+    device const float* src = logits + (ulong)row * (ulong)p.vocab_size;
+
+    float t_max_v = -INFINITY;
+    uint t_max_id = 0xffffffffu;
+    uint local_nf = 0u;
+    for (uint v = v_beg + tid; v < v_end; v += 256u) {
+        const float lv = src[v];
+        if (!isfinite(lv)) {
+            local_nf = 1u;
+        } else if (lv > t_max_v || (lv == t_max_v && v < t_max_id)) {
+            t_max_v = lv;
+            t_max_id = v;
+        }
+    }
+
+    threadgroup uint tg_nf[8];
+    threadgroup float red_v[8];
+    threadgroup uint red_id[8];
+    threadgroup float red_se[8];
+    threadgroup float win_v_sh;
+    threadgroup uint win_id_sh;
+    threadgroup atomic_uint cand_cnt;
+    threadgroup float cand_v[512];
+    threadgroup uint cand_id[512];
+
+    const uint sg_nf = simd_max(local_nf);
+    if (simd_lane == 0u) tg_nf[simd_id] = sg_nf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint any_nf = tg_nf[0] | tg_nf[1] | tg_nf[2] | tg_nf[3] | tg_nf[4] | tg_nf[5] | tg_nf[6] | tg_nf[7];
+    if (any_nf != 0u) {
+        if (tid == 0u) {
+            part_flags[row * p.num_splits + split] = 1u;
+            part_max[row * p.num_splits + split] = -INFINITY;
+            part_sum_exp[row * p.num_splits + split] = 0.0f;
+        }
+        return;
+    }
+
+    float my_v = t_max_v;
+    uint my_id = t_max_id;
+    float cutoff_v = -INFINITY;
+    uint cutoff_id = 0xffffffffu;
+    float split_max = -INFINITY;
+    const uint k_bound = min(K, min(256u, v_end - v_beg));
+
+    for (uint r = 0u; r < k_bound; ++r) {
+        const float sm = simd_max(my_v);
+        const uint si = simd_min((my_v == sm) ? my_id : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_v_sh = gm;
+                win_id_sh = gi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cutoff_v = win_v_sh;
+        cutoff_id = win_id_sh;
+        if (r == 0u) split_max = cutoff_v;
+        if (my_id == cutoff_id) {
+            my_v = -INFINITY;
+            my_id = 0xffffffffu;
+        }
+    }
+
+    if (tid == 0u) atomic_store_explicit(&cand_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float local_se = 0.0f;
+    for (uint v = v_beg + tid; v < v_end; v += 256u) {
+        const float lv = src[v];
+        local_se += exp((lv - split_max) * p.inv_temp);
+        if (lv > cutoff_v || (lv == cutoff_v && v <= cutoff_id)) {
+            const uint idx = atomic_fetch_add_explicit(&cand_cnt, 1u, memory_order_relaxed);
+            if (idx < 512u) {
+                cand_v[idx] = lv;
+                cand_id[idx] = v;
+            }
+        }
+    }
+    const float sg_se = simd_sum(local_se);
+    if (simd_lane == 0u) red_se[simd_id] = sg_se;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        part_max[row * p.num_splits + split] = split_max;
+        part_sum_exp[row * p.num_splits + split] =
+            (red_se[0] + red_se[1]) + (red_se[2] + red_se[3]) + (red_se[4] + red_se[5]) + (red_se[6] + red_se[7]);
+    }
+
+    const uint total_cands = atomic_load_explicit(&cand_cnt, memory_order_relaxed);
+    if (total_cands > 512u) {
+        if (tid == 0u) part_flags[row * p.num_splits + split] = 2u;
+        return;
+    }
+    if (tid == 0u) part_flags[row * p.num_splits + split] = 0u;
+
+    float cv0 = (tid < total_cands) ? cand_v[tid] : -INFINITY;
+    uint ci0 = (tid < total_cands) ? cand_id[tid] : 0xffffffffu;
+    float cv1 = (tid + 256u < total_cands) ? cand_v[tid + 256u] : -INFINITY;
+    uint ci1 = (tid + 256u < total_cands) ? cand_id[tid + 256u] : 0xffffffffu;
+
+    for (uint r = 0u; r < K; ++r) {
+        const bool pick1 = (cv1 > cv0) || (cv1 == cv0 && ci1 < ci0);
+        const float bv = pick1 ? cv1 : cv0;
+        const uint bi = pick1 ? ci1 : ci0;
+
+        const float sm = simd_max(bv);
+        const uint si = simd_min((bv == sm) ? bi : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_v_sh = gm;
+                win_id_sh = gi;
+                part_ids[out_base + r] = gi;
+                part_vals[out_base + r] = gm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint w = win_id_sh;
+        if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
+        if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
+    }
+}
+
+kernel void muse_topk_splitv_stats_stage2_f32(
+    device const uint* part_ids           [[buffer(0)]],
+    device const float* part_vals         [[buffer(1)]],
+    device const uint* part_flags         [[buffer(2)]],
+    device const float* part_max          [[buffer(3)]],
+    device const float* part_sum_exp      [[buffer(4)]],
+    device uint* out_ids                  [[buffer(5)]],
+    device float* out_vals                [[buffer(6)]],
+    device uint* out_flags                [[buffer(7)]],
+    device float* out_sum_exp             [[buffer(8)]],
+    constant MuseTopKSplitVStatsParams& p [[buffer(9)]],
+    uint2 tg_id                           [[threadgroup_position_in_grid]],
+    uint tid                              [[thread_index_in_threadgroup]],
+    uint simd_lane                        [[thread_index_in_simdgroup]],
+    uint simd_id                          [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tg_id.y;
+    const uint K = p.top_k;
+    if (row >= p.m || K == 0u || K > 64u) return;
+
+    uint flags = 0u;
+    for (uint s = 0u; s < p.num_splits; ++s) {
+        flags |= part_flags[row * p.num_splits + s];
+    }
+    if (tid == 0u) {
+        out_flags[row] = flags;
+        if (flags != 0u) out_sum_exp[row] = 0.0f;
+    }
+    if (flags != 0u) return;
+
+    const uint total = p.num_splits * K;
+    const ulong in_base = (ulong)row * (ulong)total;
+    const ulong out_base = (ulong)row * (ulong)K;
+
+    float cv0 = (tid < total) ? part_vals[in_base + tid] : -INFINITY;
+    uint ci0 = (tid < total) ? part_ids[in_base + tid] : 0xffffffffu;
+    float cv1 = (tid + 256u < total) ? part_vals[in_base + tid + 256u] : -INFINITY;
+    uint ci1 = (tid + 256u < total) ? part_ids[in_base + tid + 256u] : 0xffffffffu;
+
+    threadgroup float red_v[8];
+    threadgroup uint red_id[8];
+    threadgroup uint win_id_sh;
+    threadgroup float global_max_sh;
+
+    for (uint r = 0u; r < K; ++r) {
+        const bool pick1 = (cv1 > cv0) || (cv1 == cv0 && ci1 < ci0);
+        const float bv = pick1 ? cv1 : cv0;
+        const uint bi = pick1 ? ci1 : ci0;
+
+        const float sm = simd_max(bv);
+        const uint si = simd_min((bv == sm) ? bi : 0xffffffffu);
+        if (simd_lane == 0u) {
+            red_v[simd_id] = sm;
+            red_id[simd_id] = si;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lv = (simd_lane < 8u) ? red_v[simd_lane] : -INFINITY;
+            const uint li = (simd_lane < 8u) ? red_id[simd_lane] : 0xffffffffu;
+            const float gm = simd_max(lv);
+            const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
+            if (simd_lane == 0u) {
+                win_id_sh = gi;
+                if (r == 0u) global_max_sh = gm;
+                out_ids[out_base + r] = gi;
+                out_vals[out_base + r] = gm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint w = win_id_sh;
+        if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
+        if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
+    }
+
+    if (tid == 0u) {
+        const float gmax = global_max_sh;
+        float total_se = 0.0f;
+        for (uint s = 0u; s < p.num_splits; ++s) {
+            const float sm = part_max[row * p.num_splits + s];
+            const float se = part_sum_exp[row * p.num_splits + s];
+            if (se > 0.0f) {
+                total_se += se * exp((sm - gmax) * p.inv_temp);
+            }
+        }
+        out_sum_exp[row] = total_se;
+    }
+}

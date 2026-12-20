@@ -211,6 +211,50 @@ const MuseConvertHint8Params = extern struct {
     seed: u32,
 };
 
+pub const TOPK_SPLITV_MAX_K: usize = 64;
+pub const TOPK_SPLITV_SPLITS: usize = 8;
+
+pub const PenEntry = extern struct {
+    token_id: u32,
+    count_and_prompt: u32,
+};
+
+pub const DraftPenEntry = extern struct {
+    row: u32,
+    token_id: u32,
+    count_and_prompt: u32,
+    _pad: u32 = 0,
+};
+
+const MuseApplyPenaltiesParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    num_base: u32,
+    num_draft: u32,
+    rep_penalty: f32,
+    pres_penalty: f32,
+    freq_penalty: f32,
+    _pad: u32 = 0,
+};
+
+const MuseTopKSplitVParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    top_k: u32,
+    num_splits: u32 = TOPK_SPLITV_SPLITS,
+};
+
+const MuseTopKSplitVStatsParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    top_k: u32,
+    num_splits: u32 = TOPK_SPLITV_SPLITS,
+    inv_temp: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
 fn checkedU32(val: usize) MetalError!u32 {
     return std.math.cast(u32, val) orelse error.InvalidThreadgroupSize;
 }
@@ -283,6 +327,11 @@ pub const MuseKernelLib = struct {
     vision_pixel_shuffle_f32: Pipeline,
     scaleless_rmsnorm_f32: Pipeline,
     convert_bf16_to_hint8_pc: Pipeline,
+    apply_penalties_verify_f32: Pipeline,
+    topk_splitv_stage1_f32: Pipeline,
+    topk_splitv_stage2_f32: Pipeline,
+    topk_splitv_stats_stage1_f32: Pipeline,
+    topk_splitv_stats_stage2_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!MuseKernelLib {
         var lib = try device.loadLibraryFromData(MUSE_GLIMMER_METALLIB_BYTES);
@@ -400,7 +449,17 @@ pub const MuseKernelLib = struct {
         errdefer p_vshuf.deinit();
         var p_srms = try lib.createPipeline("muse_scaleless_rmsnorm_f32");
         errdefer p_srms.deinit();
-        const p_conv = try lib.createPipeline("muse_convert_bf16_to_hint8_pc");
+        var p_conv = try lib.createPipeline("muse_convert_bf16_to_hint8_pc");
+        errdefer p_conv.deinit();
+        var p_pen = try lib.createPipeline("muse_apply_penalties_verify_f32");
+        errdefer p_pen.deinit();
+        var p_tk1 = try lib.createPipeline("muse_topk_splitv_stage1_f32");
+        errdefer p_tk1.deinit();
+        var p_tk2 = try lib.createPipeline("muse_topk_splitv_stage2_f32");
+        errdefer p_tk2.deinit();
+        var p_tks1 = try lib.createPipeline("muse_topk_splitv_stats_stage1_f32");
+        errdefer p_tks1.deinit();
+        const p_tks2 = try lib.createPipeline("muse_topk_splitv_stats_stage2_f32");
 
         return .{
             .library = lib,
@@ -459,10 +518,20 @@ pub const MuseKernelLib = struct {
             .vision_pixel_shuffle_f32 = p_vshuf,
             .scaleless_rmsnorm_f32 = p_srms,
             .convert_bf16_to_hint8_pc = p_conv,
+            .apply_penalties_verify_f32 = p_pen,
+            .topk_splitv_stage1_f32 = p_tk1,
+            .topk_splitv_stage2_f32 = p_tk2,
+            .topk_splitv_stats_stage1_f32 = p_tks1,
+            .topk_splitv_stats_stage2_f32 = p_tks2,
         };
     }
 
     pub fn deinit(self: *MuseKernelLib) void {
+        self.topk_splitv_stats_stage2_f32.deinit();
+        self.topk_splitv_stats_stage1_f32.deinit();
+        self.topk_splitv_stage2_f32.deinit();
+        self.topk_splitv_stage1_f32.deinit();
+        self.apply_penalties_verify_f32.deinit();
         self.convert_bf16_to_hint8_pc.deinit();
         self.scaleless_rmsnorm_f32.deinit();
         self.vision_pixel_shuffle_f32.deinit();
@@ -2207,6 +2276,146 @@ pub const MuseKernelLib = struct {
             .{ 32, 1, 1 },
             &.{ src_bf16.binding(0), dst_i8.binding(1), dst_scales.binding(2) },
             &.{BytesBinding.fromValue(MuseConvertHint8Params, &params, 3)},
+        );
+    }
+
+    pub fn encodeApplyPenaltiesVerifyF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        base_entries: BufferSlice,
+        draft_entries: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        num_base: usize,
+        num_draft: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    ) MetalError!void {
+        const work = @max(num_base * m, num_draft);
+        if (work == 0) return;
+        const params = MuseApplyPenaltiesParams{
+            .m = try checkedU32(m),
+            .vocab_size = try checkedU32(vocab_size),
+            .num_base = try checkedU32(num_base),
+            .num_draft = try checkedU32(num_draft),
+            .rep_penalty = rep_penalty,
+            .pres_penalty = pres_penalty,
+            .freq_penalty = freq_penalty,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(work)), 256);
+        try enc.dispatchThreads(
+            &self.apply_penalties_verify_f32,
+            .{ @intCast(work), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ logits.binding(0), base_entries.binding(1), draft_entries.binding(2) },
+            &.{BytesBinding.fromValue(MuseApplyPenaltiesParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeTopkSplitVF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        part_flags: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const params = MuseTopKSplitVParams{
+            .m = try checkedU32(m),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_splits = @intCast(TOPK_SPLITV_SPLITS),
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage1_f32,
+            .{ @intCast(TOPK_SPLITV_SPLITS), @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{ logits.binding(0), part_ids.binding(1), part_vals.binding(2), part_flags.binding(3) },
+            &.{BytesBinding.fromValue(MuseTopKSplitVParams, &params, 4)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage2_f32,
+            .{ 1, @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                part_ids.binding(0),
+                part_vals.binding(1),
+                part_flags.binding(2),
+                out_ids.binding(3),
+                out_vals.binding(4),
+                out_flags.binding(5),
+            },
+            &.{BytesBinding.fromValue(MuseTopKSplitVParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeTopkSplitVStatsF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        part_flags: BufferSlice,
+        part_max: BufferSlice,
+        part_sum_exp: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        out_sum_exp: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        top_k: usize,
+        inv_temp: f32,
+    ) MetalError!void {
+        if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const params = MuseTopKSplitVStatsParams{
+            .m = try checkedU32(m),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_splits = @intCast(TOPK_SPLITV_SPLITS),
+            .inv_temp = inv_temp,
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stats_stage1_f32,
+            .{ @intCast(TOPK_SPLITV_SPLITS), @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                logits.binding(0),
+                part_ids.binding(1),
+                part_vals.binding(2),
+                part_flags.binding(3),
+                part_max.binding(4),
+                part_sum_exp.binding(5),
+            },
+            &.{BytesBinding.fromValue(MuseTopKSplitVStatsParams, &params, 6)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stats_stage2_f32,
+            .{ 1, @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                part_ids.binding(0),
+                part_vals.binding(1),
+                part_flags.binding(2),
+                part_max.binding(3),
+                part_sum_exp.binding(4),
+                out_ids.binding(5),
+                out_vals.binding(6),
+                out_flags.binding(7),
+                out_sum_exp.binding(8),
+            },
+            &.{BytesBinding.fromValue(MuseTopKSplitVStatsParams, &params, 9)},
         );
     }
 };
