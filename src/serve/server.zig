@@ -4669,7 +4669,10 @@ pub const RefractServer = struct {
             } else if (has_pref) {
                 initial_burst_prefill = false;
                 const pref_budget = if (had_decoders_before_pref)
-                    q38p_backend.BATCH_INTERLEAVE_PREFILL_CHUNK
+                    (if (batch.hasShortPrefillOnly())
+                        q38p_backend.BATCH_SHORT_PREFILL_FAST_CAP
+                    else
+                        q38p_backend.BATCH_INTERLEAVE_PREFILL_CHUNK)
                 else
                     engine.config.prefill_chunk_tokens;
                 did_interleaved_prefill = had_decoders_before_pref;
@@ -4705,6 +4708,7 @@ pub const RefractServer = struct {
                 var decode_err = false;
                 var dstep: usize = 0;
                 while (dstep < decode_burst and batch.hasDecodingSlots() and !self.stopping.load(.acquire)) : (dstep += 1) {
+                    if (dstep > 0 and batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0) break;
                     if (self.config.test_tick_delay_ms > 0) {
                         self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
                     }

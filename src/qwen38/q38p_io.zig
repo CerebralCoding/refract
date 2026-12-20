@@ -2312,6 +2312,19 @@ pub const Q38pReader = struct {
         try readPositionalChunked(self.file, self.io, file_off, dst);
     }
 
+    pub fn readTensorRawSlice(
+        self: *const Q38pReader,
+        entry: *const Q38pTensorEntry,
+        byte_off: u64,
+        dst: []u8,
+    ) (Q38pError || Io.File.ReadPositionalError)!void {
+        if (dst.len == 0) return;
+        const end_off = std.math.add(u64, byte_off, @as(u64, @intCast(dst.len))) catch return error.ByteSizeOverflow;
+        if (end_off > entry.byte_len) return error.TensorShapeMismatch;
+        const file_off = self.header.data_offset + entry.data_offset + byte_off;
+        try readPositionalChunked(self.file, self.io, file_off, dst);
+    }
+
     pub fn readTensorSliceAsF32(
         self: *const Q38pReader,
         name: []const u8,
@@ -2331,7 +2344,7 @@ pub const Q38pReader = struct {
                 try readPositionalChunked(self.file, self.io, base_off + byte_off, std.mem.sliceAsBytes(dst));
             },
             .f16 => {
-                var chunk_u16: [4096]u16 = undefined;
+                var chunk_u16: [32768]u16 = undefined;
                 var done: usize = 0;
                 while (done < dst.len) {
                     const take: usize = @min(chunk_u16.len, dst.len - done);

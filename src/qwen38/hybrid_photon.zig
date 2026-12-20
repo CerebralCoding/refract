@@ -2051,6 +2051,7 @@ pub const Qwen38HybridPhotonSession = struct {
     pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
     pub const MAX_BATCH_SLOTS: usize = 8;
     pub const MAX_BATCH_VERIFY_M: usize = 16;
+    pub const MAIN_INIT_KV: usize = 4096;
     pub const BATCH_SLOT_INIT_KV: usize = 2048;
     pub const TOPK_SPLITV_SPLITS: usize = metal_mod.TOPK_SPLITV_SPLITS;
     pub const TOPK_SPLITV_MAX_K: usize = metal_mod.TOPK_SPLITV_MAX_K;
@@ -2093,6 +2094,7 @@ pub const Qwen38HybridPhotonSession = struct {
     coarse_weights: *const HybridCoarseMetalWeights,
     hcfg: Qwen38HybridPhotonConfig,
     max_seq: usize,
+    main_kv_cap: usize,
     max_batch_chunk: usize,
     pos: usize = 0,
     mrope_pos_offset: i64 = 0,
@@ -2284,8 +2286,10 @@ pub const Qwen38HybridPhotonSession = struct {
         const layer_to_lin_idx = try allocator.alloc(?usize, cfg.num_hidden_layers);
         errdefer allocator.free(layer_to_lin_idx);
 
+        const init_main_kv = @max(eff_blk_size, @min(max_seq, MAIN_INIT_KV));
         var lin_idx: usize = 0;
         var full_idx: usize = 0;
+        var main_kv_cap: usize = max_seq;
         for (0..cfg.num_hidden_layers) |li| {
             layer_states[li] = switch (cfg.layer_types[li]) {
                 .linear_attention => blk: {
@@ -2301,7 +2305,11 @@ pub const Qwen38HybridPhotonSession = struct {
                     layer_to_full_idx[li] = fidx;
                     layer_to_lin_idx[li] = null;
                     break :blk .{ .full_attention = switch (hcfg.recall_mode) {
-                        .exact => .{ .exact = try MetalExactRecallFullState.init(device, cfg, max_seq, eff_blk_size, fine_fmt) },
+                        .exact => eblk: {
+                            const ex = try MetalExactRecallFullState.init(device, cfg, init_main_kv, eff_blk_size, fine_fmt);
+                            main_kv_cap = ex.padded_seq;
+                            break :eblk .{ .exact = ex };
+                        },
                         .coarse => .{ .coarse = try MetalSwaFullState.init(device, cfg, hcfg, clamped_verify) },
                     } };
                 },
@@ -2459,6 +2467,7 @@ pub const Qwen38HybridPhotonSession = struct {
             .coarse_weights = coarse_weights,
             .hcfg = hcfg,
             .max_seq = max_seq,
+            .main_kv_cap = main_kv_cap,
             .max_batch_chunk = max_batch,
             .layer_states = layer_states,
             .gdn_pool = gdn_pool,
@@ -3203,6 +3212,69 @@ pub const Qwen38HybridPhotonSession = struct {
         return self.restorePrefixCheckpointAt(0);
     }
 
+    fn ensureMainKvCapacity(
+        self: *Qwen38HybridPhotonSession,
+        needed_pos: usize,
+        preserve_existing: bool,
+    ) MetalRuntimeError!void {
+        if (self.hcfg.recall_mode != .exact or self.num_full_layers == 0) return;
+        if (needed_pos > self.max_seq) return error.ContextLengthExceeded;
+        if (needed_pos <= self.main_kv_cap) return;
+
+        const cfg = &self.weights.config;
+        const eff_blk = self.hcfg.effectiveBlockSize();
+        const doubled = @min(self.max_seq, self.main_kv_cap * 2);
+        const new_target = @min(self.max_seq, @max(needed_pos, doubled));
+
+        const new_kv = try self.allocator.alloc(MetalExactRecallFullState, self.num_full_layers);
+        defer self.allocator.free(new_kv);
+        var built: usize = 0;
+        errdefer {
+            for (new_kv[0..built]) |*kv| kv.deinit();
+        }
+        for (0..self.num_full_layers) |fi| {
+            new_kv[fi] = try MetalExactRecallFullState.init(
+                self.device,
+                cfg,
+                new_target,
+                eff_blk,
+                self.exact_fine_format,
+            );
+            built += 1;
+        }
+
+        if (preserve_existing and self.pos > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var blit = try cmd.beginBlitEncoder();
+                errdefer blit.end();
+                for (self.layer_to_full_idx, 0..) |fi_opt, li| {
+                    if (fi_opt) |fi| {
+                        try encodeCopyExactFullKv(
+                            &blit,
+                            &self.layer_states[li].full_attention.exact,
+                            &new_kv[fi],
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            self.pos,
+                        );
+                    }
+                }
+                blit.end();
+            }
+            _ = try cmd.commitAndWait(null, "qwen38_main_kv_grow");
+        }
+
+        for (self.layer_to_full_idx, 0..) |fi_opt, li| {
+            if (fi_opt) |fi| {
+                self.layer_states[li].full_attention.exact.deinit();
+                self.layer_states[li].full_attention.exact = new_kv[fi];
+            }
+        }
+        self.main_kv_cap = new_kv[0].padded_seq;
+    }
+
     pub fn encodeRestorePrefixCheckpointAt(
         self: *Qwen38HybridPhotonSession,
         slot: usize,
@@ -3210,6 +3282,9 @@ pub const Qwen38HybridPhotonSession = struct {
     ) MetalRuntimeError!void {
         if (!self.canRestorePrefixCheckpointAt(slot)) return error.InvalidConfig;
         const ckpt = &(self.prefix_checkpoints[slot] orelse return error.InvalidConfig);
+        if (self.prefix_full_kv[slot] != null) {
+            try self.ensureMainKvCapacity(ckpt.saved_pos, false);
+        }
         if (ckpt.num_lin_layers > 0) {
             try ckpt.encodeRestoreBlitsInto(blit, &self.gdn_pool);
         }
@@ -3631,6 +3706,9 @@ pub const Qwen38HybridPhotonSession = struct {
         const b_chunk = self.hcfg.coarse_chunk_size;
 
         const is_exact = (self.hcfg.recall_mode == .exact);
+        if (is_exact) {
+            try self.ensureMainKvCapacity(self.pos + seq_len, true);
+        }
         const first_chunk = self.pos / b_chunk;
         const last_chunk = (self.pos + seq_len - 1) / b_chunk;
         const num_active_chunks = last_chunk - first_chunk + 1;

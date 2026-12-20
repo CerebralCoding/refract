@@ -27,8 +27,9 @@ pub const GUEST_MAX_SHARED_PREFIX: usize = 128;
 
 pub const MAX_PREFIX_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_PREFIX_CHECKPOINTS;
 pub const MAX_BATCH_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_BATCH_SLOTS;
-pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 512;
-pub const BATCH_INTERLEAVE_DECODE_STEPS: usize = 4;
+pub const BATCH_SHORT_PREFILL_FAST_CAP: usize = 640;
+pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 256;
+pub const BATCH_INTERLEAVE_DECODE_STEPS: usize = 10;
 
 pub const BatchStepFinished = struct {
     slot_idx: usize,
@@ -2535,8 +2536,12 @@ pub const Q38pServeEngine = struct {
         // checkpoint right BEFORE the trailing `<think>` opener so the next turn reuses the full
         // prompt even when `<think>` is stripped, AND checkpoint `eff_prompt.len` with cached
         // `prefill_logits` so exact repeats hit 0 prefill tokens (~2 ms warm TTFT!).
+        // Skip redundant intermediate `pre_think` / `tail` splits on short continuations (`< 512` /
+        // `< 1024` uncached tokens) so forked side-branches (e.g. composer predictions) never evict
+        // the parent turn's checkpoint from the 4-slot table!
+        const uncached_len = eff_prompt.len -| cached_prefix;
         var pre_think_snap_len: ?usize = null;
-        if (!has_images and !has_exact_cached_logits) {
+        if (!has_images and !has_exact_cached_logits and (cached_prefix == 0 or uncached_len >= 512)) {
             const think_tid_opt: ?u32 = req.think_open_token_id orelse if (req.think_budget) |tb| tb.think_open_token_id else null;
             if (think_tid_opt) |think_tid| {
                 const scan_start = eff_prompt.len -| 8;
@@ -2567,7 +2572,7 @@ pub const Q38pServeEngine = struct {
         // For long uncached prompts, also save an intermediate semantic-boundary / tight-tail checkpoint
         // so follow-up questions against the same document/system prompt reuse ~99.5% of KV/GDN state.
         var tail_snap_len: ?usize = null;
-        if (!has_images and eff_prompt.len > cached_prefix) {
+        if (!has_images and (cached_prefix == 0 or uncached_len >= 1024) and eff_prompt.len > cached_prefix) {
             var stop_buf: [1]u32 = undefined;
             var stop_n: usize = 0;
             if (req.eos_token_id) |eid| {
@@ -2757,8 +2762,8 @@ pub const Q38pServeEngine = struct {
                     df_opt,
                     eff_prompt,
                     self.logits_scratch,
+                    restored_slot orelse tail_saved_slot,
                     pre_think_saved_slot orelse tail_saved_slot,
-                    tail_saved_slot orelse restored_slot,
                 );
             }
             return .{ .completed = .{ .stop_reason = .max_tokens, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 } };
@@ -2784,8 +2789,8 @@ pub const Q38pServeEngine = struct {
                 df_opt,
                 eff_prompt,
                 self.logits_scratch,
+                restored_slot orelse tail_saved_slot,
                 pre_think_saved_slot orelse tail_saved_slot,
-                tail_saved_slot orelse restored_slot,
             );
         }
 
@@ -2908,8 +2913,8 @@ pub const Q38pServeEngine = struct {
                     null,
                     self.committed_tokens.items,
                     null,
-                    prefill_end_slot,
-                    pre_think_saved_slot orelse tail_saved_slot,
+                    restored_slot orelse prefill_end_slot,
+                    prefill_end_slot orelse (pre_think_saved_slot orelse tail_saved_slot),
                 );
             }
             return .{ .completed = .{
@@ -3862,8 +3867,8 @@ pub const Q38pServeEngine = struct {
                 df_opt,
                 self.committed_tokens.items,
                 null,
-                prefill_end_slot,
-                pre_think_saved_slot orelse tail_saved_slot,
+                restored_slot orelse prefill_end_slot,
+                prefill_end_slot orelse (pre_think_saved_slot orelse tail_saved_slot),
             );
         }
 
@@ -4494,6 +4499,16 @@ pub const Q38pContinuousBatch = struct {
             if (sl.phase == .prefilling) return si;
         }
         return null;
+    }
+
+    pub fn hasShortPrefillOnly(self: *const Q38pContinuousBatch) bool {
+        var found = false;
+        for (self.slots) |sl| {
+            if (sl.phase != .prefilling) continue;
+            found = true;
+            if (sl.req.prompt.len -| sl.cached_tokens > BATCH_SHORT_PREFILL_FAST_CAP) return false;
+        }
+        return found;
     }
 
     fn activeDFlash2(self: *Q38pContinuousBatch) ?*qwen38.dflash2.DFlash2MetalSession {
@@ -5219,11 +5234,16 @@ pub const Q38pContinuousBatch = struct {
             if (cap == 0) continue;
             slot_max_k[bi] = cap;
 
-            // Tier 1: SuffixDecoding (zero GPU cost)
+            // Tier 1: SuffixDecoding (zero GPU cost) — match solo adaptive cascade threshold so
+            // short 3-token English n-grams never steal k=15 DFlash-2 steps!
             var got_suffix = false;
             if (sl.suffix) |*suf| {
-                const prop = suf.propose(cap);
-                if (prop.len >= 3 or (df_opt == null and prop.len > 0)) {
+                const min_suf: usize = if (df_opt != null and sl.has_df_state)
+                    sl.df_k_ctrl.adaptiveCascadeMinSuffix(6)
+                else
+                    1;
+                const prop = if (cap >= min_suf) suf.propose(cap) else generation.SuffixProposal{};
+                if (prop.len >= min_suf) {
                     @memcpy(verify_bufs[bi][1 .. 1 + prop.len], prop.slice());
                     slot_k[bi] = prop.len;
                     got_suffix = true;

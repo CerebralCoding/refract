@@ -2056,31 +2056,7 @@ pub const CodebookTable = union(WeightPrecision) {
                 const scales = try allocator.alloc(f32, rows);
                 errdefer allocator.free(scales);
 
-                const chunk_rows: usize = @min(rows, @as(usize, 8192));
-                const tmp = try allocator.alloc(f32, chunk_rows * cols);
-                defer allocator.free(tmp);
-
-                var r0: usize = 0;
-                while (r0 < rows) {
-                    const take: usize = @min(chunk_rows, rows - r0);
-                    try reader.readTensorSliceAsF32(name, r0 * cols, tmp[0 .. take * cols]);
-                    for (0..take) |ri| {
-                        const row_src = tmp[ri * cols ..][0..cols];
-                        const row_dst = q_data[(r0 + ri) * cols ..][0..cols];
-                        var amax: f32 = 0.0;
-                        for (row_src) |v| {
-                            const av = @abs(v);
-                            if (av > amax) amax = av;
-                        }
-                        const scale: f32 = amax / 127.0;
-                        const inv: f32 = core.quant.safeInvScaleI8(amax);
-                        scales[r0 + ri] = scale;
-                        for (row_src, 0..) |v, ci| {
-                            row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
-                        }
-                    }
-                    r0 += take;
-                }
+                try quantizeQ38pRowsToI8Parallel(allocator, reader, entry, rows, cols, q_data, scales);
                 return .{ .i8 = .{ .data = q_data, .scales = scales, .rows = rows, .cols = cols } };
             },
         }
@@ -3020,6 +2996,173 @@ fn streamQ38pConvBase3d(
     return try gdn_metal.uploadF32Buffer(device, data, mode);
 }
 
+fn quantizeQ38pRowSlice(
+    allocator: std.mem.Allocator,
+    reader: *const q38p_io.Q38pReader,
+    entry: *const q38p_io.Q38pTensorEntry,
+    r_start: usize,
+    r_end: usize,
+    cols: usize,
+    q_data: []i8,
+    scales: []f32,
+) (DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError)!void {
+    if (r_start >= r_end or cols == 0) return;
+    const elem_bytes: usize = switch (entry.dtype) {
+        .f16 => @sizeOf(u16),
+        .f32 => @sizeOf(f32),
+        else => return error.TensorDTypeMismatch,
+    };
+    const row_bytes = cols * elem_bytes;
+    const chunk_target_bytes: usize = 4 * 1024 * 1024;
+    const chunk_rows: usize = @max(@as(usize, 1), @min(r_end - r_start, chunk_target_bytes / @max(row_bytes, @as(usize, 1))));
+    const raw_buf = try allocator.alloc(u8, chunk_rows * row_bytes);
+    defer allocator.free(raw_buf);
+
+    const f32_row: []f32 = if (entry.dtype == .f16) try allocator.alloc(f32, cols) else &.{};
+    defer if (f32_row.len > 0) allocator.free(f32_row);
+
+    var r = r_start;
+    while (r < r_end) {
+        const take: usize = @min(chunk_rows, r_end - r);
+        const raw_len = take * row_bytes;
+        const byte_off = std.math.mul(u64, @as(u64, @intCast(r)), @as(u64, @intCast(row_bytes))) catch return error.ByteSizeOverflow;
+        try reader.readTensorRawSlice(entry, byte_off, raw_buf[0..raw_len]);
+
+        switch (entry.dtype) {
+            .f16 => {
+                const V8f16 = @Vector(8, f16);
+                const V8f32 = @Vector(8, f32);
+                for (0..take) |ri| {
+                    const src_bytes = raw_buf[ri * row_bytes ..][0..row_bytes];
+                    var vmax: V8f32 = @splat(0.0);
+                    var c: usize = 0;
+                    while (c + 8 <= cols) : (c += 8) {
+                        var h8: [8]f16 = undefined;
+                        @memcpy(std.mem.sliceAsBytes(&h8), src_bytes[c * 2 ..][0..16]);
+                        const vh: V8f16 = h8;
+                        const vf: V8f32 = vh;
+                        f32_row[c..][0..8].* = vf;
+                        vmax = @max(vmax, @abs(vf));
+                    }
+                    var amax: f32 = @reduce(.Max, vmax);
+                    while (c < cols) : (c += 1) {
+                        const bits = std.mem.readInt(u16, src_bytes[c * 2 ..][0..2], .little);
+                        const h: f16 = @bitCast(bits);
+                        const v: f32 = @floatCast(h);
+                        f32_row[c] = v;
+                        const av = @abs(v);
+                        if (av > amax) amax = av;
+                    }
+                    const scale: f32 = amax / 127.0;
+                    const inv: f32 = core.quant.safeInvScaleI8(amax);
+                    scales[r + ri] = scale;
+                    const row_dst = q_data[(r + ri) * cols ..][0..cols];
+                    for (f32_row, 0..) |v, ci| {
+                        row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
+                    }
+                }
+            },
+            .f32 => {
+                for (0..take) |ri| {
+                    const src_bytes = raw_buf[ri * row_bytes ..][0..row_bytes];
+                    var amax: f32 = 0.0;
+                    for (0..cols) |ci| {
+                        const bits = std.mem.readInt(u32, src_bytes[ci * 4 ..][0..4], .little);
+                        const v: f32 = @bitCast(bits);
+                        const av = @abs(v);
+                        if (av > amax) amax = av;
+                    }
+                    const scale: f32 = amax / 127.0;
+                    const inv: f32 = core.quant.safeInvScaleI8(amax);
+                    scales[r + ri] = scale;
+                    const row_dst = q_data[(r + ri) * cols ..][0..cols];
+                    for (0..cols) |ci| {
+                        const bits = std.mem.readInt(u32, src_bytes[ci * 4 ..][0..4], .little);
+                        const v: f32 = @bitCast(bits);
+                        row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
+                    }
+                }
+            },
+            else => return error.TensorDTypeMismatch,
+        }
+        r += take;
+    }
+}
+
+fn quantizeQ38pRowsToI8Parallel(
+    allocator: std.mem.Allocator,
+    reader: *const q38p_io.Q38pReader,
+    entry: *const q38p_io.Q38pTensorEntry,
+    rows: usize,
+    cols: usize,
+    q_data: []i8,
+    scales: []f32,
+) (DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError)!void {
+    if (rows == 0 or cols == 0) return;
+    const max_workers: usize = 12;
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const n_threads: usize = if (rows >= 32 and rows * cols >= 131_072)
+        @min(max_workers, @min(@max(@as(usize, 1), cpu_count), rows / 16))
+    else
+        1;
+    if (n_threads <= 1) {
+        return quantizeQ38pRowSlice(allocator, reader, entry, 0, rows, cols, q_data, scales);
+    }
+
+    const QuantErr = DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError;
+    const Shared = struct {
+        allocator: std.mem.Allocator,
+        reader: *const q38p_io.Q38pReader,
+        entry: *const q38p_io.Q38pTensorEntry,
+        rows: usize,
+        cols: usize,
+        q_data: []i8,
+        scales: []f32,
+        n_threads: usize,
+        err_claimed: std.atomic.Value(bool) = .init(false),
+        first_err: ?QuantErr = null,
+
+        fn worker(s: *@This(), tid: usize) void {
+            const r_start = (tid * s.rows) / s.n_threads;
+            const r_end = ((tid + 1) * s.rows) / s.n_threads;
+            quantizeQ38pRowSlice(s.allocator, s.reader, s.entry, r_start, r_end, s.cols, s.q_data, s.scales) catch |err| {
+                if (!s.err_claimed.swap(true, .acq_rel)) {
+                    s.first_err = err;
+                }
+            };
+        }
+    };
+
+    var shared = Shared{
+        .allocator = allocator,
+        .reader = reader,
+        .entry = entry,
+        .rows = rows,
+        .cols = cols,
+        .q_data = q_data,
+        .scales = scales,
+        .n_threads = n_threads,
+    };
+
+    var handles: [max_workers]?std.Thread = @splat(null);
+    var spawned: usize = 1;
+    for (1..n_threads) |tid| {
+        handles[tid] = std.Thread.spawn(.{}, Shared.worker, .{ &shared, tid }) catch break;
+        spawned += 1;
+    }
+    if (spawned < n_threads) {
+        // Fallback any unspawned tail slices onto main thread cleanly
+        for (spawned..n_threads) |tid| {
+            Shared.worker(&shared, tid);
+        }
+    }
+    Shared.worker(&shared, 0);
+    for (1..spawned) |tid| {
+        if (handles[tid]) |h| h.join();
+    }
+    if (shared.first_err) |err| return err;
+}
+
 fn streamQ38pLinear2d(
     allocator: std.mem.Allocator,
     device: *Device,
@@ -3043,38 +3186,31 @@ fn streamQ38pLinear2d(
         return try MetalLinearWeight.upload(allocator, device, data, rows, cols, .f32, mode);
     }
 
+    if (mode == .shared) {
+        var w_buf = try device.allocShared(rows * cols);
+        errdefer w_buf.deinit();
+        var s_buf = try device.allocShared(rows * @sizeOf(f32));
+        errdefer s_buf.deinit();
+        const q_data = try w_buf.asSliceMut(i8);
+        const scales = try s_buf.asSliceMut(f32);
+        try quantizeQ38pRowsToI8Parallel(allocator, reader, entry, rows, cols, q_data[0 .. rows * cols], scales[0..rows]);
+        return .{ .i8 = .{
+            .weights = w_buf,
+            .scales = s_buf,
+            .rows = rows,
+            .cols = cols,
+            .scheme = .per_row,
+            .group_size = cols,
+            .num_groups_per_row = 1,
+        } };
+    }
+
     const q_data = try allocator.alloc(i8, rows * cols);
     defer allocator.free(q_data);
     const scales = try allocator.alloc(f32, rows);
     defer allocator.free(scales);
 
-    const max_chunk_elems: usize = 16 * 1024 * 1024;
-    const chunk_rows: usize = @max(@as(usize, 1), @min(rows, max_chunk_elems / @max(cols, @as(usize, 1))));
-    const tmp = try allocator.alloc(f32, chunk_rows * cols);
-    defer allocator.free(tmp);
-
-    var r0: usize = 0;
-    while (r0 < rows) {
-        const take: usize = @min(chunk_rows, rows - r0);
-        try reader.readTensorSliceAsF32(name, r0 * cols, tmp[0 .. take * cols]);
-        for (0..take) |ri| {
-            const row_src = tmp[ri * cols ..][0..cols];
-            const row_dst = q_data[(r0 + ri) * cols ..][0..cols];
-            var amax: f32 = 0.0;
-            for (row_src) |v| {
-                const av = @abs(v);
-                if (av > amax) amax = av;
-            }
-            const scale: f32 = amax / 127.0;
-            const inv: f32 = core.quant.safeInvScaleI8(amax);
-            scales[r0 + ri] = scale;
-            for (row_src, 0..) |v, ci| {
-                row_dst[ci] = core.quant.roundToNearestEvenI8(v * inv);
-            }
-        }
-        r0 += take;
-    }
-
+    try quantizeQ38pRowsToI8Parallel(allocator, reader, entry, rows, cols, q_data, scales);
     return try MetalLinearWeight.uploadRawI8(device, q_data, scales, rows, cols, mode);
 }
 
