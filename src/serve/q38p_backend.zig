@@ -1022,9 +1022,9 @@ pub const Q38pServeEngine = struct {
         }
     }
 
-    fn invalidateDeeperPrefixSlots(self: *Q38pServeEngine, max_keep_pos: usize) void {
-        for (&self.prefix_slots) |*slot| {
-            if (slot.valid and slot.tokens.items.len > max_keep_pos) {
+    fn invalidateDeeperPrefixSlots(self: *Q38pServeEngine, max_keep_pos: usize, target: qwen38.Qwen38TargetSession) void {
+        for (&self.prefix_slots, 0..) |*slot, idx| {
+            if (slot.valid and slot.tokens.items.len > max_keep_pos and !target.prefixCheckpointHasFullKv(idx)) {
                 slot.tokens.clearRetainingCapacity();
                 slot.has_prefill_logits = false;
                 slot.valid = false;
@@ -2450,8 +2450,8 @@ pub const Q38pServeEngine = struct {
         const can_reuse_committed = can_reuse_base and can_reuse_df;
 
         var best_slot_opt: ?usize = null;
-        var best_slot_len: usize = 0;
-        if (!can_reuse_committed and !has_images) {
+        var best_slot_len: usize = if (can_reuse_committed) self.committed_tokens.items.len else 0;
+        if (!has_images) {
             for (&self.prefix_slots, 0..) |*slot, idx| {
                 if (!slot.valid) continue;
                 const slen = slot.tokens.items.len;
@@ -2459,15 +2459,16 @@ pub const Q38pServeEngine = struct {
                 const is_strict = (eff_prompt.len > slen);
                 const is_exact = (eff_prompt.len == slen and slot.has_prefill_logits);
                 if (!is_strict and !is_exact) continue;
+                if (!target.canRestorePrefixCheckpointAt(idx)) continue;
                 if (target.prefixCheckpointPosAt(idx) != slen) continue;
                 if (!std.mem.eql(u32, eff_prompt[0..slen], slot.tokens.items)) continue;
                 const slot_df_ok = if (df_opt) |df| blk: {
-                    if (!slot.df_valid) break :blk false;
-                    if (df.prefixCheckpointPosAt(idx) == slen) break :blk true;
-                    if (df.ctx_len < slen) break :blk false;
+                    if (slot.df_valid and df.prefixCheckpointPosAt(idx) == slen) break :blk true;
                     const win_start_after = eff_prompt.len -| df.ring_cap;
+                    if (win_start_after >= slen) break :blk true;
+                    if (!slot.df_valid or df.ctx_len < slen) break :blk false;
                     const df_oldest_intact = df.ctx_len -| df.ring_cap;
-                    break :blk (win_start_after >= slen) or (df_oldest_intact <= win_start_after);
+                    break :blk (df_oldest_intact <= win_start_after);
                 } else true;
                 if (!slot_df_ok) continue;
                 best_slot_opt = idx;
@@ -2475,16 +2476,9 @@ pub const Q38pServeEngine = struct {
             }
         }
 
-        if (can_reuse_committed) {
-            cached_prefix = self.committed_tokens.items.len;
-            self.prefix_reuse_hits += 1;
-            self.total_cached_prompt_tokens += cached_prefix;
-            if (df_opt == null) {
-                self.committed_dflash2_synced = false;
-            }
-        } else if (best_slot_opt) |best_idx| {
+        if (best_slot_opt) |best_idx| {
             try self.restorePrefixSlotPair(target, df_opt, best_idx, best_slot_len);
-            self.invalidateDeeperPrefixSlots(best_slot_len);
+            self.invalidateDeeperPrefixSlots(best_slot_len, target);
             self.prefix_slots[best_idx].last_used_seq = self.nextPrefixSeq();
             restored_slot = best_idx;
             if (best_slot_len == eff_prompt.len) {
@@ -2498,6 +2492,13 @@ pub const Q38pServeEngine = struct {
             cached_prefix = best_slot_len;
             self.prefix_reuse_hits += 1;
             self.total_cached_prompt_tokens += cached_prefix;
+        } else if (can_reuse_committed) {
+            cached_prefix = self.committed_tokens.items.len;
+            self.prefix_reuse_hits += 1;
+            self.total_cached_prompt_tokens += cached_prefix;
+            if (df_opt == null) {
+                self.committed_dflash2_synced = false;
+            }
         } else {
             self.prefix_reuse_misses += 1;
             try self.resetTarget();
@@ -4420,9 +4421,12 @@ pub const Q38pContinuousBatch = struct {
         sampler: generation.Sampler = undefined,
         spec_rng: generation.SplitMix64 = generation.SplitMix64.init(0x9E3779B97F4A7C15),
         penalty_state: generation.TokenPenaltyState = .{},
+        committed_tokens: std.ArrayList(u32) = .empty,
         suffix: ?generation.AdaptiveSuffixDrafter = null,
         df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController = undefined,
         df_k_ctrl: Q38DFlash2VerifyKController = .{},
+        has_df_state: bool = false,
+        exact_hit_slot: ?usize = null,
         cached_tokens: usize = 0,
         prefill_off: usize = 0,
         emitted: usize = 0,
@@ -4507,6 +4511,8 @@ pub const Q38pContinuousBatch = struct {
         if (sl.phase == .empty) return;
         sl.penalty_state.deinit(self.engine.allocator);
         sl.penalty_state = .{};
+        sl.committed_tokens.deinit(self.engine.allocator);
+        sl.committed_tokens = .empty;
         if (sl.suffix) |*suf| suf.deinit();
         sl.suffix = null;
         sl.phase = .empty;
@@ -4576,6 +4582,13 @@ pub const Q38pContinuousBatch = struct {
             suf_opt = suf;
         }
 
+        var committed: std.ArrayList(u32) = .empty;
+        errdefer committed.deinit(self.engine.allocator);
+        const sess = &self.engine.hybrid_session.?;
+        if (self.engine.committed_valid and self.engine.committed_tokens.items.len == sess.batchSlotPos(si)) {
+            try committed.appendSlice(self.engine.allocator, self.engine.committed_tokens.items);
+        }
+
         self.slots[si] = .{
             .phase = .decoding,
             .user_ctx = user_ctx,
@@ -4583,9 +4596,12 @@ pub const Q38pContinuousBatch = struct {
             .sampler = handover.sampler,
             .spec_rng = handover.spec_rng,
             .penalty_state = handover.penalty_state,
+            .committed_tokens = committed,
             .suffix = suf_opt,
             .df_vocab_ctrl = handover.df_vocab_ctrl,
             .df_k_ctrl = handover.df_k_ctrl,
+            .has_df_state = (self.activeDFlash2() != null),
+            .exact_hit_slot = null,
             .cached_tokens = handover.cached_tokens,
             .prefill_off = handover.req.prompt.len,
             .emitted = handover.emitted,
@@ -4599,7 +4615,8 @@ pub const Q38pContinuousBatch = struct {
         return si;
     }
 
-    /// Validates and admits a text-only request into the first free batch slot (phase = `.prefilling`).
+    /// Validates and admits a text-only request into the first free batch slot (phase = `.prefilling`),
+    /// restoring any matching self-contained prefix checkpoint (`GDN + Full-Attn KV + DFlash-2`) via O(1) GPU blit!
     pub fn admitRequest(self: *Q38pContinuousBatch, req: Q38pRunRequest, user_ctx: *anyopaque) !usize {
         if (req.prompt.len == 0) return error.EmptyPrompt;
         if (req.preprocessed_images.len > 0) return error.InvalidConfig;
@@ -4654,10 +4671,60 @@ pub const Q38pContinuousBatch = struct {
         df_vctrl.observePromptTail(req.prompt);
 
         const sess = &self.engine.hybrid_session.?;
-        try sess.resetBatchSlot(si);
-        errdefer sess.releaseBatchSlot(si);
-        if (self.activeDFlash2()) |df| {
-            try df.resetBatchSlot(si);
+        const df_opt = self.activeDFlash2();
+
+        var best_ck: ?usize = null;
+        var best_len: usize = 0;
+        var best_exact = false;
+        for (&self.engine.prefix_slots, 0..) |*psl, ci| {
+            if (!psl.valid or psl.tokens.items.len == 0 or !sess.prefixCheckpointHasFullKv(ci)) continue;
+            if (sess.prefixCheckpointPosAt(ci) != psl.tokens.items.len) continue;
+            const lcp = commonPrefixLen(psl.tokens.items, req.prompt);
+            const is_strict = (lcp == psl.tokens.items.len and lcp < req.prompt.len);
+            const is_exact = (lcp == psl.tokens.items.len and lcp == req.prompt.len and psl.has_prefill_logits);
+            if ((is_strict or is_exact) and lcp > best_len) {
+                best_len = lcp;
+                best_ck = ci;
+                best_exact = is_exact;
+            }
+        }
+
+        var committed: std.ArrayList(u32) = .empty;
+        errdefer committed.deinit(self.engine.allocator);
+        var cached_toks: usize = 0;
+        var exact_slot: ?usize = null;
+        var has_df_state = (df_opt != null);
+
+        if (best_ck) |ci| {
+            try sess.restorePrefixCheckpointToBatchSlot(si, ci);
+            errdefer sess.releaseBatchSlot(si);
+            try committed.appendSlice(self.engine.allocator, req.prompt[0..best_len]);
+            self.engine.prefix_slots[ci].last_used_seq = self.engine.nextPrefixSeq();
+            cached_toks = best_len;
+            if (best_exact) exact_slot = ci;
+            self.engine.prefix_reuse_hits += 1;
+            self.engine.total_cached_prompt_tokens += cached_toks;
+            if (df_opt) |df| {
+                if (df.prefixCheckpointPosAt(ci) == best_len) {
+                    df.restorePrefixCheckpointToBatchSlot(ci, si) catch {
+                        try df.resetBatchSlot(si);
+                        has_df_state = false;
+                    };
+                } else if (req.prompt.len - best_len >= df.ring_cap) {
+                    try df.resetBatchSlot(si);
+                    try df.advanceBatchSlotContextLen(si, best_len);
+                } else {
+                    try df.resetBatchSlot(si);
+                    has_df_state = false;
+                }
+            }
+        } else {
+            try sess.resetBatchSlot(si);
+            errdefer sess.releaseBatchSlot(si);
+            self.engine.prefix_reuse_misses += 1;
+            if (df_opt) |df| {
+                try df.resetBatchSlot(si);
+            }
         }
 
         const seed_val: u64 = req.sampling.seed ^ (@as(u64, @intCast(si + 1)) * 0xBF58476D1CE4E5B9);
@@ -4668,10 +4735,13 @@ pub const Q38pContinuousBatch = struct {
             .sampler = sampler,
             .spec_rng = generation.SplitMix64.init(seed_val),
             .penalty_state = pen_state,
+            .committed_tokens = committed,
             .suffix = suf_opt,
             .df_vocab_ctrl = df_vctrl,
-            .cached_tokens = 0,
-            .prefill_off = 0,
+            .has_df_state = has_df_state,
+            .exact_hit_slot = exact_slot,
+            .cached_tokens = cached_toks,
+            .prefill_off = cached_toks,
             .emitted = 0,
             .next_tok = 0,
             .think_forced_close = false,
@@ -4680,6 +4750,80 @@ pub const Q38pContinuousBatch = struct {
         };
         self.active_count += 1;
         return si;
+    }
+
+    fn saveBatchSlotPrefixCheckpoint(
+        self: *Q38pContinuousBatch,
+        slot_idx: usize,
+        logits_opt: ?[]const f32,
+    ) !void {
+        const sl = &self.slots[slot_idx];
+        const sess = &self.engine.hybrid_session.?;
+        const toks = sl.committed_tokens.items;
+        if (toks.len == 0 or toks.len != sess.batchSlotPos(slot_idx)) return;
+
+        if (self.engine.findExactPrefixSlot(toks)) |existing_idx| {
+            const pslot = &self.engine.prefix_slots[existing_idx];
+            if (logits_opt) |lg| {
+                if (pslot.prefill_logits.len != lg.len) {
+                    if (pslot.prefill_logits.len > 0) self.engine.allocator.free(pslot.prefill_logits);
+                    pslot.prefill_logits = try self.engine.allocator.alloc(f32, lg.len);
+                }
+                @memcpy(pslot.prefill_logits, lg);
+                pslot.has_prefill_logits = true;
+            }
+            pslot.last_used_seq = self.engine.nextPrefixSeq();
+            return;
+        }
+
+        // Protect the longest existing checkpoint so short background requests (e.g. 500-tok titles)
+        // never evict a hot multi-turn 12K+ conversation checkpoint!
+        var longest_idx: ?usize = null;
+        var longest_len: usize = 0;
+        var all_valid_longer = true;
+        for (&self.engine.prefix_slots, 0..) |*psl, ci| {
+            if (!psl.valid or psl.tokens.items.len == 0) {
+                all_valid_longer = false;
+                continue;
+            }
+            if (psl.tokens.items.len > longest_len) {
+                longest_len = psl.tokens.items.len;
+                longest_idx = ci;
+            }
+            if (psl.tokens.items.len <= toks.len) {
+                all_valid_longer = false;
+            }
+        }
+        if (all_valid_longer) return;
+
+        const protect_idx: ?usize = if (longest_idx != null and toks.len < longest_len) longest_idx else null;
+        const dst_slot = self.engine.pickSavePrefixSlot2(protect_idx, null);
+        const saved_ok = try sess.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot);
+        if (!saved_ok) return;
+
+        var df_saved = false;
+        if (self.activeDFlash2()) |df| {
+            if (sl.has_df_state and df.batchSlotCtxLen(slot_idx) == toks.len) {
+                df_saved = df.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot) catch false;
+            }
+        }
+
+        const pslot = &self.engine.prefix_slots[dst_slot];
+        pslot.tokens.clearRetainingCapacity();
+        try pslot.tokens.appendSlice(self.engine.allocator, toks);
+        if (logits_opt) |lg| {
+            if (pslot.prefill_logits.len != lg.len) {
+                if (pslot.prefill_logits.len > 0) self.engine.allocator.free(pslot.prefill_logits);
+                pslot.prefill_logits = try self.engine.allocator.alloc(f32, lg.len);
+            }
+            @memcpy(pslot.prefill_logits, lg);
+            pslot.has_prefill_logits = true;
+        } else {
+            pslot.has_prefill_logits = false;
+        }
+        pslot.valid = true;
+        pslot.df_valid = df_saved;
+        pslot.last_used_seq = self.engine.nextPrefixSeq();
     }
 
     fn sampleSlotFromLogits(
@@ -4739,15 +4883,58 @@ pub const Q38pContinuousBatch = struct {
         try self.observeEmittedToken(sl, tok, true);
     }
 
-    /// Packed multi-slot prefill step: concatenates all `.prefilling` slots up to `total_budget`
-    /// into ONE `prefillBatchSlots` pass (reading 28.88 GiB dense weights ONCE across all prompts!),
-    /// immediately ingests tapped hidden states into DFlash-2 batch slots, and emits token 0 for
-    /// every prompt that finishes in this step.
+    fn completePrefillSlotWithLogits(
+        self: *Q38pContinuousBatch,
+        si: usize,
+        row_lg: []const f32,
+        finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished,
+        fin_count: *usize,
+    ) !void {
+        const sess = &self.engine.hybrid_session.?;
+        const sl = &self.slots[si];
+        const was_exact = (sl.exact_hit_slot != null);
+        sl.exact_hit_slot = null;
+
+        if (!was_exact and sl.req.prompt.len >= 512) {
+            self.saveBatchSlotPrefixCheckpoint(si, row_lg) catch {};
+        }
+
+        if (sl.req.max_new_tokens == 0) {
+            finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
+            fin_count.* += 1;
+            return;
+        }
+        if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+            finished_out[fin_count.*] = self.finishSlot(si, .cancelled);
+            fin_count.* += 1;
+            return;
+        }
+
+        const first = try self.sampleSlotFromLogits(sl, row_lg);
+        try self.recordEmittedToken(sl, first.tok, first.lp);
+        if (isStopToken(sl.req, first.tok)) {
+            finished_out[fin_count.*] = self.finishSlot(si, .eos);
+            fin_count.* += 1;
+            return;
+        }
+        if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.max_seq) {
+            finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
+            fin_count.* += 1;
+            return;
+        }
+        sl.phase = .decoding;
+    }
+
+    /// Packed multi-slot prefill step: resolves exact prefix-cache hits with 0 GPU prefill tokens,
+    /// concatenates all remaining `.prefilling` slots up to `total_budget` into ONE `prefillBatchSlots`
+    /// pass (reading 28.88 GiB dense weights ONCE across all prompts!), skips out-of-window DFlash-2 taps,
+    /// saves prefill-end checkpoints for long prompts, and emits token 0 for every prompt that finishes!
     pub fn stepPrefillBatch(
         self: *Q38pContinuousBatch,
         total_budget: usize,
         finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished,
     ) !usize {
+        const vocab_size = self.engine.loaded.weights.config.vocab_size;
         var fin_count: usize = 0;
         var slot_ids: [MAX_BATCH_SLOTS]usize = undefined;
         var n_pref: usize = 0;
@@ -4761,6 +4948,15 @@ pub const Q38pContinuousBatch = struct {
                 fin_count += 1;
                 continue;
             }
+            if (sl.exact_hit_slot) |ei| {
+                const pslot = &self.engine.prefix_slots[ei];
+                if (pslot.valid and pslot.has_prefill_logits and pslot.prefill_logits.len == vocab_size) {
+                    try self.completePrefillSlotWithLogits(si, pslot.prefill_logits, finished_out, &fin_count);
+                    continue;
+                }
+                sl.exact_hit_slot = null;
+            }
+            if (sl.prefill_off >= sl.req.prompt.len) continue;
             slot_ids[n_pref] = si;
             sum_rem += (sl.req.prompt.len - sl.prefill_off);
             n_pref += 1;
@@ -4769,7 +4965,7 @@ pub const Q38pContinuousBatch = struct {
         try self.flushPendingBatchIngest();
 
         const sess = &self.engine.hybrid_session.?;
-        const vocab_size = self.engine.loaded.weights.config.vocab_size;
+        const df_opt = self.activeDFlash2();
         const budget = @max(n_pref, @min(total_budget, sess.max_batch_chunk));
 
         if (sum_rem > budget and n_pref > 1) {
@@ -4792,7 +4988,9 @@ pub const Q38pContinuousBatch = struct {
         var comp_lg: [MAX_BATCH_SLOTS]bool = undefined;
         var row_offs: [MAX_BATCH_SLOTS]usize = undefined;
         var counts: [MAX_BATCH_SLOTS]usize = undefined;
+        var start_offs: [MAX_BATCH_SLOTS]usize = undefined;
         var used_m: usize = 0;
+        var any_needs_taps = false;
 
         for (0..n_pref) |bi| {
             const si = slot_ids[bi];
@@ -4807,56 +5005,70 @@ pub const Q38pContinuousBatch = struct {
                 const max_here = budget - used_m - slots_left;
                 break :blk @min(rem, max_here);
             };
+            start_offs[bi] = sl.prefill_off;
             row_offs[bi] = used_m;
             counts[bi] = take;
             tok_slices[bi] = sl.req.prompt[sl.prefill_off .. sl.prefill_off + take];
             comp_lg[bi] = (sl.prefill_off + take == sl.req.prompt.len);
             used_m += take;
+            if (df_opt) |df| {
+                if (sl.has_df_state) {
+                    const keep_from = sl.req.prompt.len -| df.ring_cap;
+                    if (sl.prefill_off + take > keep_from) any_needs_taps = true;
+                }
+            }
         }
 
+        const saved_taps = sess.num_tap_layers;
+        defer sess.num_tap_layers = saved_taps;
+        if (!any_needs_taps) sess.num_tap_layers = 0;
         const all_logits = try sess.prefillBatchSlots(slot_ids[0..n_pref], tok_slices[0..n_pref], comp_lg[0..n_pref]);
+        sess.num_tap_layers = saved_taps;
 
-        // Immediately ingest tapped prompt hidden states into each slot's DFlash-2 KV ring
-        if (self.activeDFlash2()) |df| {
-            if (sess.tap_hidden_buf) |*tb| {
-                try df.ingestBatchTargetContextGpu(slot_ids[0..n_pref], tb, row_offs[0..n_pref], counts[0..n_pref]);
+        for (0..n_pref) |bi| {
+            const si = slot_ids[bi];
+            try self.slots[si].committed_tokens.appendSlice(self.engine.allocator, tok_slices[bi]);
+            self.slots[si].prefill_off += tok_slices[bi].len;
+        }
+
+        // Stream only in-window tapped prompt hidden states into each slot's DFlash-2 KV ring
+        if (df_opt) |df| {
+            var ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
+            var ing_row_offs: [MAX_BATCH_SLOTS]usize = undefined;
+            var ing_counts: [MAX_BATCH_SLOTS]usize = undefined;
+            var n_ing: usize = 0;
+            for (0..n_pref) |bi| {
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                if (!sl.has_df_state) continue;
+                const keep_from = sl.req.prompt.len -| df.ring_cap;
+                const st_off = start_offs[bi];
+                const take = counts[bi];
+                if (st_off + take <= keep_from) {
+                    try df.advanceBatchSlotContextLen(si, take);
+                } else {
+                    const skip = keep_from -| st_off;
+                    if (skip > 0) try df.advanceBatchSlotContextLen(si, skip);
+                    ing_slots[n_ing] = si;
+                    ing_row_offs[n_ing] = row_offs[bi] + skip;
+                    ing_counts[n_ing] = take - skip;
+                    n_ing += 1;
+                }
+            }
+            if (n_ing > 0) {
+                if (sess.tap_hidden_buf) |*tb| {
+                    try df.ingestBatchTargetContextGpu(ing_slots[0..n_ing], tb, ing_row_offs[0..n_ing], ing_counts[0..n_ing]);
+                }
             }
         }
 
         var lg_idx: usize = 0;
         for (0..n_pref) |bi| {
             const si = slot_ids[bi];
-            const sl = &self.slots[si];
-            sl.prefill_off += tok_slices[bi].len;
             if (!comp_lg[bi]) continue;
-
             const row_lg = all_logits[lg_idx * vocab_size ..][0..vocab_size];
             lg_idx += 1;
-
-            if (sl.req.max_new_tokens == 0) {
-                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                fin_count += 1;
-                continue;
-            }
-            if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
-                finished_out[fin_count] = self.finishSlot(si, .cancelled);
-                fin_count += 1;
-                continue;
-            }
-
-            const first = try self.sampleSlotFromLogits(sl, row_lg);
-            try self.recordEmittedToken(sl, first.tok, first.lp);
-            if (isStopToken(sl.req, first.tok)) {
-                finished_out[fin_count] = self.finishSlot(si, .eos);
-                fin_count += 1;
-                continue;
-            }
-            if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.max_seq) {
-                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
-                fin_count += 1;
-                continue;
-            }
-            sl.phase = .decoding;
+            try self.completePrefillSlotWithLogits(si, row_lg, finished_out, &fin_count);
         }
         return fin_count;
     }
@@ -4899,9 +5111,12 @@ pub const Q38pContinuousBatch = struct {
                     sl.in_think = false;
                     sl.think_forced_close = true;
                     _ = try sess.prefillSlotChunk(si, &.{sl.next_tok}, false);
+                    try sl.committed_tokens.append(self.engine.allocator, sl.next_tok);
                     if (df_opt) |df| {
-                        if (sess.tap_hidden_buf) |*tb_buf| {
-                            try df.ingestBatchTargetContextGpu(&.{si}, tb_buf, &.{0}, &.{1});
+                        if (sl.has_df_state) {
+                            if (sess.tap_hidden_buf) |*tb_buf| {
+                                try df.ingestBatchTargetContextGpu(&.{si}, tb_buf, &.{0}, &.{1});
+                            }
                         }
                     }
                     var hit_limit = false;
@@ -4913,9 +5128,12 @@ pub const Q38pContinuousBatch = struct {
                         try self.recordEmittedToken(sl, ct, null);
                         const is_last_close = (ci + 1 == tb.close_tokens.len);
                         const lg_opt = try sess.prefillSlotChunk(si, &.{ct}, is_last_close);
+                        try sl.committed_tokens.append(self.engine.allocator, ct);
                         if (df_opt) |df| {
-                            if (sess.tap_hidden_buf) |*tb_buf| {
-                                try df.ingestBatchTargetContextGpu(&.{si}, tb_buf, &.{0}, &.{1});
+                            if (sl.has_df_state) {
+                                if (sess.tap_hidden_buf) |*tb_buf| {
+                                    try df.ingestBatchTargetContextGpu(&.{si}, tb_buf, &.{0}, &.{1});
+                                }
                             }
                         }
                         if (is_last_close) {
@@ -5010,7 +5228,7 @@ pub const Q38pContinuousBatch = struct {
             }
 
             // Tier 2: Queue for single-CB Batched DFlash-2 (with adaptive ex-ante K* controller)
-            if (!got_suffix) {
+            if (!got_suffix and sl.has_df_state) {
                 if (df_opt) |df| {
                     if (!sl.df_k_ctrl.shouldSkipDraft()) {
                         const df_cap = @min(cap, df.draftLen());
@@ -5175,6 +5393,8 @@ pub const Q38pContinuousBatch = struct {
         var ing_row_offs: [MAX_BATCH_SLOTS]usize = undefined;
         var ing_counts: [MAX_BATCH_SLOTS]usize = undefined;
         var n_ing: usize = 0;
+        var fin_stops: [MAX_BATCH_SLOTS]?generation.StopReason = @splat(null);
+        var fin_commits: [MAX_BATCH_SLOTS]usize = @splat(0);
 
         for (0..b_len) |bi| {
             const si = slot_ids[bi];
@@ -5336,6 +5556,7 @@ pub const Q38pContinuousBatch = struct {
 
             const commit_n = 1 + emitted_drafts;
             try sess.commitBatchSlotVerify(si, commit_n);
+            try sl.committed_tokens.appendSlice(self.engine.allocator, verify_bufs[bi][0..commit_n]);
 
             if (stop_reason_opt == null) {
                 burst_toks[burst_len] = bonus_tok;
@@ -5357,14 +5578,34 @@ pub const Q38pContinuousBatch = struct {
             self.engine.total_tokens_emitted += burst_len;
 
             if (stop_reason_opt) |sr| {
-                finished_out[fin_count] = self.finishSlot(si, sr);
-                fin_count += 1;
-            } else {
+                fin_stops[bi] = sr;
+                fin_commits[bi] = commit_n;
+            } else if (sl.has_df_state) {
                 ing_slots[n_ing] = si;
                 ing_row_offs[n_ing] = ro;
                 ing_counts[n_ing] = commit_n;
                 n_ing += 1;
             }
+        }
+
+        // Save decode-end prefix checkpoints for completed long batch slots BEFORE releasing them
+        // so follow-up turns immediately reuse the entire prompt + response with 0 wasted re-prefill!
+        for (0..b_len) |bi| {
+            const sr = fin_stops[bi] orelse continue;
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
+            if (sr != .cancelled and sl.committed_tokens.items.len >= 256) {
+                if (df_opt) |df| {
+                    if (sl.has_df_state and fin_commits[bi] > 0) {
+                        if (sess.tap_hidden_buf) |*tb| {
+                            df.ingestBatchTargetContextGpu(&.{si}, tb, &.{row_offs[bi]}, &.{fin_commits[bi]}) catch {};
+                        }
+                    }
+                }
+                self.saveBatchSlotPrefixCheckpoint(si, null) catch {};
+            }
+            finished_out[fin_count] = self.finishSlot(si, sr);
+            fin_count += 1;
         }
 
         // 4. Defer committed target tap rows so the next step fuses ingest + draft into ONE GPU sync!

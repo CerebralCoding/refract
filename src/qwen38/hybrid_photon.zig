@@ -1697,6 +1697,167 @@ const MetalExactRecallFullState = struct {
     }
 };
 
+const ExactFullKvSnapshot = struct {
+    saved_pos: usize,
+    done_blocks: usize,
+    block_size: usize,
+    format: FineKvFormat,
+    k_fine: Buffer,
+    v_fine: Buffer,
+    k_scales: ?Buffer = null,
+    v_scales: ?Buffer = null,
+    k_bounds: ?Buffer = null,
+    total_bytes: u64,
+
+    fn rowBytes(format: FineKvFormat, hd: usize) usize {
+        return switch (format) {
+            .f32 => hd * @sizeOf(f32),
+            .i8 => hd * @sizeOf(i8),
+            .q4 => ((hd + Q4_GROUP_SIZE - 1) / Q4_GROUP_SIZE) * Q4_GROUP_BYTES,
+        };
+    }
+
+    fn byteCost(cfg: *const Qwen38Config, pos: usize, block_size: usize, format: FineKvFormat) u64 {
+        if (pos == 0) return 0;
+        const blk_sz = if (block_size == 0) RECALL_BLOCK_SIZE else block_size;
+        const n_kv: u64 = @intCast(cfg.num_key_value_heads);
+        const hd: u64 = @intCast(cfg.head_dim);
+        const pos_u64: u64 = @intCast(pos);
+        const rb: u64 = @intCast(rowBytes(format, cfg.head_dim));
+        var total: u64 = 2 * n_kv * pos_u64 * rb;
+        if (format == .i8) {
+            total += 2 * n_kv * pos_u64 * @sizeOf(f32);
+        }
+        const done_blocks: u64 = pos_u64 / @as(u64, @intCast(blk_sz));
+        if (done_blocks > 0) {
+            total += n_kv * done_blocks * hd * 4;
+        }
+        return total;
+    }
+
+    fn init(
+        device: *Device,
+        cfg: *const Qwen38Config,
+        pos: usize,
+        block_size: usize,
+        format: FineKvFormat,
+    ) MetalError!ExactFullKvSnapshot {
+        const blk_sz = if (block_size == 0) RECALL_BLOCK_SIZE else block_size;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rb = rowBytes(format, hd);
+        const kv_bytes = n_kv * pos * rb;
+
+        var k_fine = try device.allocPrivate(kv_bytes);
+        errdefer k_fine.deinit();
+        var v_fine = try device.allocPrivate(kv_bytes);
+        errdefer v_fine.deinit();
+
+        var k_scales: ?Buffer = null;
+        errdefer if (k_scales) |*b| b.deinit();
+        var v_scales: ?Buffer = null;
+        errdefer if (v_scales) |*b| b.deinit();
+        if (format == .i8) {
+            const scale_bytes = n_kv * pos * @sizeOf(f32);
+            k_scales = try device.allocPrivate(scale_bytes);
+            v_scales = try device.allocPrivate(scale_bytes);
+        }
+
+        const done_blocks = pos / blk_sz;
+        var k_bounds: ?Buffer = null;
+        errdefer if (k_bounds) |*b| b.deinit();
+        if (done_blocks > 0) {
+            const bounds_bytes = n_kv * done_blocks * hd * 4;
+            k_bounds = try device.allocPrivate(bounds_bytes);
+        }
+
+        return .{
+            .saved_pos = pos,
+            .done_blocks = done_blocks,
+            .block_size = blk_sz,
+            .format = format,
+            .k_fine = k_fine,
+            .v_fine = v_fine,
+            .k_scales = k_scales,
+            .v_scales = v_scales,
+            .k_bounds = k_bounds,
+            .total_bytes = byteCost(cfg, pos, blk_sz, format),
+        };
+    }
+
+    fn deinit(self: *ExactFullKvSnapshot) void {
+        if (self.k_bounds) |*b| b.deinit();
+        if (self.v_scales) |*b| b.deinit();
+        if (self.k_scales) |*b| b.deinit();
+        self.v_fine.deinit();
+        self.k_fine.deinit();
+    }
+
+    fn encodeCopyFromExactState(
+        self: *const ExactFullKvSnapshot,
+        blit: *metal.BlitEncoder,
+        src: *const MetalExactRecallFullState,
+        n_kv: usize,
+        hd: usize,
+    ) MetalError!void {
+        if (self.saved_pos == 0) return;
+        const rb = rowBytes(self.format, hd);
+        const kv_copy_bytes: u64 = @intCast(self.saved_pos * rb);
+        const scale_copy_bytes: u64 = @intCast(self.saved_pos * @sizeOf(f32));
+        const bounds_copy_bytes: u64 = @intCast(self.done_blocks * hd * 4);
+
+        for (0..n_kv) |h| {
+            const src_kv_off: u64 = @intCast(h * src.padded_seq * rb);
+            const dst_kv_off: u64 = @intCast(h * self.saved_pos * rb);
+            try blit.copy(&src.k_fine, src_kv_off, &self.k_fine, dst_kv_off, kv_copy_bytes);
+            try blit.copy(&src.v_fine, src_kv_off, &self.v_fine, dst_kv_off, kv_copy_bytes);
+            if (self.format == .i8) {
+                const src_sc_off: u64 = @intCast(h * src.padded_seq * @sizeOf(f32));
+                const dst_sc_off: u64 = @intCast(h * self.saved_pos * @sizeOf(f32));
+                try blit.copy(&src.k_scales.?, src_sc_off, &self.k_scales.?, dst_sc_off, scale_copy_bytes);
+                try blit.copy(&src.v_scales.?, src_sc_off, &self.v_scales.?, dst_sc_off, scale_copy_bytes);
+            }
+            if (self.done_blocks > 0) {
+                const src_b_off: u64 = @intCast(h * src.max_blocks * hd * 4);
+                const dst_b_off: u64 = @intCast(h * self.done_blocks * hd * 4);
+                try blit.copy(&src.k_bounds, src_b_off, &self.k_bounds.?, dst_b_off, bounds_copy_bytes);
+            }
+        }
+    }
+
+    fn encodeCopyToExactState(
+        self: *const ExactFullKvSnapshot,
+        blit: *metal.BlitEncoder,
+        dst: *const MetalExactRecallFullState,
+        n_kv: usize,
+        hd: usize,
+    ) MetalError!void {
+        if (self.saved_pos == 0) return;
+        const rb = rowBytes(self.format, hd);
+        const kv_copy_bytes: u64 = @intCast(self.saved_pos * rb);
+        const scale_copy_bytes: u64 = @intCast(self.saved_pos * @sizeOf(f32));
+        const bounds_copy_bytes: u64 = @intCast(self.done_blocks * hd * 4);
+
+        for (0..n_kv) |h| {
+            const src_kv_off: u64 = @intCast(h * self.saved_pos * rb);
+            const dst_kv_off: u64 = @intCast(h * dst.padded_seq * rb);
+            try blit.copy(&self.k_fine, src_kv_off, &dst.k_fine, dst_kv_off, kv_copy_bytes);
+            try blit.copy(&self.v_fine, src_kv_off, &dst.v_fine, dst_kv_off, kv_copy_bytes);
+            if (self.format == .i8) {
+                const src_sc_off: u64 = @intCast(h * self.saved_pos * @sizeOf(f32));
+                const dst_sc_off: u64 = @intCast(h * dst.padded_seq * @sizeOf(f32));
+                try blit.copy(&self.k_scales.?, src_sc_off, &dst.k_scales.?, dst_sc_off, scale_copy_bytes);
+                try blit.copy(&self.v_scales.?, src_sc_off, &dst.v_scales.?, dst_sc_off, scale_copy_bytes);
+            }
+            if (self.done_blocks > 0) {
+                const src_b_off: u64 = @intCast(h * self.done_blocks * hd * 4);
+                const dst_b_off: u64 = @intCast(h * dst.max_blocks * hd * 4);
+                try blit.copy(&self.k_bounds.?, src_b_off, &dst.k_bounds, dst_b_off, bounds_copy_bytes);
+            }
+        }
+    }
+};
+
 const MetalHybridFullState = union(RecallMode) {
     exact: MetalExactRecallFullState,
     coarse: MetalSwaFullState,
@@ -1900,6 +2061,7 @@ pub const Qwen38HybridPhotonSession = struct {
     pub const VerifyPenaltySpec = metal_mod.VerifyPenaltySpec;
     pub const VerifyTopKResult = metal_mod.VerifyTopKResult;
     pub const VerifyTopKStatsResult = metal_mod.VerifyTopKStatsResult;
+    pub const PREFIX_FULL_KV_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
     const BatchSlotState = struct {
         active: bool = false,
@@ -2000,8 +2162,13 @@ pub const Qwen38HybridPhotonSession = struct {
     pending_snapshot_capture: bool = false,
     pending_gdn_replay_count: usize = 0,
     last_verify_ping_pong: bool = false,
-    // Separate lazy prompt-boundary checkpoints (`.exact` mode only, isolated from `hybrid_snapshot`)
+    // Separate lazy prompt-boundary checkpoints (`.exact` mode only, isolated from `hybrid_snapshot`).
+    // Budgeted self-contained Full-Attn KV snapshots (`prefix_full_kv`) allow O(1) GPU-blit restore
+    // directly into continuous-batch slots AND non-destructive branching across any checkpoint depth.
     prefix_checkpoints: [MAX_PREFIX_CHECKPOINTS]?metal_mod.GdnPrefixCheckpoint = @splat(null),
+    prefix_full_kv: [MAX_PREFIX_CHECKPOINTS]?[]ExactFullKvSnapshot = @splat(null),
+    prefix_full_kv_bytes: [MAX_PREFIX_CHECKPOINTS]u64 = @splat(0),
+    prefix_kv_budget_bytes: u64 = PREFIX_FULL_KV_BUDGET_BYTES,
     verify_logits_buf: ?Buffer = null, // [max_verify, vocab_size] shared
     verify_topk_bufs: ?metal_mod.VerifyTopKBuffers = null,
     verify_raw_hidden_buf: ?Buffer = null, // [max_verify, D] private
@@ -2380,8 +2547,9 @@ pub const Qwen38HybridPhotonSession = struct {
         if (self.verify_raw_hidden_buf) |*b| b.deinit();
         if (self.verify_topk_bufs) |*tb| tb.deinit();
         if (self.verify_logits_buf) |*b| b.deinit();
-        for (&self.prefix_checkpoints) |*slot| {
-            if (slot.*) |*p| p.deinit();
+        for (0..MAX_PREFIX_CHECKPOINTS) |si| {
+            self.freePrefixFullKvAt(si);
+            if (self.prefix_checkpoints[si]) |*p| p.deinit();
         }
         if (self.hybrid_snapshot) |*s| s.deinit();
         self.argmax_out.deinit();
@@ -2451,8 +2619,9 @@ pub const Qwen38HybridPhotonSession = struct {
             s.valid = false;
             s.last_verify_m = 0;
         }
-        for (&self.prefix_checkpoints) |*slot| {
-            if (slot.*) |*p| {
+        for (0..MAX_PREFIX_CHECKPOINTS) |si| {
+            self.freePrefixFullKvAt(si);
+            if (self.prefix_checkpoints[si]) |*p| {
                 p.valid = false;
                 p.saved_pos = 0;
             }
@@ -2894,6 +3063,40 @@ pub const Qwen38HybridPhotonSession = struct {
         snap.gdn.valid = false;
     }
 
+    fn freePrefixFullKvAt(self: *Qwen38HybridPhotonSession, slot: usize) void {
+        if (slot >= MAX_PREFIX_CHECKPOINTS) return;
+        if (self.prefix_full_kv[slot]) |snaps| {
+            for (snaps) |*s| s.deinit();
+            self.allocator.free(snaps);
+            self.prefix_full_kv[slot] = null;
+        }
+        self.prefix_full_kv_bytes[slot] = 0;
+    }
+
+    fn prefixKvBytesUsed(self: *const Qwen38HybridPhotonSession) u64 {
+        var total: u64 = 0;
+        for (self.prefix_full_kv_bytes) |b| total += b;
+        return total;
+    }
+
+    pub fn prefixCheckpointHasFullKv(self: *const Qwen38HybridPhotonSession, slot: usize) bool {
+        if (self.hcfg.recall_mode != .exact or slot >= MAX_PREFIX_CHECKPOINTS) return false;
+        const ckpt = &(self.prefix_checkpoints[slot] orelse return false);
+        if (!ckpt.valid or ckpt.saved_pos == 0) return false;
+        if (self.num_full_layers == 0) return true;
+        return self.prefix_full_kv[slot] != null;
+    }
+
+    pub fn canRestorePrefixCheckpointAt(self: *const Qwen38HybridPhotonSession, slot: usize) bool {
+        if (self.hcfg.recall_mode != .exact or slot >= MAX_PREFIX_CHECKPOINTS) return false;
+        const ckpt = &(self.prefix_checkpoints[slot] orelse return false);
+        if (!ckpt.valid or ckpt.saved_pos == 0 or ckpt.saved_pos > self.max_seq or self.mrope_pos_offset != 0) {
+            return false;
+        }
+        if (self.prefixCheckpointHasFullKv(slot)) return true;
+        return ckpt.saved_pos <= self.pos;
+    }
+
     pub fn prefixCheckpointPos(self: *const Qwen38HybridPhotonSession) ?usize {
         return self.prefixCheckpointPosAt(0);
     }
@@ -2917,6 +3120,7 @@ pub const Qwen38HybridPhotonSession = struct {
     ) MetalRuntimeError!bool {
         if (slot >= MAX_PREFIX_CHECKPOINTS) return false;
         if (self.hcfg.recall_mode != .exact or self.pos == 0 or self.mrope_pos_offset != 0) {
+            self.freePrefixFullKvAt(slot);
             if (self.prefix_checkpoints[slot]) |*ckpt| ckpt.valid = false;
             return false;
         }
@@ -2925,6 +3129,39 @@ pub const Qwen38HybridPhotonSession = struct {
         }
         self.commitPendingPingPongSwap();
         try self.flushPendingGdnReplay();
+        self.freePrefixFullKvAt(slot);
+
+        const cfg = &self.weights.config;
+        const eff_blk = self.hcfg.effectiveBlockSize();
+        if (self.num_full_layers > 0) {
+            const per_layer_bytes = ExactFullKvSnapshot.byteCost(cfg, self.pos, eff_blk, self.exact_fine_format);
+            const needed_bytes = per_layer_bytes * @as(u64, @intCast(self.num_full_layers));
+            if (self.prefixKvBytesUsed() +| needed_bytes <= self.prefix_kv_budget_bytes) {
+                const snaps = try self.allocator.alloc(ExactFullKvSnapshot, self.num_full_layers);
+                var built: usize = 0;
+                errdefer {
+                    for (snaps[0..built]) |*s| s.deinit();
+                    self.allocator.free(snaps);
+                }
+                for (0..self.num_full_layers) |fi| {
+                    snaps[fi] = try ExactFullKvSnapshot.init(self.device, cfg, self.pos, eff_blk, self.exact_fine_format);
+                    built += 1;
+                }
+                for (self.layer_to_full_idx, 0..) |fi_opt, li| {
+                    if (fi_opt) |fi| {
+                        try snaps[fi].encodeCopyFromExactState(
+                            blit,
+                            &self.layer_states[li].full_attention.exact,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                        );
+                    }
+                }
+                self.prefix_full_kv[slot] = snaps;
+                self.prefix_full_kv_bytes[slot] = needed_bytes;
+            }
+        }
+
         const ckpt = &self.prefix_checkpoints[slot].?;
         if (ckpt.num_lin_layers > 0) {
             try ckpt.encodeCaptureBlitsInto(blit, &self.gdn_pool);
@@ -2941,27 +3178,23 @@ pub const Qwen38HybridPhotonSession = struct {
     }
 
     /// Captures a persistent prompt-boundary GPU blit checkpoint of all GDN recurrent states
-    /// into `slot` (`.exact` recall mode only; returns `false` in `.coarse` SWA mode, at `pos == 0`,
-    /// or when `mrope_pos_offset != 0`). Separate from `hybrid_snapshot` so speculative
-    /// `snapshotState()` never overwrites any prompt boundary.
+    /// (plus budgeted self-contained Full-Attn KV snapshots when within `prefix_kv_budget_bytes`)
+    /// into `slot` (`.exact` recall mode only).
     pub fn savePrefixCheckpointAt(self: *Qwen38HybridPhotonSession, slot: usize) MetalRuntimeError!bool {
         if (slot >= MAX_PREFIX_CHECKPOINTS) return false;
         if (self.hcfg.recall_mode != .exact or self.pos == 0 or self.mrope_pos_offset != 0) {
+            self.freePrefixFullKvAt(slot);
             if (self.prefix_checkpoints[slot]) |*ckpt| ckpt.valid = false;
             return false;
         }
-        if (self.prefix_checkpoints[slot] == null) {
-            self.prefix_checkpoints[slot] = try metal_mod.GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
-        }
-        self.commitPendingPingPongSwap();
-        try self.flushPendingGdnReplay();
-        const ckpt = &self.prefix_checkpoints[slot].?;
-        if (ckpt.num_lin_layers > 0) {
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            try ckpt.encodeCaptureBlits(&cmd, &self.gdn_pool);
-            _ = try cmd.commitAndWait(null, "qwen38_hybrid_save_prefix_ckpt");
-        }
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        const ok = try self.encodeSavePrefixCheckpointAt(slot, &blit);
+        blit.end();
+        if (!ok) return false;
+        _ = try cmd.commitAndWait(null, "qwen38_hybrid_save_prefix_ckpt");
         self.finishSavePrefixCheckpointAt(slot);
         return true;
     }
@@ -2975,13 +3208,23 @@ pub const Qwen38HybridPhotonSession = struct {
         slot: usize,
         blit: *metal.BlitEncoder,
     ) MetalRuntimeError!void {
-        if (self.hcfg.recall_mode != .exact or slot >= MAX_PREFIX_CHECKPOINTS) return error.InvalidConfig;
+        if (!self.canRestorePrefixCheckpointAt(slot)) return error.InvalidConfig;
         const ckpt = &(self.prefix_checkpoints[slot] orelse return error.InvalidConfig);
-        if (!ckpt.valid or ckpt.saved_pos > self.pos or self.mrope_pos_offset != 0) {
-            return error.InvalidConfig;
-        }
         if (ckpt.num_lin_layers > 0) {
             try ckpt.encodeRestoreBlitsInto(blit, &self.gdn_pool);
+        }
+        if (self.prefix_full_kv[slot]) |snaps| {
+            const cfg = &self.weights.config;
+            for (self.layer_to_full_idx, 0..) |fi_opt, li| {
+                if (fi_opt) |fi| {
+                    try snaps[fi].encodeCopyToExactState(
+                        blit,
+                        &self.layer_states[li].full_attention.exact,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                    );
+                }
+            }
         }
     }
 
@@ -3007,7 +3250,7 @@ pub const Qwen38HybridPhotonSession = struct {
         for (&self.prefix_checkpoints, 0..) |*other_opt, idx| {
             if (idx == slot) continue;
             if (other_opt.*) |*other| {
-                if (other.valid and other.saved_pos > target_pos) {
+                if (other.valid and other.saved_pos > target_pos and !self.prefixCheckpointHasFullKv(idx)) {
                     other.valid = false;
                     other.saved_pos = 0;
                 }
@@ -3015,24 +3258,19 @@ pub const Qwen38HybridPhotonSession = struct {
         }
     }
 
-    /// Restores GDN recurrent states and `.exact` Full-Attn KV position to the saved prompt-boundary
-    /// checkpoint in `slot` (`saved_pos`). Completed blocks `< saved_pos / block_size` are immutable in
-    /// `k_bounds`, and any partial boundary block `>= saved_pos / block_size` recomputes its full
-    /// bounds from `k_fine` once completed. Invalidates any deeper checkpoint slots (`> saved_pos`)
-    /// while preserving `slot` and shallower checkpoints so branching prompts (e.g. title forks)
-    /// never destroy earlier branch roots!
+    /// Restores GDN recurrent states and `.exact` Full-Attn KV (from self-contained snapshot when
+    /// available, or in-place prefix position otherwise) to the saved checkpoint in `slot`.
     pub fn restorePrefixCheckpointAt(self: *Qwen38HybridPhotonSession, slot: usize) MetalRuntimeError!void {
-        if (self.hcfg.recall_mode != .exact or slot >= MAX_PREFIX_CHECKPOINTS) return error.InvalidConfig;
-        const ckpt = &(self.prefix_checkpoints[slot] orelse return error.InvalidConfig);
-        if (!ckpt.valid or ckpt.saved_pos > self.pos or self.mrope_pos_offset != 0) {
-            return error.InvalidConfig;
+        if (!self.canRestorePrefixCheckpointAt(slot)) return error.InvalidConfig;
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            try self.encodeRestorePrefixCheckpointAt(slot, &blit);
+            blit.end();
         }
-        if (ckpt.num_lin_layers > 0) {
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            try ckpt.encodeRestoreBlits(&cmd, &self.gdn_pool);
-            _ = try cmd.commitAndWait(null, "qwen38_hybrid_restore_prefix_ckpt");
-        }
+        _ = try cmd.commitAndWait(null, "qwen38_hybrid_restore_prefix_ckpt");
         self.finishRestorePrefixCheckpointAt(slot);
     }
 
@@ -5303,6 +5541,144 @@ pub const Qwen38HybridPhotonSession = struct {
         sl.pending_gdn_replay_count = 0;
         sl.last_verify_ping_pong = false;
         sl.last_verify_m = 0;
+    }
+
+    /// Restores a self-contained prefix checkpoint (`ckpt_slot`) directly into `batch_slots[slot_idx]`
+    /// via ONE GPU BlitEncoder, leaving the main single-stream session and all prefix checkpoints intact!
+    pub fn restorePrefixCheckpointToBatchSlot(
+        self: *Qwen38HybridPhotonSession,
+        slot_idx: usize,
+        ckpt_slot: usize,
+    ) MetalRuntimeError!void {
+        if (!self.supportsBatchSlots() or slot_idx >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_PREFIX_CHECKPOINTS) {
+            return error.InvalidConfig;
+        }
+        if (!self.prefixCheckpointHasFullKv(ckpt_slot)) return error.InvalidConfig;
+        const ckpt = &(self.prefix_checkpoints[ckpt_slot] orelse return error.InvalidConfig);
+        if (ckpt.saved_pos == 0 or ckpt.saved_pos > self.max_seq) return error.InvalidConfig;
+
+        try self.resetBatchSlot(slot_idx);
+        try self.ensureSlotKvCapacity(slot_idx, ckpt.saved_pos);
+
+        const sl = &self.batch_slots[slot_idx].?;
+        const cfg = &self.weights.config;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            if (ckpt.num_lin_layers > 0) {
+                try ckpt.encodeRestoreBlitsInto(&blit, &sl.gdn_pool);
+            }
+            if (self.prefix_full_kv[ckpt_slot]) |snaps| {
+                for (0..self.num_full_layers) |fi| {
+                    try snaps[fi].encodeCopyToExactState(&blit, &sl.full_kv[fi], cfg.num_key_value_heads, cfg.head_dim);
+                }
+            }
+            blit.end();
+        }
+        _ = try cmd.commitAndWait(null, "qwen38_restore_prefix_to_batch");
+
+        sl.pos = ckpt.saved_pos;
+        sl.active = true;
+        sl.pending_gdn_zero = false;
+        sl.pending_gdn_replay_count = 0;
+        sl.last_verify_ping_pong = false;
+        sl.last_verify_m = 0;
+    }
+
+    /// Captures a self-contained GDN + Full-Attn KV prefix checkpoint from `batch_slots[batch_slot]`
+    /// into `prefix_checkpoints[ckpt_slot]` without disturbing the main session. Returns `false` if
+    /// the slot is inactive/empty or exceeds `prefix_kv_budget_bytes`.
+    pub fn savePrefixCheckpointFromBatchSlot(
+        self: *Qwen38HybridPhotonSession,
+        batch_slot: usize,
+        ckpt_slot: usize,
+    ) MetalRuntimeError!bool {
+        if (!self.supportsBatchSlots() or batch_slot >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_PREFIX_CHECKPOINTS) {
+            return false;
+        }
+        const sl = &(self.batch_slots[batch_slot] orelse return false);
+        if (!sl.active or sl.pos == 0 or sl.pending_gdn_zero) return false;
+
+        commitPendingSlotPingPongSwap(sl);
+        if (sl.pending_gdn_replay_count > 0) {
+            if (sl.gdn_verify) |*gv| {
+                var replay_cmd = try self.device.beginCommandBuffer();
+                defer replay_cmd.deinit();
+                var enc = try replay_cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try gv.encodeReplayPendingInPlace(
+                    &enc,
+                    self.qwen38_kernels,
+                    self.weights,
+                    &sl.gdn_pool,
+                    sl.pending_gdn_replay_count,
+                );
+                enc.end();
+                _ = try replay_cmd.commitAndWait(null, "qwen38_batch_slot_flush_replay");
+            }
+            sl.pending_gdn_replay_count = 0;
+        }
+
+        if (self.prefix_checkpoints[ckpt_slot] == null) {
+            self.prefix_checkpoints[ckpt_slot] = try metal_mod.GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
+        }
+        const ckpt = &self.prefix_checkpoints[ckpt_slot].?;
+        self.freePrefixFullKvAt(ckpt_slot);
+        ckpt.valid = false;
+        ckpt.saved_pos = 0;
+
+        const cfg = &self.weights.config;
+        const eff_blk = self.hcfg.effectiveBlockSize();
+        var snaps_opt: ?[]ExactFullKvSnapshot = null;
+        var needed_bytes: u64 = 0;
+        if (self.num_full_layers > 0) {
+            const per_layer_bytes = ExactFullKvSnapshot.byteCost(cfg, sl.pos, eff_blk, self.exact_fine_format);
+            needed_bytes = per_layer_bytes * @as(u64, @intCast(self.num_full_layers));
+            if (self.prefixKvBytesUsed() +| needed_bytes > self.prefix_kv_budget_bytes) {
+                return false;
+            }
+            const snaps = try self.allocator.alloc(ExactFullKvSnapshot, self.num_full_layers);
+            var built: usize = 0;
+            errdefer {
+                for (snaps[0..built]) |*s| s.deinit();
+                self.allocator.free(snaps);
+            }
+            for (0..self.num_full_layers) |fi| {
+                snaps[fi] = try ExactFullKvSnapshot.init(self.device, cfg, sl.pos, eff_blk, self.exact_fine_format);
+                built += 1;
+            }
+            snaps_opt = snaps;
+        }
+        errdefer if (snaps_opt) |snaps| {
+            for (snaps) |*s| s.deinit();
+            self.allocator.free(snaps);
+        };
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            if (ckpt.num_lin_layers > 0) {
+                try ckpt.encodeCaptureBlitsInto(&blit, &sl.gdn_pool);
+            }
+            if (snaps_opt) |snaps| {
+                for (0..self.num_full_layers) |fi| {
+                    try snaps[fi].encodeCopyFromExactState(&blit, &sl.full_kv[fi], cfg.num_key_value_heads, cfg.head_dim);
+                }
+            }
+            blit.end();
+        }
+        _ = try cmd.commitAndWait(null, "qwen38_save_prefix_from_batch");
+
+        self.prefix_full_kv[ckpt_slot] = snaps_opt;
+        self.prefix_full_kv_bytes[ckpt_slot] = needed_bytes;
+        ckpt.saved_pos = sl.pos;
+        ckpt.valid = true;
+        return true;
     }
 
     /// Commits `accepted_count` verified tokens for batch slot `slot_idx` after `verifyBatchSlots*`:

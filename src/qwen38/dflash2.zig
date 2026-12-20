@@ -6772,6 +6772,53 @@ pub const DFlash2MetalSession = struct {
         sl.ctx_len = saved_len;
     }
 
+    /// Blits `batch_slots[batch_slot]`'s live KV rings into `prefix_checkpoints[ckpt_slot]`
+    /// in ONE GPU command buffer without disturbing the main live session.
+    pub fn savePrefixCheckpointFromBatchSlot(
+        self: *DFlash2MetalSession,
+        batch_slot: usize,
+        ckpt_slot: usize,
+    ) MetalError!bool {
+        if (batch_slot >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return false;
+        self.prefix_checkpoints[ckpt_slot].valid = false;
+        self.prefix_checkpoints[ckpt_slot].saved_ctx_len = 0;
+        const sl = &(self.batch_slots[batch_slot] orelse return false);
+        if (sl.ctx_len == 0) return false;
+
+        const kv_dim = self.weights.config.kvDim();
+        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+        const ring_bytes: u64 = @intCast(self.ring_cap * kv_dim * elem_bytes);
+        const copy_slots = @min(sl.ctx_len, self.ring_cap);
+        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+
+        for (self.kv_rings) |*ring| {
+            if (ring.k_ckpts[ckpt_slot] == null) {
+                ring.k_ckpts[ckpt_slot] = try self.device.allocPrivate(ring_bytes);
+            }
+            if (ring.v_ckpts[ckpt_slot] == null) {
+                ring.v_ckpts[ckpt_slot] = try self.device.allocPrivate(ring_bytes);
+            }
+        }
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            for (self.kv_rings, 0..) |*ring, li| {
+                const src_r = &sl.kv_rings[li];
+                try blit.copy(&src_r.k_ring, 0, &ring.k_ckpts[ckpt_slot].?, 0, copy_bytes);
+                try blit.copy(&src_r.v_ring, 0, &ring.v_ckpts[ckpt_slot].?, 0, copy_bytes);
+            }
+            blit.end();
+        }
+        _ = try cmd.commitAndWait(null, "dflash2_save_ckpt_from_batch");
+
+        self.prefix_checkpoints[ckpt_slot].saved_ctx_len = sl.ctx_len;
+        self.prefix_checkpoints[ckpt_slot].valid = true;
+        return true;
+    }
+
     fn ensureBatchScratch(self: *DFlash2MetalSession) DFlash2Error!*BatchScratch {
         if (self.batch_scratch == null) {
             self.batch_scratch = try BatchScratch.init(self);

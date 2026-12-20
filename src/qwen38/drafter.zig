@@ -1358,6 +1358,20 @@ pub const Qwen38TargetSession = union(enum) {
         };
     }
 
+    pub fn prefixCheckpointHasFullKv(self: Qwen38TargetSession, slot: usize) bool {
+        return switch (self) {
+            .vanilla => false,
+            .hybrid => |s| s.prefixCheckpointHasFullKv(slot),
+        };
+    }
+
+    pub fn canRestorePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize) bool {
+        return switch (self) {
+            .vanilla => |s| if (s.prefixCheckpointPosAt(slot)) |p| (p > 0 and p <= s.pos and s.mrope_pos_offset == 0) else false,
+            .hybrid => |s| s.canRestorePrefixCheckpointAt(slot),
+        };
+    }
+
     pub fn savePrefixCheckpoint(self: Qwen38TargetSession) MetalRuntimeError!bool {
         return self.savePrefixCheckpointAt(0);
     }

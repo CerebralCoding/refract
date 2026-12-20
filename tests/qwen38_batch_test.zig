@@ -636,3 +636,202 @@ test "Q38-BATCH-4: Production-shape i8 NAX (hd=256, d_k=128, DFlash-2 f16 KV hd=
     try testing.expectEqual(base_live, device.accounting.live_buffer_count);
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }
+
+test "Q38-BATCH-5: Self-contained Full-Attn KV prefix checkpoints restore into batch slots, save back from batch slots, and match solo parity with 0 leaks" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    const base_live = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    {
+        var photon_kernels = try metal.PhotonKernelLib.init(&device);
+        defer photon_kernels.deinit();
+        var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+        defer qwen38_kernels.deinit();
+        var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_kernels.deinit();
+        var dflash2_kernels = try dflash2.DFlash2KernelLib.init(&device);
+        defer dflash2_kernels.deinit();
+
+        const layers = try allocator.alloc(qwen38.LayerType, 4);
+        layers[0] = .linear_attention;
+        layers[1] = .full_attention;
+        layers[2] = .linear_attention;
+        layers[3] = .full_attention;
+        const cfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 256,
+            .intermediate_size = 256,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .max_position_embeddings = 256,
+            .num_attention_heads = 2,
+            .num_key_value_heads = 1,
+            .head_dim = 256,
+            .attn_output_gate = true,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 2,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 2,
+            .mtp_num_hidden_layers = 0,
+            .tie_word_embeddings = false,
+            .layer_types = layers,
+        };
+
+        var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0xB47C_0050);
+        defer host.deinit();
+        var weights = try qwen38.Qwen38MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+        defer weights.deinit();
+
+        const hcfg = qwen38.Qwen38HybridPhotonConfig{
+            .recall_mode = .exact,
+            .fine_kv_format = .i8,
+        };
+        var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(allocator, cfg.hidden_size, hcfg, 0xB47C_0051);
+        defer coarse_host.deinit();
+        var coarse_metal = try qwen38.HybridCoarseMetalWeights.upload(&device, &coarse_host, .private);
+        defer coarse_metal.deinit();
+
+        var sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &weights,
+            &coarse_metal,
+            hcfg,
+            256,
+            16,
+            128,
+        );
+        defer sess.deinit();
+
+        const shared_prefix = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63 };
+        const fork_suffix = [_]u32{ 70, 71, 72, 73, 74 };
+        const turn2_ext = [_]u32{ 80, 81, 82, 83 };
+        const follow_tok: u32 = 95;
+        const vocab = cfg.vocab_size;
+
+        // Reference 1: fresh solo prefill of `shared_prefix ++ fork_suffix`
+        try sess.reset();
+        const ref_fork = try allocator.dupe(f32, try sess.prefill(&(shared_prefix ++ fork_suffix)));
+        defer allocator.free(ref_fork);
+
+        // Reference 2: fresh solo prefill of `shared_prefix ++ fork_suffix ++ turn2_ext` + decode `follow_tok`
+        try sess.reset();
+        try sess.prefillNoLogits(&(shared_prefix ++ fork_suffix ++ turn2_ext));
+        const ref_after_save = try allocator.dupe(f32, try sess.decodeStep(follow_tok));
+        defer allocator.free(ref_after_save);
+
+        // 1. Main session prefills `shared_prefix` and saves self-contained checkpoint slot 0
+        try sess.reset();
+        try sess.prefillNoLogits(&shared_prefix);
+        try testing.expect(try sess.savePrefixCheckpointAt(0));
+        try testing.expect(sess.prefixCheckpointHasFullKv(0));
+        try testing.expectEqual(@as(?usize, shared_prefix.len), sess.prefixCheckpointPosAt(0));
+
+        // 2. Restore checkpoint slot 0 directly into batch slot 1 (like concurrent `title-fork`!)
+        try sess.restorePrefixCheckpointToBatchSlot(1, 0);
+        try testing.expectEqual(shared_prefix.len, sess.batchSlotPos(1));
+        const batch_fork_lg = (try sess.prefillSlotChunk(1, &fork_suffix, true)).?;
+        try testing.expect(cosineSim(ref_fork, batch_fork_lg[0..vocab]) >= 0.9999);
+        try testing.expectEqual(argmaxF32(ref_fork), argmaxF32(batch_fork_lg[0..vocab]));
+
+        // 3. Advance batch slot 1 with `turn2_ext` (partial verify commit!) and save batch slot 1 -> ckpt slot 2
+        const v_batch = [_]u32{ 80, 81, 82, 83, 84, 85 };
+        _ = try sess.verifyBatchSlotsGreedy(&.{1}, &.{&v_batch});
+        try sess.commitBatchSlotVerify(1, turn2_ext.len);
+        try testing.expect(try sess.savePrefixCheckpointFromBatchSlot(1, 2));
+        try testing.expect(sess.prefixCheckpointHasFullKv(2));
+        const expected_deep_pos = shared_prefix.len + fork_suffix.len + turn2_ext.len;
+        try testing.expectEqual(@as(?usize, expected_deep_pos), sess.prefixCheckpointPosAt(2));
+
+        // 4. Restore deeper batch-saved checkpoint slot 2 into BOTH main session (saved_pos > main.pos!) AND batch slot 0
+        try testing.expect(sess.canRestorePrefixCheckpointAt(2));
+        try sess.restorePrefixCheckpointAt(2);
+        try testing.expectEqual(expected_deep_pos, sess.pos);
+        const main_restored_lg = try allocator.dupe(f32, try sess.decodeStep(follow_tok));
+        defer allocator.free(main_restored_lg);
+        try testing.expect(cosineSim(ref_after_save, main_restored_lg) >= 0.9999);
+        try testing.expectEqual(argmaxF32(ref_after_save), argmaxF32(main_restored_lg));
+
+        // Shallower checkpoint slot 0 must STILL remain valid and restorable after restoring slot 2!
+        try testing.expect(sess.prefixCheckpointHasFullKv(0));
+        try sess.restorePrefixCheckpointToBatchSlot(0, 2);
+        const slot0_lg = try sess.decodeBatchStep(&.{0}, &.{follow_tok});
+        try testing.expect(cosineSim(ref_after_save, slot0_lg[0..vocab]) >= 0.9999);
+        try testing.expectEqual(argmaxF32(ref_after_save), argmaxF32(slot0_lg[0..vocab]));
+
+        // 5. DFlash-2 batch-slot prefix checkpoint save/restore round-trip parity!
+        const df_cfg = dflash2.DFlash2Config{
+            .vocab_size = 128,
+            .hidden_size = 256,
+            .intermediate_size = 256,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 64,
+            .num_target_layers = 2,
+            .block_size = 8,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 127,
+            .selector_rank = 32,
+            .selector_top_k = 16,
+            .num_target_taps = 2,
+            .target_layer_ids = .{ 0, 1, 0, 0, 0, 0, 0, 0 },
+        };
+        try df_cfg.validate();
+        var df_host = try dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, 0xDFBA_0050);
+        defer df_host.deinit();
+        var df_w = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &df_host, .i8, .private);
+        defer df_w.deinit();
+        var df_sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &df_w,
+            .{ .kv_f16 = true, .max_ctx_chunk = 32 },
+        );
+        defer df_sess.deinit();
+
+        var rng = generation.SplitMix64.init(0xDFBA_0051);
+        const fc_in = df_cfg.fcInDim();
+        const taps_host = try allocator.alloc(f32, 16 * fc_in);
+        defer allocator.free(taps_host);
+        for (taps_host) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+        var taps_gpu = try qwen38.gdn_metal.uploadF32Buffer(&device, taps_host, .private);
+        defer taps_gpu.deinit();
+
+        const target_shared = (qwen38.Qwen38TargetSession{ .hybrid = &sess }).sharedDFlash2Ref();
+        try df_sess.resetBatchSlot(1);
+        try df_sess.ingestBatchTargetContextGpu(&.{1}, &taps_gpu, &.{0}, &.{12});
+        var ref_draft: [1]dflash2.DFlash2DraftResult = undefined;
+        try df_sess.draftBatchStep(&.{1}, &.{17}, 7, target_shared, &.{null}, &.{null}, &ref_draft);
+
+        try testing.expect(try df_sess.savePrefixCheckpointFromBatchSlot(1, 2));
+        try testing.expectEqual(@as(?usize, 12), df_sess.prefixCheckpointPosAt(2));
+        try df_sess.restorePrefixCheckpointToBatchSlot(2, 0);
+        var got_draft: [1]dflash2.DFlash2DraftResult = undefined;
+        try df_sess.draftBatchStep(&.{0}, &.{17}, 7, target_shared, &.{null}, &.{null}, &got_draft);
+        try testing.expectEqual(ref_draft[0].len, got_draft[0].len);
+        try testing.expectEqualSlices(u32, ref_draft[0].slice(), got_draft[0].slice());
+    }
+
+    try testing.expectEqual(base_live, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}
