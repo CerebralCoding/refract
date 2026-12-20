@@ -13,7 +13,7 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 - **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation (`refract-train`, `refract-convert`).
 
 > [!WARNING]
-> **Experimental / Pre-Release Software (`0.5.0-experimental`)**
+> **Experimental / Pre-Release Software (`0.5.1-experimental`)**
 >
 > Refract is an **experimental research inference engine** under active development and is **not production-ready**. CLI flags, HTTP/SSE serving endpoints, internal Zig/Metal APIs, and the `RFRT v1` binary checkpoint format may change without notice prior to `1.0`.
 >

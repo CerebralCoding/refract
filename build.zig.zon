@@ -1,6 +1,6 @@
 .{
     .name = .refract,
-    .version = "0.5.0-experimental",
+    .version = "0.5.1-experimental",
     .fingerprint = 0x394b4639886b9c41,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
