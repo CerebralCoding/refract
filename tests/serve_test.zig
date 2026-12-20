@@ -1021,7 +1021,7 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
             .num_hidden_layers = 4,
             .rms_norm_eps = 1e-6,
             .tie_word_embeddings = false,
-            .max_position_embeddings = 512,
+            .max_position_embeddings = 1024,
             .bos_token_id = 126,
             .eos_token_id = 126,
             .stop_token_ids = .{ 127, 126, 0, 0 },
@@ -1812,7 +1812,7 @@ test "SERVE-11: Qwen4 live loopback 4-way concurrent HTTP/1.1 SSE continuous bat
             .num_hidden_layers = 4,
             .rms_norm_eps = 1e-6,
             .tie_word_embeddings = false,
-            .max_position_embeddings = 512,
+            .max_position_embeddings = 1024,
             .bos_token_id = model.ByteTokenizer.BOS_ID,
             .eos_token_id = model.ByteTokenizer.EOS_ID,
             .stop_token_ids = .{ model.ByteTokenizer.EOS_ID, 0, 0, 0 },
@@ -2102,7 +2102,7 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
             .num_key_value_heads = 2,
             .head_dim = 64,
             .sliding_window = 16,
-            .max_position_embeddings = 512,
+            .max_position_embeddings = 1024,
             .bos_token_id = 120,
             .eos_token_id = 121,
             .pad_token_id = 122,
@@ -2123,7 +2123,7 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
         try muse.rfrt_io.writeHostWeightsToRfrt(allocator, tmp.dir, io, "tiny_muse_serve.rfrt", &host);
 
         var engine = try serve.MuseServeEngine.create(allocator, &device, tmp.dir, io, "tiny_muse_serve.rfrt", .{
-            .max_context_tokens = 512,
+            .max_context_tokens = 1024,
             .prefill_chunk = 64,
             .kv_precision = .i8,
             .draft_mode = .suffix,
@@ -2509,6 +2509,64 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
                 .io = io,
             }, &.{});
             try testing.expectEqual(@as(usize, 12), o_sp_stoch.tokens_emitted);
+
+            // Unseeded stochastic without penalties (exercises monotonic Top-K softcap skip fast path)
+            var sp_stoch_nopen = Sink{ .alloc = allocator };
+            defer sp_stoch_nopen.toks.deinit(allocator);
+            const o_sp_nopen = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = .{
+                    .mode = .stochastic,
+                    .temperature = 1.0,
+                    .top_p = 0.95,
+                    .top_k = 32,
+                },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_stoch_nopen), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 12), o_sp_nopen.tokens_emitted);
+
+            // Verify SWA rollback slack (> 0 past sliding_window=4) + GuestScope isolation (0 cache clobber)
+            engine.max_prefix_cache_gpu_bytes = 64 * 1024 * 1024;
+            var p_long: [544]u32 = undefined;
+            for (&p_long, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % 100);
+            var s_long = Sink{ .alloc = allocator };
+            defer s_long.toks.deinit(allocator);
+            const o_long = try engine.runRequest(.{
+                .prompt = &p_long,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_long), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 4), o_long.tokens_emitted);
+            try testing.expect(engine.hasExactPrefixCacheHit(&p_long));
+
+            // Disjoint short request must route to GuestScope without clobbering main `p_long` prefix!
+            var p_guest: [48]u32 = undefined;
+            for (&p_guest, 0..) |*t, i| t.* = @intCast(100 + (i % 15));
+            var s_guest = Sink{ .alloc = allocator };
+            defer s_guest.toks.deinit(allocator);
+            const o_guest = try engine.runRequest(.{
+                .prompt = &p_guest,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_guest), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 4), o_guest.tokens_emitted);
+            try testing.expectEqual(@as(u64, 1), engine.statsSnapshot().guest_requests_served);
+            try testing.expect(engine.hasExactPrefixCacheHit(&p_long));
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);

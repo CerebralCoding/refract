@@ -3666,6 +3666,7 @@ pub const RefractServer = struct {
             .total_requests_served = total_served,
             .spec_proposed = snap.total_spec_proposed,
             .spec_accepted = snap.total_spec_accepted,
+            .guest_requests = snap.guest_requests_served,
         };
     }
 

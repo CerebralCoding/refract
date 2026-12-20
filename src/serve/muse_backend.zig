@@ -69,6 +69,7 @@ pub const MuseServeConfig = struct {
     max_prefix_cache_gpu_bytes: ?u64 = null,
     draft_mode: DraftMode = .cascade,
     draft_k: usize = 15,
+    guest_max_seq: usize = 4096,
     dflash2_dir: ?[]const u8 = null,
     verify_checksum: bool = false,
 
@@ -144,7 +145,7 @@ pub const MuseDFlash2VerifyKController = struct {
 
     pub fn draftLimit(self: MuseDFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
-        if (self.ema_df_accepted >= 1.2 or self.consecutive_zeros < 2) {
+        if (self.ema_df_accepted >= 0.75 or self.consecutive_zeros < 3) {
             const floor: usize = @min(max_k, NORMAL_DRAFT_LIMIT_FLOOR);
             return @min(max_k, @max(floor, self.cur_k));
         }
@@ -746,6 +747,13 @@ pub const MuseServeEngine = struct {
     // Suffix drafter for cascade speculative decoding
     suffix_drafter: suffix_draft.AdaptiveSuffixDrafter,
 
+    // Lazy compact GuestScope session sharing `&self.weights` so short disjoint sidecar
+    // requests (e.g. background title/summary calls) never clobber live KV or main prefix slots.
+    guest_session: ?muse.MuseMetalSession = null,
+    guest_df_session: ?qwen38.dflash2.DFlash2MetalSession = null,
+    guest_suffix_drafter: ?suffix_draft.AdaptiveSuffixDrafter = null,
+    guest_requests_served: u64 = 0,
+
     // Live session token history for zero-blit multi-turn / exact-prefix / sibling rollback reuse
     committed_tokens: std.ArrayList(u32) = .empty,
     committed_valid: bool = false,
@@ -912,6 +920,9 @@ pub const MuseServeEngine = struct {
     pub fn destroy(self: *MuseServeEngine) void {
         for (&self.prefix_slots) |*sl| sl.deinit(self.allocator);
         self.committed_tokens.deinit(self.allocator);
+        if (self.guest_suffix_drafter) |*gs| gs.deinit();
+        if (self.guest_df_session) |*gdf| gdf.deinit();
+        if (self.guest_session) |*gsess| gsess.deinit();
         if (self.df_session) |*ds| ds.deinit();
         if (self.df_kernels) |*dk| dk.deinit();
         self.session.deinit();
@@ -993,6 +1004,7 @@ pub const MuseServeEngine = struct {
             .total_spec_proposed = self.spec_proposed,
             .total_spec_accepted = self.spec_accepted,
             .total_tokens_emitted = self.total_tokens_emitted,
+            .guest_requests_served = self.guest_requests_served,
         };
     }
 
@@ -1008,7 +1020,7 @@ pub const MuseServeEngine = struct {
         const n_full = mc.numFullAttnLayers();
         const n_swa = mc.numSlidingAttnLayers();
         const swa_len: u64 = if (comptime has_muse_snap_slack)
-            @min(@as(u64, @intCast(pos)), @as(u64, @intCast(mc.sliding_window)))
+            @min(@as(u64, @intCast(pos)), @as(u64, @intCast(mc.sliding_window + muse.session.SNAP_SWA_ROLLBACK_SLACK)))
         else
             @as(u64, @intCast(mc.sliding_window + self.session.max_batch));
         const global_len: u64 = @max(@as(u64, 1), @as(u64, @intCast(pos)));
@@ -1149,7 +1161,7 @@ pub const MuseServeEngine = struct {
             }
         }
 
-        const snap = self.session.savePrefixSnapshot(self.allocator) catch return null;
+        const snap = self.session.savePrefixSnapshotWithValidFrom(self.allocator, self.live_swa_valid_from) catch return null;
         const toks = self.allocator.dupe(u32, prompt_prefix) catch {
             var tmp = snap;
             tmp.deinit();
@@ -1285,6 +1297,315 @@ pub const MuseServeEngine = struct {
         return last_logits;
     }
 
+    fn longestValidMainPrefixLen(self: *const MuseServeEngine) usize {
+        var best: usize = if (self.committed_valid) self.committed_tokens.items.len else 0;
+        for (&self.prefix_slots) |*sl| {
+            if (sl.valid and sl.tokens.len > best) best = sl.tokens.len;
+        }
+        return best;
+    }
+
+    fn bestMainPrefixMatchLen(self: *const MuseServeEngine, prompt: []const u32) usize {
+        var best: usize = if (self.committed_valid and self.committed_tokens.items.len > 0)
+            commonPrefixLen(self.committed_tokens.items, prompt)
+        else
+            0;
+        for (&self.prefix_slots) |*sl| {
+            if (!sl.valid or sl.tokens.len == 0) continue;
+            const c = commonPrefixLen(sl.tokens, prompt);
+            if (c > best) best = c;
+        }
+        return best;
+    }
+
+    fn shouldUseGuestScope(self: *const MuseServeEngine, req: Q38pRunRequest, muse_images: []const muse.MusePreprocessedImage) bool {
+        if (muse_images.len > 0) return false;
+        const main_len = self.longestValidMainPrefixLen();
+        if (main_len < q38p_backend.GUEST_MIN_MAIN_PREFIX) return false;
+        const guest_cap: usize = @min(self.config.guest_max_seq, self.config.max_context_tokens);
+        if (req.prompt.len >= guest_cap) return false;
+        if (req.prompt.len > q38p_backend.GUEST_MAX_PROMPT_TOKENS) return false;
+        if (req.prompt.len * 2 > main_len) return false;
+        const match_len = self.bestMainPrefixMatchLen(req.prompt);
+        return match_len < q38p_backend.GUEST_MAX_SHARED_PREFIX and match_len * 4 < main_len;
+    }
+
+    fn ensureGuestSession(self: *MuseServeEngine) !*muse.MuseMetalSession {
+        const guest_max_seq: usize = @max(
+            @as(usize, 64),
+            @min(self.config.guest_max_seq, self.config.max_context_tokens),
+        );
+        if (self.guest_session == null) {
+            var sess_cfg = muse.MuseSessionConfig{
+                .max_seq = guest_max_seq,
+                .max_prefill_chunk = @min(self.config.prefill_chunk, @as(usize, 1024)),
+                .max_verify_tokens = self.session.session_cfg.max_verify_tokens,
+                .kv_precision = if (self.config.resolvedKvFormat() == .f32) .f32 else .i8,
+            };
+            if (comptime @hasField(muse.MuseSessionConfig, "kv_format")) {
+                sess_cfg.kv_format = self.config.resolvedKvFormat();
+            }
+            self.guest_session = try muse.MuseMetalSession.init(
+                self.allocator,
+                self.device,
+                &self.muse_k,
+                &self.int8_k,
+                &self.weights,
+                sess_cfg,
+            );
+            const live_df_ptr: ?*const qwen38.dflash2.DFlash2MetalWeights = if (self.external_df_weights) |*e|
+                e
+            else if (self.weights.dflash2) |*emb|
+                emb
+            else
+                null;
+            if (live_df_ptr) |dfw| {
+                try self.guest_session.?.setTapLayers(dfw.config.targetLayers());
+            }
+        }
+        if (self.df_session != null and self.guest_df_session == null) {
+            const dfw: *const qwen38.dflash2.DFlash2MetalWeights = if (self.external_df_weights) |*e|
+                e
+            else
+                &self.weights.dflash2.?;
+            self.guest_df_session = try qwen38.dflash2.DFlash2MetalSession.init(
+                self.allocator,
+                self.device,
+                &self.photon_k,
+                &self.q38_k,
+                &self.int8_k,
+                &self.df_kernels.?,
+                dfw,
+                .{
+                    .max_ctx_chunk = 256,
+                    .block_size_override = dflash2BlockSizeOverride(dfw.config),
+                    .allocate_logits_buffer = true,
+                },
+            );
+        }
+        if ((self.config.draft_mode == .suffix or self.config.draft_mode == .cascade) and self.guest_suffix_drafter == null) {
+            self.guest_suffix_drafter = try suffix_draft.AdaptiveSuffixDrafter.init(self.allocator, .{
+                .max_draft = MAX_SUFFIX_VERIFY_TOKENS - 1,
+                .enable_cross_turn = false,
+            });
+        }
+        return &self.guest_session.?;
+    }
+
+    fn runGuestRequest(self: *MuseServeEngine, req: Q38pRunRequest) !Q38pRunOutcome {
+        const gs = try self.ensureGuestSession();
+        gs.reset();
+        const mc = &self.weights.config;
+        const gdf_ptr: ?*qwen38.dflash2.DFlash2MetalSession = if (self.guest_df_session != null) &self.guest_df_session.? else null;
+        if (gdf_ptr) |gds| gds.resetLiveContext();
+
+        var sampler = try generation.Sampler.init(req.sampling);
+        var spec_rng = generation.SplitMix64.init(req.sampling.seed);
+        var pen_state = generation.TokenPenaltyState{};
+        defer pen_state.deinit(self.allocator);
+        if (req.sampling.hasPenalties()) {
+            try pen_state.recordPromptTokens(self.allocator, req.prompt);
+        }
+
+        const first_logits = try gs.prefillWithDFlash2(req.prompt, gdf_ptr);
+        if (req.max_new_tokens == 0) {
+            return .{ .tokens_emitted = 0, .cached_prompt_tokens = 0, .stop_reason = .max_tokens };
+        }
+        const first = try self.sampleFromLogits(first_logits, &sampler, &pen_state, req);
+        var cur_tok = first.tok;
+        if (self.isStop(req, cur_tok)) {
+            return .{ .tokens_emitted = 0, .cached_prompt_tokens = 0, .stop_reason = .eos };
+        }
+        try req.emitter.push(cur_tok, first.logprob);
+        if (req.mask) |m| m.advanceToken(cur_tok);
+        if (req.sampling.hasPenalties()) try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+        var emitted: usize = 1;
+        self.total_tokens_emitted += 1;
+
+        var stop_reason: generation.StopReason = .max_tokens;
+        const greedy = (req.sampling.mode == .greedy);
+        const has_penalties = req.sampling.hasPenalties();
+        const seeded_stochastic = (!greedy and req.sampling.seed != 0);
+        const can_spec = (req.mask == null and !req.return_logprobs and !seeded_stochastic and gdf_ptr != null);
+        const shared_ref = gs.sharedDFlash2Ref(&self.lm_head_view);
+        var pending_df_ingest_n: usize = 0;
+
+        var pen_cache = if (has_penalties and req.mask == null and !req.return_logprobs)
+            try IncrementalVerifyPenaltyCache.init(self.allocator, &pen_state, req.sampling)
+        else
+            IncrementalVerifyPenaltyCache{};
+        defer pen_cache.deinit(self.allocator);
+        const pen_row: []f32 = if (has_penalties and can_spec)
+            try self.allocator.alloc(f32, mc.vocab_size)
+        else
+            &.{};
+        defer if (pen_row.len > 0) self.allocator.free(pen_row);
+
+        while (emitted < req.max_new_tokens) {
+            if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
+                stop_reason = .cancelled;
+                break;
+            }
+            if (gs.pos + 1 >= gs.max_seq) {
+                stop_reason = .context_limit;
+                break;
+            }
+
+            const rem_ctx: usize = (gs.max_seq - 1) -| gs.pos -| 1;
+            if (can_spec and emitted + 2 <= req.max_new_tokens and rem_ctx >= 1) {
+                const gds = gdf_ptr.?;
+                const df_cap = @min(
+                    @min(self.config.draft_k, gs.session_cfg.max_verify_tokens - 1),
+                    @min(gds.draftLen(), @min(req.max_new_tokens - emitted - 1, rem_ctx)),
+                );
+                if (df_cap >= 1) {
+                    const samp_opt: ?generation.SamplingConfig = if (greedy) null else req.sampling;
+                    const rng_opt: ?*generation.SplitMix64 = if (greedy) null else &spec_rng;
+                    const df_res = if (pending_df_ingest_n > 0) blk: {
+                        const tr = gs.tappedHiddenRange(pending_df_ingest_n) orelse metal.BufferSlice.whole(&gds.ctx_taps_buf);
+                        const r = try gds.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, shared_ref, samp_opt, rng_opt, df_cap);
+                        pending_df_ingest_n = 0;
+                        break :blk r;
+                    } else try gds.draftStepWithLimit(cur_tok, shared_ref, samp_opt, rng_opt, df_cap);
+
+                    const dl = @min(df_res.len, df_cap);
+                    if (dl > 0) {
+                        var verify_buf: [MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
+                        verify_buf[0] = cur_tok;
+                        @memcpy(verify_buf[1 .. 1 + dl], df_res.slice()[0..dl]);
+                        const saved_pos = gs.pos;
+                        const verify_n = 1 + dl;
+                        self.spec_proposed += dl;
+
+                        var accepted: usize = 0;
+                        var bonus_tok: u32 = 0;
+                        var cpu_rec = false;
+                        if (greedy and !has_penalties) {
+                            const toks = try gs.verifyTokensGreedy(verify_buf[0..verify_n]);
+                            while (accepted < dl and toks[accepted] == verify_buf[1 + accepted]) : (accepted += 1) {}
+                            bonus_tok = toks[accepted];
+                        } else if (greedy) {
+                            const lg = try gs.verifyTokens(verify_buf[0..verify_n]);
+                            const vo = try verifyGreedyWithPenalties(self.allocator, verify_buf[1 .. 1 + dl], lg, mc.vocab_size, req.sampling, &pen_state, pen_row);
+                            accepted = vo.accepted_count;
+                            bonus_tok = vo.next_token;
+                            cpu_rec = true;
+                        } else {
+                            var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                            const sparse_opt: ?[]const speculative.SparseDraftDist = if (df_res.top_k > 0) sblk: {
+                                for (0..dl) |j| sparse_dists[j] = .{ .ids = df_res.topk_ids[j][0..df_res.top_k], .probs = df_res.topk_probs[j][0..df_res.top_k] };
+                                break :sblk sparse_dists[0..dl];
+                            } else null;
+                            const exp_k: usize = req.sampling.top_k orelse 0;
+                            const want_se = (req.sampling.top_k == null) and (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
+                            const gk: usize = if (exp_k >= 2 and exp_k <= muse.metal_kernels.TOPK_SPLITV_MAX_K) exp_k else if (want_se) muse.metal_kernels.TOPK_SPLITV_MAX_K else 0;
+                            if (gk >= 2 and !has_penalties) {
+                                const vo = if (want_se) blk: {
+                                    const r = try gs.verifyTokensTopKWithSumExp(verify_buf[0..verify_n], gk, req.sampling.temperature, null);
+                                    break :blk try speculative.verifySparseStochasticFromTopKWithSumExp(self.allocator, verify_buf[1 .. 1 + dl], sparse_opt, r.ids, r.vals, r.flags, r.sum_exp, r.top_k, r.logits, mc.vocab_size, req.sampling, &spec_rng);
+                                } else blk: {
+                                    const r = try gs.verifyTokensTopK(verify_buf[0..verify_n], gk, null);
+                                    break :blk try speculative.verifySparseStochasticFromTopK(self.allocator, verify_buf[1 .. 1 + dl], sparse_opt, r.ids, r.vals, r.flags, r.top_k, r.logits, mc.vocab_size, req.sampling, &spec_rng);
+                                };
+                                accepted = vo.accepted_count;
+                                bonus_tok = vo.next_token;
+                            } else {
+                                const lg = try gs.verifyTokens(verify_buf[0..verify_n]);
+                                const vo = if (has_penalties) pblk: {
+                                    cpu_rec = true;
+                                    break :pblk try verifySparseStochasticWithPenalties(self.allocator, verify_buf[1 .. 1 + dl], sparse_opt, lg, mc.vocab_size, req.sampling, &pen_state, pen_row, &spec_rng);
+                                } else try speculative.verifySparseStochastic(self.allocator, verify_buf[1 .. 1 + dl], sparse_opt, lg, mc.vocab_size, req.sampling, &spec_rng);
+                                accepted = vo.accepted_count;
+                                bonus_tok = vo.next_token;
+                            }
+                        }
+
+                        var burst: [MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
+                        var blen: usize = 0;
+                        var emitted_drafts: usize = 0;
+                        var hit_eos = false;
+                        var stop_in_drafts = false;
+                        for (0..accepted) |ai| {
+                            const tt = verify_buf[1 + ai];
+                            if (self.isStop(req, tt)) {
+                                hit_eos = true;
+                                stop_in_drafts = true;
+                                break;
+                            }
+                            burst[blen] = tt;
+                            blen += 1;
+                            emitted_drafts += 1;
+                            if (has_penalties) {
+                                if (!cpu_rec) try pen_state.recordGeneratedToken(self.allocator, tt);
+                                try pen_cache.recordGenerated(self.allocator, tt);
+                            }
+                            cur_tok = tt;
+                            if (emitted + blen >= req.max_new_tokens) {
+                                stop_in_drafts = true;
+                                break;
+                            }
+                        }
+                        if (!stop_in_drafts) {
+                            if (self.isStop(req, bonus_tok)) {
+                                hit_eos = true;
+                            } else if (emitted + blen < req.max_new_tokens) {
+                                burst[blen] = bonus_tok;
+                                blen += 1;
+                                if (has_penalties) {
+                                    try pen_state.recordGeneratedToken(self.allocator, bonus_tok);
+                                    try pen_cache.recordGenerated(self.allocator, bonus_tok);
+                                }
+                                cur_tok = bonus_tok;
+                            }
+                        }
+                        if (blen > 0) {
+                            try req.emitter.pushBatch(burst[0..blen], null);
+                            emitted += blen;
+                            self.total_tokens_emitted += blen;
+                        }
+                        self.spec_accepted += emitted_drafts;
+                        const kept = 1 + emitted_drafts;
+                        gs.rollbackTo(saved_pos + kept);
+                        if (hit_eos) {
+                            stop_reason = .eos;
+                            break;
+                        }
+                        pending_df_ingest_n = kept;
+                        continue;
+                    }
+                }
+            }
+
+            if (pending_df_ingest_n > 0) {
+                if (gdf_ptr) |gds| {
+                    if (gs.tappedHiddenRange(pending_df_ingest_n)) |tr| try gds.stashTargetContextGpu(tr, pending_df_ingest_n);
+                }
+                pending_df_ingest_n = 0;
+            }
+            const next_logits = try gs.step(cur_tok);
+            const next = try self.sampleFromLogits(next_logits, &sampler, &pen_state, req);
+            cur_tok = next.tok;
+            if (self.isStop(req, cur_tok)) {
+                stop_reason = .eos;
+                break;
+            }
+            try req.emitter.push(cur_tok, next.logprob);
+            if (req.mask) |m| m.advanceToken(cur_tok);
+            if (has_penalties) {
+                try pen_state.recordGeneratedToken(self.allocator, cur_tok);
+                try pen_cache.recordGenerated(self.allocator, cur_tok);
+            }
+            emitted += 1;
+            self.total_tokens_emitted += 1;
+            if (gdf_ptr != null) pending_df_ingest_n = 1;
+        }
+        return .{
+            .tokens_emitted = emitted,
+            .cached_prompt_tokens = 0,
+            .stop_reason = stop_reason,
+        };
+    }
+
     pub fn runRequest(
         self: *MuseServeEngine,
         req: Q38pRunRequest,
@@ -1313,6 +1634,14 @@ pub const MuseServeEngine = struct {
         if (req.prompt.len >= self.config.max_context_tokens) return error.ContextLengthExceeded;
 
         self.total_requests += 1;
+
+        // Isolate short disjoint background requests (e.g. sidecar summaries/probes) in GuestScope
+        // so they never clobber live KV or evict the main long-context conversation's prefix slots.
+        if (self.shouldUseGuestScope(req, muse_images)) {
+            self.prefix_misses += 1;
+            self.guest_requests_served += 1;
+            return .{ .completed = try self.runGuestRequest(req) };
+        }
 
         var sampler = try generation.Sampler.init(req.sampling);
         var spec_rng = generation.SplitMix64.init(req.sampling.seed);
@@ -1464,7 +1793,7 @@ pub const MuseServeEngine = struct {
                 } else {
                     self.session.reset();
                     try self.session.restorePrefixSnapshot(&slot.snap.?);
-                    self.live_swa_valid_from = slot.snap.?.pos -| mc.sliding_window;
+                    self.live_swa_valid_from = slot.snap.?.pos -| slot.snap.?.swa_saved_len;
                     const full_snap_match = (hit.matched == slot.tokens.len);
                     if (!full_snap_match) {
                         self.session.rollbackTo(hit.matched);
@@ -1625,7 +1954,7 @@ pub const MuseServeEngine = struct {
                 const slot = &self.prefix_slots[si];
                 self.session.reset();
                 try self.session.restorePrefixSnapshot(&slot.snap.?);
-                self.live_swa_valid_from = slot.snap.?.pos -| mc.sliding_window;
+                self.live_swa_valid_from = slot.snap.?.pos -| slot.snap.?.swa_saved_len;
                 self.committed_tokens.clearRetainingCapacity();
                 try self.committed_tokens.appendSlice(self.allocator, req.prompt);
                 self.committed_valid = true;

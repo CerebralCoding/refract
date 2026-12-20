@@ -279,11 +279,12 @@ test "muse: Metal 4 GPU vs FP64 CPU Oracle text parity (SWA wrap, NoPE, NAX pref
         const pre_cos = cosineSimilarity(cpu_pre_lg, gpu_pre_lg);
         try testing.expect(pre_cos > min_cos);
 
-        // Save prefix snapshot at pos=10 before decode steps (verify zero-waste SWA snapshot length == sliding_window)
+        // Save prefix snapshot at pos=10 before decode steps (includes SWA rollback slack up to SNAP_SWA_ROLLBACK_SLACK)
         var snap = try gpu_sess.savePrefixSnapshot(alloc);
         defer snap.deinit();
-        try testing.expectEqual(cfg.sliding_window, snap.saved_lens[0]);
-        try testing.expectEqual(@as(usize, 0), snap.maxRollbackSlack(cfg.sliding_window));
+        const expected_swa_saved = @min(prompt.len, @min(gpu_sess.swa_cap, cfg.sliding_window + muse.session.SNAP_SWA_ROLLBACK_SLACK));
+        try testing.expectEqual(expected_swa_saved, snap.saved_lens[0]);
+        try testing.expectEqual(prompt.len, snap.maxRollbackSlack(cfg.sliding_window));
 
         // Check decode steps against CPU oracle (exercises circular SWA wrap & global NoPE KV)
         var cpu_step_sess = try muse.MuseCpuSession.init(alloc, &host, 64);
@@ -440,7 +441,9 @@ test "muse: Metal 4 NAX GQA-16 hd=128 FlashAttention SDPA (direct + Split-K), fu
 
         var snap = try gpu_sess.savePrefixSnapshot(alloc);
         defer snap.deinit();
-        try testing.expectEqual(cfg.sliding_window, snap.saved_lens[0]);
+        const expected_swa_saved = @min(prompt.len, @min(gpu_sess.swa_cap, cfg.sliding_window + muse.session.SNAP_SWA_ROLLBACK_SLACK));
+        try testing.expectEqual(expected_swa_saved, snap.saved_lens[0]);
+        try testing.expectEqual(expected_swa_saved -| cfg.sliding_window, snap.maxRollbackSlack(cfg.sliding_window));
         try testing.expectEqual(prompt.len, snap.saved_lens[n_layers - 1]);
 
         // 2. Single-token decode M=1 (dedicated 16x32 M=1 Split-K NAX SDPA + multi-TG reduce+gate+FWHT F32)

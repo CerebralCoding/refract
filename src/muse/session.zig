@@ -30,6 +30,16 @@ pub const MAX_BATCH_VERIFY_ROWS: usize = MuseMetalSession.MAX_BATCH_VERIFY_ROWS;
 pub const MAX_TAP_LAYERS: usize = qwen38.dflash2.MAX_DFLASH2_TAPS;
 pub const MAX_GPU_PENALTY_BASE: usize = 32_768;
 pub const MAX_GPU_PENALTY_DRAFT: usize = 512;
+pub const SNAP_SWA_ROLLBACK_SLACK: usize = 256;
+
+inline fn applyMuseLogitPostF32(raw: f32, output_multiplier: f32, softcap: f32) f32 {
+    var v: f64 = @as(f64, raw) * @as(f64, output_multiplier);
+    if (softcap > 0.0) {
+        const sc: f64 = @floatCast(softcap);
+        v = sc * std.math.tanh(v / sc);
+    }
+    return @floatCast(v);
+}
 const SDPA_MAX_SPLITS: usize = 64;
 const SDPA_SPLITK_MAX_M: usize = 64;
 const SDPA_SPLITK_BUDGET: usize = 512; // total (M * num_splits) rows in partial buffers (~8 MiB @ hd=128, H=32)
@@ -326,6 +336,7 @@ fn ensureKvSliceGlobalCapacity(
 pub const MusePrefixSnapshot = struct {
     allocator: std.mem.Allocator,
     pos: usize,
+    swa_saved_len: usize,
     kv_precision: KvPrecision,
     kv_format: MuseKvPrecision,
     k_bufs: []Buffer,
@@ -347,9 +358,11 @@ pub const MusePrefixSnapshot = struct {
     }
 
     /// Maximum lossless rollback distance behind `self.pos`:
-    /// `self.pos` when `self.pos <= sliding_window` (all entries present), else `0`.
+    /// `self.pos` when `self.pos <= self.swa_saved_len` (all entries present),
+    /// otherwise `self.swa_saved_len -| sliding_window` (up to `SNAP_SWA_ROLLBACK_SLACK`).
     pub fn maxRollbackSlack(self: *const MusePrefixSnapshot, sliding_window: usize) usize {
-        return if (self.pos <= sliding_window) self.pos else 0;
+        if (self.pos <= self.swa_saved_len) return self.pos;
+        return self.swa_saved_len -| sliding_window;
     }
 
     pub fn gpuBytes(self: *const MusePrefixSnapshot) u64 {
@@ -870,8 +883,18 @@ pub const MuseMetalSession = struct {
     // ------------------------------------------------------------------------
 
     /// Saves a GPU prefix snapshot at the current `self.pos`.
-    /// For SWA layers, saves ONLY the active `min(pos, sliding_window)` entries (<= 2048 vs 4096/8192 ring cap!).
+    /// For SWA layers, saves `min(pos, sliding_window + SNAP_SWA_ROLLBACK_SLACK)` valid entries
+    /// (bounded by `min_swa_valid_from` and ring capacity) so cached snapshots support lossless
+    /// partial rollback across multi-turn tool-call and sibling-branch boundaries.
     pub fn savePrefixSnapshot(self: *const MuseMetalSession, allocator: std.mem.Allocator) !MusePrefixSnapshot {
+        return self.savePrefixSnapshotWithValidFrom(allocator, 0);
+    }
+
+    pub fn savePrefixSnapshotWithValidFrom(
+        self: *const MuseMetalSession,
+        allocator: std.mem.Allocator,
+        min_swa_valid_from: usize,
+    ) !MusePrefixSnapshot {
         const mc = &self.weights.config;
         const n_layers = mc.num_hidden_layers;
         const k_bufs = try allocator.alloc(Buffer, n_layers);
@@ -887,6 +910,12 @@ pub const MuseMetalSession = struct {
 
         const row_bytes = kvRowBytes(mc.head_dim, self.kv_format);
         const sc_row_bytes = kvScaleRowBytes(mc.head_dim, self.kv_format);
+        const valid_swa_avail = self.pos -| min_swa_valid_from;
+        const swa_target_len = @min(
+            self.pos,
+            @min(self.swa_cap, @min(valid_swa_avail, mc.sliding_window + SNAP_SWA_ROLLBACK_SLACK)),
+        );
+        const swa_saved_len = @max(@min(self.pos, mc.sliding_window), swa_target_len);
 
         var built: usize = 0;
         errdefer {
@@ -904,7 +933,7 @@ pub const MuseMetalSession = struct {
 
         for (0..n_layers) |li| {
             const lk = &self.kv[li];
-            const active_len = if (lk.is_sliding) @min(self.pos, mc.sliding_window) else self.pos;
+            const active_len = if (lk.is_sliding) swa_saved_len else self.pos;
             const alloc_len = @max(@as(usize, 1), active_len);
             saved_lens[li] = active_len;
 
@@ -964,6 +993,7 @@ pub const MuseMetalSession = struct {
         return .{
             .allocator = allocator,
             .pos = self.pos,
+            .swa_saved_len = swa_saved_len,
             .kv_precision = self.kv_format.toMetalKvPrecision(),
             .kv_format = self.kv_format,
             .k_bufs = k_bufs,
@@ -1707,31 +1737,36 @@ pub const MuseMetalSession = struct {
                     );
                 },
                 .topk => |tk| {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
                     const tb = &self.verify_topk_bufs.?;
-                    if (tk.apply_penalties) {
-                        enc.memoryBarrier();
-                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                    // When no penalties are applied and `output_multiplier > 0`, `softcap * tanh(scale * z / softcap)`
+                    // is strictly monotonic, so Top-K indices are identical on raw logits; skip the full-vocab
+                    // GPU scale+softcap pass (`M * 202K` floats) and post-process only the `M * K` Top-K values on CPU!
+                    if (tk.apply_penalties or mc.output_multiplier <= 0.0) {
+                        try self.muse_k.encodeLogitScaleSoftcap(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
-                            BufferSlice.whole(&tb.pen_base),
-                            BufferSlice.whole(&tb.pen_draft),
-                            compute_logits_rows,
-                            mc.vocab_size,
-                            tk.num_base_pen,
-                            tk.num_draft_pen,
-                            tk.rep_penalty,
-                            tk.pres_penalty,
-                            tk.freq_penalty,
+                            compute_logits_rows * mc.vocab_size,
+                            mc.output_multiplier,
+                            mc.final_logit_softcapping,
                         );
+                        if (tk.apply_penalties) {
+                            enc.memoryBarrier();
+                            try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                BufferSlice.whole(&tb.pen_base),
+                                BufferSlice.whole(&tb.pen_draft),
+                                compute_logits_rows,
+                                mc.vocab_size,
+                                tk.num_base_pen,
+                                tk.num_draft_pen,
+                                tk.rep_penalty,
+                                tk.pres_penalty,
+                                tk.freq_penalty,
+                            );
+                        }
+                        enc.memoryBarrier();
                     }
-                    enc.memoryBarrier();
                     try self.muse_k.encodeTopkSplitVF32(
                         &enc,
                         BufferSlice.whole(&self.logits_buf),
@@ -2373,31 +2408,36 @@ pub const MuseMetalSession = struct {
                     );
                 },
                 .topk => |tk| {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
                     const tb = &self.verify_topk_bufs.?;
-                    if (tk.apply_penalties) {
-                        enc.memoryBarrier();
-                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                    // When no penalties are applied and `output_multiplier > 0`, `softcap * tanh(scale * z / softcap)`
+                    // is strictly monotonic, so Top-K indices are identical on raw logits; skip the full-vocab
+                    // GPU scale+softcap pass (`M * 202K` floats) and post-process only the `M * K` Top-K values on CPU!
+                    if (tk.apply_penalties or mc.output_multiplier <= 0.0) {
+                        try self.muse_k.encodeLogitScaleSoftcap(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
-                            BufferSlice.whole(&tb.pen_base),
-                            BufferSlice.whole(&tb.pen_draft),
-                            compute_logits_rows,
-                            mc.vocab_size,
-                            tk.num_base_pen,
-                            tk.num_draft_pen,
-                            tk.rep_penalty,
-                            tk.pres_penalty,
-                            tk.freq_penalty,
+                            compute_logits_rows * mc.vocab_size,
+                            mc.output_multiplier,
+                            mc.final_logit_softcapping,
                         );
+                        if (tk.apply_penalties) {
+                            enc.memoryBarrier();
+                            try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                BufferSlice.whole(&tb.pen_base),
+                                BufferSlice.whole(&tb.pen_draft),
+                                compute_logits_rows,
+                                mc.vocab_size,
+                                tk.num_base_pen,
+                                tk.num_draft_pen,
+                                tk.rep_penalty,
+                                tk.pres_penalty,
+                                tk.freq_penalty,
+                            );
+                        }
+                        enc.memoryBarrier();
                     }
-                    enc.memoryBarrier();
                     try self.muse_k.encodeTopkSplitVF32(
                         &enc,
                         BufferSlice.whole(&self.logits_buf),
@@ -2864,11 +2904,28 @@ pub const MuseMetalSession = struct {
             .freq_penalty = ps.freq_penalty,
         } }, self.num_tap_layers > 0, null, null, 0);
         const m = tokens.len;
+        const mc = &self.weights.config;
+        const out_vals_mut = (try tb.out_vals.asSliceMut(f32))[0 .. m * top_k];
+        const out_flags = (try tb.out_flags.asSliceConst(u32))[0..m];
+        const logits_mut = (try self.logits_buf.asSliceMut(f32))[0 .. m * mc.vocab_size];
+        if (!ps.apply_penalties and mc.output_multiplier > 0.0) {
+            for (0..m) |r| {
+                const fl = out_flags[r];
+                if ((fl & 1) != 0) continue;
+                if ((fl & 2) != 0) {
+                    const row = logits_mut[r * mc.vocab_size .. (r + 1) * mc.vocab_size];
+                    for (row) |*lv| lv.* = applyMuseLogitPostF32(lv.*, mc.output_multiplier, mc.final_logit_softcapping);
+                } else {
+                    const vrow = out_vals_mut[r * top_k .. (r + 1) * top_k];
+                    for (vrow) |*lv| lv.* = applyMuseLogitPostF32(lv.*, mc.output_multiplier, mc.final_logit_softcapping);
+                }
+            }
+        }
         return .{
             .ids = (try tb.out_ids.asSliceConst(u32))[0 .. m * top_k],
-            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. m * top_k],
-            .flags = (try tb.out_flags.asSliceConst(u32))[0..m],
-            .logits = (try self.logits_buf.asSliceConst(f32))[0 .. m * self.weights.config.vocab_size],
+            .vals = out_vals_mut,
+            .flags = out_flags,
+            .logits = logits_mut,
             .top_k = top_k,
         };
     }
