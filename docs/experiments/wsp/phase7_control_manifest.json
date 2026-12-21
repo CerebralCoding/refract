@@ -35,6 +35,9 @@
     "g0_merge_commit_sha": "c962a68b3929dccee956aa1ead952cfc215f9310",
     "g0_docs_commit_sha": "34942e0884bd0876bc570017788d33c7243e37f1",
     "g1_commit_sha": "698d83b14a5271c7be70b8775ab3fcf7580cc2fe",
+    "g1_docs_commit_sha": "e7c241040ee05b8779e79b32ec2a7fe139d668f7",
+    "g3_commit_sha": "4a46a830bf1d6910e5e01cb5f1cc0ba04c13d305",
+    "g2_docs_commit_sha": "afaedfae8a21b58f51739a25b4e6e67773c60d95",
     "parent_1_exp_wsp_sha": "4121cc217ae6dc255d86a60b6c280e3888d6585c",
     "parent_2_main_sha": "b0c35c74cd80407a67392012586a0327f12ceb82",
     "merge_base_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
@@ -49,6 +52,28 @@
       "commit-msg": "no-claude-attribution-message",
       "reference-transaction": "no-claude-attribution-transaction"
     }
+  },
+  "g3_binaries": {
+    "refract_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract",
+      "git_sha": "4a46a830bf1d6910e5e01cb5f1cc0ba04c13d305",
+      "build_flags": "zig build -Doptimize=ReleaseFast",
+      "file_sha256": "4d830b31f7383a079cd9a2584aec3d7ba42e305ff5bde91099cf8a9d5302ffa1"
+    },
+    "refract_convert_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract-convert-p7-g3",
+      "cache_build_path": "/Users/sebastian/Developer/refract-wsp-phase7/.zig-cache/o/da68a5390b8ac6482d3380bb7eacd0b5/refract-convert",
+      "git_sha": "4a46a830bf1d6910e5e01cb5f1cc0ba04c13d305",
+      "build_flags": "zig build convert -Doptimize=ReleaseFast",
+      "file_sha256": "79d0b9a7bf8467084ff20d960cc06b397db8db6a2626302d06aade7aa32c9804"
+    }
+  },
+  "g3_test_receipts": {
+    "git_sha": "4a46a830bf1d6910e5e01cb5f1cc0ba04c13d305",
+    "P7_filter": { "passed": 14, "total": 14, "root_1": 13, "root_2": 1, "gpu_leaks": 0 },
+    "P6_filter": { "passed": 59, "total": 59, "root_1": 58, "root_2": 1 },
+    "AWSP_P5_filter": { "passed": 77, "total": 77, "root_1": 76, "root_2": 1 },
+    "diff_check_clean": true
   },
   "g1_binaries": {
     "refract_releasefast": {

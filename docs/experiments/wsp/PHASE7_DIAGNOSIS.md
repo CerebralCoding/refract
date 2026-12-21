@@ -2,7 +2,7 @@
 
 - **Branch / Binary:** `exp/wsp-phase7` commit `698d83b14a5271c7be70b8775ab3fcf7580cc2fe`, pinned ReleaseFast binary `refract-convert-p7-g1` (SHA-256 `66f0cdb3f74197ec151372036114d962ed98e8b7351439c5bd04bc8b1672356e`)
 - **Data Scope:** Strictly **DEV partition only** (`phase6_dev_manifest.json`, SHA-256 `a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312`); zero holdout access.
-- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`25` records: `6` G1.1 + `19` G2-A).
+- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`37` records: `6` G1.1 + `19` G2-A + `12` G3).
 - **Executive Verdict:** The `32K`–`128K` Phase VI perplexity cliff is **causally proven to be driven by Stage-1 shortlist eviction saturation starving Stage-2 exact-block delivery**—previously invisible because `ckv_misses = 0`, `sel_ev = 0`, and `bg_ovf = 0` masked eviction drops. Under 50% cache capacity (`32K @ 512 MiB`), **91.02% of decode Stage-1 shortlist entries are evicted**, exhausting 100% of remaining resident slots and collapsing exact delivery to **`11.47 / 32` blocks/step**. At `64K`, expanding `cap` from `1024 MiB` to `2048 MiB` recovers **`-0.0331 nats` (`47.6%` of the entire 64K gap)**, leaving a **`+0.0365`–`+0.0377 nats` (`+3.7%`–`+3.8%` PPL)** all-resident residual attributable to `K=32` + single-mean `hier_adaptive` background approximation.
 
 ---
@@ -74,3 +74,46 @@ The G2-A evidence cleanly separates the `32K`–`128K` failure into three ordere
 3. **Throughput Gap (Gate G5 — SDPA Kernel & Prefill Speedup):**
    - **Evidence:** G1.1 established that `main`'s specialized `Qwen38HybridPhotonSession` exact dense reaches `1593.2 tok/s` prefill (`8.03×` vs `OP-P6-Bal`) and `19.73 tok/s` decode (`+19.6%` vs `OP-P6-Bal`) with `128/128` greedy parity.
    - **Action:** Port single-`exp2`, K/V load overlap, and GQA-6 KV reuse into WSP decode/prefill SDPA kernels (G5.1) alongside per-stage prefill profiling.
+
+---
+
+## 5. Gate G3: 2×2 Eviction-Routing Ablation, Equal-Byte Retention & Fast-Native Comparator
+
+Executed strictly on **DEV** (`refract-convert-p7-g3`, SHA-256 `79d0b9a7bf8467084ff20d960cc06b397db8db6a2626302d06aade7aa32c9804`, commit `4a46a830bf1d6910e5e01cb5f1cc0ba04c13d305`; `12` records appended to [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl)).
+
+### 5.1 Step 1 — 2×2 Super-Additive Routing Ablation (`32K @ 512 MiB`, `p6_dev_32k_fineweb_edu_000`)
+
+All 5 arms ran at bit-identical GPU driver allocation (`driver_bytes = 31,069,323,264 B` = `28.94 GiB`; `m_peak ≈ 32.31 GiB`). Reference baselines on the exact same window: Vanilla Native `i8` = `2.319701` (`10.1726` PPL), all-resident `2048 MiB R00` = `2.346454` (`10.4485` PPL):
+
+| Arm (`32K @ 512 MiB`) | Axis A (Backfill) | Axis B (Res-Norm) | Sticky Res-Only | Pooled NLL | PPL | Δ vs `R00` (nats / %) | `sl_res / sl_tot` | Exact Delivered / Budget | Prefill / Decode / Wall |
+|---|---|---|---|---:|---:|---:|---:|---:|---|
+| **`R00`** (control) | `false` | `false` | `false` | `2.365648` | `10.6509` | `0.000000` (bit-exact G2-A) | `2,287,952 / 5,043,200` | `815,795` (`63.5%`) | `171.8s` / `16.22 tok/s` / `203.8s` |
+| **`R01`** | `false` | `true` | `false` | `2.367486` | `10.6705` | `+0.001838` (`+0.18%`) | `2,283,662 / 5,043,200` | `810,977` (`63.1%`) | `172.0s` / `16.42 tok/s` / `203.8s` |
+| **`R10`** | `true` | `false` | `false` | `2.356431` | `10.5532` | `-0.009217` (`-0.92%`) | `5,043,200 / 7,787,206` | `1,285,376` (**`100%`**) | `177.9s` / `15.29 tok/s` / `212.4s` |
+| **`R11` (WINNER)** | **`true`** | **`true`** | **`false`** | **`2.338852`** | **`10.3693`** | **`-0.026796` (`-2.64%`)** | `5,043,200 / 7,792,969` | `1,285,376` (**`100%`**) | `178.6s` / `15.14 tok/s` / `213.2s` |
+| `R11 + sticky_res` | `true` | `true` | `true` | `2.342989` | `10.4123` | `-0.022659` (`-2.24%`) | `5,043,200 / 5,116,838` | `1,285,376` (`100%`) | `177.5s` / `15.33 tok/s` / `211.3s` |
+
+- **Super-Additive Interaction:** Axis B alone (`R01`) degrades slightly (`+0.0018` nats) because Stage-1 shortlist remains starved (`63.1%` K=32); Axis A alone (`R10`) restores `100%` K=32 (`-0.0092` nats), but evicted blocks still steal Stage-2 softmax mass. Combining both (**`R11`**) yields **`-0.0268 nats` (`-2.64%` PPL)** — a **`-0.0194 nats` super-additive interaction** that **beats even all-resident `2048 MiB R00` (`2.346454`) by `-0.0076 nats` at zero extra memory!** Restricting sticky updates (`sticky_resident_only`) regressed by `+0.0041` nats vs `R11`.
+
+### 5.2 Step 2 — Equal-Byte Retention Policies (`32K @ 512 MiB`, `R11`, `driver = 31,069,323,264 B`)
+
+| Retention Policy | Pooled NLL | PPL | Δ vs `hybrid` (nats) | Prefill / Decode / Wall | Notes |
+|---|---:|---:|---:|---|---|
+| **`causal_salience_hybrid`** | **`2.338852`** | **`10.3693`** | `0.000000` | `178.6s` / `15.14 tok/s` / `213.2s` | Best among working G3-binary policies |
+| `age_stratified` | `2.340821` | `10.3898` | `+0.001969` | `178.0s` / `15.22 tok/s` / `212.1s` | Slight loss vs salience-guided retention |
+| `recency_only` | `2.342128` | `10.4034` | `+0.003276` | `178.0s` / `15.17 tok/s` / `212.6s` | Worst among working policies |
+| `normalized_all_layer` | *(error)* | — | — | failed at `43s` | Hit `error.NonCausalStep` at `photon_runtime.zig:14735` (`sal_step` set to `span_end - 1` before `ingestBlock`); fixed (`sal_step = max(current_step, span_start)`) and verified statically with `Q_tile=64` regression test for the next build. |
+
+### 5.3 Step 3 — All-Resident Coincidence, Fast-Native Comparator & `32K`/`64K @ 1024 MiB` Scaling
+
+| Suite (`win0`) | Arm / Comparator | Pooled NLL | PPL | Δ vs Fast-Native (nats / %) | Prefill (`ms`) | Decode (`tok/s`) | Wall (`s`) | `m_peak` / `phys` (`GiB`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`16K`** | `R11 @ 1024 MiB` | **`2.165955`** | **`8.7229`** | `0.000000` vs `R00` (**bit-exact**) | `86,940.5` | `15.836` | `119.7` | `31.71` / `29.06` |
+| **`32K`** | `native_hybrid_exact` (`i8`, `k=64`, `v=1`) | `2.320247` | `10.1782` | `0.000000` (`+0.0005` vs Vanilla `i8`) | **`33,041.2`** | **`18.438`** | **`62.8`** | `29.44` / `28.37` |
+| **`32K`** | **`R11 @ 1024 MiB`** (`hybrid`) | **`2.343450`** | **`10.4171`** | `+0.023203` (**`+2.35%`**; beats `R00@2048`!) | `176,578.5` (`0.19×`) | `15.069` (`0.82×`) | `211.4` | `32.81` / `29.76` |
+| **`64K`** | `native_hybrid_exact` (`i8`, `k=64`, `v=1`) | `1.620978` | `5.0580` | `0.000000` (`-0.0021` vs Vanilla `i8`) | **`101,021.6`** | **`17.418`** | **`131.9`** | `31.59` / `29.45` |
+| **`64K`** | **`R11 @ 1024 MiB`** (`hybrid`) | **`1.687556`** | **`5.4062`** | `+0.066578` (`+6.88%`; `-0.0050` vs `R00@1024`) | `368,095.9` (`0.27×`) | `13.828` (`0.79×`) | `405.9` | `33.91` / `30.21` |
+
+- **All-Resident Coincidence Verified:** At `16K @ 1024 MiB`, `R11` matches `R00` bit-for-bit (`2.165955`, `sl=2,946,048/2,946,048`, `sel=761,088/761,088`).
+- **Fast-Native Reality Check:** `main`'s `native_hybrid_exact` (`Qwen38HybridPhotonSession` GQA-6/NAX, batch-1, `max_verify=1`) matches Vanilla `i8` PPL (`+0.0005` / `-0.0021` nats) while running **4.72×–5.91× faster on prefill** (`33.04s` at `32K`, `101.02s` at `64K`) and **+47.5%–+88.9% faster on decode** (`18.44` / `17.42 tok/s`), overtaking WSP on both prefill (`3.64×`–`5.34×`) and decode (`+22.4%`–`+26.0%`) at `32K`–`64K`!
+- **Next-Gate Implications (G3b → G4.1 → G5.1):** At `64K @ 1024 MiB`, `R11` restored `100%` K=32 delivery (`2,333,952`) and improved NLL by `-0.0050` nats (`5.4062` vs `5.4334`), leaving `-0.0281` nats vs `2048 MiB` (`1.659502`) because layer-63-only `causal_salience_hybrid` evicted blocks critical to layers `0..59`. Testing fixed `normalized_all_layer` retention alongside **G4.1** selective BG child expansion and **G5.1** GQA-6 single-`exp2` SDPA kernels directly targets both the remaining quality gap and the throughput gap vs `native_hybrid_exact`.
