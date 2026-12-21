@@ -32,6 +32,7 @@ pub const phase6_corpus = @import("phase6_corpus.zig");
 pub const phase6_needles = @import("phase6_needles.zig");
 pub const phase6_capability = @import("phase6_capability.zig");
 pub const phase6_lock = @import("phase6_lock.zig");
+pub const phase7_lock = @import("phase7_lock.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;

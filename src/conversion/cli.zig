@@ -330,6 +330,7 @@ const CliPhase6Mode = enum {
     g5_capability,
     lock_v3_verify,
     lock_v3_generate,
+    phase7_lock_verify,
 
     fn parse(s: []const u8) ?CliPhase6Mode {
         if (std.mem.eql(u8, s, "g1_oracle")) return .g1_oracle;
@@ -339,6 +340,7 @@ const CliPhase6Mode = enum {
         if (std.mem.eql(u8, s, "g5_capability")) return .g5_capability;
         if (std.mem.eql(u8, s, "lock_v3_verify")) return .lock_v3_verify;
         if (std.mem.eql(u8, s, "lock_v3_generate") or std.mem.eql(u8, s, "lock_v3_write")) return .lock_v3_generate;
+        if (std.mem.eql(u8, s, "phase7_lock_verify") or std.mem.eql(u8, s, "phase7-lock-verify")) return .phase7_lock_verify;
         return null;
     }
 };
@@ -1383,6 +1385,8 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p7_needle_seed = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "phase7-lock-verify") or std.mem.eql(u8, arg, "--phase7-lock-verify")) {
+            opts.phase6_mode = .phase7_lock_verify;
         } else if (std.mem.eql(u8, arg, "--min-free-disk-gib")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -5364,6 +5368,7 @@ fn runPhase6Cli(
         .g5_capability => try runPhase6CapabilityCli(allocator, io, opts, out),
         .lock_v3_verify => try runPhase6LockVerifyCli(allocator, io, opts, out),
         .lock_v3_generate => try runPhase6LockGenerateCli(allocator, io, opts, out),
+        .phase7_lock_verify => try runPhase7LockVerifyCli(allocator, io, opts, out),
     }
     try out.flush();
 }
@@ -7009,6 +7014,40 @@ fn runPhase6LockVerifyCli(
                 );
             },
         }
+    }
+}
+
+/// Phase VII G6 fail-closed lock & ledger verifier (`phase7-lock-verify` / `--phase6-mode phase7_lock_verify`).
+fn runPhase7LockVerifyCli(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const p7l = conversion.phase7_lock;
+    const lpath = opts.p6_lock_path orelse opts.phase5_promotion_lock_path orelse return error.InvalidArguments;
+    var loaded = try p7l.loadAndVerifyPhase7LockFile(allocator, io, lpath);
+    defer loaded.deinit();
+    try out.print(
+        "[P7-LOCK-VERIFY] VERIFIED {s} (v{d}): path={s} op={s} canonical_sha256={s} suites={d} run_id={s}\n",
+        .{
+            p7l.PHASE7_LOCK_SCHEMA,
+            loaded.schema_version,
+            lpath,
+            loaded.spec.operating_point_name,
+            loaded.canonical_sha256[0..64],
+            loaded.spec.required_suites.len,
+            loaded.spec.stopping_rules.expected_run_id,
+        },
+    );
+    if (opts.ledger_out_path) |ledger_path| {
+        const ledger_bytes = try Io.Dir.cwd().readFileAlloc(io, ledger_path, allocator, .unlimited);
+        defer allocator.free(ledger_bytes);
+        const sum = try p7l.verifyPhase7LedgerAgainstLock(allocator, &loaded, ledger_bytes);
+        try out.print(
+            "[P7-LEDGER-VERIFY] VERIFIED append-only chain: path={s} rows={d} chain_sha256={s}\n",
+            .{ ledger_path, sum.row_count, sum.final_chain_sha256[0..64] },
+        );
     }
 }
 

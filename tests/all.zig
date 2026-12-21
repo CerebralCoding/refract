@@ -80,4 +80,5 @@ comptime {
     _ = @import("phase7_g3_test.zig");
     _ = @import("phase7_g4_g5_test.zig");
     _ = @import("phase7_g5_accel_test.zig");
+    _ = @import("phase7_lock_test.zig");
 }
