@@ -455,6 +455,10 @@ pub const P6SubmodularTopKParams = extern struct {
     use_xlayer: u32 = 0,
     decay_xlayer: u32 = 0,
     xlayer_alpha: f32 = 0.0,
+    router_meta_words: u32 = 8,
+    record_layer_ord: u32 = 0xFFFFFFFF,
+    _pad_p7_0: u32 = 0,
+    _pad_p7_1: u32 = 0,
 };
 
 pub const CausalSdpaSwaCkvI8BgIndirectParams = extern struct {
@@ -537,7 +541,7 @@ comptime {
     std.debug.assert(@sizeOf(P6Stage1ScoreExtremaParams) == 32);
     std.debug.assert(@sizeOf(P6Stage1ShortlistParams) == 48);
     std.debug.assert(@sizeOf(P6Stage2ScoreCkvI8Params) == 32);
-    std.debug.assert(@sizeOf(P6SubmodularTopKParams) == 96);
+    std.debug.assert(@sizeOf(P6SubmodularTopKParams) == 112);
     std.debug.assert(@sizeOf(CausalSdpaSwaCkvI8BgIndirectParams) == 64);
     std.debug.assert(@sizeOf(CausalSdpaGroupFrontierCkvI8IndirectParams) == 80);
 }
@@ -4852,6 +4856,92 @@ pub const PhotonKernelLib = struct {
         sticky_beta: f32,
         xlayer_alpha: f32,
     ) MetalError!void {
+        return self.encodeP6SelectSubmodularTopKFullXlayerTraced(
+            enc,
+            stage2_head_scores,
+            shortlist_blocks,
+            shortlist_slots,
+            shortlist_count_buf,
+            head_weights,
+            out_selected_blocks,
+            out_selected_slots,
+            out_router_meta,
+            out_selected_bitset,
+            sticky_scores,
+            out_bg_node_ids,
+            out_bg_log_w,
+            xlayer_sticky_scores,
+            elig_blocks,
+            max_shortlist_stride,
+            n_heads,
+            k_min,
+            k_max,
+            pin_sink_blocks,
+            use_head_weights,
+            require_resident,
+            write_bitset,
+            use_sticky,
+            use_xlayer,
+            decay_xlayer,
+            emit_hier_bg,
+            bg_tree_l1_base,
+            bg_tree_l2_base,
+            bg_tree_l3_base,
+            bg_l0_log_w,
+            bg_out_cap,
+            inv_temp,
+            submodular_tau,
+            adaptive_thresh,
+            sticky_gamma,
+            sticky_beta,
+            xlayer_alpha,
+            null,
+        );
+    }
+
+    /// Phase VII (G1): Full submodular Top-K with optional per-layer trace count write into `out_router_meta[16 + layer_ord]`.
+    pub fn encodeP6SelectSubmodularTopKFullXlayerTraced(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage2_head_scores: BufferSlice,
+        shortlist_blocks: BufferSlice,
+        shortlist_slots: BufferSlice,
+        shortlist_count_buf: BufferSlice,
+        head_weights: BufferSlice,
+        out_selected_blocks: BufferSlice,
+        out_selected_slots: BufferSlice,
+        out_router_meta: BufferSlice,
+        out_selected_bitset: BufferSlice,
+        sticky_scores: BufferSlice,
+        out_bg_node_ids: BufferSlice,
+        out_bg_log_w: BufferSlice,
+        xlayer_sticky_scores: BufferSlice,
+        elig_blocks: usize,
+        max_shortlist_stride: usize,
+        n_heads: usize,
+        k_min: usize,
+        k_max: usize,
+        pin_sink_blocks: usize,
+        use_head_weights: bool,
+        require_resident: bool,
+        write_bitset: bool,
+        use_sticky: bool,
+        use_xlayer: bool,
+        decay_xlayer: bool,
+        emit_hier_bg: bool,
+        bg_tree_l1_base: usize,
+        bg_tree_l2_base: usize,
+        bg_tree_l3_base: usize,
+        bg_l0_log_w: f32,
+        bg_out_cap: usize,
+        inv_temp: f32,
+        submodular_tau: f32,
+        adaptive_thresh: f32,
+        sticky_gamma: f32,
+        sticky_beta: f32,
+        xlayer_alpha: f32,
+        record_layer_ord: ?usize,
+    ) MetalError!void {
         if (n_heads == 0 or n_heads > 64 or max_shortlist_stride > 256 or k_min > k_max) {
             return error.InvalidThreadgroupSize;
         }
@@ -4863,6 +4953,7 @@ pub const PhotonKernelLib = struct {
         if (self.p6_select_submodular_topk_f32.max_total_threads_per_threadgroup < 256) {
             return error.InvalidThreadgroupSize;
         }
+        const meta_avail_words: usize = @intCast((out_router_meta.buffer.logical_bytes - out_router_meta.offset) / @sizeOf(u32));
         const params = P6SubmodularTopKParams{
             .elig_blocks = try checkedU32(elig_blocks),
             .max_shortlist_stride = try checkedU32(max_shortlist_stride),
@@ -4888,6 +4979,8 @@ pub const PhotonKernelLib = struct {
             .use_xlayer = if (use_xlayer) 1 else 0,
             .decay_xlayer = if (decay_xlayer) 1 else 0,
             .xlayer_alpha = xlayer_alpha,
+            .router_meta_words = try checkedU32(meta_avail_words),
+            .record_layer_ord = if (record_layer_ord) |ord| try checkedU32(ord) else 0xFFFFFFFF,
         };
         try enc.dispatchThreadgroups(
             &self.p6_select_submodular_topk_f32,

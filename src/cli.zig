@@ -5149,7 +5149,12 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     }
 
     const effective_prompt_len: usize = if (mm_expanded) |*mm| mm.tokens.len else prompt_ids.len;
-    const max_verify: usize = if (effective_draft_mode == .suffix or effective_draft_mode == .cascade) 16 else 8;
+    const max_verify: usize = if (effective_draft_mode == .none)
+        1
+    else if (effective_draft_mode == .suffix or effective_draft_mode == .cascade)
+        16
+    else
+        8;
     const max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     const sampling = try opts.samplingConfig();
 

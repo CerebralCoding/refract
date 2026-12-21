@@ -1068,11 +1068,11 @@ pub fn generateHardNeedleSuite(
 // ============================================================================
 
 pub const RecallBreakdown = struct {
-    rec_blk: f64,
-    all_req: bool,
-    key_rec_blk: f64,
-    val_rec_blk: f64,
-    val_all_req: bool,
+    rec_blk: f64 = 0.0,
+    all_req: bool = false,
+    key_rec_blk: f64 = 0.0,
+    val_rec_blk: f64 = 0.0,
+    val_all_req: bool = false,
 };
 
 fn computeSetRecall(required: []const u32, selected: []const u32) struct { frac: f64, all: bool } {
@@ -1131,9 +1131,26 @@ pub const CandidateNeedleOutcome = struct {
     decode_union_recall: RecallBreakdown,
     decode_min_step_rec_blk: f64,
     decode_steps_measured: usize,
+    /// Realized per-layer resident recall at earliest answer-prediction step (step 0):
+    /// union across all full-attention layers vs final full-attention layer only.
+    timely_all_layers_recall: RecallBreakdown = .{},
+    timely_final_layer_recall: RecallBreakdown = .{},
+    /// Realized per-layer union at prefill end, across all decode steps, and per-step min.
+    prefill_all_layers_recall: RecallBreakdown = .{},
+    decode_union_all_layers_recall: RecallBreakdown = .{},
+    decode_min_step_all_layers_rec_blk: f64 = 0.0,
     ckv_hits: u64,
     ckv_misses: u64,
     ckv_evictions: u64,
+    p6_eligible_blocks_sum: u64 = 0,
+    p6_shortlist_total: u64 = 0,
+    p6_shortlist_resident: u64 = 0,
+    p6_selected_total: u64 = 0,
+    p6_selected_resident: u64 = 0,
+    p6_selected_evicted: u64 = 0,
+    p6_delivered_exact_blocks: u64 = 0,
+    p6_delivered_bg_nodes: u64 = 0,
+    p6_bg_overflow_drops: u64 = 0,
     lower_enc_decode_dispatches: u64,
     prefill_ms: f64,
     decode_ms: f64,
@@ -1159,6 +1176,13 @@ pub const SuiteEvalSummary = struct {
     decode_union_key_rec_mean: f64,
     decode_union_val_rec_mean: f64,
     decode_min_step_rec_mean: f64,
+    timely_all_layers_rec_blk_mean: f64 = 0.0,
+    timely_all_layers_all_req_rate: f64 = 0.0,
+    timely_final_layer_rec_blk_mean: f64 = 0.0,
+    timely_final_layer_all_req_rate: f64 = 0.0,
+    prefill_all_layers_rec_blk_mean: f64 = 0.0,
+    decode_union_all_layers_rec_blk_mean: f64 = 0.0,
+    decode_min_step_all_layers_rec_mean: f64 = 0.0,
     straddle_correct: usize,
     straddle_total: usize,
     non_straddle_correct: usize,
@@ -1208,6 +1232,13 @@ pub fn summarizeNeedleOutcomes(
     var du_key: f64 = 0;
     var du_val: f64 = 0;
     var dm_rec: f64 = 0;
+    var tl_all_rec: f64 = 0;
+    var tl_all_req: usize = 0;
+    var tl_fin_rec: f64 = 0;
+    var tl_fin_req: usize = 0;
+    var pf_al_rec: f64 = 0;
+    var du_al_rec: f64 = 0;
+    var dm_al_rec: f64 = 0;
 
     for (trials, 0..) |tr, i| {
         const oc = outcomes[i];
@@ -1236,6 +1267,13 @@ pub fn summarizeNeedleOutcomes(
         du_key += oc.decode_union_recall.key_rec_blk;
         du_val += oc.decode_union_recall.val_rec_blk;
         dm_rec += oc.decode_min_step_rec_blk;
+        tl_all_rec += oc.timely_all_layers_recall.rec_blk;
+        if (oc.timely_all_layers_recall.all_req) tl_all_req += 1;
+        tl_fin_rec += oc.timely_final_layer_recall.rec_blk;
+        if (oc.timely_final_layer_recall.all_req) tl_fin_req += 1;
+        pf_al_rec += oc.prefill_all_layers_recall.rec_blk;
+        du_al_rec += oc.decode_union_all_layers_recall.rec_blk;
+        dm_al_rec += oc.decode_min_step_all_layers_rec_blk;
 
         if (native_correct_opt) |nat| {
             if (nat[i] and oc.correct) {
@@ -1260,6 +1298,13 @@ pub fn summarizeNeedleOutcomes(
     sum.decode_union_key_rec_mean = du_key / nf;
     sum.decode_union_val_rec_mean = du_val / nf;
     sum.decode_min_step_rec_mean = dm_rec / nf;
+    sum.timely_all_layers_rec_blk_mean = tl_all_rec / nf;
+    sum.timely_all_layers_all_req_rate = @as(f64, @floatFromInt(tl_all_req)) / nf;
+    sum.timely_final_layer_rec_blk_mean = tl_fin_rec / nf;
+    sum.timely_final_layer_all_req_rate = @as(f64, @floatFromInt(tl_fin_req)) / nf;
+    sum.prefill_all_layers_rec_blk_mean = pf_al_rec / nf;
+    sum.decode_union_all_layers_rec_blk_mean = du_al_rec / nf;
+    sum.decode_min_step_all_layers_rec_mean = dm_al_rec / nf;
     return sum;
 }
 
@@ -1440,7 +1485,7 @@ pub fn formatNeedleLedgerLineJson(
     );
     try buf.print(
         allocator,
-        ",\"correct\":{d},\"accuracy\":{d:.6},\"cp95_lo\":{d:.6},\"cp95_hi\":{d:.6},\"prefill_rec\":{d:.6},\"prefill_all_req\":{d:.6},\"prefill_key_rec\":{d:.6},\"prefill_val_rec\":{d:.6},\"decode_union_rec\":{d:.6},\"decode_union_all_req\":{d:.6},\"decode_union_key_rec\":{d:.6},\"decode_union_val_rec\":{d:.6},\"decode_min_rec\":{d:.6},\"straddle_correct\":{d},\"straddle_total\":{d},\"non_straddle_correct\":{d},\"non_straddle_total\":{d},\"budget_infeasible\":{d},\"mean_prefill_ms\":{d:.3},\"mean_decode_ms\":{d:.3}",
+        ",\"correct\":{d},\"accuracy\":{d:.6},\"cp95_lo\":{d:.6},\"cp95_hi\":{d:.6},\"prefill_rec\":{d:.6},\"prefill_all_req\":{d:.6},\"prefill_key_rec\":{d:.6},\"prefill_val_rec\":{d:.6},\"decode_union_rec\":{d:.6},\"decode_union_all_req\":{d:.6},\"decode_union_key_rec\":{d:.6},\"decode_union_val_rec\":{d:.6},\"decode_min_rec\":{d:.6},\"timely_all_layers_rec\":{d:.6},\"timely_all_layers_all_req\":{d:.6},\"timely_final_layer_rec\":{d:.6},\"timely_final_layer_all_req\":{d:.6},\"prefill_all_layers_rec\":{d:.6},\"decode_union_all_layers_rec\":{d:.6},\"decode_min_all_layers_rec\":{d:.6},\"straddle_correct\":{d},\"straddle_total\":{d},\"non_straddle_correct\":{d},\"non_straddle_total\":{d},\"budget_infeasible\":{d},\"mean_prefill_ms\":{d:.3},\"mean_decode_ms\":{d:.3}",
         .{
             sum.candidate_correct,
             cp.rate,
@@ -1455,6 +1500,13 @@ pub fn formatNeedleLedgerLineJson(
             sum.decode_union_key_rec_mean,
             sum.decode_union_val_rec_mean,
             sum.decode_min_step_rec_mean,
+            sum.timely_all_layers_rec_blk_mean,
+            sum.timely_all_layers_all_req_rate,
+            sum.timely_final_layer_rec_blk_mean,
+            sum.timely_final_layer_all_req_rate,
+            sum.prefill_all_layers_rec_blk_mean,
+            sum.decode_union_all_layers_rec_blk_mean,
+            sum.decode_min_step_all_layers_rec_mean,
             sum.straddle_correct,
             sum.straddle_total,
             sum.non_straddle_correct,
@@ -1569,6 +1621,45 @@ pub fn evalCandidateHardNeedles(
     defer union_blocks.deinit();
     var union_slice: std.ArrayList(u32) = .empty;
     defer union_slice.deinit(allocator);
+    var layer_step_blocks = std.AutoHashMap(u32, void).init(allocator);
+    defer layer_step_blocks.deinit();
+    var layer_step_slice: std.ArrayList(u32) = .empty;
+    defer layer_step_slice.deinit(allocator);
+    var layer_union_blocks = std.AutoHashMap(u32, void).init(allocator);
+    defer layer_union_blocks.deinit();
+    var layer_union_slice: std.ArrayList(u32) = .empty;
+    defer layer_union_slice.deinit(allocator);
+
+    try sess.setLayerTraceRecording(true);
+    defer sess.setLayerTraceRecording(false) catch {};
+
+    const collectAllLayersBlocks = struct {
+        fn run(
+            s_ptr: *const MetalSession,
+            set_map: *std.AutoHashMap(u32, void),
+            out_list: *std.ArrayList(u32),
+            alloc: std.mem.Allocator,
+            check_k0: bool,
+        ) ![]const u32 {
+            set_map.clearRetainingCapacity();
+            out_list.clearRetainingCapacity();
+            const n_layers = s_ptr.numFullAttnLayers();
+            if (n_layers > 0) {
+                for (0..n_layers) |li| {
+                    const lb = s_ptr.activeRecallBlocksForLayer(li);
+                    if (check_k0 and lb.len > 0) return error.NegativeControlRecallActive;
+                    for (lb) |b| try set_map.put(b, {});
+                }
+            } else {
+                const fb = s_ptr.activeRecallBlocks();
+                if (check_k0 and fb.len > 0) return error.NegativeControlRecallActive;
+                for (fb) |b| try set_map.put(b, {});
+            }
+            var it = set_map.keyIterator();
+            while (it.next()) |kp| try out_list.append(alloc, kp.*);
+            return out_list.items;
+        }
+    }.run;
 
     var correct_cnt: usize = 0;
 
@@ -1579,22 +1670,37 @@ pub fn evalCandidateHardNeedles(
         sess.config.oracle_target_blocks = &.{};
         sess.config.fixed_recall_blocks = &.{};
         sess.gpu_stats.reset();
+        const gs_trial_before = sess.gpu_stats;
 
         const t_p0 = nowNs();
         try sess.prefill(tr.prompt_tokens);
         const pref_ms = elapsedMs(t_p0);
         _ = sess.releaseLowerEncoders();
 
-        // 1. Prefill-end active recall blocks
-        const prefill_sel = sess.activeRecallBlocks();
-        if (override_k_zero and prefill_sel.len > 0) return error.NegativeControlRecallActive;
-        const pf_bd = scoreRecallBreakdown(tr, prefill_sel);
+        // 1. Prefill-end active recall blocks (final layer + realized union across all full-attn layers)
+        const n_full_layers = sess.numFullAttnLayers();
+        const prefill_final_sel: []const u32 = if (n_full_layers > 0)
+            sess.activeRecallBlocksForLayer(n_full_layers - 1)
+        else
+            sess.activeRecallBlocks();
+        if (override_k_zero and prefill_final_sel.len > 0) return error.NegativeControlRecallActive;
+        const pf_bd = scoreRecallBreakdown(tr, prefill_final_sel);
+
+        const pf_all_layers_sel = try collectAllLayersBlocks(sess, &layer_step_blocks, &layer_step_slice, allocator, override_k_zero);
+        const pf_all_bd = scoreRecallBreakdown(tr, pf_all_layers_sel);
+
+        // Earliest answer-prediction timely consumption (step 0 logits are produced from prefill-end attention)
+        const timely_all_bd = pf_all_bd;
+        const timely_final_bd = pf_bd;
 
         union_blocks.clearRetainingCapacity();
-        for (prefill_sel) |b| try union_blocks.put(b, {});
+        for (prefill_final_sel) |b| try union_blocks.put(b, {});
+        layer_union_blocks.clearRetainingCapacity();
+        for (pf_all_layers_sel) |b| try layer_union_blocks.put(b, {});
 
-        const low_before_dec = sess.gpu_stats.lower_encoder_decode_dispatches;
+        const gs_post_pref = sess.gpu_stats;
         var min_step_rec: f64 = pf_bd.rec_blk;
+        var min_step_all_layers_rec: f64 = pf_all_bd.rec_blk;
         var dec_steps: usize = 0;
 
         const t_d0 = nowNs();
@@ -1607,24 +1713,38 @@ pub fn evalCandidateHardNeedles(
             n_gen = s + 1;
             if (s + 1 < max_new_tokens) {
                 _ = try sess.stepForcedToken(tok);
-                // 2. Sample activeRecallBlocks() on EVERY decode step (captures router_refresh=1 drift!)
-                const step_sel = sess.activeRecallBlocks();
-                if (override_k_zero and step_sel.len > 0) return error.NegativeControlRecallActive;
+                // 2. Sample realized per-layer resident recall blocks on EVERY decode step
+                const step_final_sel: []const u32 = if (n_full_layers > 0)
+                    sess.activeRecallBlocksForLayer(n_full_layers - 1)
+                else
+                    sess.activeRecallBlocks();
+                if (override_k_zero and step_final_sel.len > 0) return error.NegativeControlRecallActive;
+                const step_all_sel = try collectAllLayersBlocks(sess, &layer_step_blocks, &layer_step_slice, allocator, override_k_zero);
                 dec_steps += 1;
-                for (step_sel) |b| try union_blocks.put(b, {});
-                const step_bd = scoreRecallBreakdown(tr, step_sel);
+                for (step_final_sel) |b| try union_blocks.put(b, {});
+                for (step_all_sel) |b| try layer_union_blocks.put(b, {});
+                const step_bd = scoreRecallBreakdown(tr, step_final_sel);
                 if (step_bd.rec_blk < min_step_rec) min_step_rec = step_bd.rec_blk;
+                const step_all_bd = scoreRecallBreakdown(tr, step_all_sel);
+                if (step_all_bd.rec_blk < min_step_all_layers_rec) min_step_all_layers_rec = step_all_bd.rec_blk;
             }
         }
         const dec_ms = elapsedMs(t_d0);
 
-        const low_dec = sess.gpu_stats.lower_encoder_decode_dispatches -| low_before_dec;
+        const gs_dec = try metal.photon_runtime.MetalGpuStats.diffChecked(sess.gpu_stats, gs_post_pref);
+        const low_dec = gs_dec.lower_encoder_decode_dispatches;
         if (low_dec > 0) return error.LowerEncoderDispatchedInDecode;
+        const gs_trial = try metal.photon_runtime.MetalGpuStats.diffChecked(sess.gpu_stats, gs_trial_before);
 
         union_slice.clearRetainingCapacity();
         var uit = union_blocks.keyIterator();
         while (uit.next()) |kp| try union_slice.append(allocator, kp.*);
         const du_bd = scoreRecallBreakdown(tr, union_slice.items);
+
+        layer_union_slice.clearRetainingCapacity();
+        var luit = layer_union_blocks.keyIterator();
+        while (luit.next()) |kp| try layer_union_slice.append(allocator, kp.*);
+        const du_all_bd = scoreRecallBreakdown(tr, layer_union_slice.items);
 
         const decoded = try bpe.decode(allocator, gen_toks[0..n_gen]);
         defer allocator.free(decoded);
@@ -1638,9 +1758,23 @@ pub fn evalCandidateHardNeedles(
             .decode_union_recall = du_bd,
             .decode_min_step_rec_blk = min_step_rec,
             .decode_steps_measured = dec_steps,
-            .ckv_hits = sess.gpu_stats.compressed_kv_hits,
-            .ckv_misses = sess.gpu_stats.compressed_kv_misses,
-            .ckv_evictions = sess.gpu_stats.compressed_kv_evictions,
+            .timely_all_layers_recall = timely_all_bd,
+            .timely_final_layer_recall = timely_final_bd,
+            .prefill_all_layers_recall = pf_all_bd,
+            .decode_union_all_layers_recall = du_all_bd,
+            .decode_min_step_all_layers_rec_blk = min_step_all_layers_rec,
+            .ckv_hits = gs_trial.compressed_kv_hits,
+            .ckv_misses = gs_trial.compressed_kv_misses,
+            .ckv_evictions = gs_trial.compressed_kv_evictions,
+            .p6_eligible_blocks_sum = gs_trial.p6_eligible_blocks_sum,
+            .p6_shortlist_total = gs_trial.p6_shortlist_total,
+            .p6_shortlist_resident = gs_trial.p6_shortlist_resident,
+            .p6_selected_total = gs_trial.p6_selected_total,
+            .p6_selected_resident = gs_trial.p6_selected_resident,
+            .p6_selected_evicted = gs_trial.p6_selected_evicted,
+            .p6_delivered_exact_blocks = gs_trial.p6_delivered_exact_blocks,
+            .p6_delivered_bg_nodes = gs_trial.p6_delivered_bg_nodes,
+            .p6_bg_overflow_drops = gs_trial.p6_bg_overflow_drops,
             .lower_enc_decode_dispatches = low_dec,
             .prefill_ms = pref_ms,
             .decode_ms = dec_ms,

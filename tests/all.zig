@@ -75,4 +75,6 @@ comptime {
     _ = @import("phase6_recgen_test.zig");
     _ = @import("phase6_router_test.zig");
     _ = @import("phase6_cache_bg_test.zig");
+    _ = @import("phase7_runtime_test.zig");
+    _ = @import("phase7_eval_test.zig");
 }

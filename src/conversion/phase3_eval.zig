@@ -627,6 +627,65 @@ pub fn printPrefillProfile(
     }
 }
 
+pub const AllocationScopeError = error{
+    InvalidAllocationScope,
+    ContextExceedsSessionCapacity,
+    SessionCapacityExceedsRfrtLimit,
+    AllocationScopeOverflow,
+};
+
+/// Explicit Phase VII allocation scope separating prompt length, scored span, last consumed
+/// position, explicit allocation padding, session capacity, and checkpoint RFRT limit.
+pub const AllocationScope = struct {
+    prompt_len: usize = 0,
+    cont_len: usize = 0,
+    scored_len: usize = 0,
+    last_pos_consumed: usize = 0,
+    alloc_padding: usize = 0,
+    requested_max_context: usize = 0,
+    session_capacity: usize = 0,
+    rfrt_limit: usize = 0,
+    auto_padded: bool = false,
+
+    pub fn resolve(
+        prompt_len: usize,
+        cont_len: usize,
+        requested_max_context: usize,
+        alloc_padding: usize,
+        rfrt_limit: usize,
+        strict_context_limit: bool,
+    ) AllocationScopeError!AllocationScope {
+        const scored_len = std.math.add(usize, prompt_len, cont_len) catch return error.AllocationScopeOverflow;
+        if (prompt_len == 0 or scored_len == 0) return error.InvalidAllocationScope;
+        const last_pos_consumed = scored_len - 1;
+
+        var session_capacity: usize = undefined;
+        var auto_padded = false;
+        if (strict_context_limit) {
+            if (requested_max_context < scored_len) return error.ContextExceedsSessionCapacity;
+            session_capacity = requested_max_context;
+        } else {
+            const min_padded = std.math.add(usize, scored_len, alloc_padding) catch return error.AllocationScopeOverflow;
+            session_capacity = @max(requested_max_context, min_padded);
+            auto_padded = session_capacity > requested_max_context;
+        }
+        if (rfrt_limit > 0 and session_capacity > rfrt_limit) {
+            return error.SessionCapacityExceedsRfrtLimit;
+        }
+        return .{
+            .prompt_len = prompt_len,
+            .cont_len = cont_len,
+            .scored_len = scored_len,
+            .last_pos_consumed = last_pos_consumed,
+            .alloc_padding = alloc_padding,
+            .requested_max_context = requested_max_context,
+            .session_capacity = session_capacity,
+            .rfrt_limit = rfrt_limit,
+            .auto_padded = auto_padded,
+        };
+    }
+};
+
 pub const MultiWindowEvalResult = struct {
     allocator: std.mem.Allocator,
     model_label: []const u8,
@@ -663,6 +722,16 @@ pub const MultiWindowEvalResult = struct {
     compressed_kv_misses: u64 = 0,
     compressed_kv_bg_demoted_misses: u64 = 0,
     compressed_kv_fallback_blocks: u64 = 0,
+    p6_eligible_blocks_sum: u64 = 0,
+    p6_shortlist_total: u64 = 0,
+    p6_shortlist_resident: u64 = 0,
+    p6_selected_total: u64 = 0,
+    p6_selected_resident: u64 = 0,
+    p6_selected_evicted: u64 = 0,
+    p6_delivered_exact_blocks: u64 = 0,
+    p6_delivered_bg_nodes: u64 = 0,
+    p6_bg_overflow_drops: u64 = 0,
+    allocation_scope: AllocationScope = .{},
     host_phys_footprint_bytes: u64 = 0,
     metal_tracked_bytes: u64 = 0,
     metal_driver_bytes: u64 = 0,
@@ -868,7 +937,15 @@ fn evalMultiWindowNativeLoadedWithRecorder(
     try mem_rec.recordPhase(.post_load, 0, weights.memoryBreakdown(device));
     mem_rec.markRuntimeScopeStart();
 
-    const max_seq = prompt_len + cont_len + 64;
+    const alloc_scope = try AllocationScope.resolve(
+        prompt_len,
+        cont_len,
+        prompt_len + cont_len,
+        64,
+        weights.config.max_position_embeddings,
+        false,
+    );
+    const max_seq = alloc_scope.session_capacity;
     const pref_chunk: usize = if (max_prefill_chunk_override > 0)
         max_prefill_chunk_override
     else if (prompt_len >= 512)
@@ -884,6 +961,10 @@ fn evalMultiWindowNativeLoadedWithRecorder(
     });
     var sess_deinited = false;
     defer if (!sess_deinited) sess.deinit();
+    std.debug.print(
+        "  [alloc/native] prompt_len={d} scored_len={d} last_pos={d} session_cap={d} rfrt_limit={d} pad={d} kv={s} chunk={d} max_verify=1\n",
+        .{ alloc_scope.prompt_len, alloc_scope.scored_len, alloc_scope.last_pos_consumed, alloc_scope.session_capacity, alloc_scope.rfrt_limit, alloc_scope.alloc_padding, kv_precision.name(), pref_chunk },
+    );
     try mem_rec.recordPhase(.session_init, 0, sess.memoryBreakdown());
 
     const per_win = try allocator.alloc(f64, nw);
@@ -1007,6 +1088,7 @@ fn evalMultiWindowNativeLoadedWithRecorder(
         .ordinary_p95_ms = quantileSorted(ord_lat.items, 0.95),
         .boundary_p50_ms = quantileSorted(bnd_lat.items, 0.5),
         .boundary_p95_ms = quantileSorted(bnd_lat.items, 0.95),
+        .allocation_scope = alloc_scope,
         .host_phys_footprint_bytes = legacy_phys,
         .metal_tracked_bytes = legacy_tracked,
         .metal_driver_bytes = legacy_driver,
@@ -1028,6 +1110,8 @@ pub const PhotonEvalConfig = struct {
     router_min_layer_frac: f32 = 0.5,
     use_fused_hint8_decode: bool = false,
     max_context_tokens: usize = 4096,
+    alloc_padding: usize = 64,
+    strict_context_limit: bool = false,
     recall_repr_mode: generation.RecallRepresentationMode = .stateless_halo,
     recall_halo_blocks: u32 = 1,
     recall_kv_cache_cap_mib: u32 = 256,
@@ -1084,7 +1168,15 @@ pub fn evalMultiWindowPhoton(
     label: []const u8,
 ) !MultiWindowEvalResult {
     const t0 = nowNs();
-    const max_ctx = @max(eval_cfg.max_context_tokens, prompt_len + cont_len + 64);
+    const alloc_scope = try AllocationScope.resolve(
+        prompt_len,
+        cont_len,
+        eval_cfg.max_context_tokens,
+        eval_cfg.alloc_padding,
+        @as(usize, gpu_w.checkpoint_max_seq_len),
+        eval_cfg.strict_context_limit,
+    );
+    const max_ctx = alloc_scope.session_capacity;
 
     var owned_mem_rec: ?metal.MemoryTelemetryRecorder = if (eval_cfg.external_mem_rec == null)
         try metal.MemoryTelemetryRecorder.init(
@@ -1183,7 +1275,21 @@ pub fn evalMultiWindowPhoton(
     var ckv_misses: u64 = 0;
     var ckv_bg_demoted: u64 = 0;
     var ckv_fb_blks: u64 = 0;
+    var p6_elig_sum: u64 = 0;
+    var p6_sl_tot: u64 = 0;
+    var p6_sl_res: u64 = 0;
+    var p6_sel_tot: u64 = 0;
+    var p6_sel_res: u64 = 0;
+    var p6_sel_ev: u64 = 0;
+    var p6_deliv_ex: u64 = 0;
+    var p6_deliv_bg: u64 = 0;
+    var p6_bg_ovf: u64 = 0;
     var prefill_prof = PrefillProfileCounters{};
+
+    std.debug.print(
+        "  [alloc/{s}] prompt_len={d} scored_len={d} last_pos={d} req_max_ctx={d} session_cap={d} rfrt_limit={d} pad={d} auto_padded={} router={s} repr={s} cap_mib={d}\n",
+        .{ label, alloc_scope.prompt_len, alloc_scope.scored_len, alloc_scope.last_pos_consumed, alloc_scope.requested_max_context, alloc_scope.session_capacity, alloc_scope.rfrt_limit, alloc_scope.alloc_padding, alloc_scope.auto_padded, @tagName(eval_cfg.router_mode), @tagName(eval_cfg.recall_repr_mode), eval_cfg.recall_kv_cache_cap_mib },
+    );
 
     const decode_sample_stride: usize = @max(@as(usize, eval_cfg.memory_decode_sample_stride), 1);
 
@@ -1196,6 +1302,8 @@ pub fn evalMultiWindowPhoton(
         tgt_hasher.update(std.mem.sliceAsBytes(cont));
 
         mem_rec.setWindowIndex(@intCast(wi));
+        sess.gpu_stats.reset();
+        const gs_before = sess.gpu_stats;
         const tp = nowNs();
         try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
@@ -1251,17 +1359,27 @@ pub fn evalMultiWindowPhoton(
         );
         win_scores[wi] = ws;
         per_win[wi] = ws.mean_nll;
-        lower_disp += sess.gpu_stats.lower_encoder_decode_dispatches;
+        const gs_win = try metal.photon_runtime.MetalGpuStats.diffChecked(sess.gpu_stats, gs_before);
+        lower_disp += gs_win.lower_encoder_decode_dispatches;
         refresh_ev += sess.routerRefreshEvents();
-        mat_blks += sess.gpu_stats.recall_blocks_materialized;
-        reuse_blks += sess.gpu_stats.recall_blocks_reused;
-        bg_disp += sess.gpu_stats.one_softmax_bg_dispatches;
-        bg_chunks += sess.gpu_stats.one_softmax_bg_chunks_attended;
-        rep_toks += sess.gpu_stats.recall_replayed_tokens;
-        ckv_hits += sess.gpu_stats.compressed_kv_hits;
-        ckv_misses += sess.gpu_stats.compressed_kv_misses;
-        ckv_bg_demoted += sess.gpu_stats.compressed_kv_bg_demoted_misses;
-        ckv_fb_blks += sess.gpu_stats.compressed_kv_fallback_blocks;
+        mat_blks += gs_win.recall_blocks_materialized;
+        reuse_blks += gs_win.recall_blocks_reused;
+        bg_disp += gs_win.one_softmax_bg_dispatches;
+        bg_chunks += gs_win.one_softmax_bg_chunks_attended;
+        rep_toks += gs_win.recall_replayed_tokens;
+        ckv_hits += gs_win.compressed_kv_hits;
+        ckv_misses += gs_win.compressed_kv_misses;
+        ckv_bg_demoted += gs_win.compressed_kv_bg_demoted_misses;
+        ckv_fb_blks += gs_win.compressed_kv_fallback_blocks;
+        p6_elig_sum += gs_win.p6_eligible_blocks_sum;
+        p6_sl_tot += gs_win.p6_shortlist_total;
+        p6_sl_res += gs_win.p6_shortlist_resident;
+        p6_sel_tot += gs_win.p6_selected_total;
+        p6_sel_res += gs_win.p6_selected_resident;
+        p6_sel_ev += gs_win.p6_selected_evicted;
+        p6_deliv_ex += gs_win.p6_delivered_exact_blocks;
+        p6_deliv_bg += gs_win.p6_delivered_bg_nodes;
+        p6_bg_ovf += gs_win.p6_bg_overflow_drops;
     }
 
     var dig: [32]u8 = undefined;
@@ -1328,6 +1446,16 @@ pub fn evalMultiWindowPhoton(
         .compressed_kv_misses = ckv_misses,
         .compressed_kv_bg_demoted_misses = ckv_bg_demoted,
         .compressed_kv_fallback_blocks = ckv_fb_blks,
+        .p6_eligible_blocks_sum = p6_elig_sum,
+        .p6_shortlist_total = p6_sl_tot,
+        .p6_shortlist_resident = p6_sl_res,
+        .p6_selected_total = p6_sel_tot,
+        .p6_selected_resident = p6_sel_res,
+        .p6_selected_evicted = p6_sel_ev,
+        .p6_delivered_exact_blocks = p6_deliv_ex,
+        .p6_delivered_bg_nodes = p6_deliv_bg,
+        .p6_bg_overflow_drops = p6_bg_ovf,
+        .allocation_scope = alloc_scope,
         .host_phys_footprint_bytes = legacy_phys,
         .metal_tracked_bytes = legacy_tracked,
         .metal_driver_bytes = legacy_driver,

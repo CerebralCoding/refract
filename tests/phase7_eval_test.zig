@@ -1,0 +1,224 @@
+const std = @import("std");
+const testing = std.testing;
+const refract = @import("refract");
+
+const generation = refract.generation;
+const p3 = refract.conversion.phase3_eval;
+const p4 = refract.conversion.phase4_pipeline;
+const p6o = refract.conversion.phase6_oracle;
+const p6n = refract.conversion.phase6_needles;
+
+test "P7-EVAL-cells: parseG1CellKind recognizes BB, FD, and canonical cells and rejects unknown flags" {
+    try testing.expectEqual(p6o.G1CellKind.bb, p6o.parseG1CellKind("BB").?);
+    try testing.expectEqual(p6o.G1CellKind.bb, p6o.parseG1CellKind(" bb ").?);
+    try testing.expectEqual(p6o.G1CellKind.fd, p6o.parseG1CellKind("FD").?);
+    try testing.expectEqual(p6o.G1CellKind.dd, p6o.parseG1CellKind("dd").?);
+    try testing.expectEqual(p6o.G1CellKind.fc_closed_loop, p6o.parseG1CellKind("FC_closed_loop").?);
+    try testing.expectEqual(p6o.G1CellKind.fi_int8_allhit, p6o.parseG1CellKind("FI_int8_allhit").?);
+    try testing.expectEqual(p6o.G1CellKind.fc_open_loop, p6o.parseG1CellKind("FC_open_loop").?);
+    try testing.expectEqual(@as(?p6o.G1CellKind, null), p6o.parseG1CellKind("not_a_real_cell"));
+    try testing.expectEqualStrings("BB", p6o.G1CellKind.bb.name());
+    try testing.expect(p6o.G1CellKind.bb.usesBoundaryExactPrefill());
+    try testing.expect(!p6o.G1CellKind.bb.isDiagnosticOrOracle());
+}
+
+test "P7-EVAL-g2b-configs: G2-B live cells never force exact_kv_oracle, FI_INT8_ALLHIT fails closed, and non-G2-B clears prefill_route_q" {
+    const base_g2b = p6o.G1CellConfig{
+        .cell = .fc_closed_loop,
+        .max_context_tokens = 16896,
+        .swa_window = 512,
+        .sparse_recall_k = 32,
+        .frontier_group_q = 64,
+        .cache_cap_mib = 1024,
+        .live_router_mode = .p6_g2b_ckv_i8,
+        .live_cache_policy = .causal_salience_hybrid,
+        .p6_router_subblock_count = 2,
+        .p6_router_shortlist_alpha = 4,
+        .p6_router_submodular_tau = 0.75,
+        .p6_router_sticky_gamma = 0.85,
+        .p6_router_sticky_beta = 0.25,
+        .p6_router_xlayer_alpha = 0.50,
+        .p6_prefill_route_q = 16,
+    };
+
+    // 1. Live G2-B closed-loop cells (`FC_closed_loop`, `BC_closed_loop`, `BB`, `FM`, `BM`, `FD`, `BD`)
+    // MUST keep `compressed_kv_int8` (preventing the `FM` vs `compressed_kv_int8` InvalidSessionConfig crash)
+    // and preserve `p6_prefill_route_q = 16`.
+    for ([_]p6o.G1CellKind{ .fc_closed_loop, .bc_closed_loop, .bb, .fm, .bm, .fd, .bd }) |ck| {
+        var c = base_g2b;
+        c.cell = ck;
+        const sc = try c.buildSessionConfig();
+        try testing.expectEqual(generation.SparseRouterMode.p6_g2b_ckv_i8, sc.sparse_router_mode);
+        try testing.expectEqual(generation.RecallRepresentationMode.compressed_kv_int8, sc.recall_repr_mode);
+        try testing.expectEqual(@as(u32, 16), sc.p6_prefill_route_q);
+        try testing.expectEqual(generation.session.CompressedKvMissPolicy.demote_to_bg_summary, sc.compressed_kv_miss_policy.?);
+        if (ck == .fd or ck == .bd) {
+            try testing.expectEqual(generation.session.Phase5OracleMode.hd, sc.phase5_oracle_mode);
+            try testing.expect(sc.capture_exact_kv_diagnostic);
+        }
+    }
+
+    // 2. Non-G2-B & dense cells MUST zero `p6_prefill_route_q` so passing `--p6-prefill-route-q 16` never crashes.
+    const dummy_step: []const u32 = &.{0};
+    const dummy_trace: []const []const u32 = &.{dummy_step};
+    for ([_]p6o.G1CellKind{
+        .dd,
+        .fo_shared_lag1,
+        .fo_shared_lag0,
+        .fo_perlayer_lag0,
+        .f_rand,
+        .fi_exact,
+        .fi_int8_allhit,
+        .bi_exact,
+        .bi_int8_allhit,
+        .fc_open_loop,
+        .fbg_none,
+        .fbg_mean,
+        .fbg_hier_adaptive,
+        .fbg_hier_l2,
+    }) |ck| {
+        var c = base_g2b;
+        c.cell = ck;
+        if (ck.trajectoryMode() == .open_loop_trace_replay) {
+            c.fixed_step_trace = dummy_trace;
+        }
+        const sc = try c.buildSessionConfig();
+        try testing.expectEqual(@as(u32, 0), sc.p6_prefill_route_q);
+        if (ck.trajectoryMode() == .open_loop_trace_replay) {
+            // Open-loop replay of decoupled `Q_tile=64, Q_route=16` traces MUST execute prefill at `Q_route=16`
+            // so all 4 sub-group anchors per 64-token tile match `trace.prefill_microgroup_steps`.
+            try testing.expectEqual(@as(u32, 16), sc.prefill_group_q);
+        } else {
+            try testing.expectEqual(@as(u32, 64), sc.prefill_group_q);
+        }
+    }
+
+    // 3. `FI_int8_allhit` and `BI_int8_allhit` MUST fail closed on any miss (NEVER stateless halo fallback!).
+    for ([_]p6o.G1CellKind{ .fi_int8_allhit, .bi_int8_allhit }) |ck| {
+        var c = base_g2b;
+        c.cell = ck;
+        c.fixed_step_trace = dummy_trace;
+        const sc = try c.buildSessionConfig();
+        try testing.expect(sc.fail_closed_on_compressed_miss);
+        try testing.expectEqual(generation.session.CompressedKvMissPolicy.demote_to_bg_summary, sc.compressed_kv_miss_policy.?);
+        try testing.expectEqual(generation.RecallRepresentationMode.compressed_kv_int8, sc.recall_repr_mode);
+    }
+
+    // 4. Open-loop cell without any trace MUST fail closed.
+    {
+        var c = base_g2b;
+        c.cell = .fi_int8_allhit;
+        try testing.expectError(error.OpenLoopTraceRequired, c.buildSessionConfig());
+    }
+}
+
+test "P7-EVAL-alloc-scope: explicit 128K prompt_len vs scored_len vs session_capacity boundary and negative tests" {
+    // 128K suite has prompt_len=131072, cont_len=512 => scored_len=131584, last_pos_consumed=131583.
+    // Strict limit with requested_max_context=131072 MUST fail closed instead of silently overriding!
+    try testing.expectError(
+        error.ContextExceedsSessionCapacity,
+        p3.AllocationScope.resolve(131_072, 512, 131_072, 64, 262_144, true),
+    );
+
+    // Strict limit with requested_max_context=131584 succeeds with auto_padded=false.
+    const strict_ok = try p3.AllocationScope.resolve(131_072, 512, 131_584, 64, 262_144, true);
+    try testing.expectEqual(@as(usize, 131_072), strict_ok.prompt_len);
+    try testing.expectEqual(@as(usize, 131_584), strict_ok.scored_len);
+    try testing.expectEqual(@as(usize, 131_583), strict_ok.last_pos_consumed);
+    try testing.expectEqual(@as(usize, 131_584), strict_ok.session_capacity);
+    try testing.expectEqual(@as(usize, 262_144), strict_ok.rfrt_limit);
+    try testing.expect(!strict_ok.auto_padded);
+
+    // Non-strict mode records explicit auto_padded=true and alloc_padding=64 rather than hiding it.
+    const padded = try p3.AllocationScope.resolve(131_072, 512, 131_072, 64, 262_144, false);
+    try testing.expectEqual(@as(usize, 131_648), padded.session_capacity);
+    try testing.expectEqual(@as(usize, 64), padded.alloc_padding);
+    try testing.expect(padded.auto_padded);
+
+    // Exceeding checkpoint RFRT limit MUST fail closed in both strict and padded modes.
+    try testing.expectError(
+        error.SessionCapacityExceedsRfrtLimit,
+        p3.AllocationScope.resolve(131_072, 512, 131_072, 64, 131_072, false),
+    );
+    try testing.expectError(
+        error.InvalidAllocationScope,
+        p3.AllocationScope.resolve(0, 512, 4096, 64, 262_144, false),
+    );
+
+    // Phase4 buildG2EvalPhotonConfig respects strict_context_limit without silent expansion.
+    var dummy_w: refract.metal.MetalPhotonWeights = undefined;
+    const strict_cfg = p4.buildG2EvalPhotonConfig(.{
+        .max_context_tokens = 131_072,
+        .strict_context_limit = true,
+    }, 131_072, 512, &dummy_w);
+    try testing.expectEqual(@as(usize, 131_072), strict_cfg.max_context_tokens);
+    try testing.expect(strict_cfg.strict_context_limit);
+}
+
+test "P7-EVAL-needles-timely: separates per-layer timely recall from final-layer and later union" {
+    var req = [_]u32{ 10, 20 };
+    var key_b = [_]u32{10};
+    var val_b = [_]u32{20};
+    var ans = "ALPHA".*;
+    var gid = "grp0".*;
+    var empty_toks = [_]u32{};
+    var empty_needles = [_]p6n.NeedleRecord{};
+    var empty_dist = [_]p6n.DistractorRecord{};
+    const trial = p6n.HardNeedleTrial{
+        .trial_id = 0,
+        .category = .single_opaque,
+        .primary_stratum = .mid,
+        .query_style = .concise_colon,
+        .straddle_target = .intra_block,
+        .source_group_id = &gid,
+        .haystack_domain = .fineweb_edu,
+        .prefix_group_idx = 0,
+        .query_variant_idx = 0,
+        .prompt_tokens = &empty_toks,
+        .prompt_sha256 = @splat('0'),
+        .expected_answer = &ans,
+        .needles = &empty_needles,
+        .distractors = &empty_dist,
+        .required_blocks = &req,
+        .key_blocks = &key_b,
+        .value_blocks = &val_b,
+        .eligible_blocks_at_end = 100,
+        .pinned_sink_blocks = 1,
+        .swa_window = 512,
+        .block_size = 16,
+        .any_value_straddles = false,
+    };
+
+    // Suppose layer 0 recalls both {10, 20} at step 0, while final layer 15 only recalls {10} at step 0
+    // and picks up {20} only later during decode.
+    const timely_all = p6n.scoreRecallBreakdown(&trial, &.{ 10, 20 });
+    const timely_final = p6n.scoreRecallBreakdown(&trial, &.{10});
+    const later_union = p6n.scoreRecallBreakdown(&trial, &.{ 10, 20 });
+
+    const outcomes = [_]p6n.CandidateNeedleOutcome{.{
+        .trial_id = 0,
+        .correct = true,
+        .prefill_recall = timely_final,
+        .decode_union_recall = later_union,
+        .decode_min_step_rec_blk = 0.5,
+        .decode_steps_measured = 4,
+        .timely_all_layers_recall = timely_all,
+        .timely_final_layer_recall = timely_final,
+        .prefill_all_layers_recall = timely_all,
+        .decode_union_all_layers_recall = later_union,
+        .decode_min_step_all_layers_rec_blk = 1.0,
+        .ckv_hits = 10,
+        .ckv_misses = 0,
+        .ckv_evictions = 0,
+        .lower_enc_decode_dispatches = 0,
+        .prefill_ms = 1.0,
+        .decode_ms = 1.0,
+        .emitted_tokens = 5,
+    }};
+
+    const sum = p6n.summarizeNeedleOutcomes(&.{trial}, &outcomes, null);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), sum.timely_all_layers_rec_blk_mean, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), sum.timely_all_layers_all_req_rate, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), sum.timely_final_layer_rec_blk_mean, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), sum.timely_final_layer_all_req_rate, 1e-12);
+}

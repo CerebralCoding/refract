@@ -5069,36 +5069,7 @@ fn runWspPipeline(
 // ============================================================================
 
 fn parseP6CellKind(raw: []const u8) ?conversion.phase6_oracle.G1CellKind {
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    const K = conversion.phase6_oracle.G1CellKind;
-    if (std.ascii.eqlIgnoreCase(s, "dd")) return .dd;
-    if (std.ascii.eqlIgnoreCase(s, "fd")) return .fd;
-    if (std.ascii.eqlIgnoreCase(s, "bd")) return .bd;
-    if (std.ascii.eqlIgnoreCase(s, "fm")) return .fm;
-    if (std.ascii.eqlIgnoreCase(s, "bm")) return .bm;
-    if (std.ascii.eqlIgnoreCase(s, "fo_shared_lag1") or std.ascii.eqlIgnoreCase(s, "fo_lag1")) return .fo_shared_lag1;
-    if (std.ascii.eqlIgnoreCase(s, "bo_shared_lag1") or std.ascii.eqlIgnoreCase(s, "bo_lag1")) return .bo_shared_lag1;
-    if (std.ascii.eqlIgnoreCase(s, "fo_shared_lag0") or std.ascii.eqlIgnoreCase(s, "fo_lag0")) return .fo_shared_lag0;
-    if (std.ascii.eqlIgnoreCase(s, "bo_shared_lag0") or std.ascii.eqlIgnoreCase(s, "bo_lag0")) return .bo_shared_lag0;
-    if (std.ascii.eqlIgnoreCase(s, "fo_perlayer_lag0") or std.ascii.eqlIgnoreCase(s, "fo")) return .fo_perlayer_lag0;
-    if (std.ascii.eqlIgnoreCase(s, "bo_perlayer_lag0") or std.ascii.eqlIgnoreCase(s, "bo")) return .bo_perlayer_lag0;
-    if (std.ascii.eqlIgnoreCase(s, "ff")) return .ff;
-    if (std.ascii.eqlIgnoreCase(s, "bf")) return .bf;
-    if (std.ascii.eqlIgnoreCase(s, "f0")) return .f0;
-    if (std.ascii.eqlIgnoreCase(s, "f_rand") or std.ascii.eqlIgnoreCase(s, "frand")) return .f_rand;
-    if (std.ascii.eqlIgnoreCase(s, "fi_exact")) return .fi_exact;
-    if (std.ascii.eqlIgnoreCase(s, "fi_int8_allhit") or std.ascii.eqlIgnoreCase(s, "fi_int8")) return .fi_int8_allhit;
-    if (std.ascii.eqlIgnoreCase(s, "bi_exact")) return .bi_exact;
-    if (std.ascii.eqlIgnoreCase(s, "bi_int8_allhit") or std.ascii.eqlIgnoreCase(s, "bi_int8")) return .bi_int8_allhit;
-    if (std.ascii.eqlIgnoreCase(s, "fc_open_loop") or std.ascii.eqlIgnoreCase(s, "fc_open")) return .fc_open_loop;
-    if (std.ascii.eqlIgnoreCase(s, "fc_closed_loop") or std.ascii.eqlIgnoreCase(s, "fc_closed") or std.ascii.eqlIgnoreCase(s, "fc")) return .fc_closed_loop;
-    if (std.ascii.eqlIgnoreCase(s, "bc_closed_loop") or std.ascii.eqlIgnoreCase(s, "bc")) return .bc_closed_loop;
-    if (std.ascii.eqlIgnoreCase(s, "fbg_none")) return .fbg_none;
-    if (std.ascii.eqlIgnoreCase(s, "fbg_mean")) return .fbg_mean;
-    if (std.ascii.eqlIgnoreCase(s, "fbg_hier_adaptive")) return .fbg_hier_adaptive;
-    if (std.ascii.eqlIgnoreCase(s, "fbg_hier_l2")) return .fbg_hier_l2;
-    _ = K;
-    return null;
+    return conversion.phase6_oracle.parseG1CellKind(raw);
 }
 
 fn loadPhotonWeightsP6(
@@ -5363,16 +5334,24 @@ fn runPhase6G1OracleCli(
 
     const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
     const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
-    const eff_max_ctx: usize = @max(opts.phase2_max_context, loaded.prompt_len + loaded.cont_len + 64);
+    const alloc_scope = try conversion.phase3_eval.AllocationScope.resolve(
+        loaded.prompt_len,
+        loaded.cont_len,
+        opts.phase2_max_context,
+        64,
+        @as(usize, weights.checkpoint_max_seq_len),
+        false,
+    );
+    const eff_max_ctx: usize = alloc_scope.session_capacity;
     const turn_trig = try resolveP6TurnTriggerTokensFromOpts(allocator, io, opts);
 
     try out.print(
-        "[P6-G1] Evaluating {d} cell(s) on {d} dev window(s) (prompt={d}, cont={d}, W={d}, K={d}, Q={d}, cap={d} MiB)\n",
-        .{ cells.items.len, win_slices.len, loaded.prompt_len, loaded.cont_len, eff_swa, eff_k, opts.p5_group_q, opts.phase4_kv_cap_mib },
+        "[P6-G1] Evaluating {d} cell(s) on {d} dev window(s) (prompt={d}, cont={d}, scored={d}, last_pos={d}, req_ctx={d}, session_cap={d}, rfrt_limit={d}, pad={d}, W={d}, K={d}, Q={d}, route_q={d}, cap={d} MiB)\n",
+        .{ cells.items.len, win_slices.len, alloc_scope.prompt_len, alloc_scope.cont_len, alloc_scope.scored_len, alloc_scope.last_pos_consumed, alloc_scope.requested_max_context, alloc_scope.session_capacity, alloc_scope.rfrt_limit, alloc_scope.alloc_padding, eff_swa, eff_k, opts.p5_group_q, opts.p6_prefill_route_q, opts.phase4_kv_cap_mib },
     );
 
-    var recorded_traces: ?[]p6.RecordedBlockTrace = null;
-    defer if (recorded_traces) |rt| {
+    var recorded_layer_traces: ?[]metal.photon_runtime.RecordedLayerBlockTrace = null;
+    defer if (recorded_layer_traces) |rt| {
         for (rt) |*t| t.deinit();
         allocator.free(rt);
     };
@@ -5391,18 +5370,20 @@ fn runPhase6G1OracleCli(
 
     for (cells.items) |ck| {
         const is_open = ck.trajectoryMode() == .open_loop_trace_replay;
-        if (is_open and recorded_traces == null) {
-            // Auto-record matched closed-loop FM trace before open-loop cells if FM wasn't run earlier.
-            const rec_buf = try allocator.alloc(p6.RecordedBlockTrace, win_slices.len);
+        if (is_open and recorded_layer_traces == null) {
+            // Live compressed layer-aware recorder: record from `FC_closed_loop` under `p6_g2b_ckv_i8`
+            // (eliminates `FM` vs `compressed_kv_int8` conflict) or `FM` on non-G2-B routers.
+            const rec_cell: p6.G1CellKind = if (opts.phase3_router_mode == .p6_g2b_ckv_i8) .fc_closed_loop else .fm;
+            const rec_buf = try allocator.alloc(metal.photon_runtime.RecordedLayerBlockTrace, win_slices.len);
             errdefer allocator.free(rec_buf);
-            var rec_res = try p6.evalG1CellOnWindows(
+            var rec_res = try p6.evalG1CellOnWindowsWithLayerTraces(
                 allocator,
                 &device,
                 &kernels,
                 &int8_kernels,
                 &weights,
                 .{
-                    .cell = .fm,
+                    .cell = rec_cell,
                     .max_context_tokens = eff_max_ctx,
                     .swa_window = eff_swa,
                     .sparse_recall_k = eff_k,
@@ -5429,7 +5410,7 @@ fn runPhase6G1OracleCli(
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                     .p6_prefill_route_q = opts.p6_prefill_route_q,
-                    .capture_exact_kv = true,
+                    .capture_exact_kv = false,
                 },
                 win_slices,
                 loaded.prompt_len,
@@ -5439,18 +5420,20 @@ fn runPhase6G1OracleCli(
                 rec_buf,
             );
             rec_res.deinit();
-            recorded_traces = rec_buf;
+            recorded_layer_traces = rec_buf;
         }
 
-        const want_record = (!is_open and recorded_traces == null and (ck == .fm or ck == .bm));
-        const out_trace_buf: ?[]p6.RecordedBlockTrace = if (want_record)
-            try allocator.alloc(p6.RecordedBlockTrace, win_slices.len)
+        const want_record = (!is_open and recorded_layer_traces == null and
+            (ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .bb or ck == .fm or ck == .bm));
+        const out_trace_buf: ?[]metal.photon_runtime.RecordedLayerBlockTrace = if (want_record)
+            try allocator.alloc(metal.photon_runtime.RecordedLayerBlockTrace, win_slices.len)
         else
             null;
         errdefer if (out_trace_buf) |ot| allocator.free(ot);
 
         const want_analyze = opts.p6_analyze_final_step and (ck == .dd or ck == .fm or ck == .bm or ck == .fo_perlayer_lag0 or ck == .bo_perlayer_lag0);
-        var res = try p6.evalG1CellOnWindows(
+        const need_exact_kv_cap = want_analyze or ck == .dd or ck == .fd or ck == .bd or ck == .fo_shared_lag1 or ck == .bo_shared_lag1 or ck == .fo_shared_lag0 or ck == .bo_shared_lag0 or ck == .fo_perlayer_lag0 or ck == .bo_perlayer_lag0 or ck == .fi_exact or ck == .bi_exact or ck == .fbg_none or ck == .fbg_mean or ck == .fbg_hier_adaptive or ck == .fbg_hier_l2;
+        var res = try p6.evalG1CellOnWindowsWithLayerTraces(
             allocator,
             &device,
             &kernels,
@@ -5484,17 +5467,17 @@ fn runPhase6G1OracleCli(
                 .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                 .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                 .p6_prefill_route_q = opts.p6_prefill_route_q,
-                .capture_exact_kv = true,
+                .capture_exact_kv = need_exact_kv_cap,
             },
             win_slices,
             loaded.prompt_len,
             loaded.cont_len,
             want_analyze,
-            if (is_open) recorded_traces else null,
+            if (is_open) recorded_layer_traces else null,
             out_trace_buf,
         );
         defer res.deinit();
-        if (out_trace_buf) |ot| recorded_traces = ot;
+        if (out_trace_buf) |ot| recorded_layer_traces = ot;
 
         switch (ck) {
             .dd => nll_dd = res.pooled_nll,
@@ -5537,7 +5520,7 @@ fn runPhase6G1OracleCli(
             );
         } else {
             try out.print(
-                "  {s: <18} [{s: <22}] nll={d:.6} ppl={d:.3} hits={d} misses={d} demote={d} ({d:.1}ms)\n",
+                "  {s: <18} [{s: <22}] nll={d:.6} ppl={d:.3} hits={d} misses={d} demote={d} sl={d}/{d} sel={d}/{d}(ev={d}) deliv_ex={d} deliv_bg={d} ovf={d} ({d:.1}ms)\n",
                 .{
                     ck.name(),
                     ck.trajectoryMode().name(),
@@ -5546,6 +5529,14 @@ fn runPhase6G1OracleCli(
                     res.total_cache_hits,
                     res.total_cache_misses,
                     res.total_cache_demotions,
+                    res.total_p6_shortlist_resident,
+                    res.total_p6_shortlist_total,
+                    res.total_p6_selected_resident,
+                    res.total_p6_selected_total,
+                    res.total_p6_selected_evicted,
+                    res.total_p6_delivered_exact_blocks,
+                    res.total_p6_delivered_bg_nodes,
+                    res.total_p6_bg_overflow_drops,
                     res.elapsed_ms,
                 },
             );

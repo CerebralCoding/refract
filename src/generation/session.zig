@@ -17,6 +17,8 @@ pub const GenerationError = error{
     InvalidSessionConfig,
     RequiredBlockNotEligible,
     OracleModeForbiddenInLock,
+    CompressedKvUnexpectedMiss,
+    CounterRegression,
 };
 
 pub const Error = GenerationError ||
@@ -538,6 +540,9 @@ pub const SessionConfig = struct {
     /// `p5_router_mode != .legacy`, or `p5_cache_policy != .recency_ring`) and preserves
     /// `.stateless_halo_fallback` for legacy Phase IV / P5-G0 regression tests.
     compressed_kv_miss_policy: ?CompressedKvMissPolicy = null,
+    /// Diagnostic ONLY (Phase VII G1 `FI_INT8_ALLHIT`): when `true`, any `compressed_kv_int8` cache miss
+    /// fails closed with `error.CompressedKvUnexpectedMiss` instead of demoting to bg or falling back to halo.
+    fail_closed_on_compressed_miss: bool = false,
     /// Diagnostic ONLY (P6-G1): opt-in causal retrieval intervention or 0-lag/per-layer exact-mass decode oracle.
     /// Default `.none` preserves 100% production behavior and fails closed in locked confirmation mode.
     phase6_oracle_intervention: Phase6OracleIntervention = .none,

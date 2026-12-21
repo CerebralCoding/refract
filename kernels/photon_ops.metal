@@ -420,6 +420,10 @@ struct P6SubmodularTopKParams {
     uint use_xlayer;       // 1 => combine u_eff = max(u_layer, xlayer_alpha * u_xlayer) & update u_xlayer post-loop
     uint decay_xlayer;     // 1 => decay u_xlayer by sticky_gamma once (layer_ord == 0); 0 => monotonic max only
     float xlayer_alpha;    // in [0, 1]
+    uint router_meta_words; // length of out_router_meta in u32 words (>= 16 enables P7 telemetry; >= 32 enables per-layer ck)
+    uint record_layer_ord;  // < 16 => write ck into out_router_meta[16 + record_layer_ord]; 0xFFFFFFFFu => disabled
+    uint _pad_p7_0;
+    uint _pad_p7_1;
 };
 
 struct CausalSdpaSwaCkvI8BgIndirectParams {
@@ -6653,9 +6657,11 @@ inline uint p6_emit_disjoint_hier_bg(
     float log_l0,
     uint bg_out_cap,
     device uint* out_bg_node_ids,
-    device float* out_bg_log_w
+    device float* out_bg_log_w,
+    thread uint* out_overflow_drops
 ) {
-    if (elig_blocks == 0u || bg_out_cap == 0u) {
+    *out_overflow_drops = 0u;
+    if (elig_blocks == 0u) {
         return 0u;
     }
     const float log_l1 = log_l0 + 2.7725887222f; // log(16)
@@ -6663,6 +6669,7 @@ inline uint p6_emit_disjoint_hier_bg(
     const float log_l3 = log_l0 + 8.3177661667f; // log(4096)
 
     uint bg_cnt = 0u;
+    uint drops = 0u;
     const uint n_l3 = (elig_blocks + 4095u) >> 12;
     for (uint g3 = 0u; g3 < n_l3; ++g3) {
         const uint lo3 = g3 << 12;
@@ -6672,6 +6679,8 @@ inline uint p6_emit_disjoint_hier_bg(
                 out_bg_node_ids[bg_cnt] = l3_base + g3;
                 out_bg_log_w[bg_cnt] = log_l3;
                 bg_cnt += 1u;
+            } else {
+                drops += 1u;
             }
             continue;
         }
@@ -6687,6 +6696,8 @@ inline uint p6_emit_disjoint_hier_bg(
                     out_bg_node_ids[bg_cnt] = l2_base + g2;
                     out_bg_log_w[bg_cnt] = log_l2;
                     bg_cnt += 1u;
+                } else {
+                    drops += 1u;
                 }
                 continue;
             }
@@ -6702,6 +6713,8 @@ inline uint p6_emit_disjoint_hier_bg(
                         out_bg_node_ids[bg_cnt] = l1_base + g1;
                         out_bg_log_w[bg_cnt] = log_l1;
                         bg_cnt += 1u;
+                    } else {
+                        drops += 1u;
                     }
                     continue;
                 }
@@ -6714,11 +6727,14 @@ inline uint p6_emit_disjoint_hier_bg(
                         out_bg_node_ids[bg_cnt] = b;
                         out_bg_log_w[bg_cnt] = log_l0;
                         bg_cnt += 1u;
+                    } else {
+                        drops += 1u;
                     }
                 }
             }
         }
     }
+    *out_overflow_drops = drops;
     return bg_cnt;
 }
 
@@ -6785,6 +6801,7 @@ kernel void p6_select_submodular_topk_f32(
             out_router_meta[1] = 0u;
             out_router_meta[2] = 0u;
             out_router_meta[3] = 0u;
+            uint bg_drops = 0u;
             if (params.emit_hier_bg != 0u) {
                 const uint bg_cnt = p6_emit_disjoint_hier_bg(
                     tg_res_blks,
@@ -6796,10 +6813,26 @@ kernel void p6_select_submodular_topk_f32(
                     params.bg_l0_log_w,
                     params.bg_out_cap,
                     out_bg_node_ids,
-                    out_bg_log_w
+                    out_bg_log_w,
+                    &bg_drops
                 );
                 out_router_meta[4] = bg_cnt;
                 out_router_meta[5] += bg_cnt;
+            }
+            if (params.router_meta_words >= 16u) {
+                uint sl_res = 0u;
+                for (uint j = 0u; j < sl_cnt; ++j) {
+                    if (shortlist_slots[j] != 0xFFFFFFFFu) {
+                        sl_res += 1u;
+                    }
+                }
+                out_router_meta[7] += params.elig_blocks;
+                out_router_meta[8] += sl_cnt;
+                out_router_meta[9] += sl_res;
+                out_router_meta[13] += bg_drops;
+            }
+            if (params.record_layer_ord < 48u && params.router_meta_words >= 16u + params.record_layer_ord + 1u) {
+                out_router_meta[16u + params.record_layer_ord] = 0u;
             }
         }
         return;
@@ -7119,6 +7152,7 @@ kernel void p6_select_submodular_topk_f32(
         out_router_meta[1] = res_k;
         out_router_meta[2] = tg_adaptive_stopped;
         out_router_meta[3] = (ck >= k_cap && tg_adaptive_stopped == 0u) ? 1u : 0u;
+        uint bg_drops = 0u;
         if (params.emit_hier_bg != 0u) {
             const uint bg_cnt = p6_emit_disjoint_hier_bg(
                 tg_res_blks,
@@ -7130,12 +7164,31 @@ kernel void p6_select_submodular_topk_f32(
                 params.bg_l0_log_w,
                 params.bg_out_cap,
                 out_bg_node_ids,
-                out_bg_log_w
+                out_bg_log_w,
+                &bg_drops
             );
             out_router_meta[4] = bg_cnt;
             out_router_meta[5] += bg_cnt;
         }
         out_router_meta[6] += res_k;
+        if (params.router_meta_words >= 16u) {
+            uint sl_res = 0u;
+            for (uint j = 0u; j < sl_cnt; ++j) {
+                if (tg_sl_slot[j] != 0xFFFFFFFFu) {
+                    sl_res += 1u;
+                }
+            }
+            out_router_meta[7] += params.elig_blocks;
+            out_router_meta[8] += sl_cnt;
+            out_router_meta[9] += sl_res;
+            out_router_meta[10] += ck;
+            out_router_meta[11] += res_k;
+            out_router_meta[12] += (ck - res_k);
+            out_router_meta[13] += bg_drops;
+        }
+        if (params.record_layer_ord < 48u && params.router_meta_words >= 16u + params.record_layer_ord + 1u) {
+            out_router_meta[16u + params.record_layer_ord] = ck;
+        }
     }
 }
 

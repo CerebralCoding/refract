@@ -1005,6 +1005,16 @@ pub const MetalGpuStats = struct {
     p5_router_adaptive_stops: u64 = 0,
     p5_cache_promotions: u64 = 0,
     p5_cache_salience_admissions: u64 = 0,
+    /// Phase VII (G1): P6 G2-B eligibility/shortlist/residency/selection/delivery/overflow telemetry.
+    p6_eligible_blocks_sum: u64 = 0,
+    p6_shortlist_total: u64 = 0,
+    p6_shortlist_resident: u64 = 0,
+    p6_selected_total: u64 = 0,
+    p6_selected_resident: u64 = 0,
+    p6_selected_evicted: u64 = 0,
+    p6_delivered_exact_blocks: u64 = 0,
+    p6_delivered_bg_nodes: u64 = 0,
+    p6_bg_overflow_drops: u64 = 0,
     total_gpu_ns: u64 = 0,
     total_host_encode_ns: u64 = 0,
     total_host_submit_to_complete_ns: u64 = 0,
@@ -1012,6 +1022,22 @@ pub const MetalGpuStats = struct {
 
     pub fn reset(self: *MetalGpuStats) void {
         self.* = .{};
+    }
+
+    pub fn diffChecked(after: MetalGpuStats, before: MetalGpuStats) RuntimeError!MetalGpuStats {
+        var out: MetalGpuStats = .{};
+        inline for (@typeInfo(MetalGpuStats).@"struct".field_names) |fname| {
+            const a = @field(after, fname);
+            const b = @field(before, fname);
+            if (comptime std.mem.eql(u8, fname, "max_command_buffers_per_step")) {
+                if (a < b) return error.CounterRegression;
+                @field(out, fname) = a;
+            } else {
+                if (a < b) return error.CounterRegression;
+                @field(out, fname) = a - b;
+            }
+        }
+        return out;
     }
 };
 
@@ -1105,6 +1131,44 @@ pub const MetalMemoryReport = struct {
     recall_subsystem_total_allocated_bytes: u64 = 0,
 };
 
+pub const P6_ROUTER_META_WORDS: usize = 32;
+
+/// Phase VII (G1): Per-step layer-aware realized recall block trace across all full-attention layers.
+pub const RecordedLayerBlockStep = struct {
+    pos: usize = 0,
+    is_prefill: bool = false,
+    num_layers: usize = 0,
+    elig_end_blocks: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    counts: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    blocks: [MAX_STATE_PROBE_LAYERS][photon.MAX_SPARSE_RECALL_K]u32 = @splat(@splat(0)),
+    slot_gens: [MAX_STATE_PROBE_LAYERS][photon.MAX_SPARSE_RECALL_K]u64 = @splat(@splat(0)),
+};
+
+/// Phase VII (G1): Multi-step layer-aware trace recording & open-loop replay container.
+/// `steps` holds 1 entry per `captureCurrentLayerTraceStep` call (typically step 0 = final prefill,
+/// steps 1..N = decode steps); `prefill_microgroup_steps` preserves earlier causal prefill microgroups
+/// automatically when `setLayerTraceRecording(true)` is enabled so full prefill + decode replay is exact.
+pub const RecordedLayerBlockTrace = struct {
+    allocator: std.mem.Allocator,
+    num_layers: usize = 0,
+    steps: std.ArrayList(RecordedLayerBlockStep) = .empty,
+    prefill_microgroup_steps: std.ArrayList(RecordedLayerBlockStep) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, num_layers: usize) RecordedLayerBlockTrace {
+        return .{ .allocator = allocator, .num_layers = num_layers };
+    }
+
+    pub fn deinit(self: *RecordedLayerBlockTrace) void {
+        self.steps.deinit(self.allocator);
+        self.prefill_microgroup_steps.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *RecordedLayerBlockTrace) void {
+        self.steps.clearRetainingCapacity();
+        self.prefill_microgroup_steps.clearRetainingCapacity();
+    }
+};
+
 /// Compact GPU scratch buffers for Phase VI (P6-G2 Option G2-B) lag-0 two-stage router.
 /// Allocated ONLY when `sparse_router_mode == .p6_g2b_ckv_i8`.
 pub const P6RouterGpuScratch = struct {
@@ -1118,6 +1182,7 @@ pub const P6RouterGpuScratch = struct {
     router_meta: Buffer,
     selected_bitset: Buffer,
     dummy_mask_or_w: Buffer,
+    layer_selected_blocks: ?Buffer = null,
     bg_cap: usize,
     max_k: usize,
     max_shortlist: usize,
@@ -1150,7 +1215,7 @@ pub const P6RouterGpuScratch = struct {
         errdefer selected_slots.deinit();
         @memset(try selected_slots.asSliceMut(u32), router_p6.INVALID_CKV_SLOT);
 
-        var router_meta = try device.allocShared(8 * @sizeOf(u32));
+        var router_meta = try device.allocShared(P6_ROUTER_META_WORDS * @sizeOf(u32));
         errdefer router_meta.deinit();
         @memset(try router_meta.asSliceMut(u32), 0);
 
@@ -1170,6 +1235,7 @@ pub const P6RouterGpuScratch = struct {
             .router_meta = router_meta,
             .selected_bitset = selected_bitset,
             .dummy_mask_or_w = dummy_mask_or_w,
+            .layer_selected_blocks = null,
             .bg_cap = eff_bg,
             .max_k = eff_k,
             .max_shortlist = eff_sl,
@@ -1177,7 +1243,16 @@ pub const P6RouterGpuScratch = struct {
         };
     }
 
+    pub fn ensureLayerTraceBuffer(self: *P6RouterGpuScratch, device: *Device) RuntimeError!void {
+        if (self.layer_selected_blocks != null) return;
+        var buf = try device.allocShared(MAX_STATE_PROBE_LAYERS * self.max_k * @sizeOf(u32));
+        errdefer buf.deinit();
+        @memset(try buf.asSliceMut(u32), 0);
+        self.layer_selected_blocks = buf;
+    }
+
     pub fn deinit(self: *P6RouterGpuScratch) void {
+        if (self.layer_selected_blocks) |*b| b.deinit();
         self.dummy_mask_or_w.deinit();
         self.selected_bitset.deinit();
         self.router_meta.deinit();
@@ -1195,6 +1270,9 @@ pub const P6RouterGpuScratch = struct {
         if (self.selected_blocks.asSliceMut(u32)) |s| @memset(s, 0) else |_| {}
         if (self.selected_slots.asSliceMut(u32)) |s| @memset(s, router_p6.INVALID_CKV_SLOT) else |_| {}
         if (self.router_meta.asSliceMut(u32)) |s| @memset(s, 0) else |_| {}
+        if (self.layer_selected_blocks) |*b| {
+            if (b.asSliceMut(u32)) |s| @memset(s, 0) else |_| {}
+        }
     }
 
     pub fn allocatedBytes(self: *const P6RouterGpuScratch) u64 {
@@ -1207,7 +1285,8 @@ pub const P6RouterGpuScratch = struct {
             self.selected_slots.allocated_bytes +
             self.router_meta.allocated_bytes +
             self.selected_bitset.allocated_bytes +
-            self.dummy_mask_or_w.allocated_bytes;
+            self.dummy_mask_or_w.allocated_bytes +
+            (if (self.layer_selected_blocks) |*b| b.allocated_bytes else 0);
     }
 };
 
@@ -1225,6 +1304,8 @@ const P6G2bLayerSdpaCtx = struct {
     stage1_scores: BufferSlice,
     stage1_prio: BufferSlice,
     scratch: *const P6RouterGpuScratch,
+    selected_blocks_out: BufferSlice,
+    record_layer_ord: ?usize = null,
     elig_blocks: usize,
     block_size: usize,
     subblock_count: usize,
@@ -2783,6 +2864,17 @@ pub const MetalCausalSessionSnapshot = struct {
     last_logits: []f32 = &.{},
 
     counters: GenerationCounters = .{},
+    gpu_stats: MetalGpuStats = .{},
+    p6_router_meta_saved: [P6_ROUTER_META_WORDS]u32 = @splat(0),
+    p6_router_meta_len: usize = 0,
+    p6_selected_blocks_saved: []u32 = &.{},
+    p6_selected_slots_saved: []u32 = &.{},
+    p6_layer_selected_blocks_saved: []u32 = &.{},
+    last_used_layer_recall_blocks: [MAX_STATE_PROBE_LAYERS][photon.MAX_SPARSE_RECALL_K]u32 = @splat(@splat(0)),
+    last_used_layer_recall_counts: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    last_used_layer_elig_blocks: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    last_used_layer_valid: bool = false,
+    recorded_prefill_steps: []RecordedLayerBlockStep = &.{},
     sampler: generation.Sampler = undefined,
     swa_tokens_written: usize = 0,
     active_dec0_chunk_idx: usize = 0,
@@ -2872,6 +2964,10 @@ pub const MetalCausalSessionSnapshot = struct {
         if (self.history_tokens.len > 0) self.allocator.free(self.history_tokens);
         if (self.retained_tokens.len > 0) self.allocator.free(self.retained_tokens);
         if (self.last_logits.len > 0) self.allocator.free(self.last_logits);
+        if (self.p6_selected_blocks_saved.len > 0) self.allocator.free(self.p6_selected_blocks_saved);
+        if (self.p6_selected_slots_saved.len > 0) self.allocator.free(self.p6_selected_slots_saved);
+        if (self.p6_layer_selected_blocks_saved.len > 0) self.allocator.free(self.p6_layer_selected_blocks_saved);
+        if (self.recorded_prefill_steps.len > 0) self.allocator.free(self.recorded_prefill_steps);
 
         self.enc_kv = &.{};
         self.dec_kv = &.{};
@@ -2888,6 +2984,10 @@ pub const MetalCausalSessionSnapshot = struct {
         self.history_tokens = &.{};
         self.retained_tokens = &.{};
         self.last_logits = &.{};
+        self.p6_selected_blocks_saved = &.{};
+        self.p6_selected_slots_saved = &.{};
+        self.p6_layer_selected_blocks_saved = &.{};
+        self.recorded_prefill_steps = &.{};
         self.total_gpu_bytes = 0;
     }
 };
@@ -4593,14 +4693,14 @@ fn encodeP6G2bDecodeLayerAttention(
 
     // 4. Head-normalized capped-submodular Top-K (`F_tau^sticky(S)`) + bitset or GPU-native disjoint
     //    hierarchical bg frontier (`L3->L2->L1->L0` into `router_meta[4]`) + post-loop per-layer & xlayer sticky update
-    try kernels.encodeP6SelectSubmodularTopKFullXlayer(
+    try kernels.encodeP6SelectSubmodularTopKFullXlayerTraced(
         enc,
         BufferSlice.whole(&p6s.stage2_scores),
         BufferSlice.whole(&p6s.shortlist_blocks),
         BufferSlice.whole(&p6s.shortlist_slots),
         BufferSlice.whole(&p6s.shortlist_count),
         BufferSlice.whole(&p6s.dummy_mask_or_w),
-        BufferSlice.whole(&p6s.selected_blocks),
+        p6.selected_blocks_out,
         BufferSlice.whole(&p6s.selected_slots),
         BufferSlice.whole(&p6s.router_meta),
         BufferSlice.whole(&p6s.selected_bitset),
@@ -4632,6 +4732,7 @@ fn encodeP6G2bDecodeLayerAttention(
         p6.sticky_gamma,
         p6.sticky_beta,
         p6.xlayer_alpha,
+        p6.record_layer_ord,
     );
     enc.memoryBarrier();
 
@@ -6552,6 +6653,14 @@ pub const MetalSession = struct {
     p6_perlayer_decode_bg_counts: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
     p6_perlayer_decode_active: bool = false,
     p6_probe_q_only: bool = false,
+    // Phase VII (G1): Layer-aware realized recall block recording & open-loop replay state.
+    layer_trace_recording: bool = false,
+    fixed_layer_step_trace: ?*const RecordedLayerBlockTrace = null,
+    last_used_layer_recall_blocks: [MAX_STATE_PROBE_LAYERS][photon.MAX_SPARSE_RECALL_K]u32 = @splat(@splat(0)),
+    last_used_layer_recall_counts: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    last_used_layer_elig_blocks: [MAX_STATE_PROBE_LAYERS]usize = @splat(0),
+    last_used_layer_valid: bool = false,
+    recorded_prefill_steps: std.ArrayList(RecordedLayerBlockStep) = .empty,
     // P6-G0.2: Optional pre-free phase-boundary memory telemetry hook (null in production = zero overhead).
     memory_hook: ?memory_telemetry.MemoryPhaseHook = null,
     active_transient_scratch: [12]?*const Buffer = @splat(null),
@@ -7445,6 +7554,7 @@ pub const MetalSession = struct {
         if (self.compressed_kv_dst_slots) |*b| b.deinit();
         if (self.compressed_kv_write_slots) |*b| b.deinit();
         self.compressed_kv_pending_commits.deinit(self.allocator);
+        self.recorded_prefill_steps.deinit(self.allocator);
         if (self.router_raw_scores) |*b| b.deinit();
         if (self.router_block_scores) |*b| b.deinit();
         self.history_tokens.deinit(self.allocator);
@@ -7811,6 +7921,11 @@ pub const MetalSession = struct {
         self.p6_perlayer_decode_active = false;
         self.p6_perlayer_decode_counts = @splat(0);
         self.p6_perlayer_decode_bg_counts = @splat(0);
+        self.last_used_layer_recall_blocks = @splat(@splat(0));
+        self.last_used_layer_recall_counts = @splat(0);
+        self.last_used_layer_elig_blocks = @splat(0);
+        self.last_used_layer_valid = false;
+        self.recorded_prefill_steps.clearRetainingCapacity();
         if (self.g1_step_probe) |g1p| g1p.resetCapture();
 
         @memset(self.open_tokens, 0);
@@ -7839,6 +7954,7 @@ pub const MetalSession = struct {
         self.sampler.reset();
         self.penalty_state.clearRetainingCapacity();
         self.counters.reset();
+        self.gpu_stats.reset();
         self.prefill_profile.reset();
         self.in_prefill_profile_scope = false;
         self.last_prefill_cached_tokens = 0;
@@ -7960,6 +8076,11 @@ pub const MetalSession = struct {
             .open_tokens_len = self.open_tokens_len,
             .meta_pending_len = self.meta_pending_len,
             .counters = self.counters,
+            .gpu_stats = self.gpu_stats,
+            .last_used_layer_recall_blocks = self.last_used_layer_recall_blocks,
+            .last_used_layer_recall_counts = self.last_used_layer_recall_counts,
+            .last_used_layer_elig_blocks = self.last_used_layer_elig_blocks,
+            .last_used_layer_valid = self.last_used_layer_valid,
             .sampler = self.sampler,
             .swa_tokens_written = self.swa_tokens_written,
             .active_dec0_chunk_idx = self.active_dec0_chunk_idx,
@@ -8122,6 +8243,21 @@ pub const MetalSession = struct {
         if (self.history_tokens.items.len > 0) snap.history_tokens = try allocator.dupe(u32, self.history_tokens.items);
         if (self.retained_tokens.items.len > 0) snap.retained_tokens = try allocator.dupe(u32, self.retained_tokens.items);
         if (self.last_logits.len > 0) snap.last_logits = try allocator.dupe(f32, self.last_logits);
+        if (self.recorded_prefill_steps.items.len > 0) snap.recorded_prefill_steps = try allocator.dupe(RecordedLayerBlockStep, self.recorded_prefill_steps.items);
+        if (self.p6_router_scratch) |*p6s| {
+            const m = try p6s.router_meta.asSliceConst(u32);
+            const m_len = @min(m.len, P6_ROUTER_META_WORDS);
+            if (m_len > 0) @memcpy(snap.p6_router_meta_saved[0..m_len], m[0..m_len]);
+            snap.p6_router_meta_len = m_len;
+            const sb = try p6s.selected_blocks.asSliceConst(u32);
+            if (sb.len > 0) snap.p6_selected_blocks_saved = try allocator.dupe(u32, sb);
+            const ss = try p6s.selected_slots.asSliceConst(u32);
+            if (ss.len > 0) snap.p6_selected_slots_saved = try allocator.dupe(u32, ss);
+            if (p6s.layer_selected_blocks) |*lsb| {
+                const lb = try lsb.asSliceConst(u32);
+                if (lb.len > 0) snap.p6_layer_selected_blocks_saved = try allocator.dupe(u32, lb);
+            }
+        }
 
         return snap;
     }
@@ -8266,6 +8402,36 @@ pub const MetalSession = struct {
             try idx.restoreSnapshot(si);
         }
         self.syncP6BlockToSlotFromDirectories();
+        if (self.p6_router_scratch) |*p6s| {
+            if (p6s.router_meta.asSliceMut(u32)) |m| {
+                @memset(m, 0);
+                const m_len = @min(snap.p6_router_meta_len, m.len);
+                if (m_len > 0) @memcpy(m[0..m_len], snap.p6_router_meta_saved[0..m_len]);
+            } else |_| {}
+            if (p6s.selected_blocks.asSliceMut(u32)) |sb| {
+                if (snap.p6_selected_blocks_saved.len == sb.len) {
+                    @memcpy(sb, snap.p6_selected_blocks_saved);
+                } else {
+                    @memset(sb, 0);
+                }
+            } else |_| {}
+            if (p6s.selected_slots.asSliceMut(u32)) |ss| {
+                if (snap.p6_selected_slots_saved.len == ss.len) {
+                    @memcpy(ss, snap.p6_selected_slots_saved);
+                } else {
+                    @memset(ss, router_p6.INVALID_CKV_SLOT);
+                }
+            } else |_| {}
+            if (p6s.layer_selected_blocks) |*lsb| {
+                if (lsb.asSliceMut(u32)) |lb| {
+                    if (snap.p6_layer_selected_blocks_saved.len == lb.len) {
+                        @memcpy(lb, snap.p6_layer_selected_blocks_saved);
+                    } else {
+                        @memset(lb, 0);
+                    }
+                } else |_| {}
+            }
+        }
         self.compressed_kv_write_cursor = snap.compressed_kv_write_cursor;
         if (self.causal_group_routes.len > 0) @memcpy(self.causal_group_routes, snap.causal_group_routes);
         self.causal_routes_invalidated_by_decode = snap.causal_routes_invalidated_by_decode;
@@ -8295,6 +8461,13 @@ pub const MetalSession = struct {
         if (self.last_logits.len > 0) @memcpy(self.last_logits, snap.last_logits);
 
         self.counters = snap.counters;
+        self.gpu_stats = snap.gpu_stats;
+        self.last_used_layer_recall_blocks = snap.last_used_layer_recall_blocks;
+        self.last_used_layer_recall_counts = snap.last_used_layer_recall_counts;
+        self.last_used_layer_elig_blocks = snap.last_used_layer_elig_blocks;
+        self.last_used_layer_valid = snap.last_used_layer_valid;
+        self.recorded_prefill_steps.clearRetainingCapacity();
+        if (snap.recorded_prefill_steps.len > 0) try self.recorded_prefill_steps.appendSlice(self.allocator, snap.recorded_prefill_steps);
         self.sampler = snap.sampler;
         self.swa_tokens_written = snap.swa_tokens_written;
         self.active_dec0_chunk_idx = snap.active_dec0_chunk_idx;
@@ -8401,6 +8574,11 @@ pub const MetalSession = struct {
         self.p6_perlayer_decode_active = false;
         self.p6_perlayer_decode_counts = @splat(0);
         self.p6_perlayer_decode_bg_counts = @splat(0);
+        self.last_used_layer_recall_blocks = @splat(@splat(0));
+        self.last_used_layer_recall_counts = @splat(0);
+        self.last_used_layer_elig_blocks = @splat(0);
+        self.last_used_layer_valid = false;
+        self.recorded_prefill_steps.clearRetainingCapacity();
         if (self.g1_step_probe) |g1p| g1p.resetCapture();
         self.open_tokens_len = 0;
         self.open_enc_counts = @splat(0);
@@ -8871,6 +9049,14 @@ pub const MetalSession = struct {
             BufferSlice.whole(&self.p6_xlayer_sticky.?)
         else
             BufferSlice.whole(&p6s.dummy_mask_or_w);
+        const rec_ord: ?usize = if (self.layer_trace_recording and p6s.layer_selected_blocks != null and full_ord < MAX_STATE_PROBE_LAYERS)
+            full_ord
+        else
+            null;
+        const sel_blks_out: BufferSlice = if (rec_ord) |ord|
+            BufferSlice.at(&p6s.layer_selected_blocks.?, @as(u64, @intCast(ord * p6s.max_k)) * @sizeOf(u32))
+        else
+            BufferSlice.whole(&p6s.selected_blocks);
 
         return .{
             .ext_k_min_i8 = ext_bufs.k_cache,
@@ -8885,6 +9071,8 @@ pub const MetalSession = struct {
             .stage1_scores = s1_scores,
             .stage1_prio = s1_prio,
             .scratch = p6s,
+            .selected_blocks_out = sel_blks_out,
+            .record_layer_ord = rec_ord,
             .elig_blocks = elig_blocks,
             .block_size = meta_stride,
             .subblock_count = p6SubblockCount(self.config),
@@ -8917,36 +9105,74 @@ pub const MetalSession = struct {
         };
     }
 
-    /// Flushes cumulative GPU-emitted hierarchical background node count (`router_meta[5]`)
-    /// and resident compressed-KV hit count (`router_meta[6]`) from the completed CB into
-    /// `gpu_stats` and resets both accumulators to 0.
+    /// Flushes cumulative GPU-emitted hierarchical background node count (`router_meta[5]`),
+    /// resident compressed-KV hit count (`router_meta[6]`), and Phase VII G1 routing telemetry
+    /// (`router_meta[7..13]`) from the completed CB into `gpu_stats` and resets all accumulators to 0.
     fn flushP6G2bHierBgStats(self: *MetalSession) void {
         if (self.config.sparse_router_mode != .p6_g2b_ckv_i8) return;
         const p6s = if (self.p6_router_scratch) |*s| s else return;
         const meta = p6s.router_meta.asSliceMut(u32) catch return;
         if (meta.len > 5 and meta[5] > 0) {
             self.gpu_stats.one_softmax_bg_chunks_attended += meta[5];
+            self.gpu_stats.p6_delivered_bg_nodes += meta[5];
             meta[5] = 0;
         }
         if (meta.len > 6 and meta[6] > 0) {
             self.gpu_stats.compressed_kv_hits += meta[6];
+            self.gpu_stats.p6_delivered_exact_blocks += meta[6];
             meta[6] = 0;
+        }
+        if (meta.len >= 14) {
+            self.gpu_stats.p6_eligible_blocks_sum += meta[7];
+            self.gpu_stats.p6_shortlist_total += meta[8];
+            self.gpu_stats.p6_shortlist_resident += meta[9];
+            self.gpu_stats.p6_selected_total += meta[10];
+            self.gpu_stats.p6_selected_resident += meta[11];
+            self.gpu_stats.p6_selected_evicted += meta[12];
+            self.gpu_stats.p6_bg_overflow_drops += meta[13];
+            for (7..14) |mi| meta[mi] = 0;
         }
     }
 
     /// Reads the already-completed shared-memory G2-B router outputs after a decode/prefill CB completes
-    /// (ZERO extra CBs, ZERO extra GPU waits) to keep `activeRecallBlocks()` up to date and feed
-    /// causal salience updates into `p6_cache_dir`.
+    /// (ZERO extra CBs, ZERO extra GPU waits) to keep `activeRecallBlocks()` / `activeRecallBlocksForLayer()`
+    /// up to date and feed causal salience updates into `p6_cache_dir`.
     fn syncP6G2bPostSubmitReadback(self: *MetalSession, step_id: u64, elig_blocks: usize) void {
         if (self.config.sparse_router_mode != .p6_g2b_ckv_i8 or elig_blocks == 0) return;
         self.flushP6G2bHierBgStats();
         const p6s = if (self.p6_router_scratch) |*s| s else return;
         const meta = p6s.router_meta.asSliceConst(u32) catch return;
-        const sel_blks = p6s.selected_blocks.asSliceConst(u32) catch return;
-        const ck: usize = @min(@as(usize, meta[0]), @min(sel_blks.len, photon.MAX_SPARSE_RECALL_K));
+        var ck: usize = 0;
+        var last_blks: []const u32 = &.{};
+        if (self.layer_trace_recording and p6s.layer_selected_blocks != null) {
+            const n_full = @min(self.numFullAttnLayers(), MAX_STATE_PROBE_LAYERS);
+            const all_layer_blks = p6s.layer_selected_blocks.?.asSliceConst(u32) catch return;
+            for (0..n_full) |ord| {
+                const c_ord: usize = if (meta.len > 16 + ord)
+                    @min(@as(usize, meta[16 + ord]), @min(p6s.max_k, photon.MAX_SPARSE_RECALL_K))
+                else
+                    0;
+                const row = all_layer_blks[ord * p6s.max_k ..][0..c_ord];
+                if (c_ord > 0) {
+                    @memcpy(self.last_used_layer_recall_blocks[ord][0..c_ord], row);
+                }
+                self.last_used_layer_recall_counts[ord] = c_ord;
+                self.last_used_layer_elig_blocks[ord] = elig_blocks;
+                if (ord + 1 == n_full) {
+                    ck = c_ord;
+                    last_blks = self.last_used_layer_recall_blocks[ord][0..c_ord];
+                }
+            }
+            self.last_used_layer_valid = (n_full > 0);
+        } else {
+            const sel_blks = p6s.selected_blocks.asSliceConst(u32) catch return;
+            ck = @min(@as(usize, meta[0]), @min(sel_blks.len, photon.MAX_SPARSE_RECALL_K));
+            last_blks = sel_blks[0..ck];
+            self.last_used_layer_valid = false;
+        }
         if (ck > 0) {
-            @memcpy(self.resident_recall_blocks[0..ck], sel_blks[0..ck]);
-            @memcpy(self.last_used_recall_blocks[0..ck], sel_blks[0..ck]);
+            @memcpy(self.resident_recall_blocks[0..ck], last_blks[0..ck]);
+            @memcpy(self.last_used_recall_blocks[0..ck], last_blks[0..ck]);
         }
         self.resident_recall_count = ck;
         self.last_used_recall_count = ck;
@@ -8955,7 +9181,7 @@ pub const MetalSession = struct {
 
         if (self.p6_cache_dir) |*dir| {
             const cur_blk = self.swa_tokens_written / @max(self.cum_strides[self.weights.config.num_levels], 1);
-            for (sel_blks[0..ck]) |blk| {
+            for (last_blks[0..ck]) |blk| {
                 _ = dir.recordLookup(blk, cur_blk, true);
                 _ = dir.recordCausalSalience(step_id, blk, 1.0) catch {};
             }
@@ -9267,6 +9493,9 @@ pub const MetalSession = struct {
                 &missed_buf,
                 &self.gpu_stats,
             );
+            if (self.config.fail_closed_on_compressed_miss and fres.missed_count > 0) {
+                return error.CompressedKvUnexpectedMiss;
+            }
             total_exact = fres.resident_count;
             n_missed = fres.missed_count;
         } else {
@@ -9863,6 +10092,8 @@ pub const MetalSession = struct {
                             kept_blocks[n_kept] = one_res[0];
                             prefetched_ckv_slots[n_kept] = one_slot[0];
                             n_kept += 1;
+                        } else if (self.config.fail_closed_on_compressed_miss) {
+                            return error.CompressedKvUnexpectedMiss;
                         }
                     }
                 }
@@ -10084,6 +10315,8 @@ pub const MetalSession = struct {
                             dst_slots_i8[n_hits] = @intCast(dst_slot);
                             n_hits += 1;
                             self.gpu_stats.compressed_kv_hits += 1;
+                        } else if (self.config.fail_closed_on_compressed_miss) {
+                            return error.CompressedKvUnexpectedMiss;
                         } else if (!demote_misses) {
                             fallback_blocks[n_fallback] = blk;
                             fallback_dst_slots[n_fallback] = @intCast(dst_slot);
@@ -10124,6 +10357,9 @@ pub const MetalSession = struct {
                 } else if (!demote_misses) {
                     for (0..n_sel) |dst_slot| {
                         if (reuse_src_slot[dst_slot] != null) continue;
+                        if (repr_mode == .compressed_kv_int8 and self.config.fail_closed_on_compressed_miss) {
+                            return error.CompressedKvUnexpectedMiss;
+                        }
                         fallback_blocks[n_fallback] = self.pending_recall_blocks[dst_slot];
                         fallback_dst_slots[n_fallback] = @intCast(dst_slot);
                         n_fallback += 1;
@@ -11260,29 +11496,92 @@ pub const MetalSession = struct {
                 null;
             var bg_ctx_opt: ?MetalBgSummaryCtx = null;
             var bg_count_layer = bg_count_step;
-            if (self.p6_perlayer_decode_active and !disable_recall_and_bg and m == 1 and !dense_exact_mode and self.oracle_exact_k != null and self.recall_kv != null) {
+            if (self.p6_perlayer_decode_active and !disable_recall_and_bg and m == 1 and !dense_exact_mode and self.recall_kv != null and
+                (self.oracle_exact_k != null or (self.config.recall_repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null)))
+            {
                 const ord_pl = self.p5FullLayerOrdinal(layer_idx);
                 if (ord_pl < MAX_STATE_PROBE_LAYERS) {
                     const meta_pl = self.cum_strides[cfg.num_levels];
                     const n_pl = self.p6_perlayer_decode_counts[ord_pl];
                     recall_len_layer = n_pl * meta_pl;
                     if (n_pl > 0) {
-                        const okv = &self.oracle_exact_k.?;
                         const rkv = &self.recall_kv.?;
-                        const ok_bufs = try okv.layerBuffers(layer_idx);
                         const rkv_bufs = try rkv.layerBuffers(layer_idx);
-                        const kv_dim_pl = cfg.n_kv_heads * cfg.head_dim;
-                        const blk_bytes = @as(u64, @intCast(meta_pl * kv_dim_pl)) * @sizeOf(f32);
-                        for (0..n_pl) |dst_slot| {
-                            const blk: usize = self.p6_perlayer_decode_blocks[ord_pl][dst_slot];
-                            if ((blk + 1) * meta_pl > okv.capacity) continue;
-                            const src_off = @as(u64, @intCast(blk)) * blk_bytes;
-                            const dst_off = @as(u64, @intCast(dst_slot)) * blk_bytes;
-                            try encodeCopyFloats(self.kernels, enc, BufferSlice.at(ok_bufs.k_cache.buffer, ok_bufs.k_cache.offset + src_off), BufferSlice.at(rkv_bufs.k_cache.buffer, rkv_bufs.k_cache.offset + dst_off), meta_pl, kv_dim_pl);
-                            try encodeCopyFloats(self.kernels, enc, BufferSlice.at(ok_bufs.v_cache.buffer, ok_bufs.v_cache.offset + src_off), BufferSlice.at(rkv_bufs.v_cache.buffer, rkv_bufs.v_cache.offset + dst_off), meta_pl, kv_dim_pl);
+                        if (self.config.recall_repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null and
+                            self.p5_layer_ckv_src_slots != null and self.p5_layer_ckv_dst_slots != null and self.p5_layer_ckv_stride >= n_pl)
+                        {
+                            const ckv = &self.compressed_kv_i8.?;
+                            const ckv_bufs = try ckv.layerBuffers(layer_idx);
+                            const ckv_stride = self.p5_layer_ckv_stride;
+                            const all_src = try self.p5_layer_ckv_src_slots.?.asSliceMut(u32);
+                            const all_dst = try self.p5_layer_ckv_dst_slots.?.asSliceMut(u32);
+                            const src_slots = all_src[ord_pl * ckv_stride ..][0..ckv_stride];
+                            const dst_slots_i8 = all_dst[ord_pl * ckv_stride ..][0..ckv_stride];
+                            var n_hits_pl: usize = 0;
+                            for (0..n_pl) |dst_slot| {
+                                const blk: usize = self.p6_perlayer_decode_blocks[ord_pl][dst_slot];
+                                const hit_slot_opt: ?u32 = if (self.p6_cache_dir) |*dir| blk_l6: {
+                                    const lr = dir.lookup(blk);
+                                    break :blk_l6 if (lr.hit) lr.slot else null;
+                                } else if (self.p5_cache_dir) |*dir| blk_l5: {
+                                    const lr = dir.lookup(blk);
+                                    break :blk_l5 if (lr.hit) lr.slot else null;
+                                } else if (self.compressed_kv_index) |*idx|
+                                    idx.lookupSlot(blk)
+                                else
+                                    null;
+                                if (hit_slot_opt) |cslot| {
+                                    src_slots[n_hits_pl] = cslot;
+                                    dst_slots_i8[n_hits_pl] = @intCast(dst_slot);
+                                    n_hits_pl += 1;
+                                    self.gpu_stats.compressed_kv_hits += 1;
+                                } else if (self.config.fail_closed_on_compressed_miss) {
+                                    return error.CompressedKvUnexpectedMiss;
+                                }
+                            }
+                            if (n_hits_pl > 0) {
+                                const slot_byte_off = @as(u64, @intCast(ord_pl * ckv_stride)) * @sizeOf(u32);
+                                try self.kernels.encodeDequantizeKvBlocksI8ToF32(
+                                    enc,
+                                    ckv_bufs.k_cache,
+                                    ckv_bufs.v_cache,
+                                    ckv_bufs.k_scales.?,
+                                    ckv_bufs.v_scales.?,
+                                    BufferSlice.at(&self.p5_layer_ckv_src_slots.?, slot_byte_off),
+                                    BufferSlice.at(&self.p5_layer_ckv_dst_slots.?, slot_byte_off),
+                                    rkv_bufs.k_cache,
+                                    rkv_bufs.v_cache,
+                                    n_hits_pl,
+                                    meta_pl,
+                                    cfg.n_kv_heads,
+                                    cfg.head_dim,
+                                );
+                                enc.memoryBarrier();
+                                recall_len_layer = n_hits_pl * meta_pl;
+                                recall_bufs = rkv_bufs;
+                            } else {
+                                recall_len_layer = 0;
+                                recall_bufs = null;
+                            }
+                        } else if (self.oracle_exact_k != null) {
+                            const okv = &self.oracle_exact_k.?;
+                            const ok_bufs = try okv.layerBuffers(layer_idx);
+                            const kv_dim_pl = cfg.n_kv_heads * cfg.head_dim;
+                            const blk_bytes = @as(u64, @intCast(meta_pl * kv_dim_pl)) * @sizeOf(f32);
+                            for (0..n_pl) |dst_slot| {
+                                const blk: usize = self.p6_perlayer_decode_blocks[ord_pl][dst_slot];
+                                if ((blk + 1) * meta_pl > okv.capacity) continue;
+                                const src_off = @as(u64, @intCast(blk)) * blk_bytes;
+                                const dst_off = @as(u64, @intCast(dst_slot)) * blk_bytes;
+                                try encodeCopyFloats(self.kernels, enc, BufferSlice.at(ok_bufs.k_cache.buffer, ok_bufs.k_cache.offset + src_off), BufferSlice.at(rkv_bufs.k_cache.buffer, rkv_bufs.k_cache.offset + dst_off), meta_pl, kv_dim_pl);
+                                try encodeCopyFloats(self.kernels, enc, BufferSlice.at(ok_bufs.v_cache.buffer, ok_bufs.v_cache.offset + src_off), BufferSlice.at(rkv_bufs.v_cache.buffer, rkv_bufs.v_cache.offset + dst_off), meta_pl, kv_dim_pl);
+                            }
+                            enc.memoryBarrier();
+                            recall_bufs = rkv_bufs;
+                        } else {
+                            recall_len_layer = 0;
+                            recall_bufs = null;
                         }
-                        enc.memoryBarrier();
-                        recall_bufs = rkv_bufs;
                     } else {
                         recall_bufs = null;
                     }
@@ -12340,6 +12639,12 @@ pub const MetalSession = struct {
         const tile_boundary: usize = if (exact_token_route) span_end else ((a_group / eff_q) + 1) * eff_q;
         var subs: [64]CausalSubGroup = @splat(.{});
         var n_subs: usize = 0;
+        var sub_trace_steps: [64]RecordedLayerBlockStep = @splat(.{});
+        var non_zero_sync_trace_step = RecordedLayerBlockStep{
+            .pos = a_group,
+            .is_prefill = true,
+            .num_layers = @min(self.numFullAttnLayers(), MAX_STATE_PROBE_LAYERS),
+        };
         if (use_p6_g2b_zero_sync_prefill) {
             var s_cur: usize = span_start;
             while (s_cur < span_end) {
@@ -12704,7 +13009,7 @@ pub const MetalSession = struct {
                 const use_xlayer_single = !use_xlayer_decoupled and (self.p6_xlayer_sticky != null and self.config.p6_router_xlayer_alpha > 0.0);
                 const use_xlayer = use_xlayer_decoupled or use_xlayer_single;
 
-                for (subs[0..n_subs]) |sub| {
+                for (subs[0..n_subs], 0..) |sub, sub_i| {
                     const sub_m = sub.s_hi - sub.s_lo;
                     const row_off = sub.s_lo - span_start;
                     const q_sub = sliceRowOffset(q_tok, row_off, q_dim);
@@ -12822,14 +13127,22 @@ pub const MetalSession = struct {
                             self.config.p6_router_evicted_slack_bias,
                         );
                         enc.memoryBarrier();
-                        try self.kernels.encodeP6SelectSubmodularTopKFullXlayer(
+                        const rec_pref_ord: ?usize = if (self.layer_trace_recording and p6s.layer_selected_blocks != null and cur_full_ord < MAX_STATE_PROBE_LAYERS)
+                            cur_full_ord
+                        else
+                            null;
+                        const sel_blks_pref_out: BufferSlice = if (rec_pref_ord) |ord|
+                            BufferSlice.at(&p6s.layer_selected_blocks.?, @as(u64, @intCast(ord * p6s.max_k)) * @sizeOf(u32))
+                        else
+                            BufferSlice.whole(&p6s.selected_blocks);
+                        try self.kernels.encodeP6SelectSubmodularTopKFullXlayerTraced(
                             &enc,
                             BufferSlice.whole(&p6s.stage2_scores),
                             BufferSlice.whole(&p6s.shortlist_blocks),
                             BufferSlice.whole(&p6s.shortlist_slots),
                             BufferSlice.whole(&p6s.shortlist_count),
                             BufferSlice.whole(&p6s.dummy_mask_or_w),
-                            BufferSlice.whole(&p6s.selected_blocks),
+                            sel_blks_pref_out,
                             BufferSlice.whole(&p6s.selected_slots),
                             BufferSlice.whole(&p6s.router_meta),
                             BufferSlice.whole(&p6s.selected_bitset),
@@ -12861,6 +13174,7 @@ pub const MetalSession = struct {
                             self.config.p6_router_sticky_gamma,
                             self.config.p6_router_sticky_beta,
                             self.config.p6_router_xlayer_alpha,
+                            rec_pref_ord,
                         );
                         enc.memoryBarrier();
                         self.gpu_stats.p5_causal_prefill_route_evals += 1;
@@ -12911,8 +13225,10 @@ pub const MetalSession = struct {
                         }
 
                         // Persist incomplete sub-group routes so mid-subgroup `appendTokens` / `stepPrefillChunk`
-                        // continuations stay strictly P6-G4 invariant (NEVER entered on aligned body sub-groups).
-                        if (sub.is_incomplete) {
+                        // continuations stay strictly P6-G4 invariant (NEVER entered on aligned body sub-groups),
+                        // and capture per-subgroup layer trace when `layer_trace_recording` is enabled with `n_subs > 1`.
+                        const need_trace_sub_flush = self.layer_trace_recording and (n_subs > 1) and (cur_full_ord < MAX_STATE_PROBE_LAYERS);
+                        if (sub.is_incomplete or need_trace_sub_flush) {
                             enc.end();
                             enc_active = false;
                             const inc_sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "p6_g2b_sub_route_save");
@@ -12921,56 +13237,74 @@ pub const MetalSession = struct {
                             self.flushP6G2bHierBgStats();
 
                             const meta_inc = try p6s.router_meta.asSliceConst(u32);
-                            const sel_blks_inc = try p6s.selected_blocks.asSliceConst(u32);
+                            const sel_blks_inc: []const u32 = if (rec_pref_ord) |ord| blk_sb: {
+                                const all_lb = try p6s.layer_selected_blocks.?.asSliceConst(u32);
+                                break :blk_sb all_lb[ord * p6s.max_k ..][0..p6s.max_k];
+                            } else try p6s.selected_blocks.asSliceConst(u32);
                             const sel_slots_inc = try p6s.selected_slots.asSliceConst(u32);
                             const ck_inc: usize = @min(@as(usize, meta_inc[0]), @min(sel_blks_inc.len, photon.MAX_SPARSE_RECALL_K));
-                            route.* = .{
-                                .group_id = sub.sub_anchor,
-                                .hist_boundary = sub.h,
-                                .elig_blocks = sub.elig_blocks,
-                                .exact_count = ck_inc,
-                            };
-                            if (ck_inc > 0) {
-                                @memcpy(route.exact_blocks[0..ck_inc], sel_blks_inc[0..ck_inc]);
-                                @memcpy(route.exact_slots[0..ck_inc], sel_slots_inc[0..ck_inc]);
-                            }
-                            if (self.config.one_softmax_bg_mode != .none and active_bg_ids_ptr != null and active_bg_lw_ptr != null) {
-                                const all_ids = try active_bg_ids_ptr.?.asSliceMut(u32);
-                                const all_lw = try active_bg_lw_ptr.?.asSliceMut(f32);
-                                const layer_ids = all_ids[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
-                                const layer_lw = all_lw[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
-                                if (bg_use_hier_gpu) {
-                                    const bg_cnt_inc: usize = @min(@as(usize, meta_inc[4]), active_bg_stride);
-                                    const src_ids = try self.bg_frontier_ids.?.asSliceConst(u32);
-                                    const src_lw = try self.bg_log_w_buf.?.asSliceConst(f32);
-                                    if (bg_cnt_inc > 0) {
-                                        @memcpy(layer_ids[0..bg_cnt_inc], src_ids[0..bg_cnt_inc]);
-                                        @memcpy(layer_lw[0..bg_cnt_inc], src_lw[0..bg_cnt_inc]);
+                            if (self.layer_trace_recording and cur_full_ord < MAX_STATE_PROBE_LAYERS) {
+                                sub_trace_steps[sub_i].pos = sub.sub_anchor;
+                                sub_trace_steps[sub_i].is_prefill = true;
+                                sub_trace_steps[sub_i].num_layers = @min(self.numFullAttnLayers(), MAX_STATE_PROBE_LAYERS);
+                                sub_trace_steps[sub_i].elig_end_blocks[cur_full_ord] = sub.elig_blocks;
+                                sub_trace_steps[sub_i].counts[cur_full_ord] = ck_inc;
+                                if (ck_inc > 0) {
+                                    @memcpy(sub_trace_steps[sub_i].blocks[cur_full_ord][0..ck_inc], sel_blks_inc[0..ck_inc]);
+                                    for (0..ck_inc) |bi| {
+                                        sub_trace_steps[sub_i].slot_gens[cur_full_ord][bi] = self.lookupBlockSlotGeneration(sel_blks_inc[bi]);
                                     }
-                                    route.bg_count = bg_cnt_inc;
-                                    route.bg_unrefined = @intCast(bg_cnt_inc);
-                                    route.bg_use_indexed = (bg_cnt_inc > 0);
-                                } else {
-                                    const fsum = try buildDisjointBgFrontierChecked(
-                                        .mean,
-                                        sub.elig_blocks,
-                                        route.exact_blocks[0..route.exact_count],
-                                        null,
-                                        0,
-                                        self.bg_tree_l1_base,
-                                        self.bg_tree_l2_base,
-                                        B,
-                                        self.config.bg_log_w_bias,
-                                        layer_ids,
-                                        layer_lw,
-                                    );
-                                    route.bg_count = fsum.frontier_len;
-                                    route.bg_unrefined = @intCast(fsum.frontier_len);
-                                    route.bg_use_indexed = (fsum.frontier_len > 0);
                                 }
                             }
-                            if (is_final_subspan and sub.s_hi == span_end) {
-                                last_final_route = route.*;
+                            if (sub.is_incomplete) {
+                                route.* = .{
+                                    .group_id = sub.sub_anchor,
+                                    .hist_boundary = sub.h,
+                                    .elig_blocks = sub.elig_blocks,
+                                    .exact_count = ck_inc,
+                                };
+                                if (ck_inc > 0) {
+                                    @memcpy(route.exact_blocks[0..ck_inc], sel_blks_inc[0..ck_inc]);
+                                    @memcpy(route.exact_slots[0..ck_inc], sel_slots_inc[0..ck_inc]);
+                                }
+                                if (self.config.one_softmax_bg_mode != .none and active_bg_ids_ptr != null and active_bg_lw_ptr != null) {
+                                    const all_ids = try active_bg_ids_ptr.?.asSliceMut(u32);
+                                    const all_lw = try active_bg_lw_ptr.?.asSliceMut(f32);
+                                    const layer_ids = all_ids[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                                    const layer_lw = all_lw[cur_full_ord * active_bg_stride ..][0..active_bg_stride];
+                                    if (bg_use_hier_gpu) {
+                                        const bg_cnt_inc: usize = @min(@as(usize, meta_inc[4]), active_bg_stride);
+                                        const src_ids = try self.bg_frontier_ids.?.asSliceConst(u32);
+                                        const src_lw = try self.bg_log_w_buf.?.asSliceConst(f32);
+                                        if (bg_cnt_inc > 0) {
+                                            @memcpy(layer_ids[0..bg_cnt_inc], src_ids[0..bg_cnt_inc]);
+                                            @memcpy(layer_lw[0..bg_cnt_inc], src_lw[0..bg_cnt_inc]);
+                                        }
+                                        route.bg_count = bg_cnt_inc;
+                                        route.bg_unrefined = @intCast(bg_cnt_inc);
+                                        route.bg_use_indexed = (bg_cnt_inc > 0);
+                                    } else {
+                                        const fsum = try buildDisjointBgFrontierChecked(
+                                            .mean,
+                                            sub.elig_blocks,
+                                            route.exact_blocks[0..route.exact_count],
+                                            null,
+                                            0,
+                                            self.bg_tree_l1_base,
+                                            self.bg_tree_l2_base,
+                                            B,
+                                            self.config.bg_log_w_bias,
+                                            layer_ids,
+                                            layer_lw,
+                                        );
+                                        route.bg_count = fsum.frontier_len;
+                                        route.bg_unrefined = @intCast(fsum.frontier_len);
+                                        route.bg_use_indexed = (fsum.frontier_len > 0);
+                                    }
+                                }
+                                if (is_final_subspan and sub.s_hi == span_end) {
+                                    last_final_route = route.*;
+                                }
                             }
 
                             cmd = try self.device.beginCommandBuffer();
@@ -13009,6 +13343,9 @@ pub const MetalSession = struct {
                                     route.exact_slots[keep_cnt] = sl;
                                     keep_cnt += 1;
                                 } else {
+                                    if (self.config.fail_closed_on_compressed_miss) {
+                                        return error.CompressedKvUnexpectedMiss;
+                                    }
                                     missed_buf[missed_cnt] = blk;
                                     missed_cnt += 1;
                                 }
@@ -13181,6 +13518,9 @@ pub const MetalSession = struct {
                                 null,
                                 &self.gpu_stats,
                             );
+                            if (self.config.fail_closed_on_compressed_miss and fres.missed_count > 0) {
+                                return error.CompressedKvUnexpectedMiss;
+                            }
                             @memcpy(route.exact_blocks[0..fres.resident_count], filtered_p5p[0..fres.resident_count]);
                             route.exact_count = fres.resident_count;
                         }
@@ -13376,6 +13716,16 @@ pub const MetalSession = struct {
                         const sel_g2b = try p6s.selected_blocks.asSliceConst(u32);
                         const ck_g2b: usize = @min(@as(usize, meta_g2b[0]), @min(sel_g2b.len, photon.MAX_SPARSE_RECALL_K));
                         if (meta_g2b.len > 6) meta_g2b[6] = 0;
+                        if (meta_g2b.len >= 14) {
+                            self.gpu_stats.p6_eligible_blocks_sum += meta_g2b[7];
+                            self.gpu_stats.p6_shortlist_total += meta_g2b[8];
+                            self.gpu_stats.p6_shortlist_resident += meta_g2b[9];
+                            self.gpu_stats.p6_selected_total += meta_g2b[10];
+                            self.gpu_stats.p6_selected_resident += meta_g2b[11];
+                            self.gpu_stats.p6_selected_evicted += meta_g2b[12];
+                            self.gpu_stats.p6_bg_overflow_drops += meta_g2b[13];
+                            for (7..14) |mi| meta_g2b[mi] = 0;
+                        }
                         if (ck_g2b > 0) {
                             @memcpy(route.exact_blocks[0..ck_g2b], sel_g2b[0..ck_g2b]);
                         }
@@ -13467,6 +13817,20 @@ pub const MetalSession = struct {
                             route.exact_count = selectCausalGroupExactBlocks(elig_blocks, k_blk, @intCast(self.config.p5_pin_sink_blocks), null, &route.exact_blocks);
                         } else {
                             const targets_slice: []const u32 = if (rmode == .fixed_trace) blk_ft: {
+                                if (self.fixed_layer_step_trace) |lt| {
+                                    for (lt.prefill_microgroup_steps.items) |*pst| {
+                                        if (pst.pos == a_group and cur_full_ord < pst.num_layers) {
+                                            break :blk_ft pst.blocks[cur_full_ord][0..pst.counts[cur_full_ord]];
+                                        }
+                                    }
+                                    if (is_final_subspan) {
+                                        for (lt.steps.items) |*st| {
+                                            if (st.is_prefill and cur_full_ord < st.num_layers) {
+                                                break :blk_ft st.blocks[cur_full_ord][0..st.counts[cur_full_ord]];
+                                            }
+                                        }
+                                    }
+                                }
                                 if (is_final_subspan) {
                                     if (self.config.fixed_step_trace) |fst| {
                                         if (fst.len > 0) break :blk_ft fst[0];
@@ -13524,6 +13888,9 @@ pub const MetalSession = struct {
                         null,
                         &self.gpu_stats,
                     );
+                    if (self.config.fail_closed_on_compressed_miss and fres.missed_count > 0) {
+                        return error.CompressedKvUnexpectedMiss;
+                    }
                     @memcpy(route.exact_blocks[0..fres.resident_count], filtered_exact[0..fres.resident_count]);
                     route.exact_count = fres.resident_count;
                 }
@@ -13589,6 +13956,9 @@ pub const MetalSession = struct {
                         &missed_buf,
                         &self.gpu_stats,
                     );
+                    if (self.config.fail_closed_on_compressed_miss and fres.missed_count > 0) {
+                        return error.CompressedKvUnexpectedMiss;
+                    }
                     @memcpy(route.exact_blocks[0..fres.resident_count], filtered_exact[0..fres.resident_count]);
                     route.exact_count = fres.resident_count;
                     if (fres.missed_count > 0 and active_bg_ids_ptr != null and active_bg_lw_ptr != null) {
@@ -13605,6 +13975,16 @@ pub const MetalSession = struct {
                         }
                         route.bg_unrefined = @intCast(route.bg_count);
                         route.bg_use_indexed = (route.bg_count > 0);
+                    }
+                }
+            }
+            if (cur_full_ord < MAX_STATE_PROBE_LAYERS and elig_blocks > 0) {
+                non_zero_sync_trace_step.elig_end_blocks[cur_full_ord] = elig_blocks;
+                non_zero_sync_trace_step.counts[cur_full_ord] = route.exact_count;
+                if (route.exact_count > 0) {
+                    @memcpy(non_zero_sync_trace_step.blocks[cur_full_ord][0..route.exact_count], route.exact_blocks[0..route.exact_count]);
+                    for (0..route.exact_count) |bi| {
+                        non_zero_sync_trace_step.slot_gens[cur_full_ord][bi] = self.lookupBlockSlotGeneration(route.exact_blocks[bi]);
                     }
                 }
             }
@@ -13674,6 +14054,8 @@ pub const MetalSession = struct {
                                 dst_slots_i8[n_hits] = @intCast(dst_slot);
                                 n_hits += 1;
                                 self.gpu_stats.compressed_kv_hits += 1;
+                            } else if (self.config.fail_closed_on_compressed_miss) {
+                                return error.CompressedKvUnexpectedMiss;
                             } else if (!demote_mode) {
                                 fallback_blocks[n_fallback] = blk;
                                 fallback_dst_slots[n_fallback] = @intCast(dst_slot);
@@ -13705,6 +14087,9 @@ pub const MetalSession = struct {
                         }
                     } else if (!demote_mode) {
                         for (0..n_exact) |dst_slot| {
+                            if (repr_mode == .compressed_kv_int8 and self.config.fail_closed_on_compressed_miss) {
+                                return error.CompressedKvUnexpectedMiss;
+                            }
                             fallback_blocks[n_fallback] = route.exact_blocks[dst_slot];
                             fallback_dst_slots[n_fallback] = @intCast(dst_slot);
                             n_fallback += 1;
@@ -14029,6 +14414,102 @@ pub const MetalSession = struct {
         self.recordCommandTiming(sample, true, 1);
         if (use_p6_g2b_zero_sync_prefill) {
             self.flushP6G2bHierBgStats();
+            if (self.layer_trace_recording) {
+                const n_full_rec = @min(self.numFullAttnLayers(), MAX_STATE_PROBE_LAYERS);
+                if (n_subs == 1 and subs[0].elig_blocks > 0) {
+                    var step_rec = RecordedLayerBlockStep{
+                        .pos = subs[0].sub_anchor,
+                        .is_prefill = true,
+                        .num_layers = n_full_rec,
+                    };
+                    if (subs[0].needs_refresh) {
+                        const p6s = &self.p6_router_scratch.?;
+                        const meta_rec = p6s.router_meta.asSliceConst(u32) catch &.{};
+                        if (p6s.layer_selected_blocks) |*lsb| {
+                            const all_lb = lsb.asSliceConst(u32) catch &.{};
+                            for (0..n_full_rec) |ord| {
+                                const c_ord: usize = if (meta_rec.len > 16 + ord)
+                                    @min(@as(usize, meta_rec[16 + ord]), @min(p6s.max_k, photon.MAX_SPARSE_RECALL_K))
+                                else
+                                    0;
+                                step_rec.elig_end_blocks[ord] = subs[0].elig_blocks;
+                                step_rec.counts[ord] = c_ord;
+                                if (c_ord > 0 and (ord + 1) * p6s.max_k <= all_lb.len) {
+                                    @memcpy(step_rec.blocks[ord][0..c_ord], all_lb[ord * p6s.max_k ..][0..c_ord]);
+                                    for (0..c_ord) |bi| {
+                                        step_rec.slot_gens[ord][bi] = self.lookupBlockSlotGeneration(step_rec.blocks[ord][bi]);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        var ord: usize = 0;
+                        for (0..dec0_layers) |li| {
+                            if (cfg.decLayerIsGdn(0, li)) continue;
+                            if (ord >= n_full_rec) break;
+                            const r = &self.causal_group_routes[li];
+                            step_rec.elig_end_blocks[ord] = subs[0].elig_blocks;
+                            step_rec.counts[ord] = r.exact_count;
+                            if (r.exact_count > 0) {
+                                @memcpy(step_rec.blocks[ord][0..r.exact_count], r.exact_blocks[0..r.exact_count]);
+                                for (0..r.exact_count) |bi| {
+                                    step_rec.slot_gens[ord][bi] = self.lookupBlockSlotGeneration(r.exact_blocks[bi]);
+                                }
+                            }
+                            ord += 1;
+                        }
+                    }
+                    try self.recorded_prefill_steps.append(self.allocator, step_rec);
+                    if (is_final_subspan) {
+                        self.last_used_layer_recall_blocks = step_rec.blocks;
+                        self.last_used_layer_recall_counts = step_rec.counts;
+                        self.last_used_layer_elig_blocks = step_rec.elig_end_blocks;
+                        self.last_used_layer_valid = (n_full_rec > 0);
+                    }
+                } else if (n_subs > 1) {
+                    var last_valid_sub: ?usize = null;
+                    for (subs[0..n_subs], 0..) |sub, si| {
+                        if (sub.elig_blocks == 0) continue;
+                        if (sub_trace_steps[si].num_layers == 0) {
+                            sub_trace_steps[si].pos = sub.sub_anchor;
+                            sub_trace_steps[si].is_prefill = true;
+                            sub_trace_steps[si].num_layers = n_full_rec;
+                            var ord: usize = 0;
+                            for (0..dec0_layers) |li| {
+                                if (cfg.decLayerIsGdn(0, li)) continue;
+                                if (ord >= n_full_rec) break;
+                                const r = &self.causal_group_routes[li];
+                                sub_trace_steps[si].elig_end_blocks[ord] = sub.elig_blocks;
+                                sub_trace_steps[si].counts[ord] = r.exact_count;
+                                if (r.exact_count > 0) {
+                                    @memcpy(sub_trace_steps[si].blocks[ord][0..r.exact_count], r.exact_blocks[0..r.exact_count]);
+                                }
+                                ord += 1;
+                            }
+                        }
+                        try self.recorded_prefill_steps.append(self.allocator, sub_trace_steps[si]);
+                        last_valid_sub = si;
+                    }
+                    if (is_final_subspan) {
+                        if (last_valid_sub) |lsi| {
+                            self.last_used_layer_recall_blocks = sub_trace_steps[lsi].blocks;
+                            self.last_used_layer_recall_counts = sub_trace_steps[lsi].counts;
+                            self.last_used_layer_elig_blocks = sub_trace_steps[lsi].elig_end_blocks;
+                            self.last_used_layer_valid = (n_full_rec > 0);
+                        }
+                    }
+                }
+            }
+        } else if (elig_blocks > 0) {
+            if (self.layer_trace_recording) {
+                try self.recorded_prefill_steps.append(self.allocator, non_zero_sync_trace_step);
+            }
+            if (is_final_subspan) {
+                self.last_used_layer_recall_blocks = non_zero_sync_trace_step.blocks;
+                self.last_used_layer_recall_counts = non_zero_sync_trace_step.counts;
+                self.last_used_layer_elig_blocks = non_zero_sync_trace_step.elig_end_blocks;
+                self.last_used_layer_valid = (non_zero_sync_trace_step.num_layers > 0);
+            }
         }
         self.commitPendingCompressedKvWrites();
 
@@ -14079,11 +14560,20 @@ pub const MetalSession = struct {
                     if (last_sub.needs_refresh) {
                         const p6s = &self.p6_router_scratch.?;
                         const meta_z = p6s.router_meta.asSliceConst(u32) catch &.{};
-                        const sel_z = p6s.selected_blocks.asSliceConst(u32) catch &.{};
-                        if (meta_z.len > 0) {
-                            final_count_z = @min(@as(usize, meta_z[0]), @min(sel_z.len, photon.MAX_SPARSE_RECALL_K));
+                        const n_full_z = @min(self.numFullAttnLayers(), MAX_STATE_PROBE_LAYERS);
+                        if (self.layer_trace_recording and self.last_used_layer_valid and n_full_z > 0) {
+                            const last_ord = n_full_z - 1;
+                            final_count_z = self.last_used_layer_recall_counts[last_ord];
                             if (final_count_z > 0) {
-                                @memcpy(final_blocks_z[0..final_count_z], sel_z[0..final_count_z]);
+                                @memcpy(final_blocks_z[0..final_count_z], self.last_used_layer_recall_blocks[last_ord][0..final_count_z]);
+                            }
+                        } else {
+                            const sel_z = p6s.selected_blocks.asSliceConst(u32) catch &.{};
+                            if (meta_z.len > 0) {
+                                final_count_z = @min(@as(usize, meta_z[0]), @min(sel_z.len, photon.MAX_SPARSE_RECALL_K));
+                                if (final_count_z > 0) {
+                                    @memcpy(final_blocks_z[0..final_count_z], sel_z[0..final_count_z]);
+                                }
                             }
                         }
                     } else if (last_final_route.group_id == last_sub.sub_anchor) {
@@ -14198,7 +14688,7 @@ pub const MetalSession = struct {
                 self.last_used_recall_blocks = final_blocks;
                 self.last_used_recall_count = final_count;
                 self.last_eligible_blocks = elig_blocks;
-                if (self.config.sparse_router_mode == .fixed_trace and self.config.fixed_step_trace != null) {
+                if (self.config.sparse_router_mode == .fixed_trace and (self.config.fixed_step_trace != null or self.fixed_layer_step_trace != null)) {
                     self.fixed_step_trace_cursor = 1;
                 }
                 if (!self.isDenseExactDecode()) {
@@ -15822,6 +16312,10 @@ pub const MetalSession = struct {
         if (prompt.len > self.config.max_context_tokens) {
             return error.ContextLengthExceeded;
         }
+        self.recorded_prefill_steps.clearRetainingCapacity();
+        self.last_used_layer_valid = false;
+        self.last_used_layer_recall_counts = @splat(0);
+        self.last_used_layer_elig_blocks = @splat(0);
 
         const cfg = &self.weights.config;
         for (prompt) |tok| {
@@ -20020,8 +20514,151 @@ pub const MetalSession = struct {
         const elig = if (self.bg_summary_kv != null) @min(elig_raw, self.bg_blocks_written) else elig_raw;
         const k_blk: usize = @intCast(self.effective_sparse_recall_k);
 
-        // 1. Open-loop multi-step fixed trace replay.
+        // 1. Open-loop multi-step fixed trace replay (layer-aware `fixed_layer_step_trace` or legacy `fixed_step_trace`).
         if (self.config.sparse_router_mode == .fixed_trace) {
+            if (self.fixed_layer_step_trace) |lt| {
+                if (lt.steps.items.len > 0 and elig > 0) {
+                    const n_full = @min(self.numFullAttnLayers(), MAX_STATE_PROBE_LAYERS);
+                    var cur = self.fixed_step_trace_cursor;
+                    while (cur < lt.steps.items.len and lt.steps.items[cur].is_prefill) : (cur += 1) {}
+                    const st_idx = if (cur < lt.steps.items.len) cur else (lt.steps.items.len - 1);
+                    const st = &lt.steps.items[st_idx];
+                    self.fixed_step_trace_cursor = if (cur < lt.steps.items.len) cur + 1 else lt.steps.items.len;
+
+                    const want_bg = self.config.one_softmax_bg_mode != .none and self.bg_summary_kv != null;
+                    if (want_bg and (self.p5_layer_bg_node_ids == null or self.p5_layer_bg_log_w == null) and n_full > 0) {
+                        const bg_stride_alloc: usize = @max(self.bg_summary_kv.?.capacity, 1);
+                        if (self.p5_layer_bg_stride == 0) self.p5_layer_bg_stride = bg_stride_alloc;
+                        if (self.p5_layer_bg_log_w == null) {
+                            var lw_b = try self.device.allocShared(n_full * self.p5_layer_bg_stride * @sizeOf(f32));
+                            errdefer lw_b.deinit();
+                            @memset(try lw_b.asSliceMut(f32), -1.0e30);
+                            self.p5_layer_bg_log_w = lw_b;
+                        }
+                        if (self.p5_layer_bg_node_ids == null) {
+                            var id_b = try self.device.allocShared(n_full * self.p5_layer_bg_stride * @sizeOf(u32));
+                            errdefer id_b.deinit();
+                            @memset(try id_b.asSliceMut(u32), 0);
+                            self.p5_layer_bg_node_ids = id_b;
+                        }
+                    }
+                    if (self.config.recall_repr_mode == .compressed_kv_int8 and self.compressed_kv_i8 != null and
+                        (self.p5_layer_ckv_src_slots == null or self.p5_layer_ckv_dst_slots == null) and n_full > 0)
+                    {
+                        const ckv_stride_alloc: usize = @max(k_blk, 1);
+                        if (self.p5_layer_ckv_stride == 0) self.p5_layer_ckv_stride = ckv_stride_alloc;
+                        if (self.p5_layer_ckv_src_slots == null) {
+                            var src_b = try self.device.allocShared(n_full * self.p5_layer_ckv_stride * @sizeOf(u32));
+                            errdefer src_b.deinit();
+                            @memset(try src_b.asSliceMut(u32), 0);
+                            self.p5_layer_ckv_src_slots = src_b;
+                        }
+                        if (self.p5_layer_ckv_dst_slots == null) {
+                            var dst_b = try self.device.allocShared(n_full * self.p5_layer_ckv_stride * @sizeOf(u32));
+                            errdefer dst_b.deinit();
+                            @memset(try dst_b.asSliceMut(u32), 0);
+                            self.p5_layer_ckv_dst_slots = dst_b;
+                        }
+                    }
+
+                    const cur_blk = p / @max(meta_size, 1);
+                    const b_stride = self.p5_layer_bg_stride;
+                    for (0..n_full) |si| {
+                        const src_targets: []const u32 = if (si < st.num_layers)
+                            st.blocks[si][0..st.counts[si]]
+                        else
+                            &.{};
+                        var n_sel = selectBlocksNonQuery(
+                            .fixed_trace,
+                            elig,
+                            k_blk,
+                            self.config.router_seed,
+                            @intCast(p),
+                            src_targets,
+                            &self.p6_perlayer_decode_blocks[si],
+                        );
+                        if (self.config.recall_repr_mode == .compressed_kv_int8 and n_sel > 0) {
+                            if (self.config.fail_closed_on_compressed_miss) {
+                                for (self.p6_perlayer_decode_blocks[si][0..n_sel]) |blk| {
+                                    const is_res = if (self.p6_cache_dir) |*dir|
+                                        dir.lookup(blk).hit
+                                    else if (self.p5_cache_dir) |*dir|
+                                        dir.lookup(blk).hit
+                                    else if (self.compressed_kv_index) |*idx|
+                                        idx.lookupSlot(blk) != null
+                                    else
+                                        false;
+                                    if (!is_res) return error.CompressedKvUnexpectedMiss;
+                                }
+                            } else if (self.shouldDemoteCompressedKvMisses()) {
+                                var filtered_pl: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+                                const fres = filterResidentForBgDemotionWithP6(
+                                    self.p6_perlayer_decode_blocks[si][0..n_sel],
+                                    if (self.p6_cache_dir) |*dir| dir else null,
+                                    if (self.p5_cache_dir) |*dir| dir else null,
+                                    if (self.compressed_kv_index) |*idx| idx else null,
+                                    cur_blk,
+                                    &filtered_pl,
+                                    null,
+                                    null,
+                                    &self.gpu_stats,
+                                );
+                                if (fres.resident_count > 0) {
+                                    @memcpy(self.p6_perlayer_decode_blocks[si][0..fres.resident_count], filtered_pl[0..fres.resident_count]);
+                                }
+                                n_sel = fres.resident_count;
+                            }
+                        }
+                        self.p6_perlayer_decode_counts[si] = n_sel;
+                        if (n_sel > 0) {
+                            @memcpy(self.last_used_layer_recall_blocks[si][0..n_sel], self.p6_perlayer_decode_blocks[si][0..n_sel]);
+                        }
+                        self.last_used_layer_recall_counts[si] = n_sel;
+                        self.last_used_layer_elig_blocks[si] = elig;
+
+                        if (want_bg and self.p5_layer_bg_node_ids != null and self.p5_layer_bg_log_w != null and b_stride > 0) {
+                            const all_ids = try self.p5_layer_bg_node_ids.?.asSliceMut(u32);
+                            const all_lw = try self.p5_layer_bg_log_w.?.asSliceMut(f32);
+                            const l_ids = all_ids[si * b_stride ..][0..b_stride];
+                            const l_lw = all_lw[si * b_stride ..][0..b_stride];
+                            const fsum = try buildDisjointBgFrontierChecked(
+                                self.config.one_softmax_bg_mode,
+                                elig,
+                                self.p6_perlayer_decode_blocks[si][0..n_sel],
+                                null,
+                                @intCast(self.config.bg_adaptive_top_m),
+                                self.bg_tree_l1_base,
+                                self.bg_tree_l2_base,
+                                meta_size,
+                                self.config.bg_log_w_bias,
+                                l_ids,
+                                l_lw,
+                            );
+                            self.p6_perlayer_decode_bg_counts[si] = fsum.frontier_len;
+                        } else {
+                            self.p6_perlayer_decode_bg_counts[si] = 0;
+                        }
+                    }
+                    self.p6_perlayer_decode_active = true;
+                    self.last_used_layer_valid = (n_full > 0);
+                    self.last_eligible_blocks = elig;
+                    self.router_refresh_events += 1;
+                    if (n_full > 0) {
+                        const last_s = n_full - 1;
+                        const n_last = self.p6_perlayer_decode_counts[last_s];
+                        if (n_last > 0) {
+                            @memcpy(self.pending_recall_blocks[0..n_last], self.p6_perlayer_decode_blocks[last_s][0..n_last]);
+                            @memcpy(self.last_used_recall_blocks[0..n_last], self.p6_perlayer_decode_blocks[last_s][0..n_last]);
+                            @memcpy(self.resident_recall_blocks[0..n_last], self.p6_perlayer_decode_blocks[last_s][0..n_last]);
+                        }
+                        self.pending_recall_count = n_last;
+                        self.last_used_recall_count = n_last;
+                        self.resident_recall_count = n_last;
+                        self.recall_kv_dirty = false;
+                    }
+                }
+                return;
+            }
             if (self.config.fixed_step_trace) |fst| {
                 if (fst.len > 0 and elig > 0) {
                     const idx = @min(self.fixed_step_trace_cursor, fst.len - 1);
@@ -20199,6 +20836,11 @@ pub const MetalSession = struct {
                 &self.p6_perlayer_decode_blocks[si],
             );
             self.p6_perlayer_decode_counts[si] = n_sel;
+            if (n_sel > 0) {
+                @memcpy(self.last_used_layer_recall_blocks[si][0..n_sel], self.p6_perlayer_decode_blocks[si][0..n_sel]);
+            }
+            self.last_used_layer_recall_counts[si] = n_sel;
+            self.last_used_layer_elig_blocks[si] = elig;
             if (want_bg) {
                 const all_ids = try self.p5_layer_bg_node_ids.?.asSliceMut(u32);
                 const all_lw = try self.p5_layer_bg_log_w.?.asSliceMut(f32);
@@ -20223,6 +20865,7 @@ pub const MetalSession = struct {
             }
         }
         self.p6_perlayer_decode_active = true;
+        self.last_used_layer_valid = (tmp_probe.n_slots > 0);
         self.last_eligible_blocks = elig;
         self.router_refresh_events += 1;
         if (tmp_probe.n_slots > 0) {
@@ -20303,6 +20946,98 @@ pub const MetalSession = struct {
     /// Returns the exact historical meta-block indices attended by `dec[1]` when producing `nextLogits()`.
     pub fn activeRecallBlocks(self: *const MetalSession) []const u32 {
         return self.last_used_recall_blocks[0..self.last_used_recall_count];
+    }
+
+    /// Returns the number of full-attention (non-GDN) layers in `dec[0]`.
+    pub fn numFullAttnLayers(self: *const MetalSession) usize {
+        const cfg = &self.weights.config;
+        var count: usize = 0;
+        for (0..cfg.decLayersAt(0)) |li| {
+            if (!cfg.decLayerIsGdn(0, li)) count += 1;
+        }
+        return count;
+    }
+
+    fn lookupBlockSlotGeneration(self: *const MetalSession, blk_id: u32) u64 {
+        if (self.p6_cache_dir) |*dir| {
+            const lr = dir.lookup(blk_id);
+            return if (lr.hit) lr.generation else 0;
+        }
+        if (self.compressed_kv_index) |*idx| {
+            if (idx.lookupSlot(blk_id)) |sl| return idx.slotGeneration(sl);
+            return 0;
+        }
+        if (self.p5_cache_dir) |*dir| {
+            const lr = dir.lookup(blk_id);
+            if (lr.hit) {
+                if (lr.slot) |sl| return @as(u64, sl) + 1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    /// Enables or disables opt-in GPU per-layer realized recall block trace recording.
+    /// When `false` (default), allocates 0 extra GPU bytes and executes zero extra trace work.
+    pub fn setLayerTraceRecording(self: *MetalSession, enabled: bool) RuntimeError!void {
+        if (enabled) {
+            if (self.p6_router_scratch) |*p6s| {
+                try p6s.ensureLayerTraceBuffer(self.device);
+            }
+        }
+        self.layer_trace_recording = enabled;
+    }
+
+    /// Returns the exact realized historical meta-block indices attended by full-attention layer `layer_ord`.
+    /// Falls back to `activeRecallBlocks()` on shared-route configurations where per-layer capture is inactive.
+    pub fn activeRecallBlocksForLayer(self: *const MetalSession, layer_ord: usize) []const u32 {
+        const n_full = self.numFullAttnLayers();
+        if (layer_ord >= n_full) return &.{};
+        if (self.last_used_layer_valid and layer_ord < MAX_STATE_PROBE_LAYERS) {
+            return self.last_used_layer_recall_blocks[layer_ord][0..self.last_used_layer_recall_counts[layer_ord]];
+        }
+        return self.activeRecallBlocks();
+    }
+
+    /// Captures the current realized per-layer recall blocks across all full-attention layers into `out`.
+    /// When `is_prefill == true`, also preserves any automatically recorded earlier causal prefill microgroups.
+    pub fn captureCurrentLayerTraceStep(
+        self: *const MetalSession,
+        pos: usize,
+        is_prefill: bool,
+        out: *RecordedLayerBlockTrace,
+    ) RuntimeError!void {
+        const n_full = @min(self.numFullAttnLayers(), MAX_STATE_PROBE_LAYERS);
+        if (out.num_layers == 0) out.num_layers = n_full;
+        if (is_prefill and self.recorded_prefill_steps.items.len > 0) {
+            out.prefill_microgroup_steps.clearRetainingCapacity();
+            try out.prefill_microgroup_steps.appendSlice(out.allocator, self.recorded_prefill_steps.items);
+        }
+        var step = RecordedLayerBlockStep{
+            .pos = pos,
+            .is_prefill = is_prefill,
+            .num_layers = n_full,
+        };
+        for (0..n_full) |ord| {
+            const blks = self.activeRecallBlocksForLayer(ord);
+            step.elig_end_blocks[ord] = if (self.last_used_layer_valid)
+                self.last_used_layer_elig_blocks[ord]
+            else
+                self.last_eligible_blocks;
+            step.counts[ord] = blks.len;
+            for (blks, 0..) |blk, bi| {
+                step.blocks[ord][bi] = blk;
+                step.slot_gens[ord][bi] = self.lookupBlockSlotGeneration(blk);
+            }
+        }
+        try out.steps.append(out.allocator, step);
+    }
+
+    /// Attaches (or detaches when `null`) a per-layer recorded block trace for open-loop `.fixed_trace` replay
+    /// across both causal prefill microgroups and multi-step decode.
+    pub fn setFixedLayerStepTrace(self: *MetalSession, trace: ?*const RecordedLayerBlockTrace) void {
+        self.fixed_layer_step_trace = trace;
+        self.fixed_step_trace_cursor = 0;
     }
 
     const FusedStepSnapshot = struct {

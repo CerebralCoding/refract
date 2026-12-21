@@ -1335,6 +1335,15 @@ pub const OracleCellEvalResult = struct {
     compressed_kv_hits: u64,
     compressed_kv_misses: u64,
     compressed_kv_bg_demoted_misses: u64 = 0,
+    p6_eligible_blocks_sum: u64 = 0,
+    p6_shortlist_total: u64 = 0,
+    p6_shortlist_resident: u64 = 0,
+    p6_selected_total: u64 = 0,
+    p6_selected_resident: u64 = 0,
+    p6_selected_evicted: u64 = 0,
+    p6_delivered_exact_blocks: u64 = 0,
+    p6_delivered_bg_nodes: u64 = 0,
+    p6_bg_overflow_drops: u64 = 0,
     host_phys_footprint_bytes: u64,
     metal_driver_bytes: u64,
 
@@ -1411,6 +1420,15 @@ pub fn evalOracleCell(
     var ckv_hits: u64 = 0;
     var ckv_misses: u64 = 0;
     var ckv_bg_demoted: u64 = 0;
+    var p6_elig_sum: u64 = 0;
+    var p6_sl_tot: u64 = 0;
+    var p6_sl_res: u64 = 0;
+    var p6_sel_tot: u64 = 0;
+    var p6_sel_res: u64 = 0;
+    var p6_sel_ev: u64 = 0;
+    var p6_deliv_ex: u64 = 0;
+    var p6_deliv_bg: u64 = 0;
+    var p6_bg_ovf: u64 = 0;
 
     for (windows, 0..) |toks, wi| {
         const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
@@ -1420,6 +1438,8 @@ pub fn evalOracleCell(
         const cont = toks[prompt_len .. prompt_len + cont_len];
         tgt_hasher.update(std.mem.sliceAsBytes(cont));
 
+        sess.gpu_stats.reset();
+        const gs_before = sess.gpu_stats;
         const tp = nowNs();
         try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
@@ -1444,11 +1464,21 @@ pub fn evalOracleCell(
         per_tgt[wi] = cont_len;
         total_nll += w_nll;
         total_targets += cont_len;
-        lower_disp += sess.gpu_stats.lower_encoder_decode_dispatches;
-        bg_disp += sess.gpu_stats.one_softmax_bg_dispatches;
-        ckv_hits += sess.gpu_stats.compressed_kv_hits;
-        ckv_misses += sess.gpu_stats.compressed_kv_misses;
-        ckv_bg_demoted += sess.gpu_stats.compressed_kv_bg_demoted_misses;
+        const gs_win = try metal.photon_runtime.MetalGpuStats.diffChecked(sess.gpu_stats, gs_before);
+        lower_disp += gs_win.lower_encoder_decode_dispatches;
+        bg_disp += gs_win.one_softmax_bg_dispatches;
+        ckv_hits += gs_win.compressed_kv_hits;
+        ckv_misses += gs_win.compressed_kv_misses;
+        ckv_bg_demoted += gs_win.compressed_kv_bg_demoted_misses;
+        p6_elig_sum += gs_win.p6_eligible_blocks_sum;
+        p6_sl_tot += gs_win.p6_shortlist_total;
+        p6_sl_res += gs_win.p6_shortlist_resident;
+        p6_sel_tot += gs_win.p6_selected_total;
+        p6_sel_res += gs_win.p6_selected_resident;
+        p6_sel_ev += gs_win.p6_selected_evicted;
+        p6_deliv_ex += gs_win.p6_delivered_exact_blocks;
+        p6_deliv_bg += gs_win.p6_delivered_bg_nodes;
+        p6_bg_ovf += gs_win.p6_bg_overflow_drops;
     }
 
     var dig: [32]u8 = undefined;
@@ -1477,6 +1507,15 @@ pub fn evalOracleCell(
         .compressed_kv_hits = ckv_hits,
         .compressed_kv_misses = ckv_misses,
         .compressed_kv_bg_demoted_misses = ckv_bg_demoted,
+        .p6_eligible_blocks_sum = p6_elig_sum,
+        .p6_shortlist_total = p6_sl_tot,
+        .p6_shortlist_resident = p6_sl_res,
+        .p6_selected_total = p6_sel_tot,
+        .p6_selected_resident = p6_sel_res,
+        .p6_selected_evicted = p6_sel_ev,
+        .p6_delivered_exact_blocks = p6_deliv_ex,
+        .p6_delivered_bg_nodes = p6_deliv_bg,
+        .p6_bg_overflow_drops = p6_bg_ovf,
         .host_phys_footprint_bytes = Device.hostPhysFootprintBytes(),
         .metal_driver_bytes = device.driverCurrentAllocatedBytes(),
     };

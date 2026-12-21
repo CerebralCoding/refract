@@ -84,6 +84,8 @@ pub const Phase4Config = struct {
     model_label: []const u8 = "p4_cand",
     // Eval / runtime knobs
     max_context_tokens: usize = 4096,
+    alloc_padding: usize = 64,
+    strict_context_limit: bool = false,
     recall_k: u32 = 16,
     bg_mode: generation.OneSoftmaxBgMode = .none,
     bg_log_w_bias: f32 = 0.0,
@@ -1199,7 +1201,9 @@ pub fn buildG2EvalPhotonConfig(
         .router_hybrid_alpha = cfg.router_hybrid_alpha,
         .router_min_layer_frac = cfg.router_min_layer_frac,
         .use_fused_hint8_decode = cfg.use_fused_hint8_decode,
-        .max_context_tokens = @max(cfg.max_context_tokens, prompt_len + cont_len + 64),
+        .max_context_tokens = if (cfg.strict_context_limit) cfg.max_context_tokens else @max(cfg.max_context_tokens, prompt_len + cont_len + cfg.alloc_padding),
+        .alloc_padding = cfg.alloc_padding,
+        .strict_context_limit = cfg.strict_context_limit,
         .recall_repr_mode = cfg.recall_repr_mode,
         .recall_halo_blocks = cfg.recall_halo_blocks,
         .recall_kv_cache_cap_mib = cfg.recall_kv_cache_cap_mib,
@@ -1268,6 +1272,27 @@ fn appendG2Phase5LedgerExtras(
             },
         );
     }
+    try buf.print(
+        allocator,
+        ",\"scored_len\":{d},\"last_pos_consumed\":{d},\"session_capacity\":{d},\"rfrt_limit\":{d},\"alloc_padding\":{d},\"auto_padded\":{},\"p6_eligible_blocks_sum\":{d},\"p6_shortlist_total\":{d},\"p6_shortlist_resident\":{d},\"p6_selected_total\":{d},\"p6_selected_resident\":{d},\"p6_selected_evicted\":{d},\"p6_delivered_exact_blocks\":{d},\"p6_delivered_bg_nodes\":{d},\"p6_bg_overflow_drops\":{d}",
+        .{
+            res.allocation_scope.scored_len,
+            res.allocation_scope.last_pos_consumed,
+            res.allocation_scope.session_capacity,
+            res.allocation_scope.rfrt_limit,
+            res.allocation_scope.alloc_padding,
+            res.allocation_scope.auto_padded,
+            res.p6_eligible_blocks_sum,
+            res.p6_shortlist_total,
+            res.p6_shortlist_resident,
+            res.p6_selected_total,
+            res.p6_selected_resident,
+            res.p6_selected_evicted,
+            res.p6_delivered_exact_blocks,
+            res.p6_delivered_bg_nodes,
+            res.p6_bg_overflow_drops,
+        },
+    );
 }
 
 fn writeG2LedgerLine(
@@ -1717,6 +1742,8 @@ fn runG3RecallOracle(
             }
 
             var ts0: std.c.timespec = undefined;
+            sess.gpu_stats.reset();
+            const gs_before = sess.gpu_stats;
             _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts0);
             const t_p0 = @as(i128, ts0.sec) * std.time.ns_per_s + @as(i128, ts0.nsec);
             try sess.prefill(tr.prompt_tokens);
@@ -1773,9 +1800,10 @@ fn runG3RecallOracle(
             defer allocator.free(text);
             if (phase3_eval.checkNeedleAnswer(text, tr)) pass_cnt += 1;
 
-            total_low += sess.gpu_stats.lower_encoder_decode_dispatches;
-            total_hits += sess.gpu_stats.compressed_kv_hits;
-            total_misses += sess.gpu_stats.compressed_kv_misses;
+            const gs_trial = try metal.photon_runtime.MetalGpuStats.diffChecked(sess.gpu_stats, gs_before);
+            total_low += gs_trial.lower_encoder_decode_dispatches;
+            total_hits += gs_trial.compressed_kv_hits;
+            total_misses += gs_trial.compressed_kv_misses;
         }
 
         const nf: f64 = @floatFromInt(@max(trials.len, 1));
@@ -1957,9 +1985,11 @@ fn runG5NestedRecGen(
 
         const prompt = w.tokens[0..w.prompt_len];
         const cont = w.tokens[w.prompt_len .. w.prompt_len + w.cont_len];
+        sess_rec.gpu_stats.reset();
         try sess_hier.prefill(prompt);
         try sess_rec.prefill(prompt);
         _ = sess_rec.releaseLowerEncoders();
+        const gs_post_pref = sess_rec.gpu_stats;
 
         var w_hnll: f64 = 0.0;
         var w_rnll: f64 = 0.0;
@@ -1996,7 +2026,8 @@ fn runG5NestedRecGen(
                 _ = try sess_rec.stepForcedToken(cont[step]);
             }
         }
-        total_low_enc += sess_rec.gpu_stats.lower_encoder_decode_dispatches;
+        const gs_dec = try metal.photon_runtime.MetalGpuStats.diffChecked(sess_rec.gpu_stats, gs_post_pref);
+        total_low_enc += gs_dec.lower_encoder_decode_dispatches;
     }
 
     for (horizons_all, 0..) |h_val, hi| {

@@ -2559,11 +2559,19 @@ pub fn runG6RecGenCli(
 
         sess_hier.gpu_stats.reset();
         sess_rec.gpu_stats.reset();
+        if (cfg.diagnose_router_isolation) {
+            try sess_hier.setLayerTraceRecording(true);
+            try sess_rec.setLayerTraceRecording(true);
+        }
+        defer if (cfg.diagnose_router_isolation) {
+            sess_hier.setLayerTraceRecording(false) catch {};
+            sess_rec.setLayerTraceRecording(false) catch {};
+        };
 
         try sess_hier.prefill(prompt);
         try sess_rec.prefill(prompt);
         _ = sess_rec.releaseLowerEncoders();
-        const low_before = sess_rec.gpu_stats.lower_encoder_decode_dispatches;
+        const gs_post_pref = sess_rec.gpu_stats;
         var rec_post_prefill_snap: ?metal.photon_runtime.MetalCausalSessionSnapshot = if (cfg.diagnose_router_isolation)
             try sess_rec.captureCausalSnapshot(allocator)
         else
@@ -2578,18 +2586,8 @@ pub fn runG6RecGenCli(
         if (jacc_bufs) |jb| jb[wi] = try allocator.alloc(f64, max_h);
         t_init += 1;
 
-        var hier_trace_rows: [][]u32 = &.{};
-        var hier_trace_const: [][]const u32 = &.{};
-        var trace_inited: usize = 0;
-        defer {
-            for (hier_trace_rows[0..trace_inited]) |row| allocator.free(row);
-            if (hier_trace_rows.len > 0) allocator.free(hier_trace_rows);
-            if (hier_trace_const.len > 0) allocator.free(hier_trace_const);
-        }
-        if (cfg.diagnose_router_isolation) {
-            hier_trace_rows = try allocator.alloc([]u32, max_h);
-            hier_trace_const = try allocator.alloc([]const u32, max_h);
-        }
+        var hier_layer_trace = metal.photon_runtime.RecordedLayerBlockTrace.init(allocator, sess_hier.numFullAttnLayers());
+        defer hier_layer_trace.deinit();
 
         var ft_m: StepDistributionMetrics = undefined;
         for (0..max_h) |s| {
@@ -2602,12 +2600,24 @@ pub fn runG6RecGenCli(
             kl_bufs[wi][s] = sm.kl_hier_rec;
             t1_bufs[wi][s] = sm.top1_agree;
             if (cfg.diagnose_router_isolation) {
-                const hb = sess_hier.activeRecallBlocks();
-                const rb = sess_rec.activeRecallBlocks();
-                jacc_bufs.?[wi][s] = computeRecallBlockJaccard(hb, rb);
-                hier_trace_rows[s] = try allocator.dupe(u32, hb);
-                hier_trace_const[s] = hier_trace_rows[s];
-                trace_inited += 1;
+                const n_layers = sess_hier.numFullAttnLayers();
+                if (n_layers > 0 and n_layers == sess_rec.numFullAttnLayers()) {
+                    var jacc_sum: f64 = 0.0;
+                    for (0..n_layers) |li| {
+                        jacc_sum += computeRecallBlockJaccard(
+                            sess_hier.activeRecallBlocksForLayer(li),
+                            sess_rec.activeRecallBlocksForLayer(li),
+                        );
+                    }
+                    jacc_bufs.?[wi][s] = jacc_sum / @as(f64, @floatFromInt(n_layers));
+                } else {
+                    jacc_bufs.?[wi][s] = computeRecallBlockJaccard(
+                        sess_hier.activeRecallBlocks(),
+                        sess_rec.activeRecallBlocks(),
+                    );
+                }
+                const step_pos: usize = if (s == 0) w.prompt_len - 1 else w.prompt_len + s - 1;
+                try sess_hier.captureCurrentLayerTraceStep(step_pos, s == 0, &hier_layer_trace);
             }
             if (s + 1 < max_h) {
                 _ = try sess_hier.stepForcedToken(cont[s]);
@@ -2615,23 +2625,23 @@ pub fn runG6RecGenCli(
             }
         }
 
-        const low_delta = sess_rec.gpu_stats.lower_encoder_decode_dispatches -| low_before;
+        const gs_dec = try metal.photon_runtime.MetalGpuStats.diffChecked(sess_rec.gpu_stats, gs_post_pref);
+        const low_delta = gs_dec.lower_encoder_decode_dispatches;
 
         if (cfg.diagnose_router_isolation) {
-            // Restore exact post-prefill/post-release `sess_rec` state (eliminates redundant prefill &
-            // avoids prefilling with empty `.fixed_trace`), then replay `hier_trace_const` strictly on decode!
+            // Restore exact post-prefill/post-release `sess_rec` state, then replay per-layer
+            // `hier_layer_trace` across all full-attention layers strictly on decode!
             try sess_rec.restoreCausalSnapshot(&rec_post_prefill_snap.?);
             const saved_router_mode = sess_rec.config.sparse_router_mode;
             const saved_p5_router_mode = sess_rec.config.p5_router_mode;
-            const saved_fixed_trace = sess_rec.config.fixed_step_trace;
             defer {
+                sess_rec.setFixedLayerStepTrace(null);
                 sess_rec.config.sparse_router_mode = saved_router_mode;
                 sess_rec.config.p5_router_mode = saved_p5_router_mode;
-                sess_rec.config.fixed_step_trace = saved_fixed_trace;
             }
             sess_rec.config.sparse_router_mode = .fixed_trace;
             sess_rec.config.p5_router_mode = .legacy;
-            sess_rec.config.fixed_step_trace = hier_trace_const;
+            sess_rec.setFixedLayerStepTrace(&hier_layer_trace);
             sess_rec.fixed_step_trace_cursor = 1;
             for (0..max_h) |s| {
                 const fl = try sess_rec.nextLogits();

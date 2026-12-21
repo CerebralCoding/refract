@@ -939,6 +939,7 @@ pub const G1CellKind = enum(u8) {
     fc_open_loop, // Open-loop fixed trace replay with bounded INT8 cache cap + demotion
     fc_closed_loop, // Closed-loop trajectory with bounded INT8 cache cap + demotion
     bc_closed_loop, // Boundary-exact closed-loop trajectory with bounded INT8 cache cap + demotion
+    bb, // Boundary-exact bounded-cache baseline cell (explicitly recognized by parseP6CellKind)
     fbg_none, // Open-loop fixed trace replay with background summary disabled
     fbg_mean, // Open-loop fixed trace replay with flat mean background summary
     fbg_hier_adaptive, // Open-loop fixed trace replay with hier_adaptive M=64 background summary
@@ -968,6 +969,7 @@ pub const G1CellKind = enum(u8) {
             .fc_open_loop => "FC_open_loop",
             .fc_closed_loop => "FC_closed_loop",
             .bc_closed_loop => "BC_closed_loop",
+            .bb => "BB",
             .fbg_none => "FBG_none",
             .fbg_mean => "FBG_mean",
             .fbg_hier_adaptive => "FBG_hier_adaptive",
@@ -993,7 +995,7 @@ pub const G1CellKind = enum(u8) {
 
     pub fn isDiagnosticOrOracle(self: G1CellKind) bool {
         return switch (self) {
-            .fm, .bm, .fc_closed_loop, .bc_closed_loop => false,
+            .fm, .bm, .fc_closed_loop, .bc_closed_loop, .bb => false,
             else => true,
         };
     }
@@ -1009,11 +1011,44 @@ pub const G1CellKind = enum(u8) {
             .bi_exact,
             .bi_int8_allhit,
             .bc_closed_loop,
+            .bb,
             => true,
             else => false,
         };
     }
 };
+
+pub fn parseG1CellKind(raw: []const u8) ?G1CellKind {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(s, "dd")) return .dd;
+    if (std.ascii.eqlIgnoreCase(s, "fd")) return .fd;
+    if (std.ascii.eqlIgnoreCase(s, "bd")) return .bd;
+    if (std.ascii.eqlIgnoreCase(s, "fm")) return .fm;
+    if (std.ascii.eqlIgnoreCase(s, "bm")) return .bm;
+    if (std.ascii.eqlIgnoreCase(s, "fo_shared_lag1") or std.ascii.eqlIgnoreCase(s, "fo_lag1")) return .fo_shared_lag1;
+    if (std.ascii.eqlIgnoreCase(s, "bo_shared_lag1") or std.ascii.eqlIgnoreCase(s, "bo_lag1")) return .bo_shared_lag1;
+    if (std.ascii.eqlIgnoreCase(s, "fo_shared_lag0") or std.ascii.eqlIgnoreCase(s, "fo_lag0")) return .fo_shared_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "bo_shared_lag0") or std.ascii.eqlIgnoreCase(s, "bo_lag0")) return .bo_shared_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "fo_perlayer_lag0") or std.ascii.eqlIgnoreCase(s, "fo")) return .fo_perlayer_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "bo_perlayer_lag0") or std.ascii.eqlIgnoreCase(s, "bo")) return .bo_perlayer_lag0;
+    if (std.ascii.eqlIgnoreCase(s, "ff")) return .ff;
+    if (std.ascii.eqlIgnoreCase(s, "bf")) return .bf;
+    if (std.ascii.eqlIgnoreCase(s, "f0")) return .f0;
+    if (std.ascii.eqlIgnoreCase(s, "f_rand") or std.ascii.eqlIgnoreCase(s, "frand")) return .f_rand;
+    if (std.ascii.eqlIgnoreCase(s, "fi_exact")) return .fi_exact;
+    if (std.ascii.eqlIgnoreCase(s, "fi_int8_allhit") or std.ascii.eqlIgnoreCase(s, "fi_int8")) return .fi_int8_allhit;
+    if (std.ascii.eqlIgnoreCase(s, "bi_exact")) return .bi_exact;
+    if (std.ascii.eqlIgnoreCase(s, "bi_int8_allhit") or std.ascii.eqlIgnoreCase(s, "bi_int8")) return .bi_int8_allhit;
+    if (std.ascii.eqlIgnoreCase(s, "fc_open_loop") or std.ascii.eqlIgnoreCase(s, "fc_open")) return .fc_open_loop;
+    if (std.ascii.eqlIgnoreCase(s, "fc_closed_loop") or std.ascii.eqlIgnoreCase(s, "fc_closed") or std.ascii.eqlIgnoreCase(s, "fc")) return .fc_closed_loop;
+    if (std.ascii.eqlIgnoreCase(s, "bc_closed_loop") or std.ascii.eqlIgnoreCase(s, "bc")) return .bc_closed_loop;
+    if (std.ascii.eqlIgnoreCase(s, "bb")) return .bb;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_none")) return .fbg_none;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_mean")) return .fbg_mean;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_hier_adaptive")) return .fbg_hier_adaptive;
+    if (std.ascii.eqlIgnoreCase(s, "fbg_hier_l2")) return .fbg_hier_l2;
+    return null;
+}
 
 pub const G1CellConfig = struct {
     cell: G1CellKind,
@@ -1053,6 +1088,8 @@ pub const G1CellConfig = struct {
     required_blocks: []const u32 = &.{},
     /// For open-loop fixed-trace cells (`FI_*`, `BI_*`, `FC_open_loop`, `FBG_*`), per-step fixed trace.
     fixed_step_trace: ?[]const []const u32 = null,
+    /// Optional layer-aware fixed trace recorded by live compressed `FC_closed_loop`.
+    fixed_layer_step_trace: ?*const metal.photon_runtime.RecordedLayerBlockTrace = null,
     /// Optional single-set fallback fixed recall blocks.
     fixed_recall_blocks: []const u32 = &.{},
     /// Always capture candidate post-RoPE exact K/V during G1 analysis so `analyzeCapturedStepExactF64` works.
@@ -1060,7 +1097,7 @@ pub const G1CellConfig = struct {
 
     pub fn buildSessionConfig(self: G1CellConfig) G1OracleError!generation.SessionConfig {
         if (self.cell.trajectoryMode() == .open_loop_trace_replay and
-            self.fixed_step_trace == null and self.fixed_recall_blocks.len == 0)
+            self.fixed_step_trace == null and self.fixed_layer_step_trace == null and self.fixed_recall_blocks.len == 0)
         {
             return error.OpenLoopTraceRequired;
         }
@@ -1119,10 +1156,26 @@ pub const G1CellConfig = struct {
             .fd, .bd => {
                 cfg.phase5_oracle_mode = .hd;
                 cfg.p5_router_mode = self.live_p5_router_mode;
-                cfg.recall_repr_mode = .exact_kv_oracle;
+                cfg.capture_exact_kv_diagnostic = true;
+                // Under `p6_g2b_ckv_i8`, strict routed prefill requires `compressed_kv_int8` while `.hd`
+                // runs dense diagnostic decode over `oracle_exact_k` carrying the routed prefill state.
+                if (cfg.sparse_router_mode == .p6_g2b_ckv_i8) {
+                    cfg.recall_repr_mode = .compressed_kv_int8;
+                    cfg.recall_kv_cache_cap_mib = self.cache_cap_mib;
+                    cfg.compressed_kv_miss_policy = .demote_to_bg_summary;
+                } else {
+                    cfg.recall_repr_mode = .exact_kv_oracle;
+                }
             },
             .fm, .bm => {
-                cfg.recall_repr_mode = .exact_kv_oracle;
+                if (cfg.sparse_router_mode == .p6_g2b_ckv_i8) {
+                    // G2-B requires `compressed_kv_int8`; use unbounded all-hit cap so `FM`/`BM` remain valid.
+                    cfg.recall_repr_mode = .compressed_kv_int8;
+                    cfg.recall_kv_cache_cap_mib = 8192;
+                    cfg.compressed_kv_miss_policy = .demote_to_bg_summary;
+                } else {
+                    cfg.recall_repr_mode = .exact_kv_oracle;
+                }
             },
             .fo_shared_lag1, .bo_shared_lag1 => {
                 cfg.sparse_router_mode = .candidate_exact_mass_oracle;
@@ -1170,9 +1223,10 @@ pub const G1CellConfig = struct {
                 cfg.fixed_step_trace = self.fixed_step_trace;
                 cfg.fixed_recall_blocks = self.fixed_recall_blocks;
                 cfg.recall_repr_mode = .compressed_kv_int8;
-                // High cap clamped by `max_ctx_blks` in planner so 100% hit rate isolates INT8 quantization from eviction!
+                // High cap clamped by `max_ctx_blks` in planner; fail closed on ANY miss (zero halo fallback!).
                 cfg.recall_kv_cache_cap_mib = 8192;
-                cfg.compressed_kv_miss_policy = .stateless_halo_fallback;
+                cfg.compressed_kv_miss_policy = .demote_to_bg_summary;
+                cfg.fail_closed_on_compressed_miss = true;
             },
             .fc_open_loop => {
                 cfg.sparse_router_mode = .fixed_trace;
@@ -1183,7 +1237,7 @@ pub const G1CellConfig = struct {
                 cfg.recall_kv_cache_cap_mib = self.cache_cap_mib;
                 cfg.compressed_kv_miss_policy = .demote_to_bg_summary;
             },
-            .fc_closed_loop, .bc_closed_loop => {
+            .fc_closed_loop, .bc_closed_loop, .bb => {
                 cfg.recall_repr_mode = .compressed_kv_int8;
                 cfg.recall_kv_cache_cap_mib = self.cache_cap_mib;
                 cfg.compressed_kv_miss_policy = .demote_to_bg_summary;
@@ -1221,6 +1275,20 @@ pub const G1CellConfig = struct {
                 cfg.one_softmax_bg_mode = .hier_l2;
             },
         }
+        // When replaying decoupled `M_tile x Q_route` traces (`p6_prefill_route_q < frontier_group_q`),
+        // run open-loop prefill at `Q_route` cadence so every recorded sub-group anchor replays verbatim.
+        if (self.cell.trajectoryMode() == .open_loop_trace_replay and
+            self.p6_prefill_route_q > 0 and
+            self.p6_prefill_route_q < self.frontier_group_q and
+            cfg.phase5_prefill_mode != .legacy_swa)
+        {
+            cfg.prefill_group_q = self.p6_prefill_route_q;
+            cfg.p6_prefill_route_q = 0;
+        }
+        // Zero G2-B prefill sub-route stride whenever the effective cell is non-G2-B or non-causal-hier.
+        if (cfg.sparse_router_mode != .p6_g2b_ckv_i8 or cfg.phase5_prefill_mode == .legacy_swa) {
+            cfg.p6_prefill_route_q = 0;
+        }
         return cfg;
     }
 };
@@ -1257,6 +1325,15 @@ pub const G1WindowEvalSummary = struct {
     cache_hits: u64,
     cache_misses: u64,
     cache_demotions: u64,
+    p6_eligible_blocks_sum: u64 = 0,
+    p6_shortlist_total: u64 = 0,
+    p6_shortlist_resident: u64 = 0,
+    p6_selected_total: u64 = 0,
+    p6_selected_resident: u64 = 0,
+    p6_selected_evicted: u64 = 0,
+    p6_delivered_exact_blocks: u64 = 0,
+    p6_delivered_bg_nodes: u64 = 0,
+    p6_bg_overflow_drops: u64 = 0,
     audit_state: OracleAuditState,
     last_intervention: RequiredBlockInterventionResult,
     /// Optional final-step exact attention summary when `analyze_final_step` is enabled.
@@ -1283,6 +1360,15 @@ pub const G1CellEvalResult = struct {
     total_cache_hits: u64,
     total_cache_misses: u64,
     total_cache_demotions: u64,
+    total_p6_eligible_blocks_sum: u64 = 0,
+    total_p6_shortlist_total: u64 = 0,
+    total_p6_shortlist_resident: u64 = 0,
+    total_p6_selected_total: u64 = 0,
+    total_p6_selected_resident: u64 = 0,
+    total_p6_selected_evicted: u64 = 0,
+    total_p6_delivered_exact_blocks: u64 = 0,
+    total_p6_delivered_bg_nodes: u64 = 0,
+    total_p6_bg_overflow_drops: u64 = 0,
     elapsed_ms: f64,
 
     pub fn deinit(self: *G1CellEvalResult) void {
@@ -1327,6 +1413,75 @@ pub fn evalG1CellOnWindows(
     per_window_traces: ?[]const RecordedBlockTrace,
     out_traces: ?[]RecordedBlockTrace,
 ) !G1CellEvalResult {
+    return evalG1CellOnWindowsInternal(
+        allocator,
+        device,
+        kernels,
+        int8_kernels,
+        weights,
+        cell_cfg,
+        windows_tokens,
+        prompt_len,
+        decode_steps,
+        analyze_final_step,
+        per_window_traces,
+        out_traces,
+        null,
+        null,
+    );
+}
+
+/// Phase VII layer-aware G1 evaluator: records/replays full per-layer `RecordedLayerBlockTrace`
+/// across all full-attention layers (eliminating single-layer `activeRecallBlocks()` collapse and
+/// `FM` vs `compressed_kv_int8` conflicts) with checked per-window `MetalGpuStats.diffChecked` deltas.
+pub fn evalG1CellOnWindowsWithLayerTraces(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    kernels: *PhotonKernelLib,
+    int8_kernels: ?*const Int8KernelLib,
+    weights: *const MetalPhotonWeights,
+    cell_cfg: G1CellConfig,
+    windows_tokens: []const []const u32,
+    prompt_len: usize,
+    decode_steps: usize,
+    analyze_final_step: bool,
+    per_window_layer_traces: ?[]const metal.photon_runtime.RecordedLayerBlockTrace,
+    out_layer_traces: ?[]metal.photon_runtime.RecordedLayerBlockTrace,
+) !G1CellEvalResult {
+    return evalG1CellOnWindowsInternal(
+        allocator,
+        device,
+        kernels,
+        int8_kernels,
+        weights,
+        cell_cfg,
+        windows_tokens,
+        prompt_len,
+        decode_steps,
+        analyze_final_step,
+        null,
+        null,
+        per_window_layer_traces,
+        out_layer_traces,
+    );
+}
+
+fn evalG1CellOnWindowsInternal(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    kernels: *PhotonKernelLib,
+    int8_kernels: ?*const Int8KernelLib,
+    weights: *const MetalPhotonWeights,
+    cell_cfg: G1CellConfig,
+    windows_tokens: []const []const u32,
+    prompt_len: usize,
+    decode_steps: usize,
+    analyze_final_step: bool,
+    per_window_traces: ?[]const RecordedBlockTrace,
+    out_traces: ?[]RecordedBlockTrace,
+    per_window_layer_traces: ?[]const metal.photon_runtime.RecordedLayerBlockTrace,
+    out_layer_traces: ?[]metal.photon_runtime.RecordedLayerBlockTrace,
+) !G1CellEvalResult {
     if (windows_tokens.len == 0) return error.EmptyWindowSet;
     if (decode_steps == 0) return error.ZeroDecodeSteps;
     if (per_window_traces) |pwt| {
@@ -1334,6 +1489,12 @@ pub fn evalG1CellOnWindows(
     }
     if (out_traces) |ot| {
         if (ot.len != windows_tokens.len) return error.WindowCountMismatch;
+    }
+    if (per_window_layer_traces) |pwlt| {
+        if (pwlt.len != windows_tokens.len) return error.WindowCountMismatch;
+    }
+    if (out_layer_traces) |olt| {
+        if (olt.len != windows_tokens.len) return error.WindowCountMismatch;
     }
 
     const t_all = nowNs();
@@ -1344,9 +1505,19 @@ pub fn evalG1CellOnWindows(
         first_trace_slices = try pwt[0].asConstSlices(allocator);
         build_cfg.fixed_step_trace = first_trace_slices;
     }
+    if (per_window_layer_traces) |pwlt| {
+        build_cfg.fixed_layer_step_trace = &pwlt[0];
+    }
     const sess_cfg = try build_cfg.buildSessionConfig();
     var sess = try MetalSession.initWithInt8Kernels(allocator, device, kernels, int8_kernels, weights, sess_cfg);
     defer sess.deinit();
+
+    if (out_layer_traces != null) {
+        try sess.setLayerTraceRecording(true);
+    }
+    defer if (out_layer_traces != null) {
+        sess.setLayerTraceRecording(false) catch {};
+    };
 
     var probe_opt: ?MetalG1StepProbe = if (analyze_final_step)
         try MetalG1StepProbe.initAllFullAttnLayers(device, &weights.config)
@@ -1362,6 +1533,10 @@ pub fn evalG1CellOnWindows(
     errdefer if (out_traces) |ot| {
         for (0..recorded_count) |i| ot[i].deinit();
     };
+    var recorded_layer_count: usize = 0;
+    errdefer if (out_layer_traces) |olt| {
+        for (0..recorded_layer_count) |i| olt[i].deinit();
+    };
 
     var total_nll_sum: f64 = 0.0;
     var total_targets: usize = 0;
@@ -1369,6 +1544,15 @@ pub fn evalG1CellOnWindows(
     var tot_hits: u64 = 0;
     var tot_misses: u64 = 0;
     var tot_demotions: u64 = 0;
+    var tot_p6_elig: u64 = 0;
+    var tot_p6_sl_tot: u64 = 0;
+    var tot_p6_sl_res: u64 = 0;
+    var tot_p6_sel_tot: u64 = 0;
+    var tot_p6_sel_res: u64 = 0;
+    var tot_p6_sel_ev: u64 = 0;
+    var tot_p6_deliv_ex: u64 = 0;
+    var tot_p6_deliv_bg: u64 = 0;
+    var tot_p6_bg_ovf: u64 = 0;
 
     for (windows_tokens, 0..) |toks, wi| {
         if (toks.len < prompt_len + decode_steps) return error.DimensionMismatch;
@@ -1378,12 +1562,18 @@ pub fn evalG1CellOnWindows(
                 sess.config.fixed_step_trace = null;
                 allocator.free(s);
             }
+            if (per_window_layer_traces != null) {
+                sess.setFixedLayerStepTrace(null);
+            }
         }
         if (per_window_traces) |pwt| {
             win_trace_slices = try pwt[wi].asConstSlices(allocator);
             sess.config.fixed_step_trace = win_trace_slices;
         }
         try sess.reset();
+        if (per_window_layer_traces) |pwlt| {
+            sess.setFixedLayerStepTrace(&pwlt[wi]);
+        }
         if (probe_opt) |*p| p.resetCapture();
 
         const trace_steps: ?[][]u32 = if (out_traces != null)
@@ -1395,6 +1585,15 @@ pub fn evalG1CellOnWindows(
             for (0..trace_filled) |si| allocator.free(ts[si]);
             allocator.free(ts);
         };
+
+        var layer_trace_opt: ?metal.photon_runtime.RecordedLayerBlockTrace = if (out_layer_traces != null)
+            metal.photon_runtime.RecordedLayerBlockTrace.init(allocator, sess.numFullAttnLayers())
+        else
+            null;
+        errdefer if (layer_trace_opt) |*lt| lt.deinit();
+
+        sess.gpu_stats.reset();
+        const gs_before = sess.gpu_stats;
 
         const t_pref = nowNs();
         try sess.prefill(toks[0..prompt_len]);
@@ -1417,6 +1616,10 @@ pub fn evalG1CellOnWindows(
                 ts[step] = copy;
                 trace_filled += 1;
             }
+            if (layer_trace_opt) |*lt| {
+                const step_pos: usize = if (step == 0) prompt_len - 1 else prompt_len + step - 1;
+                try sess.captureCurrentLayerTraceStep(step_pos, step == 0, lt);
+            }
 
             if (step + 1 < decode_steps) {
                 _ = try sess.stepForcedToken(target);
@@ -1428,9 +1631,14 @@ pub fn evalG1CellOnWindows(
             ot[wi] = .{ .allocator = allocator, .steps = trace_steps.? };
             recorded_count += 1;
         }
+        if (out_layer_traces) |olt| {
+            olt[wi] = layer_trace_opt.?;
+            layer_trace_opt = null;
+            recorded_layer_count += 1;
+        }
 
         const mean_nll = win_nll_sum / @as(f64, @floatFromInt(decode_steps));
-        const gs = sess.gpu_stats;
+        const gs = try metal.photon_runtime.MetalGpuStats.diffChecked(sess.gpu_stats, gs_before);
         var summary = G1WindowEvalSummary{
             .window_idx = wi,
             .prompt_len = prompt_len,
@@ -1443,6 +1651,15 @@ pub fn evalG1CellOnWindows(
             .cache_hits = gs.compressed_kv_hits,
             .cache_misses = gs.compressed_kv_misses,
             .cache_demotions = gs.compressed_kv_bg_demoted_misses,
+            .p6_eligible_blocks_sum = gs.p6_eligible_blocks_sum,
+            .p6_shortlist_total = gs.p6_shortlist_total,
+            .p6_shortlist_resident = gs.p6_shortlist_resident,
+            .p6_selected_total = gs.p6_selected_total,
+            .p6_selected_resident = gs.p6_selected_resident,
+            .p6_selected_evicted = gs.p6_selected_evicted,
+            .p6_delivered_exact_blocks = gs.p6_delivered_exact_blocks,
+            .p6_delivered_bg_nodes = gs.p6_delivered_bg_nodes,
+            .p6_bg_overflow_drops = gs.p6_bg_overflow_drops,
             .audit_state = sess.oracleAuditState(),
             .last_intervention = sess.lastInterventionResult(),
         };
@@ -1476,6 +1693,15 @@ pub fn evalG1CellOnWindows(
         tot_hits += gs.compressed_kv_hits;
         tot_misses += gs.compressed_kv_misses;
         tot_demotions += gs.compressed_kv_bg_demoted_misses;
+        tot_p6_elig += gs.p6_eligible_blocks_sum;
+        tot_p6_sl_tot += gs.p6_shortlist_total;
+        tot_p6_sl_res += gs.p6_shortlist_resident;
+        tot_p6_sel_tot += gs.p6_selected_total;
+        tot_p6_sel_res += gs.p6_selected_resident;
+        tot_p6_sel_ev += gs.p6_selected_evicted;
+        tot_p6_deliv_ex += gs.p6_delivered_exact_blocks;
+        tot_p6_deliv_bg += gs.p6_delivered_bg_nodes;
+        tot_p6_bg_ovf += gs.p6_bg_overflow_drops;
     }
 
     const pooled_nll = total_nll_sum / @as(f64, @floatFromInt(total_targets));
@@ -1491,6 +1717,15 @@ pub fn evalG1CellOnWindows(
         .total_cache_hits = tot_hits,
         .total_cache_misses = tot_misses,
         .total_cache_demotions = tot_demotions,
+        .total_p6_eligible_blocks_sum = tot_p6_elig,
+        .total_p6_shortlist_total = tot_p6_sl_tot,
+        .total_p6_shortlist_resident = tot_p6_sl_res,
+        .total_p6_selected_total = tot_p6_sel_tot,
+        .total_p6_selected_resident = tot_p6_sel_res,
+        .total_p6_selected_evicted = tot_p6_sel_ev,
+        .total_p6_delivered_exact_blocks = tot_p6_deliv_ex,
+        .total_p6_delivered_bg_nodes = tot_p6_deliv_bg,
+        .total_p6_bg_overflow_drops = tot_p6_bg_ovf,
         .elapsed_ms = elapsedMs(t_all),
     };
 }
@@ -1681,11 +1916,20 @@ pub fn formatG1CellLedgerJson(
     }
     try out.print(
         allocator,
-        "],\"cache_hits\":{d},\"cache_misses\":{d},\"cache_demotions\":{d},\"has_step_analysis\":{},\"prefix_mass\":{d:.6},\"local_mass\":{d:.6},\"gap_mass\":{d:.6},\"perlayer_mass_at_k_cond\":{d:.6},\"shared_mass_at_k_cond\":{d:.6},\"realized_mass_cond\":{d:.6},\"recall_mass_ratio\":{d:.6},\"output_rel_l2_err\":{d:.6},\"has_diagnostic_or_oracle\":{},\"phase5_oracle_mode\":\"{s}\",\"phase6_oracle_intervention\":\"{s}\",\"elapsed_ms\":{d:.3}}}",
+        "],\"cache_hits\":{d},\"cache_misses\":{d},\"cache_demotions\":{d},\"p6_eligible_blocks_sum\":{d},\"p6_shortlist_total\":{d},\"p6_shortlist_resident\":{d},\"p6_selected_total\":{d},\"p6_selected_resident\":{d},\"p6_selected_evicted\":{d},\"p6_delivered_exact_blocks\":{d},\"p6_delivered_bg_nodes\":{d},\"p6_bg_overflow_drops\":{d},\"has_step_analysis\":{},\"prefix_mass\":{d:.6},\"local_mass\":{d:.6},\"gap_mass\":{d:.6},\"perlayer_mass_at_k_cond\":{d:.6},\"shared_mass_at_k_cond\":{d:.6},\"realized_mass_cond\":{d:.6},\"recall_mass_ratio\":{d:.6},\"output_rel_l2_err\":{d:.6},\"has_diagnostic_or_oracle\":{},\"phase5_oracle_mode\":\"{s}\",\"phase6_oracle_intervention\":\"{s}\",\"elapsed_ms\":{d:.3}}}",
         .{
             res.total_cache_hits,
             res.total_cache_misses,
             res.total_cache_demotions,
+            res.total_p6_eligible_blocks_sum,
+            res.total_p6_shortlist_total,
+            res.total_p6_shortlist_resident,
+            res.total_p6_selected_total,
+            res.total_p6_selected_resident,
+            res.total_p6_selected_evicted,
+            res.total_p6_delivered_exact_blocks,
+            res.total_p6_delivered_bg_nodes,
+            res.total_p6_bg_overflow_drops,
             an_cnt > 0,
             sum_pref * inv_an,
             sum_local * inv_an,
