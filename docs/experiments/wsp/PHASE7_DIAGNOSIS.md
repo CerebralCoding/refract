@@ -1,0 +1,76 @@
+# REFRACT — Phase VII Gate G2 Causal Diagnosis (`16K` / `32K` / `64K` DEV)
+
+- **Branch / Binary:** `exp/wsp-phase7` commit `698d83b14a5271c7be70b8775ab3fcf7580cc2fe`, pinned ReleaseFast binary `refract-convert-p7-g1` (SHA-256 `66f0cdb3f74197ec151372036114d962ed98e8b7351439c5bd04bc8b1672356e`)
+- **Data Scope:** Strictly **DEV partition only** (`phase6_dev_manifest.json`, SHA-256 `a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312`); zero holdout access.
+- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`25` records: `6` G1.1 + `19` G2-A).
+- **Executive Verdict:** The `32K`–`128K` Phase VI perplexity cliff is **causally proven to be driven by Stage-1 shortlist eviction saturation starving Stage-2 exact-block delivery**—previously invisible because `ckv_misses = 0`, `sel_ev = 0`, and `bg_ovf = 0` masked eviction drops. Under 50% cache capacity (`32K @ 512 MiB`), **91.02% of decode Stage-1 shortlist entries are evicted**, exhausting 100% of remaining resident slots and collapsing exact delivery to **`11.47 / 32` blocks/step**. At `64K`, expanding `cap` from `1024 MiB` to `2048 MiB` recovers **`-0.0331 nats` (`47.6%` of the entire 64K gap)**, leaving a **`+0.0365`–`+0.0377 nats` (`+3.7%`–`+3.8%` PPL)** all-resident residual attributable to `K=32` + single-mean `hier_adaptive` background approximation.
+
+---
+
+## 1. `16K` All-Resident Positive Control (`p6_dev_16k_fineweb_edu_000`, `cap = 1024 MiB`)
+
+At `16K` (`prompt_len = 16,384`, `cont_len = 512`, `1024 MiB` cap = `2,016` slots > `1,056` blocks), 100% of historical blocks remain resident. This validates the repaired G1 oracle harness, checked per-window counters, and per-layer trace replay:
+
+| Cell | Trajectory Mode | Pooled NLL | PPL | Δ vs Prior / Ref (nats) | Key Telemetry |
+|---|---|---:|---:|---:|---|
+| **`N`** (Native `i8`, `chunk=1024`) | Native dense | `2.159188` | `8.6641` | `0.000000` (ref) | `prefill=43.6s`, `15.30 tok/s`, `phys=27.63 GiB` |
+| **`DD`** (Dense candidate) | Closed-loop | `2.163070` | `8.6978` | `L(DD)-L(N) = +0.003882` | `mass@K_cond=0.5366`, `prefix=0.0114`, `local=0.5171` |
+| **`FD`** (Routed prefill → dense dec) | Closed-loop | `2.159947` | `8.6707` | `L(FD)-L(DD) = -0.003123` | `sl=1,899,520/1,899,520` (`100%` res), `sel=499,456` |
+| **`FI_exact`** (Live trace + FP32 KV) | Open-loop replay | `2.165410` | `8.7182` | `L(FI_ex)-L(FD) = +0.005463` | Exact FP32 KV + `hier_adaptive` BG |
+| **`FI_int8_allhit`** (Fail-closed INT8) | Open-loop replay | `2.165852` | `8.7220` | `L(FI_i8)-L(FI_ex) = +0.000442` | `hits=761,088`, `misses=0` (pure INT8 error = `0.00044` nats) |
+| **`FC_open_loop`** (Layer trace replay) | Open-loop replay | `2.165852` | `8.7220` | `L(FC_op)-L(FI_i8) = 0.000000` | **Bit-exact** with `FI_int8_allhit` |
+| **`FC_closed_loop`** (`OP-P6-Bal`) | Closed-loop | `2.165955` | `8.7229` | `L(FC_cl)-L(FC_op) = +0.000103` | `sl=2,946,048/2,946,048` (`100%`), `sel=761,088`, `ovf=0`; total `L(R)-L(N) = +0.006767` (`+0.68%` PPL) |
+
+- **Findings:** (1) Per-layer `RecordedLayerBlockTrace` replay reproduces `FC_closed_loop` to `0.000103` nats (`FC_open_loop == FI_int8_allhit` bit-exact); (2) pure INT8 KV representation error is tiny (`+0.000442` nats); (3) all-resident `16K` telemetry shows 100.0% shortlist residency, 100.0% K=32 delivery, and zero overflow drops.
+
+---
+
+## 2. `32K` Capacity Boundary & Forced-Eviction Decomposition (`p6_dev_32k_fineweb_edu_000`)
+
+`32K` (`prompt_len = 32,768`, `cont_len = 512`, `33,280` scored tokens) crosses `1024 MiB` (`2,016` blocks = `32,256` tokens) slightly, while `cap = 512 MiB` (`~1,008` blocks) forces ~50% eviction directly mirroring `64K @ 1024 MiB`.
+
+### 2.1 Capacity Sweep (`FC_closed_loop` vs Native `i8` `2.319701` / `10.1726` PPL)
+
+| `cap` (MiB) | Pooled NLL | PPL | Δ vs `2048` (nats) | Δ vs `N` (nats / %) | Shortlist Resident / Total | Exact Delivered / Budget | `misses / ev / ovf` |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| **`2048`** (all-res) | `2.346454` | `10.4485` | `0.000000` | `+0.026753` (`+2.71%`) | `5,043,200 / 5,043,200` (`100.0%`) | `1,285,376` (`100.0%`) | `0 / 0 / 0` |
+| **`1024`** (boundary) | `2.351821` | `10.5047` | `+0.005367` | `+0.032120` (`+3.26%`) | `4,689,465 / 5,043,200` (`92.99%`) | `1,285,376` (`100.0%`) | `0 / 0 / 0` |
+| **`512`** (50% evict) | `2.365648` | `10.6509` | **`+0.019194`** (`+1.94%`) | `+0.045947` (`+4.70%`) | `2,287,952 / 5,043,200` (**`45.37%`**) | `815,795` (**`63.47%`**) | **`0 / 0 / 0`** |
+
+### 2.2 Smoking-Gun Decode Starvation & Replay Decomposition at `32K @ 512 MiB`
+
+| Cell (`32K @ 512 MiB`) | Pooled NLL | PPL | Δ vs `FC_closed_loop` (nats) | Key Proof |
+|---|---:|---:|---:|---|
+| **`FD`** (routed prefill → dense dec) | `2.328312` | `10.2606` | `-0.037336` (`+0.008611` vs `N`) | Prefill `sl = 2,194,009 / 3,996,672` (`54.90%` res), `sel = 721,852` |
+| **`FC_closed_loop`** (live routed) | `2.365648` | `10.6509` | `0.000000` | **Decode alone (`FC - FD`):** `sl_dec = 93,943 / 1,046,528` (**`91.02%` EVICTED**), `sel_dec = 93,943 / 93,943` (**`100.0%` resident exhaustion**) → **`11.47 / 32` blocks/step (`35.8%` of K=32)** |
+| **`FC_open_loop`** (trace replay) | `2.365491` | `10.6493` | `-0.000157` | `hits = 810,016`, `misses = 5,779`, `demote = 5,779` — confirms replay parity under heavy eviction |
+| **`FI_int8_allhit`** (fail-closed) | `2.366138` | `10.6562` | **`+0.000490`** | `hits = 815,795`, `misses = 0` — proves **0% of the `+0.0192` nat cliff is post-selection misses; 100% is eviction-starved routing/selection** |
+| **`FBG_none`** (background off) | `2.675329` | `14.5171` | **`+0.309681` (`+36.2%` PPL)** | Proves heavy reliance on `hier_adaptive` background tree when exact delivery is starved |
+
+---
+
+## 3. `64K` Capacity-Exceeded Cliff Sentinel (`p6_dev_64k_fineweb_edu_000`)
+
+Comparing deployed `OP-P6-Bal` (`1024 MiB`) against `2048 MiB` and all-resident `4096 MiB` on `p6_dev_64k_fineweb_edu_000` (`prompt_len = 65,536`, `cont_len = 512`; Native `i8` `N = 1.623042` / `5.0685` PPL, `prefill = 597.4s`, `9.224 tok/s`, `phys = 29.16 GiB`):
+
+| `cap` (MiB) | Pooled NLL | PPL | Δ vs `N` (nats / %) | Recovery vs `1024` (nats / share of gap) | Shortlist Resident / Total | Exact Delivered / Budget | `misses / ev / ovf` |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| **`1024`** (deployed) | `1.692560` | `5.4334` | `+0.069518` (`+7.20%`) | baseline | `4,477,308 / 9,237,504` (**`48.47%`**) | `1,420,431 / 2,333,952` (**`60.86%`**) | **`0 / 0 / 0`** |
+| **`2048`** | `1.659502` | `5.2567` | `+0.036460` (`+3.71%`) | **`-0.033058`** (**`47.6%`** of gap) | `8,724,371 / 9,237,504` (`94.45%`) | `2,333,952` (`100.0%`) | `0 / 0 / 0` |
+| **`4096`** (all-res) | `1.660743` | `5.2632` | `+0.037701` (`+3.84%`) | **`-0.031817`** (**`45.8%`** of gap) | `9,237,504 / 9,237,504` (`100.0%`) | `2,333,952` (`100.0%`) | `0 / 0 / 0` |
+
+---
+
+## 4. Section 4 Decision-Rule Attribution & Gate Sequencing
+
+The G2-A evidence cleanly separates the `32K`–`128K` failure into three ordered, non-overlapping engineering targets:
+
+1. **Primary Failure (Gate G3 — Routing & Retention under Fixed `1024 MiB` Cap):**
+   - **Evidence:** Moving `cap` moves the cliff at both `32K` (`+0.0192` nats at `512` vs `2048 MiB`) and `64K` (`+0.0318`–`+0.0331` nats = **`45.8%`–`47.6%` of total 64K loss**). Under 50% capacity, **91.02% of decode Stage-1 shortlist slots are evicted**, collapsing exact delivery to `11.47/32` blocks/step while `FI_int8_allhit` confirms **0% post-selection miss loss**. Meanwhile, Phase VI cache salience fed only layer 63's selections into `p6_cache_dir`.
+   - **Action:** Run the G3 2×2 ablation (`R00`/`R01`/`R10`/`R11`: resident shortlist backfill + resident-only Stage-2 softmax normalization, plus resident-only sticky) and equal-byte retention comparison (`causal_salience_hybrid` vs `recency_only`, `age_stratified`, `normalized_all_layer_salience`).
+2. **Secondary Residual (Gate G4 — Background Summary Tree Fidelity):**
+   - **Evidence:** Even at all-resident `64K @ 4096 MiB` (`100%` shortlist residency, `100%` K=32 delivery), **`+0.0365`–`+0.0377` nats (`+3.7%`–`+3.8%` PPL)** remains vs Native `i8`, and removing `hier_adaptive` background (`FBG_none` at `32K`) blows up PPL by **`+36.2%` (`+0.3097` nats)**.
+   - **Action:** After G3 closes the eviction cliff, evaluate variance-ranked selective child expansion of coarse `L1`/`L2` parents under an enforced GPU entry budget (G4.1).
+3. **Throughput Gap (Gate G5 — SDPA Kernel & Prefill Speedup):**
+   - **Evidence:** G1.1 established that `main`'s specialized `Qwen38HybridPhotonSession` exact dense reaches `1593.2 tok/s` prefill (`8.03×` vs `OP-P6-Bal`) and `19.73 tok/s` decode (`+19.6%` vs `OP-P6-Bal`) with `128/128` greedy parity.
+   - **Action:** Port single-`exp2`, K/V load overlap, and GQA-6 KV reuse into WSP decode/prefill SDPA kernels (G5.1) alongside per-stage prefill profiling.
