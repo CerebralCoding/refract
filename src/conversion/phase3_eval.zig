@@ -1427,6 +1427,7 @@ pub const PhotonEvalConfig = struct {
     p7_profile_prefill_stages: bool = false,
     p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
+    p6_decode_router_refresh: u32 = 1,
     release_lower_enc_weights: bool = false,
     weights_mut: ?*metal.MetalPhotonWeights = null,
     /// Optional per-window Schema v3 role-mask byte slices (`ChatTokenRole` enum values).
@@ -1528,6 +1529,7 @@ pub fn evalMultiWindowPhoton(
         .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
         .p7_fast_prefill = eval_cfg.p7_fast_prefill,
         .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
+        .p6_decode_router_refresh = eval_cfg.p6_decode_router_refresh,
     });
     var sess_deinited = false;
     defer if (!sess_deinited) sess.deinit();
@@ -2237,6 +2239,7 @@ pub fn runNeedleSuitePhoton(
         .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
         .p7_fast_prefill = eval_cfg.p7_fast_prefill,
         .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
+        .p6_decode_router_refresh = eval_cfg.p6_decode_router_refresh,
     });
     defer sess.deinit();
 
@@ -2697,6 +2700,7 @@ pub fn runCapabilitySuitePhoton(
         .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
         .p7_fast_prefill = eval_cfg.p7_fast_prefill,
         .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
+        .p6_decode_router_refresh = eval_cfg.p6_decode_router_refresh,
     });
     defer sess.deinit();
 

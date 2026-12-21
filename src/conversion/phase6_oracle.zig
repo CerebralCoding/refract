@@ -1093,6 +1093,7 @@ pub const G1CellConfig = struct {
     p7_profile_prefill_stages: bool = false,
     p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
+    p6_decode_router_refresh: u32 = 1,
     /// For `FF`/`BF`, required historical block IDs `R_i`.
     required_blocks: []const u32 = &.{},
     /// For open-loop fixed-trace cells (`FI_*`, `BI_*`, `FC_open_loop`, `FBG_*`), per-step fixed trace.
@@ -1156,6 +1157,7 @@ pub const G1CellConfig = struct {
             .p7_profile_prefill_stages = self.p7_profile_prefill_stages,
             .p7_fast_prefill = self.p7_fast_prefill,
             .p6_bg_expand_budget = self.p6_bg_expand_budget,
+            .p6_decode_router_refresh = self.p6_decode_router_refresh,
             .capture_exact_kv_diagnostic = self.capture_exact_kv,
             .phase5_oracle_mode = .none,
             .phase6_oracle_intervention = .none,
@@ -1399,6 +1401,7 @@ pub const G1CellEvalResult = struct {
     p7_fast_prefill: bool = false,
     prefill_group_q: u32 = 64,
     p6_bg_expand_budget: u32 = 0,
+    p6_decode_router_refresh: u32 = 1,
     p7_profile_prefill_stages: bool = false,
     prefill_profile: metal.photon_runtime.PrefillProfileCounters = .{},
     elapsed_ms: f64,
@@ -1792,6 +1795,7 @@ fn evalG1CellOnWindowsInternal(
         .p7_fast_prefill = cell_cfg.p7_fast_prefill,
         .prefill_group_q = cell_cfg.frontier_group_q,
         .p6_bg_expand_budget = cell_cfg.p6_bg_expand_budget,
+        .p6_decode_router_refresh = cell_cfg.p6_decode_router_refresh,
         .p7_profile_prefill_stages = cell_cfg.p7_profile_prefill_stages,
         .prefill_profile = prefill_prof,
         .elapsed_ms = elapsedMs(t_all),
@@ -2011,12 +2015,13 @@ pub fn formatG1CellLedgerJson(
     const pp = res.prefill_profile;
     try out.print(
         allocator,
-        ",\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"prefill_group_q\":{d},\"p6_bg_expand_budget\":{d},\"p7_profile_prefill_stages\":{},\"stage_lower_enc_proj_ms\":{d:.3},\"stage_gdn_layers_ms\":{d:.3},\"stage_p6_stage1_extrema_shortlist_ms\":{d:.3},\"stage_p6_stage2_score_ms\":{d:.3},\"stage_p6_submod_select_bg_emit_ms\":{d:.3},\"stage_p6_sdpa_frontier_ms\":{d:.3},\"stage_block_commit_summary_quant_ms\":{d:.3},\"stage_cache_dir_blits_sync_ms\":{d:.3}",
+        ",\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"prefill_group_q\":{d},\"p6_bg_expand_budget\":{d},\"p6_decode_router_refresh\":{d},\"p7_profile_prefill_stages\":{},\"stage_lower_enc_proj_ms\":{d:.3},\"stage_gdn_layers_ms\":{d:.3},\"stage_p6_stage1_extrema_shortlist_ms\":{d:.3},\"stage_p6_stage2_score_ms\":{d:.3},\"stage_p6_submod_select_bg_emit_ms\":{d:.3},\"stage_p6_sdpa_frontier_ms\":{d:.3},\"stage_block_commit_summary_quant_ms\":{d:.3},\"stage_cache_dir_blits_sync_ms\":{d:.3}",
         .{
             res.p7_sdpa_opt_stage,
             res.p7_fast_prefill,
             res.prefill_group_q,
             res.p6_bg_expand_budget,
+            res.p6_decode_router_refresh,
             res.p7_profile_prefill_stages,
             @as(f64, @floatFromInt(pp.stage_lower_enc_proj_ns)) / 1_000_000.0,
             @as(f64, @floatFromInt(pp.stage_gdn_layers_ns)) / 1_000_000.0,

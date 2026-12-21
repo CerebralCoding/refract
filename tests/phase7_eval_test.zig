@@ -477,16 +477,19 @@ test "P7-EVAL-g5-fast-prefill-and-qtile: p7_fast_prefill defaults false, propaga
     var dummy_w: refract.metal.MetalPhotonWeights = undefined;
     const def_p3 = p4.buildG2EvalPhotonConfig(.{}, 32768, 512, &dummy_w);
     try testing.expect(!def_p3.p7_fast_prefill);
+    try testing.expectEqual(@as(u32, 1), def_p3.p6_decode_router_refresh);
 
     const fast_p3 = p4.buildG2EvalPhotonConfig(.{
         .p5_group_q = 512,
         .p6_prefill_route_q = 16,
         .p7_sdpa_opt_stage = 3,
         .p7_fast_prefill = true,
+        .p6_decode_router_refresh = 2,
     }, 32768, 512, &dummy_w);
     try testing.expect(fast_p3.p7_fast_prefill);
     try testing.expectEqual(@as(u32, 512), fast_p3.prefill_group_q);
     try testing.expectEqual(@as(u32, 16), fast_p3.p6_prefill_route_q);
+    try testing.expectEqual(@as(u32, 2), fast_p3.p6_decode_router_refresh);
 
     for ([_]u32{ 256, 512 }) |q_tile| {
         const sc = try (p6o.G1CellConfig{
@@ -500,10 +503,12 @@ test "P7-EVAL-g5-fast-prefill-and-qtile: p7_fast_prefill defaults false, propaga
             .p6_prefill_route_q = 16,
             .p7_sdpa_opt_stage = 3,
             .p7_fast_prefill = true,
+            .p6_decode_router_refresh = 4,
         }).buildSessionConfig();
         try testing.expect(sc.p7_fast_prefill);
         try testing.expectEqual(q_tile, sc.prefill_group_q);
         try testing.expectEqual(@as(u32, 16), sc.p6_prefill_route_q);
+        try testing.expectEqual(@as(u32, 4), sc.p6_decode_router_refresh);
         try testing.expectEqual(@as(u32, 0), sc.prefill_group_q % sc.p6_prefill_route_q);
         try testing.expect(sc.prefill_group_q <= sc.local_swa_window_override.?);
     }

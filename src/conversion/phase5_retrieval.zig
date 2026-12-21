@@ -1462,6 +1462,7 @@ pub const G3NeedleCliConfig = struct {
     p7_profile_prefill_stages: bool = false,
     p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
+    p6_decode_router_refresh: u32 = 1,
     include_assistant_eos: bool = false,
     measurement_mode: []const u8 = "direct_monotonic",
     build_git_sha: ?[]const u8 = null,
@@ -1817,6 +1818,7 @@ fn runCandidateNeedlesMetal(
         .p7_profile_prefill_stages = cfg.p7_profile_prefill_stages,
         .p7_fast_prefill = cfg.p7_fast_prefill,
         .p6_bg_expand_budget = cfg.p6_bg_expand_budget,
+        .p6_decode_router_refresh = cfg.p6_decode_router_refresh,
     });
     defer sess.deinit();
 

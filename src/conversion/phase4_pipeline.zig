@@ -155,6 +155,7 @@ pub const Phase4Config = struct {
     p7_profile_prefill_stages: bool = false,
     p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
+    p6_decode_router_refresh: u32 = 1,
     release_lower_enc_weights: bool = false,
     include_assistant_eos: bool = false,
     profile_prefill: bool = false,
@@ -1249,6 +1250,7 @@ pub fn buildG2EvalPhotonConfig(
         .p7_profile_prefill_stages = cfg.p7_profile_prefill_stages,
         .p7_fast_prefill = cfg.p7_fast_prefill,
         .p6_bg_expand_budget = cfg.p6_bg_expand_budget,
+        .p6_decode_router_refresh = cfg.p6_decode_router_refresh,
         .release_lower_enc_weights = cfg.release_lower_enc_weights,
         .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
         .include_assistant_eos = cfg.include_assistant_eos,
@@ -1327,12 +1329,13 @@ fn appendG2Phase5LedgerExtras(
     const pp = res.prefill_profile;
     try buf.print(
         allocator,
-        ",\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"prefill_group_q\":{d},\"p6_bg_expand_budget\":{d},\"p7_profile_prefill_stages\":{},\"prefill_gpu_kernel_ms\":{d:.3},\"prefill_gpu_wait_ms\":{d:.3},\"prefill_sync_waits\":{d},\"stage_lower_enc_proj_ms\":{d:.3},\"stage_gdn_layers_ms\":{d:.3},\"stage_p6_stage1_extrema_shortlist_ms\":{d:.3},\"stage_p6_stage2_score_ms\":{d:.3},\"stage_p6_submod_select_bg_emit_ms\":{d:.3},\"stage_p6_sdpa_frontier_ms\":{d:.3},\"stage_block_commit_summary_quant_ms\":{d:.3},\"stage_cache_dir_blits_sync_ms\":{d:.3}",
+        ",\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"prefill_group_q\":{d},\"p6_bg_expand_budget\":{d},\"p6_decode_router_refresh\":{d},\"p7_profile_prefill_stages\":{},\"prefill_gpu_kernel_ms\":{d:.3},\"prefill_gpu_wait_ms\":{d:.3},\"prefill_sync_waits\":{d},\"stage_lower_enc_proj_ms\":{d:.3},\"stage_gdn_layers_ms\":{d:.3},\"stage_p6_stage1_extrema_shortlist_ms\":{d:.3},\"stage_p6_stage2_score_ms\":{d:.3},\"stage_p6_submod_select_bg_emit_ms\":{d:.3},\"stage_p6_sdpa_frontier_ms\":{d:.3},\"stage_block_commit_summary_quant_ms\":{d:.3},\"stage_cache_dir_blits_sync_ms\":{d:.3}",
         .{
             cfg.p7_sdpa_opt_stage,
             cfg.p7_fast_prefill,
             cfg.p5_group_q,
             cfg.p6_bg_expand_budget,
+            cfg.p6_decode_router_refresh,
             cfg.p7_profile_prefill_stages,
             @as(f64, @floatFromInt(pp.gpu_kernel_ns)) / 1_000_000.0,
             @as(f64, @floatFromInt(pp.gpu_wait_ns)) / 1_000_000.0,

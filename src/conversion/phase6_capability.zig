@@ -1747,6 +1747,7 @@ pub const CapabilityLedgerRecordMeta = struct {
     p7_sdpa_opt_stage: u8 = 0,
     p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
+    p6_decode_router_refresh: u32 = 1,
 };
 
 /// Formats one metadata-only JSONL record for `phase6_capability` (hashes, config, per-category
@@ -1839,12 +1840,13 @@ pub fn formatCapabilityLedgerLineJson(
     const sc = countStopReasons(outcomes);
     try buf.print(
         allocator,
-        ",\"budget_multiplier\":{d},\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"p6_bg_expand_budget\":{d},\"stop_reason_counts\":{{\"eos\":{d},\"im_end\":{d},\"budget_truncated\":{d},\"truncated_in_think\":{d}}},\"stop_reasons\":[",
+        ",\"budget_multiplier\":{d},\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"p6_bg_expand_budget\":{d},\"p6_decode_router_refresh\":{d},\"stop_reason_counts\":{{\"eos\":{d},\"im_end\":{d},\"budget_truncated\":{d},\"truncated_in_think\":{d}}},\"stop_reasons\":[",
         .{
             meta.budget_multiplier,
             meta.p7_sdpa_opt_stage,
             meta.p7_fast_prefill,
             meta.p6_bg_expand_budget,
+            meta.p6_decode_router_refresh,
             sc.eos,
             sc.im_end,
             sc.budget_truncated,

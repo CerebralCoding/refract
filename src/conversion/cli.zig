@@ -315,6 +315,7 @@ const CliOptions = struct {
     p7_profile_prefill_stages: bool = false,
     p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
+    p6_decode_router_refresh: u32 = 1,
     p7_cap_budget_mult: u32 = 1,
     p7_needle_seed: ?u64 = null,
     min_free_disk_gib: u64 = conversion.phase6_corpus.DEFAULT_MIN_FREE_DISK_GIB,
@@ -1368,6 +1369,11 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_bg_expand_budget = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-decode-router-refresh")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_decode_router_refresh = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p6_decode_router_refresh == 0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--p7-cap-budget-mult")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -2262,6 +2268,7 @@ pub fn main(init: std.process.Init) !void {
                     .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
                     .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+                    .p6_decode_router_refresh = opts.p6_decode_router_refresh,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2346,6 +2353,7 @@ pub fn main(init: std.process.Init) !void {
                     .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
                     .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+                    .p6_decode_router_refresh = opts.p6_decode_router_refresh,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2604,6 +2612,7 @@ pub fn main(init: std.process.Init) !void {
             .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
             .p7_fast_prefill = opts.p7_fast_prefill,
             .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+            .p6_decode_router_refresh = opts.p6_decode_router_refresh,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
             .profile_prefill = opts.p5_profile_prefill,
@@ -5487,6 +5496,7 @@ fn runPhase6G1OracleCli(
                     .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
                     .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+                    .p6_decode_router_refresh = opts.p6_decode_router_refresh,
                     .capture_exact_kv = false,
                 },
                 win_slices,
@@ -5552,6 +5562,7 @@ fn runPhase6G1OracleCli(
                 .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
                 .p7_fast_prefill = opts.p7_fast_prefill,
                 .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+                .p6_decode_router_refresh = opts.p6_decode_router_refresh,
                 .capture_exact_kv = need_exact_kv_cap,
             },
             win_slices,
@@ -6273,6 +6284,7 @@ fn runPhase6NeedlesCli(
                 .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
                 .p7_fast_prefill = opts.p7_fast_prefill,
                 .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+                .p6_decode_router_refresh = opts.p6_decode_router_refresh,
                 .capture_exact_kv = !is_holdout and !(is_g2b or is_g2b_bexact or ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .f0),
             }).buildSessionConfig();
 
@@ -6357,6 +6369,7 @@ fn runPhase6NeedlesCli(
                     .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
                     .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+                    .p6_decode_router_refresh = opts.p6_decode_router_refresh,
                     .budget_infeasible = budget_infeasible_cnt,
                     .mean_prefill_ms = cand_pref_ms * cand_inv,
                     .mean_decode_ms = cand_dec_ms * cand_inv,
@@ -6642,6 +6655,7 @@ fn runPhase6CapabilityCli(
             .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
             .p7_fast_prefill = opts.p7_fast_prefill,
             .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+            .p6_decode_router_refresh = opts.p6_decode_router_refresh,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .ignore_eos = true,
         });
@@ -6739,6 +6753,7 @@ fn runPhase6CapabilityCli(
                 .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
                 .p7_fast_prefill = opts.p7_fast_prefill,
                 .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+                .p6_decode_router_refresh = opts.p6_decode_router_refresh,
             }, outcomes, nat_telem);
             defer allocator.free(cand_line);
             try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, cand_line);
@@ -6845,6 +6860,7 @@ fn runPhase6G4StreamProfileCli(
         .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
         .p7_fast_prefill = opts.p7_fast_prefill,
         .p6_bg_expand_budget = opts.p6_bg_expand_budget,
+        .p6_decode_router_refresh = opts.p6_decode_router_refresh,
     };
 
     var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, sess_cfg);

@@ -532,6 +532,11 @@ pub fn capturePhotonBreakdown(
             deduper.addBuffer(&p6s.selected_bitset, &bd.sketches_directory);
             deduper.addBuffer(&p6s.dummy_mask_or_w, &bd.sketches_directory);
             deduper.addOptionalBuffer(&p6s.layer_selected_blocks, &bd.sketches_directory);
+            deduper.addOptionalBuffer(&p6s.decode_cache_selected_slots, &bd.sketches_directory);
+            deduper.addOptionalBuffer(&p6s.decode_cache_router_meta, &bd.sketches_directory);
+            deduper.addOptionalBuffer(&p6s.decode_cache_selected_bitset, &bd.sketches_directory);
+            deduper.addOptionalBuffer(&p6s.decode_cache_bg_ids, &bd.sketches_directory);
+            deduper.addOptionalBuffer(&p6s.decode_cache_bg_log_w, &bd.sketches_directory);
         }
         deduper.addOptionalBuffer(&s.p6_sticky_scores, &bd.sketches_directory);
         deduper.addOptionalBuffer(&s.p6_xlayer_sticky, &bd.sketches_directory);

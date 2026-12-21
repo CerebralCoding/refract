@@ -676,6 +676,10 @@ pub const SessionConfig = struct {
     /// fused `[pref_in; tok_in]` single weight-read pass per layer, WY-64 GDN prefill, and fused decode
     /// output-gate + Hadamard rotation). Default `false` preserves exact baseline dispatch.
     p7_fast_prefill: bool = false,
+    /// Phase VII (G5.2): opt-in decode router refresh interval for `p6_g2b_ckv_i8` (`1` = route every
+    /// decode token, 0 extra bytes; `> 1` allocates per-layer decode route cache and reuses routes between
+    /// refreshes with mandatory invalidation on B-boundaries, evictions, and snapshot restores).
+    p6_decode_router_refresh: u32 = 1,
 
     pub fn oracleAuditState(
         self: SessionConfig,

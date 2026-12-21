@@ -635,3 +635,141 @@ test "P7-G5-accel-wy64-gdn-prefill-parity" {
 
     try testing.expectEqual(leak_before, dev.accounting.live_buffer_count);
 }
+
+test "P7-G5-accel-decode-router-refresh-cache-and-invalidation" {
+    const allocator = testing.allocator;
+    var dev = try metal.Device.initDefault();
+    defer dev.deinit();
+    const leak_before = dev.accounting.live_buffer_count;
+
+    {
+        var kernels = try metal.PhotonKernelLib.init(&dev);
+        defer kernels.deinit();
+
+        // local_swa_window = 64, B = 16, 4 layers (2 GDN + 2 Full-Attn), cap = 68 KiB forces real evictions.
+        var pw = try buildSyntheticHybridG52(allocator, 2026_7523, 64, 4);
+        defer pw.deinit();
+        var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, &dev, &pw, .{ .storage_mode = .shared });
+        defer gpu_w.deinit();
+
+        // 642 tokens => 14 decode tokens (pos 642..655) until B=16 boundary commit + eviction at pos 655!
+        var prompt: [642]u32 = undefined;
+        for (0..prompt.len) |i| prompt[i] = @intCast((i * 19 + 7) % 64);
+
+        const base_cfg = generation.SessionConfig{
+            .mode = .hier_gen,
+            .max_context_tokens = 1024,
+            .one_softmax_bg_mode = .hier_adaptive,
+            .sparse_router_mode = .p6_g2b_ckv_i8,
+            .recall_repr_mode = .compressed_kv_int8,
+            .phase5_prefill_mode = .causal_group_frontier,
+            .prefill_group_q = 64,
+            .p6_prefill_route_q = 16,
+            .p5_pin_sink_blocks = 1,
+            .p6_router_subblock_count = 2,
+            .p6_router_shortlist_alpha = 4,
+            .p6_router_sticky_beta = 0.15,
+            .p6_router_xlayer_alpha = 0.25,
+            .p6_shortlist_resident_backfill = true,
+            .p6_norm_resident_only = true,
+            .p6_retention_policy = .normalized_all_layer_salience,
+            .p6_bg_expand_budget = 30,
+            .p7_sdpa_opt_stage = 3,
+            .p7_fast_prefill = true,
+            .p6_decode_router_refresh = 1,
+        };
+
+        // 1. Baseline interval = 1: allocates 0 decode-route-cache bytes and runs router every step.
+        var sess_i1 = try metal.MetalSession.initWithCompressedKvByteCap(allocator, &dev, &kernels, &gpu_w, base_cfg, 68 * 1024);
+        defer sess_i1.deinit();
+        const mem_i1 = sess_i1.memoryReport();
+        try testing.expectEqual(@as(u64, 0), sess_i1.p6DecodeRouteCacheReuses());
+        try testing.expectEqual(@as(u64, 0), sess_i1.p6DecodeRouteCacheRefreshes());
+
+        try sess_i1.prefill(&prompt);
+        const sl_before_i1 = sess_i1.gpu_stats.p6_shortlist_total;
+        for (0..12) |step| {
+            _ = try sess_i1.stepForcedToken(@intCast((step * 5 + 3) % 64));
+        }
+        const sl_delta_i1 = sess_i1.gpu_stats.p6_shortlist_total - sl_before_i1;
+        try testing.expect(sl_delta_i1 > 0);
+        try testing.expectEqual(@as(u64, 0), sess_i1.p6DecodeRouteCacheReuses());
+        try testing.expectEqual(@as(u64, 0), sess_i1.p6DecodeRouteCacheRefreshes());
+
+        // 2. Opt-in interval = 2: 12 steps within same B=16 block => 6 refreshes + 6 reuses, ~50% shortlist work!
+        var cfg_i2 = base_cfg;
+        cfg_i2.p6_decode_router_refresh = 2;
+        var sess_i2 = try metal.MetalSession.initWithCompressedKvByteCap(allocator, &dev, &kernels, &gpu_w, cfg_i2, 68 * 1024);
+        defer sess_i2.deinit();
+        const mem_i2 = sess_i2.memoryReport();
+        try testing.expect(mem_i2.p6_router_scratch_allocated_bytes > mem_i1.p6_router_scratch_allocated_bytes);
+
+        try sess_i2.prefill(&prompt);
+        const sl_before_i2 = sess_i2.gpu_stats.p6_shortlist_total;
+        for (0..12) |step| {
+            _ = try sess_i2.stepForcedToken(@intCast((step * 5 + 3) % 64));
+            for (try sess_i2.nextLogits()) |v| try testing.expect(std.math.isFinite(v));
+        }
+        const sl_delta_i2 = sess_i2.gpu_stats.p6_shortlist_total - sl_before_i2;
+        try testing.expectEqual(@as(u64, 6), sess_i2.p6DecodeRouteCacheRefreshes());
+        try testing.expectEqual(@as(u64, 6), sess_i2.p6DecodeRouteCacheReuses());
+        try testing.expect(sl_delta_i2 < sl_delta_i1);
+
+        // 3. Opt-in interval = 4 + B=16 eviction boundary invalidation + snapshot rollback invalidation!
+        var cfg_i4 = base_cfg;
+        cfg_i4.p6_decode_router_refresh = 4;
+        var sess_i4 = try metal.MetalSession.initWithCompressedKvByteCap(allocator, &dev, &kernels, &gpu_w, cfg_i4, 68 * 1024);
+        defer sess_i4.deinit();
+
+        try sess_i4.prefill(&prompt);
+        const sl_before_i4 = sess_i4.gpu_stats.p6_shortlist_total;
+        const deliv_before_i4 = sess_i4.gpu_stats.p6_delivered_exact_blocks;
+        // Steps 0..11 (pos 642..653): refreshes at 0, 4, 8 => 3 refreshes, 9 reuses!
+        for (0..12) |step| {
+            _ = try sess_i4.stepForcedToken(@intCast((step * 5 + 3) % 64));
+            for (try sess_i4.nextLogits()) |v| try testing.expect(std.math.isFinite(v));
+        }
+        const sl_delta_i4 = sess_i4.gpu_stats.p6_shortlist_total - sl_before_i4;
+        const deliv_delta_i4 = sess_i4.gpu_stats.p6_delivered_exact_blocks - deliv_before_i4;
+        try testing.expectEqual(@as(u64, 3), sess_i4.p6DecodeRouteCacheRefreshes());
+        try testing.expectEqual(@as(u64, 9), sess_i4.p6DecodeRouteCacheReuses());
+        try testing.expect(sl_delta_i4 < sl_delta_i2);
+        try testing.expect(deliv_delta_i4 > 0);
+
+        // Step 12 (pos 654): refreshes (refreshes=4, cache_step=1).
+        _ = try sess_i4.stepForcedToken(13);
+        try testing.expectEqual(@as(u64, 4), sess_i4.p6DecodeRouteCacheRefreshes());
+        try testing.expectEqual(@as(u64, 9), sess_i4.p6DecodeRouteCacheReuses());
+
+        // Step 13 (pos 655): reuses cached route (reuses=10), then commits block 40 & evicts -> invalidates cache!
+        const ev_before = sess_i4.gpu_stats.compressed_kv_evictions;
+        _ = try sess_i4.stepForcedToken(17);
+        try testing.expectEqual(@as(u64, 4), sess_i4.p6DecodeRouteCacheRefreshes());
+        try testing.expectEqual(@as(u64, 10), sess_i4.p6DecodeRouteCacheReuses());
+        try testing.expect(sess_i4.gpu_stats.compressed_kv_evictions > ev_before);
+
+        // Step 14 (pos 656): even though step would be 2 % 4 != 0, B=16 commit+eviction MUST force refresh!
+        _ = try sess_i4.stepForcedToken(19);
+        try testing.expectEqual(@as(u64, 5), sess_i4.p6DecodeRouteCacheRefreshes());
+        try testing.expectEqual(@as(u64, 10), sess_i4.p6DecodeRouteCacheReuses());
+        for (try sess_i4.nextLogits()) |v| try testing.expect(std.math.isFinite(v));
+
+        // Capture causal snapshot right after refresh (cache valid, step=1), step 2 tokens, restore -> MUST invalidate & refresh!
+        var snap = try sess_i4.captureCausalSnapshot(allocator);
+        defer snap.deinit();
+        _ = try sess_i4.stepForcedToken(21);
+        _ = try sess_i4.stepForcedToken(23);
+        try testing.expectEqual(@as(u64, 5), sess_i4.p6DecodeRouteCacheRefreshes());
+        try testing.expectEqual(@as(u64, 12), sess_i4.p6DecodeRouteCacheReuses());
+
+        try sess_i4.restoreCausalSnapshot(&snap);
+        const ref_before_rb = sess_i4.p6DecodeRouteCacheRefreshes();
+        const reuse_before_rb = sess_i4.p6DecodeRouteCacheReuses();
+        _ = try sess_i4.stepForcedToken(21);
+        try testing.expectEqual(ref_before_rb + 1, sess_i4.p6DecodeRouteCacheRefreshes());
+        try testing.expectEqual(reuse_before_rb, sess_i4.p6DecodeRouteCacheReuses());
+        for (try sess_i4.nextLogits()) |v| try testing.expect(std.math.isFinite(v));
+    }
+
+    try testing.expectEqual(leak_before, dev.accounting.live_buffer_count);
+}
