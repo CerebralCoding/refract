@@ -1089,6 +1089,9 @@ pub const G1CellConfig = struct {
     p6_norm_resident_only: bool = false,
     p6_sticky_resident_only: bool = false,
     p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
+    p7_sdpa_opt_stage: u8 = 0,
+    p7_profile_prefill_stages: bool = false,
+    p6_bg_expand_budget: u32 = 0,
     /// For `FF`/`BF`, required historical block IDs `R_i`.
     required_blocks: []const u32 = &.{},
     /// For open-loop fixed-trace cells (`FI_*`, `BI_*`, `FC_open_loop`, `FBG_*`), per-step fixed trace.
@@ -1148,6 +1151,9 @@ pub const G1CellConfig = struct {
             .p6_norm_resident_only = self.p6_norm_resident_only,
             .p6_sticky_resident_only = self.p6_sticky_resident_only,
             .p6_retention_policy = self.p6_retention_policy,
+            .p7_sdpa_opt_stage = self.p7_sdpa_opt_stage,
+            .p7_profile_prefill_stages = self.p7_profile_prefill_stages,
+            .p6_bg_expand_budget = self.p6_bg_expand_budget,
             .capture_exact_kv_diagnostic = self.capture_exact_kv,
             .phase5_oracle_mode = .none,
             .phase6_oracle_intervention = .none,
@@ -1387,6 +1393,10 @@ pub const G1CellEvalResult = struct {
     total_p6_delivered_bg_nodes: u64 = 0,
     total_p6_bg_overflow_drops: u64 = 0,
     memory_watermarks: phase3_eval.PhaseMemoryWatermarks = .{},
+    p7_sdpa_opt_stage: u8 = 0,
+    p6_bg_expand_budget: u32 = 0,
+    p7_profile_prefill_stages: bool = false,
+    prefill_profile: metal.photon_runtime.PrefillProfileCounters = .{},
     elapsed_ms: f64,
 
     pub fn deinit(self: *G1CellEvalResult) void {
@@ -1582,6 +1592,7 @@ fn evalG1CellOnWindowsInternal(
     var tot_p6_deliv_ex: u64 = 0;
     var tot_p6_deliv_bg: u64 = 0;
     var tot_p6_bg_ovf: u64 = 0;
+    var prefill_prof: metal.photon_runtime.PrefillProfileCounters = .{};
 
     for (windows_tokens, 0..) |toks, wi| {
         if (toks.len < prompt_len + decode_steps) return error.DimensionMismatch;
@@ -1627,6 +1638,7 @@ fn evalG1CellOnWindowsInternal(
         mem_rec.setWindowIndex(@intCast(wi));
         const t_pref = nowNs();
         try sess.prefill(toks[0..prompt_len]);
+        prefill_prof.addFrom(sess.prefillProfile());
         try mem_rec.recordPhotonPhase(.post_prefill_pre_release, 0, weights, &sess, &.{}, &.{});
         if (cell_cfg.release_lower_encoders_after_prefill) {
             _ = sess.releaseLowerEncoders();
@@ -1772,6 +1784,10 @@ fn evalG1CellOnWindowsInternal(
         .total_p6_delivered_bg_nodes = tot_p6_deliv_bg,
         .total_p6_bg_overflow_drops = tot_p6_bg_ovf,
         .memory_watermarks = mem_wm,
+        .p7_sdpa_opt_stage = cell_cfg.p7_sdpa_opt_stage,
+        .p6_bg_expand_budget = cell_cfg.p6_bg_expand_budget,
+        .p7_profile_prefill_stages = cell_cfg.p7_profile_prefill_stages,
+        .prefill_profile = prefill_prof,
         .elapsed_ms = elapsedMs(t_all),
     };
 }
@@ -1984,6 +2000,24 @@ pub fn formatG1CellLedgerJson(
             wm.m_peak_bytes,
             wm.m_final_bytes,
             wm.peak_bound_kind.name(),
+        },
+    );
+    const pp = res.prefill_profile;
+    try out.print(
+        allocator,
+        ",\"p7_sdpa_opt_stage\":{d},\"p6_bg_expand_budget\":{d},\"p7_profile_prefill_stages\":{},\"stage_lower_enc_proj_ms\":{d:.3},\"stage_gdn_layers_ms\":{d:.3},\"stage_p6_stage1_extrema_shortlist_ms\":{d:.3},\"stage_p6_stage2_score_ms\":{d:.3},\"stage_p6_submod_select_bg_emit_ms\":{d:.3},\"stage_p6_sdpa_frontier_ms\":{d:.3},\"stage_block_commit_summary_quant_ms\":{d:.3},\"stage_cache_dir_blits_sync_ms\":{d:.3}",
+        .{
+            res.p7_sdpa_opt_stage,
+            res.p6_bg_expand_budget,
+            res.p7_profile_prefill_stages,
+            @as(f64, @floatFromInt(pp.stage_lower_enc_proj_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_gdn_layers_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_stage1_extrema_shortlist_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_stage2_score_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_submod_select_bg_emit_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_sdpa_frontier_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_block_commit_summary_quant_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_cache_dir_blits_sync_ns)) / 1_000_000.0,
         },
     );
     try out.print(

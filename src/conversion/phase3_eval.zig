@@ -625,6 +625,24 @@ pub fn printPrefillProfile(
             .{ label, prompt_len, p.command_buffers_submitted, p.gpu_sync_waits, p.encoder_rollover_syncs, p.routing_readback_syncs, p.other_syncs, total_ms, wait_ms, gpu_ms, util_pct, cpu_rt_ms, roll_ms },
         );
     }
+    const stage_sum = p.stage_lower_enc_proj_ns + p.stage_gdn_layers_ns + p.stage_p6_stage1_extrema_shortlist_ns +
+        p.stage_p6_stage2_score_ns + p.stage_p6_submod_select_bg_emit_ns + p.stage_p6_sdpa_frontier_ns +
+        p.stage_block_commit_summary_quant_ns + p.stage_cache_dir_blits_sync_ns;
+    if (stage_sum > 0) {
+        std.debug.print(
+            "  [PREFILL_STAGES] lower_enc_proj={d:.2}ms gdn={d:.2}ms s1_ext_sl={d:.2}ms s2_score={d:.2}ms submod_bg={d:.2}ms sdpa={d:.2}ms blk_commit={d:.2}ms dir_blit_sync={d:.2}ms\n",
+            .{
+                @as(f64, @floatFromInt(p.stage_lower_enc_proj_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(p.stage_gdn_layers_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(p.stage_p6_stage1_extrema_shortlist_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(p.stage_p6_stage2_score_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(p.stage_p6_submod_select_bg_emit_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(p.stage_p6_sdpa_frontier_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(p.stage_block_commit_summary_quant_ns)) / 1_000_000.0,
+                @as(f64, @floatFromInt(p.stage_cache_dir_blits_sync_ns)) / 1_000_000.0,
+            },
+        );
+    }
 }
 
 pub const AllocationScopeError = error{
@@ -1405,6 +1423,9 @@ pub const PhotonEvalConfig = struct {
     p6_norm_resident_only: bool = false,
     p6_sticky_resident_only: bool = false,
     p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
+    p7_sdpa_opt_stage: u8 = 0,
+    p7_profile_prefill_stages: bool = false,
+    p6_bg_expand_budget: u32 = 0,
     release_lower_enc_weights: bool = false,
     weights_mut: ?*metal.MetalPhotonWeights = null,
     /// Optional per-window Schema v3 role-mask byte slices (`ChatTokenRole` enum values).
@@ -1502,6 +1523,9 @@ pub fn evalMultiWindowPhoton(
         .p6_norm_resident_only = eval_cfg.p6_norm_resident_only,
         .p6_sticky_resident_only = eval_cfg.p6_sticky_resident_only,
         .p6_retention_policy = eval_cfg.p6_retention_policy,
+        .p7_sdpa_opt_stage = eval_cfg.p7_sdpa_opt_stage,
+        .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
+        .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
     });
     var sess_deinited = false;
     defer if (!sess_deinited) sess.deinit();
@@ -1578,7 +1602,7 @@ pub fn evalMultiWindowPhoton(
         try mem_rec.recordPhotonPhase(.post_prefill_pre_release, 0, gpu_w, &sess, &.{}, &.{});
         const win_prof = sess.prefillProfile();
         prefill_prof.addFrom(win_prof);
-        if (eval_cfg.profile_prefill) {
+        if (eval_cfg.profile_prefill or eval_cfg.p7_profile_prefill_stages) {
             printPrefillProfile(label, prompt_len, wi, win_prof);
         }
         if (eval_cfg.mode == .rec_gen) {
@@ -2207,6 +2231,9 @@ pub fn runNeedleSuitePhoton(
         .p6_norm_resident_only = eval_cfg.p6_norm_resident_only,
         .p6_sticky_resident_only = eval_cfg.p6_sticky_resident_only,
         .p6_retention_policy = eval_cfg.p6_retention_policy,
+        .p7_sdpa_opt_stage = eval_cfg.p7_sdpa_opt_stage,
+        .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
+        .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
     });
     defer sess.deinit();
 
@@ -2663,6 +2690,9 @@ pub fn runCapabilitySuitePhoton(
         .p6_norm_resident_only = eval_cfg.p6_norm_resident_only,
         .p6_sticky_resident_only = eval_cfg.p6_sticky_resident_only,
         .p6_retention_policy = eval_cfg.p6_retention_policy,
+        .p7_sdpa_opt_stage = eval_cfg.p7_sdpa_opt_stage,
+        .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
+        .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
     });
     defer sess.deinit();
 

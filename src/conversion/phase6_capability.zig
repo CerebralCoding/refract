@@ -1585,6 +1585,55 @@ pub fn generatePhase6CapabilitySuite(
 // 4. Native-Only Dev Calibration Band Gate (25% - 90% Non-Saturated Band)
 // ============================================================================
 
+pub const StopReason = enum(u8) {
+    eos,
+    im_end,
+    budget_truncated,
+    truncated_in_think,
+
+    pub fn name(self: StopReason) []const u8 {
+        return switch (self) {
+            .eos => "eos",
+            .im_end => "im_end",
+            .budget_truncated => "budget_truncated",
+            .truncated_in_think => "truncated_in_think",
+        };
+    }
+};
+
+pub fn classifyStopReason(
+    hit_im_end: bool,
+    hit_eos: bool,
+    truncated_at_budget: bool,
+    status: ParseStatus,
+) StopReason {
+    if (status == .truncated_in_think) return .truncated_in_think;
+    if (truncated_at_budget) return .budget_truncated;
+    if (hit_im_end) return .im_end;
+    if (hit_eos) return .eos;
+    return .budget_truncated;
+}
+
+pub const StopReasonCounts = struct {
+    eos: usize = 0,
+    im_end: usize = 0,
+    budget_truncated: usize = 0,
+    truncated_in_think: usize = 0,
+};
+
+pub fn countStopReasons(outcomes: []const TaskRunTelemetry) StopReasonCounts {
+    var c = StopReasonCounts{};
+    for (outcomes) |oc| {
+        switch (oc.stop_reason) {
+            .eos => c.eos += 1,
+            .im_end => c.im_end += 1,
+            .budget_truncated => c.budget_truncated += 1,
+            .truncated_in_think => c.truncated_in_think += 1,
+        }
+    }
+    return c;
+}
+
 pub const TaskRunTelemetry = struct {
     task_id: usize,
     category: CapabilityCategory,
@@ -1595,6 +1644,7 @@ pub const TaskRunTelemetry = struct {
     total_emitted_tokens: usize,
     hit_stop_token: bool,
     truncated_at_budget: bool,
+    stop_reason: StopReason = .eos,
 };
 
 pub const CategoryBandSummary = struct {
@@ -1693,6 +1743,9 @@ pub const CapabilityLedgerRecordMeta = struct {
     sticky_beta: f32,
     xlayer_alpha: f32,
     native_prefill_chunk: usize,
+    budget_multiplier: u32 = 1,
+    p7_sdpa_opt_stage: u8 = 0,
+    p6_bg_expand_budget: u32 = 0,
 };
 
 /// Formats one metadata-only JSONL record for `phase6_capability` (hashes, config, per-category
@@ -1782,6 +1835,25 @@ pub fn formatCapabilityLedgerLineJson(
     for (outcomes) |oc| try buf.append(allocator, if (oc.passed) '1' else '0');
     try buf.append(allocator, '"');
 
+    const sc = countStopReasons(outcomes);
+    try buf.print(
+        allocator,
+        ",\"budget_multiplier\":{d},\"p7_sdpa_opt_stage\":{d},\"p6_bg_expand_budget\":{d},\"stop_reason_counts\":{{\"eos\":{d},\"im_end\":{d},\"budget_truncated\":{d},\"truncated_in_think\":{d}}},\"stop_reasons\":[",
+        .{
+            meta.budget_multiplier,
+            meta.p7_sdpa_opt_stage,
+            meta.p6_bg_expand_budget,
+            sc.eos,
+            sc.im_end,
+            sc.budget_truncated,
+            sc.truncated_in_think,
+        },
+    );
+    for (outcomes, 0..) |oc, oi| {
+        try buf.print(allocator, "{s}\"{s}\"", .{ if (oi > 0) "," else "", oc.stop_reason.name() });
+    }
+    try buf.append(allocator, ']');
+
     if (native_outcomes_opt) |nat_oc| {
         if (nat_oc.len == outcomes.len) {
             var n11: usize = 0;
@@ -1809,6 +1881,16 @@ pub fn formatCapabilityLedgerLineJson(
             try buf.appendSlice(allocator, ",\"native_pass_mask\":\"");
             for (nat_oc) |nt| try buf.append(allocator, if (nt.passed) '1' else '0');
             try buf.append(allocator, '"');
+            const nsc = countStopReasons(nat_oc);
+            try buf.print(
+                allocator,
+                ",\"native_stop_reason_counts\":{{\"eos\":{d},\"im_end\":{d},\"budget_truncated\":{d},\"truncated_in_think\":{d}}},\"native_stop_reasons\":[",
+                .{ nsc.eos, nsc.im_end, nsc.budget_truncated, nsc.truncated_in_think },
+            );
+            for (nat_oc, 0..) |nt, ni| {
+                try buf.print(allocator, "{s}\"{s}\"", .{ if (ni > 0) "," else "", nt.stop_reason.name() });
+            }
+            try buf.append(allocator, ']');
         }
     }
 

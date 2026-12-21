@@ -1057,6 +1057,15 @@ pub const PrefillProfileCounters = struct {
     gpu_kernel_ns: u64 = 0,
     cpu_routing_ns: u64 = 0,
     encoder_rollover_ns: u64 = 0,
+    // Phase VII (G5 §7.1) opt-in 8-bucket prefill stage profiler (populated only when `p7_profile_prefill_stages == true`).
+    stage_lower_enc_proj_ns: u64 = 0,
+    stage_gdn_layers_ns: u64 = 0,
+    stage_p6_stage1_extrema_shortlist_ns: u64 = 0,
+    stage_p6_stage2_score_ns: u64 = 0,
+    stage_p6_submod_select_bg_emit_ns: u64 = 0,
+    stage_p6_sdpa_frontier_ns: u64 = 0,
+    stage_block_commit_summary_quant_ns: u64 = 0,
+    stage_cache_dir_blits_sync_ns: u64 = 0,
 
     pub fn reset(self: *PrefillProfileCounters) void {
         self.* = .{};
@@ -1073,6 +1082,14 @@ pub const PrefillProfileCounters = struct {
         self.gpu_kernel_ns += other.gpu_kernel_ns;
         self.cpu_routing_ns += other.cpu_routing_ns;
         self.encoder_rollover_ns += other.encoder_rollover_ns;
+        self.stage_lower_enc_proj_ns += other.stage_lower_enc_proj_ns;
+        self.stage_gdn_layers_ns += other.stage_gdn_layers_ns;
+        self.stage_p6_stage1_extrema_shortlist_ns += other.stage_p6_stage1_extrema_shortlist_ns;
+        self.stage_p6_stage2_score_ns += other.stage_p6_stage2_score_ns;
+        self.stage_p6_submod_select_bg_emit_ns += other.stage_p6_submod_select_bg_emit_ns;
+        self.stage_p6_sdpa_frontier_ns += other.stage_p6_sdpa_frontier_ns;
+        self.stage_block_commit_summary_quant_ns += other.stage_block_commit_summary_quant_ns;
+        self.stage_cache_dir_blits_sync_ns += other.stage_cache_dir_blits_sync_ns;
     }
 
     pub fn gpuUtilization(self: PrefillProfileCounters) f64 {
@@ -1341,6 +1358,8 @@ const P6G2bLayerSdpaCtx = struct {
     bg_tree_l3_base: usize,
     bg_out_cap: usize,
     bg_l0_log_w: f32,
+    bg_expand_budget: u32 = 0,
+    sdpa_opt_stage: u8 = 0,
 };
 
 pub fn p5RouterScoringPolicy(mode: Phase5RouterMode) router_p5.ScoringPolicy {
@@ -4759,8 +4778,26 @@ fn encodeP6G2bDecodeLayerAttention(
     );
     enc.memoryBarrier();
 
+    // 4b. Phase VII (G4 §6.1): opt-in variance-ranked 16-child background frontier expansion.
+    if (p6.bg_expand_budget >= 15 and p6.bg_use_hier_gpu and p6.bg_tree_l1_base > 0) {
+        try kernels.encodeP6ExpandBgFrontier(
+            enc,
+            p6.stage1_prio,
+            p6.bg_node_ids,
+            p6.bg_log_w,
+            BufferSlice.whole(&p6s.router_meta),
+            p6.elig_blocks,
+            p6.bg_tree_l1_base,
+            p6.bg_tree_l2_base,
+            p6.bg_tree_l3_base,
+            p6.bg_out_cap,
+            p6.bg_expand_budget,
+        );
+        enc.memoryBarrier();
+    }
+
     // 5. Lag-0 slot-indirect INT8 recall + disjoint hierarchical/L0 background 4-region one-softmax SDPA
-    try kernels.encodeCausalSdpaSwaCkvI8BgIndirectEx(
+    try kernels.encodeCausalSdpaSwaCkvI8BgIndirectOpt(
         enc,
         q_tok,
         pref_kv.k_cache,
@@ -4792,6 +4829,7 @@ fn encodeP6G2bDecodeLayerAttention(
         n_heads,
         n_kv_heads,
         head_dim,
+        p6.sdpa_opt_stage,
     );
 }
 
@@ -9167,6 +9205,8 @@ pub const MetalSession = struct {
             .bg_tree_l3_base = if (bg_use_hier_gpu and bg_use_l2_l3) self.bg_tree_l3_base else 0,
             .bg_out_cap = bg_out_cap,
             .bg_l0_log_w = bg_l0_lw,
+            .bg_expand_budget = self.config.p6_bg_expand_budget,
+            .sdpa_opt_stage = self.config.p7_sdpa_opt_stage,
         };
     }
 
@@ -12900,6 +12940,35 @@ pub const MetalSession = struct {
         var full_layer_ord: usize = 0;
         var last_full_layer_idx: ?usize = null;
         var last_final_route: CausalGroupLayerRoute = .{};
+        const prof_stages = self.config.p7_profile_prefill_stages and self.in_prefill_profile_scope;
+        const StageProf = struct {
+            fn flush(
+                sess: *MetalSession,
+                cmd_p: *CommandBuffer,
+                enc_p: *ComputeEncoder,
+                enc_act_p: *bool,
+                bucket: *u64,
+                label: []const u8,
+            ) RuntimeError!void {
+                if (enc_act_p.*) {
+                    enc_p.end();
+                    enc_act_p.* = false;
+                }
+                const st_sample = try PhotonKernelLib.submitAndProfile(cmd_p, &sess.profiler, label);
+                sess.recordCommandTiming(st_sample, true, 1);
+                bucket.* += if (st_sample.gpu_timestamps_valid and st_sample.gpu_duration_ns > 0)
+                    st_sample.gpu_duration_ns
+                else
+                    st_sample.host_submit_to_complete_ns;
+                cmd_p.deinit();
+                cmd_p.* = try sess.device.beginCommandBuffer();
+                enc_p.* = try cmd_p.beginComputeEncoderConcurrent();
+                enc_act_p.* = true;
+            }
+        };
+        if (prof_stages) {
+            try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_lower_enc_proj_ns, "p7_prof_lower_enc");
+        }
 
         for (0..dec0_layers) |layer_idx| {
             const lw = stack.layerWeights(layer_idx);
@@ -12974,6 +13043,9 @@ pub const MetalSession = struct {
                             }
                         }
                     }
+                }
+                if (prof_stages) {
+                    try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_gdn_layers_ns, "p7_prof_gdn");
                 }
                 continue;
             }
@@ -13171,6 +13243,9 @@ pub const MetalSession = struct {
                 const use_xlayer_single = !use_xlayer_decoupled and (self.p6_xlayer_sticky != null and self.config.p6_router_xlayer_alpha > 0.0);
                 const use_xlayer = use_xlayer_decoupled or use_xlayer_single;
 
+                if (prof_stages) {
+                    try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_lower_enc_proj_ns, "p7_prof_qkv_proj");
+                }
                 for (subs[0..n_subs], 0..) |sub, sub_i| {
                     const sub_m = sub.s_hi - sub.s_lo;
                     const row_off = sub.s_lo - span_start;
@@ -13178,7 +13253,7 @@ pub const MetalSession = struct {
                     const ctx_sub = sliceRowOffset(attn_ctx, row_off, q_dim);
 
                     if (sub.elig_blocks == 0) {
-                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8Indirect(
+                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8IndirectOpt(
                             &enc,
                             q_sub,
                             k_pref,
@@ -13213,8 +13288,12 @@ pub const MetalSession = struct {
                             cfg.n_heads,
                             cfg.n_kv_heads,
                             cfg.head_dim,
+                            self.config.p7_sdpa_opt_stage,
                         );
                         enc.memoryBarrier();
+                        if (prof_stages) {
+                            try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_p6_sdpa_frontier_ns, "p7_prof_sdpa_local");
+                        }
                         continue;
                     }
 
@@ -13276,6 +13355,9 @@ pub const MetalSession = struct {
                             sl_out_cap,
                         );
                         enc.memoryBarrier();
+                        if (prof_stages) {
+                            try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_p6_stage1_extrema_shortlist_ns, "p7_prof_p6_s1");
+                        }
                         try self.kernels.encodeP6Stage2ScoreShortlistCkvI8(
                             &enc,
                             q_sub,
@@ -13295,6 +13377,9 @@ pub const MetalSession = struct {
                             self.config.p6_router_evicted_slack_bias,
                         );
                         enc.memoryBarrier();
+                        if (prof_stages) {
+                            try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_p6_stage2_score_ns, "p7_prof_p6_s2");
+                        }
                         const rec_pref_ord: ?usize = if ((self.layer_trace_recording or self.usesAllLayerCacheSalience()) and p6s.layer_selected_blocks != null and cur_full_ord < MAX_STATE_PROBE_LAYERS)
                             cur_full_ord
                         else
@@ -13347,9 +13432,28 @@ pub const MetalSession = struct {
                             self.config.p6_sticky_resident_only,
                         );
                         enc.memoryBarrier();
+                        if (self.config.p6_bg_expand_budget >= 15 and bg_use_hier_gpu and self.bg_tree_l1_base > 0) {
+                            try self.kernels.encodeP6ExpandBgFrontier(
+                                &enc,
+                                BufferSlice.whole(&self.router_block_scores.?),
+                                bg_node_ids_slice,
+                                bg_log_w_slice,
+                                BufferSlice.whole(&p6s.router_meta),
+                                sub.elig_blocks,
+                                self.bg_tree_l1_base,
+                                if (bg_use_l2_l3) self.bg_tree_l2_base else 0,
+                                if (bg_use_l2_l3) self.bg_tree_l3_base else 0,
+                                bg_out_cap,
+                                self.config.p6_bg_expand_budget,
+                            );
+                            enc.memoryBarrier();
+                        }
+                        if (prof_stages) {
+                            try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_p6_submod_select_bg_emit_ns, "p7_prof_p6_submod");
+                        }
                         self.gpu_stats.p5_causal_prefill_route_evals += 1;
 
-                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8Indirect(
+                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8IndirectOpt(
                             &enc,
                             q_sub,
                             k_pref,
@@ -13384,8 +13488,12 @@ pub const MetalSession = struct {
                             cfg.n_heads,
                             cfg.n_kv_heads,
                             cfg.head_dim,
+                            self.config.p7_sdpa_opt_stage,
                         );
                         enc.memoryBarrier();
+                        if (prof_stages) {
+                            try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_p6_sdpa_frontier_ns, "p7_prof_p6_sdpa");
+                        }
                         if (self.config.one_softmax_bg_mode != .none) {
                             self.gpu_stats.p5_causal_prefill_bg_dispatches += 1;
                             self.gpu_stats.one_softmax_bg_dispatches += 1;
@@ -13562,7 +13670,7 @@ pub const MetalSession = struct {
                         else
                             bg_node_ids_slice;
 
-                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8Indirect(
+                        try self.kernels.encodeCausalSdpaGroupFrontierCkvI8IndirectOpt(
                             &enc,
                             q_sub,
                             k_pref,
@@ -13597,8 +13705,12 @@ pub const MetalSession = struct {
                             cfg.n_heads,
                             cfg.n_kv_heads,
                             cfg.head_dim,
+                            self.config.p7_sdpa_opt_stage,
                         );
                         enc.memoryBarrier();
+                        if (prof_stages) {
+                            try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_p6_sdpa_frontier_ns, "p7_prof_p6_sdpa_cont");
+                        }
                         if (bg_cnt_cont > 0) {
                             self.gpu_stats.p5_causal_prefill_bg_dispatches += 1;
                             self.gpu_stats.one_softmax_bg_dispatches += 1;
@@ -14440,6 +14552,9 @@ pub const MetalSession = struct {
             }
 
             // 7. Commit newly completed blocks `[blk_begin, blk_end)` for THIS layer AFTER consumption (strictly disjoint from `[0, h)`!).
+            if (prof_stages) {
+                try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_lower_enc_proj_ns, "p7_prof_oproj_ffn");
+            }
             if (n_new_blks > 0) {
                 const l0_cap = if (self.bg_tree_l1_base > 0) self.bg_tree_l1_base else self.bg_summary_kv.?.capacity;
                 if (blk_begin < l0_cap) {
@@ -14555,6 +14670,9 @@ pub const MetalSession = struct {
                     );
                     enc.memoryBarrier();
                 }
+                if (prof_stages) {
+                    try StageProf.flush(self, &cmd, &enc, &enc_active, &self.prefill_profile.stage_block_commit_summary_quant_ns, "p7_prof_blk_commit");
+                }
             }
         }
 
@@ -14616,9 +14734,12 @@ pub const MetalSession = struct {
                             }
                         }
                         if (self.p6_cache_dir) |*dir| {
-                            const cur_blk = self.swa_tokens_written / @max(B, 1);
-                            const sal_step = @max(dir.current_step, @as(u64, @intCast(span_end - 1)));
-                            _ = dir.recordAllLayerNormalizedSalience(sal_step, cur_blk, layer_slices[0..n_full_sal]) catch {};
+                            // Anchor salience step at `span_start` (<= every newly completed block's
+                            // `(blk_id + 1) * B - 1` ingested below) so multi-block tiles (`Q_tile > B`)
+                            // preserve monotonic causal step ordering and refresh salience before evictions.
+                            const cur_blk = span_start / @max(B, 1);
+                            const sal_step = @max(dir.current_step, @as(u64, @intCast(span_start)));
+                            _ = try dir.recordAllLayerNormalizedSalience(sal_step, cur_blk, layer_slices[0..n_full_sal]);
                         }
                     }
                 }
@@ -14720,6 +14841,7 @@ pub const MetalSession = struct {
                 self.last_used_layer_valid = (non_zero_sync_trace_step.num_layers > 0);
             }
         }
+        const cache_sync_t0 = if (prof_stages) profiler_mod.hostTimeNs() else 0;
         self.commitPendingCompressedKvWrites();
 
         // P5-G3: Commit newly completed post-RoPE blocks into per-layer extrema trees & bounded cache policy directory.
@@ -14737,6 +14859,9 @@ pub const MetalSession = struct {
                     try self.ingestAndQuantizeCustomCacheBlock(blk_id, blk_step, &self.swa_kv, blk_id * B, ring_cap);
                 }
             }
+        }
+        if (prof_stages) {
+            self.prefill_profile.stage_cache_dir_blits_sync_ns += profiler_mod.hostTimeNs() -| cache_sync_t0;
         }
 
         self.swa_tokens_written = span_end;

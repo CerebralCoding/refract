@@ -1700,6 +1700,9 @@ pub const G6RecGenCliConfig = struct {
     p6_norm_resident_only: bool = false,
     p6_sticky_resident_only: bool = false,
     p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
+    p7_sdpa_opt_stage: u8 = 0,
+    p7_profile_prefill_stages: bool = false,
+    p6_bg_expand_budget: u32 = 0,
     include_assistant_eos: bool = false,
     measurement_mode: []const u8 = "direct_monotonic",
     build_git_sha: ?[]const u8 = null,
@@ -2482,6 +2485,9 @@ pub fn runG6RecGenCli(
         .p6_norm_resident_only = cfg.p6_norm_resident_only,
         .p6_sticky_resident_only = cfg.p6_sticky_resident_only,
         .p6_retention_policy = cfg.p6_retention_policy,
+        .p7_sdpa_opt_stage = cfg.p7_sdpa_opt_stage,
+        .p7_profile_prefill_stages = cfg.p7_profile_prefill_stages,
+        .p6_bg_expand_budget = cfg.p6_bg_expand_budget,
     });
     defer sess_hier.deinit();
 
@@ -2532,6 +2538,9 @@ pub fn runG6RecGenCli(
         .p6_norm_resident_only = cfg.p6_norm_resident_only,
         .p6_sticky_resident_only = cfg.p6_sticky_resident_only,
         .p6_retention_policy = cfg.p6_retention_policy,
+        .p7_sdpa_opt_stage = cfg.p7_sdpa_opt_stage,
+        .p7_profile_prefill_stages = cfg.p7_profile_prefill_stages,
+        .p6_bg_expand_budget = cfg.p6_bg_expand_budget,
     });
     defer sess_rec.deinit();
 

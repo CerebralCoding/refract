@@ -151,6 +151,9 @@ pub const Phase4Config = struct {
     p6_norm_resident_only: bool = false,
     p6_sticky_resident_only: bool = false,
     p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
+    p7_sdpa_opt_stage: u8 = 0,
+    p7_profile_prefill_stages: bool = false,
+    p6_bg_expand_budget: u32 = 0,
     release_lower_enc_weights: bool = false,
     include_assistant_eos: bool = false,
     profile_prefill: bool = false,
@@ -1241,6 +1244,9 @@ pub fn buildG2EvalPhotonConfig(
         .p6_norm_resident_only = cfg.p6_norm_resident_only,
         .p6_sticky_resident_only = cfg.p6_sticky_resident_only,
         .p6_retention_policy = cfg.p6_retention_policy,
+        .p7_sdpa_opt_stage = cfg.p7_sdpa_opt_stage,
+        .p7_profile_prefill_stages = cfg.p7_profile_prefill_stages,
+        .p6_bg_expand_budget = cfg.p6_bg_expand_budget,
         .release_lower_enc_weights = cfg.release_lower_enc_weights,
         .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
         .include_assistant_eos = cfg.include_assistant_eos,
@@ -1314,6 +1320,27 @@ fn appendG2Phase5LedgerExtras(
             res.p6_delivered_exact_blocks,
             res.p6_delivered_bg_nodes,
             res.p6_bg_overflow_drops,
+        },
+    );
+    const pp = res.prefill_profile;
+    try buf.print(
+        allocator,
+        ",\"p7_sdpa_opt_stage\":{d},\"p6_bg_expand_budget\":{d},\"p7_profile_prefill_stages\":{},\"prefill_gpu_kernel_ms\":{d:.3},\"prefill_gpu_wait_ms\":{d:.3},\"prefill_sync_waits\":{d},\"stage_lower_enc_proj_ms\":{d:.3},\"stage_gdn_layers_ms\":{d:.3},\"stage_p6_stage1_extrema_shortlist_ms\":{d:.3},\"stage_p6_stage2_score_ms\":{d:.3},\"stage_p6_submod_select_bg_emit_ms\":{d:.3},\"stage_p6_sdpa_frontier_ms\":{d:.3},\"stage_block_commit_summary_quant_ms\":{d:.3},\"stage_cache_dir_blits_sync_ms\":{d:.3}",
+        .{
+            cfg.p7_sdpa_opt_stage,
+            cfg.p6_bg_expand_budget,
+            cfg.p7_profile_prefill_stages,
+            @as(f64, @floatFromInt(pp.gpu_kernel_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.gpu_wait_ns)) / 1_000_000.0,
+            pp.gpu_sync_waits,
+            @as(f64, @floatFromInt(pp.stage_lower_enc_proj_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_gdn_layers_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_stage1_extrema_shortlist_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_stage2_score_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_submod_select_bg_emit_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_p6_sdpa_frontier_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_block_commit_summary_quant_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(pp.stage_cache_dir_blits_sync_ns)) / 1_000_000.0,
         },
     );
 }

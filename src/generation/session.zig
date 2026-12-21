@@ -663,6 +663,15 @@ pub const SessionConfig = struct {
     /// Phase VII (G3 §5.2): opt-in matched-byte bounded retention policy override (`null` preserves
     /// existing `p5_cache_policy` behavior bit-for-bit).
     p6_retention_policy: ?P6RetentionPolicy = null,
+    /// Phase VII (G5 §7.1): opt-in staged SDPA kernel optimization level for P6 G2-B decode & grouped
+    /// prefill (`0` = bit-exact baseline, `1` = single base-2 `exp2`, `2` = single `exp2` + K/V load overlap,
+    /// `3` = GQA-6 KV reuse + single `exp2` + K/V overlap with automatic fallback to stage 2 when `head_dim != 256` or `gqa > 8`).
+    p7_sdpa_opt_stage: u8 = 0,
+    /// Phase VII (G5 §7.1): opt-in 8-bucket per-stage GPU prefill profiler (`false` = zero overhead).
+    p7_profile_prefill_stages: bool = false,
+    /// Phase VII (G4 §6.1): opt-in incremental entry budget for variance-ranked selective 16-child
+    /// background frontier expansion (`p6_expand_bg_frontier_f32`; `0` = disabled bit-exact baseline).
+    p6_bg_expand_budget: u32 = 0,
 
     pub fn oracleAuditState(
         self: SessionConfig,

@@ -812,6 +812,47 @@ test "P7-G3-retention-policies-equal-bytes-and-all-layer-salience" {
                 }
             }
         }
+
+        // Multi-tile Q_tile=64 (`prefill_group_q = 64, p6_prefill_route_q = 16`) + eviction + decode +
+        // non-aligned appendTokens regression for `normalized_all_layer_salience` (must never throw NonCausalStep).
+        {
+            var long_prompt: [640]u32 = undefined;
+            for (0..long_prompt.len) |i| long_prompt[i] = @intCast((i * 13 + 3) % 64);
+            var sess_q64 = try metal.MetalSession.initWithCompressedKvByteCap(allocator, &dev, &kernels, &gpu_w, .{
+                .mode = .hier_gen,
+                .max_context_tokens = 1024,
+                .one_softmax_bg_mode = .hier_adaptive,
+                .sparse_router_mode = .p6_g2b_ckv_i8,
+                .recall_repr_mode = .compressed_kv_int8,
+                .phase5_prefill_mode = .causal_group_frontier,
+                .local_swa_window_override = 64,
+                .prefill_group_q = 64,
+                .p6_prefill_route_q = 16,
+                .p5_pin_sink_blocks = 1,
+                .p6_router_subblock_count = 2,
+                .p6_router_shortlist_alpha = 2,
+                .p6_router_sticky_beta = 0.1,
+                .p6_router_xlayer_alpha = 0.2,
+                .p6_shortlist_resident_backfill = true,
+                .p6_norm_resident_only = true,
+                .p6_retention_policy = .normalized_all_layer_salience,
+            }, 68 * 1024);
+            defer sess_q64.deinit();
+
+            try sess_q64.prefill(&long_prompt);
+            try sess_q64.appendTokens(long_prompt[0..1]);
+            try sess_q64.appendTokens(long_prompt[1..16]);
+            try sess_q64.appendTokens(long_prompt[16..33]);
+            _ = try sess_q64.stepForcedToken(9);
+            _ = try sess_q64.stepForcedToken(11);
+            const logits_q64 = try sess_q64.nextLogits();
+            for (logits_q64) |lv| try testing.expect(std.math.isFinite(lv));
+
+            const dir_q64 = sess_q64.p6CacheDirectory().?;
+            try testing.expect(dir_q64.slots.len > 0 and dir_q64.slots.len < 40);
+            try testing.expect(dir_q64.total_lookups > 0);
+            try testing.expect(sess_q64.gpu_stats.compressed_kv_evictions > 0);
+        }
     }
 
     try testing.expectEqual(leak_before, dev.accounting.live_buffer_count);

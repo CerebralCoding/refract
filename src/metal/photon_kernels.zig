@@ -503,6 +503,17 @@ pub const CausalSdpaGroupFrontierCkvI8IndirectParams = extern struct {
     _pad2: u32 = 0,
 };
 
+pub const P6ExpandBgFrontierParams = extern struct {
+    elig_blocks: u32,
+    l1_base: u32,
+    l2_base: u32,
+    l3_base: u32,
+    bg_out_cap: u32,
+    expand_budget: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
 pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 
@@ -544,6 +555,7 @@ comptime {
     std.debug.assert(@sizeOf(P6SubmodularTopKParams) == 112);
     std.debug.assert(@sizeOf(CausalSdpaSwaCkvI8BgIndirectParams) == 64);
     std.debug.assert(@sizeOf(CausalSdpaGroupFrontierCkvI8IndirectParams) == 80);
+    std.debug.assert(@sizeOf(P6ExpandBgFrontierParams) == 32);
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +716,13 @@ pub const PhotonKernelLib = struct {
     p6_select_submodular_topk_f32: Pipeline,
     causal_sdpa_swa_ckv_i8_bg_indirect_f32: Pipeline,
     causal_sdpa_group_frontier_ckv_i8_indirect_f32: Pipeline,
+    p6_expand_bg_frontier_f32: Pipeline,
+    causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32: Pipeline,
+    causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32: Pipeline,
+    causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32: Pipeline,
+    causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32: Pipeline,
+    causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32: Pipeline,
+    causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -903,6 +922,27 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_group_frontier_ckv_i8_indirect_f32 = try library.createPipeline("causal_sdpa_group_frontier_ckv_i8_indirect_f32");
         errdefer causal_sdpa_group_frontier_ckv_i8_indirect_f32.deinit();
 
+        var p6_expand_bg_frontier_f32 = try library.createPipeline("p6_expand_bg_frontier_f32");
+        errdefer p6_expand_bg_frontier_f32.deinit();
+
+        var causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32 = try library.createPipeline("causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32");
+        errdefer causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32.deinit();
+
+        var causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32 = try library.createPipeline("causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32");
+        errdefer causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32.deinit();
+
+        var causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32 = try library.createPipeline("causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32");
+        errdefer causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32.deinit();
+
+        var causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32 = try library.createPipeline("causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32");
+        errdefer causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32.deinit();
+
+        var causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32 = try library.createPipeline("causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32");
+        errdefer causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32.deinit();
+
+        var causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32 = try library.createPipeline("causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32");
+        errdefer causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -970,10 +1010,24 @@ pub const PhotonKernelLib = struct {
             .p6_select_submodular_topk_f32 = p6_select_submodular_topk_f32,
             .causal_sdpa_swa_ckv_i8_bg_indirect_f32 = causal_sdpa_swa_ckv_i8_bg_indirect_f32,
             .causal_sdpa_group_frontier_ckv_i8_indirect_f32 = causal_sdpa_group_frontier_ckv_i8_indirect_f32,
+            .p6_expand_bg_frontier_f32 = p6_expand_bg_frontier_f32,
+            .causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32 = causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32,
+            .causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32 = causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32,
+            .causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32 = causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32,
+            .causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32 = causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32,
+            .causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32 = causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32,
+            .causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32 = causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32.deinit();
+        self.causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32.deinit();
+        self.causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32.deinit();
+        self.causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32.deinit();
+        self.causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32.deinit();
+        self.causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32.deinit();
+        self.p6_expand_bg_frontier_f32.deinit();
         self.causal_sdpa_group_frontier_ckv_i8_indirect_f32.deinit();
         self.causal_sdpa_swa_ckv_i8_bg_indirect_f32.deinit();
         self.p6_select_submodular_topk_f32.deinit();
@@ -5259,14 +5313,98 @@ pub const PhotonKernelLib = struct {
         n_kv_heads: usize,
         head_dim: usize,
     ) MetalError!void {
+        return self.encodeCausalSdpaSwaCkvI8BgIndirectOpt(
+            enc,
+            q,
+            k_pref,
+            v_pref,
+            k_ckv_i8,
+            v_ckv_i8,
+            k_ckv_scales,
+            v_ckv_scales,
+            selected_slots,
+            router_meta,
+            k_ring,
+            v_ring,
+            k_bg,
+            v_bg,
+            bg_log_w,
+            bg_node_ids,
+            selected_bitset,
+            out,
+            prefix_len,
+            elig_blocks,
+            bg_count,
+            bg_use_l0_bitset,
+            bg_count_from_meta,
+            bg_l0_log_w,
+            block_size,
+            swa_window,
+            start_tok_pos,
+            ring_cap,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            0,
+        );
+    }
+
+    /// Phase VII (G5 §7.1): Staged decode SDPA dispatcher (`opt_stage`: 0=baseline, 1=single base-2 exp2,
+    /// 2=+K/V overlap, 3=+GQA-6/<=8 KV reuse with automatic fallback to stage 2 when `head_dim != 256` or `gqa > 8`).
+    pub fn encodeCausalSdpaSwaCkvI8BgIndirectOpt(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_ckv_i8: BufferSlice,
+        v_ckv_i8: BufferSlice,
+        k_ckv_scales: BufferSlice,
+        v_ckv_scales: BufferSlice,
+        selected_slots: BufferSlice,
+        router_meta: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_bg: BufferSlice,
+        v_bg: BufferSlice,
+        bg_log_w: BufferSlice,
+        bg_node_ids: BufferSlice,
+        selected_bitset: BufferSlice,
+        out: BufferSlice,
+        prefix_len: usize,
+        elig_blocks: usize,
+        bg_count: usize,
+        bg_use_l0_bitset: bool,
+        bg_count_from_meta: bool,
+        bg_l0_log_w: f32,
+        block_size: usize,
+        swa_window: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        opt_stage: u8,
+    ) MetalError!void {
         if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or
             (n_heads % n_kv_heads) != 0 or block_size == 0)
         {
             return error.InvalidThreadgroupSize;
         }
-        if (self.causal_sdpa_swa_ckv_i8_bg_indirect_f32.max_total_threads_per_threadgroup < 256) {
+        const gqa = n_heads / n_kv_heads;
+        const use_gqa = (opt_stage >= 3 and head_dim == 256 and gqa >= 1 and gqa <= 8);
+        const pipe: *const Pipeline = if (use_gqa)
+            &self.causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32
+        else if (opt_stage >= 2)
+            &self.causal_sdpa_swa_ckv_i8_bg_indirect_s2_f32
+        else if (opt_stage == 1)
+            &self.causal_sdpa_swa_ckv_i8_bg_indirect_s1_f32
+        else
+            &self.causal_sdpa_swa_ckv_i8_bg_indirect_f32;
+        if (pipe.max_total_threads_per_threadgroup < 256) {
             return error.InvalidThreadgroupSize;
         }
+        const grid_x: u64 = if (use_gqa) @intCast(n_kv_heads) else @intCast(n_heads);
         const params = CausalSdpaSwaCkvI8BgIndirectParams{
             .prefix_len = try checkedU32(prefix_len),
             .elig_blocks = try checkedU32(elig_blocks),
@@ -5284,8 +5422,8 @@ pub const PhotonKernelLib = struct {
             .bg_l0_log_w = bg_l0_log_w,
         };
         try enc.dispatchThreadgroups(
-            &self.causal_sdpa_swa_ckv_i8_bg_indirect_f32,
-            .{ @intCast(n_heads), 1, 1 },
+            pipe,
+            .{ grid_x, 1, 1 },
             .{ 256, 1, 1 },
             &.{
                 q.binding(0),
@@ -5307,6 +5445,48 @@ pub const PhotonKernelLib = struct {
                 out.binding(16),
             },
             &.{BytesBinding.fromValue(CausalSdpaSwaCkvI8BgIndirectParams, &params, 17)},
+        );
+    }
+
+    /// Phase VII (G4 §6.1): Variance-ranked selective 16-child background frontier expansion.
+    /// Zero extra KV bytes; strictly cover-preserving (`bg_cnt + 15 <= bg_out_cap`).
+    pub fn encodeP6ExpandBgFrontier(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        block_scores: BufferSlice,
+        bg_node_ids: BufferSlice,
+        bg_log_w: BufferSlice,
+        router_meta: BufferSlice,
+        elig_blocks: usize,
+        l1_base: usize,
+        l2_base: usize,
+        l3_base: usize,
+        bg_out_cap: usize,
+        expand_budget: usize,
+    ) MetalError!void {
+        if (expand_budget < 15 or l1_base == 0 or elig_blocks == 0 or bg_out_cap == 0) return;
+        if (self.p6_expand_bg_frontier_f32.max_total_threads_per_threadgroup < 256) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = P6ExpandBgFrontierParams{
+            .elig_blocks = try checkedU32(elig_blocks),
+            .l1_base = try checkedU32(l1_base),
+            .l2_base = try checkedU32(l2_base),
+            .l3_base = try checkedU32(l3_base),
+            .bg_out_cap = try checkedU32(bg_out_cap),
+            .expand_budget = try checkedU32(expand_budget),
+        };
+        try enc.dispatchThreadgroups(
+            &self.p6_expand_bg_frontier_f32,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{
+                block_scores.binding(0),
+                bg_node_ids.binding(1),
+                bg_log_w.binding(2),
+                router_meta.binding(3),
+            },
+            &.{BytesBinding.fromValue(P6ExpandBgFrontierParams, &params, 4)},
         );
     }
 
@@ -5350,6 +5530,84 @@ pub const PhotonKernelLib = struct {
         n_kv_heads: usize,
         head_dim: usize,
     ) MetalError!void {
+        return self.encodeCausalSdpaGroupFrontierCkvI8IndirectOpt(
+            enc,
+            q,
+            k_pref,
+            v_pref,
+            k_ckv_i8,
+            v_ckv_i8,
+            k_ckv_scales,
+            v_ckv_scales,
+            selected_slots,
+            router_meta,
+            k_ring,
+            v_ring,
+            k_bg,
+            v_bg,
+            bg_log_w,
+            bg_node_ids,
+            selected_bitset,
+            out,
+            q_len,
+            prefix_len,
+            elig_blocks,
+            bg_count,
+            bg_use_l0_bitset,
+            bg_count_from_meta,
+            bg_l0_log_w,
+            block_size,
+            chunk_size,
+            start_chunk_idx,
+            start_tok_pos,
+            hist_boundary,
+            ring_cap,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            0,
+        );
+    }
+
+    /// Phase VII (G5 §7.1): Staged grouped-frontier prefill SDPA dispatcher (`opt_stage`: 0..3).
+    pub fn encodeCausalSdpaGroupFrontierCkvI8IndirectOpt(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_ckv_i8: BufferSlice,
+        v_ckv_i8: BufferSlice,
+        k_ckv_scales: BufferSlice,
+        v_ckv_scales: BufferSlice,
+        selected_slots: BufferSlice,
+        router_meta: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_bg: BufferSlice,
+        v_bg: BufferSlice,
+        bg_log_w: BufferSlice,
+        bg_node_ids: BufferSlice,
+        selected_bitset: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        elig_blocks: usize,
+        bg_count: usize,
+        bg_use_l0_bitset: bool,
+        bg_count_from_meta: bool,
+        bg_l0_log_w: f32,
+        block_size: usize,
+        chunk_size: usize,
+        start_chunk_idx: usize,
+        start_tok_pos: usize,
+        hist_boundary: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        opt_stage: u8,
+    ) MetalError!void {
         if (q_len == 0) return;
         if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or
             (n_heads % n_kv_heads) != 0 or block_size == 0)
@@ -5357,10 +5615,21 @@ pub const PhotonKernelLib = struct {
             return error.InvalidThreadgroupSize;
         }
         if (prefix_len > 0 and chunk_size == 0) return error.InvalidThreadgroupSize;
+        const gqa = n_heads / n_kv_heads;
+        const use_gqa = (opt_stage >= 3 and head_dim == 256 and gqa >= 1 and gqa <= 8);
+        const pipe: *const Pipeline = if (use_gqa)
+            &self.causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32
+        else if (opt_stage >= 2)
+            &self.causal_sdpa_group_frontier_ckv_i8_indirect_s2_f32
+        else if (opt_stage == 1)
+            &self.causal_sdpa_group_frontier_ckv_i8_indirect_s1_f32
+        else
+            &self.causal_sdpa_group_frontier_ckv_i8_indirect_f32;
         const tg_x: u64 = if (q_len == 1) 256 else 128;
-        if (self.causal_sdpa_group_frontier_ckv_i8_indirect_f32.max_total_threads_per_threadgroup < tg_x) {
+        if (pipe.max_total_threads_per_threadgroup < tg_x) {
             return error.InvalidThreadgroupSize;
         }
+        const grid_x: u64 = if (use_gqa) @intCast(n_kv_heads) else @intCast(n_heads);
         const params = CausalSdpaGroupFrontierCkvI8IndirectParams{
             .q_len = try checkedU32(q_len),
             .prefix_len = try checkedU32(prefix_len),
@@ -5381,8 +5650,8 @@ pub const PhotonKernelLib = struct {
             .bg_l0_log_w = bg_l0_log_w,
         };
         try enc.dispatchThreadgroups(
-            &self.causal_sdpa_group_frontier_ckv_i8_indirect_f32,
-            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            pipe,
+            .{ grid_x, @intCast(q_len), 1 },
             .{ tg_x, 1, 1 },
             &.{
                 q.binding(0),

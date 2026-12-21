@@ -336,3 +336,131 @@ test "P7-EVAL-mem-watermarks-and-fast-native: PhaseMemoryWatermarks defaults and
     try testing.expect(cfg.native_hybrid_exact);
     _ = &p3.evalMultiWindowNativeHybridExactWithRoleMasks;
 }
+
+test "P7-EVAL-g4-g5-config-wiring: p7_sdpa_opt_stage, p7_profile_prefill_stages, and p6_bg_expand_budget default to baseline and propagate cleanly" {
+    var dummy_w: refract.metal.MetalPhotonWeights = undefined;
+    const def_p3 = p4.buildG2EvalPhotonConfig(.{}, 16384, 512, &dummy_w);
+    try testing.expectEqual(@as(u8, 0), def_p3.p7_sdpa_opt_stage);
+    try testing.expect(!def_p3.p7_profile_prefill_stages);
+    try testing.expectEqual(@as(u32, 0), def_p3.p6_bg_expand_budget);
+
+    const opt_p3 = p4.buildG2EvalPhotonConfig(.{
+        .p7_sdpa_opt_stage = 3,
+        .p7_profile_prefill_stages = true,
+        .p6_bg_expand_budget = 120,
+    }, 16384, 512, &dummy_w);
+    try testing.expectEqual(@as(u8, 3), opt_p3.p7_sdpa_opt_stage);
+    try testing.expect(opt_p3.p7_profile_prefill_stages);
+    try testing.expectEqual(@as(u32, 120), opt_p3.p6_bg_expand_budget);
+
+    const cell_sc = try (p6o.G1CellConfig{
+        .cell = .fc_closed_loop,
+        .max_context_tokens = 16896,
+        .swa_window = 512,
+        .sparse_recall_k = 32,
+        .frontier_group_q = 64,
+        .cache_cap_mib = 1024,
+        .live_router_mode = .p6_g2b_ckv_i8,
+        .p7_sdpa_opt_stage = 2,
+        .p7_profile_prefill_stages = true,
+        .p6_bg_expand_budget = 60,
+    }).buildSessionConfig();
+    try testing.expectEqual(@as(u8, 2), cell_sc.p7_sdpa_opt_stage);
+    try testing.expect(cell_sc.p7_profile_prefill_stages);
+    try testing.expectEqual(@as(u32, 60), cell_sc.p6_bg_expand_budget);
+}
+
+test "P7-EVAL-cap-stop-reasons-and-budget-mult: StopReason classification & paired ledger JSON formatting" {
+    const p6cap = refract.conversion.phase6_capability;
+    try testing.expectEqual(p6cap.StopReason.im_end, p6cap.classifyStopReason(true, false, false, .ok));
+    try testing.expectEqual(p6cap.StopReason.eos, p6cap.classifyStopReason(false, true, false, .ok));
+    try testing.expectEqual(p6cap.StopReason.budget_truncated, p6cap.classifyStopReason(false, false, true, .wrong_value));
+    try testing.expectEqual(p6cap.StopReason.truncated_in_think, p6cap.classifyStopReason(false, false, true, .truncated_in_think));
+
+    const nat_outcomes = [_]p6cap.TaskRunTelemetry{
+        .{ .task_id = 0, .category = .math, .passed = true, .status = .ok, .thinking_tokens = 20, .answer_tokens = 5, .total_emitted_tokens = 25, .hit_stop_token = true, .truncated_at_budget = false, .stop_reason = .im_end },
+        .{ .task_id = 1, .category = .code_reasoning, .passed = false, .status = .truncated_in_think, .thinking_tokens = 896, .answer_tokens = 0, .total_emitted_tokens = 896, .hit_stop_token = false, .truncated_at_budget = true, .stop_reason = .truncated_in_think },
+    };
+    const cand_outcomes = [_]p6cap.TaskRunTelemetry{
+        .{ .task_id = 0, .category = .math, .passed = true, .status = .ok, .thinking_tokens = 22, .answer_tokens = 5, .total_emitted_tokens = 27, .hit_stop_token = true, .truncated_at_budget = false, .stop_reason = .eos },
+        .{ .task_id = 1, .category = .code_reasoning, .passed = false, .status = .wrong_value, .thinking_tokens = 200, .answer_tokens = 1592, .total_emitted_tokens = 1792, .hit_stop_token = false, .truncated_at_budget = true, .stop_reason = .budget_truncated },
+    };
+    const c_cnt = p6cap.countStopReasons(&cand_outcomes);
+    try testing.expectEqual(@as(usize, 1), c_cnt.eos);
+    try testing.expectEqual(@as(usize, 0), c_cnt.im_end);
+    try testing.expectEqual(@as(usize, 1), c_cnt.budget_truncated);
+    try testing.expectEqual(@as(usize, 0), c_cnt.truncated_in_think);
+
+    const line = try p6cap.formatCapabilityLedgerLineJson(testing.allocator, .{
+        .partition = "dev",
+        .thinking_mode = "thinking_low",
+        .task_set_sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        .presence_penalty_milli = 0,
+        .long_qa_prompt_tokens = 4608,
+        .model_role = "candidate",
+        .is_native = false,
+        .router_mode = "p6_g2b_ckv_i8",
+        .cache_policy = "causal_salience_hybrid",
+        .kv_precision = "compressed_kv_int8",
+        .swa_window = 512,
+        .recall_k = 32,
+        .group_q = 64,
+        .prefill_route_q = 16,
+        .sticky_beta = 0.25,
+        .xlayer_alpha = 0.50,
+        .native_prefill_chunk = 0,
+        .budget_multiplier = 2,
+        .p7_sdpa_opt_stage = 3,
+        .p6_bg_expand_budget = 60,
+    }, &cand_outcomes, &nat_outcomes);
+    defer testing.allocator.free(line);
+
+    try testing.expect(std.mem.indexOf(u8, line, "\"budget_multiplier\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"stop_reasons\":[\"eos\",\"budget_truncated\"]") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"native_stop_reasons\":[\"im_end\",\"truncated_in_think\"]") != null);
+}
+
+test "P7-EVAL-needles-all-prompt-lens-and-fresh-seed: hard needle generator supports 2K..128K with fresh Phase VII seed" {
+    var haystack_toks: [256]u32 = undefined;
+    for (&haystack_toks, 0..) |*t, i| t.* = @intCast(1000 + i);
+    const haystacks = [_]p6n.HaystackSourceDoc{.{
+        .source_group_id = "synthetic_doc_0",
+        .domain = .fineweb_edu,
+        .tokens = &haystack_toks,
+    }};
+
+    for (p6n.PHASE7_SUPPORTED_PROMPT_LENS) |plen| {
+        var s_p7 = try p6n.generateHardNeedleSuite(testing.allocator, .{ .synthetic_word = .{} }, &haystacks, .{
+            .partition = .dev,
+            .seed = p6n.DEFAULT_PHASE7_DEV_SEED,
+            .prompt_len = plen,
+            .num_trials = 2,
+            .swa_window = 512,
+            .block_size = 16,
+            .pinned_sink_blocks = 1,
+            .queries_per_prefix = 1,
+            .enforce_min_trials = false,
+        });
+        defer s_p7.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), s_p7.trials.len);
+        for (s_p7.trials) |tr| {
+            try testing.expectEqual(plen, tr.prompt_tokens.len);
+            try testing.expect(tr.required_blocks.len > 0);
+        }
+        if (plen == 2048) {
+            var s_p6 = try p6n.generateHardNeedleSuite(testing.allocator, .{ .synthetic_word = .{} }, &haystacks, .{
+                .partition = .dev,
+                .seed = p6n.DEFAULT_DEV_SEED,
+                .prompt_len = plen,
+                .num_trials = 2,
+                .swa_window = 512,
+                .block_size = 16,
+                .pinned_sink_blocks = 1,
+                .queries_per_prefix = 1,
+                .enforce_min_trials = false,
+            });
+            defer s_p6.deinit(testing.allocator);
+            try testing.expect(!std.mem.eql(u8, &s_p7.suite_sha256, &s_p6.suite_sha256));
+        }
+    }
+}

@@ -1419,3 +1419,101 @@ pub fn cpuCausalSdpaSwaCkvI8BgIndirect(
     }
     return out;
 }
+
+
+/// CPU reference for Phase VII (G4 §6.1) variance-ranked selective 16-child background frontier
+/// expansion (`p6_expand_bg_frontier_f32` in `kernels/photon_ops.metal`).
+/// Strictly preserves disjoint cover and total token weight (`bg_cnt + 15 <= bg_out_cap`).
+pub fn cpuExpandBgFrontier(
+    block_scores: []const f32,
+    bg_node_ids: []u32,
+    bg_log_w: []f32,
+    bg_base_cnt: usize,
+    elig_blocks: usize,
+    l1_base: usize,
+    l2_base: usize,
+    l3_base: usize,
+    bg_out_cap: usize,
+    expand_budget: usize,
+) usize {
+    const cap = @min(bg_out_cap, @min(bg_node_ids.len, bg_log_w.len));
+    var cur_cnt = @min(bg_base_cnt, cap);
+    if (l1_base == 0 or expand_budget < 15 or elig_blocks == 0 or cur_cnt == 0 or cur_cnt + 15 > cap) {
+        return cur_cnt;
+    }
+    const max_exp = @min(expand_budget / 15, (cap - cur_cnt) / 15);
+    const log16: f32 = 2.7725887222;
+
+    for (0..max_exp) |_| {
+        if (cur_cnt + 15 > cap) break;
+        var best_v: f32 = -1.0;
+        var best_n: u32 = std.math.maxInt(u32);
+        var best_i: ?usize = null;
+
+        for (0..cur_cnt) |idx| {
+            const nid = bg_node_ids[idx];
+            if (nid < l1_base) continue;
+            var l0_base: usize = 0;
+            var child_span: usize = 1;
+            if (l3_base > 0 and nid >= l3_base) {
+                l0_base = (@as(usize, nid) - l3_base) << 12;
+                child_span = 256;
+            } else if (l2_base > 0 and nid >= l2_base) {
+                l0_base = (@as(usize, nid) - l2_base) << 8;
+                child_span = 16;
+            } else {
+                l0_base = (@as(usize, nid) - l1_base) << 4;
+                child_span = 1;
+            }
+
+            var sum_x: f32 = 0.0;
+            var sum_x2: f32 = 0.0;
+            for (0..16) |c| {
+                const b_lo = l0_base + c * child_span;
+                const b_hi = @min(b_lo + child_span, @min(elig_blocks, block_scores.len));
+                var xc: f32 = 0.0;
+                if (b_lo < b_hi) {
+                    for (b_lo..b_hi) |b| {
+                        const s = block_scores[b];
+                        if (std.math.isFinite(s) and s > xc) xc = s;
+                    }
+                }
+                sum_x += xc;
+                sum_x2 += xc * xc;
+            }
+            const mean_x = sum_x * 0.0625;
+            const var_x = @max(@as(f32, 0.0), sum_x2 * 0.0625 - mean_x * mean_x);
+            if (var_x > 0.0) {
+                const better = (best_i == null) or
+                    (var_x > best_v) or
+                    (var_x == best_v and (nid < best_n or (nid == best_n and idx < best_i.?)));
+                if (better) {
+                    best_v = var_x;
+                    best_n = nid;
+                    best_i = idx;
+                }
+            }
+        }
+
+        const bi = best_i orelse break;
+        if (best_v <= 0.0) break;
+
+        const child_base: u32 = if (l3_base > 0 and best_n >= l3_base)
+            @intCast(l2_base + ((@as(usize, best_n) - l3_base) << 4))
+        else if (l2_base > 0 and best_n >= l2_base)
+            @intCast(l1_base + ((@as(usize, best_n) - l2_base) << 4))
+        else
+            @intCast((@as(usize, best_n) - l1_base) << 4);
+
+        const child_lw = bg_log_w[bi] - log16;
+        bg_node_ids[bi] = child_base;
+        bg_log_w[bi] = child_lw;
+        for (1..16) |c| {
+            bg_node_ids[cur_cnt + c - 1] = child_base + @as(u32, @intCast(c));
+            bg_log_w[cur_cnt + c - 1] = child_lw;
+        }
+        cur_cnt += 15;
+    }
+
+    return cur_cnt;
+}

@@ -78,4 +78,5 @@ comptime {
     _ = @import("phase7_runtime_test.zig");
     _ = @import("phase7_eval_test.zig");
     _ = @import("phase7_g3_test.zig");
+    _ = @import("phase7_g4_g5_test.zig");
 }

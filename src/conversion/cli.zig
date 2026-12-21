@@ -311,6 +311,11 @@ const CliOptions = struct {
     p6_ablation: generation.session.P6AblationArm = .r00,
     p6_sticky_resident_only: bool = false,
     p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
+    p7_sdpa_opt_stage: u8 = 0,
+    p7_profile_prefill_stages: bool = false,
+    p6_bg_expand_budget: u32 = 0,
+    p7_cap_budget_mult: u32 = 1,
+    p7_needle_seed: ?u64 = null,
     min_free_disk_gib: u64 = conversion.phase6_corpus.DEFAULT_MIN_FREE_DISK_GIB,
     keep_acq_cache: bool = false,
 };
@@ -1250,7 +1255,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_needle_trials = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--p6-needle-prompt-len")) {
+        } else if (std.mem.eql(u8, arg, "--p6-needle-prompt-len") or std.mem.eql(u8, arg, "--needle-prompt-len")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_needle_prompt_len = try std.fmt.parseInt(usize, args[i], 10);
@@ -1349,6 +1354,26 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_retention_policy = generation.session.P6RetentionPolicy.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p7-sdpa-opt")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p7_sdpa_opt_stage = try std.fmt.parseInt(u8, args[i], 10);
+            if (opts.p7_sdpa_opt_stage > 3) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p7-profile-prefill-stages")) {
+            opts.p7_profile_prefill_stages = true;
+        } else if (std.mem.eql(u8, arg, "--p6-bg-expand-budget")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_bg_expand_budget = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p7-cap-budget-mult")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p7_cap_budget_mult = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.p7_cap_budget_mult == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p7-needle-seed")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p7_needle_seed = try std.fmt.parseInt(u64, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--min-free-disk-gib")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -2230,6 +2255,9 @@ pub fn main(init: std.process.Init) !void {
                     .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
                     .p6_sticky_resident_only = opts.p6_sticky_resident_only,
                     .p6_retention_policy = opts.p6_retention_policy,
+                    .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                    .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                    .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2310,6 +2338,9 @@ pub fn main(init: std.process.Init) !void {
                     .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
                     .p6_sticky_resident_only = opts.p6_sticky_resident_only,
                     .p6_retention_policy = opts.p6_retention_policy,
+                    .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                    .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                    .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2564,6 +2595,9 @@ pub fn main(init: std.process.Init) !void {
             .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
             .p6_sticky_resident_only = opts.p6_sticky_resident_only,
             .p6_retention_policy = opts.p6_retention_policy,
+            .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+            .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+            .p6_bg_expand_budget = opts.p6_bg_expand_budget,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
             .profile_prefill = opts.p5_profile_prefill,
@@ -5443,6 +5477,9 @@ fn runPhase6G1OracleCli(
                     .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
                     .p6_sticky_resident_only = opts.p6_sticky_resident_only,
                     .p6_retention_policy = opts.p6_retention_policy,
+                    .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                    .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                    .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .capture_exact_kv = false,
                 },
                 win_slices,
@@ -5504,6 +5541,9 @@ fn runPhase6G1OracleCli(
                 .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
                 .p6_sticky_resident_only = opts.p6_sticky_resident_only,
                 .p6_retention_policy = opts.p6_retention_policy,
+                .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                 .capture_exact_kv = need_exact_kv_cap,
             },
             win_slices,
@@ -5903,7 +5943,7 @@ fn printPhase6NeedleSummary(
     const p6s = conversion.phase6_stats;
     const cp = try p6s.clopperPearson95Ci(sum.candidate_correct, sum.num_trials);
     try out.print(
-        "  {s: <16} acc={d}/{d} ({d:.1}% CP95=[{d:.1}%,{d:.1}%]) pref_rec={d:.3} (k={d:.3} v={d:.3}) dec_union={d:.3} (k={d:.3} v={d:.3}) dec_min={d:.3} straddle={d}/{d} non_straddle={d}/{d} budget_infeas={d} pref_ms={d:.1} dec_ms={d:.1}\n",
+        "  {s: <16} acc={d}/{d} ({d:.1}% CP95=[{d:.1}%,{d:.1}%]) timely_all={d:.3}(all={d:.3}) timely_fin={d:.3}(all={d:.3}) pref_rec={d:.3} (k={d:.3} v={d:.3}) dec_union={d:.3} (k={d:.3} v={d:.3}) dec_min={d:.3} straddle={d}/{d} non_straddle={d}/{d} budget_infeas={d} pref_ms={d:.1} dec_ms={d:.1}\n",
         .{
             label,
             sum.candidate_correct,
@@ -5911,6 +5951,10 @@ fn printPhase6NeedleSummary(
             cp.rate * 100.0,
             cp.ci_lo * 100.0,
             cp.ci_hi * 100.0,
+            sum.timely_all_layers_rec_blk_mean,
+            sum.timely_all_layers_all_req_rate,
+            sum.timely_final_layer_rec_blk_mean,
+            sum.timely_final_layer_all_req_rate,
             sum.prefill_rec_blk_mean,
             sum.prefill_key_rec_mean,
             sum.prefill_val_rec_mean,
@@ -5985,6 +6029,7 @@ fn runPhase6NeedlesCli(
     defer if (holdout_lock) |*lk| lk.deinit();
     if (is_holdout) {
         if (!opts.phase3_allow_confirmation) return error.InvalidArguments;
+        if (opts.p7_cap_budget_mult != 1) return error.InvalidArguments;
         const lpath = opts.p6_lock_path orelse opts.phase5_promotion_lock_path orelse return error.InvalidArguments;
         holdout_lock = try conversion.phase6_lock.loadAndVerifyPhase6LockFile(allocator, io, lpath);
     }
@@ -6014,7 +6059,8 @@ fn runPhase6NeedlesCli(
 
     const eff_swa: u32 = opts.p5_swa_w orelse (if (opts.swa_window_explicit) opts.swa_window else 512);
     const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else 32;
-    const eff_seed: u64 = if (is_holdout) p6n.DEFAULT_HOLDOUT_SEED else opts.seed;
+    if (is_holdout and opts.p7_needle_seed != null) return error.InvalidArguments;
+    const eff_seed: u64 = if (is_holdout) p6n.DEFAULT_HOLDOUT_SEED else (opts.p7_needle_seed orelse opts.seed);
 
     var suite = try p6n.generateHardNeedleSuite(allocator, .{ .bpe = &bpe }, haystacks, .{
         .partition = opts.p6_partition,
@@ -6135,6 +6181,7 @@ fn runPhase6NeedlesCli(
                 .group_q = 0,
                 .subblock_count = 0,
                 .shortlist_alpha = 0,
+                .seed = eff_seed,
                 .budget_infeasible = 0,
                 .mean_prefill_ms = nat_pref_ms * nat_inv,
                 .mean_decode_ms = nat_dec_ms * nat_inv,
@@ -6214,6 +6261,9 @@ fn runPhase6NeedlesCli(
                 .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
                 .p6_sticky_resident_only = opts.p6_sticky_resident_only,
                 .p6_retention_policy = opts.p6_retention_policy,
+                .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                 .capture_exact_kv = !is_holdout and !(is_g2b or is_g2b_bexact or ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .f0),
             }).buildSessionConfig();
 
@@ -6294,6 +6344,9 @@ fn runPhase6NeedlesCli(
                     .sticky_beta = sess.config.p6_router_sticky_beta,
                     .xlayer_alpha = sess.config.p6_router_xlayer_alpha,
                     .prefill_route_q = sess.config.p6_prefill_route_q,
+                    .seed = eff_seed,
+                    .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                    .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .budget_infeasible = budget_infeasible_cnt,
                     .mean_prefill_ms = cand_pref_ms * cand_inv,
                     .mean_decode_ms = cand_dec_ms * cand_inv,
@@ -6349,9 +6402,11 @@ fn runPhase6CapabilityCli(
     defer if (holdout_lock) |*lk| lk.deinit();
     if (is_holdout) {
         if (!opts.phase3_allow_confirmation) return error.InvalidArguments;
+        if (opts.p7_cap_budget_mult != 1) return error.InvalidArguments;
         const lpath = opts.p6_lock_path orelse opts.phase5_promotion_lock_path orelse return error.InvalidArguments;
         holdout_lock = try conversion.phase6_lock.loadAndVerifyPhase6LockFile(allocator, io, lpath);
     }
+    const budget_mult: usize = opts.p7_cap_budget_mult;
 
     var bpe = try loadBpeP6(allocator, io, opts.hf_dir);
     defer bpe.deinit();
@@ -6403,12 +6458,12 @@ fn runPhase6CapabilityCli(
             .add_eos = false,
         });
         pt_built += 1;
-        max_seq_need = @max(max_seq_need, prompt_toks_all[ti].len + t.max_new_tokens + 64);
+        max_seq_need = @max(max_seq_need, prompt_toks_all[ti].len + t.max_new_tokens * budget_mult + 64);
     }
 
     try out.print(
-        "[P6-CAP] Suite partition={s} thinking={s} tasks={d} presence_pen_milli={d} sha={s}\n",
-        .{ @tagName(opts.p6_partition), @tagName(opts.p6_thinking_mode), n_tasks, opts.p6_presence_penalty_milli, suite.lock_meta.task_set_sha256[0..16] },
+        "[P6-CAP] Suite partition={s} thinking={s} tasks={d} presence_pen_milli={d} budget_mult={d} sha={s}\n",
+        .{ @tagName(opts.p6_partition), @tagName(opts.p6_thinking_mode), n_tasks, opts.p6_presence_penalty_milli, budget_mult, suite.lock_meta.task_set_sha256[0..16] },
     );
 
     var device = try metal.Device.initDefault();
@@ -6458,23 +6513,30 @@ fn runPhase6CapabilityCli(
         for (suite.tasks, prompt_toks_all, 0..) |t, pt, ti| {
             const pool = metal.c_abi.refract_metal_autorelease_pool_push();
             defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
-            const gen = try allocator.alloc(u32, t.max_new_tokens);
+            const eff_max_new = t.max_new_tokens * budget_mult;
+            const gen = try allocator.alloc(u32, eff_max_new);
             defer allocator.free(gen);
 
             nsess.reset();
             var lg = try nsess.prefill(pt);
             var n_gen: usize = 0;
-            var hit_stop = false;
-            for (0..t.max_new_tokens) |s| {
+            var hit_eos = false;
+            var hit_im_end = false;
+            for (0..eff_max_new) |s| {
                 const tok = try p6cap.greedyArgmaxWithPresencePenalty(lg, gen[0..n_gen], opts.p6_presence_penalty_milli);
-                if ((eos_opt != null and tok == eos_opt.?) or (im_end_opt != null and tok == im_end_opt.?)) {
-                    hit_stop = true;
+                const is_im_end = (im_end_opt != null and tok == im_end_opt.?);
+                const is_eos = (eos_opt != null and tok == eos_opt.?);
+                if (is_im_end or is_eos) {
+                    hit_im_end = is_im_end;
+                    hit_eos = is_eos;
                     break;
                 }
                 gen[s] = tok;
                 n_gen = s + 1;
-                if (s + 1 < t.max_new_tokens) lg = try nsess.decodeStep(tok);
+                if (s + 1 < eff_max_new) lg = try nsess.decodeStep(tok);
             }
+            const hit_stop = hit_im_end or hit_eos;
+            const trunc_at_budget = (!hit_stop and n_gen >= eff_max_new);
             const decoded = try bpe.decode(allocator, gen[0..n_gen]);
             defer allocator.free(decoded);
             const vr = verifyP6CapabilityTask(&t, decoded, expect_thinking);
@@ -6487,7 +6549,8 @@ fn runPhase6CapabilityCli(
                 .answer_tokens = vr.answer_chars / 4,
                 .total_emitted_tokens = n_gen,
                 .hit_stop_token = hit_stop,
-                .truncated_at_budget = (!hit_stop and n_gen >= t.max_new_tokens),
+                .truncated_at_budget = trunc_at_budget,
+                .stop_reason = p6cap.classifyStopReason(hit_im_end, hit_eos, trunc_at_budget, vr.status),
             };
         }
         const band = p6cap.evaluateNativeCalibrationBand(outcomes, .{});
@@ -6519,6 +6582,7 @@ fn runPhase6CapabilityCli(
                 .sticky_beta = 0.0,
                 .xlayer_alpha = 0.0,
                 .native_prefill_chunk = pref_chunk,
+                .budget_multiplier = opts.p7_cap_budget_mult,
             }, outcomes, null);
             defer allocator.free(nat_line);
             try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, nat_line);
@@ -6564,6 +6628,9 @@ fn runPhase6CapabilityCli(
             .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
             .p6_sticky_resident_only = opts.p6_sticky_resident_only,
             .p6_retention_policy = opts.p6_retention_policy,
+            .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+            .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+            .p6_bg_expand_budget = opts.p6_bg_expand_budget,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .ignore_eos = true,
         });
@@ -6578,7 +6645,8 @@ fn runPhase6CapabilityCli(
         for (suite.tasks, prompt_toks_all, 0..) |t, pt, ti| {
             const pool = metal.c_abi.refract_metal_autorelease_pool_push();
             defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
-            const gen = try allocator.alloc(u32, t.max_new_tokens);
+            const eff_max_new = t.max_new_tokens * budget_mult;
+            const gen = try allocator.alloc(u32, eff_max_new);
             defer allocator.free(gen);
 
             try sess.reset();
@@ -6586,20 +6654,26 @@ fn runPhase6CapabilityCli(
             _ = sess.releaseLowerEncoders();
             const lower_enc_before = sess.gpu_stats.lower_encoder_decode_dispatches;
             var n_gen: usize = 0;
-            var hit_stop = false;
-            for (0..t.max_new_tokens) |s| {
+            var hit_eos = false;
+            var hit_im_end = false;
+            for (0..eff_max_new) |s| {
                 const tok = try p6cap.greedyArgmaxWithPresencePenalty(try sess.nextLogits(), gen[0..n_gen], opts.p6_presence_penalty_milli);
-                if ((eos_opt != null and tok == eos_opt.?) or (im_end_opt != null and tok == im_end_opt.?)) {
-                    hit_stop = true;
+                const is_im_end = (im_end_opt != null and tok == im_end_opt.?);
+                const is_eos = (eos_opt != null and tok == eos_opt.?);
+                if (is_im_end or is_eos) {
+                    hit_im_end = is_im_end;
+                    hit_eos = is_eos;
                     break;
                 }
                 gen[s] = tok;
                 n_gen = s + 1;
-                if (s + 1 < t.max_new_tokens) _ = try sess.stepForcedToken(tok);
+                if (s + 1 < eff_max_new) _ = try sess.stepForcedToken(tok);
             }
             if (sess.gpu_stats.lower_encoder_decode_dispatches != lower_enc_before) {
                 return error.LowerEncoderDispatchedInDecode;
             }
+            const hit_stop = hit_im_end or hit_eos;
+            const trunc_at_budget = (!hit_stop and n_gen >= eff_max_new);
             const decoded = try bpe.decode(allocator, gen[0..n_gen]);
             defer allocator.free(decoded);
             const vr = verifyP6CapabilityTask(&t, decoded, expect_thinking);
@@ -6612,7 +6686,8 @@ fn runPhase6CapabilityCli(
                 .answer_tokens = vr.answer_chars / 4,
                 .total_emitted_tokens = n_gen,
                 .hit_stop_token = hit_stop,
-                .truncated_at_budget = (!hit_stop and n_gen >= t.max_new_tokens),
+                .truncated_at_budget = trunc_at_budget,
+                .stop_reason = p6cap.classifyStopReason(hit_im_end, hit_eos, trunc_at_budget, vr.status),
             };
         }
         var c_pass: usize = 0;
@@ -6649,6 +6724,9 @@ fn runPhase6CapabilityCli(
                 .sticky_beta = sess.config.p6_router_sticky_beta,
                 .xlayer_alpha = sess.config.p6_router_xlayer_alpha,
                 .native_prefill_chunk = 0,
+                .budget_multiplier = opts.p7_cap_budget_mult,
+                .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                .p6_bg_expand_budget = opts.p6_bg_expand_budget,
             }, outcomes, nat_telem);
             defer allocator.free(cand_line);
             try p6o.appendPhase6LedgerLine(allocator, io, ledger_path, cand_line);
@@ -6751,6 +6829,9 @@ fn runPhase6G4StreamProfileCli(
         .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
         .p6_sticky_resident_only = opts.p6_sticky_resident_only,
         .p6_retention_policy = opts.p6_retention_policy,
+        .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+        .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+        .p6_bg_expand_budget = opts.p6_bg_expand_budget,
     };
 
     var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, sess_cfg);

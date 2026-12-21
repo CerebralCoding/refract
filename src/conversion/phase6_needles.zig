@@ -11,7 +11,9 @@ const MetalSession = metal.MetalSession;
 
 pub const PHASE6_NEEDLE_GENERATOR_VERSION: []const u8 = "phase6_hard_needles_v1";
 pub const DEFAULT_DEV_SEED: u64 = 2026_1218_0601;
+pub const DEFAULT_PHASE7_DEV_SEED: u64 = 2026_1221_0707;
 pub const DEFAULT_HOLDOUT_SEED: u64 = 2026_1218_9907;
+pub const PHASE7_SUPPORTED_PROMPT_LENS = [_]usize{ 2048, 4096, 16384, 32768, 65536, 131072 };
 
 /// Required minimum trial counts per context length.
 pub const MIN_TRIALS_SHORT_MID: usize = 96; // 2K, 4K, 16K, 32K
@@ -1438,6 +1440,9 @@ pub const NeedleLedgerRecordMeta = struct {
     sticky_beta: f32 = 0.0,
     xlayer_alpha: f32 = 0.0,
     prefill_route_q: u32 = 0,
+    seed: u64 = 0,
+    p7_sdpa_opt_stage: u8 = 0,
+    p6_bg_expand_budget: u32 = 0,
     budget_infeasible: usize,
     mean_prefill_ms: f64,
     mean_decode_ms: f64,
@@ -1515,6 +1520,11 @@ pub fn formatNeedleLedgerLineJson(
             meta.mean_prefill_ms,
             meta.mean_decode_ms,
         },
+    );
+    try buf.print(
+        allocator,
+        ",\"seed\":{d},\"p7_sdpa_opt_stage\":{d},\"p6_bg_expand_budget\":{d}",
+        .{ meta.seed, meta.p7_sdpa_opt_stage, meta.p6_bg_expand_budget },
     );
 
     try buf.appendSlice(allocator, ",\"per_stratum\":{");
