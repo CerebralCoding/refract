@@ -686,6 +686,41 @@ pub const AllocationScope = struct {
     }
 };
 
+pub const PhaseMemoryWatermarks = struct {
+    m_init_bytes: u64 = 0,
+    m_prefill_bytes: u64 = 0,
+    m_post_release_bytes: u64 = 0,
+    m_decode_bytes: u64 = 0,
+    m_peak_bytes: u64 = 0,
+    m_final_bytes: u64 = 0,
+    peak_bound_kind: metal.PeakBoundKind = .sampled_lower_bound,
+
+    pub fn fromRecorder(rec: *const metal.MemoryTelemetryRecorder, sum: *const metal.MemorySummary) PhaseMemoryWatermarks {
+        var init_b: u64 = 0;
+        var post_rel_b: u64 = 0;
+        for (rec.phases.items) |pr| {
+            if (pr.phase == .session_init and pr.os.proc_phys_footprint_bytes > init_b) {
+                init_b = pr.os.proc_phys_footprint_bytes;
+            }
+            if (pr.phase == .post_lower_encoder_release and pr.os.proc_phys_footprint_bytes > post_rel_b) {
+                post_rel_b = pr.os.proc_phys_footprint_bytes;
+            }
+        }
+        const m_pref = if (sum.m_prefill_phys_bytes > 0) sum.m_prefill_phys_bytes else @max(init_b, sum.m_steady_phys_bytes);
+        const m_peak = if (sum.cold_load_observed) sum.m_peak_cold_phys_bytes else @max(sum.m_peak_runtime_phys_bytes, sum.m_peak_cold_phys_bytes);
+        const bound_kind = if (sum.cold_load_observed) sum.cold_peak_bound_kind else sum.runtime_peak_bound_kind;
+        return .{
+            .m_init_bytes = init_b,
+            .m_prefill_bytes = m_pref,
+            .m_post_release_bytes = post_rel_b,
+            .m_decode_bytes = sum.m_steady_phys_bytes,
+            .m_peak_bytes = m_peak,
+            .m_final_bytes = sum.m_final_phys_bytes,
+            .peak_bound_kind = bound_kind,
+        };
+    }
+};
+
 pub const MultiWindowEvalResult = struct {
     allocator: std.mem.Allocator,
     model_label: []const u8,
@@ -732,6 +767,7 @@ pub const MultiWindowEvalResult = struct {
     p6_delivered_bg_nodes: u64 = 0,
     p6_bg_overflow_drops: u64 = 0,
     allocation_scope: AllocationScope = .{},
+    memory_watermarks: PhaseMemoryWatermarks = .{},
     host_phys_footprint_bytes: u64 = 0,
     metal_tracked_bytes: u64 = 0,
     metal_driver_bytes: u64 = 0,
@@ -837,6 +873,228 @@ pub fn evalMultiWindowNativeWithRoleMasks(
         include_assistant_eos,
         &mem_rec,
     );
+}
+
+/// Verified fast-native comparator (`native_hybrid_exact`, Phase VII §3.1): constructs `main`'s
+/// `Qwen38HybridPhotonSession` with `recall_mode = .exact`, `recall_top_k = 64` (dense exact NAX
+/// prefill + GQA-6 Split-K INT8/FP32 decode), `load_drafter = false`, `load_mtp = false`,
+/// `max_verify_tokens = 1`, batch 1, cold, over identical manifest windows and role masks.
+pub fn evalMultiWindowNativeHybridExactWithRoleMasks(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    rfrt_path: []const u8,
+    win_set: *const DocumentWindowSet,
+    prompt_len: usize,
+    cont_len: usize,
+    kv_precision: metal.KvPrecision,
+    max_prefill_chunk_override: usize,
+    role_masks: ?[]const []const u8,
+    include_assistant_eos: bool,
+) !MultiWindowEvalResult {
+    const t0 = nowNs();
+    const nw = win_set.windows.len;
+    if (role_masks) |rm| {
+        if (rm.len != nw) return error.RoleMaskLengthMismatch;
+    }
+
+    var mem_rec = try metal.MemoryTelemetryRecorder.init(
+        allocator,
+        device,
+        metal.memory_telemetry.DEFAULT_POLL_CADENCE_MS,
+    );
+    defer mem_rec.deinit();
+    try mem_rec.recordPhase(.baseline, 0, null);
+
+    var q38_kernels = try qwen38.Qwen38KernelLib.init(device);
+    defer q38_kernels.deinit();
+    var int8_kernels = try Int8KernelLib.init(device);
+    defer int8_kernels.deinit();
+
+    var loaded = try qwen38.loadQ38pToMetal(allocator, io, device, rfrt_path, .{
+        .verify_checksum = false,
+        .load_hybrid_coarse = true,
+        .load_mtp = false,
+        .load_vision = false,
+        .load_drafter = false,
+    });
+    defer loaded.deinit();
+    const cw = &(loaded.coarse_weights orelse return error.InvalidArgument);
+    try mem_rec.recordPhase(.post_load, 0, loaded.weights.memoryBreakdown(device));
+    mem_rec.markRuntimeScopeStart();
+
+    const alloc_scope = try AllocationScope.resolve(
+        prompt_len,
+        cont_len,
+        prompt_len + cont_len,
+        64,
+        loaded.weights.config.max_position_embeddings,
+        false,
+    );
+    const pref_chunk: usize = if (max_prefill_chunk_override > 0)
+        max_prefill_chunk_override
+    else if (prompt_len >= 512)
+        512
+    else
+        64;
+
+    var hcfg = loaded.hcfg;
+    hcfg.recall_mode = .exact;
+    hcfg.recall_top_k = qwen38.DEFAULT_RECALL_TOP_K;
+    hcfg.exact_dense_max_tokens = @max(hcfg.exact_dense_max_tokens, alloc_scope.session_capacity);
+    hcfg.fine_kv_format = if (kv_precision == .f32) .f32 else .i8;
+
+    var sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+        allocator,
+        device,
+        photon_kernels,
+        &q38_kernels,
+        &int8_kernels,
+        &loaded.weights,
+        cw,
+        hcfg,
+        alloc_scope.session_capacity,
+        1,
+        pref_chunk,
+    );
+    var sess_deinited = false;
+    defer if (!sess_deinited) sess.deinit();
+    std.debug.print(
+        "  [alloc/native_hybrid_exact] prompt_len={d} scored_len={d} last_pos={d} session_cap={d} rfrt_limit={d} pad={d} kv={s} chunk={d} recall=exact top_k={d} max_verify=1\n",
+        .{ alloc_scope.prompt_len, alloc_scope.scored_len, alloc_scope.last_pos_consumed, alloc_scope.session_capacity, alloc_scope.rfrt_limit, alloc_scope.alloc_padding, kv_precision.name(), pref_chunk, hcfg.recall_top_k },
+    );
+    try mem_rec.recordPhase(.session_init, 0, null);
+
+    const per_win = try allocator.alloc(f64, nw);
+    errdefer allocator.free(per_win);
+    const win_scores = try allocator.alloc(RoleMaskedWindowScore, nw);
+    defer allocator.free(win_scores);
+    const step_nlls = try allocator.alloc(f64, cont_len);
+    defer allocator.free(step_nlls);
+    const pref_ms = try allocator.alloc(f64, nw);
+    defer allocator.free(pref_ms);
+
+    var ord_lat: std.ArrayList(f64) = .empty;
+    defer ord_lat.deinit(allocator);
+    var bnd_lat: std.ArrayList(f64) = .empty;
+    defer bnd_lat.deinit(allocator);
+
+    var tgt_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var total_dec_ns: i128 = 0;
+    var total_dec_steps: usize = 0;
+    const decode_sample_stride: usize = 16;
+
+    for (win_set.windows, 0..) |w, wi| {
+        const win_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+        defer metal.c_abi.refract_metal_autorelease_pool_pop(win_pool);
+        if (w.tokens.len < prompt_len + cont_len) return error.WindowTooShort;
+        const prompt = w.tokens[0..prompt_len];
+        const cont = w.tokens[prompt_len .. prompt_len + cont_len];
+        tgt_hasher.update(std.mem.sliceAsBytes(cont));
+
+        mem_rec.setWindowIndex(@intCast(wi));
+        try sess.reset();
+        if (wi > 0) {
+            try mem_rec.recordPhase(.post_reset, 0, null);
+        }
+        try mem_rec.recordPhase(.prefill_alloc, 0, null);
+        const tp = nowNs();
+        var lg = try sess.prefill(prompt);
+        pref_ms[wi] = elapsedMs(tp);
+        try mem_rec.recordPhase(.post_prefill_pre_release, 0, null);
+
+        for (0..cont_len) |step| {
+            const nll = nllFromLogitsF64(lg, cont[step]);
+            if (!std.math.isFinite(nll)) return error.NonFiniteLogits;
+            step_nlls[step] = nll;
+            if (step + 1 < cont_len) {
+                const ts = nowNs();
+                lg = try sess.decodeStep(cont[step]);
+                const dt = nowNs() -| ts;
+                total_dec_ns += dt;
+                total_dec_steps += 1;
+                const ms = @as(f64, @floatFromInt(dt)) / 1_000_000.0;
+                if ((prompt_len + step + 1) % 4 == 0) {
+                    try bnd_lat.append(allocator, ms);
+                } else {
+                    try ord_lat.append(allocator, ms);
+                }
+            }
+            if ((step % decode_sample_stride == 0) or (step + 1 == cont_len)) {
+                try mem_rec.recordPhase(.decode_sample, @intCast(step), null);
+            }
+        }
+        const ws = try scoreWindowStepNllsWithRoleMask(
+            step_nlls,
+            if (role_masks) |rm| rm[wi] else null,
+            prompt_len,
+            include_assistant_eos,
+        );
+        win_scores[wi] = ws;
+        per_win[wi] = ws.mean_nll;
+    }
+
+    var dig: [32]u8 = undefined;
+    tgt_hasher.final(&dig);
+    var hex: [64]u8 = undefined;
+    const digits = "0123456789abcdef";
+    for (dig, 0..) |b, i| {
+        hex[i * 2] = digits[b >> 4];
+        hex[i * 2 + 1] = digits[b & 0x0f];
+    }
+
+    std.mem.sort(f64, pref_ms, {}, std.sort.asc(f64));
+    std.mem.sort(f64, ord_lat.items, {}, std.sort.asc(f64));
+    std.mem.sort(f64, bnd_lat.items, {}, std.sort.asc(f64));
+
+    const agg = aggregateMaskedWindowScores(win_scores);
+    const dec_ms = @as(f64, @floatFromInt(total_dec_ns)) / 1_000_000.0;
+
+    try mem_rec.recordPhase(.post_drain, 0, null);
+    const legacy_phys = Device.hostPhysFootprintBytes();
+    const legacy_tracked = device.accounting.totalAllocatedBytes();
+    const legacy_driver = device.driverCurrentAllocatedBytes();
+
+    sess.deinit();
+    sess_deinited = true;
+    try mem_rec.recordPhase(.post_deinit, 0, loaded.weights.memoryBreakdown(device));
+    const mem_summary = try mem_rec.finishAndSummarize();
+    const mem_wm = PhaseMemoryWatermarks.fromRecorder(&mem_rec, &mem_summary);
+
+    return .{
+        .allocator = allocator,
+        .model_label = "native_hybrid_exact",
+        .n_windows = nw,
+        .prompt_len = prompt_len,
+        .cont_len = cont_len,
+        .total_targets = agg.total_targets,
+        .target_hash = hex,
+        .mean_nll = agg.mean_nll,
+        .ppl = agg.ppl,
+        .worst_window_ppl = agg.worst_window_ppl,
+        .per_window_nll = per_win,
+        .chat_assistant_only_nll = agg.chat_assistant_only_nll,
+        .chat_assistant_only_ppl = agg.chat_assistant_only_ppl,
+        .chat_assistant_only_tokens = agg.chat_assistant_only_tokens,
+        .chat_full_transcript_nll = agg.chat_full_transcript_nll,
+        .chat_full_transcript_ppl = agg.chat_full_transcript_ppl,
+        .chat_full_transcript_tokens = agg.chat_full_transcript_tokens,
+        .excluded_sep_pad_tokens = agg.excluded_sep_pad_tokens,
+        .prefill_ms_median = quantileSorted(pref_ms, 0.5),
+        .decode_tok_s = if (dec_ms > 0.0) (@as(f64, @floatFromInt(total_dec_steps)) * 1000.0) / dec_ms else 0.0,
+        .ordinary_p50_ms = quantileSorted(ord_lat.items, 0.5),
+        .ordinary_p95_ms = quantileSorted(ord_lat.items, 0.95),
+        .boundary_p50_ms = quantileSorted(bnd_lat.items, 0.5),
+        .boundary_p95_ms = quantileSorted(bnd_lat.items, 0.95),
+        .allocation_scope = alloc_scope,
+        .memory_watermarks = mem_wm,
+        .host_phys_footprint_bytes = legacy_phys,
+        .metal_tracked_bytes = legacy_tracked,
+        .metal_driver_bytes = legacy_driver,
+        .memory_summary = mem_summary,
+        .wall_ms = elapsedMs(t0),
+    };
 }
 
 pub fn evalMultiWindowNativeLoaded(
@@ -1062,6 +1320,7 @@ fn evalMultiWindowNativeLoadedWithRecorder(
     sess_deinited = true;
     try mem_rec.recordPhase(.post_deinit, 0, weights.memoryBreakdown(device));
     const mem_summary = try mem_rec.finishAndSummarize();
+    const mem_wm = PhaseMemoryWatermarks.fromRecorder(mem_rec, &mem_summary);
 
     return .{
         .allocator = allocator,
@@ -1089,6 +1348,7 @@ fn evalMultiWindowNativeLoadedWithRecorder(
         .boundary_p50_ms = quantileSorted(bnd_lat.items, 0.5),
         .boundary_p95_ms = quantileSorted(bnd_lat.items, 0.95),
         .allocation_scope = alloc_scope,
+        .memory_watermarks = mem_wm,
         .host_phys_footprint_bytes = legacy_phys,
         .metal_tracked_bytes = legacy_tracked,
         .metal_driver_bytes = legacy_driver,
@@ -1141,6 +1401,10 @@ pub const PhotonEvalConfig = struct {
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
     p6_prefill_route_q: u32 = 0,
+    p6_shortlist_resident_backfill: bool = false,
+    p6_norm_resident_only: bool = false,
+    p6_sticky_resident_only: bool = false,
+    p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
     release_lower_enc_weights: bool = false,
     weights_mut: ?*metal.MetalPhotonWeights = null,
     /// Optional per-window Schema v3 role-mask byte slices (`ChatTokenRole` enum values).
@@ -1234,6 +1498,10 @@ pub fn evalMultiWindowPhoton(
         .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
         .p6_router_xlayer_alpha = eval_cfg.p6_router_xlayer_alpha,
         .p6_prefill_route_q = eval_cfg.p6_prefill_route_q,
+        .p6_shortlist_resident_backfill = eval_cfg.p6_shortlist_resident_backfill,
+        .p6_norm_resident_only = eval_cfg.p6_norm_resident_only,
+        .p6_sticky_resident_only = eval_cfg.p6_sticky_resident_only,
+        .p6_retention_policy = eval_cfg.p6_retention_policy,
     });
     var sess_deinited = false;
     defer if (!sess_deinited) sess.deinit();
@@ -1307,6 +1575,7 @@ pub fn evalMultiWindowPhoton(
         const tp = nowNs();
         try sess.prefill(prompt);
         pref_ms[wi] = elapsedMs(tp);
+        try mem_rec.recordPhotonPhase(.post_prefill_pre_release, 0, gpu_w, &sess, &.{}, &.{});
         const win_prof = sess.prefillProfile();
         prefill_prof.addFrom(win_prof);
         if (eval_cfg.profile_prefill) {
@@ -1409,6 +1678,7 @@ pub fn evalMultiWindowPhoton(
     sess_deinited = true;
     try mem_rec.recordPhotonPhase(.post_deinit, 0, gpu_w, null, &.{}, &.{});
     const mem_summary = try mem_rec.finishAndSummarize();
+    const mem_wm = PhaseMemoryWatermarks.fromRecorder(mem_rec, &mem_summary);
 
     return .{
         .allocator = allocator,
@@ -1456,6 +1726,7 @@ pub fn evalMultiWindowPhoton(
         .p6_delivered_bg_nodes = p6_deliv_bg,
         .p6_bg_overflow_drops = p6_bg_ovf,
         .allocation_scope = alloc_scope,
+        .memory_watermarks = mem_wm,
         .host_phys_footprint_bytes = legacy_phys,
         .metal_tracked_bytes = legacy_tracked,
         .metal_driver_bytes = legacy_driver,
@@ -1932,6 +2203,10 @@ pub fn runNeedleSuitePhoton(
         .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
         .p6_router_xlayer_alpha = eval_cfg.p6_router_xlayer_alpha,
         .p6_prefill_route_q = eval_cfg.p6_prefill_route_q,
+        .p6_shortlist_resident_backfill = eval_cfg.p6_shortlist_resident_backfill,
+        .p6_norm_resident_only = eval_cfg.p6_norm_resident_only,
+        .p6_sticky_resident_only = eval_cfg.p6_sticky_resident_only,
+        .p6_retention_policy = eval_cfg.p6_retention_policy,
     });
     defer sess.deinit();
 
@@ -2384,6 +2659,10 @@ pub fn runCapabilitySuitePhoton(
         .p6_router_sticky_beta = eval_cfg.p6_router_sticky_beta,
         .p6_router_xlayer_alpha = eval_cfg.p6_router_xlayer_alpha,
         .p6_prefill_route_q = eval_cfg.p6_prefill_route_q,
+        .p6_shortlist_resident_backfill = eval_cfg.p6_shortlist_resident_backfill,
+        .p6_norm_resident_only = eval_cfg.p6_norm_resident_only,
+        .p6_sticky_resident_only = eval_cfg.p6_sticky_resident_only,
+        .p6_retention_policy = eval_cfg.p6_retention_policy,
     });
     defer sess.deinit();
 

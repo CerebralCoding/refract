@@ -222,3 +222,117 @@ test "P7-EVAL-needles-timely: separates per-layer timely recall from final-layer
     try testing.expectApproxEqAbs(@as(f64, 0.5), sum.timely_final_layer_rec_blk_mean, 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 0.0), sum.timely_final_layer_all_req_rate, 1e-12);
 }
+
+test "P7-EVAL-all-cells-g2b-valid: every G1CellKind builds a valid SessionConfig under p6_g2b_ckv_i8 and p6_prefill_route_q=16" {
+    const dummy_step: []const u32 = &.{0};
+    const dummy_trace: []const []const u32 = &.{dummy_step};
+    for (std.meta.tags(p6o.G1CellKind)) |ck| {
+        var cfg = p6o.G1CellConfig{
+            .cell = ck,
+            .max_context_tokens = 16896,
+            .swa_window = 512,
+            .sparse_recall_k = 32,
+            .frontier_group_q = 64,
+            .cache_cap_mib = 1024,
+            .live_router_mode = .p6_g2b_ckv_i8,
+            .live_cache_policy = .causal_salience_hybrid,
+            .p6_router_subblock_count = 2,
+            .p6_router_shortlist_alpha = 4,
+            .p6_router_submodular_tau = 0.75,
+            .p6_router_sticky_gamma = 0.85,
+            .p6_router_sticky_beta = 0.25,
+            .p6_router_xlayer_alpha = 0.50,
+            .p6_prefill_route_q = 16,
+        };
+        if (ck.trajectoryMode() == .open_loop_trace_replay) {
+            cfg.fixed_step_trace = dummy_trace;
+        }
+        const sc = try cfg.buildSessionConfig();
+        // Mirrors `photon_runtime.zig:6991-7008` invariants so no cell crashes with InvalidSessionConfig.
+        if (sc.sparse_router_mode == .p6_g2b_ckv_i8) {
+            try testing.expectEqual(generation.RecallRepresentationMode.compressed_kv_int8, sc.recall_repr_mode);
+        }
+        if (sc.p6_prefill_route_q > 0) {
+            try testing.expectEqual(generation.SparseRouterMode.p6_g2b_ckv_i8, sc.sparse_router_mode);
+            try testing.expect(sc.phase5_prefill_mode != .legacy_swa);
+            try testing.expect(sc.prefill_group_q > 0 and sc.prefill_group_q % sc.p6_prefill_route_q == 0);
+        }
+    }
+}
+
+test "P7-EVAL-g3-ablation-retention: P6AblationArm & P6RetentionPolicy parse and propagate without altering R00 defaults" {
+    const Arm = generation.session.P6AblationArm;
+    const Ret = generation.session.P6RetentionPolicy;
+
+    try testing.expectEqual(Arm.r00, Arm.parse("r00").?);
+    try testing.expectEqual(Arm.r01, Arm.parse("r01").?);
+    try testing.expectEqual(Arm.r10, Arm.parse("r10").?);
+    try testing.expectEqual(Arm.r11, Arm.parse("r11").?);
+    try testing.expectEqual(@as(?Arm, null), Arm.parse("r22"));
+
+    try testing.expect(!Arm.r00.shortlistResidentBackfill() and !Arm.r00.normResidentOnly());
+    try testing.expect(!Arm.r01.shortlistResidentBackfill() and Arm.r01.normResidentOnly());
+    try testing.expect(Arm.r10.shortlistResidentBackfill() and !Arm.r10.normResidentOnly());
+    try testing.expect(Arm.r11.shortlistResidentBackfill() and Arm.r11.normResidentOnly());
+
+    try testing.expectEqual(Ret.causal_salience_hybrid, Ret.parse("hybrid").?);
+    try testing.expectEqual(Ret.recency_only, Ret.parse("recency").?);
+    try testing.expectEqual(Ret.age_stratified, Ret.parse("age_stratified").?);
+    try testing.expectEqual(Ret.normalized_all_layer_salience, Ret.parse("normalized_all_layer").?);
+    try testing.expectEqual(@as(?Ret, null), Ret.parse("unknown_policy"));
+
+    // Default Phase4Config -> buildG2EvalPhotonConfig preserves R00 (all-false, null retention).
+    var dummy_w: refract.metal.MetalPhotonWeights = undefined;
+    const def_p3 = p4.buildG2EvalPhotonConfig(.{}, 16384, 512, &dummy_w);
+    try testing.expect(!def_p3.p6_shortlist_resident_backfill);
+    try testing.expect(!def_p3.p6_norm_resident_only);
+    try testing.expect(!def_p3.p6_sticky_resident_only);
+    try testing.expectEqual(@as(?Ret, null), def_p3.p6_retention_policy);
+
+    // Non-default R11 + sticky_resident_only + age_stratified propagates through both Phase4Config and G1CellConfig.
+    const r11_p3 = p4.buildG2EvalPhotonConfig(.{
+        .p6_shortlist_resident_backfill = Arm.r11.shortlistResidentBackfill(),
+        .p6_norm_resident_only = Arm.r11.normResidentOnly(),
+        .p6_sticky_resident_only = true,
+        .p6_retention_policy = .age_stratified,
+    }, 16384, 512, &dummy_w);
+    try testing.expect(r11_p3.p6_shortlist_resident_backfill);
+    try testing.expect(r11_p3.p6_norm_resident_only);
+    try testing.expect(r11_p3.p6_sticky_resident_only);
+    try testing.expectEqual(@as(?Ret, .age_stratified), r11_p3.p6_retention_policy);
+
+    const cell_sc = try (p6o.G1CellConfig{
+        .cell = .fc_closed_loop,
+        .max_context_tokens = 16896,
+        .swa_window = 512,
+        .sparse_recall_k = 32,
+        .frontier_group_q = 64,
+        .cache_cap_mib = 1024,
+        .live_router_mode = .p6_g2b_ckv_i8,
+        .p6_shortlist_resident_backfill = Arm.r10.shortlistResidentBackfill(),
+        .p6_norm_resident_only = Arm.r10.normResidentOnly(),
+        .p6_sticky_resident_only = true,
+        .p6_retention_policy = .normalized_all_layer_salience,
+    }).buildSessionConfig();
+    try testing.expect(cell_sc.p6_shortlist_resident_backfill);
+    try testing.expect(!cell_sc.p6_norm_resident_only);
+    try testing.expect(cell_sc.p6_sticky_resident_only);
+    try testing.expectEqual(@as(?Ret, .normalized_all_layer_salience), cell_sc.p6_retention_policy);
+}
+
+test "P7-EVAL-mem-watermarks-and-fast-native: PhaseMemoryWatermarks defaults and native_hybrid_exact symbol exported" {
+    const wm = p3.PhaseMemoryWatermarks{};
+    try testing.expectEqual(@as(u64, 0), wm.m_init_bytes);
+    try testing.expectEqual(@as(u64, 0), wm.m_prefill_bytes);
+    try testing.expectEqual(@as(u64, 0), wm.m_post_release_bytes);
+    try testing.expectEqual(@as(u64, 0), wm.m_decode_bytes);
+    try testing.expectEqual(@as(u64, 0), wm.m_peak_bytes);
+    try testing.expectEqual(@as(u64, 0), wm.m_final_bytes);
+    try testing.expectEqual(refract.metal.PeakBoundKind.sampled_lower_bound, wm.peak_bound_kind);
+    try testing.expectEqualStrings("sampled_lower_bound", wm.peak_bound_kind.name());
+
+    // Compile-time check that the fast-native comparator entrypoint & Phase4Config switch are wired.
+    const cfg = p4.Phase4Config{ .native_hybrid_exact = true };
+    try testing.expect(cfg.native_hybrid_exact);
+    _ = &p3.evalMultiWindowNativeHybridExactWithRoleMasks;
+}

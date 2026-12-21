@@ -47,6 +47,13 @@ pub const RouterP6Config = struct {
     sticky_beta: f32 = 0.0,
     /// Strictly causal forward cross-layer sticky propagation gain `alpha in [0, 1]` (`0.0` = isolated per-layer).
     xlayer_alpha: f32 = 0.0,
+    /// Phase VII (G3 §5.1 Axis A — R10/R11): retain original evicted shortlist entries and backfill exact
+    /// resident candidates up to `L` from next highest-scoring eligible residents (deduplicated).
+    shortlist_resident_backfill: bool = false,
+    /// Phase VII (G3 §5.1 Axis B — R01/R11): mask invalid/evicted shortlist entries before Stage-2 softmax max & sum.
+    norm_resident_only: bool = false,
+    /// Phase VII (G3 §5.1): separate opt-in to restrict post-selection sticky/xlayer updates to resident entries.
+    sticky_resident_only: bool = false,
 
     pub fn validate(self: RouterP6Config) RouterP6Error!void {
         if (self.block_size == 0) return error.InvalidConfig;
@@ -444,9 +451,56 @@ pub fn cpuStage1SelectShortlistStickyXlayer(
     out_shortlist_blocks: []u32,
     out_shortlist_slots: []u32,
 ) RouterP6Error!usize {
+    return cpuStage1SelectShortlistStickyXlayerOpts(
+        allocator,
+        stage1_head_scores,
+        block_to_ckv_slot,
+        block_mask_opt,
+        sticky_scores_opt,
+        sticky_gamma,
+        xlayer_sticky_opt,
+        xlayer_alpha,
+        xlayer_pre_decayed,
+        elig_blocks,
+        n_heads,
+        shortlist_cap,
+        pin_sink_blocks,
+        false,
+        shortlist_cap,
+        out_shortlist_blocks,
+        out_shortlist_slots,
+    );
+}
+
+/// Phase VII (G3 §5.1 Axis A): Stage-1 shortlist selection with optional resident backfill
+/// up to `shortlist_cap` residents while retaining original evicted shortlist entries in `0..max_out_cap`.
+pub fn cpuStage1SelectShortlistStickyXlayerOpts(
+    allocator: std.mem.Allocator,
+    stage1_head_scores: []const f32,
+    block_to_ckv_slot: []const u32,
+    block_mask_opt: ?[]const u32,
+    sticky_scores_opt: ?[]const f32,
+    sticky_gamma: f32,
+    xlayer_sticky_opt: ?[]const f32,
+    xlayer_alpha: f32,
+    xlayer_pre_decayed: bool,
+    elig_blocks: usize,
+    n_heads: usize,
+    shortlist_cap: usize,
+    pin_sink_blocks: usize,
+    shortlist_resident_backfill: bool,
+    max_out_cap: usize,
+    out_shortlist_blocks: []u32,
+    out_shortlist_slots: []u32,
+) RouterP6Error!usize {
     if (elig_blocks == 0 or shortlist_cap == 0) return 0;
-    const eff_cap = @min(elig_blocks, @min(shortlist_cap, @min(out_shortlist_blocks.len, out_shortlist_slots.len)));
+    const buf_cap = @min(out_shortlist_blocks.len, out_shortlist_slots.len);
+    const eff_cap = @min(elig_blocks, @min(shortlist_cap, buf_cap));
     if (eff_cap == 0) return 0;
+    const out_cap = if (shortlist_resident_backfill)
+        @min(elig_blocks, @min(@max(max_out_cap, eff_cap), @min(buf_cap, MAX_STAGE1_SHORTLIST)))
+    else
+        eff_cap;
 
     var head_max: [MAX_ROUTER_HEADS]f32 = @splat(-std.math.inf(f32));
     var head_inv_sum: [MAX_ROUTER_HEADS]f32 = @splat(0.0);
@@ -548,6 +602,34 @@ pub fn cpuStage1SelectShortlistStickyXlayer(
         out_shortlist_blocks[count] = @intCast(pick);
         out_shortlist_slots[count] = if (pick < block_to_ckv_slot.len) block_to_ckv_slot[pick] else INVALID_CKV_SLOT;
         count += 1;
+    }
+
+    if (shortlist_resident_backfill) {
+        var orig_res: usize = 0;
+        for (0..count) |j| {
+            if (out_shortlist_slots[j] != INVALID_CKV_SLOT) orig_res += 1;
+        }
+        var bf_need: usize = @min(eff_cap -| orig_res, out_cap -| count);
+        while (bf_need > 0) : (bf_need -= 1) {
+            var best_m: ?usize = null;
+            var best_v: f32 = -std.math.inf(f32);
+            for (0..elig_blocks) |m| {
+                if (picked[m]) continue;
+                const slot = if (m < block_to_ckv_slot.len) block_to_ckv_slot[m] else INVALID_CKV_SLOT;
+                if (slot == INVALID_CKV_SLOT) continue;
+                const v = prio[m];
+                if (!std.math.isFinite(v)) continue;
+                if (best_m == null or v > best_v) {
+                    best_m = m;
+                    best_v = v;
+                }
+            }
+            const pick = best_m orelse break;
+            picked[pick] = true;
+            out_shortlist_blocks[count] = @intCast(pick);
+            out_shortlist_slots[count] = if (pick < block_to_ckv_slot.len) block_to_ckv_slot[pick] else INVALID_CKV_SLOT;
+            count += 1;
+        }
     }
 
     return count;
@@ -787,14 +869,46 @@ pub fn cpuSelectSubmodularTopKStickyXlayer(
         cand_sticky[j] = @max(su_c, xl_c);
     }
 
+    const do_layer_sticky = (sticky_scores_opt != null and cfg.sticky_beta > 0.0);
+    const do_xlayer_sticky = (xlayer_sticky_opt != null and cfg.xlayer_alpha > 0.0);
+    const need_orig_sticky_dist = cfg.norm_resident_only and !cfg.sticky_resident_only and (do_layer_sticky or do_xlayer_sticky);
+    var sticky_max_p: [MAX_STAGE1_SHORTLIST]f32 = @splat(0.0);
+
     var total_w: f32 = 0.0;
     var w_arr: [MAX_ROUTER_HEADS]f32 = @splat(1.0);
     for (0..n_heads) |h| {
         w_arr[h] = if (head_weights_opt) |hw| hw[h] else 1.0;
         total_w += w_arr[h];
 
+        if (need_orig_sticky_dist) {
+            var mx_all: f32 = -std.math.inf(f32);
+            for (0..shortlist_count) |j| {
+                const s = stage2_head_scores[h * max_shortlist_stride + j];
+                if (!std.math.isFinite(s) or s < -1.0e19) continue;
+                if (s > mx_all) mx_all = s;
+            }
+            if (std.math.isFinite(mx_all)) {
+                var sm_all: f32 = 0.0;
+                for (0..shortlist_count) |j| {
+                    const s = stage2_head_scores[h * max_shortlist_stride + j];
+                    if (!std.math.isFinite(s) or s < -1.0e19) continue;
+                    sm_all += @exp((s - mx_all) * cfg.stage2_inv_temp);
+                }
+                if (sm_all > 0.0) {
+                    const inv_all = 1.0 / sm_all;
+                    for (0..shortlist_count) |j| {
+                        const s = stage2_head_scores[h * max_shortlist_stride + j];
+                        if (!std.math.isFinite(s) or s < -1.0e19) continue;
+                        const p_all = @exp((s - mx_all) * cfg.stage2_inv_temp) * inv_all;
+                        if (p_all > sticky_max_p[j]) sticky_max_p[j] = p_all;
+                    }
+                }
+            }
+        }
+
         var mx: f32 = -std.math.inf(f32);
         for (0..shortlist_count) |j| {
+            if (cfg.norm_resident_only and !valid_cand[j]) continue;
             const s = stage2_head_scores[h * max_shortlist_stride + j];
             if (!std.math.isFinite(s) or s < -1.0e19) continue;
             if (s > mx) mx = s;
@@ -802,6 +916,7 @@ pub fn cpuSelectSubmodularTopKStickyXlayer(
         if (!std.math.isFinite(mx)) continue;
         var sm: f32 = 0.0;
         for (0..shortlist_count) |j| {
+            if (cfg.norm_resident_only and !valid_cand[j]) continue;
             const s = stage2_head_scores[h * max_shortlist_stride + j];
             if (!std.math.isFinite(s) or s < -1.0e19) continue;
             const e = @exp((s - mx) * cfg.stage2_inv_temp);
@@ -886,12 +1001,17 @@ pub fn cpuSelectSubmodularTopKStickyXlayer(
                 sticky[m] = std.math.clamp(cfg.sticky_gamma * u_prev, 0.0, 1.0);
             }
             for (0..shortlist_count) |j| {
+                if (cfg.sticky_resident_only and !valid_cand[j]) continue;
                 const b = shortlist_blocks[j];
                 if (b < lim) {
                     var max_p: f32 = 0.0;
-                    for (0..n_heads) |h| {
-                        const p = probs[h * shortlist_count + j];
-                        if (p > max_p) max_p = p;
+                    if (need_orig_sticky_dist) {
+                        max_p = sticky_max_p[j];
+                    } else {
+                        for (0..n_heads) |h| {
+                            const p = probs[h * shortlist_count + j];
+                            if (p > max_p) max_p = p;
+                        }
                     }
                     if (max_p > sticky[b]) sticky[b] = std.math.clamp(max_p, 0.0, 1.0);
                 }
@@ -909,12 +1029,17 @@ pub fn cpuSelectSubmodularTopKStickyXlayer(
                 }
             }
             for (0..shortlist_count) |j| {
+                if (cfg.sticky_resident_only and !valid_cand[j]) continue;
                 const b = shortlist_blocks[j];
                 if (b < lim) {
                     var max_p: f32 = 0.0;
-                    for (0..n_heads) |h| {
-                        const p = probs[h * shortlist_count + j];
-                        if (p > max_p) max_p = p;
+                    if (need_orig_sticky_dist) {
+                        max_p = sticky_max_p[j];
+                    } else {
+                        for (0..n_heads) |h| {
+                            const p = probs[h * shortlist_count + j];
+                            if (p > max_p) max_p = p;
+                        }
                     }
                     const cur = if (std.math.isFinite(xl[b]) and xl[b] > 0.0) std.math.clamp(xl[b], 0.0, 1.0) else 0.0;
                     const cl_p = std.math.clamp(max_p, 0.0, 1.0);
@@ -1081,9 +1206,13 @@ pub fn cpuRouteOptionG2BStickyXlayer(
     );
 
     const l_cap = cfg.effectiveShortlistCap(elig_blocks);
+    const sl_out_cap = if (cfg.shortlist_resident_backfill)
+        @min(elig_blocks, @min(l_cap * 2, MAX_STAGE1_SHORTLIST))
+    else
+        l_cap;
     var sl_blocks: [MAX_STAGE1_SHORTLIST]u32 = @splat(0);
     var sl_slots: [MAX_STAGE1_SHORTLIST]u32 = @splat(INVALID_CKV_SLOT);
-    const sl_cnt = try cpuStage1SelectShortlistStickyXlayer(
+    const sl_cnt = try cpuStage1SelectShortlistStickyXlayerOpts(
         allocator,
         s1_scores,
         block_to_ckv_slot,
@@ -1097,11 +1226,13 @@ pub fn cpuRouteOptionG2BStickyXlayer(
         n_heads,
         l_cap,
         cfg.pin_sink_blocks,
-        sl_blocks[0..l_cap],
-        sl_slots[0..l_cap],
+        cfg.shortlist_resident_backfill,
+        sl_out_cap,
+        sl_blocks[0..sl_out_cap],
+        sl_slots[0..sl_out_cap],
     );
 
-    const s2_scores = try allocator.alloc(f32, n_heads * l_cap);
+    const s2_scores = try allocator.alloc(f32, n_heads * sl_out_cap);
     defer allocator.free(s2_scores);
     @memset(s2_scores, -std.math.inf(f32));
     try cpuStage2ScoreShortlistCkvI8(
@@ -1112,7 +1243,7 @@ pub fn cpuRouteOptionG2BStickyXlayer(
         sl_blocks[0..sl_cnt],
         sl_slots[0..sl_cnt],
         sl_cnt,
-        l_cap,
+        sl_out_cap,
         elig_blocks,
         extrema.block_size,
         n_heads,
@@ -1128,7 +1259,7 @@ pub fn cpuRouteOptionG2BStickyXlayer(
         sl_blocks[0..sl_cnt],
         sl_slots[0..sl_cnt],
         sl_cnt,
-        l_cap,
+        sl_out_cap,
         elig_blocks,
         n_heads,
         head_weights_opt,

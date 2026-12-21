@@ -307,6 +307,10 @@ const CliOptions = struct {
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
     p6_prefill_route_q: u32 = 0,
+    native_hybrid_exact: bool = false,
+    p6_ablation: generation.session.P6AblationArm = .r00,
+    p6_sticky_resident_only: bool = false,
+    p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
     min_free_disk_gib: u64 = conversion.phase6_corpus.DEFAULT_MIN_FREE_DISK_GIB,
     keep_acq_cache: bool = false,
 };
@@ -978,10 +982,12 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase4_halo_blocks = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--p4-kv-cap-mib")) {
+        } else if (std.mem.eql(u8, arg, "--p4-kv-cap-mib") or std.mem.eql(u8, arg, "--p6-cap-mib")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase4_kv_cap_mib = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--native-hybrid-exact")) {
+            opts.native_hybrid_exact = true;
         } else if (std.mem.eql(u8, arg, "--p4-bg-top-m")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1333,6 +1339,16 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.p6_prefill_route_q = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--p6-ablation")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_ablation = generation.session.P6AblationArm.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--p6-sticky-resident-only")) {
+            opts.p6_sticky_resident_only = true;
+        } else if (std.mem.eql(u8, arg, "--p6-retention")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.p6_retention_policy = generation.session.P6RetentionPolicy.parse(args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--min-free-disk-gib")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -2210,6 +2226,10 @@ pub fn main(init: std.process.Init) !void {
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                     .p6_prefill_route_q = opts.p6_prefill_route_q,
+                    .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+                    .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+                    .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+                    .p6_retention_policy = opts.p6_retention_policy,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2286,6 +2306,10 @@ pub fn main(init: std.process.Init) !void {
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                     .p6_prefill_route_q = opts.p6_prefill_route_q,
+                    .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+                    .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+                    .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+                    .p6_retention_policy = opts.p6_retention_policy,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
                     .build_git_sha = if (opts.p5_build_git_sha.len > 0) opts.p5_build_git_sha else null,
@@ -2493,6 +2517,7 @@ pub fn main(init: std.process.Init) !void {
             .recall_kv_cache_cap_mib = opts.phase4_kv_cap_mib,
             .bg_adaptive_top_m = opts.phase4_bg_top_m,
             .native_kv_precision = if (opts.phase4_native_kv_i8) .i8 else .f32,
+            .native_hybrid_exact = opts.native_hybrid_exact,
             .native_prefill_chunk = opts.phase4_native_prefill_chunk,
             .needle_prompt_len = opts.phase3_prompt_len,
             .needle_trials = opts.phase3_needle_trials,
@@ -2535,6 +2560,10 @@ pub fn main(init: std.process.Init) !void {
             .p6_router_sticky_beta = opts.p6_router_sticky_beta,
             .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
             .p6_prefill_route_q = opts.p6_prefill_route_q,
+            .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+            .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+            .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+            .p6_retention_policy = opts.p6_retention_policy,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
             .profile_prefill = opts.p5_profile_prefill,
@@ -5410,6 +5439,10 @@ fn runPhase6G1OracleCli(
                     .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                     .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                     .p6_prefill_route_q = opts.p6_prefill_route_q,
+                    .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+                    .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+                    .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+                    .p6_retention_policy = opts.p6_retention_policy,
                     .capture_exact_kv = false,
                 },
                 win_slices,
@@ -5467,6 +5500,10 @@ fn runPhase6G1OracleCli(
                 .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                 .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                 .p6_prefill_route_q = opts.p6_prefill_route_q,
+                .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+                .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+                .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+                .p6_retention_policy = opts.p6_retention_policy,
                 .capture_exact_kv = need_exact_kv_cap,
             },
             win_slices,
@@ -6173,6 +6210,10 @@ fn runPhase6NeedlesCli(
                 .p6_router_sticky_beta = opts.p6_router_sticky_beta,
                 .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
                 .p6_prefill_route_q = opts.p6_prefill_route_q,
+                .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+                .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+                .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+                .p6_retention_policy = opts.p6_retention_policy,
                 .capture_exact_kv = !is_holdout and !(is_g2b or is_g2b_bexact or ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .f0),
             }).buildSessionConfig();
 
@@ -6519,6 +6560,10 @@ fn runPhase6CapabilityCli(
             .p6_router_sticky_beta = opts.p6_router_sticky_beta,
             .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
             .p6_prefill_route_q = opts.p6_prefill_route_q,
+            .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+            .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+            .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+            .p6_retention_policy = opts.p6_retention_policy,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .ignore_eos = true,
         });
@@ -6702,6 +6747,10 @@ fn runPhase6G4StreamProfileCli(
         .p6_router_sticky_beta = opts.p6_router_sticky_beta,
         .p6_router_xlayer_alpha = opts.p6_router_xlayer_alpha,
         .p6_prefill_route_q = opts.p6_prefill_route_q,
+        .p6_shortlist_resident_backfill = opts.p6_ablation.shortlistResidentBackfill(),
+        .p6_norm_resident_only = opts.p6_ablation.normResidentOnly(),
+        .p6_sticky_resident_only = opts.p6_sticky_resident_only,
+        .p6_retention_policy = opts.p6_retention_policy,
     };
 
     var sess = try metal.MetalSession.initWithInt8Kernels(allocator, &device, &kernels, &int8_kernels, &weights, sess_cfg);

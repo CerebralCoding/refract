@@ -3,6 +3,7 @@ const Io = std.Io;
 const photon = @import("../photon/mod.zig");
 const metal = @import("../metal/mod.zig");
 const generation = @import("../generation/mod.zig");
+const phase3_eval = @import("phase3_eval.zig");
 const phase6_stats = @import("phase6_stats.zig");
 
 const Device = metal.Device;
@@ -1084,6 +1085,10 @@ pub const G1CellConfig = struct {
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
     p6_prefill_route_q: u32 = 0,
+    p6_shortlist_resident_backfill: bool = false,
+    p6_norm_resident_only: bool = false,
+    p6_sticky_resident_only: bool = false,
+    p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
     /// For `FF`/`BF`, required historical block IDs `R_i`.
     required_blocks: []const u32 = &.{},
     /// For open-loop fixed-trace cells (`FI_*`, `BI_*`, `FC_open_loop`, `FBG_*`), per-step fixed trace.
@@ -1139,6 +1144,10 @@ pub const G1CellConfig = struct {
             .p6_router_sticky_beta = self.p6_router_sticky_beta,
             .p6_router_xlayer_alpha = self.p6_router_xlayer_alpha,
             .p6_prefill_route_q = self.p6_prefill_route_q,
+            .p6_shortlist_resident_backfill = self.p6_shortlist_resident_backfill,
+            .p6_norm_resident_only = self.p6_norm_resident_only,
+            .p6_sticky_resident_only = self.p6_sticky_resident_only,
+            .p6_retention_policy = self.p6_retention_policy,
             .capture_exact_kv_diagnostic = self.capture_exact_kv,
             .phase5_oracle_mode = .none,
             .phase6_oracle_intervention = .none,
@@ -1149,6 +1158,7 @@ pub const G1CellConfig = struct {
             .dd => {
                 cfg.phase5_oracle_mode = .dd;
                 cfg.phase5_prefill_mode = .legacy_swa;
+                cfg.sparse_router_mode = .recent_eligible;
                 cfg.p5_router_mode = .legacy;
                 cfg.recall_repr_mode = .dense_exact_kv_oracle;
                 cfg.one_softmax_bg_mode = .none;
@@ -1198,10 +1208,17 @@ pub const G1CellConfig = struct {
                 cfg.phase6_oracle_intervention = .required_block_replace;
                 cfg.oracle_required_blocks = self.required_blocks;
                 cfg.oracle_strict_required_eligibility = true;
-                cfg.recall_repr_mode = .exact_kv_oracle;
+                if (cfg.sparse_router_mode == .p6_g2b_ckv_i8) {
+                    cfg.recall_repr_mode = .compressed_kv_int8;
+                    cfg.recall_kv_cache_cap_mib = 8192;
+                    cfg.compressed_kv_miss_policy = .demote_to_bg_summary;
+                } else {
+                    cfg.recall_repr_mode = .exact_kv_oracle;
+                }
             },
             .f0 => {
                 cfg.sparse_recall_top_k_override = 0;
+                cfg.sparse_router_mode = .recent_eligible;
                 cfg.p5_router_mode = .legacy;
                 cfg.recall_repr_mode = .exact_kv_oracle;
             },
@@ -1369,6 +1386,7 @@ pub const G1CellEvalResult = struct {
     total_p6_delivered_exact_blocks: u64 = 0,
     total_p6_delivered_bg_nodes: u64 = 0,
     total_p6_bg_overflow_drops: u64 = 0,
+    memory_watermarks: phase3_eval.PhaseMemoryWatermarks = .{},
     elapsed_ms: f64,
 
     pub fn deinit(self: *G1CellEvalResult) void {
@@ -1498,6 +1516,15 @@ fn evalG1CellOnWindowsInternal(
     }
 
     const t_all = nowNs();
+    var mem_rec = try metal.MemoryTelemetryRecorder.init(
+        allocator,
+        device,
+        metal.memory_telemetry.DEFAULT_POLL_CADENCE_MS,
+    );
+    defer mem_rec.deinit();
+    try mem_rec.recordPhotonPhase(.post_load, 0, weights, null, &.{}, &.{});
+    mem_rec.markRuntimeScopeStart();
+
     var build_cfg = cell_cfg;
     var first_trace_slices: ?[]const []const u32 = null;
     defer if (first_trace_slices) |s| allocator.free(s);
@@ -1510,12 +1537,14 @@ fn evalG1CellOnWindowsInternal(
     }
     const sess_cfg = try build_cfg.buildSessionConfig();
     var sess = try MetalSession.initWithInt8Kernels(allocator, device, kernels, int8_kernels, weights, sess_cfg);
-    defer sess.deinit();
+    var sess_deinited = false;
+    defer if (!sess_deinited) sess.deinit();
+    try mem_rec.recordPhotonPhase(.session_init, 0, weights, &sess, &.{}, &.{});
 
     if (out_layer_traces != null) {
         try sess.setLayerTraceRecording(true);
     }
-    defer if (out_layer_traces != null) {
+    defer if (!sess_deinited and out_layer_traces != null) {
         sess.setLayerTraceRecording(false) catch {};
     };
 
@@ -1595,10 +1624,13 @@ fn evalG1CellOnWindowsInternal(
         sess.gpu_stats.reset();
         const gs_before = sess.gpu_stats;
 
+        mem_rec.setWindowIndex(@intCast(wi));
         const t_pref = nowNs();
         try sess.prefill(toks[0..prompt_len]);
+        try mem_rec.recordPhotonPhase(.post_prefill_pre_release, 0, weights, &sess, &.{}, &.{});
         if (cell_cfg.release_lower_encoders_after_prefill) {
             _ = sess.releaseLowerEncoders();
+            try mem_rec.recordPhotonPhase(.post_lower_encoder_release, 0, weights, &sess, &.{}, &.{});
         }
         const prefill_ms = elapsedMs(t_pref);
 
@@ -1623,6 +1655,9 @@ fn evalG1CellOnWindowsInternal(
 
             if (step + 1 < decode_steps) {
                 _ = try sess.stepForcedToken(target);
+            }
+            if ((step % 16 == 0) or (step + 1 == decode_steps)) {
+                try mem_rec.recordPhase(.decode_sample, @intCast(step), null);
             }
         }
         const decode_ms = elapsedMs(t_dec);
@@ -1704,6 +1739,16 @@ fn evalG1CellOnWindowsInternal(
         tot_p6_bg_ovf += gs.p6_bg_overflow_drops;
     }
 
+    try mem_rec.recordPhotonPhase(.post_drain, 0, weights, &sess, &.{}, &.{});
+    if (out_layer_traces != null) {
+        sess.setLayerTraceRecording(false) catch {};
+    }
+    sess.deinit();
+    sess_deinited = true;
+    try mem_rec.recordPhotonPhase(.post_deinit, 0, weights, null, &.{}, &.{});
+    const mem_summary = try mem_rec.finishAndSummarize();
+    const mem_wm = phase3_eval.PhaseMemoryWatermarks.fromRecorder(&mem_rec, &mem_summary);
+
     const pooled_nll = total_nll_sum / @as(f64, @floatFromInt(total_targets));
     return .{
         .allocator = allocator,
@@ -1726,6 +1771,7 @@ fn evalG1CellOnWindowsInternal(
         .total_p6_delivered_exact_blocks = tot_p6_deliv_ex,
         .total_p6_delivered_bg_nodes = tot_p6_deliv_bg,
         .total_p6_bg_overflow_drops = tot_p6_bg_ovf,
+        .memory_watermarks = mem_wm,
         .elapsed_ms = elapsedMs(t_all),
     };
 }
@@ -1914,9 +1960,10 @@ pub fn formatG1CellLedgerJson(
     for (res.windows, 0..) |w, wi| {
         try out.print(allocator, "{s}{d:.6}", .{ if (wi > 0) "," else "", w.mean_nll });
     }
+    const wm = res.memory_watermarks;
     try out.print(
         allocator,
-        "],\"cache_hits\":{d},\"cache_misses\":{d},\"cache_demotions\":{d},\"p6_eligible_blocks_sum\":{d},\"p6_shortlist_total\":{d},\"p6_shortlist_resident\":{d},\"p6_selected_total\":{d},\"p6_selected_resident\":{d},\"p6_selected_evicted\":{d},\"p6_delivered_exact_blocks\":{d},\"p6_delivered_bg_nodes\":{d},\"p6_bg_overflow_drops\":{d},\"has_step_analysis\":{},\"prefix_mass\":{d:.6},\"local_mass\":{d:.6},\"gap_mass\":{d:.6},\"perlayer_mass_at_k_cond\":{d:.6},\"shared_mass_at_k_cond\":{d:.6},\"realized_mass_cond\":{d:.6},\"recall_mass_ratio\":{d:.6},\"output_rel_l2_err\":{d:.6},\"has_diagnostic_or_oracle\":{},\"phase5_oracle_mode\":\"{s}\",\"phase6_oracle_intervention\":\"{s}\",\"elapsed_ms\":{d:.3}}}",
+        "],\"cache_hits\":{d},\"cache_misses\":{d},\"cache_demotions\":{d},\"p6_eligible_blocks_sum\":{d},\"p6_shortlist_total\":{d},\"p6_shortlist_resident\":{d},\"p6_selected_total\":{d},\"p6_selected_resident\":{d},\"p6_selected_evicted\":{d},\"p6_delivered_exact_blocks\":{d},\"p6_delivered_bg_nodes\":{d},\"p6_bg_overflow_drops\":{d},\"m_init_bytes\":{d},\"m_prefill_bytes\":{d},\"m_post_release_bytes\":{d},\"m_decode_bytes\":{d},\"m_peak_bytes\":{d},\"m_final_bytes\":{d},\"peak_bound_kind\":\"{s}\"",
         .{
             res.total_cache_hits,
             res.total_cache_misses,
@@ -1930,6 +1977,19 @@ pub fn formatG1CellLedgerJson(
             res.total_p6_delivered_exact_blocks,
             res.total_p6_delivered_bg_nodes,
             res.total_p6_bg_overflow_drops,
+            wm.m_init_bytes,
+            wm.m_prefill_bytes,
+            wm.m_post_release_bytes,
+            wm.m_decode_bytes,
+            wm.m_peak_bytes,
+            wm.m_final_bytes,
+            wm.peak_bound_kind.name(),
+        },
+    );
+    try out.print(
+        allocator,
+        ",\"has_step_analysis\":{},\"prefix_mass\":{d:.6},\"local_mass\":{d:.6},\"gap_mass\":{d:.6},\"perlayer_mass_at_k_cond\":{d:.6},\"shared_mass_at_k_cond\":{d:.6},\"realized_mass_cond\":{d:.6},\"recall_mass_ratio\":{d:.6},\"output_rel_l2_err\":{d:.6},\"has_diagnostic_or_oracle\":{},\"phase5_oracle_mode\":\"{s}\",\"phase6_oracle_intervention\":\"{s}\",\"wall_ms\":{d:.3},\"elapsed_ms\":{d:.3}}}",
+        .{
             an_cnt > 0,
             sum_pref * inv_an,
             sum_local * inv_an,
@@ -1942,6 +2002,7 @@ pub fn formatG1CellLedgerJson(
             audit_state.hasAnyDiagnosticOrOracle(),
             @tagName(audit_state.phase5_oracle_mode),
             @tagName(audit_state.phase6_oracle_intervention),
+            res.elapsed_ms,
             res.elapsed_ms,
         },
     );

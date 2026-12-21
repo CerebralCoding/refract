@@ -318,6 +318,73 @@ pub const Phase5CachePolicy = enum(u8) {
     }
 };
 
+/// Opt-in Phase VII (G3 §5.1) 2x2 eviction-routing ablation arm.
+pub const P6AblationArm = enum(u8) {
+    r00 = 0,
+    r01 = 1,
+    r10 = 2,
+    r11 = 3,
+
+    pub fn parse(s: []const u8) ?P6AblationArm {
+        if (std.mem.eql(u8, s, "r00") or std.mem.eql(u8, s, "R00")) return .r00;
+        if (std.mem.eql(u8, s, "r01") or std.mem.eql(u8, s, "R01")) return .r01;
+        if (std.mem.eql(u8, s, "r10") or std.mem.eql(u8, s, "R10")) return .r10;
+        if (std.mem.eql(u8, s, "r11") or std.mem.eql(u8, s, "R11")) return .r11;
+        return null;
+    }
+
+    pub fn name(self: P6AblationArm) []const u8 {
+        return switch (self) {
+            .r00 => "R00",
+            .r01 => "R01",
+            .r10 => "R10",
+            .r11 => "R11",
+        };
+    }
+
+    pub fn shortlistResidentBackfill(self: P6AblationArm) bool {
+        return self == .r10 or self == .r11;
+    }
+
+    pub fn normResidentOnly(self: P6AblationArm) bool {
+        return self == .r01 or self == .r11;
+    }
+
+    pub fn applyTo(self: P6AblationArm, cfg: *SessionConfig) void {
+        cfg.p6_shortlist_resident_backfill = self.shortlistResidentBackfill();
+        cfg.p6_norm_resident_only = self.normResidentOnly();
+    }
+};
+
+/// Opt-in Phase VII (G3 §5.2) matched-byte bounded historical KV retention policy.
+pub const P6RetentionPolicy = enum(u8) {
+    /// Existing Phase VI OP-P6-Bal policy (default when null on OP-P6-Bal).
+    causal_salience_hybrid = 0,
+    /// Pinned sink + modulo recency ring under identical matched slot/byte cap.
+    recency_only = 1,
+    /// Pinned sink + protected recent window + logarithmic-age stratified coverage backbone.
+    age_stratified = 2,
+    /// Per-layer normalized salience across ALL full-attention layers + peak importance + age diversity.
+    normalized_all_layer_salience = 3,
+
+    pub fn parse(s: []const u8) ?P6RetentionPolicy {
+        if (std.mem.eql(u8, s, "hybrid") or std.mem.eql(u8, s, "causal_salience_hybrid")) return .causal_salience_hybrid;
+        if (std.mem.eql(u8, s, "recency") or std.mem.eql(u8, s, "recency_only") or std.mem.eql(u8, s, "recency_ring")) return .recency_only;
+        if (std.mem.eql(u8, s, "age_stratified") or std.mem.eql(u8, s, "stratified_coverage")) return .age_stratified;
+        if (std.mem.eql(u8, s, "normalized_all_layer") or std.mem.eql(u8, s, "normalized_all_layer_salience")) return .normalized_all_layer_salience;
+        return null;
+    }
+
+    pub fn name(self: P6RetentionPolicy) []const u8 {
+        return switch (self) {
+            .causal_salience_hybrid => "causal_salience_hybrid",
+            .recency_only => "recency_only",
+            .age_stratified => "age_stratified",
+            .normalized_all_layer_salience => "normalized_all_layer_salience",
+        };
+    }
+};
+
 /// Policy when a routed exact-recall block is evicted/missing from the bounded `compressed_kv_int8` store.
 /// Directive §5.2: never misrepresent approximate stateless K/V as captured exact KV; retain background
 /// summary coverage on miss when background summaries are enabled.
@@ -582,6 +649,20 @@ pub const SessionConfig = struct {
     /// runs 64-layer linear projections ONCE at `M_tile=64` while sub-routing attention every `Q_route` tokens
     /// with zero host syncs; requires `prefill_group_q % p6_prefill_route_q == 0`).
     p6_prefill_route_q: u32 = 0,
+    /// Phase VII (G3 §5.1, Axis A — R10/R11): retain original evicted shortlist entries in a separate
+    /// denominator/diagnostic list and backfill exact resident candidates up to L from next highest-scoring
+    /// eligible residents (deduplicated). Default `false` preserves exact OP-P6-Bal (`R00`).
+    p6_shortlist_resident_backfill: bool = false,
+    /// Phase VII (G3 §5.1, Axis B — R01/R11): exclude invalid/evicted shortlist entries before Stage-2
+    /// softmax max & sum (emitting empty exact set + complete background cover if zero valid residents exist).
+    /// Default `false` preserves exact OP-P6-Bal (`R00`).
+    p6_norm_resident_only: bool = false,
+    /// Phase VII (G3 §5.1): separate opt-in to restrict post-selection per-layer & xlayer sticky updates
+    /// strictly to resident entries (primary 2x2 keeps original-distribution sticky updates).
+    p6_sticky_resident_only: bool = false,
+    /// Phase VII (G3 §5.2): opt-in matched-byte bounded retention policy override (`null` preserves
+    /// existing `p5_cache_policy` behavior bit-for-bit).
+    p6_retention_policy: ?P6RetentionPolicy = null,
 
     pub fn oracleAuditState(
         self: SessionConfig,
@@ -609,6 +690,7 @@ pub const SessionConfig = struct {
             self.phase5_oracle_mode.usesCausalHierPrefill() or
             self.p5_router_mode != .legacy or
             self.p5_cache_policy != .recency_ring or
+            self.p6_retention_policy != null or
             self.sparse_router_mode == .p6_g2b_ckv_i8)
         {
             return .demote_to_bg_summary;

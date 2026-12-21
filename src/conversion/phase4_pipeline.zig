@@ -101,6 +101,7 @@ pub const Phase4Config = struct {
     bg_adaptive_top_m: u32 = 32,
     native_kv_precision: metal.KvPrecision = .f32,
     native_prefill_chunk: usize = 0,
+    native_hybrid_exact: bool = false,
     needle_prompt_len: usize = 1024,
     needle_trials: usize = 20,
     needle_skip_dense_e: bool = false,
@@ -146,6 +147,10 @@ pub const Phase4Config = struct {
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
     p6_prefill_route_q: u32 = 0,
+    p6_shortlist_resident_backfill: bool = false,
+    p6_norm_resident_only: bool = false,
+    p6_sticky_resident_only: bool = false,
+    p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
     release_lower_enc_weights: bool = false,
     include_assistant_eos: bool = false,
     profile_prefill: bool = false,
@@ -1232,6 +1237,10 @@ pub fn buildG2EvalPhotonConfig(
         .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
         .p6_router_xlayer_alpha = cfg.p6_router_xlayer_alpha,
         .p6_prefill_route_q = cfg.p6_prefill_route_q,
+        .p6_shortlist_resident_backfill = cfg.p6_shortlist_resident_backfill,
+        .p6_norm_resident_only = cfg.p6_norm_resident_only,
+        .p6_sticky_resident_only = cfg.p6_sticky_resident_only,
+        .p6_retention_policy = cfg.p6_retention_policy,
         .release_lower_enc_weights = cfg.release_lower_enc_weights,
         .weights_mut = if (cfg.release_lower_enc_weights) weights_mut else null,
         .include_assistant_eos = cfg.include_assistant_eos,
@@ -1272,16 +1281,30 @@ fn appendG2Phase5LedgerExtras(
             },
         );
     }
+    const wm = res.memory_watermarks;
+    const ret_name: []const u8 = if (cfg.p6_retention_policy) |rp| rp.name() else @tagName(cfg.p5_cache_policy);
     try buf.print(
         allocator,
-        ",\"scored_len\":{d},\"last_pos_consumed\":{d},\"session_capacity\":{d},\"rfrt_limit\":{d},\"alloc_padding\":{d},\"auto_padded\":{},\"p6_eligible_blocks_sum\":{d},\"p6_shortlist_total\":{d},\"p6_shortlist_resident\":{d},\"p6_selected_total\":{d},\"p6_selected_resident\":{d},\"p6_selected_evicted\":{d},\"p6_delivered_exact_blocks\":{d},\"p6_delivered_bg_nodes\":{d},\"p6_bg_overflow_drops\":{d}",
+        ",\"wall_ms\":{d:.3},\"m_init_bytes\":{d},\"m_prefill_bytes\":{d},\"m_post_release_bytes\":{d},\"m_decode_bytes\":{d},\"m_peak_bytes\":{d},\"m_final_bytes\":{d},\"peak_bound_kind\":\"{s}\",\"scored_len\":{d},\"last_pos_consumed\":{d},\"session_capacity\":{d},\"rfrt_limit\":{d},\"alloc_padding\":{d},\"auto_padded\":{},\"p6_shortlist_resident_backfill\":{},\"p6_norm_resident_only\":{},\"p6_sticky_resident_only\":{},\"p6_retention_policy\":\"{s}\",\"p6_eligible_blocks_sum\":{d},\"p6_shortlist_total\":{d},\"p6_shortlist_resident\":{d},\"p6_selected_total\":{d},\"p6_selected_resident\":{d},\"p6_selected_evicted\":{d},\"p6_delivered_exact_blocks\":{d},\"p6_delivered_bg_nodes\":{d},\"p6_bg_overflow_drops\":{d}",
         .{
+            res.wall_ms,
+            wm.m_init_bytes,
+            wm.m_prefill_bytes,
+            wm.m_post_release_bytes,
+            wm.m_decode_bytes,
+            wm.m_peak_bytes,
+            wm.m_final_bytes,
+            wm.peak_bound_kind.name(),
             res.allocation_scope.scored_len,
             res.allocation_scope.last_pos_consumed,
             res.allocation_scope.session_capacity,
             res.allocation_scope.rfrt_limit,
             res.allocation_scope.alloc_padding,
             res.allocation_scope.auto_padded,
+            cfg.p6_shortlist_resident_backfill,
+            cfg.p6_norm_resident_only,
+            cfg.p6_sticky_resident_only,
+            ret_name,
             res.p6_eligible_blocks_sum,
             res.p6_shortlist_total,
             res.p6_shortlist_resident,
@@ -1435,28 +1458,47 @@ fn runG2Eval(
     defer if (native_res) |*nr| nr.deinit();
 
     if (cfg.native_hint8_rfrt_path) |npath| {
-        native_res = try phase3_eval.evalMultiWindowNativeWithRoleMasks(
-            allocator,
-            io,
-            &device,
-            &photon_kernels,
-            npath,
-            &sub_ws,
-            prompt_len,
-            cont_len,
-            cfg.native_kv_precision,
-            cfg.native_prefill_chunk,
-            sel_role_masks,
-            cfg.include_assistant_eos,
-        );
+        native_res = if (cfg.native_hybrid_exact)
+            try phase3_eval.evalMultiWindowNativeHybridExactWithRoleMasks(
+                allocator,
+                io,
+                &device,
+                &photon_kernels,
+                npath,
+                &sub_ws,
+                prompt_len,
+                cont_len,
+                cfg.native_kv_precision,
+                cfg.native_prefill_chunk,
+                sel_role_masks,
+                cfg.include_assistant_eos,
+            )
+        else
+            try phase3_eval.evalMultiWindowNativeWithRoleMasks(
+                allocator,
+                io,
+                &device,
+                &photon_kernels,
+                npath,
+                &sub_ws,
+                prompt_len,
+                cont_len,
+                cfg.native_kv_precision,
+                cfg.native_prefill_chunk,
+                sel_role_masks,
+                cfg.include_assistant_eos,
+            );
         const nr = &native_res.?;
-        std.debug.print("  [Native HINT8 kv={s} chunk={d}] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s | phys={d:.2} GiB drv={d:.2} GiB\n", .{
-            cfg.native_kv_precision.name(), cfg.native_prefill_chunk, nr.ppl, nr.worst_window_ppl, nr.prefill_ms_median, nr.decode_tok_s,
+        const nat_model_tag: []const u8 = if (cfg.native_hybrid_exact) "native_hybrid_exact" else "native_hint8";
+        std.debug.print("  [Native {s} kv={s} chunk={d}] PPL={d:.4} (worst={d:.4}) | prefill={d:.1}ms | dec={d:.2} tok/s | wall={d:.1}ms | peak={d:.2} GiB ({s}) phys={d:.2} GiB drv={d:.2} GiB\n", .{
+            nat_model_tag, cfg.native_kv_precision.name(), cfg.native_prefill_chunk, nr.ppl, nr.worst_window_ppl, nr.prefill_ms_median, nr.decode_tok_s, nr.wall_ms,
+            @as(f64, @floatFromInt(nr.memory_watermarks.m_peak_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            nr.memory_watermarks.peak_bound_kind.name(),
             @as(f64, @floatFromInt(nr.host_phys_footprint_bytes)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(nr.metal_driver_bytes)) / (1024.0 * 1024.0 * 1024.0),
         });
-        printPerDomain(sel_eval_wins, nr.per_window_nll, "Native");
-        printMaskedChat(nr, "Native");
+        printPerDomain(sel_eval_wins, nr.per_window_nll, nat_model_tag);
+        printMaskedChat(nr, nat_model_tag);
 
         var per_w_json: std.ArrayList(u8) = .empty;
         defer per_w_json.deinit(allocator);
@@ -1477,8 +1519,8 @@ fn runG2Eval(
         defer rec_buf.deinit(allocator);
         try rec_buf.print(
             allocator,
-            "{{\"run_id\":\"{s}\",\"gate\":\"{s}\",\"utc\":\"{s}\",\"model\":\"native_hint8\",\"kv_prec\":\"{s}\",\"pref_chunk\":{d},\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}",
-            .{ nat_run_id, gate_tag, ts_str, cfg.native_kv_precision.name(), cfg.native_prefill_chunk, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, n_eval, prompt_len, cont_len, nr.total_targets, nr.target_hash, nr.ppl, nr.worst_window_ppl, per_w_json.items, nr.prefill_ms_median, nr.decode_tok_s, nr.ordinary_p50_ms, nr.ordinary_p95_ms, nr.host_phys_footprint_bytes, nr.metal_tracked_bytes, nr.metal_driver_bytes },
+            "{{\"run_id\":\"{s}\",\"gate\":\"{s}\",\"utc\":\"{s}\",\"model\":\"{s}\",\"kv_prec\":\"{s}\",\"pref_chunk\":{d},\"partition\":\"{s}\",\"suite\":\"{s}\",\"manifest_sha\":\"{s}\",\"n_windows\":{d},\"prompt_len\":{d},\"cont_len\":{d},\"total_targets\":{d},\"target_hash\":\"{s}\",\"ppl\":{d:.6},\"worst_ppl\":{d:.6},\"per_win_nll\":{s},\"prefill_ms\":{d:.2},\"decode_tok_s\":{d:.3},\"ord_p50_ms\":{d:.3},\"ord_p95_ms\":{d:.3},\"phys_bytes\":{d},\"tracked_bytes\":{d},\"driver_bytes\":{d}",
+            .{ nat_run_id, gate_tag, ts_str, nat_model_tag, cfg.native_kv_precision.name(), cfg.native_prefill_chunk, @tagName(suite.partition), suite.suite_name, suite.manifest_sha256, n_eval, prompt_len, cont_len, nr.total_targets, nr.target_hash, nr.ppl, nr.worst_window_ppl, per_w_json.items, nr.prefill_ms_median, nr.decode_tok_s, nr.ordinary_p50_ms, nr.ordinary_p95_ms, nr.host_phys_footprint_bytes, nr.metal_tracked_bytes, nr.metal_driver_bytes },
         );
         try appendG2Phase5LedgerExtras(&rec_buf, allocator, cfg, &verified, nr);
         try rec_buf.append(allocator, '}');

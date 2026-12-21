@@ -380,8 +380,8 @@ struct P6Stage1ShortlistParams {
     uint use_xlayer;         // 1 => also boost with xlayer_sticky_scores
     uint xlayer_pre_decayed; // 0 => layer 0 (scale by sticky_gamma * xlayer_alpha), 1 => layer > 0 (scale by xlayer_alpha)
     float xlayer_alpha;      // in [0, 1]
-    uint _pad2;
-    uint _pad3;
+    uint shortlist_resident_backfill; // 1 => retain original evicted entries + backfill up to eff_cap residents
+    uint max_out_cap;                 // max entries written into out_shortlist_* (0 => eff_cap; <= 256)
 };
 
 struct P6Stage2ScoreCkvI8Params {
@@ -422,8 +422,8 @@ struct P6SubmodularTopKParams {
     float xlayer_alpha;    // in [0, 1]
     uint router_meta_words; // length of out_router_meta in u32 words (>= 16 enables P7 telemetry; >= 32 enables per-layer ck)
     uint record_layer_ord;  // < 16 => write ck into out_router_meta[16 + record_layer_ord]; 0xFFFFFFFFu => disabled
-    uint _pad_p7_0;
-    uint _pad_p7_1;
+    uint norm_resident_only;   // 1 => mask invalid/evicted slots before Stage-2 softmax max & sum
+    uint sticky_resident_only; // 1 => restrict post-selection sticky/xlayer boost to valid/resident entries
 };
 
 struct CausalSdpaSwaCkvI8BgIndirectParams {
@@ -6376,138 +6376,307 @@ kernel void p6_stage1_select_shortlist_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint need = tg_rem;
-    if (need == 0u || pin_lim >= params.elig_blocks) {
+    if (pin_lim >= params.elig_blocks || (need == 0u && params.shortlist_resident_backfill == 0u)) {
         if (tid == 0u) {
             out_shortlist_count[0] = tg_count;
         }
         return;
     }
 
-    // 4. Exact 4-pass 8-bit IEEE-754 order-preserving uint radix threshold finder on [pin_lim..elig_blocks).
-    for (uint pass = 0u; pass < 4u; ++pass) {
-        const uint shift = 24u - pass * 8u;
-        const uint mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (32u - pass * 8u));
-        const uint cur_prefix = tg_prefix;
+    if (need > 0u) {
+        // 4. Exact 4-pass 8-bit IEEE-754 order-preserving uint radix threshold finder on [pin_lim..elig_blocks).
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            const uint shift = 24u - pass * 8u;
+            const uint mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (32u - pass * 8u));
+            const uint cur_prefix = tg_prefix;
 
-        atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            for (uint m = pin_lim + tid; m < params.elig_blocks; m += 256u) {
+                const float v = scratch_prio[m];
+                if (!isfinite(v) || v < 0.0f) {
+                    continue;
+                }
+                const uint u = as_type<uint>((v == 0.0f) ? 0.0f : v);
+                if ((u & mask) == cur_prefix) {
+                    atomic_fetch_add_explicit(&tg_hist[(u >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                if (pass == 0u) {
+                    uint vtot = 0u;
+                    for (uint b = 0u; b < 256u; ++b) {
+                        vtot += atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+                    }
+                    tg_valid_total = vtot;
+                }
+                if (tg_valid_total > need) {
+                    const uint rem = tg_rem;
+                    uint acc = 0u;
+                    for (int b = 255; b >= 0; --b) {
+                        const uint c = atomic_load_explicit(&tg_hist[(uint)b], memory_order_relaxed);
+                        if (acc + c >= rem) {
+                            tg_rem = rem - acc;
+                            tg_prefix = cur_prefix | ((uint)b << shift);
+                            break;
+                        }
+                        acc += c;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tg_valid_total <= need) {
+                break;
+            }
+        }
+
+        // 5. Collect exact shortlisted blocks (all valid if valid_total <= need; else all u > threshold +
+        //    smallest tg_rem block IDs with u == threshold for exact deterministic tie-break).
+        if (tg_valid_total <= need) {
+            for (uint m = pin_lim + tid; m < params.elig_blocks; m += 256u) {
+                const float v = scratch_prio[m];
+                if (!isfinite(v) || v < 0.0f) {
+                    continue;
+                }
+                const uint dst = atomic_fetch_add_explicit(&tg_out_cnt, 1u, memory_order_relaxed);
+                out_shortlist_blocks[dst] = m;
+                out_shortlist_slots[dst] = block_to_ckv_slot[m];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                out_shortlist_count[0] = atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
+            }
+            return;
+        }
+
+        const uint thresh_u = tg_prefix;
         for (uint m = pin_lim + tid; m < params.elig_blocks; m += 256u) {
             const float v = scratch_prio[m];
             if (!isfinite(v) || v < 0.0f) {
                 continue;
             }
             const uint u = as_type<uint>((v == 0.0f) ? 0.0f : v);
-            if ((u & mask) == cur_prefix) {
-                atomic_fetch_add_explicit(&tg_hist[(u >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            if (u > thresh_u) {
+                const uint dst = atomic_fetch_add_explicit(&tg_out_cnt, 1u, memory_order_relaxed);
+                out_shortlist_blocks[dst] = m;
+                out_shortlist_slots[dst] = block_to_ckv_slot[m];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         if (tid == 0u) {
-            if (pass == 0u) {
-                uint vtot = 0u;
-                for (uint b = 0u; b < 256u; ++b) {
-                    vtot += atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+            tg_count = atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint base = pin_lim; base < params.elig_blocks && tg_rem > 0u; base += 256u) {
+            const uint m = base + tid;
+            uint match = 0u;
+            if (m < params.elig_blocks) {
+                const float v = scratch_prio[m];
+                if (isfinite(v) && v >= 0.0f && as_type<uint>((v == 0.0f) ? 0.0f : v) == thresh_u) {
+                    match = 1u;
                 }
-                tg_valid_total = vtot;
             }
-            if (tg_valid_total > need) {
-                const uint rem = tg_rem;
-                uint acc = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    const uint c = atomic_load_explicit(&tg_hist[(uint)b], memory_order_relaxed);
-                    if (acc + c >= rem) {
-                        tg_rem = rem - acc;
-                        tg_prefix = cur_prefix | ((uint)b << shift);
-                        break;
+            const uint lane_off = simd_prefix_exclusive_sum(match);
+            const uint sg_tot = simd_sum(match);
+            if (simd_lane == 0u) {
+                tg_sg_cnt[simd_id] = sg_tot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint sg_base = 0u;
+            for (uint s = 0u; s < simd_id; ++s) {
+                sg_base += tg_sg_cnt[s];
+            }
+            const uint my_rank = sg_base + lane_off;
+            const uint cur_rem = tg_rem;
+            const uint cur_out = tg_count;
+            if (match != 0u && my_rank < cur_rem) {
+                out_shortlist_blocks[cur_out + my_rank] = m;
+                out_shortlist_slots[cur_out + my_rank] = block_to_ckv_slot[m];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint strip_tot = 0u;
+                for (uint s = 0u; s < 8u; ++s) {
+                    strip_tot += tg_sg_cnt[s];
+                }
+                const uint took = min(strip_tot, tg_rem);
+                tg_count += took;
+                tg_rem -= took;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // 6. Phase VII (G3 §5.1 Axis A): optional resident backfill. Retain original evicted entries
+    //    in out_shortlist[0..orig_cnt) and append up to (eff_cap - orig_res) next highest-scoring
+    //    eligible residents (deduplicated via scratch_prio[b] = -INFINITY), bounded by out_cap <= 256.
+    if (params.shortlist_resident_backfill != 0u) {
+        const uint out_cap = (params.max_out_cap > 0u)
+            ? min(params.elig_blocks, min(params.max_out_cap, 256u))
+            : eff_cap;
+        const uint orig_cnt = tg_count;
+        for (uint j = tid; j < orig_cnt; j += 256u) {
+            const uint b = out_shortlist_blocks[j];
+            if (b < params.elig_blocks) {
+                scratch_prio[b] = -INFINITY;
+            }
+        }
+        if (tid == 0u) {
+            uint orig_res = 0u;
+            for (uint j = 0u; j < orig_cnt; ++j) {
+                if (out_shortlist_slots[j] != 0xFFFFFFFFu) {
+                    orig_res += 1u;
+                }
+            }
+            const uint res_shortfall = (eff_cap > orig_res) ? (eff_cap - orig_res) : 0u;
+            const uint room = (out_cap > orig_cnt) ? (out_cap - orig_cnt) : 0u;
+            tg_rem = min(res_shortfall, room);
+            tg_prefix = 0u;
+            tg_valid_total = 0u;
+            atomic_store_explicit(&tg_out_cnt, orig_cnt, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        const uint bf_need = tg_rem;
+        if (bf_need > 0u) {
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                const uint shift = 24u - pass * 8u;
+                const uint mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (32u - pass * 8u));
+                const uint cur_prefix = tg_prefix;
+
+                atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint m = tid; m < params.elig_blocks; m += 256u) {
+                    if (block_to_ckv_slot[m] == 0xFFFFFFFFu) {
+                        continue;
                     }
-                    acc += c;
+                    const float v = scratch_prio[m];
+                    if (!isfinite(v) || v < 0.0f) {
+                        continue;
+                    }
+                    const uint u = as_type<uint>((v == 0.0f) ? 0.0f : v);
+                    if ((u & mask) == cur_prefix) {
+                        atomic_fetch_add_explicit(&tg_hist[(u >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tid == 0u) {
+                    if (pass == 0u) {
+                        uint vtot = 0u;
+                        for (uint b = 0u; b < 256u; ++b) {
+                            vtot += atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+                        }
+                        tg_valid_total = vtot;
+                    }
+                    if (tg_valid_total > bf_need) {
+                        const uint rem = tg_rem;
+                        uint acc = 0u;
+                        for (int b = 255; b >= 0; --b) {
+                            const uint c = atomic_load_explicit(&tg_hist[(uint)b], memory_order_relaxed);
+                            if (acc + c >= rem) {
+                                tg_rem = rem - acc;
+                                tg_prefix = cur_prefix | ((uint)b << shift);
+                                break;
+                            }
+                            acc += c;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tg_valid_total <= bf_need) {
+                    break;
+                }
+            }
+
+            if (tg_valid_total <= bf_need) {
+                for (uint m = tid; m < params.elig_blocks; m += 256u) {
+                    if (block_to_ckv_slot[m] == 0xFFFFFFFFu) {
+                        continue;
+                    }
+                    const float v = scratch_prio[m];
+                    if (!isfinite(v) || v < 0.0f) {
+                        continue;
+                    }
+                    const uint dst = atomic_fetch_add_explicit(&tg_out_cnt, 1u, memory_order_relaxed);
+                    out_shortlist_blocks[dst] = m;
+                    out_shortlist_slots[dst] = block_to_ckv_slot[m];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    tg_count = atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                const uint thresh_u2 = tg_prefix;
+                for (uint m = tid; m < params.elig_blocks; m += 256u) {
+                    if (block_to_ckv_slot[m] == 0xFFFFFFFFu) {
+                        continue;
+                    }
+                    const float v = scratch_prio[m];
+                    if (!isfinite(v) || v < 0.0f) {
+                        continue;
+                    }
+                    const uint u = as_type<uint>((v == 0.0f) ? 0.0f : v);
+                    if (u > thresh_u2) {
+                        const uint dst = atomic_fetch_add_explicit(&tg_out_cnt, 1u, memory_order_relaxed);
+                        out_shortlist_blocks[dst] = m;
+                        out_shortlist_slots[dst] = block_to_ckv_slot[m];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    tg_count = atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint base = 0u; base < params.elig_blocks && tg_rem > 0u; base += 256u) {
+                    const uint m = base + tid;
+                    uint match = 0u;
+                    if (m < params.elig_blocks && block_to_ckv_slot[m] != 0xFFFFFFFFu) {
+                        const float v = scratch_prio[m];
+                        if (isfinite(v) && v >= 0.0f && as_type<uint>((v == 0.0f) ? 0.0f : v) == thresh_u2) {
+                            match = 1u;
+                        }
+                    }
+                    const uint lane_off = simd_prefix_exclusive_sum(match);
+                    const uint sg_tot = simd_sum(match);
+                    if (simd_lane == 0u) {
+                        tg_sg_cnt[simd_id] = sg_tot;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    uint sg_base = 0u;
+                    for (uint s = 0u; s < simd_id; ++s) {
+                        sg_base += tg_sg_cnt[s];
+                    }
+                    const uint my_rank = sg_base + lane_off;
+                    const uint cur_rem = tg_rem;
+                    const uint cur_out = tg_count;
+                    if (match != 0u && my_rank < cur_rem) {
+                        out_shortlist_blocks[cur_out + my_rank] = m;
+                        out_shortlist_slots[cur_out + my_rank] = block_to_ckv_slot[m];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) {
+                        uint strip_tot = 0u;
+                        for (uint s = 0u; s < 8u; ++s) {
+                            strip_tot += tg_sg_cnt[s];
+                        }
+                        const uint took = min(strip_tot, tg_rem);
+                        tg_count += took;
+                        tg_rem -= took;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tg_valid_total <= need) {
-            break;
-        }
-    }
-
-    // 5. Collect exact shortlisted blocks (all valid if valid_total <= need; else all u > threshold +
-    //    smallest tg_rem block IDs with u == threshold for exact deterministic tie-break).
-    if (tg_valid_total <= need) {
-        for (uint m = pin_lim + tid; m < params.elig_blocks; m += 256u) {
-            const float v = scratch_prio[m];
-            if (!isfinite(v) || v < 0.0f) {
-                continue;
-            }
-            const uint dst = atomic_fetch_add_explicit(&tg_out_cnt, 1u, memory_order_relaxed);
-            out_shortlist_blocks[dst] = m;
-            out_shortlist_slots[dst] = block_to_ckv_slot[m];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            out_shortlist_count[0] = atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
-        }
-        return;
-    }
-
-    const uint thresh_u = tg_prefix;
-    for (uint m = pin_lim + tid; m < params.elig_blocks; m += 256u) {
-        const float v = scratch_prio[m];
-        if (!isfinite(v) || v < 0.0f) {
-            continue;
-        }
-        const uint u = as_type<uint>((v == 0.0f) ? 0.0f : v);
-        if (u > thresh_u) {
-            const uint dst = atomic_fetch_add_explicit(&tg_out_cnt, 1u, memory_order_relaxed);
-            out_shortlist_blocks[dst] = m;
-            out_shortlist_slots[dst] = block_to_ckv_slot[m];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        tg_count = atomic_load_explicit(&tg_out_cnt, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint base = pin_lim; base < params.elig_blocks && tg_rem > 0u; base += 256u) {
-        const uint m = base + tid;
-        uint match = 0u;
-        if (m < params.elig_blocks) {
-            const float v = scratch_prio[m];
-            if (isfinite(v) && v >= 0.0f && as_type<uint>((v == 0.0f) ? 0.0f : v) == thresh_u) {
-                match = 1u;
-            }
-        }
-        const uint lane_off = simd_prefix_exclusive_sum(match);
-        const uint sg_tot = simd_sum(match);
-        if (simd_lane == 0u) {
-            tg_sg_cnt[simd_id] = sg_tot;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint sg_base = 0u;
-        for (uint s = 0u; s < simd_id; ++s) {
-            sg_base += tg_sg_cnt[s];
-        }
-        const uint my_rank = sg_base + lane_off;
-        const uint cur_rem = tg_rem;
-        const uint cur_out = tg_count;
-        if (match != 0u && my_rank < cur_rem) {
-            out_shortlist_blocks[cur_out + my_rank] = m;
-            out_shortlist_slots[cur_out + my_rank] = block_to_ckv_slot[m];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            uint strip_tot = 0u;
-            for (uint s = 0u; s < 8u; ++s) {
-                strip_tot += tg_sg_cnt[s];
-            }
-            const uint took = min(strip_tot, tg_rem);
-            tg_count += took;
-            tg_rem -= took;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tid == 0u) {
@@ -6780,6 +6949,9 @@ kernel void p6_select_submodular_topk_f32(
     threadgroup uint tg_sg_blk[8];
     threadgroup uint tg_sl_bits[512];
     threadgroup uint tg_res_blks[256];
+    threadgroup float tg_all_hmax[64];
+    threadgroup float tg_all_hinv[64];
+    threadgroup float tg_sticky_max_p[256];
     threadgroup uint tg_chosen_k;
     threadgroup uint tg_adaptive_stopped;
     threadgroup uint tg_stop_greedy;
@@ -6881,11 +7053,66 @@ kernel void p6_select_submodular_topk_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 1. Normalize stage2_head_scores[h, 0..sl_cnt) in parallel across 8 SIMDgroups (1 barrier total!).
+    const bool do_layer_sticky = (params.use_sticky != 0u && params.sticky_beta > 0.0f && params.elig_blocks > 0u);
+    const bool do_xlayer_sticky = (params.use_xlayer != 0u && params.xlayer_alpha > 0.0f && params.elig_blocks > 0u);
+    const bool need_orig_sticky_dist = (params.norm_resident_only != 0u && params.sticky_resident_only == 0u && (do_layer_sticky || do_xlayer_sticky));
+
+    // 1a. When norm_resident_only=1 and sticky_resident_only=0, capture original all-entry
+    //     softmax max_h p_all[h, j] BEFORE stage2_head_scores can be overwritten (primary 2x2).
+    if (need_orig_sticky_dist) {
+        for (uint h = simd_id; h < params.n_heads; h += 8u) {
+            const size_t h_off = (size_t)h * (size_t)params.max_shortlist_stride;
+            float hmax_a = -INFINITY;
+            for (uint j = simd_lane; j < sl_cnt; j += 32u) {
+                const float s = stage2_head_scores[h_off + (size_t)j];
+                if (isfinite(s) && s >= -1.0e19f) {
+                    hmax_a = max(hmax_a, s);
+                }
+            }
+            hmax_a = simd_max(hmax_a);
+
+            float hsum_a = 0.0f;
+            if (isfinite(hmax_a)) {
+                for (uint j = simd_lane; j < sl_cnt; j += 32u) {
+                    const float s = stage2_head_scores[h_off + (size_t)j];
+                    if (isfinite(s) && s >= -1.0e19f) {
+                        hsum_a += exp((s - hmax_a) * params.inv_temp);
+                    }
+                }
+            }
+            hsum_a = simd_sum(hsum_a);
+            if (simd_lane == 0u) {
+                tg_all_hmax[h] = hmax_a;
+                tg_all_hinv[h] = (isfinite(hmax_a) && hsum_a > 0.0f) ? (1.0f / hsum_a) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < sl_cnt) {
+            float mp = 0.0f;
+            for (uint h = 0u; h < params.n_heads; ++h) {
+                const float inv_s = tg_all_hinv[h];
+                if (inv_s <= 0.0f) {
+                    continue;
+                }
+                const float s = stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)tid];
+                if (isfinite(s) && s >= -1.0e19f) {
+                    mp = max(mp, exp((s - tg_all_hmax[h]) * params.inv_temp) * inv_s);
+                }
+            }
+            tg_sticky_max_p[tid] = mp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 1b. Normalize stage2_head_scores[h, 0..sl_cnt) in parallel across 8 SIMDgroups (1 barrier total!).
+    //     When norm_resident_only=1 (R01/R11), mask invalid/evicted slots BEFORE softmax max & sum.
     for (uint h = simd_id; h < params.n_heads; h += 8u) {
         const size_t h_off = (size_t)h * (size_t)params.max_shortlist_stride;
         float hmax = -INFINITY;
         for (uint j = simd_lane; j < sl_cnt; j += 32u) {
+            if (params.norm_resident_only != 0u && tg_valid[j] == 0u) {
+                continue;
+            }
             const float s = stage2_head_scores[h_off + (size_t)j];
             if (isfinite(s) && s >= -1.0e19f) {
                 hmax = max(hmax, s);
@@ -6896,6 +7123,9 @@ kernel void p6_select_submodular_topk_f32(
         float hsum = 0.0f;
         if (isfinite(hmax)) {
             for (uint j = simd_lane; j < sl_cnt; j += 32u) {
+                if (params.norm_resident_only != 0u && tg_valid[j] == 0u) {
+                    continue;
+                }
                 const float s = stage2_head_scores[h_off + (size_t)j];
                 if (isfinite(s) && s >= -1.0e19f) {
                     hsum += exp((s - hmax) * params.inv_temp);
@@ -6906,8 +7136,9 @@ kernel void p6_select_submodular_topk_f32(
         const float inv_hsum = (hsum > 0.0f) ? (1.0f / hsum) : 0.0f;
 
         for (uint j = simd_lane; j < sl_cnt; j += 32u) {
+            const bool res_ok = (params.norm_resident_only == 0u || tg_valid[j] != 0u);
             const float s = stage2_head_scores[h_off + (size_t)j];
-            const bool ok = isfinite(s) && s >= -1.0e19f && isfinite(hmax);
+            const bool ok = res_ok && isfinite(s) && s >= -1.0e19f && isfinite(hmax);
             const float p = ok ? (exp((s - hmax) * params.inv_temp) * inv_hsum) : 0.0f;
             if (use_tg_probs) {
                 tg_probs[h * 128u + j] = p;
@@ -7047,8 +7278,6 @@ kernel void p6_select_submodular_topk_f32(
 
     // 3b. Strictly post-selection causal per-layer & forward cross-layer sticky updates.
     //     Each block < 16384 is written by strictly ONE thread (zero cross-SIMDgroup WAW/RAW hazard).
-    const bool do_layer_sticky = (params.use_sticky != 0u && params.sticky_beta > 0.0f && params.elig_blocks > 0u);
-    const bool do_xlayer_sticky = (params.use_xlayer != 0u && params.xlayer_alpha > 0.0f && params.elig_blocks > 0u);
     if (do_layer_sticky || do_xlayer_sticky) {
         const bool need_full_decay = do_layer_sticky || (do_xlayer_sticky && params.decay_xlayer != 0u);
         if (need_full_decay) {
@@ -7058,6 +7287,9 @@ kernel void p6_select_submodular_topk_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
                 for (uint j = 0u; j < sl_cnt; ++j) {
+                    if (params.sticky_resident_only != 0u && tg_valid[j] == 0u) {
+                        continue;
+                    }
                     const uint b = tg_sl_blk[j];
                     if (b < params.elig_blocks && b < 16384u) {
                         tg_sl_bits[b >> 5] |= (1u << (b & 31u));
@@ -7090,15 +7322,19 @@ kernel void p6_select_submodular_topk_f32(
         if (need_full_decay) {
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
-        if (tid < sl_cnt) {
+        if (tid < sl_cnt && (params.sticky_resident_only == 0u || tg_valid[tid] != 0u)) {
             const uint b = tg_sl_blk[tid];
             if (b < params.elig_blocks) {
                 float max_p = 0.0f;
-                for (uint h = 0u; h < params.n_heads; ++h) {
-                    const float p = use_tg_probs
-                        ? tg_probs[h * 128u + tid]
-                        : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)tid];
-                    max_p = max(max_p, p);
+                if (need_orig_sticky_dist) {
+                    max_p = tg_sticky_max_p[tid];
+                } else {
+                    for (uint h = 0u; h < params.n_heads; ++h) {
+                        const float p = use_tg_probs
+                            ? tg_probs[h * 128u + tid]
+                            : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)tid];
+                        max_p = max(max_p, p);
+                    }
                 }
                 const float cl_p = clamp(max_p, 0.0f, 1.0f);
                 if (do_layer_sticky) {

@@ -415,8 +415,8 @@ pub const P6Stage1ShortlistParams = extern struct {
     use_xlayer: u32 = 0,
     xlayer_pre_decayed: u32 = 0,
     xlayer_alpha: f32 = 0.0,
-    _pad2: u32 = 0,
-    _pad3: u32 = 0,
+    shortlist_resident_backfill: u32 = 0,
+    max_out_cap: u32 = 0,
 };
 
 pub const P6Stage2ScoreCkvI8Params = extern struct {
@@ -457,8 +457,8 @@ pub const P6SubmodularTopKParams = extern struct {
     xlayer_alpha: f32 = 0.0,
     router_meta_words: u32 = 8,
     record_layer_ord: u32 = 0xFFFFFFFF,
-    _pad_p7_0: u32 = 0,
-    _pad_p7_1: u32 = 0,
+    norm_resident_only: u32 = 0,
+    sticky_resident_only: u32 = 0,
 };
 
 pub const CausalSdpaSwaCkvI8BgIndirectParams = extern struct {
@@ -4514,7 +4514,60 @@ pub const PhotonKernelLib = struct {
         xlayer_pre_decayed: bool,
         xlayer_alpha: f32,
     ) MetalError!void {
-        if (n_heads == 0 or n_heads > 64 or shortlist_cap > 256) {
+        return self.encodeP6Stage1SelectShortlistStickyXlayerOpts(
+            enc,
+            stage1_head_scores,
+            block_to_ckv_slot,
+            block_mask,
+            scratch_prio,
+            out_shortlist_blocks,
+            out_shortlist_slots,
+            out_shortlist_count,
+            sticky_scores,
+            xlayer_sticky_scores,
+            elig_blocks,
+            n_heads,
+            shortlist_cap,
+            pin_sink_blocks,
+            has_block_mask,
+            use_sticky,
+            sticky_gamma,
+            use_xlayer,
+            xlayer_pre_decayed,
+            xlayer_alpha,
+            false,
+            shortlist_cap,
+        );
+    }
+
+    /// Phase VII (G3 §5.1 Axis A): Stage-1 shortlist selection with optional resident backfill
+    /// up to `shortlist_cap` residents while retaining original evicted shortlist entries in `0..max_out_cap`.
+    pub fn encodeP6Stage1SelectShortlistStickyXlayerOpts(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage1_head_scores: BufferSlice,
+        block_to_ckv_slot: BufferSlice,
+        block_mask: BufferSlice,
+        scratch_prio: BufferSlice,
+        out_shortlist_blocks: BufferSlice,
+        out_shortlist_slots: BufferSlice,
+        out_shortlist_count: BufferSlice,
+        sticky_scores: BufferSlice,
+        xlayer_sticky_scores: BufferSlice,
+        elig_blocks: usize,
+        n_heads: usize,
+        shortlist_cap: usize,
+        pin_sink_blocks: usize,
+        has_block_mask: bool,
+        use_sticky: bool,
+        sticky_gamma: f32,
+        use_xlayer: bool,
+        xlayer_pre_decayed: bool,
+        xlayer_alpha: f32,
+        shortlist_resident_backfill: bool,
+        max_out_cap: usize,
+    ) MetalError!void {
+        if (n_heads == 0 or n_heads > 64 or shortlist_cap > 256 or max_out_cap > 256) {
             return error.InvalidThreadgroupSize;
         }
         if (self.p6_stage1_select_shortlist_f32.max_total_threads_per_threadgroup < 256) {
@@ -4531,6 +4584,8 @@ pub const PhotonKernelLib = struct {
             .use_xlayer = if (use_xlayer) 1 else 0,
             .xlayer_pre_decayed = if (xlayer_pre_decayed) 1 else 0,
             .xlayer_alpha = xlayer_alpha,
+            .shortlist_resident_backfill = if (shortlist_resident_backfill) 1 else 0,
+            .max_out_cap = try checkedU32(max_out_cap),
         };
         try enc.dispatchThreadgroups(
             &self.p6_stage1_select_shortlist_f32,
@@ -4942,6 +4997,97 @@ pub const PhotonKernelLib = struct {
         xlayer_alpha: f32,
         record_layer_ord: ?usize,
     ) MetalError!void {
+        return self.encodeP6SelectSubmodularTopKFullXlayerG3(
+            enc,
+            stage2_head_scores,
+            shortlist_blocks,
+            shortlist_slots,
+            shortlist_count_buf,
+            head_weights,
+            out_selected_blocks,
+            out_selected_slots,
+            out_router_meta,
+            out_selected_bitset,
+            sticky_scores,
+            out_bg_node_ids,
+            out_bg_log_w,
+            xlayer_sticky_scores,
+            elig_blocks,
+            max_shortlist_stride,
+            n_heads,
+            k_min,
+            k_max,
+            pin_sink_blocks,
+            use_head_weights,
+            require_resident,
+            write_bitset,
+            use_sticky,
+            use_xlayer,
+            decay_xlayer,
+            emit_hier_bg,
+            bg_tree_l1_base,
+            bg_tree_l2_base,
+            bg_tree_l3_base,
+            bg_l0_log_w,
+            bg_out_cap,
+            inv_temp,
+            submodular_tau,
+            adaptive_thresh,
+            sticky_gamma,
+            sticky_beta,
+            xlayer_alpha,
+            record_layer_ord,
+            false,
+            false,
+        );
+    }
+
+    /// Phase VII (G3 §5.1): Full submodular Top-K with opt-in `norm_resident_only` (Axis B)
+    /// and separate `sticky_resident_only` toggle.
+    pub fn encodeP6SelectSubmodularTopKFullXlayerG3(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        stage2_head_scores: BufferSlice,
+        shortlist_blocks: BufferSlice,
+        shortlist_slots: BufferSlice,
+        shortlist_count_buf: BufferSlice,
+        head_weights: BufferSlice,
+        out_selected_blocks: BufferSlice,
+        out_selected_slots: BufferSlice,
+        out_router_meta: BufferSlice,
+        out_selected_bitset: BufferSlice,
+        sticky_scores: BufferSlice,
+        out_bg_node_ids: BufferSlice,
+        out_bg_log_w: BufferSlice,
+        xlayer_sticky_scores: BufferSlice,
+        elig_blocks: usize,
+        max_shortlist_stride: usize,
+        n_heads: usize,
+        k_min: usize,
+        k_max: usize,
+        pin_sink_blocks: usize,
+        use_head_weights: bool,
+        require_resident: bool,
+        write_bitset: bool,
+        use_sticky: bool,
+        use_xlayer: bool,
+        decay_xlayer: bool,
+        emit_hier_bg: bool,
+        bg_tree_l1_base: usize,
+        bg_tree_l2_base: usize,
+        bg_tree_l3_base: usize,
+        bg_l0_log_w: f32,
+        bg_out_cap: usize,
+        inv_temp: f32,
+        submodular_tau: f32,
+        adaptive_thresh: f32,
+        sticky_gamma: f32,
+        sticky_beta: f32,
+        xlayer_alpha: f32,
+        record_layer_ord: ?usize,
+        norm_resident_only: bool,
+        sticky_resident_only: bool,
+    ) MetalError!void {
         if (n_heads == 0 or n_heads > 64 or max_shortlist_stride > 256 or k_min > k_max) {
             return error.InvalidThreadgroupSize;
         }
@@ -4981,6 +5127,8 @@ pub const PhotonKernelLib = struct {
             .xlayer_alpha = xlayer_alpha,
             .router_meta_words = try checkedU32(meta_avail_words),
             .record_layer_ord = if (record_layer_ord) |ord| try checkedU32(ord) else 0xFFFFFFFF,
+            .norm_resident_only = if (norm_resident_only) 1 else 0,
+            .sticky_resident_only = if (sticky_resident_only) 1 else 0,
         };
         try enc.dispatchThreadgroups(
             &self.p6_select_submodular_topk_f32,

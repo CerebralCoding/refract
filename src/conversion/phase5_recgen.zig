@@ -1696,6 +1696,10 @@ pub const G6RecGenCliConfig = struct {
     p6_router_sticky_beta: f32 = 0.0,
     p6_router_xlayer_alpha: f32 = 0.0,
     p6_prefill_route_q: u32 = 0,
+    p6_shortlist_resident_backfill: bool = false,
+    p6_norm_resident_only: bool = false,
+    p6_sticky_resident_only: bool = false,
+    p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
     include_assistant_eos: bool = false,
     measurement_mode: []const u8 = "direct_monotonic",
     build_git_sha: ?[]const u8 = null,
@@ -2474,6 +2478,10 @@ pub fn runG6RecGenCli(
         .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
         .p6_router_xlayer_alpha = cfg.p6_router_xlayer_alpha,
         .p6_prefill_route_q = cfg.p6_prefill_route_q,
+        .p6_shortlist_resident_backfill = cfg.p6_shortlist_resident_backfill,
+        .p6_norm_resident_only = cfg.p6_norm_resident_only,
+        .p6_sticky_resident_only = cfg.p6_sticky_resident_only,
+        .p6_retention_policy = cfg.p6_retention_policy,
     });
     defer sess_hier.deinit();
 
@@ -2520,6 +2528,10 @@ pub fn runG6RecGenCli(
         .p6_router_sticky_beta = cfg.p6_router_sticky_beta,
         .p6_router_xlayer_alpha = cfg.p6_router_xlayer_alpha,
         .p6_prefill_route_q = cfg.p6_prefill_route_q,
+        .p6_shortlist_resident_backfill = cfg.p6_shortlist_resident_backfill,
+        .p6_norm_resident_only = cfg.p6_norm_resident_only,
+        .p6_sticky_resident_only = cfg.p6_sticky_resident_only,
+        .p6_retention_policy = cfg.p6_retention_policy,
     });
     defer sess_rec.deinit();
 

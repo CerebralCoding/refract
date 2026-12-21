@@ -50,12 +50,18 @@ pub const RetentionPolicy = enum(u8) {
     /// Two-tier hybrid: protected (pinned sinks + recent + stratified coverage backbone)
     /// plus flexible slots governed by online decayed causal salience `u_b(t)`.
     causal_salience_hybrid = 2,
+    /// Phase VII (G3 §5.2): equal-byte two-tier hybrid driven by per-layer normalized salience
+    /// across ALL full-attention layers + peak importance + logarithmic age diversity.
+    normalized_all_layer_salience = 3,
 
     pub fn parse(s: []const u8) ?RetentionPolicy {
-        if (std.mem.eql(u8, s, "recency_ring")) return .recency_ring;
-        if (std.mem.eql(u8, s, "stratified_coverage")) return .stratified_coverage;
-        if (std.mem.eql(u8, s, "causal_salience_hybrid") or std.mem.eql(u8, s, "causal_salience_coverage")) {
+        if (std.mem.eql(u8, s, "recency_ring") or std.mem.eql(u8, s, "recency_only") or std.mem.eql(u8, s, "recency")) return .recency_ring;
+        if (std.mem.eql(u8, s, "stratified_coverage") or std.mem.eql(u8, s, "age_stratified")) return .stratified_coverage;
+        if (std.mem.eql(u8, s, "causal_salience_hybrid") or std.mem.eql(u8, s, "causal_salience_coverage") or std.mem.eql(u8, s, "hybrid")) {
             return .causal_salience_hybrid;
+        }
+        if (std.mem.eql(u8, s, "normalized_all_layer_salience") or std.mem.eql(u8, s, "normalized_all_layer")) {
+            return .normalized_all_layer_salience;
         }
         return null;
     }
@@ -65,7 +71,12 @@ pub const RetentionPolicy = enum(u8) {
             .recency_ring => "recency_ring",
             .stratified_coverage => "stratified_coverage",
             .causal_salience_hybrid => "causal_salience_hybrid",
+            .normalized_all_layer_salience => "normalized_all_layer_salience",
         };
+    }
+
+    pub fn usesSalienceTier(self: RetentionPolicy) bool {
+        return self == .causal_salience_hybrid or self == .normalized_all_layer_salience;
     }
 };
 
@@ -102,7 +113,13 @@ pub const SlotMeta = struct {
     salience: f64 = 0.0,
     hit_count: u32 = 0,
     stratum: u8 = 0,
+    /// Peak observed single-step salience (fits in tail padding; `@sizeOf(SlotMeta)` stays 56 B).
+    peak_salience_f16: f16 = 0.0,
 };
+
+comptime {
+    if (@sizeOf(SlotMeta) != 56) @compileError("SlotMeta must stay 56 bytes for equal-byte matched capacity");
+}
 
 pub const DIRECTORY_BYTES_PER_SLOT: u64 = @sizeOf(SlotMeta);
 
@@ -206,7 +223,7 @@ pub const CacheBudget = struct {
                     .flexible_salience_slots = 0,
                 };
             },
-            .causal_salience_hybrid => blk: {
+            .causal_salience_hybrid, .normalized_all_layer_salience => blk: {
                 if (rem == 1) {
                     break :blk .{
                         .total_slots = total_slots,
@@ -280,6 +297,10 @@ pub const CacheConfig = struct {
     salience_admit_threshold: f64 = 1.0e-3,
     /// Hysteresis margin preventing thrashing on near-equal flexible salience scores.
     salience_evict_margin: f64 = 1.0e-6,
+    /// Weight on historical peak salience in `.normalized_all_layer_salience`.
+    peak_importance_weight: f64 = 0.25,
+    /// Weight on logarithmic age diversity bonus in `.normalized_all_layer_salience`.
+    age_diversity_weight: f64 = 0.05,
 
     pub fn validate(self: CacheConfig) CacheP6Error!void {
         try self.budget.validate(self.policy);
@@ -301,6 +322,12 @@ pub const CacheConfig = struct {
         if (!std.math.isFinite(self.salience_evict_margin) or self.salience_evict_margin < 0.0) {
             return error.InvalidConfig;
         }
+        if (!std.math.isFinite(self.peak_importance_weight) or self.peak_importance_weight < 0.0) {
+            return error.InvalidConfig;
+        }
+        if (!std.math.isFinite(self.age_diversity_weight) or self.age_diversity_weight < 0.0) {
+            return error.InvalidConfig;
+        }
     }
 };
 
@@ -309,6 +336,9 @@ pub const PendingWrite = struct {
     slot: u32,
     epoch: u64,
     role: SlotRole,
+    /// Optional monotonic slot generation guard: when non-null, `commitPending` rejects
+    /// the write if `slots[slot].generation != expected_generation.?`.
+    expected_generation: ?u64 = null,
 };
 
 pub const IngestResult = struct {
@@ -497,6 +527,27 @@ pub const BoundedHistoricalCache = struct {
         return if (v < 1.0e-30) 0.0 else v;
     }
 
+    /// Evaluates retention priority for the flexible salience tier.
+    /// For `.causal_salience_hybrid` this equals `decayedSalience` bit-for-bit.
+    /// For `.normalized_all_layer_salience` this combines decayed all-layer salience,
+    /// peak importance (`peak_salience_f16`), and bounded logarithmic age diversity.
+    pub fn effectiveSalience(self: *const BoundedHistoricalCache, slot_idx: usize, at_step: u64) f64 {
+        const decayed = self.decayedSalience(slot_idx, at_step);
+        if (self.config.policy != .normalized_all_layer_salience or slot_idx >= self.slots.len) {
+            return decayed;
+        }
+        const e = self.slots[slot_idx];
+        if (e.blk_id < 0) return 0.0;
+        const peak: f64 = @floatCast(e.peak_salience_f16);
+        const has_signal = (decayed > 0.0) or (peak > 0.0);
+        if (!has_signal) return 0.0;
+        const blk_u: usize = @intCast(e.blk_id);
+        const age_blks: f64 = if (self.max_ingested_blk >= blk_u) @floatFromInt(self.max_ingested_blk - blk_u) else 0.0;
+        const scale: f64 = @floatFromInt(@max(@as(usize, 1), self.config.budget.protected_recent_slots));
+        const age_bonus = self.config.age_diversity_weight * @log(1.0 + age_blks / scale);
+        return decayed + self.config.peak_importance_weight * peak + age_bonus;
+    }
+
     pub fn isSlotGenerationValid(self: *const BoundedHistoricalCache, slot: u32, expected_blk_id: usize, expected_generation: u64) bool {
         if (slot >= self.slots.len) return false;
         const e = self.slots[slot];
@@ -602,6 +653,9 @@ pub const BoundedHistoricalCache = struct {
                 const m_clamped = @min(m_hat, self.config.salience_signal_max);
                 const next = @min(self.config.salience_max, decayed + self.config.salience_eta * m_clamped);
                 self.slots[slot].salience = next;
+                const prev_peak: f64 = @floatCast(self.slots[slot].peak_salience_f16);
+                const next_peak: f64 = @min(@max(prev_peak, m_clamped), 65504.0);
+                self.slots[slot].peak_salience_f16 = @floatCast(next_peak);
                 self.slots[slot].last_salience_step = step_id;
                 self.slots[slot].last_access_step = step_id;
                 self.slots[slot].hit_count += 1;
@@ -622,6 +676,82 @@ pub const BoundedHistoricalCache = struct {
             .updated_salience = 0.0,
             .miss_reason = .evicted,
         };
+    }
+
+    /// Phase VII (G3 §5.2): Feeds per-layer normalized salience across ALL active full-attention
+    /// layers into resident slots at causal step `step_id` (deduplicated per layer, equal per-layer
+    /// mass budget, peak-importance tracking, and zero hidden replay on evicted blocks).
+    pub fn recordAllLayerNormalizedSalience(
+        self: *BoundedHistoricalCache,
+        step_id: u64,
+        cur_blk: usize,
+        layer_selected: []const []const u32,
+    ) CacheP6Error!usize {
+        if (step_id < self.current_step) return error.NonCausalStep;
+        self.current_step = step_id;
+        if (layer_selected.len == 0 or !self.has_ingested) return 0;
+
+        var n_active: usize = 0;
+        var total_entries: usize = 0;
+        for (layer_selected) |blks| {
+            if (blks.len > 0) {
+                n_active += 1;
+                total_entries += blks.len;
+            }
+        }
+        if (n_active == 0) return 0;
+
+        const mean_k: f64 = @as(f64, @floatFromInt(total_entries)) / @as(f64, @floatFromInt(n_active));
+        var accum = std.AutoHashMapUnmanaged(usize, f64).empty;
+        defer accum.deinit(self.allocator);
+
+        for (layer_selected) |blks| {
+            if (blks.len == 0) continue;
+            const layer_w: f64 = (mean_k / @as(f64, @floatFromInt(blks.len))) / @as(f64, @floatFromInt(n_active));
+            for (blks, 0..) |b_u32, idx| {
+                // Deduplicate within a single layer slice.
+                var dup = false;
+                for (blks[0..idx]) |prev| {
+                    if (prev == b_u32) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                const blk: usize = b_u32;
+                if (blk > self.max_ingested_blk) continue;
+                const gop = try accum.getOrPut(self.allocator, blk);
+                if (gop.found_existing) {
+                    gop.value_ptr.* += layer_w;
+                } else {
+                    gop.value_ptr.* = layer_w;
+                }
+            }
+        }
+
+        var resident_updated: usize = 0;
+        var it = accum.iterator();
+        while (it.next()) |entry| {
+            const blk = entry.key_ptr.*;
+            const raw_m = entry.value_ptr.*;
+            const lk = self.recordLookup(blk, cur_blk, true);
+            if (!lk.hit or lk.slot == null) {
+                self.miss_salience_events += 1;
+                continue;
+            }
+            const slot = lk.slot.?;
+            const decayed = self.decayedSalience(slot, step_id);
+            const m_clamped = @min(raw_m, self.config.salience_signal_max);
+            const next = @min(self.config.salience_max, decayed + self.config.salience_eta * m_clamped);
+            self.slots[slot].salience = next;
+            const prev_peak: f64 = @floatCast(self.slots[slot].peak_salience_f16);
+            const next_peak: f64 = @min(@max(prev_peak, m_clamped), 65504.0);
+            self.slots[slot].peak_salience_f16 = @floatCast(next_peak);
+            self.slots[slot].last_salience_step = step_id;
+            self.slots[slot].last_access_step = step_id;
+            resident_updated += 1;
+        }
+        return resident_updated;
     }
 
     fn writeSlotInternal(
@@ -670,11 +800,18 @@ pub const BoundedHistoricalCache = struct {
         return evicted;
     }
 
-    /// Commits an epoch-tagged pending write. Rejects stale/rolled-back epochs, pinned overwrites, and invalid roles.
+    /// Commits an epoch-tagged pending write. Rejects stale/rolled-back epochs, stale slot generations,
+    /// pinned overwrites, and invalid roles.
     pub fn commitPending(self: *BoundedHistoricalCache, pw: PendingWrite) CacheP6Error!bool {
         if (pw.epoch != self.epoch or pw.slot >= self.slots.len) {
             self.stale_commit_rejections += 1;
             return false;
+        }
+        if (pw.expected_generation) |exp_gen| {
+            if (self.slots[pw.slot].generation != exp_gen) {
+                self.stale_commit_rejections += 1;
+                return false;
+            }
         }
         if (pw.slot < self.pin_end and (pw.blk_id != pw.slot or pw.role != .pinned)) {
             self.stale_commit_rejections += 1;
@@ -741,7 +878,7 @@ pub const BoundedHistoricalCache = struct {
         for (self.pin_end..self.slots.len) |idx| {
             const e = self.slots[idx];
             if (e.blk_id < 0 or e.role != .salience) continue;
-            const sal = self.decayedSalience(idx, step_id);
+            const sal = self.effectiveSalience(idx, step_id);
             if (best == null) {
                 best = @intCast(idx);
                 best_sal = sal;
@@ -910,9 +1047,9 @@ pub const BoundedHistoricalCache = struct {
             if (s_rec > 0) {
                 if (counts.recent >= s_rec) {
                     if (self.findOldestRecentSlot()) |aged_slot| {
-                        const aged_sal = self.decayedSalience(aged_slot, step_id);
+                        const aged_sal = self.effectiveSalience(aged_slot, step_id);
                         const aged_blk: usize = @intCast(self.slots[aged_slot].blk_id);
-                        if (self.config.policy == .causal_salience_hybrid and
+                        if (self.config.policy.usesSalienceTier() and
                             counts.salience < s_flex and
                             (aged_sal >= self.config.salience_admit_threshold or counts.coverage >= s_cov))
                         {
@@ -976,10 +1113,10 @@ pub const BoundedHistoricalCache = struct {
         var comp_slot: u32 = aged_slot;
 
         // Step A: Flexible causal salience competition (if enabled).
-        if (self.config.policy == .causal_salience_hybrid and s_flex > 0) {
+        if (self.config.policy.usesSalienceTier() and s_flex > 0) {
             if (self.findLowestSalienceSlot(step_id)) |worst_sal_slot| {
-                const comp_sal = self.decayedSalience(comp_slot, step_id);
-                const worst_sal = self.decayedSalience(worst_sal_slot, step_id);
+                const comp_sal = self.effectiveSalience(comp_slot, step_id);
+                const worst_sal = self.effectiveSalience(worst_sal_slot, step_id);
                 if (comp_sal >= self.config.salience_admit_threshold and
                     comp_sal > worst_sal + self.config.salience_evict_margin)
                 {
@@ -1000,10 +1137,10 @@ pub const BoundedHistoricalCache = struct {
 
                 // Rescue check: if a displaced coverage block accrued high causal salience while
                 // residing in coverage, allow it to claim a flexible salience slot over a cold entry.
-                if (self.config.policy == .causal_salience_hybrid and s_flex > 0) {
+                if (self.config.policy.usesSalienceTier() and s_flex > 0) {
                     if (self.findLowestSalienceSlot(step_id)) |worst_sal_slot| {
-                        const resc_sal = self.decayedSalience(comp_slot, step_id);
-                        const worst_sal = self.decayedSalience(worst_sal_slot, step_id);
+                        const resc_sal = self.effectiveSalience(comp_slot, step_id);
+                        const worst_sal = self.effectiveSalience(worst_sal_slot, step_id);
                         if (resc_sal >= self.config.salience_admit_threshold and
                             resc_sal > worst_sal + self.config.salience_evict_margin)
                         {
