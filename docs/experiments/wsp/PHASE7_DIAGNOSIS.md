@@ -2,7 +2,7 @@
 
 - **Branch / Binary:** `exp/wsp-phase7` commit `698d83b14a5271c7be70b8775ab3fcf7580cc2fe`, pinned ReleaseFast binary `refract-convert-p7-g1` (SHA-256 `66f0cdb3f74197ec151372036114d962ed98e8b7351439c5bd04bc8b1672356e`)
 - **Data Scope:** Strictly **DEV partition only** (`phase6_dev_manifest.json`, SHA-256 `a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312`); zero holdout access.
-- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`37` records: `6` G1.1 + `19` G2-A + `12` G3).
+- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`45` records: `6` G1.1 + `19` G2-A + `12` G3 + `8` G4.1/G5.1).
 - **Executive Verdict:** The `32K`–`128K` Phase VI perplexity cliff is **causally proven to be driven by Stage-1 shortlist eviction saturation starving Stage-2 exact-block delivery**—previously invisible because `ckv_misses = 0`, `sel_ev = 0`, and `bg_ovf = 0` masked eviction drops. Under 50% cache capacity (`32K @ 512 MiB`), **91.02% of decode Stage-1 shortlist entries are evicted**, exhausting 100% of remaining resident slots and collapsing exact delivery to **`11.47 / 32` blocks/step**. At `64K`, expanding `cap` from `1024 MiB` to `2048 MiB` recovers **`-0.0331 nats` (`47.6%` of the entire 64K gap)**, leaving a **`+0.0365`–`+0.0377 nats` (`+3.7%`–`+3.8%` PPL)** all-resident residual attributable to `K=32` + single-mean `hier_adaptive` background approximation.
 
 ---
@@ -117,3 +117,40 @@ All 5 arms ran at bit-identical GPU driver allocation (`driver_bytes = 31,069,32
 - **All-Resident Coincidence Verified:** At `16K @ 1024 MiB`, `R11` matches `R00` bit-for-bit (`2.165955`, `sl=2,946,048/2,946,048`, `sel=761,088/761,088`).
 - **Fast-Native Reality Check:** `main`'s `native_hybrid_exact` (`Qwen38HybridPhotonSession` GQA-6/NAX, batch-1, `max_verify=1`) matches Vanilla `i8` PPL (`+0.0005` / `-0.0021` nats) while running **4.72×–5.91× faster on prefill** (`33.04s` at `32K`, `101.02s` at `64K`) and **+47.5%–+88.9% faster on decode** (`18.44` / `17.42 tok/s`), overtaking WSP on both prefill (`3.64×`–`5.34×`) and decode (`+22.4%`–`+26.0%`) at `32K`–`64K`!
 - **Next-Gate Implications (G3b → G4.1 → G5.1):** At `64K @ 1024 MiB`, `R11` restored `100%` K=32 delivery (`2,333,952`) and improved NLL by `-0.0050` nats (`5.4062` vs `5.4334`), leaving `-0.0281` nats vs `2048 MiB` (`1.659502`) because layer-63-only `causal_salience_hybrid` evicted blocks critical to layers `0..59`. Testing fixed `normalized_all_layer` retention alongside **G4.1** selective BG child expansion and **G5.1** GQA-6 single-`exp2` SDPA kernels directly targets both the remaining quality gap and the throughput gap vs `native_hybrid_exact`.
+
+---
+
+## 6. Gate G4.1 & G5.1: All-Layer Salience, Staged SDPA, 8-Bucket Prefill Profile & Selective Background Expansion
+
+Executed strictly on **DEV** (`refract-convert-p7-g5`, SHA-256 `04aa3ffa477d0532d37529f545c137341695339d043842e15e98bec5eddb34fe`, commit `9acde8024986fb9952f679a346ed7addddf8afab`; `8` Stage A + Stage B records appended to [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl)).
+
+### 6.1 Stage A (`32K` win0) — Fixed `normalized_all_layer`, Staged SDPA Parity & 8-Bucket Prefill Breakdown
+
+- **A1 (`32K @ 512 MiB`, `R11 + normalized_all_layer_salience`, `sdpa=0`):** **`2.338035` / `10.3609` PPL** — beats `R11 + causal_salience_hybrid` (`2.338852`, `-0.000817` nats), `R00 @ 512 MiB` (`2.365648`, `-0.027613` nats), and all-resident `R00 @ 2048 MiB` (`2.346454`, `-0.008419` nats) at equal bytes (`driver = 31.07 GB`, `prefill = 177.8s`, `decode = 15.21 tok/s`, `wall = 211.9s`).
+- **A2 (`32K @ 1024 MiB`, `R11 + hybrid`, `sdpa = 1 / 2 / 3`):** All three SDPA optimization stages (`1`=single `exp2`, `2`=+K/V overlap, `3`=+GQA-6 KV sharing) produced **bit-exact identical NLL/PPL (`2.340027` / `10.3815`)** and identical routing/bg counts (`avg_bg_nodes = 235.31`, `ckv_hits = 1,285,376`), trimming prefill from `179.17s → 177.40s → 171.97s` (`-7.20s`) and lifting decode from `15.10 → 15.34 → 15.34 tok/s`.
+- **A3 (`32K @ 1024 MiB`, `sdpa=3`, 8-Bucket GPU Prefill Profile; `prefill_gpu_kernel_ms = 171,212.0 ms`, `NLL = 2.340027`):**
+
+| Prefill Bucket (`32K`, `Q_tile=64`, `sdpa=3`) | GPU Time (`ms`) | Share of Kernel Time | Attribution |
+|---|---:|---:|---|
+| `gdn_layers` | `103,434.0` | `60.4%` | Dense linear projections & GDN recurrences |
+| `lower_enc_proj` | `30,363.3` | `17.7%` | Lower-encoder dense projections |
+| `enc_roll` (encoder rollover / residual dense prefill) | `12,908.2` | `7.5%` | Encoder rollover dense projections |
+| **Subtotal: Dense-Linear Amplification** | **`146,705.6`** | **`85.7%`** | **Primary prefill bottleneck (`Q_tile=64` small-M matmul + redundant lower-encoder passes → targets G5.2 W8A8-PC + larger `Q_tile`)** |
+| `p6_submod_select_bg_emit` | `9,998.5` | `5.8%` | GPU submodular selector & BG emit |
+| `p6_sdpa_frontier` | `9,042.2` | `5.3%` | Frontier SDPA (already Stage-3 GQA-6) |
+| `p6_stage1_extrema_shortlist` | `3,907.8` | `2.3%` | Stage-1 extrema & shortlist |
+| `p6_stage2_score` | `1,438.6` | `0.8%` | Stage-2 resident INT8 scoring |
+| `cache_dir_blits_sync` + `block_commit_summary_quant` | `448.9` | `0.3%` | Cache metadata & summary updates |
+
+### 6.2 Stage B (`64K @ 1024 MiB`, win0) — `normalized_all_layer` & G4.1 Selective Background U-Curve
+
+All three Stage B arms ran at **zero extra GPU memory** (`tracked = 30.805 GB`, `driver = 32.084 GB`, `ckv_hits = 2,333,952 / 2,333,952` [`100%` K=32], `bg_ovf = 0`) on `p6_dev_64k_fineweb_edu_000` (`native_hybrid_exact` = `1.620978 / 5.0580`, `R00@2048MiB` = `1.659502 / 5.2567`, `R00@1024MiB` = `1.692560 / 5.4334`, G3 `R11+hybrid@1024MiB` = `1.687556 / 5.4062`):
+
+| Arm (`64K @ 1024 MiB`, `R11 + normall + sdpa=3`) | `bg_expand_budget` | Pooled NLL | PPL | Δ vs `R00@1024` (nats / %) | Share of `1024→2048` Cliff Recovered | `avg_bg_nodes` | Prefill / Decode / Wall |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **B1** (`normall`, `budget=0`) | `0` | `1.683490` | `5.3843` | `-0.009070` (`-0.90%`) | `27.4%` (`-0.0041` vs `hybrid`) | `293.00` | `359.6s` / `14.00 tok/s` / `396.6s` |
+| **B2a (`budget=120`, WINNER)** | **`120`** | **`1.676432`** | **`5.3464`** | **`-0.016128` (`-1.60%`)** | **`48.8%`** (at `0 B` extra!) | `404.65` | `364.9s` / `13.65 tok/s` / `402.9s` |
+| **B2b** (`budget=240`) | `240` | `1.685083` | `5.3929` | `-0.007477` (`-0.74%`) | `22.6%` (`+0.0087` reg. vs `120`) | `513.09` | `370.1s` / `13.34 tok/s` / `409.0s` |
+
+- **Stacking Summary at `64K @ 1024 MiB` (Zero Extra Bytes):** `R00` (`1.692560`) → `R11+hybrid` (`1.687556`, `-0.0050`) → `R11+normall` (`1.683490`, `-0.0091`) → **`R11+normall+bg120` (`1.676432`, `-0.0161 nats` = `48.8%` of the entire `1024→2048 MiB` eviction cliff recovered at zero extra memory!)**.
+- **G4.1 U-Curve & G5.2 Motivation:** Expanding beyond `budget=120` to `240` (`513.1` nodes) regresses by `+0.0087` nats, locating the selective-expansion sweet spot around `budget ≈ 64–120`. Meanwhile, A3's 8-bucket profile proved **85.7%** of prefill kernel time is dense-linear projection amplification (`gdn_layers` + `lower_enc_proj` + `enc_roll`), directly motivating **G5.2** (`--p7-fast-prefill` W8A8-PC + larger `Q_tile`) before running `128K` and multi-window dev sweeps.
