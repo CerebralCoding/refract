@@ -2,7 +2,7 @@
 
 - **Branch / Binary:** `exp/wsp-phase7` commit `698d83b14a5271c7be70b8775ab3fcf7580cc2fe`, pinned ReleaseFast binary `refract-convert-p7-g1` (SHA-256 `66f0cdb3f74197ec151372036114d962ed98e8b7351439c5bd04bc8b1672356e`)
 - **Data Scope:** Strictly **DEV partition only** (`phase6_dev_manifest.json`, SHA-256 `a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312`); zero holdout access.
-- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`45` records: `6` G1.1 + `19` G2-A + `12` G3 + `8` G4.1/G5.1).
+- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`53` records: `6` G1.1 + `19` G2-A + `12` G3 + `8` G4.1/G5.1 + `8` G5.2).
 - **Executive Verdict:** The `32K`–`128K` Phase VI perplexity cliff is **causally proven to be driven by Stage-1 shortlist eviction saturation starving Stage-2 exact-block delivery**—previously invisible because `ckv_misses = 0`, `sel_ev = 0`, and `bg_ovf = 0` masked eviction drops. Under 50% cache capacity (`32K @ 512 MiB`), **91.02% of decode Stage-1 shortlist entries are evicted**, exhausting 100% of remaining resident slots and collapsing exact delivery to **`11.47 / 32` blocks/step**. At `64K`, expanding `cap` from `1024 MiB` to `2048 MiB` recovers **`-0.0331 nats` (`47.6%` of the entire 64K gap)**, leaving a **`+0.0365`–`+0.0377 nats` (`+3.7%`–`+3.8%` PPL)** all-resident residual attributable to `K=32` + single-mean `hier_adaptive` background approximation.
 
 ---
@@ -154,3 +154,65 @@ All three Stage B arms ran at **zero extra GPU memory** (`tracked = 30.805 GB`, 
 
 - **Stacking Summary at `64K @ 1024 MiB` (Zero Extra Bytes):** `R00` (`1.692560`) → `R11+hybrid` (`1.687556`, `-0.0050`) → `R11+normall` (`1.683490`, `-0.0091`) → **`R11+normall+bg120` (`1.676432`, `-0.0161 nats` = `48.8%` of the entire `1024→2048 MiB` eviction cliff recovered at zero extra memory!)**.
 - **G4.1 U-Curve & G5.2 Motivation:** Expanding beyond `budget=120` to `240` (`513.1` nodes) regresses by `+0.0087` nats, locating the selective-expansion sweet spot around `budget ≈ 64–120`. Meanwhile, A3's 8-bucket profile proved **85.7%** of prefill kernel time is dense-linear projection amplification (`gdn_layers` + `lower_enc_proj` + `enc_roll`), directly motivating **G5.2** (`--p7-fast-prefill` W8A8-PC + larger `Q_tile`) before running `128K` and multi-window dev sweeps.
+
+---
+
+## 7. Gate G5.2: Fast Prefill Acceleration, `128K` Breakthrough, Strict-Causality Audit & M5 Max Bandwidth Roofline
+
+Executed strictly on **DEV** (`refract-convert-p7-g5_2`, SHA-256 `51b0465e26572def34e55d655aef160a030216b1621eaba5e863901a9cbb4422`, commit `1c87afb2d5b7acc79833695d21629c785fd4fed1`; `8` Part 1 + Part 2 records appended to [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl)). G5.2 fuses `[pref_in; tok_in]` W8A8-PC prefill projections, enables `Q_tile ∈ {256, 512}` (with `Q_route = 16`), upgrades GDN prefill to WY-64, and moves submodular top-K + cursor BG emission into FP16 threadgroup SRAM.
+
+### 7.1 Part 1 — `32K` & `64K @ 1024 MiB` Speed & Parity (`win0`, `R11 + normall + sdpa=3 + --p7-fast-prefill`)
+
+| Suite (`win0`) | Arm (`cap = 1024 MiB`) | Pooled NLL | PPL | Δ vs Fast-Native (nats / %) | Prefill (`s`, speedup vs `Q=64`) | Decode (`tok/s` / `p50 ms`) | Wall (`s`) | `m_peak` / `driver` (`GB`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`32K`** | `native_hybrid_exact` (`i8`, `k=64`) | `2.320247` | `10.1782` | ref | `33.04s` | `18.44` / `53.97` | `62.81s` | `31.62` / `30.29` |
+| **`32K`** | **`P1a` (`Q=256`, `bg=0`, BEST)** | **`2.325478`** | **`10.2316`** | **`+0.005231` (`+0.52%`)** | **`64.19s` (`2.68×`)** | **`15.76` / `60.80`** | `97.12s` | `35.64` / `31.64` |
+| **`32K`** | `P1b` (`Q=256`, `bg=120`) | `2.326631` | `10.2434` | `+0.006384` (`+0.64%`) | `66.36s` (`2.59×`) | `15.39` / `62.32` | `100.04s` | `35.64` / `31.64` |
+| **`32K`** | `P1c` (`Q=512`, `bg=0`) | `2.332960` | `10.3084` | `+0.012713` (`+1.28%`) | `62.67s` (`2.74×`) | `15.76` / `60.85` | `95.60s` | `36.09` / `31.67` |
+| **`32K`** | `P1d` (`Q=256`, `bg=0`, `--router-refresh 2`) | `2.325478` | `10.2316` | **bit-exact** w/ `P1a` | `64.20s` | `15.75` / `60.80` | `97.15s` | `35.64` / `31.64` |
+| **`64K`** | `native_hybrid_exact` (`i8`, `k=64`) | `1.620978` | `5.0580` | ref | `101.02s` | `17.42` / `57.23` | `131.87s` | `33.92` / `31.45` |
+| **`64K`** | **`P1e` (`Q=256`, `bg=120`)** | **`1.671431`** | **`5.3198`** | `+0.050453` (`+5.18%`; **`-0.0211` vs `R00@1024` = `63.9%` cliff recovery**) | **`148.69s` (`2.45×`, `1.47×` of fast-nat)** | **`14.40` / `66.75`** | `184.68s` | `36.82` / `32.11` |
+
+- `Q_tile = 256` delivers `2.45×`–`2.68×` prefill speedup over `Q_tile = 64` (`172.0s → 64.2s` at `32K`; `364.9s → 148.7s` at `64K`, **`4.02×` faster than Vanilla Native `597.4s`**) while cutting decode latency `-2.0 ms` at `32K` (`62.8 → 60.8 ms`) and `-4.2 ms` at `64K` (`71.0 → 66.7 ms`).
+- `P1d` confirmed that `p6_g2b_ckv_i8` ignored legacy `router_refresh_interval` during decode in `1c87afb2` (bit-exact with `P1a`), motivating the dedicated opt-in `--p6-decode-router-refresh` per-layer route cache.
+
+### 7.2 Part 2 — `128K` DEV Sentinel Breakthrough (`p6_dev_128k_fineweb_edu_000`)
+
+| Arm (`128K`, `prompt=131,072`, `cont=512`) | Pooled NLL | PPL | Δ vs Fast-Native (nats / %) | `sl_res / sl_tot` | `sel / full_K` | Prefill (`s`, ratio) | Decode (`tok/s` / `p50 ms`) | Wall (`s`, ratio) | Tracked / Driver / Peak (`GB`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`P2a` `native_hybrid_exact` (`i8`, `k=64`)** | `1.544685` | `4.6865` | ref | — | exact | `357.53s` (`1.00×`) | `15.84` / `62.85` | `391.48s` (`1.00×`) | `33.77` / `33.78` / `38.57` |
+| **`P2b` `R00 @ 1024 MiB` (`Q=256`, `bg=0`)** | `1.765999` | `5.8474` | `+0.221314` (`+24.77%`) | `4.71M / 17.63M` (**`26.7%`**) | `1.62M / 4.43M` (**`36.5%`**) | **`292.71s` (`0.82×`)** | `14.35` / `67.38` | `330.27s` (`0.84×`) | `31.78` / `33.06` / `39.16` |
+| **`P2c` P7 Winner `@ 1024 MiB`** (`R11+normall+sdpa=3+bg=120+fast+Q=256`) | **`1.572306`** | **`4.8177`** | **`+0.027621` (`+2.80%`!)** | `17.63M / 30.42M` (**`100%` L=128 filled**) | `4.43M / 4.43M` (**`100.0%` K=32**) | **`346.86s` (`0.97×` — FASTER!)** | `13.15` / `73.43` (`0.83×`) | **`386.53s` (`0.99×` — FASTER!)** | **`31.78` / `33.06` / `39.16` (`-1.99 GB` trk, `-0.72 GB` drv vs fast-nat; `0 B` extra vs `R00`)** |
+
+- **87.52% 128K Cliff Recovery at Zero Extra Bytes:** P7 Winner eliminates **`-0.193693 nats` (`-17.61%` PPL, `5.8474 → 4.8177`)** vs `R00 @ 1024 MiB` — recovering **`87.52%`** of the entire `128K` gap to `native_hybrid_exact` at bit-identical `tracked_bytes` (`31,778,012,020 B`) and `driver_bytes` (`33,056,964,608 B`) with `bg_overflow_drops = 0` (`avg_bg_nodes = 423.50`).
+- **Simultaneous Speed & Memory Crossover at `128K`:** At `128K`, P7 Winner surpasses `native_hybrid_exact` on **prefill (`346.86s` vs `357.53s`, `0.970×`)**, **end-to-end wall time (`386.53s` vs `391.48s`, `0.987×`)**, and **steady-state GPU memory (`-1.99 GB` tracked, `-0.72 GB` driver)**.
+
+### 7.3 Independent Strict-Causality & `Q_tile` Shift Audit (`verifier` Read-Only Inspection)
+
+Independent code and ledger inspection across `src/metal/photon_runtime.zig`, `kernels/{photon_int8,qwen38_gdn,photon_ops}.metal`, and `g4_g5`/`g5_2` ledgers verified:
+
+1. **100% Strictly Causal — Zero Future-Token Leakage:**
+   - **W8A8-PC quantization:** strictly 1 threadgroup per row (`inv_rms` and `row_amax` per row; zero cross-row mixing across `[pref_in; tok_in]`).
+   - **Fused GDN (`encodeGdnFusedPrefTokLayer`):** prefix rows `[0..pref_rows)` run stateless chunked GDN with per-chunk zero-reset barrier; token rows `[pref_rows..combined_rows)` run strictly causal conv + WY-64 recurrence.
+   - **SWA ring & SDPA:** `swa_ring_cap = max(W+1, W+B+Q_tile)` (`784` at `Q=256`, `1,040` at `Q=512`) prevents ring overwrite; every sub-group anchor satisfies `sub_h <= span_start - 16`, confirmed by bit-exact `p6_eligible_blocks_sum` (`49,107,216` at `32K`, `165,450,000` at `64K`) across all `Q_tile` values; SDPA masks `local_keys = p - h + 1`.
+   - **Lower-encoder `cond_l1` & cache timing:** `cond_l1` is computed at `c_1=4, c_2=16` before the `Q_tile` loop; `p6_xlayer_tile_base` snapshots strictly `< span_start`; `p6_cache_dir` ingestion and salience updates run strictly after tile completion (affecting only future tiles `>= span_end`).
+2. **Causal Explanation of `-0.0145` (`32K Q=64→256`), `+0.0075` (`32K Q=256→512`), and `-0.0050` (`64K Q=64→256`) Shifts:**
+   - (a) `32K Q=64` (`2.340027`) used `causal_salience_hybrid` whereas `Q=256/512` used `normalized_all_layer_salience`;
+   - (b) Tile-granularity cadence of `p6_xlayer_tile_base` writeback and `recordAllLayerNormalizedSalience` (once per `Q_tile` before batch-ingesting `Q_tile/16` blocks) alters which marginal blocks remain resident under eviction — directly proven in `Q=256` vs `Q=512` (where only `Q_tile` changed): `elig_blocks`, `sl_res`, and `sel_res` are bit-identical, while evicted shortlist entries shifted `-26,882` (`286,510 → 259,628`) and `avg_bg_nodes` shifted `240.56 → 244.47`;
+   - (c) Switching prefill matmuls from W8A32 inline-FWHT to W8A8-PC + WY-64 FP16 NAX + FP16 `tg_probs` introduces `~1e-3` numeric drift that can flip marginal selections/evictions over 32K–64K tokens.
+
+### 7.4 M5 Max Unified-Memory Bandwidth Roofline Analysis
+
+Measured decode memory traffic on Apple M5 Max (`batch_size = 1`, `max_verify_tokens = 1`, no drafting) explains why short/medium-context decode is weight-bandwidth-bound while WSP's advantage grows monotonically with context length:
+
+| Suite (`win0`) | Comparator | `m_init` Weights (`GB`) | `tracked` (`GB`) | Non-Weight KV+State Share | Measured Decode (`tok/s` / `p50 ms`) | Effective Stream (`GB/s`) | WSP G5.2 Ratio vs Comparator (Prefill / Decode) |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`32K`** | Vanilla Native `i8` | `~28.32` | `30.05` | `~5.8%` | `12.50` / `79.97` | `376` | **`2.43×` prefill / `1.26×` decode** (`64.2s`, `15.76 tok/s`) |
+| **`32K`** | Fast Native (`hybrid_exact`) | `28.32` | `30.28` | **`6.5%`** (`6.8%` of weights) | `18.44` / `53.97` | `558` | `0.51×` prefill / `0.85×` decode (`+6.8 ms`) |
+| **`64K`** | Vanilla Native `i8` | `~28.33` | `31.14` | `~9.0%` | `9.22` / `108.37` | `287` | **`4.02×` prefill / `1.56×` decode** (`148.7s`, `14.40 tok/s`) |
+| **`64K`** | Fast Native (`hybrid_exact`) | `28.33` | `31.44` | `9.9%` (`11.0%` of weights) | `17.42` / `57.23` | `548` | `0.68×` prefill / `0.83×` decode (`+9.5 ms`) |
+| **`128K`** | Fast Native (`hybrid_exact`) | `28.33` | `33.77` | **`16.1%`** (`19.2%` of weights) | `15.84` / `62.85` | `535` | **`1.03×` prefill (`0.97×` time) / `0.83×` decode / `1.01×` wall / `-1.99 GB` tracked** |
+
+- **Physical Weight-Streaming Bound at `32K`:** `native_hybrid_exact` at `18.44 tok/s` (`53.97 ms/tok`) already sustains `~558 GB/s` effective traffic (`~522 GB/s` from `28.32 GB` 27B weights alone — ~88%+ of practical M5 Max weight-streaming bandwidth), while the entire `32K` INT8 KV + state delta is only `1.95 GB` (`6.5%` of total traffic / `6.8%` of weights, `~3.5 ms/tok`). Even a zero-overhead sparse attention engine (`0 ms` KV/router) could reach at most `~19.7–20.0 tok/s` (`~1.07×–1.08×`), making a `>= 1.2×` decode speedup over `native_hybrid_exact` (`>= 22.1 tok/s`, `< 45.2 ms`, `> 627 GB/s` for weights alone) physically impossible at `32K` under batch-1, non-speculative 27B HINT8 weights.
+- **Residual WSP Decode Overhead (`+6.8 ms` at `32K`, `+9.5 ms` at `64K`, `+10.6 ms` at `128K`):** Decomposes into (1) `~5.0–5.5 ms/tok` from the 4-kernel P6 decode router across 16 layers (plus BG expansion at `64K`/`128K`), (2) `~1.0–1.5 ms/tok` from unstacked GDN/QKV decode GEMVs vs `hybrid_photon.zig`, and (3) `+1.55 GB` extra candidate-model weights (`m_init = 29.88 GB` vs native `28.33 GB`, `~2.8 ms/tok` at `558 GB/s`).
+- **Regime Summary:** Against **Vanilla Native `i8`**, WSP G5.2 already achieves **`1.26×` decode / `2.43×` prefill at `32K`** and **`1.56×` decode / `4.02×` prefill at `64K`**. Against **Fast Native (`native_hybrid_exact`)**, WSP G5.2 achieves the **full prefill (`0.97×`), wall-time (`0.99×`), and memory (`-1.99 GB` tracked, `-0.72 GB` driver) crossover at `128K`** while holding PPL within `+2.80%` at a fixed `1024 MiB` KV cap.

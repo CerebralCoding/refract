@@ -40,6 +40,8 @@
     "g2_docs_commit_sha": "afaedfae8a21b58f51739a25b4e6e67773c60d95",
     "g4_g5_commit_sha": "9acde8024986fb9952f679a346ed7addddf8afab",
     "g3_docs_commit_sha": "7abca95ac3ba33584a99d7c1448acd5947c03aea",
+    "g5_2_commit_sha": "1c87afb2d5b7acc79833695d21629c785fd4fed1",
+    "g4_g5_docs_commit_sha": "ac483f3b6dc10bb2d623c27826792678b0339aad",
     "parent_1_exp_wsp_sha": "4121cc217ae6dc255d86a60b6c280e3888d6585c",
     "parent_2_main_sha": "b0c35c74cd80407a67392012586a0327f12ceb82",
     "merge_base_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
@@ -95,6 +97,28 @@
   "g4_g5_test_receipts": {
     "git_sha": "9acde8024986fb9952f679a346ed7addddf8afab",
     "P7_filter": { "passed": 20, "total": 20, "root_1": 19, "root_2": 1, "gpu_leaks": 0 },
+    "P6_filter": { "passed": 59, "total": 59, "root_1": 58, "root_2": 1 },
+    "AWSP_P5_filter": { "passed": 77, "total": 77, "root_1": 76, "root_2": 1 },
+    "diff_check_clean": true
+  },
+  "g5_2_binaries": {
+    "refract_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract",
+      "git_sha": "1c87afb2d5b7acc79833695d21629c785fd4fed1",
+      "build_flags": "zig build -Doptimize=ReleaseFast",
+      "file_sha256": "b3260bd15fe6b529ea0c878a37aefc3e5f4be2b0b47e9b1eaf6371cf2edb5579"
+    },
+    "refract_convert_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract-convert-p7-g5_2",
+      "cache_build_path": "/Users/sebastian/Developer/refract-wsp-phase7/.zig-cache/o/1f1c73d2be0186cee4acd7652c6758d1/refract-convert",
+      "git_sha": "1c87afb2d5b7acc79833695d21629c785fd4fed1",
+      "build_flags": "zig build convert -Doptimize=ReleaseFast",
+      "file_sha256": "51b0465e26572def34e55d655aef160a030216b1621eaba5e863901a9cbb4422"
+    }
+  },
+  "g5_2_test_receipts": {
+    "git_sha": "1c87afb2d5b7acc79833695d21629c785fd4fed1",
+    "P7_filter": { "passed": 24, "total": 24, "root_1": 23, "root_2": 1, "gpu_leaks": 0 },
     "P6_filter": { "passed": 59, "total": 59, "root_1": 58, "root_2": 1 },
     "AWSP_P5_filter": { "passed": 77, "total": 77, "root_1": 76, "root_2": 1 },
     "diff_check_clean": true
