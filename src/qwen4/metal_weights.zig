@@ -428,6 +428,60 @@ pub const MetalMtpWeights = struct {
     }
 };
 
+pub const MetalCoarse2LmHead = struct {
+    coarse_w: Buffer, // [vocab_size, d / 4] u8 (4 x 2-bit packed)
+    coarse_sb: Buffer, // [vocab_size, d / 64] half2 (scale, bias)
+    vocab_size: usize,
+    d: usize,
+
+    pub fn buildFromHint8(
+        device: *Device,
+        kernels: *const @import("metal_kernels.zig").Qwen4KernelLib,
+        lm_head: *const MetalHint8Weight,
+    ) MetalError!MetalCoarse2LmHead {
+        const vocab_size = lm_head.rows_per_expert;
+        const d = lm_head.cols;
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0) return error.InvalidThreadgroupSize;
+        var cw = try device.allocPrivate(vocab_size * (d / 4));
+        errdefer cw.deinit();
+        var csb = try device.allocPrivate(vocab_size * (d / 64) * 4);
+        errdefer csb.deinit();
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try kernels.encodeHint8ToCoarse2G64(
+                &enc,
+                lm_head.weightsSlice(),
+                lm_head.scalesSlice(),
+                metal.BufferSlice.whole(&cw),
+                metal.BufferSlice.whole(&csb),
+                vocab_size,
+                d,
+            );
+            enc.end();
+        }
+        _ = try cmd.commitAndWait(null, "qwen4_build_coarse2_lm_head");
+        return .{
+            .coarse_w = cw,
+            .coarse_sb = csb,
+            .vocab_size = vocab_size,
+            .d = d,
+        };
+    }
+
+    pub fn gpuBytes(self: *const MetalCoarse2LmHead) u64 {
+        return self.coarse_w.logical_bytes + self.coarse_sb.logical_bytes;
+    }
+
+    pub fn deinit(self: *MetalCoarse2LmHead) void {
+        self.coarse_sb.deinit();
+        self.coarse_w.deinit();
+    }
+};
+
 pub const Qwen4MetalWeights = struct {
     allocator: std.mem.Allocator,
     config: Qwen4Config,
@@ -437,18 +491,23 @@ pub const Qwen4MetalWeights = struct {
     hc_mixer: MetalHcWeights,
     lm_head: ?MetalHint8Weight = null,
     mtp: ?MetalMtpWeights = null,
+    mtp_coarse_lm_head: ?MetalCoarse2LmHead = null,
     vision: ?qwen38.vision.Qwen38VisionMetalWeights = null,
 
-    // Engram lookup source: either zero-VRAM mmap of `.rfrt` Zone 1 OR host pointer for synthetic tests.
+    // Engram lookup source: either zero-copy GPU buffer + mmap of `.rfrt` Zone 1 OR host pointer for synthetic tests.
+    engram_gpu_buf: ?Buffer = null,
     engram_mmap: ?Qwen4EngramMmap = null,
     engram_rfrt: ?Q4RfrtFile = null,
     engram_host_tables: ?[]const AffineG64HostMatrix = null,
     engram_hash_spec: ?config_mod.EngramHashSpec = null,
 
     pub fn deinit(self: *Qwen4MetalWeights) void {
+        // Release no-copy GPU buffer BEFORE `munmap` in `engram_mmap.deinit()`!
+        if (self.engram_gpu_buf) |*b| b.deinit();
         if (self.engram_mmap) |*m| m.deinit();
         if (self.engram_rfrt) |*f| f.deinit();
         if (self.vision) |*v| v.deinit();
+        if (self.mtp_coarse_lm_head) |*c| c.deinit();
         if (self.mtp) |*m| m.deinit();
         if (self.lm_head) |*lm| lm.deinit();
         self.hc_mixer.deinit();
@@ -459,14 +518,42 @@ pub const Qwen4MetalWeights = struct {
         self.config.deinit();
     }
 
+    pub fn hasGpuEngram(self: *const Qwen4MetalWeights) bool {
+        return self.engram_gpu_buf != null and self.engram_mmap != null;
+    }
+
+    pub fn ensureMtpCoarseLmHead(
+        self: *Qwen4MetalWeights,
+        device: *Device,
+        kernels: *const @import("metal_kernels.zig").Qwen4KernelLib,
+    ) !void {
+        if (self.mtp_coarse_lm_head != null) return;
+        if (self.mtp == null) return;
+        const lm = &(self.lm_head orelse return);
+        if ((lm.cols % 64) != 0) return;
+        self.mtp_coarse_lm_head = try MetalCoarse2LmHead.buildFromHint8(device, kernels, lm);
+    }
+
     pub fn gpuBytes(self: *const Qwen4MetalWeights) u64 {
         var total: u64 = self.embed_tokens.gpuBytes() + self.hc_mixer.gpuBytes();
         for (self.layers) |*l| total += l.gpuBytes();
         if (self.ple) |*p| total += p.gpuBytes();
         if (self.lm_head) |*lm| total += lm.gpuBytes();
         if (self.mtp) |*m| total += m.gpuBytes();
+        if (self.mtp_coarse_lm_head) |*c| total += c.gpuBytes();
         if (self.vision) |*v| total += v.totalWeightBytes();
         return total;
+    }
+
+    pub fn hashEngramBatchToRowIds(
+        self: *const Qwen4MetalWeights,
+        tokens: []const u32,
+        prev_tokens: []u32,
+        out_row_ids: []u32,
+    ) void {
+        if (self.engram_mmap) |*mm| {
+            mm.hashBatchToRowIds(tokens, prev_tokens, out_row_ids);
+        }
     }
 
     /// Looks up Engram N-gram embeddings for `tokens` into `out_f32` (`[tokens.len * ple_embed_dim]`),
@@ -1090,11 +1177,27 @@ pub const Qwen4MetalWeights = struct {
         }
         if (failed.load(.monotonic)) return error.TruncatedFile;
 
-        // Zero-VRAM CPU mmap of Zone 1 (Engram tables)
+        // Zone 1 (Engram tables): CPU mmap + automatic zero-copy GPU buffer when UMA working set has >= 24 GiB headroom!
         var engram_mmap: ?Qwen4EngramMmap = null;
         errdefer if (engram_mmap) |*m| m.deinit();
+        var engram_gpu_buf: ?Buffer = null;
+        errdefer if (engram_gpu_buf) |*b| b.deinit();
         if (cfg.has_ple) {
             engram_mmap = try Qwen4EngramMmap.init(&rfrt);
+            const mm = &engram_mmap.?;
+            var base_gpu_bytes: u64 = embed.gpuBytes() + hc_mixer.gpuBytes();
+            for (layers) |*l| base_gpu_bytes += l.gpuBytes();
+            if (ple) |*p| base_gpu_bytes += p.gpuBytes();
+            if (lm_head) |*lm| base_gpu_bytes += lm.gpuBytes();
+            if (mtp) |*m| base_gpu_bytes += m.gpuBytes();
+            if (vis) |*v| base_gpu_bytes += v.totalWeightBytes();
+            const engram_bytes: u64 = @intCast(mm.mapping.len);
+            const headroom_bytes: u64 = 24 * 1024 * 1024 * 1024;
+            if (engram_bytes <= device.info.max_buffer_length and
+                device.info.recommended_max_working_set_size >= base_gpu_bytes +| engram_bytes +| headroom_bytes)
+            {
+                engram_gpu_buf = device.allocSharedNoCopy(@constCast(mm.mapping.ptr), mm.mapping.len) catch null;
+            }
         }
 
         return .{
@@ -1107,6 +1210,7 @@ pub const Qwen4MetalWeights = struct {
             .lm_head = lm_head,
             .mtp = mtp,
             .vision = vis,
+            .engram_gpu_buf = engram_gpu_buf,
             .engram_mmap = engram_mmap,
             .engram_rfrt = if (cfg.has_ple) rfrt else blk: {
                 rfrt.deinit();

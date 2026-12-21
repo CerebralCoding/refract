@@ -370,7 +370,8 @@ fn runSingleTurn(
         tool_specs[i] = .{ .name = t.name, .parameters_json = t.parameters_json };
     }
 
-    if (parse_tools) {
+    const xml_tool_template = if (chat_template) |ct| ct.usesXmlToolCalls() else false;
+    if (parse_tools and !xml_tool_template) {
         switch (tool_choice) {
             .required => {
                 maybe_mask = try json_mask.ConstrainedJsonMask.initWithOptions(allocator, vocab_table, .tool_call_required, .{

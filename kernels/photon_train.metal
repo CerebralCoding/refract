@@ -4464,7 +4464,13 @@ kernel void teacher_block_attn_reduce_f32(
 // ===========================================================================
 
 static inline float train_stable_softplus_f32(float x) {
-    return (x > 20.0f) ? x : log(1.0f + exp(x));
+    if (x > 20.0f) return x;
+    if (x < -3.0f) {
+        // For x < -3.0f, u = exp(x) < 0.05f; avoid cancellation/log rounding in log(1.0f + u).
+        const float u = exp(x);
+        return u * fma(u, fma(u, fma(u, fma(u, 0.2f, -0.25f), 1.0f / 3.0f), -0.5f), 1.0f);
+    }
+    return log(1.0f + exp(x));
 }
 
 // ---------------------------------------------------------------------------

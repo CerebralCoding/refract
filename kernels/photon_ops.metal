@@ -2,6 +2,10 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+static inline float refract_safe_inv_scale_i8(float amax) {
+    return (amax > 0.0f && isfinite(amax)) ? precise::divide(127.0f, max(amax, 1e-20f)) : 0.0f;
+}
+
 // ---------------------------------------------------------------------------
 // Parameter blocks (explicit 4/8-byte aligned ABI matching src/metal/photon_kernels.zig)
 // ---------------------------------------------------------------------------
@@ -2087,8 +2091,8 @@ kernel void kv_cache_append_i8_f32(
     const float v_absmax = simd_max(local_v_max);
     const float k_scale = (k_absmax > 0.0f) ? (k_absmax / 127.0f) : 0.0f;
     const float v_scale = (v_absmax > 0.0f) ? (v_absmax / 127.0f) : 0.0f;
-    const float k_inv_scale = (k_absmax > 0.0f) ? (127.0f / k_absmax) : 0.0f;
-    const float v_inv_scale = (v_absmax > 0.0f) ? (127.0f / v_absmax) : 0.0f;
+    const float k_inv_scale = refract_safe_inv_scale_i8(k_absmax);
+    const float v_inv_scale = refract_safe_inv_scale_i8(v_absmax);
 
     if (simd_lane == 0u) {
         k_scales[scale_idx] = k_scale;
@@ -4807,8 +4811,8 @@ kernel void rope_qk_kv_append_i8_f32(
         const float v_absmax = simd_max(local_v_max);
         const float k_scale = (k_absmax > 0.0f) ? (k_absmax / 127.0f) : 0.0f;
         const float v_scale = (v_absmax > 0.0f) ? (v_absmax / 127.0f) : 0.0f;
-        const float k_inv_scale = (k_absmax > 0.0f) ? (127.0f / k_absmax) : 0.0f;
-        const float v_inv_scale = (v_absmax > 0.0f) ? (127.0f / v_absmax) : 0.0f;
+        const float k_inv_scale = refract_safe_inv_scale_i8(k_absmax);
+        const float v_inv_scale = refract_safe_inv_scale_i8(v_absmax);
 
         if (simd_lane == 0u) {
             k_scales[scale_idx] = k_scale;
@@ -4853,8 +4857,8 @@ kernel void rope_qk_kv_append_i8_f32(
         const float v_absmax = simd_max(local_v_max);
         const float k_scale = (k_absmax > 0.0f) ? (k_absmax / 127.0f) : 0.0f;
         const float v_scale = (v_absmax > 0.0f) ? (v_absmax / 127.0f) : 0.0f;
-        const float k_inv_scale = (k_absmax > 0.0f) ? (127.0f / k_absmax) : 0.0f;
-        const float v_inv_scale = (v_absmax > 0.0f) ? (127.0f / v_absmax) : 0.0f;
+        const float k_inv_scale = refract_safe_inv_scale_i8(k_absmax);
+        const float v_inv_scale = refract_safe_inv_scale_i8(v_absmax);
 
         if (simd_lane == 0u) {
             k_scales[scale_idx] = k_scale;

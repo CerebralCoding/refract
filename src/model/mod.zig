@@ -18,6 +18,7 @@ pub const SHA256_SIZE = schema.SHA256_SIZE;
 pub const ARCH_TAG = schema.ARCH_TAG;
 pub const ARCH_TAG_QWEN38_HYBRID = schema.ARCH_TAG_QWEN38_HYBRID;
 pub const ARCH_TAG_QWEN4_MOE = schema.ARCH_TAG_QWEN4_MOE;
+pub const ARCH_TAG_MUSE_GLIMMER = schema.ARCH_TAG_MUSE_GLIMMER;
 pub const RfrtArchKind = schema.RfrtArchKind;
 pub const peekRfrtArchKind = schema.peekRfrtArchKind;
 pub const isHint8EligibleTensor = schema.isHint8EligibleTensor;

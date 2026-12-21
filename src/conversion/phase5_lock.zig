@@ -260,7 +260,7 @@ pub fn computeRfrtIdentity(
             defer reader.deinit();
             break :blk phase4_corpus.digestToHex(reader.sha256);
         },
-        .qwen4_moe => return error.UnsupportedRfrtCheckpoint,
+        .qwen4_moe, .muse_glimmer => return error.UnsupportedRfrtCheckpoint,
     };
 
     return .{

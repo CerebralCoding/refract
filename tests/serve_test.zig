@@ -1021,7 +1021,7 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
             .num_hidden_layers = 4,
             .rms_norm_eps = 1e-6,
             .tie_word_embeddings = false,
-            .max_position_embeddings = 512,
+            .max_position_embeddings = 1024,
             .bos_token_id = 126,
             .eos_token_id = 126,
             .stop_token_ids = .{ 127, 126, 0, 0 },
@@ -1812,7 +1812,7 @@ test "SERVE-11: Qwen4 live loopback 4-way concurrent HTTP/1.1 SSE continuous bat
             .num_hidden_layers = 4,
             .rms_norm_eps = 1e-6,
             .tie_word_embeddings = false,
-            .max_position_embeddings = 512,
+            .max_position_embeddings = 1024,
             .bos_token_id = model.ByteTokenizer.BOS_ID,
             .eos_token_id = model.ByteTokenizer.EOS_ID,
             .stop_token_ids = .{ model.ByteTokenizer.EOS_ID, 0, 0, 0 },
@@ -2062,6 +2062,511 @@ test "SERVE-11: Qwen4 live loopback 4-way concurrent HTTP/1.1 SSE continuous bat
             }
             try testing.expectEqualSlices(u32, ref_s0.toks.items, got_s0.toks.items);
             try testing.expectEqualSlices(u32, ref_s1.toks.items, got_s1.toks.items);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn live), GPU RAM budget eviction, stochastic spec & 0 leaks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const muse = refract.muse;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        const n_layers: usize = 4;
+        const lts = try allocator.alloc(muse.LayerType, n_layers);
+        const thetas = allocator.alloc(f32, n_layers) catch |err| {
+            allocator.free(lts);
+            return err;
+        };
+        for (0..n_layers) |li| {
+            if (li == n_layers - 1) {
+                lts[li] = .full_attention;
+                thetas[li] = 0.0;
+            } else {
+                lts[li] = .sliding_attention;
+                thetas[li] = 500_000.0;
+            }
+        }
+        var cfg = muse.MuseConfig{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = n_layers,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .sliding_window = 16,
+            .max_position_embeddings = 1024,
+            .bos_token_id = 120,
+            .eos_token_id = 121,
+            .pad_token_id = 122,
+            .stop_token_ids = .{ 121, 123, 0, 0 },
+            .stop_token_count = 2,
+            .layer_types = lts,
+            .layer_rope_theta = thetas,
+            .has_vision = false,
+            .has_dflash2 = false,
+        };
+        defer cfg.deinit();
+
+        var host = try muse.MuseHostWeights.initSynthetic(allocator, cfg, 0x15_5EED);
+        defer host.deinit();
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try muse.rfrt_io.writeHostWeightsToRfrt(allocator, tmp.dir, io, "tiny_muse_serve.rfrt", &host);
+
+        var engine = try serve.MuseServeEngine.create(allocator, &device, tmp.dir, io, "tiny_muse_serve.rfrt", .{
+            .max_context_tokens = 1024,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .suffix,
+            .draft_k = 7,
+        });
+        defer engine.destroy();
+
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        // Prompt 1: 48 tokens (enough to trigger prefix cache >= 32)
+        var p1: [48]u32 = undefined;
+        for (&p1, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % 100);
+
+        // 1. Cold run
+        var s1 = Sink{ .alloc = allocator };
+        defer s1.toks.deinit(allocator);
+        const o1 = try engine.runRequest(.{
+            .prompt = &p1,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&s1), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 8), o1.tokens_emitted);
+        try testing.expect(engine.prefixCacheGpuBytes() > 0);
+        try testing.expect(engine.hasExactPrefixCacheHit(&p1));
+
+        // 2. Warm exact repeat -> 100% cached prompt tokens & bit-identical greedy output!
+        var s2 = Sink{ .alloc = allocator };
+        defer s2.toks.deinit(allocator);
+        const o2 = try engine.runRequest(.{
+            .prompt = &p1,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&s2), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p1.len, o2.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, s1.toks.items, s2.toks.items);
+
+        // 3. Multi-turn follow-up extending p1 + s1[0..7] -> live committed_tokens hit!
+        var p_mt: [60]u32 = undefined;
+        @memcpy(p_mt[0..p1.len], &p1);
+        for (p1.len..p_mt.len) |i| p_mt[i] = @intCast((i * 11 + 5) % 100);
+        var s_mt = Sink{ .alloc = allocator };
+        defer s_mt.toks.deinit(allocator);
+        const o_mt = try engine.runRequest(.{
+            .prompt = &p_mt,
+            .max_new_tokens = 4,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&s_mt), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expect(o_mt.cached_prompt_tokens >= p1.len);
+
+        // 4. Short-tail partial-prefix-hit -> warm-exact-hit determinism (both greedy & seeded stochastic):
+        // shares 40/46 tokens with p1 (`len < cached + 32`), verifying prefill_end_slot is ALWAYS saved
+        // so repeat gets an exact 46/46 hit and bit-identical trajectory (regression for chat-seed).
+        var p_short_g: [46]u32 = undefined;
+        @memcpy(p_short_g[0..40], p1[0..40]);
+        for (40..p_short_g.len) |i| p_short_g[i] = @intCast(70 + (i % 5));
+        var sg1 = Sink{ .alloc = allocator };
+        defer sg1.toks.deinit(allocator);
+        var sg2 = Sink{ .alloc = allocator };
+        defer sg2.toks.deinit(allocator);
+        const o_sg1 = try engine.runRequest(.{
+            .prompt = &p_short_g,
+            .max_new_tokens = 24,
+            .sampling = .{ .mode = .greedy, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sg1), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        const o_sg2 = try engine.runRequest(.{
+            .prompt = &p_short_g,
+            .max_new_tokens = 24,
+            .sampling = .{ .mode = .greedy, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sg2), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expect(o_sg1.cached_prompt_tokens < p_short_g.len);
+        try testing.expectEqual(p_short_g.len, o_sg2.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, sg1.toks.items, sg2.toks.items);
+
+        // 4b. Seeded stochastic determinism across short-tail partial-hit -> warm-exact-hit (`len < cached + 32`)
+        // Uses 10 uncached tokens (> small_m_limit=8 for d=256) so partial-hit solo (W8A8) and fresh batch (W8A8)
+        // share the exact same W8A8 numeric path and remain bit-identical across solo, exact-hit, and batch slots.
+        var p_seed: [50]u32 = undefined;
+        @memcpy(p_seed[0..40], p1[0..40]);
+        for (40..p_seed.len) |i| p_seed[i] = @intCast(50 + (i % 4));
+        var st1 = Sink{ .alloc = allocator };
+        defer st1.toks.deinit(allocator);
+        var st2 = Sink{ .alloc = allocator };
+        defer st2.toks.deinit(allocator);
+        const samp = generation.SamplingConfig{ .mode = .stochastic, .temperature = 0.7, .top_p = 0.9, .seed = 0x1234 };
+        const o_st1 = try engine.runRequest(.{
+            .prompt = &p_seed,
+            .max_new_tokens = 8,
+            .sampling = samp,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&st1), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        const o_st2 = try engine.runRequest(.{
+            .prompt = &p_seed,
+            .max_new_tokens = 8,
+            .sampling = samp,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&st2), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 40), o_st1.cached_prompt_tokens);
+        try testing.expectEqual(p_seed.len, o_st2.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 8), st1.toks.items.len);
+        try testing.expectEqualSlices(u32, st1.toks.items, st2.toks.items);
+
+        // 4b. Unseeded stochastic speculative decode (seed = 0) remains active and leak-free
+        var st_unseeded = Sink{ .alloc = allocator };
+        defer st_unseeded.toks.deinit(allocator);
+        _ = try engine.runRequest(.{
+            .prompt = &p1,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .stochastic, .temperature = 0.7, .top_p = 0.9, .seed = 0 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&st_unseeded), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 6), st_unseeded.toks.items.len);
+
+        // 5. Prefix cache GPU RAM budget eviction (1M-context OOM safety)
+        const one_slot_bytes = engine.prefixCacheGpuBytes() / @max(@as(u64, 1), engine.statsSnapshot().cached_prefix_slots);
+        engine.max_prefix_cache_gpu_bytes = one_slot_bytes + one_slot_bytes / 2;
+        var p_evict: [48]u32 = undefined;
+        for (&p_evict, 0..) |*t, i| t.* = @intCast((i * 13 + 19) % 100);
+        var s_ev = Sink{ .alloc = allocator };
+        defer s_ev.toks.deinit(allocator);
+        _ = try engine.runRequest(.{
+            .prompt = &p_evict,
+            .max_new_tokens = 2,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&s_ev), .push_fn = Sink.push },
+            .io = io,
+        }, &.{});
+        try testing.expect(engine.prefix_evictions >= 1);
+        try testing.expect(engine.prefixCacheGpuBytes() <= engine.max_prefix_cache_gpu_bytes);
+
+        // 6. Continuous batching parity + exact prefix cache hit in admitRequest (#18) + cross-slot seeded determinism
+        if (comptime serve.muse_backend.has_muse_batch_slots) {
+            var batch = try serve.muse_backend.MuseContinuousBatch.init(engine);
+            defer batch.deinit();
+            var b0 = Sink{ .alloc = allocator };
+            defer b0.toks.deinit(allocator);
+            var b1 = Sink{ .alloc = allocator };
+            defer b1.toks.deinit(allocator);
+            var tag0: u8 = 0;
+            var tag1: u8 = 1;
+            // `p_evict` is currently cached in `prefix_slots` -> MUST hit exact prefix cache (0 prefill tokens!)
+            try testing.expect(engine.hasExactPrefixCacheHit(&p_evict));
+            _ = try batch.admitRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 8,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&b0), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag0));
+            _ = try batch.admitRequest(.{
+                .prompt = &p_evict,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&b1), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag1));
+            var fin_buf: [serve.muse_backend.MAX_BATCH_SLOTS]serve.q38p_backend.BatchStepFinished = undefined;
+            var exact_batch_cached: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    const n_fin = try batch.stepPrefillBatch(128, &fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) {
+                            exact_batch_cached = fin.outcome.cached_prompt_tokens;
+                        }
+                    }
+                }
+                if (batch.hasDecodingSlots()) {
+                    const n_fin = try batch.stepDecode(&fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) {
+                            exact_batch_cached = fin.outcome.cached_prompt_tokens;
+                        }
+                    }
+                }
+            }
+            try testing.expectEqualSlices(u32, s1.toks.items, b0.toks.items);
+            try testing.expectEqual(@as(usize, 4), b1.toks.items.len);
+            try testing.expectEqual(p_evict.len, exact_batch_cached);
+            try testing.expectEqualSlices(u32, s_ev.toks.items, b1.toks.items[0..2]);
+
+            // Pure exact-hit burst (both slots exact cache hits -> 0 GPU prefill pass!)
+            var be0 = Sink{ .alloc = allocator };
+            defer be0.toks.deinit(allocator);
+            var be1 = Sink{ .alloc = allocator };
+            defer be1.toks.deinit(allocator);
+            _ = try batch.admitRequest(.{
+                .prompt = &p_evict,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&be0), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag0));
+            _ = try batch.admitRequest(.{
+                .prompt = &p_evict,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&be1), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag1));
+            var be0_cached: usize = 0;
+            var be1_cached: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    const n_fin = try batch.stepPrefillBatch(128, &fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag0))) be0_cached = fin.outcome.cached_prompt_tokens;
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) be1_cached = fin.outcome.cached_prompt_tokens;
+                    }
+                }
+                if (batch.hasDecodingSlots()) {
+                    const n_fin = try batch.stepDecode(&fin_buf);
+                    for (fin_buf[0..n_fin]) |fin| {
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag0))) be0_cached = fin.outcome.cached_prompt_tokens;
+                        if (fin.user_ctx == @as(*anyopaque, @ptrCast(&tag1))) be1_cached = fin.outcome.cached_prompt_tokens;
+                    }
+                }
+            }
+            try testing.expectEqual(p_evict.len, be0_cached);
+            try testing.expectEqual(p_evict.len, be1_cached);
+            try testing.expectEqualSlices(u32, b1.toks.items, be0.toks.items);
+            try testing.expectEqualSlices(u32, b1.toks.items, be1.toks.items);
+
+            // Cross-slot seeded stochastic determinism (slot 0 vs slot 1 vs solo st1)
+            var bs0 = Sink{ .alloc = allocator };
+            defer bs0.toks.deinit(allocator);
+            var bs1 = Sink{ .alloc = allocator };
+            defer bs1.toks.deinit(allocator);
+            _ = try batch.admitRequest(.{
+                .prompt = &p_seed,
+                .max_new_tokens = 8,
+                .sampling = samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&bs0), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag0));
+            _ = try batch.admitRequest(.{
+                .prompt = &p_seed,
+                .max_new_tokens = 8,
+                .sampling = samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&bs1), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag1));
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    _ = try batch.stepPrefillBatch(128, &fin_buf);
+                }
+                if (batch.hasDecodingSlots()) {
+                    _ = try batch.stepDecode(&fin_buf);
+                }
+            }
+            try testing.expectEqualSlices(u32, st1.toks.items, bs0.toks.items);
+            try testing.expectEqualSlices(u32, st1.toks.items, bs1.toks.items);
+
+            // Greedy + penalties parity across solo GPU penalty verify path and continuous batching
+            const pen_samp = generation.SamplingConfig{
+                .mode = .greedy,
+                .presence_penalty = 0.6,
+                .frequency_penalty = 0.25,
+                .repetition_penalty = 1.15,
+            };
+            var sp_solo = Sink{ .alloc = allocator };
+            defer sp_solo.toks.deinit(allocator);
+            const o_sp_solo = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = pen_samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_solo), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 12), o_sp_solo.tokens_emitted);
+
+            var sp_batch = Sink{ .alloc = allocator };
+            defer sp_batch.toks.deinit(allocator);
+            _ = try batch.admitRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = pen_samp,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_batch), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag0));
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    _ = try batch.stepPrefillBatch(128, &fin_buf);
+                }
+                if (batch.hasDecodingSlots()) {
+                    _ = try batch.stepDecode(&fin_buf);
+                }
+            }
+            try testing.expectEqualSlices(u32, sp_solo.toks.items, sp_batch.toks.items);
+
+            // Unseeded stochastic + penalties (exercises GPU Top-K + sum_exp + penalty verify path)
+            var sp_stoch = Sink{ .alloc = allocator };
+            defer sp_stoch.toks.deinit(allocator);
+            const o_sp_stoch = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = .{
+                    .mode = .stochastic,
+                    .temperature = 0.9,
+                    .top_p = 0.95,
+                    .top_k = 32,
+                    .presence_penalty = 0.5,
+                    .repetition_penalty = 1.1,
+                },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_stoch), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 12), o_sp_stoch.tokens_emitted);
+
+            // Unseeded stochastic without penalties (exercises monotonic Top-K softcap skip fast path)
+            var sp_stoch_nopen = Sink{ .alloc = allocator };
+            defer sp_stoch_nopen.toks.deinit(allocator);
+            const o_sp_nopen = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = .{
+                    .mode = .stochastic,
+                    .temperature = 1.0,
+                    .top_p = 0.95,
+                    .top_k = 32,
+                },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sp_stoch_nopen), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 12), o_sp_nopen.tokens_emitted);
+
+            // Verify SWA rollback slack (> 0 past sliding_window=4) + GuestScope isolation (0 cache clobber)
+            engine.max_prefix_cache_gpu_bytes = 64 * 1024 * 1024;
+            var p_long: [544]u32 = undefined;
+            for (&p_long, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % 100);
+            var s_long = Sink{ .alloc = allocator };
+            defer s_long.toks.deinit(allocator);
+            const o_long = try engine.runRequest(.{
+                .prompt = &p_long,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_long), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 4), o_long.tokens_emitted);
+            try testing.expect(engine.hasExactPrefixCacheHit(&p_long));
+
+            // Disjoint short request must route to GuestScope without clobbering main `p_long` prefix!
+            var p_guest: [48]u32 = undefined;
+            for (&p_guest, 0..) |*t, i| t.* = @intCast(100 + (i % 15));
+            var s_guest = Sink{ .alloc = allocator };
+            defer s_guest.toks.deinit(allocator);
+            const o_guest = try engine.runRequest(.{
+                .prompt = &p_guest,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_guest), .push_fn = Sink.push },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 4), o_guest.tokens_emitted);
+            try testing.expectEqual(@as(u64, 1), engine.statsSnapshot().guest_requests_served);
+            try testing.expect(engine.hasExactPrefixCacheHit(&p_long));
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);

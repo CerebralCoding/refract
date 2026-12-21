@@ -11,6 +11,10 @@
 
 using namespace metal;
 
+static inline float refract_safe_inv_scale_i8(float amax) {
+    return (amax > 0.0f && isfinite(amax)) ? precise::divide(127.0f, max(amax, 1e-20f)) : 0.0f;
+}
+
 // ---------------------------------------------------------------------------
 // Parameter block (32-byte aligned ABI matching src/metal/int8_kernels.zig)
 // ---------------------------------------------------------------------------
@@ -1493,9 +1497,8 @@ static inline void quantize_store_i8_b256(
         local_max = max(local_max, fabs(v[i]));
     }
     const float block_max = simd_max(local_max);
-    const float safe_max = max(block_max, 1e-20f);
-    const float scale = (block_max > 0.0f) ? precise::divide(block_max, 127.0f) : 0.0f;
-    const float inv_scale = (block_max > 0.0f) ? precise::divide(127.0f, safe_max) : 0.0f;
+    const float scale = (block_max > 0.0f && isfinite(block_max)) ? precise::divide(block_max, 127.0f) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(block_max);
 
     const char4 q0 = char4(
         static_cast<int8_t>(clamp(rint(v[0] * inv_scale), -127.0f, 127.0f)),
@@ -1795,7 +1798,7 @@ kernel void fwht_quantize_i8_pc_f32(
 
         const float row_amax = sg_amax[0];
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
         if (simd_id < params.num_blocks) {
             const uint col_base = simd_id * 256u + simd_lane * 8u;
             const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
@@ -1842,7 +1845,7 @@ kernel void fwht_quantize_i8_pc_f32(
         float row_amax = 0.0f;
         for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
         nb = 0u;
         for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
@@ -1893,7 +1896,7 @@ kernel void fwht_quantize_i8_pc_f32(
     float row_amax = 0.0f;
     for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
     const float scale = row_amax / 127.0f;
-    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
     for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
@@ -1980,7 +1983,7 @@ kernel void silu_mul_fwht_i8_pc_f32(
 
         const float row_amax = sg_amax[0];
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
         nb = 0u;
         for (uint g = simd_id; g < params.num_blocks && nb < 4u; g += simd_groups, ++nb) {
@@ -2036,7 +2039,7 @@ kernel void silu_mul_fwht_i8_pc_f32(
     float row_amax = 0.0f;
     for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
     const float scale = row_amax / 127.0f;
-    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
     for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
@@ -2161,7 +2164,7 @@ kernel void quantize_f32_pc_from_part_amax(
     }
     const float row_amax = simd_max(pmax);
     const float scale = row_amax / 127.0f;
-    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
     const uint g = tg_x * simd_groups + simd_id;
     if (g < params.num_blocks) {
@@ -2238,7 +2241,7 @@ kernel void sigmoid_gate_fwht_quantize_i8_pc_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float row_amax = sg_amax[0];
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
         if (simd_id < params.num_blocks) {
             const uint col_base = simd_id * 256u + simd_lane * 8u;
             const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
@@ -2293,7 +2296,7 @@ kernel void sigmoid_gate_fwht_quantize_i8_pc_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float row_amax = sg_amax[0];
     const float scale = row_amax / 127.0f;
-    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(row_amax);
     nb = 0u;
     for (uint g = simd_id; g < params.num_blocks && nb < 4u; g += simd_groups, ++nb) {
         const uint col_base = g * 256u + simd_lane * 8u;
@@ -2623,7 +2626,7 @@ kernel void rmsnorm_fwht_quantize_i8_pc_f32(
 
         const float row_amax = sg_amax[0];
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
         if (simd_id < params.num_blocks) {
             const uint col_base = simd_id * 256u + simd_lane * 8u;
             *(device packed_char4*)(dst_row + col_base) = packed_char4(
@@ -2695,7 +2698,7 @@ kernel void rmsnorm_fwht_quantize_i8_pc_f32(
         float row_amax = 0.0f;
         for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
         nb = 0u;
         for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
@@ -2746,7 +2749,7 @@ kernel void rmsnorm_fwht_quantize_i8_pc_f32(
     float row_amax = 0.0f;
     for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
     const float scale = row_amax / 127.0f;
-    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
     for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
@@ -2870,7 +2873,7 @@ kernel void residual_add_rmsnorm_fwht_i8_pc_f32(
 
         const float row_amax = sg_amax[0];
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
         if (simd_id < params.num_blocks) {
             const uint col_base = simd_id * 256u + simd_lane * 8u;
             *(device packed_char4*)(dst_row + col_base) = packed_char4(
@@ -2945,7 +2948,7 @@ kernel void residual_add_rmsnorm_fwht_i8_pc_f32(
         float row_amax = 0.0f;
         for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
         const float scale = row_amax / 127.0f;
-        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
         nb = 0u;
         for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
@@ -2996,7 +2999,7 @@ kernel void residual_add_rmsnorm_fwht_i8_pc_f32(
     float row_amax = 0.0f;
     for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
     const float scale = row_amax / 127.0f;
-    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    const float inv_scale = refract_safe_inv_scale_i8(row_amax);
 
     for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
@@ -6344,9 +6347,8 @@ static inline void matmul_i8_hint8_inline_impl(
                     #pragma clang loop unroll(full)
                     for (uint i = 0u; i < 8u; ++i) local_max = max(local_max, fabs(v[i]));
                     const float block_max = simd_max(local_max);
-                    const float safe_max = max(block_max, 1e-20f);
                     const float scale = (block_max > 0.0f) ? precise::divide(block_max, 127.0f) : 0.0f;
-                    const float inv_scale = (block_max > 0.0f) ? precise::divide(127.0f, safe_max) : 0.0f;
+                    const float inv_scale = refract_safe_inv_scale_i8(block_max);
                     if (simd_lane == 0u) xs_tg[r] = scale;
                     const uint dst_off = r * 256u + simd_lane * 8u;
                     #pragma clang loop unroll(full)
@@ -6430,9 +6432,8 @@ static inline void matmul_i8_hint8_inline_impl(
                     #pragma clang loop unroll(full)
                     for (uint i = 0u; i < 8u; ++i) local_max = max(local_max, fabs(v[i]));
                     const float block_max = simd_max(local_max);
-                    const float safe_max = max(block_max, 1e-20f);
                     const float scale = (block_max > 0.0f) ? precise::divide(block_max, 127.0f) : 0.0f;
-                    const float inv_scale = (block_max > 0.0f) ? precise::divide(127.0f, safe_max) : 0.0f;
+                    const float inv_scale = refract_safe_inv_scale_i8(block_max);
                     if (simd_lane == 0u) xs_tg[r] = scale;
                     const uint dst_off = r * 256u + simd_lane * 8u;
                     #pragma clang loop unroll(full)

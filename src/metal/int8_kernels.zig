@@ -124,19 +124,7 @@ pub fn fwht256InPlace(buf: *[w8a8_hadamard_block_size]f32) void {
 }
 
 fn roundToNearestEvenI8(x: f32) i8 {
-    const clamped = std.math.clamp(x, -127.0, 127.0);
-    // Match IEEE-754 / MSL `rint` round-to-nearest-even semantics.
-    const floor_v = @floor(clamped);
-    const frac = clamped - floor_v;
-    const rounded: f32 = if (frac > 0.5)
-        floor_v + 1.0
-    else if (frac < 0.5)
-        floor_v
-    else blk: {
-        const fi: i32 = @intFromFloat(floor_v);
-        break :blk if ((@abs(fi) & 1) != 0) floor_v + 1.0 else floor_v;
-    };
-    return @intFromFloat(std.math.clamp(rounded, -127.0, 127.0));
+    return core.quant.roundToNearestEvenI8(x);
 }
 
 /// Host-side packed W8A8 Block-Hadamard (`b = 256`) weight matrix:
@@ -205,7 +193,7 @@ pub fn packWeightsW8A8HadamardB256(
                 if (av > amax) amax = av;
             }
             const scale: f32 = amax / 127.0;
-            const inv_scale: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            const inv_scale: f32 = core.quant.safeInvScaleI8(amax);
             scales[g * rows + r] = scale;
 
             const dst_base = row_base + col_base;
@@ -270,7 +258,7 @@ pub fn packWeightsHint8Pc(
             }
         }
         const scale: f32 = row_amax / 127.0;
-        const inv_scale: f32 = if (row_amax > 0.0) 127.0 / row_amax else 0.0;
+        const inv_scale: f32 = core.quant.safeInvScaleI8(row_amax);
         scales[r] = scale;
         for (0..cols) |c| {
             data[row_base + c] = roundToNearestEvenI8(rot_row[c] * inv_scale);

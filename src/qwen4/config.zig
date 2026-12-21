@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 
@@ -819,12 +820,15 @@ pub const Hint8HostMatrix = struct {
                     }
                 }
                 const scale: f32 = amax / 127.0;
-                const inv_scale: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                const inv_scale: f32 = core.quant.safeInvScaleI8(amax);
                 scales[abs_row] = scale;
 
                 for (0..cols) |j| {
-                    const clamped = std.math.clamp(row_rot[j] * inv_scale, -127.0, 127.0);
-                    weight[row_base + j] = @intFromFloat(@round(clamped));
+                    const scaled = row_rot[j] * inv_scale;
+                    weight[row_base + j] = if (std.math.isFinite(scaled))
+                        @intFromFloat(@round(std.math.clamp(scaled, -127.0, 127.0)))
+                    else
+                        0;
                 }
             }
         }

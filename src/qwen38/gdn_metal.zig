@@ -346,6 +346,37 @@ const TopKSplitVParams = extern struct {
     num_splits: u32 = TOPK_SPLITV_SPLITS,
 };
 
+const TopKSplitVStatsParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    top_k: u32,
+    num_splits: u32 = TOPK_SPLITV_SPLITS,
+    inv_temp: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const COARSE2_STAGE1_CANDS: usize = 512 * 4;
+
+const Coarse2LmHeadParams = extern struct {
+    vocab_size: u32,
+    d: u32,
+    groups: u32,
+    top_k: u32,
+};
+
+const MtpSampleStepParams = extern struct {
+    top_k_cand: u32,
+    top_k_out: u32,
+    step_idx: u32,
+    is_stochastic: u32,
+    inv_temp: f32,
+    top_p: f32,
+    min_p: f32,
+    u_rand: f32,
+};
+
 pub const VerifyPenaltySpec = struct {
     base_entries: []const PenEntry,
     draft_entries: []const DraftPenEntry,
@@ -362,11 +393,30 @@ pub const VerifyTopKResult = struct {
     top_k: usize,
 };
 
+pub const VerifyTopKStatsResult = struct {
+    ids: []const u32,
+    vals: []const f32,
+    flags: []const u32,
+    sum_exp: []const f32,
+    logits: []const f32,
+    top_k: usize,
+};
+
 pub const PostVerifyOp = union(enum) {
     none,
     argmax,
     topk: struct {
         top_k: usize,
+        apply_penalties: bool,
+        num_base_pen: usize,
+        num_draft_pen: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    },
+    topk_stats: struct {
+        top_k: usize,
+        inv_temp: f32,
         apply_penalties: bool,
         num_base_pen: usize,
         num_draft_pen: usize,
@@ -380,11 +430,15 @@ pub const VerifyTopKBuffers = struct {
     part_ids: Buffer,
     part_vals: Buffer,
     part_flags: Buffer,
+    part_max: Buffer,
+    part_sum_exp: Buffer,
     out_ids: Buffer,
     out_vals: Buffer,
     out_flags: Buffer,
+    out_sum_exp: Buffer,
     pen_base: Buffer,
     pen_draft: Buffer,
+    m_cap: usize,
 
     pub fn init(device: *Device, m_cap: usize) MetalError!VerifyTopKBuffers {
         var part_ids = try device.allocPrivate(m_cap * TOPK_SPLITV_SPLITS * TOPK_SPLITV_MAX_K * @sizeOf(u32));
@@ -393,12 +447,18 @@ pub const VerifyTopKBuffers = struct {
         errdefer part_vals.deinit();
         var part_flags = try device.allocPrivate(m_cap * TOPK_SPLITV_SPLITS * @sizeOf(u32));
         errdefer part_flags.deinit();
+        var part_max = try device.allocPrivate(m_cap * TOPK_SPLITV_SPLITS * @sizeOf(f32));
+        errdefer part_max.deinit();
+        var part_sum_exp = try device.allocPrivate(m_cap * TOPK_SPLITV_SPLITS * @sizeOf(f32));
+        errdefer part_sum_exp.deinit();
         var out_ids = try device.allocShared(m_cap * TOPK_SPLITV_MAX_K * @sizeOf(u32));
         errdefer out_ids.deinit();
         var out_vals = try device.allocShared(m_cap * TOPK_SPLITV_MAX_K * @sizeOf(f32));
         errdefer out_vals.deinit();
         var out_flags = try device.allocShared(m_cap * @sizeOf(u32));
         errdefer out_flags.deinit();
+        var out_sum_exp = try device.allocShared(m_cap * @sizeOf(f32));
+        errdefer out_sum_exp.deinit();
         var pen_base = try device.allocShared(MAX_GPU_PENALTY_BASE * @sizeOf(PenEntry));
         errdefer pen_base.deinit();
         const pen_draft = try device.allocShared(MAX_GPU_PENALTY_DRAFT * @sizeOf(DraftPenEntry));
@@ -406,20 +466,27 @@ pub const VerifyTopKBuffers = struct {
             .part_ids = part_ids,
             .part_vals = part_vals,
             .part_flags = part_flags,
+            .part_max = part_max,
+            .part_sum_exp = part_sum_exp,
             .out_ids = out_ids,
             .out_vals = out_vals,
             .out_flags = out_flags,
+            .out_sum_exp = out_sum_exp,
             .pen_base = pen_base,
             .pen_draft = pen_draft,
+            .m_cap = m_cap,
         };
     }
 
     pub fn deinit(self: *VerifyTopKBuffers) void {
         self.pen_draft.deinit();
         self.pen_base.deinit();
+        self.out_sum_exp.deinit();
         self.out_flags.deinit();
         self.out_vals.deinit();
         self.out_ids.deinit();
+        self.part_sum_exp.deinit();
+        self.part_max.deinit();
         self.part_flags.deinit();
         self.part_vals.deinit();
         self.part_ids.deinit();
@@ -464,6 +531,13 @@ pub const Qwen38KernelLib = struct {
     apply_penalties_verify_f32: Pipeline,
     topk_splitv_stage1_f32: Pipeline,
     topk_splitv_stage2_f32: Pipeline,
+    topk_splitv_stats_stage1_f32: Pipeline,
+    topk_splitv_stats_stage2_f32: Pipeline,
+    i8_to_coarse2_g64: Pipeline,
+    coarse2_lm_head_topk_stage1_f32: Pipeline,
+    coarse2_topk_stage2_f32: Pipeline,
+    i8_rescore_candidates_f32: Pipeline,
+    rescore_sort_sample_mtp_f32: Pipeline,
     pack_i8_to_w8a8_b256: Pipeline,
     silu_mul_fwht_i8_b256: Pipeline,
     kv_write_f32: Pipeline,
@@ -598,6 +672,27 @@ pub const Qwen38KernelLib = struct {
         var topk_splitv_stage2_f32 = try library.createPipeline("qwen38_topk_splitv_stage2_f32");
         errdefer topk_splitv_stage2_f32.deinit();
 
+        var topk_splitv_stats_stage1_f32 = try library.createPipeline("qwen38_topk_splitv_stats_stage1_f32");
+        errdefer topk_splitv_stats_stage1_f32.deinit();
+
+        var topk_splitv_stats_stage2_f32 = try library.createPipeline("qwen38_topk_splitv_stats_stage2_f32");
+        errdefer topk_splitv_stats_stage2_f32.deinit();
+
+        var i8_to_coarse2_g64 = try library.createPipeline("qwen38_i8_to_coarse2_g64");
+        errdefer i8_to_coarse2_g64.deinit();
+
+        var coarse2_lm_head_topk_stage1_f32 = try library.createPipeline("qwen38_coarse2_lm_head_topk_stage1_f32");
+        errdefer coarse2_lm_head_topk_stage1_f32.deinit();
+
+        var coarse2_topk_stage2_f32 = try library.createPipeline("qwen38_coarse2_topk_stage2_f32");
+        errdefer coarse2_topk_stage2_f32.deinit();
+
+        var i8_rescore_candidates_f32 = try library.createPipeline("qwen38_i8_rescore_candidates_f32");
+        errdefer i8_rescore_candidates_f32.deinit();
+
+        var rescore_sort_sample_mtp_f32 = try library.createPipeline("qwen38_rescore_sort_sample_mtp_f32");
+        errdefer rescore_sort_sample_mtp_f32.deinit();
+
         var pack_i8_to_w8a8_b256 = try library.createPipeline("qwen38_pack_i8_to_w8a8_b256");
         errdefer pack_i8_to_w8a8_b256.deinit();
 
@@ -687,6 +782,13 @@ pub const Qwen38KernelLib = struct {
             .apply_penalties_verify_f32 = apply_penalties_verify_f32,
             .topk_splitv_stage1_f32 = topk_splitv_stage1_f32,
             .topk_splitv_stage2_f32 = topk_splitv_stage2_f32,
+            .topk_splitv_stats_stage1_f32 = topk_splitv_stats_stage1_f32,
+            .topk_splitv_stats_stage2_f32 = topk_splitv_stats_stage2_f32,
+            .i8_to_coarse2_g64 = i8_to_coarse2_g64,
+            .coarse2_lm_head_topk_stage1_f32 = coarse2_lm_head_topk_stage1_f32,
+            .coarse2_topk_stage2_f32 = coarse2_topk_stage2_f32,
+            .i8_rescore_candidates_f32 = i8_rescore_candidates_f32,
+            .rescore_sort_sample_mtp_f32 = rescore_sort_sample_mtp_f32,
             .pack_i8_to_w8a8_b256 = pack_i8_to_w8a8_b256,
             .silu_mul_fwht_i8_b256 = silu_mul_fwht_i8_b256,
             .kv_write_f32 = kv_write_f32,
@@ -725,6 +827,13 @@ pub const Qwen38KernelLib = struct {
         self.kv_write_f32.deinit();
         self.silu_mul_fwht_i8_b256.deinit();
         self.pack_i8_to_w8a8_b256.deinit();
+        self.rescore_sort_sample_mtp_f32.deinit();
+        self.i8_rescore_candidates_f32.deinit();
+        self.coarse2_topk_stage2_f32.deinit();
+        self.coarse2_lm_head_topk_stage1_f32.deinit();
+        self.i8_to_coarse2_g64.deinit();
+        self.topk_splitv_stats_stage2_f32.deinit();
+        self.topk_splitv_stats_stage1_f32.deinit();
         self.topk_splitv_stage2_f32.deinit();
         self.topk_splitv_stage1_f32.deinit();
         self.apply_penalties_verify_f32.deinit();
@@ -1904,6 +2013,180 @@ pub const Qwen38KernelLib = struct {
                 out_flags.binding(5),
             },
             &.{BytesBinding.fromValue(TopKSplitVParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeTopkSplitVStatsF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        part_flags: BufferSlice,
+        part_max: BufferSlice,
+        part_sum_exp: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        out_sum_exp: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        top_k: usize,
+        inv_temp: f32,
+    ) MetalError!void {
+        if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const params = TopKSplitVStatsParams{
+            .m = try checkedU32(m),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_splits = @intCast(TOPK_SPLITV_SPLITS),
+            .inv_temp = inv_temp,
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stats_stage1_f32,
+            .{ @intCast(TOPK_SPLITV_SPLITS), @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                logits.binding(0),
+                part_ids.binding(1),
+                part_vals.binding(2),
+                part_flags.binding(3),
+                part_max.binding(4),
+                part_sum_exp.binding(5),
+            },
+            &.{BytesBinding.fromValue(TopKSplitVStatsParams, &params, 6)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stats_stage2_f32,
+            .{ 1, @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                part_ids.binding(0),
+                part_vals.binding(1),
+                part_flags.binding(2),
+                part_max.binding(3),
+                part_sum_exp.binding(4),
+                out_ids.binding(5),
+                out_vals.binding(6),
+                out_flags.binding(7),
+                out_sum_exp.binding(8),
+            },
+            &.{BytesBinding.fromValue(TopKSplitVStatsParams, &params, 9)},
+        );
+    }
+
+    pub fn encodeI8ToCoarse2G64(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+    ) MetalError!void {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Coarse2LmHeadParams{
+            .vocab_size = try checkedU32(vocab_size),
+            .d = try checkedU32(d),
+            .groups = try checkedU32(d / 64),
+            .top_k = 32,
+        };
+        try enc.dispatchThreadgroups(
+            &self.i8_to_coarse2_g64,
+            .{ @intCast(vocab_size), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ lm_w.binding(0), lm_s.binding(1), coarse_w.binding(2), coarse_sb.binding(3) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeCoarse2FusedRescoreAndSampleMtp(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x_in: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        cand_ids: BufferSlice,
+        rescored_vals: BufferSlice,
+        next_tok_buf: BufferSlice,
+        out_tokens: BufferSlice,
+        out_top1_probs: BufferSlice,
+        out_topk_ids: BufferSlice,
+        out_topk_probs: BufferSlice,
+        out_topk_lens: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+        cand_k: usize,
+        out_top_k: usize,
+        step_idx: usize,
+        is_stochastic: bool,
+        inv_temp: f32,
+        top_p: f32,
+        min_p: f32,
+        u_rand: f32,
+    ) MetalError!void {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) return error.InvalidThreadgroupSize;
+        const c_params = Coarse2LmHeadParams{
+            .vocab_size = try checkedU32(vocab_size),
+            .d = try checkedU32(d),
+            .groups = try checkedU32(d / 64),
+            .top_k = try checkedU32(cand_k),
+        };
+        try enc.dispatchThreadgroups(
+            &self.coarse2_lm_head_topk_stage1_f32,
+            .{ 128, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), coarse_w.binding(1), coarse_sb.binding(2), part_ids.binding(3), part_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.coarse2_topk_stage2_f32,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_ids.binding(0), part_vals.binding(1), cand_ids.binding(2) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.i8_rescore_candidates_f32,
+            .{ @intCast(cand_k), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), lm_w.binding(1), lm_s.binding(2), cand_ids.binding(3), rescored_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
+        );
+        enc.memoryBarrier();
+        const s_params = MtpSampleStepParams{
+            .top_k_cand = try checkedU32(cand_k),
+            .top_k_out = try checkedU32(@max(@as(usize, 1), @min(out_top_k, cand_k))),
+            .step_idx = try checkedU32(step_idx),
+            .is_stochastic = if (is_stochastic) 1 else 0,
+            .inv_temp = inv_temp,
+            .top_p = top_p,
+            .min_p = min_p,
+            .u_rand = u_rand,
+        };
+        try enc.dispatchThreadgroups(
+            &self.rescore_sort_sample_mtp_f32,
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            &.{
+                cand_ids.binding(0),
+                rescored_vals.binding(1),
+                next_tok_buf.binding(2),
+                out_tokens.binding(3),
+                out_top1_probs.binding(4),
+                out_topk_ids.binding(5),
+                out_topk_probs.binding(6),
+                out_topk_lens.binding(7),
+            },
+            &.{BytesBinding.fromValue(MtpSampleStepParams, &s_params, 8)},
         );
     }
 
@@ -5019,6 +5302,71 @@ pub const Qwen38MetalSession = struct {
         };
     }
 
+    pub fn verifyDraftTokensTopKWithSumExp(
+        self: *Qwen38MetalSession,
+        tokens: []const u32,
+        top_k: usize,
+        temperature: f32,
+        penalty_opt: ?Qwen38MetalSession.VerifyPenaltySpec,
+    ) MetalRuntimeError!VerifyTopKStatsResult {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (top_k == 0 or top_k > Qwen38MetalSession.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        const m_cap = @max(@as(usize, 1), @min(self.options.max_verify_tokens, self.options.max_prefill_chunk));
+        if (tokens.len > m_cap) return error.ContextLengthExceeded;
+        if (self.pos + tokens.len > self.options.max_seq) return error.ContextLengthExceeded;
+
+        try self.ensureSpeculativeBuffers();
+        try self.ensureVerifyTopKBuffers();
+        const snap = &self.gdn_snapshot.?;
+        if (!snap.valid or snap.saved_pos != self.pos) {
+            try self.snapshotState();
+        }
+        const tb = &self.verify_topk_bufs.?;
+        var post_op: PostVerifyOp = .{ .topk_stats = .{
+            .top_k = top_k,
+            .inv_temp = 1.0 / temperature,
+            .apply_penalties = false,
+            .num_base_pen = 0,
+            .num_draft_pen = 0,
+            .rep_penalty = 1.0,
+            .pres_penalty = 0.0,
+            .freq_penalty = 0.0,
+        } };
+        if (penalty_opt) |pen| {
+            if (pen.base_entries.len > Qwen38MetalSession.MAX_GPU_PENALTY_BASE or pen.draft_entries.len > Qwen38MetalSession.MAX_GPU_PENALTY_DRAFT) {
+                return error.InvalidConfig;
+            }
+            if (pen.base_entries.len > 0) {
+                const dst = try tb.pen_base.asSliceMut(Qwen38MetalSession.PenEntry);
+                @memcpy(dst[0..pen.base_entries.len], pen.base_entries);
+            }
+            if (pen.draft_entries.len > 0) {
+                const dst = try tb.pen_draft.asSliceMut(Qwen38MetalSession.DraftPenEntry);
+                @memcpy(dst[0..pen.draft_entries.len], pen.draft_entries);
+            }
+            post_op.topk_stats.apply_penalties = (pen.base_entries.len > 0 or pen.draft_entries.len > 0);
+            post_op.topk_stats.num_base_pen = pen.base_entries.len;
+            post_op.topk_stats.num_draft_pen = pen.draft_entries.len;
+            post_op.topk_stats.rep_penalty = pen.rep_penalty;
+            post_op.topk_stats.pres_penalty = pen.pres_penalty;
+            post_op.topk_stats.freq_penalty = pen.freq_penalty;
+        }
+
+        try self.runForwardChunkInternal(tokens, true, post_op, true, snap, null);
+        snap.last_verify_m = tokens.len;
+        const m = tokens.len;
+        const total = m * self.weights.config.vocab_size;
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. m * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. m * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..m],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..m],
+            .logits = (try self.verify_logits_buf.?.asSliceConst(f32))[0..total],
+            .top_k = top_k,
+        };
+    }
+
     /// Rolls back KV cache position AND GDN recurrent state to `saved_pos + accepted_count`
     /// (`accepted_count` in `[0..M]`), bit-exact with stepping those tokens sequentially.
     pub fn restoreStateTo(self: *Qwen38MetalSession, accepted_count: usize) MetalRuntimeError!void {
@@ -5343,9 +5691,12 @@ pub const Qwen38MetalSession = struct {
             deduper.addBuffer(&tb.part_ids, &bd.scratch);
             deduper.addBuffer(&tb.part_vals, &bd.scratch);
             deduper.addBuffer(&tb.part_flags, &bd.scratch);
+            deduper.addBuffer(&tb.part_max, &bd.scratch);
+            deduper.addBuffer(&tb.part_sum_exp, &bd.scratch);
             deduper.addBuffer(&tb.out_ids, &bd.host_staging);
             deduper.addBuffer(&tb.out_vals, &bd.host_staging);
             deduper.addBuffer(&tb.out_flags, &bd.host_staging);
+            deduper.addBuffer(&tb.out_sum_exp, &bd.host_staging);
             deduper.addBuffer(&tb.pen_base, &bd.host_staging);
             deduper.addBuffer(&tb.pen_draft, &bd.host_staging);
         }
@@ -6389,6 +6740,43 @@ pub const Qwen38MetalSession = struct {
                             seq_len,
                             cfg.vocab_size,
                             tk.top_k,
+                        );
+                    },
+                    .topk_stats => |tks| {
+                        const tb = &self.verify_topk_bufs.?;
+                        enc.memoryBarrier();
+                        if (tks.apply_penalties) {
+                            try self.qwen38_kernels.encodeApplyPenaltiesVerifyF32(
+                                &enc,
+                                out_logits,
+                                BufferSlice.whole(&tb.pen_base),
+                                BufferSlice.whole(&tb.pen_draft),
+                                seq_len,
+                                cfg.vocab_size,
+                                tks.num_base_pen,
+                                tks.num_draft_pen,
+                                tks.rep_penalty,
+                                tks.pres_penalty,
+                                tks.freq_penalty,
+                            );
+                            enc.memoryBarrier();
+                        }
+                        try self.qwen38_kernels.encodeTopkSplitVStatsF32(
+                            &enc,
+                            out_logits,
+                            BufferSlice.whole(&tb.part_ids),
+                            BufferSlice.whole(&tb.part_vals),
+                            BufferSlice.whole(&tb.part_flags),
+                            BufferSlice.whole(&tb.part_max),
+                            BufferSlice.whole(&tb.part_sum_exp),
+                            BufferSlice.whole(&tb.out_ids),
+                            BufferSlice.whole(&tb.out_vals),
+                            BufferSlice.whole(&tb.out_flags),
+                            BufferSlice.whole(&tb.out_sum_exp),
+                            seq_len,
+                            cfg.vocab_size,
+                            tks.top_k,
+                            tks.inv_temp,
                         );
                     },
                 }

@@ -93,6 +93,8 @@ pub const SpecialTokenIds = struct {
     im_end: ?u32 = null,
     endoftext: ?u32 = null,
     eot_id: ?u32 = null,
+    eot: ?u32 = null,
+    end_of_text: ?u32 = null,
     tool_call_open: ?u32 = null,
     tool_call_close: ?u32 = null,
     eos: ?u32 = null,
@@ -103,6 +105,8 @@ pub const SpecialTokenIds = struct {
             .im_end = tok.lookupTokenId("<|im_end|>"),
             .endoftext = tok.lookupTokenId("<|endoftext|>"),
             .eot_id = tok.lookupTokenId("<|eot_id|>"),
+            .eot = tok.lookupTokenId("<|eot|>"),
+            .end_of_text = tok.lookupTokenId("<|end_of_text|>"),
             .tool_call_open = tok.lookupTokenId("<tool_call>"),
             .tool_call_close = tok.lookupTokenId("</tool_call>"),
             .eos = tok.eosId(),
@@ -111,12 +115,14 @@ pub const SpecialTokenIds = struct {
 
     /// Preferred turn-ending stop token ID for ChatML/Instruct models.
     pub fn primaryStopTokenId(self: SpecialTokenIds) ?u32 {
-        return self.im_end orelse self.eot_id orelse self.eos orelse self.endoftext;
+        return self.im_end orelse self.eot orelse self.eot_id orelse self.eos orelse self.end_of_text orelse self.endoftext;
     }
 
     pub fn isStopTokenId(self: SpecialTokenIds, id: u32) bool {
         if (self.im_end) |s| if (id == s) return true;
+        if (self.eot) |s| if (id == s) return true;
         if (self.eot_id) |s| if (id == s) return true;
+        if (self.end_of_text) |s| if (id == s) return true;
         if (self.endoftext) |s| if (id == s) return true;
         if (self.eos) |s| if (id == s) return true;
         return false;
@@ -184,15 +190,18 @@ pub const ChatTemplate = struct {
     }
 
     /// Walks the compiled Jinja AST (never raw source, so comments cannot trigger false positives)
-    /// to detect XML `<function=...>` tool-call templates such as Qwen3.8-27B / Qwen3.5.
+    /// to detect XML tool-call templates such as Qwen3.8/Qwen4 (`<function=`) and Muse Glimmer 1.5
+    /// (`<atem:function_calls>`).
     pub fn usesXmlToolCalls(self: *const ChatTemplate) bool {
-        return astStmtsContainLiteral(self.compiled.stmts, "<function=");
+        return astStmtsContainLiteral(self.compiled.stmts, "<function=") or
+            astStmtsContainLiteral(self.compiled.stmts, "<atem:function_calls>");
     }
 
     /// Walks the compiled Jinja AST to detect multimodal chat templates (such as Qwen3.8-27B /
-    /// Qwen3.5) that accept OpenAI list-typed `message.content` parts and render `<|image_pad|>`.
+    /// Qwen3.5 / Muse Glimmer 1.5) that accept OpenAI list-typed `message.content` parts.
     pub fn supportsMultimodalContent(self: *const ChatTemplate) bool {
         return astStmtsContainLiteral(self.compiled.stmts, "<|image_pad|>") or
+            astStmtsContainLiteral(self.compiled.stmts, "<|patch|>") or
             astStmtsContainLiteral(self.compiled.stmts, "image_url");
     }
 
@@ -200,7 +209,7 @@ pub const ChatTemplate = struct {
     /// to the exact enum values accepted by this template (e.g. Qwen3.8 accepts `xhigh`/`medium`/`low`
     /// while Qwen4 accepts `off`/`low`/`high`).
     pub fn normalizeReasoningEffort(self: *const ChatTemplate, raw: []const u8) []const u8 {
-        if (std.ascii.eqlIgnoreCase(raw, "none")) {
+        if (std.ascii.eqlIgnoreCase(raw, "none") or std.ascii.eqlIgnoreCase(raw, "off")) {
             if (astStmtsContainExactStrLit(self.compiled.stmts, "off")) return "off";
             if (astStmtsContainExactStrLit(self.compiled.stmts, "none")) return "none";
             if (astStmtsContainExactStrLit(self.compiled.stmts, "low")) return "low";

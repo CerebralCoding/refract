@@ -164,6 +164,11 @@ RefractMetalBuffer refract_metal_buffer_create(
     uint64_t length,
     RefractMetalStorageMode storage_mode
 );
+RefractMetalBuffer refract_metal_buffer_create_no_copy(
+    RefractMetalDevice device,
+    void *pointer,
+    uint64_t length
+);
 void refract_metal_buffer_release(RefractMetalBuffer buffer);
 void refract_metal_buffer_release_on_device(RefractMetalDevice device, RefractMetalBuffer buffer);
 void *refract_metal_buffer_contents(RefractMetalBuffer buffer);

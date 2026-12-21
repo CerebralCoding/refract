@@ -283,6 +283,112 @@ pub const MtpCpuSession = struct {
 //    (`~425 MB` i8 at 27B, shares `embed_tokens` + `lm_head` with Target!)
 // ============================================================================
 
+pub const MAX_MTP_CHAIN_K: usize = 8;
+pub const MTP_SPARSE_TOP_K: usize = 32;
+
+pub const MtpChainDraftResult = struct {
+    tokens: [MAX_MTP_CHAIN_K]u32 = @splat(0),
+    top1_probs: [MAX_MTP_CHAIN_K]f32 = @splat(0.0),
+    topk_ids: [MAX_MTP_CHAIN_K][MTP_SPARSE_TOP_K]u32 = @splat(@splat(0)),
+    topk_probs: [MAX_MTP_CHAIN_K][MTP_SPARSE_TOP_K]f64 = @splat(@splat(0.0)),
+    topk_lens: [MAX_MTP_CHAIN_K]usize = @splat(0),
+    len: usize = 0,
+    saved_pos: usize = 0,
+};
+
+const MtpCoarse2State = struct {
+    coarse_w: Buffer, // [V, D/4] u8
+    coarse_sb: Buffer, // [V, D/64] half2
+    part_ids: Buffer, // [2048] u32
+    part_vals: Buffer, // [2048] f32
+    cand_ids: Buffer, // [32] u32
+    rescored_vals: Buffer, // [32] f32
+    out_tokens: Buffer, // [8] u32 shared
+    out_top1_probs: Buffer, // [8] f32 shared
+    out_topk_ids: Buffer, // [8 * 32] u32 shared
+    out_topk_probs: Buffer, // [8 * 32] f32 shared
+    out_topk_lens: Buffer, // [8] u32 shared
+
+    fn init(
+        device: *Device,
+        qwen38_kernels: *const Qwen38KernelLib,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+    ) MetalRuntimeError!MtpCoarse2State {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0) return error.InvalidConfig;
+        var coarse_w = try device.allocPrivate(vocab_size * (d / 4));
+        errdefer coarse_w.deinit();
+        var coarse_sb = try device.allocPrivate(vocab_size * (d / 64) * 4);
+        errdefer coarse_sb.deinit();
+        var part_ids = try device.allocPrivate(gdn_metal.COARSE2_STAGE1_CANDS * @sizeOf(u32));
+        errdefer part_ids.deinit();
+        var part_vals = try device.allocPrivate(gdn_metal.COARSE2_STAGE1_CANDS * @sizeOf(f32));
+        errdefer part_vals.deinit();
+        var cand_ids = try device.allocPrivate(MTP_SPARSE_TOP_K * @sizeOf(u32));
+        errdefer cand_ids.deinit();
+        var rescored_vals = try device.allocPrivate(MTP_SPARSE_TOP_K * @sizeOf(f32));
+        errdefer rescored_vals.deinit();
+        var out_tokens = try device.allocShared(MAX_MTP_CHAIN_K * @sizeOf(u32));
+        errdefer out_tokens.deinit();
+        var out_top1_probs = try device.allocShared(MAX_MTP_CHAIN_K * @sizeOf(f32));
+        errdefer out_top1_probs.deinit();
+        var out_topk_ids = try device.allocShared(MAX_MTP_CHAIN_K * MTP_SPARSE_TOP_K * @sizeOf(u32));
+        errdefer out_topk_ids.deinit();
+        var out_topk_probs = try device.allocShared(MAX_MTP_CHAIN_K * MTP_SPARSE_TOP_K * @sizeOf(f32));
+        errdefer out_topk_probs.deinit();
+        var out_topk_lens = try device.allocShared(MAX_MTP_CHAIN_K * @sizeOf(u32));
+        errdefer out_topk_lens.deinit();
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try qwen38_kernels.encodeI8ToCoarse2G64(
+                &enc,
+                lm_w,
+                lm_s,
+                BufferSlice.whole(&coarse_w),
+                BufferSlice.whole(&coarse_sb),
+                vocab_size,
+                d,
+            );
+            enc.end();
+        }
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_build_coarse2");
+
+        return .{
+            .coarse_w = coarse_w,
+            .coarse_sb = coarse_sb,
+            .part_ids = part_ids,
+            .part_vals = part_vals,
+            .cand_ids = cand_ids,
+            .rescored_vals = rescored_vals,
+            .out_tokens = out_tokens,
+            .out_top1_probs = out_top1_probs,
+            .out_topk_ids = out_topk_ids,
+            .out_topk_probs = out_topk_probs,
+            .out_topk_lens = out_topk_lens,
+        };
+    }
+
+    fn deinit(self: *MtpCoarse2State) void {
+        self.out_topk_lens.deinit();
+        self.out_topk_probs.deinit();
+        self.out_topk_ids.deinit();
+        self.out_top1_probs.deinit();
+        self.out_tokens.deinit();
+        self.rescored_vals.deinit();
+        self.cand_ids.deinit();
+        self.part_vals.deinit();
+        self.part_ids.deinit();
+        self.coarse_sb.deinit();
+        self.coarse_w.deinit();
+    }
+};
+
 pub const MtpMetalSession = struct {
     device: *Device,
     photon_kernels: *const PhotonKernelLib,
@@ -323,6 +429,8 @@ pub const MtpMetalSession = struct {
     argmax_vals: Buffer,
     argmax_idxs: Buffer,
     argmax_out: Buffer,
+    coarse2: ?MtpCoarse2State = null,
+    coarse2_init_attempted: bool = false,
 
     pub fn init(
         device: *Device,
@@ -420,6 +528,7 @@ pub const MtpMetalSession = struct {
     }
 
     pub fn deinit(self: *MtpMetalSession) void {
+        if (self.coarse2) |*c2| c2.deinit();
         self.argmax_out.deinit();
         self.argmax_idxs.deinit();
         self.argmax_vals.deinit();
@@ -461,15 +570,40 @@ pub const MtpMetalSession = struct {
         return self.logits_buf.asSliceConst(f32);
     }
 
-    fn encodeStepOnEncoder(
+    pub fn canUseCoarse2LmHead(self: *const MtpMetalSession) bool {
+        const cfg = &self.target_weights.config;
+        if (cfg.hidden_size == 0 or (cfg.hidden_size % 64) != 0) return false;
+        const lm = self.target_weights.lm_head orelse return false;
+        return switch (lm) {
+            .i8 => |qw| !qw.is_hint8 and qw.scheme == .per_row,
+            else => false,
+        };
+    }
+
+    fn ensureCoarse2(self: *MtpMetalSession) ?*MtpCoarse2State {
+        if (self.coarse2) |*c2| return c2;
+        if (self.coarse2_init_attempted or !self.canUseCoarse2LmHead()) return null;
+        self.coarse2_init_attempted = true;
+        const cfg = &self.target_weights.config;
+        const lm = self.target_weights.lm_head.?.i8;
+        self.coarse2 = MtpCoarse2State.init(
+            self.device,
+            self.qwen38_kernels,
+            lm.weightsSlice(),
+            lm.scalesSlice(),
+            cfg.vocab_size,
+            cfg.hidden_size,
+        ) catch return null;
+        return &self.coarse2.?;
+    }
+
+    fn encodeBodyOnEncoder(
         self: *const MtpMetalSession,
         enc: *metal.ComputeEncoder,
         tok_slice: BufferSlice,
         prev_hidden: BufferSlice,
         rope_pos: usize,
         kv_pos: usize,
-        run_argmax: bool,
-        argmax_dst: BufferSlice,
     ) MetalRuntimeError!void {
         const cfg = &self.target_weights.config;
         const d = cfg.hidden_size;
@@ -573,9 +707,26 @@ pub const MtpMetalSession = struct {
         try gdn_metal.encodeSwiGluMlp(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.normed), null, &w.mlp_gate, &w.mlp_up, &w.mlp_down, cur_out, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), null, BufferSlice.whole(&self.sub_out), cur_in, 1, d, ff);
         enc.memoryBarrier();
 
-        // 3. Final MTP norm -> shared target lm_head (with optional frequent-vocab window) -> optional GPU argmax
+        // 3. Final MTP norm -> self.normed
         try self.photon_kernels.encodeRmsNorm(enc, cur_in, BufferSlice.whole(&mw.norm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
         enc.memoryBarrier();
+    }
+
+    fn encodeStepOnEncoder(
+        self: *const MtpMetalSession,
+        enc: *metal.ComputeEncoder,
+        tok_slice: BufferSlice,
+        prev_hidden: BufferSlice,
+        rope_pos: usize,
+        kv_pos: usize,
+        run_argmax: bool,
+        argmax_dst: BufferSlice,
+    ) MetalRuntimeError!void {
+        const cfg = &self.target_weights.config;
+        const d = cfg.hidden_size;
+        try self.encodeBodyOnEncoder(enc, tok_slice, prev_hidden, rope_pos, kv_pos);
+
+        // 4. Shared target lm_head (with optional frequent-vocab window) -> optional GPU argmax
         const eff_vocab: usize = if (run_argmax and self.draft_vocab_window > 0 and self.draft_vocab_window < cfg.vocab_size)
             self.draft_vocab_window
         else
@@ -590,6 +741,125 @@ pub const MtpMetalSession = struct {
             enc.memoryBarrier();
             try self.photon_kernels.encodeArgmax(enc, BufferSlice.whole(&self.logits_buf), BufferSlice.whole(&self.argmax_vals), BufferSlice.whole(&self.argmax_idxs), argmax_dst, eff_vocab);
         }
+    }
+
+    /// Single-CB Fused 2-Bit Coarse `lm_head` + Exact Top-32 Per-Row INT8 Rescore MTP-N Chain!
+    /// Runs ALL `k <= 8` greedy or lossless stochastic draft steps in ONE GPU CommandBuffer:
+    /// - 3.2x less `lm_head` DRAM per step (397 MiB coarse-2 vs 1.27 GiB INT8)
+    /// - Zero `logits_buf` DRAM write & zero 248K CPU logit scan
+    /// - Emits exact sparse Top-K draft distributions so stochastic verify stays on GPU Split-V Top-K!
+    pub fn draftCoarse2Chain(
+        self: *MtpMetalSession,
+        seed_token: u32,
+        seed_hidden: BufferSlice,
+        base_rope_pos: usize,
+        k: usize,
+        sampling_cfg: SamplingConfig,
+        rng: *SplitMix64,
+        min_top1_prob: f32,
+        min_cum_prob: f32,
+    ) DrafterError!?MtpChainDraftResult {
+        const c2 = self.ensureCoarse2() orelse return null;
+        if (k == 0 or k > MAX_MTP_CHAIN_K) return null;
+        const cfg = &self.target_weights.config;
+        if (seed_token >= cfg.vocab_size) return error.InvalidTokenId;
+        if (self.pos >= self.max_seq or k > self.max_seq - self.pos) return error.ContextLengthExceeded;
+
+        const lm = self.target_weights.lm_head.?.i8;
+        const greedy = (sampling_cfg.mode == .greedy);
+        const saved_pos = self.pos;
+        const cand_k: usize = @min(@as(usize, MTP_SPARSE_TOP_K), cfg.vocab_size);
+        const out_top_k: usize = if (greedy)
+            1
+        else if (sampling_cfg.top_k) |tk|
+            @max(@as(usize, 1), @min(tk, cand_k))
+        else
+            cand_k;
+        const inv_temp: f32 = if (!greedy and sampling_cfg.temperature > 0.0 and std.math.isFinite(sampling_cfg.temperature))
+            1.0 / sampling_cfg.temperature
+        else
+            1.0;
+
+        (try self.tok_buf.asSliceMut(u32))[0] = seed_token;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        errdefer enc.end();
+
+        const tok_slice = BufferSlice.whole(&self.tok_buf);
+        var cur_hid = seed_hidden;
+        for (0..k) |i| {
+            try self.encodeBodyOnEncoder(&enc, tok_slice, cur_hid, base_rope_pos + i, self.pos + i);
+            const u_rand: f32 = if (greedy) 0.0 else @floatCast(rng.nextUnitF64());
+            try self.qwen38_kernels.encodeCoarse2FusedRescoreAndSampleMtp(
+                &enc,
+                BufferSlice.whole(&self.normed),
+                BufferSlice.whole(&c2.coarse_w),
+                BufferSlice.whole(&c2.coarse_sb),
+                lm.weightsSlice(),
+                lm.scalesSlice(),
+                BufferSlice.whole(&c2.part_ids),
+                BufferSlice.whole(&c2.part_vals),
+                BufferSlice.whole(&c2.cand_ids),
+                BufferSlice.whole(&c2.rescored_vals),
+                tok_slice,
+                BufferSlice.whole(&c2.out_tokens),
+                BufferSlice.whole(&c2.out_top1_probs),
+                BufferSlice.whole(&c2.out_topk_ids),
+                BufferSlice.whole(&c2.out_topk_probs),
+                BufferSlice.whole(&c2.out_topk_lens),
+                cfg.vocab_size,
+                cfg.hidden_size,
+                cand_k,
+                out_top_k,
+                i,
+                !greedy,
+                inv_temp,
+                sampling_cfg.top_p,
+                sampling_cfg.min_p,
+                u_rand,
+            );
+            if (i + 1 < k) {
+                enc.memoryBarrier();
+                cur_hid = BufferSlice.whole(&self.normed);
+            }
+        }
+        enc.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_coarse2_chain");
+        self.pos += k;
+
+        const gpu_toks = try c2.out_tokens.asSliceConst(u32);
+        const gpu_p1 = try c2.out_top1_probs.asSliceConst(f32);
+        const gpu_ids = try c2.out_topk_ids.asSliceConst(u32);
+        const gpu_probs = try c2.out_topk_probs.asSliceConst(f32);
+        const gpu_lens = try c2.out_topk_lens.asSliceConst(u32);
+
+        var res = MtpChainDraftResult{ .saved_pos = saved_pos };
+        var cum_p: f32 = 1.0;
+        var kept: usize = 0;
+        for (0..k) |i| {
+            const p1 = gpu_p1[i];
+            if (i > 0 and ((min_top1_prob > 0.0 and p1 < min_top1_prob) or (min_cum_prob > 0.0 and cum_p * p1 < min_cum_prob))) {
+                break;
+            }
+            res.tokens[i] = gpu_toks[i];
+            res.top1_probs[i] = p1;
+            const n_k = @min(@as(usize, @intCast(gpu_lens[i])), MTP_SPARSE_TOP_K);
+            res.topk_lens[i] = n_k;
+            const base = i * MTP_SPARSE_TOP_K;
+            @memcpy(res.topk_ids[i][0..n_k], gpu_ids[base .. base + n_k]);
+            for (0..n_k) |ti| {
+                res.topk_probs[i][ti] = @floatCast(gpu_probs[base + ti]);
+            }
+            cum_p *= p1;
+            kept += 1;
+        }
+        if (kept < k) {
+            self.rollbackTo(saved_pos + kept);
+        }
+        res.len = kept;
+        return res;
     }
 
     /// Executes one native `Qwen3_5` MTP-1 step directly from a GPU `prev_hidden` slice (`~1.5 ms` in i8!).
@@ -630,6 +900,31 @@ pub const MtpMetalSession = struct {
             return (try self.argmax_out.asSliceConst(u32))[0];
         }
         return 0;
+    }
+
+    /// Advances MTP KV cache by 1 token without computing `lm_head` (used on all-accepted bridge steps; ~7.5x faster!).
+    pub fn stepKvOnlyFromGpuHidden(
+        self: *MtpMetalSession,
+        token_id: u32,
+        prev_hidden: BufferSlice,
+        rope_pos: usize,
+    ) MetalRuntimeError!void {
+        const cfg = &self.target_weights.config;
+        if (token_id >= cfg.vocab_size) return error.InvalidTokenId;
+        if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
+
+        (try self.tok_buf.asSliceMut(u32))[0] = token_id;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        errdefer enc.end();
+
+        try self.encodeBodyOnEncoder(&enc, BufferSlice.whole(&self.tok_buf), prev_hidden, rope_pos, self.pos);
+
+        enc.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_kv_bridge");
+        self.pos += 1;
     }
 
     /// Chains autoregressively for `k` draft tokens starting from `(seed_token, seed_hidden)`.
@@ -991,6 +1286,23 @@ pub const Qwen38TargetSession = union(enum) {
         };
     }
 
+    pub const has_gpu_topk_stats_verify = @hasDecl(Qwen38HybridPhotonSession, "verifyDraftTokensTopKWithSumExp") and
+        @hasDecl(Qwen38MetalSession, "verifyDraftTokensTopKWithSumExp");
+
+    pub fn verifyDraftTokensTopKWithSumExp(
+        self: Qwen38TargetSession,
+        tokens: []const u32,
+        top_k: usize,
+        temperature: f32,
+        penalty_opt: anytype,
+    ) !if (has_gpu_topk_stats_verify) Qwen38HybridPhotonSession.VerifyTopKStatsResult else noreturn {
+        if (comptime !has_gpu_topk_stats_verify) unreachable;
+        return switch (self) {
+            .vanilla => |s| s.verifyDraftTokensTopKWithSumExp(tokens, top_k, temperature, penalty_opt),
+            .hybrid => |s| s.verifyDraftTokensTopKWithSumExp(tokens, top_k, temperature, penalty_opt),
+        };
+    }
+
     pub const has_batched_ckpt_encode = @hasDecl(Qwen38HybridPhotonSession, "encodeRestorePrefixCheckpointAt") and
         @hasDecl(Qwen38MetalSession, "encodeRestorePrefixCheckpointAt") and
         @hasDecl(Qwen38HybridPhotonSession, "encodeSavePrefixCheckpointAt") and
@@ -1043,6 +1355,20 @@ pub const Qwen38TargetSession = union(enum) {
         return switch (self) {
             .vanilla => |s| s.prefixCheckpointPosAt(slot),
             .hybrid => |s| s.prefixCheckpointPosAt(slot),
+        };
+    }
+
+    pub fn prefixCheckpointHasFullKv(self: Qwen38TargetSession, slot: usize) bool {
+        return switch (self) {
+            .vanilla => false,
+            .hybrid => |s| s.prefixCheckpointHasFullKv(slot),
+        };
+    }
+
+    pub fn canRestorePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize) bool {
+        return switch (self) {
+            .vanilla => |s| if (s.prefixCheckpointPosAt(slot)) |p| (p > 0 and p <= s.pos and s.mrope_pos_offset == 0) else false,
+            .hybrid => |s| s.canRestorePrefixCheckpointAt(slot),
         };
     }
 

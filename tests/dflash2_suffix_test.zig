@@ -2289,3 +2289,685 @@ test "DFLASH2-6: FP16 KV ring wraparound/rollback, DFlash2PrefixCheckpoint, NAX 
     try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }
+
+test "DFLASH2-7: Muse K=6656 W8A8 PC sg4_k128 NAX parity, resetLiveContext/batch ckpt, MuseDFlash2VerifyKController & CLI q4/1M" {
+    const allocator = testing.allocator;
+    const serve = refract.serve;
+    const muse = refract.muse;
+    const cli = refract.cli;
+
+    // 1. Muse special-token adaptive vocab window + MuseDFlash2VerifyKController
+    {
+        const lts = try allocator.alloc(muse.LayerType, 4);
+        defer allocator.free(lts);
+        @memset(lts, .sliding_attention);
+        lts[3] = .full_attention;
+        const thetas = try allocator.alloc(f32, 4);
+        defer allocator.free(thetas);
+        @memset(thetas, 500_000.0);
+        thetas[3] = 0.0;
+
+        const mc = muse.MuseConfig{
+            .allocator = allocator,
+            .layer_types = lts,
+            .layer_rope_theta = thetas,
+        };
+        var spec_buf: [8]u32 = undefined;
+        const specials = serve.muse_backend.buildMuseSpecialTokens(&mc, 200_008, 201_818, &spec_buf);
+        var vctrl = dflash2.AdaptiveDraftVocabController.init(mc.vocab_size, specials);
+        try testing.expectEqual(@as(usize, 65_536), vctrl.compact_prefix);
+        try testing.expectEqual(@as(usize, 199_936), vctrl.tail_start);
+        const prompt_tail = [_]u32{ 200_000, 120, 450, 9000, 200_008, 200_018, 201_818 };
+        vctrl.observePromptTail(&prompt_tail);
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.compact, vctrl.tier);
+
+        var kctrl = serve.muse_backend.MuseDFlash2VerifyKController{};
+        try testing.expectEqual(@as(usize, 15), kctrl.draftLimit(15));
+        try testing.expectEqual(@as(usize, 4), kctrl.adaptiveCascadeMinSuffix(3));
+        for (0..6) |_| kctrl.recordVerifiedStep(15, 15, 11, 15);
+        try testing.expectEqual(@as(usize, 15), kctrl.draftLimit(15));
+        try testing.expectEqual(@as(usize, 6), kctrl.adaptiveCascadeMinSuffix(3));
+        for (0..10) |_| kctrl.recordVerifiedStep(kctrl.draftLimit(15), 4, 0, 15);
+        try testing.expectEqual(@as(usize, 4), kctrl.draftLimit(15));
+        try testing.expectEqual(@as(usize, 3), kctrl.adaptiveCascadeMinSuffix(3));
+        try testing.expect(kctrl.shouldSkipDraft());
+        kctrl.recordVerifiedStep(4, 4, 4, 15);
+        try testing.expect(!kctrl.shouldSkipDraft());
+        try testing.expect(kctrl.cur_k >= 10);
+    }
+
+    // 2. CLI parsing for `--kv-quant q4|i8|f32` and `--max-context 1048576` on serve & generate-muse
+    {
+        const serve_args = [_][]const u8{
+            "serve",
+            "--model",
+            "muse.rfrt",
+            "--max-context",
+            "1048576",
+            "--kv-quant",
+            "q4",
+        };
+        const cmd_s = try cli.parseArgs(&serve_args);
+        try testing.expectEqual(@as(usize, 1_048_576), cmd_s.serve.max_context_tokens);
+        try testing.expectEqual(serve.muse_backend.MuseKvFormat.q4, cmd_s.serve.muse_kv_format.?);
+
+        const gen_args = [_][]const u8{
+            "generate-muse",
+            "--model",
+            "muse.rfrt",
+            "--tokenizer",
+            "tok.json",
+            "--prompt",
+            "hi",
+            "--max-context",
+            "1048576",
+            "--kv-quant",
+            "q4",
+        };
+        const cmd_g = try cli.parseArgs(&gen_args);
+        try testing.expectEqual(@as(usize, 1_048_576), cmd_g.generate_muse.max_context);
+        try testing.expectEqual(serve.muse_backend.MuseKvFormat.q4, cmd_g.generate_muse.kv_format);
+    }
+
+    // 3. GPU parity: `dflash2_nax_i8_w8a8_pc_16x32_sg4_k128_f32` vs `Int8KernelLib.encodeMatmulI8W8A8Pc`
+    //    at Muse's exact `K = 6656` (26 blocks of 256 -> 52 blocks of 128) for both M=15 and M=31!
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+    var df_k = try dflash2.DFlash2KernelLib.init(&device);
+    defer df_k.deinit();
+
+    const base_buffers = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    if (df_k.hasNaxW8A8PcSg4K128() and int8_k.hasW8A8PcNax()) {
+        const k_dim: usize = 6656;
+        const n_dim: usize = 256;
+        for ([_]usize{ 15, 31 }) |m_dim| {
+            const m_pad = std.mem.alignForward(usize, m_dim, 16);
+            var x_buf = try device.allocShared(m_pad * k_dim);
+            defer x_buf.deinit();
+            var xs_buf = try device.allocShared(m_pad * @sizeOf(f32));
+            defer xs_buf.deinit();
+            var w_buf = try device.allocShared(n_dim * k_dim);
+            defer w_buf.deinit();
+            var ws_buf = try device.allocShared(n_dim * @sizeOf(f32));
+            defer ws_buf.deinit();
+            var out_ref = try device.allocShared(m_dim * n_dim * @sizeOf(f32));
+            defer out_ref.deinit();
+            var out_sg4 = try device.allocShared(m_dim * n_dim * @sizeOf(f32));
+            defer out_sg4.deinit();
+
+            var rng = SplitMix64.init(0x5512_6656 + m_dim);
+            const x_s = try x_buf.asSliceMut(i8);
+            for (x_s) |*v| v.* = @intCast(@as(i32, @intCast(rng.nextU64() % 255)) - 127);
+            const xs_s = try xs_buf.asSliceMut(f32);
+            for (xs_s, 0..) |*v, i| v.* = 0.004 + 0.001 * @as(f32, @floatFromInt(i % 7));
+            const w_s = try w_buf.asSliceMut(i8);
+            for (w_s) |*v| v.* = @intCast(@as(i32, @intCast(rng.nextU64() % 255)) - 127);
+            const ws_s = try ws_buf.asSliceMut(f32);
+            for (ws_s, 0..) |*v, i| v.* = 0.003 + 0.0005 * @as(f32, @floatFromInt(i % 11));
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+            try int8_k.encodeMatmulI8W8A8Pc(
+                &enc,
+                metal.BufferSlice.whole(&x_buf),
+                metal.BufferSlice.whole(&xs_buf),
+                metal.BufferSlice.whole(&w_buf),
+                metal.BufferSlice.whole(&ws_buf),
+                null,
+                metal.BufferSlice.whole(&out_ref),
+                m_dim,
+                n_dim,
+                k_dim,
+            );
+            try df_k.encodeNaxW8A8PcSg4K128(
+                &enc,
+                metal.BufferSlice.whole(&x_buf),
+                metal.BufferSlice.whole(&xs_buf),
+                metal.BufferSlice.whole(&w_buf),
+                metal.BufferSlice.whole(&ws_buf),
+                metal.BufferSlice.whole(&out_sg4),
+                m_dim,
+                n_dim,
+                k_dim,
+            );
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_sg4_k128_parity");
+
+            const diff = maxAbsDiff(try out_ref.asSliceConst(f32), try out_sg4.asSliceConst(f32));
+            const cos = cosineSim(try out_ref.asSliceConst(f32), try out_sg4.asSliceConst(f32));
+            try testing.expect(diff <= 1e-4 and cos >= 0.999999);
+        }
+    }
+
+    // 4. Verify `resetLiveContext()` preserves saved prefix checkpoints AND `restorePrefixCheckpointToBatchSlot()` works
+    {
+        var photon_k = try metal.PhotonKernelLib.init(&device);
+        defer photon_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        const tiny_cfg = dflash2.DFlash2Config{
+            .vocab_size = 64,
+            .hidden_size = 64,
+            .intermediate_size = 128,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 16,
+            .sliding_window = 32,
+            .num_target_layers = 8,
+            .block_size = 4,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 63,
+            .selector_rank = 16,
+            .selector_top_k = 4,
+            .num_target_taps = 2,
+            .target_layer_ids = .{ 1, 5, 0, 0, 0, 0, 0, 0 },
+        };
+        var host_w = try dflash2.DFlash2HostWeights.initSynthetic(allocator, tiny_cfg, 0xCAFE_1234);
+        defer host_w.deinit();
+        var metal_w = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host_w, .i8, .private);
+        defer metal_w.deinit();
+        var sess = try dflash2.DFlash2MetalSession.init(allocator, &device, &photon_k, &q38_k, &int8_k, &df_k, &metal_w, .{
+            .max_ctx_chunk = 16,
+            .allocate_logits_buffer = false,
+        });
+        defer sess.deinit();
+
+        const taps = try allocator.alloc(f32, 6 * tiny_cfg.fcInDim());
+        defer allocator.free(taps);
+        for (taps, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.05;
+
+        try sess.ingestTargetContextHost(taps, 6, false);
+        try testing.expect(try sess.savePrefixCheckpointAt(1));
+        try testing.expectEqual(@as(?usize, 6), sess.prefixCheckpointPosAt(1));
+
+        // resetLiveContext clears live ctx_len WITHOUT wiping prefix_checkpoints[1]!
+        sess.resetLiveContext();
+        try testing.expectEqual(@as(usize, 0), sess.ctx_len);
+        try testing.expectEqual(@as(?usize, 6), sess.prefixCheckpointPosAt(1));
+
+        // Restore checkpoint into live session AND into batch slot 2 cleanly
+        try sess.restorePrefixCheckpointAt(1);
+        try testing.expectEqual(@as(usize, 6), sess.ctx_len);
+        try sess.restorePrefixCheckpointToBatchSlot(1, 2);
+        try testing.expectEqual(@as(usize, 6), sess.batchSlotCtxLen(2));
+    }
+
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}
+
+test "DFLASH2-8: Muse turbo kernels (sg8_k64, 32x32 batch, hd128, smallm GEMV), tight vocab tier, and single-CB ingestAndDraftBatchStep (0 leaks)" {
+    const allocator = testing.allocator;
+
+    // 1. AdaptiveDraftVocabController `.tight` (32,768 + special tail) hysteresis
+    {
+        const specials = [_]u32{ 200_000, 200_008, 200_019 };
+        var ctrl = dflash2.AdaptiveDraftVocabController.init(202_048, &specials);
+        try testing.expectEqual(@as(usize, 32_768), ctrl.tight_prefix);
+        try testing.expectEqual(@as(usize, 65_536), ctrl.compact_prefix);
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.compact, ctrl.tier);
+
+        // Clean streak of TIGHT_SHRINK_STREAK tokens (< 32K or in special tail) shrinks compact -> tight
+        for (0..dflash2.AdaptiveDraftVocabController.TIGHT_SHRINK_STREAK - 1) |i| {
+            ctrl.observeToken(if (i == 4) 200_008 else @intCast(100 + i));
+            try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.compact, ctrl.tier);
+        }
+        ctrl.observeToken(500);
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.tight, ctrl.tier);
+        try testing.expectEqual(@as(usize, 32_768), ctrl.currentWindow().prefix_len);
+        try testing.expectEqual(@as(usize, 199_936), ctrl.currentWindow().tail_start);
+
+        // Single token in [32K, 65K) widens tight -> compact immediately
+        ctrl.observeToken(40_000);
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.compact, ctrl.tier);
+        try testing.expectEqual(@as(usize, 65_536), ctrl.currentWindow().prefix_len);
+
+        // Shrink back to tight, then escalate directly tight -> medium and tight -> full
+        for (0..dflash2.AdaptiveDraftVocabController.TIGHT_SHRINK_STREAK) |i| ctrl.observeToken(@intCast(200 + i));
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.tight, ctrl.tier);
+        ctrl.observeToken(90_000);
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.medium, ctrl.tier);
+        ctrl.observeToken(160_000);
+        try testing.expectEqual(dflash2.AdaptiveDraftVocabController.Tier.full, ctrl.tier);
+    }
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var photon_k = try metal.PhotonKernelLib.init(&device);
+    defer photon_k.deinit();
+    var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+    defer q38_k.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+    var df_k = try dflash2.DFlash2KernelLib.init(&device);
+    defer df_k.deinit();
+
+    const base_buffers = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    // 2. dflash2_gemv_i8_smallm_f32 parity for M=1..4 and both K=256 (8-aligned) & K=260 (4-aligned)
+    {
+        for ([_]usize{ 256, 260 }) |k_dim| {
+            const n_dim: usize = 128;
+            var x_buf = try device.allocShared(4 * k_dim * @sizeOf(f32));
+            defer x_buf.deinit();
+            var w_buf = try device.allocShared(n_dim * k_dim);
+            defer w_buf.deinit();
+            var s_buf = try device.allocShared(n_dim * @sizeOf(f32));
+            defer s_buf.deinit();
+            var out_buf = try device.allocShared(4 * n_dim * @sizeOf(f32));
+            defer out_buf.deinit();
+
+            const xs = try x_buf.asSliceMut(f32);
+            const ws = try w_buf.asSliceMut(i8);
+            const ss = try s_buf.asSliceMut(f32);
+            for (xs, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.03;
+            for (ws, 0..) |*v, i| v.* = @as(i8, @intCast(@as(i32, @intCast((i * 17 + 3) % 241)) - 120));
+            for (ss, 0..) |*v, i| v.* = 0.005 + @as(f32, @floatFromInt(i % 9)) * 0.001;
+
+            for ([_]usize{ 1, 2, 3, 4 }) |m_dim| {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                try df_k.encodeGemvI8SmallM(
+                    &enc,
+                    metal.BufferSlice.whole(&x_buf),
+                    metal.BufferSlice.whole(&w_buf),
+                    metal.BufferSlice.whole(&s_buf),
+                    metal.BufferSlice.whole(&out_buf),
+                    m_dim,
+                    n_dim,
+                    k_dim,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "dflash2_gemv_smallm_parity");
+
+                const got = (try out_buf.asSliceConst(f32))[0 .. m_dim * n_dim];
+                var max_err: f32 = 0.0;
+                for (0..m_dim) |mi| {
+                    for (0..n_dim) |ni| {
+                        var acc: f64 = 0.0;
+                        for (0..k_dim) |ki| {
+                            acc += @as(f64, xs[mi * k_dim + ki]) * @as(f64, @floatFromInt(ws[ni * k_dim + ki]));
+                        }
+                        const ref: f32 = @floatCast(acc * @as(f64, ss[ni]));
+                        max_err = @max(max_err, @abs(got[mi * n_dim + ni] - ref));
+                    }
+                }
+                try testing.expect(max_err <= 2e-4);
+            }
+        }
+    }
+
+    // 3. Zero-SMEM 1-SG hd=128 QK-RMSNorm+RoPE & Ingest K-norm+RoPE+Append parity vs generic paths
+    {
+        const seq_len: usize = 6;
+        const n_h: usize = 8;
+        const n_kv: usize = 4;
+        const hd: usize = 128;
+        const ring_cap: usize = 16;
+
+        var q_fast = try device.allocShared(seq_len * n_h * hd * @sizeOf(f32));
+        defer q_fast.deinit();
+        var k_fast = try device.allocShared(seq_len * n_kv * hd * @sizeOf(f32));
+        defer k_fast.deinit();
+        var q_ref = try device.allocShared(seq_len * n_h * hd * @sizeOf(f32));
+        defer q_ref.deinit();
+        var k_ref = try device.allocShared(seq_len * n_kv * hd * @sizeOf(f32));
+        defer k_ref.deinit();
+        var qn_buf = try device.allocShared(hd * @sizeOf(f32));
+        defer qn_buf.deinit();
+        var kn_buf = try device.allocShared(hd * @sizeOf(f32));
+        defer kn_buf.deinit();
+
+        for (try q_fast.asSliceMut(f32), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 41)) - 20)) * 0.07;
+        for (try k_fast.asSliceMut(f32), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 37)) - 18)) * 0.06;
+        @memcpy(try q_ref.asSliceMut(f32), try q_fast.asSliceConst(f32));
+        @memcpy(try k_ref.asSliceMut(f32), try k_fast.asSliceConst(f32));
+        for (try qn_buf.asSliceMut(f32), 0..) |*v, i| v.* = 0.8 + @as(f32, @floatFromInt(i % 13)) * 0.04;
+        for (try kn_buf.asSliceMut(f32), 0..) |*v, i| v.* = 0.9 + @as(f32, @floatFromInt(i % 11)) * 0.03;
+
+        const qk_params = dflash2.DFlash2QkNormRopeParams{
+            .seq_len = seq_len,
+            .n_heads = n_h,
+            .n_kv_heads = n_kv,
+            .head_dim = hd,
+            .pos_offset = 17,
+            .eps = 1e-5,
+            .rope_theta = 500_000.0,
+        };
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            try df_k.encodeQkRmsNormRope(&enc, metal.BufferSlice.whole(&q_fast), metal.BufferSlice.whole(&k_fast), metal.BufferSlice.whole(&qn_buf), metal.BufferSlice.whole(&kn_buf), seq_len, n_h, n_kv, hd, 17, 1e-5, 500_000.0);
+            try enc.dispatchThreadgroups(&df_k.qk_rmsnorm_rope_f32, .{ n_h + n_kv, seq_len, 1 }, .{ 128, 1, 1 }, &.{
+                metal.BufferSlice.whole(&q_ref).binding(0),
+                metal.BufferSlice.whole(&k_ref).binding(1),
+                metal.BufferSlice.whole(&qn_buf).binding(2),
+                metal.BufferSlice.whole(&kn_buf).binding(3),
+            }, &.{metal.BytesBinding.fromValue(dflash2.DFlash2QkNormRopeParams, &qk_params, 4)});
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_qk_hd128_parity");
+        }
+        try testing.expect(maxAbsDiff(try q_ref.asSliceConst(f32), try q_fast.asSliceConst(f32)) <= 1e-4);
+        try testing.expect(maxAbsDiff(try k_ref.asSliceConst(f32), try k_fast.asSliceConst(f32)) <= 1e-4);
+
+        var v_aux = try device.allocShared(seq_len * n_kv * hd * @sizeOf(f32));
+        defer v_aux.deinit();
+        for (try v_aux.asSliceMut(f32), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.05;
+        var kr_fast = try device.allocShared(ring_cap * n_kv * hd * @sizeOf(u16));
+        defer kr_fast.deinit();
+        var vr_fast = try device.allocShared(ring_cap * n_kv * hd * @sizeOf(u16));
+        defer vr_fast.deinit();
+        var kr_ref = try device.allocShared(ring_cap * n_kv * hd * @sizeOf(u16));
+        defer kr_ref.deinit();
+        var vr_ref = try device.allocShared(ring_cap * n_kv * hd * @sizeOf(u16));
+        defer vr_ref.deinit();
+        @memset(try kr_fast.asSliceMut(u16), 0);
+        @memset(try vr_fast.asSliceMut(u16), 0);
+        @memset(try kr_ref.asSliceMut(u16), 0);
+        @memset(try vr_ref.asSliceMut(u16), 0);
+
+        const ing_params = dflash2.DFlash2IngestKvAppendParams{
+            .count = seq_len,
+            .n_kv_heads = n_kv,
+            .head_dim = hd,
+            .start_pos = 13,
+            .ring_cap = ring_cap,
+            .eps = 1e-5,
+            .rope_theta = 500_000.0,
+        };
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            try df_k.encodeIngestKnormRopeAppendF16(&enc, metal.BufferSlice.whole(&k_ref), metal.BufferSlice.whole(&v_aux), metal.BufferSlice.whole(&kn_buf), metal.BufferSlice.whole(&kr_fast), metal.BufferSlice.whole(&vr_fast), seq_len, n_kv, hd, 13, ring_cap, 1e-5, 500_000.0);
+            try enc.dispatchThreadgroups(&df_k.ingest_knorm_rope_append_f16, .{ n_kv, seq_len, 1 }, .{ 128, 1, 1 }, &.{
+                metal.BufferSlice.whole(&k_ref).binding(0),
+                metal.BufferSlice.whole(&v_aux).binding(1),
+                metal.BufferSlice.whole(&kn_buf).binding(2),
+                metal.BufferSlice.whole(&kr_ref).binding(3),
+                metal.BufferSlice.whole(&vr_ref).binding(4),
+            }, &.{metal.BytesBinding.fromValue(dflash2.DFlash2IngestKvAppendParams, &ing_params, 5)});
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_ing_hd128_parity");
+        }
+        const krf_u16 = try kr_fast.asSliceConst(u16);
+        const krr_u16 = try kr_ref.asSliceConst(u16);
+        const vrf_u16 = try vr_fast.asSliceConst(u16);
+        const vrr_u16 = try vr_ref.asSliceConst(u16);
+        try testing.expectEqualSlices(u16, vrr_u16, vrf_u16);
+        var max_kv_diff: f32 = 0.0;
+        for (krf_u16, krr_u16) |a, b| {
+            const af: f32 = @floatCast(@as(f16, @bitCast(a)));
+            const bf: f32 = @floatCast(@as(f16, @bitCast(b)));
+            max_kv_diff = @max(max_kv_diff, @abs(af - bf));
+        }
+        try testing.expect(max_kv_diff <= 2e-3);
+    }
+
+    // 4. NAX parity: 32x32 linear, 32x32 QKV, 16x32_sg8 & 32x32_sg4_k128 SwiGLU, W8A8 PC sg8_k64 (M=15 & M=45)
+    if (df_k.hasNaxM32() and df_k.hasNaxW8A8PcSg8K64() and int8_k.hasW8A8PcNax()) {
+        // 4a. W8A8 PC sg8_k64 (16x32 for M=15, 32x32 for M=45) at Muse's K=6656
+        const k_muse: usize = 6656;
+        const n_muse: usize = 256;
+        for ([_]usize{ 15, 45 }) |m_dim| {
+            const m_pad = std.mem.alignForward(usize, m_dim, 32);
+            var x_buf = try device.allocShared(m_pad * k_muse);
+            defer x_buf.deinit();
+            var xs_buf = try device.allocShared(m_pad * @sizeOf(f32));
+            defer xs_buf.deinit();
+            var w_buf = try device.allocShared(n_muse * k_muse);
+            defer w_buf.deinit();
+            var ws_buf = try device.allocShared(n_muse * @sizeOf(f32));
+            defer ws_buf.deinit();
+            var out_ref = try device.allocShared(m_dim * n_muse * @sizeOf(f32));
+            defer out_ref.deinit();
+            var out_sg8 = try device.allocShared(m_dim * n_muse * @sizeOf(f32));
+            defer out_sg8.deinit();
+
+            const x_s = try x_buf.asSliceMut(i8);
+            const xs_s = try xs_buf.asSliceMut(f32);
+            const w_s = try w_buf.asSliceMut(i8);
+            const ws_s = try ws_buf.asSliceMut(f32);
+            @memset(x_s, 0);
+            @memset(xs_s, 0.0);
+            for (0..m_dim) |mi| {
+                xs_s[mi] = 0.015 + @as(f32, @floatFromInt(mi % 7)) * 0.002;
+                for (0..k_muse) |ki| {
+                    x_s[mi * k_muse + ki] = @as(i8, @intCast(@as(i32, @intCast((mi * 37 + ki * 13) % 201)) - 100));
+                }
+            }
+            for (0..n_muse) |ni| {
+                ws_s[ni] = 0.01 + @as(f32, @floatFromInt(ni % 11)) * 0.0015;
+                for (0..k_muse) |ki| {
+                    w_s[ni * k_muse + ki] = @as(i8, @intCast(@as(i32, @intCast((ni * 29 + ki * 7 + 5) % 199)) - 99));
+                }
+            }
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            try int8_k.encodeMatmulI8W8A8Pc(&enc, metal.BufferSlice.whole(&x_buf), metal.BufferSlice.whole(&xs_buf), metal.BufferSlice.whole(&w_buf), metal.BufferSlice.whole(&ws_buf), null, metal.BufferSlice.whole(&out_ref), m_dim, n_muse, k_muse);
+            try df_k.encodeNaxW8A8PcSg8K64(&enc, metal.BufferSlice.whole(&x_buf), metal.BufferSlice.whole(&xs_buf), metal.BufferSlice.whole(&w_buf), metal.BufferSlice.whole(&ws_buf), metal.BufferSlice.whole(&out_sg8), m_dim, n_muse, k_muse);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_w8a8_sg8_k64_parity");
+
+            const diff = maxAbsDiff(try out_ref.asSliceConst(f32), try out_sg8.asSliceConst(f32));
+            const cos = cosineSim(try out_ref.asSliceConst(f32), try out_sg8.asSliceConst(f32));
+            try testing.expect(diff <= 1e-4 and cos >= 0.999999);
+        }
+
+        // 4b. 32x32 linear, 32x32 QKV, and 16x32_sg8 + 32x32_sg4_k128 SwiGLU vs FP32 reference
+        const m_batch: usize = 35;
+        const m_pad: usize = 64;
+        const k_dim: usize = 256;
+        const n_q: usize = 128;
+        const n_kv: usize = 64;
+        var xf16 = try device.allocShared(m_pad * k_dim * @sizeOf(u16));
+        defer xf16.deinit();
+        var w_q = try device.allocShared(n_q * k_dim);
+        defer w_q.deinit();
+        var s_q = try device.allocShared(n_q * @sizeOf(f32));
+        defer s_q.deinit();
+        var w_k = try device.allocShared(n_kv * k_dim);
+        defer w_k.deinit();
+        var s_k = try device.allocShared(n_kv * @sizeOf(f32));
+        defer s_k.deinit();
+        var w_v = try device.allocShared(n_kv * k_dim);
+        defer w_v.deinit();
+        var s_v = try device.allocShared(n_kv * @sizeOf(f32));
+        defer s_v.deinit();
+        var w_up = try device.allocShared(n_q * k_dim);
+        defer w_up.deinit();
+        var s_up = try device.allocShared(n_q * @sizeOf(f32));
+        defer s_up.deinit();
+
+        const xf_s = try xf16.asSliceMut(u16);
+        @memset(xf_s, 0);
+        for (0..m_batch * k_dim) |i| {
+            const v: f16 = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 27)) - 13)) * 0.05);
+            xf_s[i] = @bitCast(v);
+        }
+        for (try w_q.asSliceMut(i8), 0..) |*v, i| v.* = @as(i8, @intCast(@as(i32, @intCast((i * 11 + 3) % 181)) - 90));
+        for (try s_q.asSliceMut(f32), 0..) |*v, i| v.* = 0.004 + @as(f32, @floatFromInt(i % 7)) * 0.001;
+        for (try w_k.asSliceMut(i8), 0..) |*v, i| v.* = @as(i8, @intCast(@as(i32, @intCast((i * 13 + 7) % 181)) - 90));
+        for (try s_k.asSliceMut(f32), 0..) |*v, i| v.* = 0.005 + @as(f32, @floatFromInt(i % 5)) * 0.001;
+        for (try w_v.asSliceMut(i8), 0..) |*v, i| v.* = @as(i8, @intCast(@as(i32, @intCast((i * 17 + 1) % 181)) - 90));
+        for (try s_v.asSliceMut(f32), 0..) |*v, i| v.* = 0.003 + @as(f32, @floatFromInt(i % 9)) * 0.001;
+        for (try w_up.asSliceMut(i8), 0..) |*v, i| v.* = @as(i8, @intCast(@as(i32, @intCast((i * 19 + 5) % 181)) - 90));
+        for (try s_up.asSliceMut(f32), 0..) |*v, i| v.* = 0.004 + @as(f32, @floatFromInt(i % 6)) * 0.001;
+
+        var o_lin32 = try device.allocShared(m_batch * n_q * @sizeOf(f32));
+        defer o_lin32.deinit();
+        var o_q32 = try device.allocShared(m_batch * n_q * @sizeOf(f32));
+        defer o_q32.deinit();
+        var o_k32 = try device.allocShared(m_batch * n_kv * @sizeOf(f32));
+        defer o_k32.deinit();
+        var o_v32 = try device.allocShared(m_batch * n_kv * @sizeOf(f32));
+        defer o_v32.deinit();
+        var o_sw16 = try device.allocShared(15 * n_q * @sizeOf(u16));
+        defer o_sw16.deinit();
+        var o_sw32 = try device.allocShared(m_batch * n_q * @sizeOf(u16));
+        defer o_sw32.deinit();
+
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            try df_k.encodeNaxM32(&enc, metal.BufferSlice.whole(&xf16), metal.BufferSlice.whole(&w_q), metal.BufferSlice.whole(&s_q), metal.BufferSlice.whole(&o_lin32), m_batch, n_q, k_dim);
+            try df_k.encodeNaxQkvM32(&enc, metal.BufferSlice.whole(&xf16), metal.BufferSlice.whole(&w_q), metal.BufferSlice.whole(&s_q), metal.BufferSlice.whole(&w_k), metal.BufferSlice.whole(&s_k), metal.BufferSlice.whole(&w_v), metal.BufferSlice.whole(&s_v), metal.BufferSlice.whole(&o_q32), metal.BufferSlice.whole(&o_k32), metal.BufferSlice.whole(&o_v32), m_batch, n_q, n_kv, k_dim);
+            try df_k.encodeNaxSwigluM16F16(&enc, metal.BufferSlice.whole(&xf16), metal.BufferSlice.whole(&w_q), metal.BufferSlice.whole(&s_q), metal.BufferSlice.whole(&w_up), metal.BufferSlice.whole(&s_up), metal.BufferSlice.whole(&o_sw16), 15, n_q, k_dim);
+            try df_k.encodeNaxSwigluM32F16(&enc, metal.BufferSlice.whole(&xf16), metal.BufferSlice.whole(&w_q), metal.BufferSlice.whole(&s_q), metal.BufferSlice.whole(&w_up), metal.BufferSlice.whole(&s_up), metal.BufferSlice.whole(&o_sw32), m_batch, n_q, k_dim);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_nax32_swiglu_parity");
+        }
+        try testing.expect(maxAbsDiff(try o_lin32.asSliceConst(f32), try o_q32.asSliceConst(f32)) <= 1e-4);
+
+        // Verify SwiGLU 16x32_sg8 (rows 0..15) matches SwiGLU 32x32_sg4_k128 (rows 0..15) AND CPU reference
+        const sw16_u16 = try o_sw16.asSliceConst(u16);
+        const sw32_u16 = try o_sw32.asSliceConst(u16);
+        const wq_s = try w_q.asSliceConst(i8);
+        const sq_s = try s_q.asSliceConst(f32);
+        const wu_s = try w_up.asSliceConst(i8);
+        const su_s = try s_up.asSliceConst(f32);
+        var sw_err: f32 = 0.0;
+        for (0..15) |mi| {
+            for (0..n_q) |ni| {
+                var gd: f64 = 0.0;
+                var ud: f64 = 0.0;
+                for (0..k_dim) |ki| {
+                    const xv: f64 = @floatCast(@as(f16, @bitCast(xf_s[mi * k_dim + ki])));
+                    gd += xv * @as(f64, @floatFromInt(wq_s[ni * k_dim + ki]));
+                    ud += xv * @as(f64, @floatFromInt(wu_s[ni * k_dim + ki]));
+                }
+                const g = gd * sq_s[ni];
+                const u = ud * su_s[ni];
+                const ref: f32 = @floatCast((g / (1.0 + @exp(-g))) * u);
+                const g16: f32 = @floatCast(@as(f16, @bitCast(sw16_u16[mi * n_q + ni])));
+                const g32: f32 = @floatCast(@as(f16, @bitCast(sw32_u16[mi * n_q + ni])));
+                sw_err = @max(sw_err, @max(@abs(g16 - ref), @abs(g32 - ref)));
+            }
+        }
+        try testing.expect(sw_err <= 2e-2);
+    }
+
+    // 5. Single-CB `ingestAndDraftBatchStep` + `advanceBatchSlotContextLen` parity vs separate
+    //    `ingestBatchTargetContextGpu` + `draftBatchStep` across B=3 slots (`total_b = 24 > 16`,
+    //    exercising 32x32 NAX, qkv_32x32, swiglu_32x32, concurrent multi-slot Split-KV NAX SDPA!)
+    {
+        const cfg = dflash2.DFlash2Config{
+            .vocab_size = 256,
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .sliding_window = 256,
+            .num_target_layers = 8,
+            .block_size = 8,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 255,
+            .selector_rank = 32,
+            .selector_top_k = 8,
+            .num_target_taps = 2,
+            .target_layer_ids = .{ 1, 5, 0, 0, 0, 0, 0, 0 },
+        };
+        var host_w = try dflash2.DFlash2HostWeights.initSynthetic(allocator, cfg, 0xBEEF_5678);
+        defer host_w.deinit();
+        var metal_w = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host_w, .i8, .private);
+        defer metal_w.deinit();
+
+        // Shared target embed + HINT8-PC lm_head
+        var rng = generation.SplitMix64.init(0x9988_7766);
+        const emb_host = try allocator.alloc(f32, cfg.vocab_size * cfg.hidden_size);
+        defer allocator.free(emb_host);
+        for (emb_host) |*v| v.* = (@as(f32, @floatFromInt(rng.nextU64() & 0xFFFF)) / 32768.0 - 1.0) * 0.2;
+        var emb_buf = try qwen38.gdn_metal.uploadF32Buffer(&device, emb_host, .private);
+        defer emb_buf.deinit();
+        var lm_w = try qwen38.gdn_metal.MetalLinearWeight.upload(allocator, &device, emb_host, cfg.vocab_size, cfg.hidden_size, .i8, .private);
+        defer lm_w.deinit();
+        const shared_ref = dflash2.TargetSharedRef{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&emb_buf) },
+            .lm_head = &lm_w,
+        };
+
+        var sess_sep = try dflash2.DFlash2MetalSession.init(allocator, &device, &photon_k, &q38_k, &int8_k, &df_k, &metal_w, .{
+            .max_ctx_chunk = 256,
+            .allocate_logits_buffer = true,
+            .kv_f16 = true,
+        });
+        defer sess_sep.deinit();
+
+        var sess_fused = try dflash2.DFlash2MetalSession.init(allocator, &device, &photon_k, &q38_k, &int8_k, &df_k, &metal_w, .{
+            .max_ctx_chunk = 256,
+            .allocate_logits_buffer = true,
+            .kv_f16 = true,
+        });
+        defer sess_fused.deinit();
+
+        // Test `advanceBatchSlotContextLen`
+        try sess_sep.advanceBatchSlotContextLen(0, 12);
+        try sess_fused.advanceBatchSlotContextLen(0, 12);
+        try testing.expectEqual(@as(usize, 12), sess_sep.batchSlotCtxLen(0));
+        try testing.expectEqual(@as(usize, 12), sess_fused.batchSlotCtxLen(0));
+
+        // Seed initial long context (> 130 tokens on slot 0 to force Split-KV NAX SWA SDPA!)
+        const seed_rows: usize = 160;
+        var tap_buf = try device.allocShared(seed_rows * cfg.fcInDim() * @sizeOf(f32));
+        defer tap_buf.deinit();
+        for (try tap_buf.asSliceMut(f32), 0..) |*v, i| {
+            v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 19 + 5) % 43)) - 21)) * 0.04;
+        }
+        const slots = [_]usize{ 0, 1, 2 };
+        const init_offs = [_]usize{ 0, 10, 20 };
+        const init_cnts = [_]usize{ 140, 25, 4 };
+        try sess_sep.ingestBatchTargetContextGpu(&slots, &tap_buf, &init_offs, &init_cnts);
+        // Empty draft_slots path in ingestAndDraftBatchStep should behave identically to ingestBatchTargetContextGpu
+        var empty_res: [0]dflash2.DFlash2DraftResult = .{};
+        try sess_fused.ingestAndDraftBatchStep(&slots, &tap_buf, &init_offs, &init_cnts, &.{}, &.{}, 7, shared_ref, &.{}, &.{}, &empty_res);
+
+        // Now run a follow-up step: separate ingest+draft vs fused single-CB ingestAndDraftBatchStep!
+        const step_offs = [_]usize{ 5, 15, 25 };
+        const step_cnts = [_]usize{ 3, 1, 6 };
+        const anchors = [_]u32{ 11, 42, 107 };
+        const samps = [_]?generation.SamplingConfig{ null, null, null };
+        const rngs = [_]?*generation.SplitMix64{ null, null, null };
+
+        var res_sep: [3]dflash2.DFlash2DraftResult = undefined;
+        try sess_sep.ingestBatchTargetContextGpu(&slots, &tap_buf, &step_offs, &step_cnts);
+        try sess_sep.draftBatchStep(&slots, &anchors, 7, shared_ref, &samps, &rngs, &res_sep);
+
+        var res_fused: [3]dflash2.DFlash2DraftResult = undefined;
+        try sess_fused.ingestAndDraftBatchStep(&slots, &tap_buf, &step_offs, &step_cnts, &slots, &anchors, 7, shared_ref, &samps, &rngs, &res_fused);
+
+        for (0..3) |bi| {
+            try testing.expectEqual(sess_sep.batchSlotCtxLen(slots[bi]), sess_fused.batchSlotCtxLen(slots[bi]));
+            try testing.expectEqual(res_sep[bi].len, res_fused[bi].len);
+            try testing.expectEqualSlices(u32, res_sep[bi].slice(), res_fused[bi].slice());
+            try testing.expect(maxAbsDiff(res_sep[bi].slotProbs(), res_fused[bi].slotProbs()) <= 1e-5);
+        }
+
+        // Empty ing_slots path should match draftBatchStep exactly
+        var res_draft_only: [3]dflash2.DFlash2DraftResult = undefined;
+        try sess_fused.ingestAndDraftBatchStep(&.{}, &tap_buf, &.{}, &.{}, &slots, &anchors, 7, shared_ref, &samps, &rngs, &res_draft_only);
+        for (0..3) |bi| {
+            try testing.expectEqualSlices(u32, res_sep[bi].slice(), res_draft_only[bi].slice());
+        }
+    }
+
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}

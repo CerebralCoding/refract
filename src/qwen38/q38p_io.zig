@@ -1323,7 +1323,7 @@ pub fn quantizeRowWiseI8Fast(
         }
 
         const scale: f32 = amax / 127.0;
-        const inv_scale: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+        const inv_scale: f32 = core.quant.safeInvScaleI8(amax);
         scales[r] = scale;
 
         if (inv_scale == 0.0) {
@@ -1333,16 +1333,35 @@ pub fn quantizeRowWiseI8Fast(
         const vinv: VecF = @splat(inv_scale);
         const vlo: VecF = @splat(-127.0);
         const vhi: VecF = @splat(127.0);
+        const vzero: VecF = @splat(0.0);
+        const vhalf: VecF = @splat(0.5);
+        const vone: VecF = @splat(1.0);
+        const vfmax: VecF = @splat(std.math.floatMax(f32));
+        const VecI32 = @Vector(V, i32);
+        const VecBool = @Vector(V, bool);
+        const vtrue: VecBool = @splat(true);
+        const vfalse: VecBool = @splat(false);
+        const vi1: VecI32 = @splat(1);
+        const vi0: VecI32 = @splat(0);
         c = 0;
         while (c + V <= cols) : (c += V) {
             const v: VecF = row_src[c..][0..V].*;
-            const scaled = @min(@max(@round(v * vinv), vlo), vhi);
-            const qi: @Vector(V, i8) = @intFromFloat(scaled);
+            const raw = v * vinv;
+            const finite = @abs(raw) <= vfmax;
+            const safe = @select(f32, finite, raw, vzero);
+            const clamped = @min(@max(safe, vlo), vhi);
+            const floor_v = @floor(clamped);
+            const frac = clamped - floor_v;
+            const fi: VecI32 = @intFromFloat(floor_v);
+            const is_odd = (fi & vi1) != vi0;
+            const tie_up = @select(bool, frac == vhalf, is_odd, vfalse);
+            const round_up = @select(bool, frac > vhalf, vtrue, tie_up);
+            const rounded = @select(f32, round_up, floor_v + vone, floor_v);
+            const qi: @Vector(V, i8) = @intFromFloat(rounded);
             row_dst[c..][0..V].* = qi;
         }
         while (c < cols) : (c += 1) {
-            const s = std.math.clamp(@round(row_src[c] * inv_scale), -127.0, 127.0);
-            row_dst[c] = @intFromFloat(s);
+            row_dst[c] = core.quant.roundToNearestEvenI8(row_src[c] * inv_scale);
         }
     }
 
@@ -2293,6 +2312,19 @@ pub const Q38pReader = struct {
         try readPositionalChunked(self.file, self.io, file_off, dst);
     }
 
+    pub fn readTensorRawSlice(
+        self: *const Q38pReader,
+        entry: *const Q38pTensorEntry,
+        byte_off: u64,
+        dst: []u8,
+    ) (Q38pError || Io.File.ReadPositionalError)!void {
+        if (dst.len == 0) return;
+        const end_off = std.math.add(u64, byte_off, @as(u64, @intCast(dst.len))) catch return error.ByteSizeOverflow;
+        if (end_off > entry.byte_len) return error.TensorShapeMismatch;
+        const file_off = self.header.data_offset + entry.data_offset + byte_off;
+        try readPositionalChunked(self.file, self.io, file_off, dst);
+    }
+
     pub fn readTensorSliceAsF32(
         self: *const Q38pReader,
         name: []const u8,
@@ -2312,7 +2344,7 @@ pub const Q38pReader = struct {
                 try readPositionalChunked(self.file, self.io, base_off + byte_off, std.mem.sliceAsBytes(dst));
             },
             .f16 => {
-                var chunk_u16: [4096]u16 = undefined;
+                var chunk_u16: [32768]u16 = undefined;
                 var done: usize = 0;
                 while (done < dst.len) {
                     const take: usize = @min(chunk_u16.len, dst.len - done);

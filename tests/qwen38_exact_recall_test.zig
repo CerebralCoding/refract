@@ -2564,3 +2564,134 @@ test "J1-16: Exact dense NAX SDPA matches Vanilla full causal attention beyond t
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "J1-17: Dense split-K i8 SDPA decode matches FP64 oracle at tiny kv_len (1, 3, 7, 8, 9) and splits (1, 4)" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var fast_kernels = try qwen38.Qwen38FastKernelLib.init(&device);
+    defer fast_kernels.deinit();
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        const n_heads: usize = 24;
+        const n_kv: usize = 4;
+        const gqa: usize = n_heads / n_kv;
+        const hd: usize = 256;
+        const max_seq: usize = 16;
+        const max_splits: usize = 4;
+
+        var prng = std.Random.DefaultPrng.init(0x517C_E027);
+        const rng = prng.random();
+
+        var q_buf = try device.allocShared(n_heads * hd * @sizeOf(f32));
+        defer q_buf.deinit();
+        var k_fine = try device.allocShared(n_kv * max_seq * hd * @sizeOf(i8));
+        defer k_fine.deinit();
+        var v_fine = try device.allocShared(n_kv * max_seq * hd * @sizeOf(i8));
+        defer v_fine.deinit();
+        var k_scales = try device.allocShared(n_kv * max_seq * @sizeOf(f32));
+        defer k_scales.deinit();
+        var v_scales = try device.allocShared(n_kv * max_seq * @sizeOf(f32));
+        defer v_scales.deinit();
+        var part_out = try device.allocPrivate(n_heads * max_splits * hd * @sizeOf(f32));
+        defer part_out.deinit();
+        var part_ml = try device.allocPrivate(n_heads * max_splits * 2 * @sizeOf(f32));
+        defer part_ml.deinit();
+        var out_buf = try device.allocShared(n_heads * hd * @sizeOf(f32));
+        defer out_buf.deinit();
+
+        const q_slice = try q_buf.asSliceMut(f32);
+        for (q_slice) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 1.5;
+
+        const k_slice = try k_fine.asSliceMut(i8);
+        const v_slice = try v_fine.asSliceMut(i8);
+        for (k_slice) |*v| v.* = rng.intRangeAtMost(i8, -127, 127);
+        for (v_slice) |*v| v.* = rng.intRangeAtMost(i8, -127, 127);
+
+        const ks_slice = try k_scales.asSliceMut(f32);
+        const vs_slice = try v_scales.asSliceMut(f32);
+        for (ks_slice) |*s| s.* = 0.005 + rng.float(f32) * 0.04;
+        for (vs_slice) |*s| s.* = 0.005 + rng.float(f32) * 0.04;
+
+        const ref = try allocator.alloc(f32, n_heads * hd);
+        defer allocator.free(ref);
+        const scores = try allocator.alloc(f64, max_seq);
+        defer allocator.free(scores);
+
+        const kv_lens = [_]usize{ 1, 3, 7, 8, 9 };
+        const split_counts = [_]usize{ 1, 4 };
+        const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
+
+        for (kv_lens) |kv_len| {
+            // Compute exact FP64 CPU reference for this kv_len.
+            for (0..n_heads) |h| {
+                const kvh = h / gqa;
+                const q_off = h * hd;
+                var max_s: f64 = -std.math.inf(f64);
+                for (0..kv_len) |t| {
+                    const tok_idx = kvh * max_seq + t;
+                    const ks: f64 = ks_slice[tok_idx];
+                    const k_off = tok_idx * hd;
+                    var dot: f64 = 0.0;
+                    for (0..hd) |d| {
+                        dot += @as(f64, q_slice[q_off + d]) * (@as(f64, @floatFromInt(k_slice[k_off + d])) * ks);
+                    }
+                    const s = dot * scale;
+                    scores[t] = s;
+                    if (s > max_s) max_s = s;
+                }
+                var sum_w: f64 = 0.0;
+                for (0..kv_len) |t| {
+                    scores[t] = @exp(scores[t] - max_s);
+                    sum_w += scores[t];
+                }
+                for (0..hd) |d| {
+                    var acc: f64 = 0.0;
+                    for (0..kv_len) |t| {
+                        const tok_idx = kvh * max_seq + t;
+                        const vs: f64 = vs_slice[tok_idx];
+                        const v_val: f64 = @as(f64, @floatFromInt(v_slice[tok_idx * hd + d])) * vs;
+                        acc += scores[t] * v_val;
+                    }
+                    ref[q_off + d] = @floatCast(acc / sum_w);
+                }
+            }
+
+            for (split_counts) |num_splits| {
+                @memset(try out_buf.asSliceMut(f32), std.math.nan(f32));
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                errdefer enc.end();
+                try fast_kernels.encodeDenseSdpaDecodeSplitKI8(
+                    &enc,
+                    metal.BufferSlice.whole(&q_buf),
+                    metal.BufferSlice.whole(&k_fine),
+                    metal.BufferSlice.whole(&v_fine),
+                    metal.BufferSlice.whole(&k_scales),
+                    metal.BufferSlice.whole(&v_scales),
+                    metal.BufferSlice.whole(&part_out),
+                    metal.BufferSlice.whole(&part_ml),
+                    metal.BufferSlice.whole(&out_buf),
+                    1,
+                    kv_len,
+                    n_heads,
+                    n_kv,
+                    hd,
+                    kv_len - 1,
+                    qwen38.RECALL_BLOCK_SIZE,
+                    max_seq,
+                    num_splits,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "j1_17_tiny_kv_splitk");
+
+                const got = try readSharedF32(&out_buf, n_heads * hd);
+                try testing.expect(maxAbsDiff(got, ref) <= 1e-5);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

@@ -208,6 +208,10 @@ pub const Device = struct {
         return self.allocBuffer(length, .shared);
     }
 
+    pub fn allocSharedNoCopy(self: *Device, pointer: *anyopaque, length: usize) MetalError!buffer_mod.Buffer {
+        return buffer_mod.Buffer.initNoCopy(self, pointer, length);
+    }
+
     pub fn allocPrivate(self: *Device, length: usize) MetalError!buffer_mod.Buffer {
         return self.allocBuffer(length, .private);
     }

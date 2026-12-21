@@ -10,6 +10,7 @@ const vision = @import("vision/mod.zig");
 const serve = @import("serve/mod.zig");
 const qwen38 = @import("qwen38/mod.zig");
 const qwen4 = @import("qwen4/mod.zig");
+const muse = @import("muse/mod.zig");
 const build_options = @import("build_options");
 
 pub const MAX_CLI_IMAGES: usize = 16;
@@ -106,6 +107,7 @@ pub const ServeOpts = struct {
     model_id: ?[]const u8 = null,
     quant: ?metal.photon_weights.WeightPrecision = null,
     kv_quant: ?metal.KvPrecision = null,
+    muse_kv_format: ?serve.muse_backend.MuseKvFormat = null,
     max_concurrency: usize = 8,
     max_context_tokens: usize = 4096,
     max_context_explicit: bool = false,
@@ -296,6 +298,61 @@ pub const GenerateQwen4Opts = struct {
     }
 };
 
+pub const ConvertMuseOpts = struct {
+    source_dir: []const u8,
+    out_path: []const u8,
+    dflash2_dir: ?[]const u8 = null,
+    include_vision: bool = true,
+};
+
+pub const GenerateMuseOpts = struct {
+    model_path: []const u8,
+    tokenizer_path: []const u8,
+    chat_template_path: ?[]const u8 = null,
+    prompt: []const u8,
+    prompt_file: ?[]const u8 = null,
+    image_paths: [MAX_CLI_IMAGES][]const u8 = @splat(""),
+    image_count: usize = 0,
+    use_chat_template: bool = false,
+    max_tokens: usize = 128,
+    max_context: usize = 32768,
+    prefill_chunk: usize = serve.muse_backend.DEFAULT_MUSE_PREFILL_CHUNK,
+    kv_quant: metal.KvPrecision = .i8,
+    kv_format: serve.muse_backend.MuseKvFormat = .i8,
+    draft_mode: qwen38.DraftMode = .cascade,
+    draft_mode_explicit: bool = false,
+    dflash2_dir: ?[]const u8 = null,
+    draft_k: usize = 15,
+    draft_k_explicit: bool = false,
+    seed: u64 = 0,
+    temperature: f32 = 0.0,
+    top_k: ?usize = null,
+    top_p: ?f32 = null,
+    ignore_eos: bool = false,
+    verify_checksum: bool = false,
+    stats: bool = true,
+
+    pub fn images(self: *const GenerateMuseOpts) []const []const u8 {
+        return self.image_paths[0..self.image_count];
+    }
+
+    pub fn samplingConfig(self: GenerateMuseOpts) generation.SamplerError!generation.SamplingConfig {
+        const use_stochastic = self.temperature > 0.0 or self.top_k != null or self.top_p != null;
+        if (!use_stochastic) {
+            return .{ .mode = .greedy, .seed = self.seed };
+        }
+        const cfg = generation.SamplingConfig{
+            .mode = .stochastic,
+            .seed = self.seed,
+            .temperature = if (self.temperature > 0.0) self.temperature else 1.0,
+            .top_k = self.top_k,
+            .top_p = self.top_p orelse 1.0,
+        };
+        try cfg.validate();
+        return cfg;
+    }
+};
+
 pub const EvalPplOpts = struct {
     model_path: []const u8,
     tokenizer_path: []const u8,
@@ -319,6 +376,8 @@ pub const Command = union(enum) {
     bench_qwen38: BenchQwen38Opts,
     convert_qwen4: ConvertQwen4Opts,
     generate_qwen4: GenerateQwen4Opts,
+    convert_muse: ConvertMuseOpts,
+    generate_muse: GenerateMuseOpts,
     eval_ppl: EvalPplOpts,
 };
 
@@ -369,6 +428,13 @@ fn parseQuant(text: []const u8) CliError!metal.photon_weights.WeightPrecision {
 fn parseKvQuant(text: []const u8) CliError!metal.KvPrecision {
     if (std.mem.eql(u8, text, "f32")) return .f32;
     if (std.mem.eql(u8, text, "i8")) return .i8;
+    return error.InvalidArgument;
+}
+
+fn parseMuseKvFormat(text: []const u8) CliError!serve.muse_backend.MuseKvFormat {
+    if (std.mem.eql(u8, text, "q4")) return .q4;
+    if (std.mem.eql(u8, text, "i8")) return .i8;
+    if (std.mem.eql(u8, text, "f32")) return .f32;
     return error.InvalidArgument;
 }
 
@@ -577,7 +643,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
                 opts.quant = try parseQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
-                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+                const raw_kv = try nextValue(args, &i);
+                const mf = try parseMuseKvFormat(raw_kv);
+                opts.muse_kv_format = mf;
+                opts.kv_quant = if (mf == .f32) .f32 else .i8;
             } else if (std.mem.eql(u8, flag, "--max-concurrency")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -656,7 +725,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--draft-k")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
-                if (val == 0 or val > 7) return error.InvalidArgument;
+                if (val == 0 or val > 15) return error.InvalidArgument;
                 opts.draft_k = val;
                 opts.draft_k_explicit = true;
             } else if (std.mem.eql(u8, flag, "--prefill-w8a8")) {
@@ -1193,7 +1262,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--draft-k")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
-                if (val == 0 or val > 7) return error.InvalidArgument;
+                if (val == 0 or val > 15) return error.InvalidArgument;
                 opts.draft_k = val;
                 opts.draft_k_explicit = true;
             } else if (std.mem.eql(u8, flag, "--ignore-eos")) {
@@ -1209,6 +1278,139 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         if (prompt == null and opts.prompt_file == null) return error.MissingArgument;
         opts.prompt = prompt orelse "";
         return .{ .generate_qwen4 = opts };
+    }
+    if (std.mem.eql(u8, sub, "convert-muse")) {
+        var source_dir: ?[]const u8 = null;
+        var out_path: ?[]const u8 = null;
+        var opts = ConvertMuseOpts{ .source_dir = "", .out_path = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--source") or std.mem.eql(u8, flag, "--source-dir")) {
+                source_dir = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--out") or std.mem.eql(u8, flag, "--output")) {
+                out_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
+                const df_path = try nextValue(args, &i);
+                if (df_path.len == 0) return error.InvalidArgument;
+                opts.dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                opts.include_vision = false;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        opts.source_dir = source_dir orelse return error.MissingArgument;
+        opts.out_path = out_path orelse return error.MissingArgument;
+        return .{ .convert_muse = opts };
+    }
+    if (std.mem.eql(u8, sub, "generate-muse")) {
+        var model_path: ?[]const u8 = null;
+        var tok_path: ?[]const u8 = null;
+        var prompt: ?[]const u8 = null;
+        var opts = GenerateMuseOpts{ .model_path = "", .tokenizer_path = "", .prompt = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--model")) {
+                model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+                tok_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--chat-template")) {
+                opts.chat_template_path = try nextValue(args, &i);
+                opts.use_chat_template = true;
+            } else if (std.mem.eql(u8, flag, "--chat")) {
+                opts.use_chat_template = true;
+            } else if (std.mem.eql(u8, flag, "--prompt")) {
+                prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--prompt-file")) {
+                const pf = try nextValue(args, &i);
+                if (pf.len == 0) return error.InvalidArgument;
+                opts.prompt_file = pf;
+            } else if (std.mem.eql(u8, flag, "--image")) {
+                const img_path = try nextValue(args, &i);
+                if (img_path.len == 0 or opts.image_count >= MAX_CLI_IMAGES) return error.InvalidArgument;
+                opts.image_paths[opts.image_count] = img_path;
+                opts.image_count += 1;
+            } else if (std.mem.eql(u8, flag, "--max-tokens")) {
+                const raw = try nextValue(args, &i);
+                opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--max-context")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0 or val > serve.muse_backend.MAX_MUSE_CONTEXT) return error.InvalidArgument;
+                opts.max_context = val;
+            } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.prefill_chunk = val;
+            } else if (std.mem.eql(u8, flag, "--kv-quant")) {
+                const mf = try parseMuseKvFormat(try nextValue(args, &i));
+                opts.kv_format = mf;
+                opts.kv_quant = if (mf == .f32) .f32 else .i8;
+            } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
+                const df_path = try nextValue(args, &i);
+                if (df_path.len == 0) return error.InvalidArgument;
+                opts.dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--draft-mode")) {
+                const raw = try nextValue(args, &i);
+                if (std.mem.eql(u8, raw, "none")) {
+                    opts.draft_mode = .none;
+                } else if (std.mem.eql(u8, raw, "suffix")) {
+                    opts.draft_mode = .suffix;
+                } else if (std.mem.eql(u8, raw, "dflash2")) {
+                    opts.draft_mode = .dflash2;
+                } else if (std.mem.eql(u8, raw, "cascade")) {
+                    opts.draft_mode = .cascade;
+                } else {
+                    return error.InvalidArgument;
+                }
+                opts.draft_mode_explicit = true;
+            } else if (std.mem.eql(u8, flag, "--draft-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0 or val > 15) return error.InvalidArgument;
+                opts.draft_k = val;
+                opts.draft_k_explicit = true;
+            } else if (std.mem.eql(u8, flag, "--seed")) {
+                const raw = try nextValue(args, &i);
+                opts.seed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--temp")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val < 0.0) return error.InvalidArgument;
+                opts.temperature = val;
+            } else if (std.mem.eql(u8, flag, "--top-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.top_k = val;
+            } else if (std.mem.eql(u8, flag, "--top-p")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val <= 0.0 or val > 1.0) return error.InvalidArgument;
+                opts.top_p = val;
+            } else if (std.mem.eql(u8, flag, "--ignore-eos")) {
+                opts.ignore_eos = true;
+            } else if (std.mem.eql(u8, flag, "--verify-checksum")) {
+                opts.verify_checksum = true;
+            } else if (std.mem.eql(u8, flag, "--stats")) {
+                opts.stats = true;
+            } else if (std.mem.eql(u8, flag, "--no-stats")) {
+                opts.stats = false;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        opts.model_path = model_path orelse return error.MissingArgument;
+        opts.tokenizer_path = tok_path orelse return error.MissingArgument;
+        if (prompt == null and opts.prompt_file == null) return error.MissingArgument;
+        opts.prompt = prompt orelse "";
+        _ = opts.samplingConfig() catch return error.InvalidArgument;
+        return .{ .generate_muse = opts };
     }
 
     return error.UnknownCommand;
@@ -1268,6 +1470,8 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-mtp|--include-mtp] [--gptq] [--gptq-scope trunk|all] [--calib-tokens 512] [--calib-file <path>] [--gptq-damp 0.01]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
+        \\  refract convert-muse --source <hf_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-vision]
+        \\  refract generate-muse --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 128] [--max-context 32768] [--kv-quant q4|i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|suffix|none] [--draft-k 15] [--ignore-eos]
         \\  refract eval-ppl --model <path.rfrt> --tokenizer <tok.json> --text-file <path> [--max-tokens 512] [--kv-quant i8|f32]
         \\
         \\Generate options:
@@ -1928,7 +2132,96 @@ pub fn inspectQwen4File(
     try out.print("validation_status              : VALID\n", .{});
 }
 
+pub fn inspectMuseFile(
+    rf: *const muse.MuseRfrtFile,
+    source_label: []const u8,
+    out: *Io.Writer,
+) !void {
+    const hdr = &rf.header;
+    const cfg = &hdr.config;
+    var num_local: usize = 0;
+    var num_global: usize = 0;
+    for (cfg.layer_types) |lt| {
+        switch (lt) {
+            .sliding_attention => num_local += 1,
+            .full_attention => num_global += 1,
+        }
+    }
+    var total_tensor_bytes: u64 = 0;
+    var hint8_count: usize = 0;
+    var vision_count: usize = 0;
+    var df_count: usize = 0;
+    for (rf.entries) |*e| {
+        total_tensor_bytes += e.byte_len;
+        if (e.dtype == .i8 and !std.mem.startsWith(u8, e.name(), "dflash2.")) hint8_count += 1;
+        if (std.mem.startsWith(u8, e.name(), "model.vision_")) vision_count += 1;
+        if (std.mem.startsWith(u8, e.name(), "dflash2.")) df_count += 1;
+    }
+
+    try out.print("=== Refract RFRT v{d} Checkpoint Inspection ===\n", .{muse.rfrt_io.MG_FORMAT_VERSION});
+    try out.print("source                         : {s}\n", .{source_label});
+    try out.print("file_bytes                     : {d} ({d:.2} GiB)\n", .{ hdr.file_size, formatGiB(hdr.file_size) });
+    try out.print("format                         : RFRT v1 ({s})\n", .{model.ARCH_TAG_MUSE_GLIMMER});
+    try out.print("arch_tag                       : {s}\n", .{model.ARCH_TAG_MUSE_GLIMMER});
+    try out.print("flags                          : 0x{x} (hint8_pc={} vision={} dflash2={})\n", .{
+        hdr.flags,
+        (hdr.flags & muse.rfrt_io.FLAG_MG_HINT8_PC) != 0,
+        hdr.hasVision(),
+        hdr.hasDFlash2(),
+    });
+    try out.print("layers                         : {d}L = {d} SWA({d}) + {d} full-NoPE\n", .{
+        cfg.num_hidden_layers,
+        num_local,
+        cfg.sliding_window,
+        num_global,
+    });
+    try out.print("hidden_size                    : {d} (intermediate={d}, heads={d}/{d}, hd={d})\n", .{
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    });
+    try out.print("vocab_size                     : {d} (max_pos={d}, rope_theta={d:.1})\n", .{
+        cfg.vocab_size,
+        cfg.max_position_embeddings,
+        cfg.rope_theta,
+    });
+    try out.print("scaling                        : qk_scale={d:.4} out_mult={d:.6} softcap={d:.1}\n", .{
+        cfg.qk_scale_factor,
+        cfg.output_multiplier,
+        cfg.final_logit_softcapping,
+    });
+    if (hdr.hasVision()) {
+        const vc = &cfg.vision_config;
+        try out.print("vision_tower                   : {d}L ViT-G/{d} D={d} H={d} hd={d} ff={d} out={d} proj={d} ({d} tensors)\n", .{
+            vc.num_hidden_layers,
+            vc.patch_size,
+            vc.hidden_size,
+            vc.num_attention_heads,
+            vc.headDim(),
+            vc.intermediate_size,
+            vc.out_hidden_size,
+            vc.projector_hidden_size,
+            vision_count,
+        });
+    }
+    try out.print("has_dflash2                    : {} ({d} tensors)\n", .{ hdr.hasDFlash2(), df_count });
+    try out.print("tensor_count                   : {d} ({d} hint8_pc, total_payload={d:.2} GiB)\n", .{
+        hdr.tensor_count,
+        hint8_count,
+        formatGiB(total_tensor_bytes),
+    });
+    try out.print("validation_status              : VALID\n", .{});
+}
+
 pub fn runInspect(allocator: std.mem.Allocator, io: Io, opts: InspectOpts, out: *Io.Writer) !void {
+    if (isMuseCheckpoint(io, opts.model_path)) {
+        var rf = try muse.MuseRfrtFile.open(allocator, Io.Dir.cwd(), io, opts.model_path, true);
+        defer rf.close();
+        try inspectMuseFile(&rf, opts.model_path, out);
+        return;
+    }
     if (isQwen4Checkpoint(io, opts.model_path)) {
         var rf = try qwen4.Q4RfrtFile.open(allocator, Io.Dir.cwd(), io, opts.model_path);
         defer rf.deinit();
@@ -2741,6 +3034,16 @@ pub fn isQwen4Checkpoint(io: Io, model_path: []const u8) bool {
     return kind == .qwen4_moe;
 }
 
+pub fn isMuseCheckpoint(io: Io, model_path: []const u8) bool {
+    const file = Io.Dir.cwd().openFile(io, model_path, .{}) catch return false;
+    defer file.close(io);
+    var hdr: [model.FIXED_HEADER_SIZE]u8 = undefined;
+    const n = file.readPositionalAll(io, &hdr, 0) catch return false;
+    if (n < 48) return false;
+    const kind = model.peekRfrtArchKind(hdr[0..n]) catch return false;
+    return kind == .muse_glimmer;
+}
+
 fn peekQ38pHeader(io: Io, model_path: []const u8) !qwen38.Q38pHeader {
     const file = try Io.Dir.cwd().openFile(io, model_path, .{});
     defer file.close(io);
@@ -2778,6 +3081,9 @@ pub fn resolveChatTemplate(
 }
 
 pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
+    if (isMuseCheckpoint(io, opts.model_path)) {
+        return runServeMuse(io, opts, out);
+    }
     if (isQ38pCheckpoint(io, opts.model_path)) {
         return runServeQ38p(io, opts, out);
     }
@@ -3006,6 +3312,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     var reader = try qwen4.Q4RfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path);
     const vocab_size: u32 = @intCast(reader.header.config.vocab_size);
     const has_dflash2_in_file = reader.header.hasDFlash2();
+    const has_mtp_in_file = reader.header.hasMtp();
     reader.deinit();
 
     const effective_max_ctx: usize = if (opts.max_context_explicit)
@@ -3032,13 +3339,13 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     }
     const effective_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
         opts.draft_mode
-    else if (has_dflash2_dir or has_dflash2_in_file)
+    else if (has_dflash2_dir or has_dflash2_in_file or has_mtp_in_file)
         .cascade
     else
         .none;
-    if (effective_draft_mode == .cascade and !has_dflash2_dir and !has_dflash2_in_file) {
+    if (effective_draft_mode == .cascade and !has_dflash2_dir and !has_dflash2_in_file and !has_mtp_in_file) {
         try out.print(
-            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2 in '{s}' or --dflash2-dir <path>.\n",
+            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2/MTP in '{s}' or --dflash2-dir <path>.\n",
             .{opts.model_path},
         );
         try out.flush();
@@ -3106,7 +3413,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, vision={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, mtp={}, vision={}, ple_gpu={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -3116,7 +3423,9 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             effective_prefill_chunk,
             effective_draft_mode.name(),
             engine.hasDFlash2(),
+            engine.hasMtp(),
             engine.hasVision(),
+            engine.hasGpuEngram(),
             engine.hasPle(),
             engine.kvQuantName(),
             load_ms,
@@ -3138,6 +3447,631 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     try out.print("Refract Server shutting down...\n", .{});
     try out.flush();
     srv.stop();
+}
+
+fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    var rf = try muse.MuseRfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path, opts.verify_checksum);
+    const vocab_size: u32 = @intCast(rf.header.config.vocab_size);
+    const has_dflash2_in_file = rf.header.hasDFlash2();
+    rf.close();
+
+    const effective_max_ctx: usize = if (opts.max_context_explicit)
+        opts.max_context_tokens
+    else
+        serve.muse_backend.DEFAULT_MUSE_MAX_CONTEXT;
+    if (effective_max_ctx == 0 or effective_max_ctx > serve.muse_backend.MAX_MUSE_CONTEXT) {
+        return error.InvalidArgument;
+    }
+
+    const effective_prefill_chunk: usize = if (opts.prefill_chunk_explicit and opts.prefill_chunk_tokens > 0)
+        opts.prefill_chunk_tokens
+    else
+        serve.muse_backend.DEFAULT_MUSE_PREFILL_CHUNK;
+    const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
+    const effective_muse_kv: serve.muse_backend.MuseKvFormat = opts.muse_kv_format orelse
+        (if (effective_kv_quant == .f32) .f32 else .i8);
+    const has_dflash2_dir = opts.dflash2_model_path != null;
+    const effective_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
+        opts.draft_mode
+    else if (has_dflash2_dir or has_dflash2_in_file)
+        .cascade
+    else
+        .none;
+
+    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, vocab_size, out);
+    defer tok.deinit();
+
+    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
+    defer if (chat_tmpl) |*ct| ct.deinit();
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    const default_muse_k: usize = 15;
+    const t_load0 = metal.profiler.hostTimeNs();
+    var engine = try serve.MuseServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
+        .max_context_tokens = effective_max_ctx,
+        .prefill_chunk = effective_prefill_chunk,
+        .kv_precision = effective_kv_quant,
+        .kv_format = effective_muse_kv,
+        .draft_mode = effective_draft_mode,
+        .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, default_muse_k) else default_muse_k,
+        .dflash2_dir = opts.dflash2_model_path,
+        .verify_checksum = opts.verify_checksum,
+    });
+    defer engine.destroy();
+    const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
+
+    const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
+
+    var srv = try serve.RefractServer.initMuse(alloc, io, &device, engine, &tok, .{
+        .host = opts.host,
+        .port = opts.port,
+        .model_id = model_id,
+        .max_concurrency = opts.max_concurrency,
+        .max_context_tokens = effective_max_ctx,
+        .prefill_chunk_tokens = effective_prefill_chunk,
+        .stall_timeout_ms = opts.timeout_secs *| 1_000,
+        .kv_precision = effective_kv_quant,
+        .chat_template = if (chat_tmpl) |*ct| ct else null,
+        .auth = .{
+            .api_key = opts.api_key,
+            .api_key_env = opts.api_key_env,
+            .api_key_file = opts.api_key_file,
+            .strict = opts.api_key_strict,
+        },
+        .enable_metrics = opts.enable_metrics,
+    });
+    defer srv.deinit();
+
+    serve.server.installSignalHandlers();
+    try srv.startBackground();
+
+    const driver_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+    const weights_mib = @as(f64, @floatFromInt(engine.weightsGpuBytes())) / (1024.0 * 1024.0);
+    const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
+
+    try out.print(
+        "Refract Server listening on http://{s}:{d} (arch=muse-glimmer, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, vision={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        .{
+            opts.host,
+            srv.boundPort(),
+            model_id,
+            engine.quantName(),
+            effective_max_ctx,
+            effective_prefill_chunk,
+            effective_draft_mode.name(),
+            engine.hasDFlash2(),
+            engine.hasVision(),
+            engine.kvQuantName(),
+            load_ms,
+            driver_mib,
+            weights_mib,
+            template_name,
+            srv.auth.isEnabled(),
+            opts.enable_metrics,
+            opts.timeout_secs,
+            device.info.name(),
+        },
+    );
+    try out.flush();
+
+    while (!serve.server.signalStopRequested() and !srv.stopping.load(.acquire)) {
+        io.sleep(.fromMilliseconds(50), .awake) catch break;
+    }
+
+    try out.print("Refract Server shutting down...\n", .{});
+    try out.flush();
+    srv.stop();
+}
+
+pub fn runConvertMuse(io: Io, opts: ConvertMuseOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+    try out.print(
+        "Converting Muse Glimmer directory {s} -> {s} (quant=hint8_pc, vision={}, dflash2={s}) ...\n",
+        .{
+            opts.source_dir,
+            opts.out_path,
+            opts.include_vision,
+            opts.dflash2_dir orelse "none",
+        },
+    );
+    try out.flush();
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var muse_k = try muse.MuseKernelLib.init(&device);
+    defer muse_k.deinit();
+
+    const report = try muse.convert.convertMuseDirToRfrt(alloc, &device, &muse_k, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, .{
+        .dflash2_dir = opts.dflash2_dir,
+        .include_vision = opts.include_vision,
+        .log_progress = true,
+    });
+    try out.print(
+        "Done in {d:.2} s: quant=hint8_pc, tensors={d} (text={d}, vision={d}, dflash2={d}), file={d:.2} GiB, vision={} ({d:.2} MiB), dflash2={} ({d:.2} MiB)\n",
+        .{
+            report.elapsed_ms / 1000.0,
+            report.total_tensors,
+            report.total_tensors -| report.vision_tensors -| report.dflash2_tensors,
+            report.vision_tensors,
+            report.dflash2_tensors,
+            formatGiB(report.file_size),
+            report.has_vision,
+            @as(f64, @floatFromInt(report.vision_bytes)) / (1024.0 * 1024.0),
+            report.has_dflash2,
+            @as(f64, @floatFromInt(report.dflash2_bytes)) / (1024.0 * 1024.0),
+        },
+    );
+    try out.flush();
+}
+
+pub fn runGenerateMuse(io: Io, opts: GenerateMuseOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    const t_load0 = metal.profiler.hostTimeNs();
+    var muse_k = try muse.MuseKernelLib.init(&device);
+    defer muse_k.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+
+    var rf = try muse.MuseRfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path, opts.verify_checksum);
+    defer rf.close();
+
+    const eff_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
+        opts.draft_mode
+    else if (opts.dflash2_dir != null or rf.header.hasDFlash2())
+        .cascade
+    else
+        .none;
+
+    const want_df = (eff_draft_mode == .dflash2 or eff_draft_mode == .cascade);
+    const load_embedded_df = want_df and opts.dflash2_dir == null and rf.header.hasDFlash2();
+
+    var weights = try muse.MuseMetalWeights.loadFromRfrt(alloc, &device, &rf, rf.header.hasVision(), load_embedded_df);
+    defer weights.deinit();
+    const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
+
+    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, @intCast(weights.config.vocab_size), out);
+    defer tok.deinit();
+
+    var prompt_owned: ?[]u8 = null;
+    defer if (prompt_owned) |p| alloc.free(p);
+    const raw_prompt: []const u8 = if (opts.prompt_file) |pf| blk: {
+        const f = try Io.Dir.cwd().openFile(io, pf, .{});
+        defer f.close(io);
+        const st = try f.stat(io);
+        const buf = try alloc.alloc(u8, @intCast(st.size));
+        _ = try f.readPositionalAll(io, buf, 0);
+        prompt_owned = buf;
+        break :blk buf;
+    } else opts.prompt;
+
+    const cli_images = opts.images();
+    var pre_images: std.ArrayList(muse.MusePreprocessedImage) = .empty;
+    defer {
+        for (pre_images.items) |*img| img.deinit();
+        pre_images.deinit(alloc);
+    }
+    if (cli_images.len > 0) {
+        if (weights.vision == null) {
+            try out.print("Error: checkpoint '{s}' does not contain an embedded vision tower (required for --image)\n", .{opts.model_path});
+            try out.flush();
+            return error.InvalidArgument;
+        }
+        try pre_images.ensureTotalCapacity(alloc, cli_images.len);
+        for (cli_images) |img_path| {
+            const img = try muse.vision.preprocessImageFileForMuse(alloc, img_path, &weights.config.vision_config);
+            pre_images.appendAssumeCapacity(img);
+        }
+    }
+
+    var prompt_ids: []u32 = undefined;
+    if (opts.use_chat_template) {
+        var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
+        defer if (chat_tmpl) |*ct| ct.deinit();
+        var parts_buf: [MAX_CLI_IMAGES + 1]serve.template.ContentPart = undefined;
+        var parts_n: usize = 0;
+        if (cli_images.len > 0) {
+            for (cli_images) |img_path| {
+                parts_buf[parts_n] = .{ .image_url = img_path };
+                parts_n += 1;
+            }
+            parts_buf[parts_n] = .{ .text = raw_prompt };
+            parts_n += 1;
+        }
+        const msgs = [_]serve.ChatMessage{.{
+            .role = .user,
+            .content = if (parts_n == 0) raw_prompt else "",
+            .parts = parts_buf[0..parts_n],
+        }};
+        var formatted = try serve.renderChatPrompt(alloc, &msgs, &.{}, .auto, .{
+            .chat_template = if (chat_tmpl) |*ct| ct else null,
+        });
+        defer formatted.deinit(alloc);
+        prompt_ids = try encodePromptWithTokenizer(alloc, &tok, formatted.text, @intCast(weights.config.vocab_size), out);
+    } else {
+        prompt_ids = try encodePromptWithTokenizer(alloc, &tok, raw_prompt, @intCast(weights.config.vocab_size), out);
+    }
+    defer alloc.free(prompt_ids);
+    if (prompt_ids.len == 0) return error.InvalidArgument;
+
+    // Expand single `<|patch|>` placeholders (or prepend `<|image_start|><|patch|>...<|image_end|>`)
+    var expanded_prompt: ?[]u32 = null;
+    defer if (expanded_prompt) |ep| alloc.free(ep);
+    var effective_prompt: []const u32 = prompt_ids;
+    if (pre_images.items.len > 0) {
+        const mc = &weights.config;
+        var placeholder_count: usize = 0;
+        for (prompt_ids) |tid| if (tid == mc.image_token_id) {
+            placeholder_count += 1;
+        };
+        var exp: std.ArrayList(u32) = .empty;
+        errdefer exp.deinit(alloc);
+        if (placeholder_count == 0) {
+            for (pre_images.items) |*img| {
+                try exp.append(alloc, mc.image_start_token_id);
+                for (0..img.num_tokens) |_| try exp.append(alloc, mc.image_token_id);
+                try exp.append(alloc, mc.image_end_token_id);
+            }
+            try exp.appendSlice(alloc, prompt_ids);
+        } else {
+            var img_idx: usize = 0;
+            for (prompt_ids, 0..) |tid, pi| {
+                if (tid == mc.image_token_id and img_idx < pre_images.items.len) {
+                    const has_start = (pi > 0 and prompt_ids[pi - 1] == mc.image_start_token_id);
+                    const has_end = (pi + 1 < prompt_ids.len and prompt_ids[pi + 1] == mc.image_end_token_id);
+                    if (!has_start) try exp.append(alloc, mc.image_start_token_id);
+                    const n_tok = pre_images.items[img_idx].num_tokens;
+                    for (0..n_tok) |_| try exp.append(alloc, mc.image_token_id);
+                    if (!has_end) try exp.append(alloc, mc.image_end_token_id);
+                    img_idx += 1;
+                } else {
+                    try exp.append(alloc, tid);
+                }
+            }
+        }
+        expanded_prompt = try exp.toOwnedSlice(alloc);
+        effective_prompt = expanded_prompt.?;
+    }
+
+    // Optional DFlash-2 drafter
+    var df_photon_k: ?metal.PhotonKernelLib = null;
+    defer if (df_photon_k) |*pk| pk.deinit();
+    var df_q38_k: ?qwen38.Qwen38KernelLib = null;
+    defer if (df_q38_k) |*qk| qk.deinit();
+    var df_k: ?qwen38.dflash2.DFlash2KernelLib = null;
+    defer if (df_k) |*dk| dk.deinit();
+    var ext_df_w: ?qwen38.dflash2.DFlash2MetalWeights = null;
+    defer if (ext_df_w) |*ew| ew.deinit();
+    var df_sess: ?qwen38.dflash2.DFlash2MetalSession = null;
+    defer if (df_sess) |*ds| ds.deinit();
+
+    if (want_df) {
+        if (opts.dflash2_dir) |df_dir| {
+            ext_df_w = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+        }
+        const dfw_ptr: ?*const qwen38.dflash2.DFlash2MetalWeights = if (ext_df_w) |*e| e else if (weights.dflash2) |*emb| emb else null;
+        if (dfw_ptr) |dfw| {
+            df_photon_k = try metal.PhotonKernelLib.init(&device);
+            df_q38_k = try qwen38.Qwen38KernelLib.init(&device);
+            df_k = try qwen38.dflash2.DFlash2KernelLib.init(&device);
+            df_sess = try qwen38.dflash2.DFlash2MetalSession.init(
+                alloc,
+                &device,
+                &df_photon_k.?,
+                &df_q38_k.?,
+                &int8_k,
+                &df_k.?,
+                dfw,
+                .{
+                    .max_ctx_chunk = @min(opts.prefill_chunk, @as(usize, 1024)),
+                    .allocate_logits_buffer = true,
+                },
+            );
+        }
+    }
+
+    const use_suffix = (eff_draft_mode == .suffix or eff_draft_mode == .cascade);
+    const max_suf_verify = serve.muse_backend.MAX_SUFFIX_VERIFY_TOKENS;
+    var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (use_suffix)
+        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = max_suf_verify - 1 })
+    else
+        null;
+    defer if (suffix_drafter) |*sd| sd.deinit();
+    if (suffix_drafter) |*sd| {
+        const seed_start = effective_prompt.len -| serve.muse_backend.SUFFIX_MAX_PROMPT_SEED;
+        try sd.appendTokens(effective_prompt[seed_start..]);
+    }
+
+    const base_max_verify: usize = if (df_sess) |*ds|
+        @max(ds.weights.config.block_size, muse.session.MAX_VERIFY_TOKENS)
+    else if (use_suffix)
+        muse.session.MAX_VERIFY_TOKENS
+    else
+        1;
+    const max_verify: usize = if (use_suffix)
+        @max(base_max_verify, max_suf_verify)
+    else
+        base_max_verify;
+    const req_max_seq = @max(opts.max_context, effective_prompt.len + opts.max_tokens + 32);
+    var muse_sess_cfg = muse.MuseSessionConfig{
+        .max_seq = req_max_seq,
+        .max_prefill_chunk = opts.prefill_chunk,
+        .max_verify_tokens = max_verify,
+        .kv_precision = opts.kv_quant,
+    };
+    if (comptime @hasField(muse.MuseSessionConfig, "kv_format")) {
+        muse_sess_cfg.kv_format = opts.kv_format;
+    }
+    var sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &weights, muse_sess_cfg);
+    defer sess.deinit();
+
+    if (df_sess) |*ds| {
+        try sess.setTapLayers(ds.weights.config.targetLayers());
+    }
+
+    const sampling = try opts.samplingConfig();
+    var sampler = try generation.Sampler.init(sampling);
+
+    const df_ptr: ?*qwen38.dflash2.DFlash2MetalSession = if (df_sess != null) &df_sess.? else null;
+    const t_pref0 = metal.profiler.hostTimeNs();
+    const pre_lg = if (pre_images.items.len > 0)
+        try sess.prefillMultimodal(effective_prompt, pre_images.items, df_ptr)
+    else
+        try sess.prefillWithDFlash2(effective_prompt, df_ptr);
+    const prefill_ns = metal.profiler.hostTimeNs() -| t_pref0;
+
+    var generated: std.ArrayList(u32) = .empty;
+    defer generated.deinit(alloc);
+
+    const argmaxF32 = struct {
+        fn call(xs: []const f32) u32 {
+            var bi: usize = 0;
+            var bv: f32 = xs[0];
+            for (xs[1..], 1..) |v, i| {
+                if (v > bv) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            return @intCast(bi);
+        }
+    }.call;
+
+    const sampleNext = struct {
+        fn call(a: std.mem.Allocator, raw: []const f32, s: *generation.Sampler, mode: generation.SamplingMode) !u32 {
+            if (mode == .greedy) return argmaxF32(raw);
+            return s.sample(a, raw);
+        }
+    }.call;
+
+    const first_tok = try sampleNext(alloc, pre_lg, &sampler, sampling.mode);
+    var spec_proposed: u64 = 0;
+    var spec_accepted: u64 = 0;
+    var spec_steps: u64 = 0;
+    var spec_draft_ns: u64 = 0;
+    var spec_verify_ns: u64 = 0;
+
+    const t_dec0 = metal.profiler.hostTimeNs();
+    if (opts.max_tokens > 0 and (opts.ignore_eos or !weights.config.isStopToken(first_tok))) {
+        try generated.append(alloc, first_tok);
+        if (suffix_drafter) |*sd| try sd.appendToken(first_tok);
+        var cur_tok = first_tok;
+
+        const can_spec = (sampling.mode == .greedy and (df_ptr != null or use_suffix));
+        var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
+        const shared_ref = sess.sharedDFlash2Ref(&lm_head_view);
+        var pending_df_ingest_n: usize = 0;
+        var df_k_ctrl = serve.muse_backend.MuseDFlash2VerifyKController{};
+        var spec_toks_buf: [8]u32 = undefined;
+        const special_toks = serve.muse_backend.buildMuseSpecialTokens(
+            &weights.config,
+            null,
+            if (df_ptr) |ds| ds.weights.config.mask_token_id else null,
+            &spec_toks_buf,
+        );
+        var df_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(weights.config.vocab_size, special_toks);
+        df_vocab_ctrl.observePromptTail(effective_prompt);
+        df_vocab_ctrl.observeToken(first_tok);
+        defer if (df_ptr) |ds| ds.setDraftVocabWindow(.full);
+
+        while (generated.items.len < opts.max_tokens and sess.pos + 1 < req_max_seq) {
+            const rem_ctx_draft: usize = (req_max_seq - 1) -| sess.pos -| 1;
+            if (can_spec and generated.items.len + 2 <= opts.max_tokens and rem_ctx_draft >= 1) {
+                var verify_buf: [serve.muse_backend.MAX_SUFFIX_VERIFY_TOKENS + 1]u32 = undefined;
+                verify_buf[0] = cur_tok;
+                var draft_len: usize = 0;
+                var used_suffix = false;
+                var used_dflash2 = false;
+                var step_df_cap: usize = 0;
+                var step_df_eff_dl: usize = 0;
+                const remain = opts.max_tokens - generated.items.len;
+
+                const t_d0 = metal.profiler.hostTimeNs();
+                if (suffix_drafter) |*sd| {
+                    const suf_cfg_cap: usize = if (opts.draft_k >= 15)
+                        serve.muse_backend.MAX_SUFFIX_VERIFY_TOKENS - 1
+                    else
+                        opts.draft_k;
+                    const max_suf = @min(@min(suf_cfg_cap, max_verify - 1), @min(remain - 1, rem_ctx_draft));
+                    const min_suf: usize = if (df_ptr != null) df_k_ctrl.adaptiveCascadeMinSuffix(3) else 2;
+                    if (max_suf >= min_suf) {
+                        const prop = sd.propose(max_suf);
+                        if (prop.shouldUse() and prop.len >= min_suf) {
+                            const use_len: usize = if (prop.len > 15 and !(prop.confidence >= 0.75 or prop.warm_cursor_hit))
+                                15
+                            else
+                                prop.len;
+                            @memcpy(verify_buf[1 .. 1 + use_len], prop.slice()[0..use_len]);
+                            draft_len = use_len;
+                            used_suffix = true;
+                        }
+                    }
+                }
+                if (draft_len == 0) {
+                    if (df_ptr) |ds| {
+                        const df_cap = @min(@min(opts.draft_k, max_verify - 1), @min(ds.draftLen(), @min(remain - 1, rem_ctx_draft)));
+                        step_df_cap = df_cap;
+                        if (df_cap >= 1 and !df_k_ctrl.shouldSkipDraft()) {
+                            const eff_dl = df_k_ctrl.draftLimit(df_cap);
+                            step_df_eff_dl = eff_dl;
+                            ds.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
+                            const df_res = if (pending_df_ingest_n > 0 or ds.stashed_tap_count > 0) blk: {
+                                const tr = if (pending_df_ingest_n > 0)
+                                    (sess.tappedHiddenRange(pending_df_ingest_n) orelse metal.BufferSlice.whole(&ds.ctx_taps_buf))
+                                else
+                                    metal.BufferSlice.whole(&ds.ctx_taps_buf);
+                                const r = try ds.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, shared_ref, null, null, eff_dl);
+                                pending_df_ingest_n = 0;
+                                break :blk r;
+                            } else try ds.draftStepWithLimit(cur_tok, shared_ref, null, null, eff_dl);
+
+                            const avail_df = @min(df_res.len, eff_dl);
+                            const k = df_k_ctrl.resolveVerifyKForContext(df_res.slot_probs[0..avail_df], avail_df, sess.pos, eff_dl);
+                            if (k > 0) {
+                                @memcpy(verify_buf[1 .. 1 + k], df_res.slice()[0..k]);
+                                draft_len = k;
+                                used_dflash2 = true;
+                            } else {
+                                df_k_ctrl.recordEarlyExit(df_cap);
+                            }
+                        }
+                    }
+                }
+                if (pending_df_ingest_n > 0) {
+                    if (df_ptr) |ds| {
+                        if (sess.tappedHiddenRange(pending_df_ingest_n)) |tr| {
+                            try ds.stashTargetContextGpu(tr, pending_df_ingest_n);
+                        }
+                    }
+                    pending_df_ingest_n = 0;
+                }
+                spec_draft_ns += metal.profiler.hostTimeNs() -| t_d0;
+
+                if (draft_len > 0) {
+                    const saved_pos = sess.pos;
+                    const verify_n = 1 + draft_len;
+                    const t_v0 = metal.profiler.hostTimeNs();
+                    const target_toks = try sess.verifyTokensGreedy(verify_buf[0..verify_n]);
+
+                    var accepted: usize = 0;
+                    var hit_eos = false;
+                    for (0..verify_n) |vi| {
+                        const target_tok = target_toks[vi];
+                        if (vi < draft_len and target_tok == verify_buf[vi + 1]) {
+                            accepted += 1;
+                            if (!opts.ignore_eos and weights.config.isStopToken(target_tok)) {
+                                hit_eos = true;
+                                break;
+                            }
+                            try generated.append(alloc, target_tok);
+                            df_vocab_ctrl.observeToken(target_tok);
+                            if (suffix_drafter) |*sd| try sd.appendToken(target_tok);
+                            cur_tok = target_tok;
+                            if (generated.items.len >= opts.max_tokens) break;
+                        } else {
+                            if (!opts.ignore_eos and weights.config.isStopToken(target_tok)) {
+                                hit_eos = true;
+                            } else if (generated.items.len < opts.max_tokens) {
+                                try generated.append(alloc, target_tok);
+                                df_vocab_ctrl.observeToken(target_tok);
+                                if (suffix_drafter) |*sd| try sd.appendToken(target_tok);
+                                cur_tok = target_tok;
+                            }
+                            break;
+                        }
+                    }
+                    const kept = 1 + accepted;
+                    sess.rollbackTo(saved_pos + kept);
+                    spec_verify_ns += metal.profiler.hostTimeNs() -| t_v0;
+
+                    spec_proposed += draft_len;
+                    spec_accepted += accepted;
+                    spec_steps += 1;
+                    if (used_suffix) {
+                        if (suffix_drafter) |*sd| sd.recordOutcome(draft_len, accepted);
+                    }
+                    if (used_dflash2) df_k_ctrl.recordVerifiedStep(step_df_eff_dl, draft_len, accepted, step_df_cap);
+                    if (df_ptr != null) pending_df_ingest_n = kept;
+                    if (hit_eos) break;
+                    continue;
+                }
+            }
+
+            if (pending_df_ingest_n > 0) {
+                if (df_ptr) |ds| {
+                    if (sess.tappedHiddenRange(pending_df_ingest_n)) |tr| {
+                        try ds.stashTargetContextGpu(tr, pending_df_ingest_n);
+                    }
+                }
+                pending_df_ingest_n = 0;
+            }
+            const nt = if (sampling.mode == .greedy)
+                try sess.stepGreedy(cur_tok)
+            else blk: {
+                const lg = try sess.step(cur_tok);
+                break :blk try sampleNext(alloc, lg, &sampler, sampling.mode);
+            };
+            if (df_ptr != null) pending_df_ingest_n = 1;
+            if (!opts.ignore_eos and weights.config.isStopToken(nt)) break;
+            try generated.append(alloc, nt);
+            df_vocab_ctrl.observeToken(nt);
+            if (suffix_drafter) |*sd| try sd.appendToken(nt);
+            cur_tok = nt;
+        }
+    }
+    const decode_ns = metal.profiler.hostTimeNs() -| t_dec0;
+
+    const decoded_text = try tok.decode(alloc, generated.items);
+    defer alloc.free(decoded_text);
+    try out.print("{s}\n", .{decoded_text});
+
+    if (opts.stats) {
+        const prefill_tps = (@as(f64, @floatFromInt(effective_prompt.len)) * 1e9) / @as(f64, @floatFromInt(@max(prefill_ns, 1)));
+        const dec_toks: usize = if (generated.items.len > 1) generated.items.len - 1 else 0;
+        const decode_tps = if (dec_toks > 0)
+            (@as(f64, @floatFromInt(dec_toks)) * 1e9) / @as(f64, @floatFromInt(@max(decode_ns, 1)))
+        else
+            0.0;
+        const drv_gib = formatGiB(device.driverCurrentAllocatedBytes());
+        const acc_rate: f64 = if (spec_proposed > 0)
+            @as(f64, @floatFromInt(spec_accepted)) / @as(f64, @floatFromInt(spec_proposed))
+        else
+            0.0;
+        const mean_acc: f64 = if (spec_steps > 0)
+            @as(f64, @floatFromInt(spec_accepted + spec_steps)) / @as(f64, @floatFromInt(spec_steps))
+        else
+            1.0;
+        try out.print(
+            "\n[muse-glimmer] load={d:.1}ms prefill={d}tok ({d:.1}ms, {d:.1} tok/s) decode={d}tok ({d:.1}ms, {d:.2} tok/s) draft={s} steps={d} prop={d} acc={d} ({d:.1}%, mean={d:.2} tok/step, draft={d:.1}ms verify={d:.1}ms) kv={s} driver={d:.2}GiB\n",
+            .{
+                load_ms,
+                effective_prompt.len,
+                formatMs(prefill_ns),
+                prefill_tps,
+                generated.items.len,
+                formatMs(decode_ns),
+                decode_tps,
+                eff_draft_mode.name(),
+                spec_steps,
+                spec_proposed,
+                spec_accepted,
+                acc_rate * 100.0,
+                mean_acc,
+                formatMs(spec_draft_ns),
+                formatMs(spec_verify_ns),
+                opts.kv_format.name(),
+                drv_gib,
+            },
+        );
+    }
+    try out.flush();
 }
 
 pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
@@ -3214,6 +4148,10 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         return err;
     };
     defer weights.deinit();
+    try weights.ensureMtpCoarseLmHead(&device, &q4_kernels);
+    if (weights.engram_mmap) |*mm| {
+        mm.startBackgroundWarmup();
+    }
     const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
 
     var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, @intCast(weights.config.vocab_size), out);
@@ -3448,17 +4386,18 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             .{
                 .max_ctx_chunk = 256,
                 .allocate_logits_buffer = true,
+                .block_size_override = serve.q4_backend.dflash2BlockSizeOverride(df_weights.?.config),
             },
         );
     }
 
     var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (cascade_active)
-        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = 7 })
+        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = qwen4.session.MAX_VERIFY_TOKENS - 1 })
     else
         null;
     defer if (suffix_drafter) |*sd| sd.deinit();
 
-    const max_verify: usize = if (cascade_active) 8 else 1;
+    const max_verify: usize = if (cascade_active) qwen4.session.MAX_VERIFY_TOKENS else 1;
     const req_max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
         .max_seq = req_max_seq,
@@ -3636,6 +4575,27 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             const target_shared = try sess.sharedDFlash2Ref(&lm_head_view);
             var pending_df_ingest_n: usize = 0;
             var df_k_ctrl = serve.q4_backend.DFlash2VerifyKController{};
+            var df_vocab_specials: [6]u32 = undefined;
+            var df_vocab_special_n: usize = 0;
+            df_vocab_specials[df_vocab_special_n] = weights.config.eos_token_id;
+            df_vocab_special_n += 1;
+            for (weights.config.stop_token_ids[0..weights.config.stop_token_count]) |st| {
+                if (df_vocab_special_n < df_vocab_specials.len) {
+                    df_vocab_specials[df_vocab_special_n] = st;
+                    df_vocab_special_n += 1;
+                }
+            }
+            if (df_vocab_special_n < df_vocab_specials.len) {
+                df_vocab_specials[df_vocab_special_n] = df.weights.config.mask_token_id;
+                df_vocab_special_n += 1;
+            }
+            var df_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(
+                weights.config.vocab_size,
+                df_vocab_specials[0..df_vocab_special_n],
+            );
+            df_vocab_ctrl.observePromptTail(effective_prompt);
+            df_vocab_ctrl.observeToken(first_tok);
+            defer df.setDraftVocabWindow(.full);
 
             while (generated.items.len < opts.max_tokens) {
                 const remain = opts.max_tokens - generated.items.len;
@@ -3656,14 +4616,14 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     break;
                 }
 
-                var draft_buf: [8]u32 = undefined;
+                var draft_buf: [qwen4.session.MAX_VERIFY_TOKENS]u32 = undefined;
                 var draft_len: usize = 0;
                 var df_eff_dl: usize = 0;
                 var used_suffix = false;
 
                 const t_d0 = metal.profiler.hostTimeNs();
                 if (suffix_drafter) |*sd| {
-                    const prop = sd.propose(@min(max_k, 7));
+                    const prop = sd.propose(@min(max_k, qwen4.session.MAX_VERIFY_TOKENS - 1));
                     if (prop.shouldUse() and prop.len >= 3) {
                         @memcpy(draft_buf[0..prop.len], prop.slice());
                         draft_len = prop.len;
@@ -3684,9 +4644,10 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                             pending_df_ingest_n = 0;
                         }
                     } else {
-                        const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
+                        const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else @min(max_k, df.draftLen());
                         const eff_dl = if (opts.draft_k_explicit) k_cap else df_k_ctrl.draftLimit(k_cap);
                         df_eff_dl = eff_dl;
+                        df.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                         const df_res = if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) blk: {
                             const tr = if (pending_df_ingest_n > 0)
                                 (sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
@@ -3720,12 +4681,13 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     pending_df_ingest_n = 1;
                     if (isStop(&weights.config, nt, opts.ignore_eos)) break;
                     try generated.append(alloc, nt);
+                    df_vocab_ctrl.observeToken(nt);
                     if (suffix_drafter) |*sd| try sd.appendToken(nt);
                     cur_tok = nt;
                     continue;
                 }
 
-                var verify_in: [9]u32 = undefined;
+                var verify_in: [qwen4.session.MAX_VERIFY_TOKENS + 1]u32 = undefined;
                 verify_in[0] = cur_tok;
                 @memcpy(verify_in[1 .. 1 + draft_len], draft_buf[0..draft_len]);
 
@@ -3769,12 +4731,14 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                         break;
                     }
                     try generated.append(alloc, draft_buf[ai]);
+                    df_vocab_ctrl.observeToken(draft_buf[ai]);
                     if (suffix_drafter) |*sd| try sd.appendToken(draft_buf[ai]);
                     if (generated.items.len >= opts.max_tokens) break;
                 }
                 if (hit_stop or generated.items.len >= opts.max_tokens) break;
                 if (isStop(&weights.config, ver.next_token, opts.ignore_eos)) break;
                 try generated.append(alloc, ver.next_token);
+                df_vocab_ctrl.observeToken(ver.next_token);
                 if (suffix_drafter) |*sd| try sd.appendToken(ver.next_token);
                 cur_tok = ver.next_token;
             }
@@ -5290,6 +6254,37 @@ pub fn runEvalPpl(io: Io, opts: EvalPplOpts, out: *Io.Writer) !void {
             }
             eval_ms = formatMs(metal.profiler.hostTimeNs() -| t_eval0);
         },
+        .muse_glimmer => {
+            arch_label = "muse-glimmer";
+            var muse_k = try muse.MuseKernelLib.init(&device);
+            defer muse_k.deinit();
+            var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+            defer int8_k.deinit();
+
+            const t_load0 = metal.profiler.hostTimeNs();
+            var rf = try muse.MuseRfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path, false);
+            defer rf.close();
+            var weights = try muse.MuseMetalWeights.loadFromRfrt(alloc, &device, &rf, false, false);
+            defer weights.deinit();
+            load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
+
+            var sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &weights, .{
+                .max_seq = n_toks + 16,
+                .max_prefill_chunk = 32,
+                .max_verify_tokens = 1,
+                .kv_precision = opts.kv_quant,
+            });
+            defer sess.deinit();
+
+            const t_eval0 = metal.profiler.hostTimeNs();
+            const logits0 = try sess.prefill(eval_tokens[0..1]);
+            try accumulateTeacherForcedLogits(logits0, eval_tokens[1], &sum_nll, &top1_hits);
+            for (1..n_targets) |i| {
+                const lg = try sess.step(eval_tokens[i]);
+                try accumulateTeacherForcedLogits(lg, eval_tokens[i + 1], &sum_nll, &top1_hits);
+            }
+            eval_ms = formatMs(metal.profiler.hostTimeNs() -| t_eval0);
+        },
         else => return error.InvalidArgument,
     }
 
@@ -5350,6 +6345,8 @@ pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writ
         .bench_qwen38 => |opts| try runBenchQwen38(io, opts, out),
         .convert_qwen4 => |opts| try runConvertQwen4(io, opts, out),
         .generate_qwen4 => |opts| try runGenerateQwen4(io, opts, out),
+        .convert_muse => |opts| try runConvertMuse(io, opts, out),
+        .generate_muse => |opts| try runGenerateMuse(io, opts, out),
         .eval_ppl => |opts| try runEvalPpl(io, opts, out),
     }
 }

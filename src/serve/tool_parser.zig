@@ -6,6 +6,12 @@ pub const TOOL_CLOSE_TAG = "</tool_call>";
 pub const LLAMA_PYTHON_TAG = "<|python_tag|>";
 pub const LLAMA_EOM_TAG = "<|eom_id|>";
 pub const MISTRAL_TOOL_TAG = "[TOOL_CALLS]";
+pub const MUSE_ATEM_OPEN_TAG = "<atem:function_calls>";
+pub const MUSE_ATEM_CLOSE_TAG = "</atem:function_calls>";
+pub const MUSE_SELF_OPEN_TAG = "to=self<|message|>";
+pub const MUSE_EOM_TAG = "<|eom|>";
+pub const MUSE_START_TAG = "<|start|>";
+pub const MUSE_MESSAGE_TAG = "<|message|>";
 
 pub const THINK_OPEN_TAG = "<think>";
 pub const THINK_PREFIX_SUFFIXED = "<think:";
@@ -17,6 +23,8 @@ pub const DEFAULT_CHAT_STOP_SEQUENCES = [_][]const u8{
     "<|im_end|>",
     "<|endoftext|>",
     "<|eot_id|>",
+    "<|eot|>",
+    "<|end_of_text|>",
 };
 
 const REP_WINDOW_BYTES: usize = 2048;
@@ -117,11 +125,13 @@ const ToolDialect = enum {
     hermes_xml_or_json, // <tool_call> ... </tool_call>
     llama_python, // <|python_tag|> ... (<|eom_id|> / stop / EOS)
     mistral_json, // [TOOL_CALLS] [...] or {...}
+    muse_atem, // <atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>
 };
 
 const ThinkStyle = enum {
     xml_think, // <think> / <think:...> ... </think>
     gemma_channel, // <|channel>thought ... <channel|>
+    muse_self, // to=self<|message|> ... <|eom|>
     prompt_opened, // seeded from `prompt_opened_think`: accept either `</think>` or `<channel|>`
 };
 
@@ -738,6 +748,13 @@ pub const StreamParser = struct {
                         earliest_is_closer = true;
                     }
                 },
+                .muse_self => {
+                    if (std.mem.indexOf(u8, buf, MUSE_EOM_TAG)) |pos| {
+                        earliest_pos = pos;
+                        earliest_closer_len = MUSE_EOM_TAG.len;
+                        earliest_is_closer = true;
+                    }
+                },
                 .prompt_opened => {
                     if (std.mem.indexOf(u8, buf, THINK_CLOSE_TAG)) |pos| {
                         earliest_pos = pos;
@@ -792,6 +809,7 @@ pub const StreamParser = struct {
             var keep: usize = switch (self.think_style) {
                 .xml_think => suffixPrefixOverlap(buf, THINK_CLOSE_TAG),
                 .gemma_channel => suffixPrefixOverlap(buf, GEMMA_THOUGHT_CLOSE),
+                .muse_self => suffixPrefixOverlap(buf, MUSE_EOM_TAG),
                 .prompt_opened => @max(suffixPrefixOverlap(buf, THINK_CLOSE_TAG), suffixPrefixOverlap(buf, GEMMA_THOUGHT_CLOSE)),
             };
             for (self.chat_stops) |stop| {
@@ -833,10 +851,72 @@ pub const StreamParser = struct {
         think_xml,
         think_suffixed,
         think_gemma,
+        think_muse_self,
+        muse_channel_header,
+        muse_eom_discard,
         tool_hermes,
         tool_llama,
         tool_mistral,
+        tool_muse_atem,
     };
+
+    fn findMuseChannelHeader(buf: []const u8) ?struct { pos: usize, len: usize, is_self: bool } {
+        // Match either `<|start|>assistant to=...<|message|>` or leading ` to=...<|message|>` / `to=...<|message|>`
+        if (std.mem.indexOf(u8, buf, MUSE_MESSAGE_TAG)) |msg_pos| {
+            // Walk back to find `<|start|>` or `to=` on the same line (bounded to 96 bytes)
+            const win_start: usize = if (msg_pos > 96) msg_pos - 96 else 0;
+            const prefix = buf[win_start..msg_pos];
+            if (std.mem.lastIndexOf(u8, prefix, MUSE_START_TAG)) |sp| {
+                const start_abs = win_start + sp;
+                const header = buf[start_abs .. msg_pos + MUSE_MESSAGE_TAG.len];
+                if (std.mem.indexOfAny(u8, header, "\r\n") == null) {
+                    const is_self = std.mem.indexOf(u8, header, "to=self<|message|>") != null;
+                    return .{ .pos = start_abs, .len = header.len, .is_self = is_self };
+                }
+            }
+            if (std.mem.lastIndexOf(u8, prefix, "to=")) |tp| {
+                var start_abs = win_start + tp;
+                if (start_abs > 0 and buf[start_abs - 1] == ' ') start_abs -= 1;
+                const header = buf[start_abs .. msg_pos + MUSE_MESSAGE_TAG.len];
+                if (std.mem.indexOfAny(u8, header, "\r\n") == null) {
+                    const is_self = std.mem.indexOf(u8, header, "to=self<|message|>") != null;
+                    return .{ .pos = start_abs, .len = header.len, .is_self = is_self };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn partialMuseHeaderTailLen(buf: []const u8) usize {
+        var best: usize = @max(
+            suffixPrefixOverlap(buf, MUSE_START_TAG),
+            @max(suffixPrefixOverlap(buf, MUSE_MESSAGE_TAG), suffixPrefixOverlap(buf, MUSE_EOM_TAG)),
+        );
+        best = @max(best, @max(suffixPrefixOverlap(buf, " to="), suffixPrefixOverlap(buf, "to=")));
+        if (std.mem.lastIndexOf(u8, buf, MUSE_START_TAG)) |sp| {
+            const tail = buf[sp..];
+            if (tail.len <= 96 and std.mem.indexOfAny(u8, tail, "\r\n") == null and std.mem.indexOf(u8, tail, MUSE_MESSAGE_TAG) == null) {
+                best = @max(best, tail.len);
+            }
+        }
+        if (std.mem.lastIndexOf(u8, buf, "to=")) |tp| {
+            const start = if (tp > 0 and buf[tp - 1] == ' ') tp - 1 else tp;
+            const tail = buf[start..];
+            if (tail.len <= 64 and std.mem.indexOfAny(u8, tail, "\r\n") == null and std.mem.indexOf(u8, tail, MUSE_MESSAGE_TAG) == null) {
+                // Only hold back if it looks like a recipient header (`to=ident` or `to=ident<...`)
+                const after_eq = buf[tp + 3 ..];
+                var looks_like_header = true;
+                for (after_eq) |ch| {
+                    if (ch == ' ' or ch == '\t') {
+                        looks_like_header = false;
+                        break;
+                    }
+                }
+                if (looks_like_header) best = @max(best, tail.len);
+            }
+        }
+        return best;
+    }
 
     fn findSuffixedThinkOpener(buf: []const u8) ?struct { pos: usize, len: usize } {
         var search_from: usize = 0;
@@ -939,7 +1019,29 @@ pub const StreamParser = struct {
                 }
             }
 
+            if (findMuseChannelHeader(buf)) |mhit| {
+                if (earliest_pos == null or mhit.pos < earliest_pos.?) {
+                    earliest_pos = mhit.pos;
+                    earliest_len = mhit.len;
+                    earliest_kind = if (mhit.is_self and self.parse_reasoning) .think_muse_self else .muse_channel_header;
+                }
+            }
+            if (std.mem.indexOf(u8, buf, MUSE_EOM_TAG)) |pos| {
+                if (earliest_pos == null or pos < earliest_pos.?) {
+                    earliest_pos = pos;
+                    earliest_len = MUSE_EOM_TAG.len;
+                    earliest_kind = .muse_eom_discard;
+                }
+            }
+
             if (self.parse_tool_calls) {
+                if (std.mem.indexOf(u8, buf, MUSE_ATEM_OPEN_TAG)) |pos| {
+                    if (earliest_pos == null or pos < earliest_pos.?) {
+                        earliest_pos = pos;
+                        earliest_len = MUSE_ATEM_OPEN_TAG.len;
+                        earliest_kind = .tool_muse_atem;
+                    }
+                }
                 if (std.mem.indexOf(u8, buf, TOOL_OPEN_TAG)) |pos| {
                     if (earliest_pos == null or pos < earliest_pos.?) {
                         earliest_pos = pos;
@@ -982,8 +1084,12 @@ pub const StreamParser = struct {
                         self.holdback.clearRetainingCapacity();
                         self.state = .stopped;
                     },
-                    .think_xml, .think_suffixed, .think_gemma => {
-                        self.think_style = if (earliest_kind == .think_gemma) .gemma_channel else .xml_think;
+                    .think_xml, .think_suffixed, .think_gemma, .think_muse_self => {
+                        self.think_style = switch (earliest_kind) {
+                            .think_gemma => .gemma_channel,
+                            .think_muse_self => .muse_self,
+                            else => .xml_think,
+                        };
                         self.think_holdback.clearRetainingCapacity();
                         try self.think_holdback.appendSlice(self.allocator, buf[after..]);
                         self.holdback.clearRetainingCapacity();
@@ -991,11 +1097,18 @@ pub const StreamParser = struct {
                         self.state = .in_think;
                         try self.drainThink(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
                     },
-                    .tool_hermes, .tool_llama, .tool_mistral => {
+                    .muse_channel_header, .muse_eom_discard => {
+                        const rem = buf.len - after;
+                        if (rem > 0) std.mem.copyForwards(u8, self.holdback.items[0..rem], buf[after..]);
+                        self.holdback.items.len = rem;
+                        continue;
+                    },
+                    .tool_hermes, .tool_llama, .tool_mistral, .tool_muse_atem => {
                         self.tool_dialect = switch (earliest_kind) {
                             .tool_hermes => .hermes_xml_or_json,
                             .tool_llama => .llama_python,
                             .tool_mistral => .mistral_json,
+                            .tool_muse_atem => .muse_atem,
                             else => unreachable,
                         };
                         self.tool_buf.clearRetainingCapacity();
@@ -1097,6 +1210,12 @@ pub const StreamParser = struct {
                         close_tag_len = 0;
                     }
                 },
+                .muse_atem => {
+                    if (std.mem.indexOf(u8, buf, MUSE_ATEM_CLOSE_TAG)) |cp| {
+                        close_pos = cp;
+                        close_tag_len = MUSE_ATEM_CLOSE_TAG.len;
+                    }
+                },
             }
 
             if (close_pos) |cpos| {
@@ -1155,10 +1274,12 @@ pub const StreamParser = struct {
             best = @max(best, partialSuffixedThinkTailLen(buf));
             best = @max(best, suffixPrefixOverlap(buf, GEMMA_THOUGHT_OPEN));
         }
+        best = @max(best, partialMuseHeaderTailLen(buf));
         if (self.parse_tool_calls) {
             best = @max(best, suffixPrefixOverlap(buf, TOOL_OPEN_TAG));
             best = @max(best, suffixPrefixOverlap(buf, LLAMA_PYTHON_TAG));
             best = @max(best, suffixPrefixOverlap(buf, MISTRAL_TOOL_TAG));
+            best = @max(best, suffixPrefixOverlap(buf, MUSE_ATEM_OPEN_TAG));
             best = @max(best, suffixPrefixOverlap(buf, TOOL_CLOSE_TAG));
             best = @max(best, suffixPrefixOverlap(buf, LLAMA_EOM_TAG));
         }
@@ -1256,7 +1377,98 @@ pub const StreamParser = struct {
             .mistral_json => {
                 return self.tryParseJsonToolCalls(payload, out_calls);
             },
+            .muse_atem => {
+                return self.tryParseAtemFunctionCalls(payload, out_calls);
+            },
         }
+    }
+
+    /// Parses Muse Glimmer 1.5 `<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>`.
+    fn tryParseAtemFunctionCalls(
+        self: *StreamParser,
+        payload: []const u8,
+        out_calls: *std.ArrayList(ParsedToolCall),
+    ) std.mem.Allocator.Error!usize {
+        var emitted: usize = 0;
+        var pos: usize = 0;
+        const invoke_open = "<atem:invoke name=\"";
+        const invoke_close = "</atem:invoke>";
+        const param_open = "<atem:parameter name=\"";
+        const param_close = "</atem:parameter>";
+
+        while (std.mem.indexOfPos(u8, payload, pos, invoke_open)) |inv_start| {
+            const name_start = inv_start + invoke_open.len;
+            const name_end = std.mem.indexOfScalarPos(u8, payload, name_start, '"') orelse break;
+            const fn_name = std.mem.trim(u8, payload[name_start..name_end], " \t\r\n");
+            const gt_pos = std.mem.indexOfScalarPos(u8, payload, name_end + 1, '>') orelse break;
+            const body_start = gt_pos + 1;
+            const body_end = std.mem.indexOfPos(u8, payload, body_start, invoke_close) orelse payload.len;
+            const body = payload[body_start..body_end];
+
+            var args_buf: std.ArrayList(u8) = .empty;
+            defer args_buf.deinit(self.allocator);
+            try args_buf.append(self.allocator, '{');
+
+            var p_cursor: usize = 0;
+            var p_count: usize = 0;
+            while (std.mem.indexOfPos(u8, body, p_cursor, param_open)) |ps| {
+                const pn_start = ps + param_open.len;
+                const pn_end = std.mem.indexOfScalarPos(u8, body, pn_start, '"') orelse break;
+                const p_name = body[pn_start..pn_end];
+                const pgt = std.mem.indexOfScalarPos(u8, body, pn_end + 1, '>') orelse break;
+                const pv_start = pgt + 1;
+                const pv_end = std.mem.indexOfPos(u8, body, pv_start, param_close) orelse break;
+                const p_val = body[pv_start..pv_end];
+
+                if (p_count > 0) try args_buf.append(self.allocator, ',');
+                try template.appendJsonQuotedString(&args_buf, self.allocator, p_name);
+                try args_buf.append(self.allocator, ':');
+                const schema_t = self.lookupParamSchemaType(fn_name, p_name);
+                try self.appendCoercedParamValue(&args_buf, p_val, schema_t);
+                p_count += 1;
+                p_cursor = pv_end + param_close.len;
+            }
+            try args_buf.append(self.allocator, '}');
+
+            if (try self.emitValidatedCall(out_calls, fn_name, args_buf.items)) {
+                emitted += 1;
+            }
+            pos = if (body_end + invoke_close.len <= payload.len) body_end + invoke_close.len else payload.len;
+        }
+        return emitted;
+    }
+
+    fn appendCoercedParamValue(
+        self: *StreamParser,
+        out: *std.ArrayList(u8),
+        raw_val: []const u8,
+        schema_t: ParamSchemaType,
+    ) std.mem.Allocator.Error!void {
+        const trimmed = std.mem.trim(u8, raw_val, " \t\r\n");
+        if (schema_t == .string) {
+            try template.appendJsonQuotedString(out, self.allocator, raw_val);
+            return;
+        }
+        if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[' or
+            std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "false") or
+            std.mem.eql(u8, trimmed, "null")))
+        {
+            if (std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{})) |*parsed| {
+                defer parsed.deinit();
+                try serializeJsonValue(out, self.allocator, parsed.value);
+                return;
+            } else |_| {}
+        }
+        if ((schema_t == .integer or schema_t == .number) and trimmed.len > 0) {
+            if (std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{})) |*parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .integer or parsed.value == .float) {
+                    try serializeJsonValue(out, self.allocator, parsed.value);
+                    return;
+                }
+            } else |_| {}
+        }
+        try template.appendJsonQuotedString(out, self.allocator, raw_val);
     }
 
     /// Parses XML `<function=NAME><parameter=K>V</parameter></function>` blocks.
@@ -1510,6 +1722,16 @@ pub const StreamParser = struct {
             .hermes_xml_or_json => extractCompleteXmlFunctionName(payload) orelse extractCompleteJsonToolName(payload),
             .llama_python => extractCompleteJsonToolName(payload) orelse extractCompletePythonCallName(payload),
             .mistral_json => extractCompleteJsonToolName(payload),
+            .muse_atem => blk: {
+                if (std.mem.indexOf(u8, payload, "<atem:invoke name=\"")) |p| {
+                    const start = p + "<atem:invoke name=\"".len;
+                    if (std.mem.indexOfScalarPos(u8, payload, start, '"')) |end| {
+                        const name = std.mem.trim(u8, payload[start..end], " \t\r\n");
+                        if (name.len > 0) break :blk name;
+                    }
+                }
+                break :blk null;
+            },
         };
         const fn_name = maybe_name orelse return null;
         if (!self.isAllowedToolName(fn_name)) return null;
@@ -1536,6 +1758,7 @@ fn dialectOpener(dialect: ToolDialect) []const u8 {
         .hermes_xml_or_json => TOOL_OPEN_TAG,
         .llama_python => LLAMA_PYTHON_TAG,
         .mistral_json => MISTRAL_TOOL_TAG,
+        .muse_atem => MUSE_ATEM_OPEN_TAG,
     };
 }
 
