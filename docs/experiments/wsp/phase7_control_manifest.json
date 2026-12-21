@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "gate": "P7-G0-Baseline",
+  "created_utc": "2026-12-21T16:15:00Z",
+  "worktree": "/Users/sebastian/Developer/refract-wsp-phase7",
+  "primary_repo_untouched": "/Users/sebastian/Developer/refract",
+  "constraints": {
+    "strictly_gradient_free": true,
+    "batch_size": 1,
+    "load_drafter": false,
+    "load_mtp": false,
+    "max_verify_tokens": 1,
+    "no_suffix_speculation": true,
+    "no_hidden_replay": true,
+    "holdout_sealed_during_dev": true,
+    "p1_p6_immutable_verified": true,
+    "runtime_language": "native_zig_metal_only"
+  },
+  "platform": {
+    "machine_model": "Mac17,14",
+    "hardware": "Apple M5 Max (18-core CPU, 128 GiB UMA)",
+    "cpu_cores": 18,
+    "uma_bytes": 137438953472,
+    "disk_free_gib_at_g0": 645,
+    "os": "macOS 27.3",
+    "build_version": "26C62",
+    "sdk_version": "27.3",
+    "zig_version": "0.17.1",
+    "git_version": "2.56.1",
+    "latch_on_path": false,
+    "exclusive_gpu_discipline": "single_27b_workload_at_a_time"
+  },
+  "git": {
+    "branch": "exp/wsp-phase7",
+    "g0_merge_commit_sha": "c962a68b3929dccee956aa1ead952cfc215f9310",
+    "parent_1_exp_wsp_sha": "4121cc217ae6dc255d86a60b6c280e3888d6585c",
+    "parent_2_main_sha": "b0c35c74cd80407a67392012586a0327f12ceb82",
+    "merge_base_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
+    "phase6_build_git_sha": "685daf046a320209ba687918945663d5c9997e0d",
+    "textual_conflicts_resolved": ["tests/all.zig"],
+    "semantic_merge_fixes": [
+      "src/conversion/phase5_lock.zig:263 (.muse_glimmer exhaustive switch)",
+      "src/qwen38/gdn_metal.zig:5690-5701 (VerifyTopKBuffers part_max/part_sum_exp/out_sum_exp in memoryBreakdown)"
+    ],
+    "attribution_hooks": {
+      "prepare-commit-msg": "no-claude-attribution-message",
+      "commit-msg": "no-claude-attribution-message",
+      "reference-transaction": "no-claude-attribution-transaction"
+    }
+  },
+  "g0_binaries": {
+    "refract_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract",
+      "git_sha": "c962a68b3929dccee956aa1ead952cfc215f9310",
+      "build_flags": "zig build -Doptimize=ReleaseFast",
+      "file_sha256": "f5a1d994c7a80e24236176fca0c5efcbcb3f1f4c3819cd3fa7202590c0793728"
+    },
+    "refract_convert_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/.zig-cache/o/d98aa1387b0b1a384d172343a9a695b8/refract-convert",
+      "git_sha": "c962a68b3929dccee956aa1ead952cfc215f9310",
+      "build_flags": "zig build convert -Doptimize=ReleaseFast",
+      "file_sha256": "79eff23296b9eafb3477811631a25b5069aac1e5f84b0a233bb2be8f38b30cb1"
+    },
+    "archived_phase6_frozen_convert": {
+      "path": "/Users/sebastian/Developer/refract/zig-out/bin/refract-convert-p6-active",
+      "git_sha": "685daf046a320209ba687918945663d5c9997e0d",
+      "build_flags": "zig build convert -Doptimize=ReleaseFast",
+      "file_sha256": "4f0bfd19a93d95255b5e24f16e62ac96870a04d74eab5ede32f587908a35170f"
+    }
+  },
+  "g0_test_baseline": {
+    "unfiltered_total": { "passed": 533, "skipped": 4, "failed": 4, "total": 541 },
+    "root_1_tests_all": { "passed": 527, "skipped": 4, "failed": 4, "total": 535 },
+    "root_2_refract_unit_tests": { "passed": 6, "skipped": 0, "failed": 0, "total": 6 },
+    "merge_regressions": 0,
+    "pre_existing_failures": [
+      {
+        "test_site": "tests/rung6_test.zig:383",
+        "origin_branch": "exp/wsp",
+        "reason": "expected \"lightning\", found \"lightning_indexer\""
+      },
+      {
+        "test_site": "tests/rung10_test.zig:172",
+        "origin_branch": "exp/wsp",
+        "reason": "expected \"lightning\", found \"lightning_indexer\""
+      },
+      {
+        "test_site": "tests/gptq_hint8_test.zig:1289",
+        "origin_branch": "main (21298a0)",
+        "reason": "actual 2, expected 1 on mtp.L0.attn.idx_qn"
+      },
+      {
+        "test_site": "tests/model_families_test.zig:1025",
+        "origin_branch": "pre-merge-base (<=2f31cc4)",
+        "reason": "freeze-backbone bf16-nax JEPA EMA lower-encoder parity > 1e-5"
+      }
+    ],
+    "filtered_verified": {
+      "P6_root1": { "passed": 58, "total": 58 },
+      "AWSP_P5_root1": { "passed": 76, "total": 76 },
+      "Q38_BATCH_5": { "passed": 1, "total": 1 },
+      "J1_17": { "passed": 1, "total": 1 },
+      "muse_test": "PASS"
+    }
+  },
+  "immutable_rfrt_27b_readonly": {
+    "native_p3_256k": {
+      "path": "/Users/sebastian/Developer/refract/zig-out/models/qwen38-27b-p3-256k-hint8.rfrt",
+      "file_bytes": 30196453664,
+      "file_sha256": "241408526471775de2623712fac47170254e2a317bd7b3c804d5efd5d7a10f46",
+      "manifest_sha256": "3f8a849bd53392d0027a2f116ff6b3b037776a3139fe06118c1879fba47a5551",
+      "max_position_embeddings": 262144
+    },
+    "p4_fulldec1_div_256k": {
+      "path": "/Users/sebastian/Developer/refract/zig-out/models/exp-wsp-p4-qwen38-27b-fulldec1-div-256k-hint8pc.rfrt",
+      "file_bytes": 39839278752,
+      "file_sha256": "c06c66ff0607b505f10a780135eda7dea528a8158fabc71fcdd6747fdcdc2ce5",
+      "manifest_sha256": "aaf6e0bbddfe1a041709f25c61d6b15fa4d7ff63f766cad1c1c5faa9673c3f01",
+      "max_seq_len": 262144
+    }
+  },
+  "readonly_phase6_corpus_assets": {
+    "base_dir": "/Users/sebastian/Developer/refract/zig-out/phase6-corpus",
+    "fit_manifest_sha256": "0be3aa6491b6645c0a310eb486a39a9c83fb17529018698a9c2d3286f80135df",
+    "dev_manifest_sha256": "a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312",
+    "holdout_manifest_sha256": "fd3345464d9f7b37327c9c0091d8e2cca7eb9ebd4f82043859f99e5002b41ed9",
+    "holdout_mode": "0444",
+    "holdout_access_policy": "forbidden_until_locked_confirmation",
+    "tokens_bin_sha256": "af9df969ad32ee665891d6443f7b86068e33e2022bb746d22ae416f3b3a29058",
+    "role_masks_bin_sha256": "a3b41193931f033bde2221ec2aa44866604442b8b3bf978fade4c8e080315d5e",
+    "sources_json_sha256": "7dcda7b6caf96d900eb4bd7657bba13baf19237c7befc35dbb259e329f99dff1"
+  },
+  "hf_assets_qwen38_27b_readonly": {
+    "base_dir": "/Users/sebastian/Developer/refract/zig-out/hf-cache/Qwen3.8-27B",
+    "tokenizer_json_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "tokenizer_config_json_sha256": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e",
+    "chat_template_jinja_sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+    "config_json_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab"
+  },
+  "immutable_p6_committed_artifacts": {
+    "docs/experiments/wsp/PHASE6_SPEC.md": "727e99cd40380946a6793f9538717895c4554d5ab76413b23d16d2ef17bac717",
+    "docs/experiments/wsp/phase6_control_manifest.json": "f3e1c827b631f08612a9c0e38554c057f973be12ad0628d0ff0b053ae4fcb07b",
+    "docs/experiments/wsp/phase6_corpus_manifest.json": "e91f1d293a0c978f1021ca261644216ef22fb709b7264ed6ac38391d297e15ca",
+    "docs/experiments/wsp/phase6_ledger.jsonl": "65339d0825e6cdb9e1ff04c2047307867a5e858d5c0dfa5de2eb1b611ca494df",
+    "docs/experiments/wsp/phase6_promotion_lock.json": {
+      "file_sha256": "57c1aa0190771c846e6fbae6a57bbbd2a96e4d84e3747063c26fdb2f8b53b9ea",
+      "schema_version": 3,
+      "canonical_sha256": "26dba69729a83dc687ed34fe8dd5d6d6279e3cb219561c204e1f94784bc035bb"
+    }
+  },
+  "phase7_contract_pins": {
+    "primary_native_comparator": "Qwen38HybridPhotonSession exact dense (main specialized GQA-6/NAX) + legacy Qwen38MetalSession control, batch_size=1, load_drafter=false, load_mtp=false, max_verify_tokens=1, draft_mode=none",
+    "candidate_baseline_op": "OP-P6-Bal (strict_causal_invariance=true, p6_g2b_ckv_i8, W=512, K=32, Q_tile=64, Q_route=16, compressed_kv_int8, 1024 MiB cap, causal_salience_hybrid, demote_to_bg_summary, hier_adaptive)",
+    "allocation_scope_fields": [
+      "prompt_len",
+      "scored_len",
+      "last_pos_consumed",
+      "session_cap",
+      "rfrt_limit",
+      "alloc_padding"
+    ],
+    "dev_output_dir": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/phase7-dev"
+  }
+}
