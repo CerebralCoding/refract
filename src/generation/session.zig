@@ -274,7 +274,7 @@ pub const Phase5PrefillMode = enum(u8) {
     }
 
     pub fn isValidGroupQ(q: u32) bool {
-        return q == 1 or q == 16 or q == 32 or q == 64 or q == 128;
+        return q == 1 or q == 16 or q == 32 or q == 64 or q == 128 or q == 256 or q == 512;
     }
 };
 
@@ -672,6 +672,10 @@ pub const SessionConfig = struct {
     /// Phase VII (G4 §6.1): opt-in incremental entry budget for variance-ranked selective 16-child
     /// background frontier expansion (`p6_expand_bg_frontier_f32`; `0` = disabled bit-exact baseline).
     p6_bg_expand_budget: u32 = 0,
+    /// Phase VII (G5.2): opt-in accelerated prefill & decode kernel dispatch (W8A8-PC NAX linear scratch,
+    /// fused `[pref_in; tok_in]` single weight-read pass per layer, WY-64 GDN prefill, and fused decode
+    /// output-gate + Hadamard rotation). Default `false` preserves exact baseline dispatch.
+    p7_fast_prefill: bool = false,
 
     pub fn oracleAuditState(
         self: SessionConfig,

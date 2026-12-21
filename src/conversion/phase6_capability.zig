@@ -1745,6 +1745,7 @@ pub const CapabilityLedgerRecordMeta = struct {
     native_prefill_chunk: usize,
     budget_multiplier: u32 = 1,
     p7_sdpa_opt_stage: u8 = 0,
+    p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
 };
 
@@ -1838,10 +1839,11 @@ pub fn formatCapabilityLedgerLineJson(
     const sc = countStopReasons(outcomes);
     try buf.print(
         allocator,
-        ",\"budget_multiplier\":{d},\"p7_sdpa_opt_stage\":{d},\"p6_bg_expand_budget\":{d},\"stop_reason_counts\":{{\"eos\":{d},\"im_end\":{d},\"budget_truncated\":{d},\"truncated_in_think\":{d}}},\"stop_reasons\":[",
+        ",\"budget_multiplier\":{d},\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"p6_bg_expand_budget\":{d},\"stop_reason_counts\":{{\"eos\":{d},\"im_end\":{d},\"budget_truncated\":{d},\"truncated_in_think\":{d}}},\"stop_reasons\":[",
         .{
             meta.budget_multiplier,
             meta.p7_sdpa_opt_stage,
+            meta.p7_fast_prefill,
             meta.p6_bg_expand_budget,
             sc.eos,
             sc.im_end,

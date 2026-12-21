@@ -6858,13 +6858,18 @@ inline uint p6_emit_disjoint_hier_bg(
     const float log_l2 = log_l0 + 5.5451774445f; // log(256)
     const float log_l3 = log_l0 + 8.3177661667f; // log(4096)
 
+    // `res_blks[0..res_k)` is sorted strictly ascending, and the L3->L2->L1->L0
+    // DFS visits disjoint [lo, hi) intervals in strictly ascending order.
+    // A single advancing cursor `r_ptr` checks interval occupancy in O(1) amortized!
+    uint r_ptr = 0u;
     uint bg_cnt = 0u;
     uint drops = 0u;
     const uint n_l3 = (elig_blocks + 4095u) >> 12;
     for (uint g3 = 0u; g3 < n_l3; ++g3) {
         const uint lo3 = g3 << 12;
         const uint hi3 = lo3 + 4096u;
-        if (l3_base > 0u && hi3 <= elig_blocks && !p6_has_res_in_range(res_blks, res_k, lo3, hi3)) {
+        while (r_ptr < res_k && res_blks[r_ptr] < lo3) ++r_ptr;
+        if (l3_base > 0u && hi3 <= elig_blocks && (r_ptr >= res_k || res_blks[r_ptr] >= hi3)) {
             if (bg_cnt < bg_out_cap) {
                 out_bg_node_ids[bg_cnt] = l3_base + g3;
                 out_bg_log_w[bg_cnt] = log_l3;
@@ -6881,7 +6886,8 @@ inline uint p6_emit_disjoint_hier_bg(
                 break;
             }
             const uint hi2 = lo2 + 256u;
-            if (l2_base > 0u && hi2 <= elig_blocks && !p6_has_res_in_range(res_blks, res_k, lo2, hi2)) {
+            while (r_ptr < res_k && res_blks[r_ptr] < lo2) ++r_ptr;
+            if (l2_base > 0u && hi2 <= elig_blocks && (r_ptr >= res_k || res_blks[r_ptr] >= hi2)) {
                 if (bg_cnt < bg_out_cap) {
                     out_bg_node_ids[bg_cnt] = l2_base + g2;
                     out_bg_log_w[bg_cnt] = log_l2;
@@ -6898,7 +6904,8 @@ inline uint p6_emit_disjoint_hier_bg(
                     break;
                 }
                 const uint hi1 = lo1 + 16u;
-                if (l1_base > 0u && hi1 <= elig_blocks && !p6_has_res_in_range(res_blks, res_k, lo1, hi1)) {
+                while (r_ptr < res_k && res_blks[r_ptr] < lo1) ++r_ptr;
+                if (l1_base > 0u && hi1 <= elig_blocks && (r_ptr >= res_k || res_blks[r_ptr] >= hi1)) {
                     if (bg_cnt < bg_out_cap) {
                         out_bg_node_ids[bg_cnt] = l1_base + g1;
                         out_bg_log_w[bg_cnt] = log_l1;
@@ -6910,7 +6917,9 @@ inline uint p6_emit_disjoint_hier_bg(
                 }
                 const uint b_end = min(hi1, elig_blocks);
                 for (uint b = lo1; b < b_end; ++b) {
-                    if (p6_has_res_in_range(res_blks, res_k, b, b + 1u)) {
+                    while (r_ptr < res_k && res_blks[r_ptr] < b) ++r_ptr;
+                    if (r_ptr < res_k && res_blks[r_ptr] == b) {
+                        ++r_ptr;
                         continue;
                     }
                     if (bg_cnt < bg_out_cap) {
@@ -6937,6 +6946,11 @@ inline uint p6_emit_disjoint_hier_bg(
 //     Grid: (1, 1, 1); TG: (256, 1, 1)
 // ---------------------------------------------------------------------------
 
+union P6TgProbsUnion {
+    float f32[32 * 128]; // 16 KiB: exact FP32 for n_heads <= 32, sl_cnt <= 128
+    half f16[32 * 256];  // 16 KiB: TG-SRAM FP16 for n_heads <= 32, 128 < sl_cnt <= 256 (R11 backfill!)
+};
+
 kernel void p6_select_submodular_topk_f32(
     device float* stage2_head_scores [[buffer(0)]],
     device const uint* shortlist_blocks [[buffer(1)]],
@@ -6956,7 +6970,7 @@ kernel void p6_select_submodular_topk_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float tg_probs[32 * 128];
+    threadgroup P6TgProbsUnion tg_probs;
     threadgroup float tg_cov[64];
     threadgroup float tg_w[64];
     threadgroup uchar tg_picked[256];
@@ -7031,7 +7045,9 @@ kernel void p6_select_submodular_topk_f32(
         return;
     }
 
-    const bool use_tg_probs = (params.n_heads <= 32u && sl_cnt <= 128u);
+    const bool use_tg_probs_f32 = (params.n_heads <= 32u && sl_cnt <= 128u);
+    const bool use_tg_probs_f16 = (!use_tg_probs_f32 && params.n_heads <= 32u && sl_cnt <= 256u);
+    const bool use_tg_probs = use_tg_probs_f32 || use_tg_probs_f16;
 
     if (tid < sl_cnt) {
         const uint blk = shortlist_blocks[tid];
@@ -7161,8 +7177,10 @@ kernel void p6_select_submodular_topk_f32(
             const float s = stage2_head_scores[h_off + (size_t)j];
             const bool ok = res_ok && isfinite(s) && s >= -1.0e19f && isfinite(hmax);
             const float p = ok ? (exp((s - hmax) * params.inv_temp) * inv_hsum) : 0.0f;
-            if (use_tg_probs) {
-                tg_probs[h * 128u + j] = p;
+            if (use_tg_probs_f32) {
+                tg_probs.f32[h * 128u + j] = p;
+            } else if (use_tg_probs_f16) {
+                tg_probs.f16[h * 256u + j] = half(p);
             } else {
                 stage2_head_scores[h_off + (size_t)j] = p;
             }
@@ -7184,9 +7202,11 @@ kernel void p6_select_submodular_topk_f32(
                     out_selected_blocks[ck] = tg_sl_blk[j];
                     out_selected_slots[ck] = tg_sl_slot[j];
                     for (uint h = 0u; h < params.n_heads; ++h) {
-                        const float p = use_tg_probs
-                            ? tg_probs[h * 128u + j]
-                            : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)j];
+                        const float p = use_tg_probs_f32
+                            ? tg_probs.f32[h * 128u + j]
+                            : (use_tg_probs_f16
+                                ? float(tg_probs.f16[h * 256u + j])
+                                : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)j]);
                         tg_cov[h] = min(params.submodular_tau, tg_cov[h] + p);
                     }
                     ck += 1u;
@@ -7198,22 +7218,24 @@ kernel void p6_select_submodular_topk_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. Greedy capped-submodular selection F_tau^sticky(S) with SIMD-reduced argmax (2 barriers/iter!).
+    // 3. Greedy capped-submodular selection F_tau^sticky(S) with SIMD-reduced argmax.
     while (tg_chosen_k < k_cap && tg_stop_greedy == 0u) {
-        if (tid == 0u && params.adaptive_thresh > 0.0f && tg_chosen_k >= params.k_min) {
-            const float denom = max(tg_total_w * params.submodular_tau, 1.0e-12f);
-            float cov_sum = 0.0f;
-            for (uint h = 0u; h < params.n_heads; ++h) {
-                cov_sum += tg_w[h] * tg_cov[h];
+        if (params.adaptive_thresh > 0.0f) {
+            if (tid == 0u && tg_chosen_k >= params.k_min) {
+                const float denom = max(tg_total_w * params.submodular_tau, 1.0e-12f);
+                float cov_sum = 0.0f;
+                for (uint h = 0u; h < params.n_heads; ++h) {
+                    cov_sum += tg_w[h] * tg_cov[h];
+                }
+                if ((cov_sum / denom) >= params.adaptive_thresh) {
+                    tg_adaptive_stopped = 1u;
+                    tg_stop_greedy = 1u;
+                }
             }
-            if ((cov_sum / denom) >= params.adaptive_thresh) {
-                tg_adaptive_stopped = 1u;
-                tg_stop_greedy = 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tg_stop_greedy != 0u) {
+                break;
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tg_stop_greedy != 0u) {
-            break;
         }
 
         float my_gain = -1.0f;
@@ -7226,9 +7248,15 @@ kernel void p6_select_submodular_topk_f32(
                 const float u_eff = max(tg_cand_u_layer[tid], xl_eff);
                 gain = params.sticky_beta * u_eff;
             }
-            if (use_tg_probs) {
+            if (use_tg_probs_f32) {
                 for (uint h = 0u; h < params.n_heads; ++h) {
-                    const float p = tg_probs[h * 128u + tid];
+                    const float p = tg_probs.f32[h * 128u + tid];
+                    const float next_c = min(params.submodular_tau, tg_cov[h] + p);
+                    gain += tg_w[h] * (next_c - tg_cov[h]);
+                }
+            } else if (use_tg_probs_f16) {
+                for (uint h = 0u; h < params.n_heads; ++h) {
+                    const float p = float(tg_probs.f16[h * 256u + tid]);
                     const float next_c = min(params.submodular_tau, tg_cov[h] + p);
                     gain += tg_w[h] * (next_c - tg_cov[h]);
                 }
@@ -7284,9 +7312,11 @@ kernel void p6_select_submodular_topk_f32(
                 out_selected_blocks[ck] = tg_sl_blk[best_j];
                 out_selected_slots[ck] = tg_sl_slot[best_j];
                 for (uint h = 0u; h < params.n_heads; ++h) {
-                    const float p = use_tg_probs
-                        ? tg_probs[h * 128u + best_j]
-                        : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)best_j];
+                    const float p = use_tg_probs_f32
+                        ? tg_probs.f32[h * 128u + best_j]
+                        : (use_tg_probs_f16
+                            ? float(tg_probs.f16[h * 256u + best_j])
+                            : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)best_j]);
                     tg_cov[h] = min(params.submodular_tau, tg_cov[h] + p);
                 }
                 tg_chosen_k = ck + 1u;
@@ -7302,7 +7332,8 @@ kernel void p6_select_submodular_topk_f32(
     if (do_layer_sticky || do_xlayer_sticky) {
         const bool need_full_decay = do_layer_sticky || (do_xlayer_sticky && params.decay_xlayer != 0u);
         if (need_full_decay) {
-            for (uint w = tid; w < 512u; w += 256u) {
+            const uint n_sl_words = min((params.elig_blocks + 31u) >> 5, 512u);
+            for (uint w = tid; w < n_sl_words; w += 256u) {
                 tg_sl_bits[w] = 0u;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7351,9 +7382,11 @@ kernel void p6_select_submodular_topk_f32(
                     max_p = tg_sticky_max_p[tid];
                 } else {
                     for (uint h = 0u; h < params.n_heads; ++h) {
-                        const float p = use_tg_probs
-                            ? tg_probs[h * 128u + tid]
-                            : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)tid];
+                        const float p = use_tg_probs_f32
+                            ? tg_probs.f32[h * 128u + tid]
+                            : (use_tg_probs_f16
+                                ? float(tg_probs.f16[h * 256u + tid])
+                                : stage2_head_scores[(size_t)h * (size_t)params.max_shortlist_stride + (size_t)tid]);
                         max_p = max(max_p, p);
                     }
                 }

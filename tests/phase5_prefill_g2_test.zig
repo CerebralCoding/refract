@@ -292,9 +292,11 @@ test "AWSP-P5-G2-PREFILL-CPU: causal group boundary arithmetic, sink selection, 
     try testing.expect(Phase5PrefillMode.isValidGroupQ(32));
     try testing.expect(Phase5PrefillMode.isValidGroupQ(64));
     try testing.expect(Phase5PrefillMode.isValidGroupQ(128));
+    try testing.expect(Phase5PrefillMode.isValidGroupQ(256));
+    try testing.expect(Phase5PrefillMode.isValidGroupQ(512));
     try testing.expect(!Phase5PrefillMode.isValidGroupQ(0));
     try testing.expect(!Phase5PrefillMode.isValidGroupQ(7));
-    try testing.expect(!Phase5PrefillMode.isValidGroupQ(256));
+    try testing.expect(!Phase5PrefillMode.isValidGroupQ(1024));
     try testing.expect(Phase5OracleMode.hd.usesCausalHierPrefill());
     try testing.expect(Phase5OracleMode.hs.usesCausalHierPrefill());
     try testing.expect(!Phase5OracleMode.dd.usesCausalHierPrefill());

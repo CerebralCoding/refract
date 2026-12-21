@@ -173,6 +173,7 @@ pub const GdnKernelLib = struct {
     gdn_smallm_hd128_f32: Pipeline,
     gdn_prefill_f32: Pipeline,
     gdn_prefill_wy_f32: Pipeline,
+    gdn_prefill_wy64_hd128_f32: Pipeline,
     gdn_prefill_wy_pingpong_f32: Pipeline,
     gdn_verify_pingpong_hd128_f32: Pipeline,
     gdn_prefill_wy_f16out: Pipeline,
@@ -218,6 +219,9 @@ pub const GdnKernelLib = struct {
 
         var gdn_prefill_wy_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_f32");
         errdefer gdn_prefill_wy_f32.deinit();
+
+        var gdn_prefill_wy64_hd128_f32 = try library.createPipeline("qwen38_gdn_prefill_wy64_hd128_f32");
+        errdefer gdn_prefill_wy64_hd128_f32.deinit();
 
         var gdn_prefill_wy_pingpong_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_pingpong_f32");
         errdefer gdn_prefill_wy_pingpong_f32.deinit();
@@ -276,6 +280,7 @@ pub const GdnKernelLib = struct {
             .gdn_smallm_hd128_f32 = gdn_smallm_hd128_f32,
             .gdn_prefill_f32 = gdn_prefill_f32,
             .gdn_prefill_wy_f32 = gdn_prefill_wy_f32,
+            .gdn_prefill_wy64_hd128_f32 = gdn_prefill_wy64_hd128_f32,
             .gdn_prefill_wy_pingpong_f32 = gdn_prefill_wy_pingpong_f32,
             .gdn_verify_pingpong_hd128_f32 = gdn_verify_pingpong_hd128_f32,
             .gdn_prefill_wy_f16out = gdn_prefill_wy_f16out,
@@ -312,6 +317,7 @@ pub const GdnKernelLib = struct {
         self.gdn_prefill_wy_f16out.deinit();
         self.gdn_verify_pingpong_hd128_f32.deinit();
         self.gdn_prefill_wy_pingpong_f32.deinit();
+        self.gdn_prefill_wy64_hd128_f32.deinit();
         self.gdn_prefill_wy_f32.deinit();
         self.gdn_prefill_f32.deinit();
         self.gdn_smallm_hd128_f32.deinit();
@@ -556,6 +562,59 @@ pub const GdnKernelLib = struct {
             pipe,
             .{ @intCast(num_v_heads), 1, 1 },
             .{ tg_threads, 1, 1 },
+            &.{
+                qkv_conv.binding(0),
+                z_in.binding(1),
+                a_in.binding(2),
+                b_in.binding(3),
+                a_log.binding(4),
+                dt_bias.binding(5),
+                norm_w.binding(6),
+                state.binding(7),
+                out.binding(8),
+            },
+            &.{BytesBinding.fromValue(GdnStepParams, &params, 9)},
+        );
+    }
+
+    /// Phase VII (G5.2): WY-64 chunked GDN prefill (`d_k == 128`, `d_v == 128`, TG=256).
+    pub fn encodeGdnPrefillWy64Hd128(
+        self: *const GdnKernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        norm_eps: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (num_k_heads == 0 or num_v_heads == 0 or (num_v_heads % num_k_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const q_scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+        const params = GdnStepParams{
+            .seq_len = try checkedU32(seq_len),
+            .num_k_heads = try checkedU32(num_k_heads),
+            .num_v_heads = try checkedU32(num_v_heads),
+            .key_head_dim = 128,
+            .val_head_dim = 128,
+            .eps = 1e-6,
+            .norm_eps = norm_eps,
+            .q_scale = q_scale,
+            .gate_mode = 0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.gdn_prefill_wy64_hd128_f32,
+            .{ @intCast(num_v_heads), 1, 1 },
+            .{ 256, 1, 1 },
             &.{
                 qkv_conv.binding(0),
                 z_in.binding(1),

@@ -1442,6 +1442,7 @@ pub const NeedleLedgerRecordMeta = struct {
     prefill_route_q: u32 = 0,
     seed: u64 = 0,
     p7_sdpa_opt_stage: u8 = 0,
+    p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
     budget_infeasible: usize,
     mean_prefill_ms: f64,
@@ -1523,8 +1524,8 @@ pub fn formatNeedleLedgerLineJson(
     );
     try buf.print(
         allocator,
-        ",\"seed\":{d},\"p7_sdpa_opt_stage\":{d},\"p6_bg_expand_budget\":{d}",
-        .{ meta.seed, meta.p7_sdpa_opt_stage, meta.p6_bg_expand_budget },
+        ",\"seed\":{d},\"p7_sdpa_opt_stage\":{d},\"p7_fast_prefill\":{},\"p6_bg_expand_budget\":{d}",
+        .{ meta.seed, meta.p7_sdpa_opt_stage, meta.p7_fast_prefill, meta.p6_bg_expand_budget },
     );
 
     try buf.appendSlice(allocator, ",\"per_stratum\":{");

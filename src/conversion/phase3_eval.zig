@@ -1425,6 +1425,7 @@ pub const PhotonEvalConfig = struct {
     p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
     p7_sdpa_opt_stage: u8 = 0,
     p7_profile_prefill_stages: bool = false,
+    p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
     release_lower_enc_weights: bool = false,
     weights_mut: ?*metal.MetalPhotonWeights = null,
@@ -1525,6 +1526,7 @@ pub fn evalMultiWindowPhoton(
         .p6_retention_policy = eval_cfg.p6_retention_policy,
         .p7_sdpa_opt_stage = eval_cfg.p7_sdpa_opt_stage,
         .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
+        .p7_fast_prefill = eval_cfg.p7_fast_prefill,
         .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
     });
     var sess_deinited = false;
@@ -2233,6 +2235,7 @@ pub fn runNeedleSuitePhoton(
         .p6_retention_policy = eval_cfg.p6_retention_policy,
         .p7_sdpa_opt_stage = eval_cfg.p7_sdpa_opt_stage,
         .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
+        .p7_fast_prefill = eval_cfg.p7_fast_prefill,
         .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
     });
     defer sess.deinit();
@@ -2692,6 +2695,7 @@ pub fn runCapabilitySuitePhoton(
         .p6_retention_policy = eval_cfg.p6_retention_policy,
         .p7_sdpa_opt_stage = eval_cfg.p7_sdpa_opt_stage,
         .p7_profile_prefill_stages = eval_cfg.p7_profile_prefill_stages,
+        .p7_fast_prefill = eval_cfg.p7_fast_prefill,
         .p6_bg_expand_budget = eval_cfg.p6_bg_expand_budget,
     });
     defer sess.deinit();

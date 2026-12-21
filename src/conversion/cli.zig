@@ -313,6 +313,7 @@ const CliOptions = struct {
     p6_retention_policy: ?generation.session.P6RetentionPolicy = null,
     p7_sdpa_opt_stage: u8 = 0,
     p7_profile_prefill_stages: bool = false,
+    p7_fast_prefill: bool = false,
     p6_bg_expand_budget: u32 = 0,
     p7_cap_budget_mult: u32 = 1,
     p7_needle_seed: ?u64 = null,
@@ -1361,6 +1362,8 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (opts.p7_sdpa_opt_stage > 3) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--p7-profile-prefill-stages")) {
             opts.p7_profile_prefill_stages = true;
+        } else if (std.mem.eql(u8, arg, "--p7-fast-prefill")) {
+            opts.p7_fast_prefill = true;
         } else if (std.mem.eql(u8, arg, "--p6-bg-expand-budget")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -2257,6 +2260,7 @@ pub fn main(init: std.process.Init) !void {
                     .p6_retention_policy = opts.p6_retention_policy,
                     .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
                     .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                    .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
@@ -2340,6 +2344,7 @@ pub fn main(init: std.process.Init) !void {
                     .p6_retention_policy = opts.p6_retention_policy,
                     .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
                     .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                    .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .include_assistant_eos = opts.phase5_include_assistant_eos,
                     .measurement_mode = opts.p5_measurement_mode,
@@ -2597,6 +2602,7 @@ pub fn main(init: std.process.Init) !void {
             .p6_retention_policy = opts.p6_retention_policy,
             .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
             .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+            .p7_fast_prefill = opts.p7_fast_prefill,
             .p6_bg_expand_budget = opts.p6_bg_expand_budget,
             .release_lower_enc_weights = opts.p5_release_lower_enc_weights,
             .include_assistant_eos = opts.phase5_include_assistant_eos,
@@ -5479,6 +5485,7 @@ fn runPhase6G1OracleCli(
                     .p6_retention_policy = opts.p6_retention_policy,
                     .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
                     .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                    .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .capture_exact_kv = false,
                 },
@@ -5543,6 +5550,7 @@ fn runPhase6G1OracleCli(
                 .p6_retention_policy = opts.p6_retention_policy,
                 .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
                 .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                .p7_fast_prefill = opts.p7_fast_prefill,
                 .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                 .capture_exact_kv = need_exact_kv_cap,
             },
@@ -6263,6 +6271,7 @@ fn runPhase6NeedlesCli(
                 .p6_retention_policy = opts.p6_retention_policy,
                 .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
                 .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+                .p7_fast_prefill = opts.p7_fast_prefill,
                 .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                 .capture_exact_kv = !is_holdout and !(is_g2b or is_g2b_bexact or ck == .fc_closed_loop or ck == .bc_closed_loop or ck == .f0),
             }).buildSessionConfig();
@@ -6346,6 +6355,7 @@ fn runPhase6NeedlesCli(
                     .prefill_route_q = sess.config.p6_prefill_route_q,
                     .seed = eff_seed,
                     .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                    .p7_fast_prefill = opts.p7_fast_prefill,
                     .p6_bg_expand_budget = opts.p6_bg_expand_budget,
                     .budget_infeasible = budget_infeasible_cnt,
                     .mean_prefill_ms = cand_pref_ms * cand_inv,
@@ -6630,6 +6640,7 @@ fn runPhase6CapabilityCli(
             .p6_retention_policy = opts.p6_retention_policy,
             .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
             .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+            .p7_fast_prefill = opts.p7_fast_prefill,
             .p6_bg_expand_budget = opts.p6_bg_expand_budget,
             .use_fused_hint8_decode = opts.phase3_fused_hint8,
             .ignore_eos = true,
@@ -6726,6 +6737,7 @@ fn runPhase6CapabilityCli(
                 .native_prefill_chunk = 0,
                 .budget_multiplier = opts.p7_cap_budget_mult,
                 .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
+                .p7_fast_prefill = opts.p7_fast_prefill,
                 .p6_bg_expand_budget = opts.p6_bg_expand_budget,
             }, outcomes, nat_telem);
             defer allocator.free(cand_line);
@@ -6831,6 +6843,7 @@ fn runPhase6G4StreamProfileCli(
         .p6_retention_policy = opts.p6_retention_policy,
         .p7_sdpa_opt_stage = opts.p7_sdpa_opt_stage,
         .p7_profile_prefill_stages = opts.p7_profile_prefill_stages,
+        .p7_fast_prefill = opts.p7_fast_prefill,
         .p6_bg_expand_budget = opts.p6_bg_expand_budget,
     };
 

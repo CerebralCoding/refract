@@ -464,3 +464,47 @@ test "P7-EVAL-needles-all-prompt-lens-and-fresh-seed: hard needle generator supp
         }
     }
 }
+
+test "P7-EVAL-g5-fast-prefill-and-qtile: p7_fast_prefill defaults false, propagates cleanly, and Q_tile=256/512 with Q_route=16 validate" {
+    const P5Mode = generation.session.Phase5PrefillMode;
+    try testing.expect(P5Mode.isValidGroupQ(64));
+    try testing.expect(P5Mode.isValidGroupQ(128));
+    try testing.expect(P5Mode.isValidGroupQ(256));
+    try testing.expect(P5Mode.isValidGroupQ(512));
+    try testing.expect(!P5Mode.isValidGroupQ(0));
+    try testing.expect(!P5Mode.isValidGroupQ(1024));
+
+    var dummy_w: refract.metal.MetalPhotonWeights = undefined;
+    const def_p3 = p4.buildG2EvalPhotonConfig(.{}, 32768, 512, &dummy_w);
+    try testing.expect(!def_p3.p7_fast_prefill);
+
+    const fast_p3 = p4.buildG2EvalPhotonConfig(.{
+        .p5_group_q = 512,
+        .p6_prefill_route_q = 16,
+        .p7_sdpa_opt_stage = 3,
+        .p7_fast_prefill = true,
+    }, 32768, 512, &dummy_w);
+    try testing.expect(fast_p3.p7_fast_prefill);
+    try testing.expectEqual(@as(u32, 512), fast_p3.prefill_group_q);
+    try testing.expectEqual(@as(u32, 16), fast_p3.p6_prefill_route_q);
+
+    for ([_]u32{ 256, 512 }) |q_tile| {
+        const sc = try (p6o.G1CellConfig{
+            .cell = .fc_closed_loop,
+            .max_context_tokens = 33280,
+            .swa_window = 512,
+            .sparse_recall_k = 32,
+            .frontier_group_q = q_tile,
+            .cache_cap_mib = 1024,
+            .live_router_mode = .p6_g2b_ckv_i8,
+            .p6_prefill_route_q = 16,
+            .p7_sdpa_opt_stage = 3,
+            .p7_fast_prefill = true,
+        }).buildSessionConfig();
+        try testing.expect(sc.p7_fast_prefill);
+        try testing.expectEqual(q_tile, sc.prefill_group_q);
+        try testing.expectEqual(@as(u32, 16), sc.p6_prefill_route_q);
+        try testing.expectEqual(@as(u32, 0), sc.prefill_group_q % sc.p6_prefill_route_q);
+        try testing.expect(sc.prefill_group_q <= sc.local_swa_window_override.?);
+    }
+}
