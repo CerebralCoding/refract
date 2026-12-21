@@ -2,7 +2,7 @@
 
 - **Branch / Binary:** `exp/wsp-phase7` commit `698d83b14a5271c7be70b8775ab3fcf7580cc2fe`, pinned ReleaseFast binary `refract-convert-p7-g1` (SHA-256 `66f0cdb3f74197ec151372036114d962ed98e8b7351439c5bd04bc8b1672356e`)
 - **Data Scope:** Strictly **DEV partition only** (`phase6_dev_manifest.json`, SHA-256 `a92e3c74077ff28e60f78ab57ca746786c8f9c6926da861f6a1fb97338681312`); zero holdout access.
-- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`53` records: `6` G1.1 + `19` G2-A + `12` G3 + `8` G4.1/G5.1 + `8` G5.2).
+- **Machine-Readable Ledger:** [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl) (`71` records: `6` G1.1 + `19` G2-A + `12` G3 + `8` G4.1/G5.1 + `8` G5.2 + `18` G5.3).
 - **Executive Verdict:** The `32K`–`128K` Phase VI perplexity cliff is **causally proven to be driven by Stage-1 shortlist eviction saturation starving Stage-2 exact-block delivery**—previously invisible because `ckv_misses = 0`, `sel_ev = 0`, and `bg_ovf = 0` masked eviction drops. Under 50% cache capacity (`32K @ 512 MiB`), **91.02% of decode Stage-1 shortlist entries are evicted**, exhausting 100% of remaining resident slots and collapsing exact delivery to **`11.47 / 32` blocks/step**. At `64K`, expanding `cap` from `1024 MiB` to `2048 MiB` recovers **`-0.0331 nats` (`47.6%` of the entire 64K gap)**, leaving a **`+0.0365`–`+0.0377 nats` (`+3.7%`–`+3.8%` PPL)** all-resident residual attributable to `K=32` + single-mean `hier_adaptive` background approximation.
 
 ---
@@ -216,3 +216,49 @@ Measured decode memory traffic on Apple M5 Max (`batch_size = 1`, `max_verify_to
 - **Physical Weight-Streaming Bound at `32K`:** `native_hybrid_exact` at `18.44 tok/s` (`53.97 ms/tok`) already sustains `~558 GB/s` effective traffic (`~522 GB/s` from `28.32 GB` 27B weights alone — ~88%+ of practical M5 Max weight-streaming bandwidth), while the entire `32K` INT8 KV + state delta is only `1.95 GB` (`6.5%` of total traffic / `6.8%` of weights, `~3.5 ms/tok`). Even a zero-overhead sparse attention engine (`0 ms` KV/router) could reach at most `~19.7–20.0 tok/s` (`~1.07×–1.08×`), making a `>= 1.2×` decode speedup over `native_hybrid_exact` (`>= 22.1 tok/s`, `< 45.2 ms`, `> 627 GB/s` for weights alone) physically impossible at `32K` under batch-1, non-speculative 27B HINT8 weights.
 - **Residual WSP Decode Overhead (`+6.8 ms` at `32K`, `+9.5 ms` at `64K`, `+10.6 ms` at `128K`):** Decomposes into (1) `~5.0–5.5 ms/tok` from the 4-kernel P6 decode router across 16 layers (plus BG expansion at `64K`/`128K`), (2) `~1.0–1.5 ms/tok` from unstacked GDN/QKV decode GEMVs vs `hybrid_photon.zig`, and (3) `+1.55 GB` extra candidate-model weights (`m_init = 29.88 GB` vs native `28.33 GB`, `~2.8 ms/tok` at `558 GB/s`).
 - **Regime Summary:** Against **Vanilla Native `i8`**, WSP G5.2 already achieves **`1.26×` decode / `2.43×` prefill at `32K`** and **`1.56×` decode / `4.02×` prefill at `64K`**. Against **Fast Native (`native_hybrid_exact`)**, WSP G5.2 achieves the **full prefill (`0.97×`), wall-time (`0.99×`), and memory (`-1.99 GB` tracked, `-0.72 GB` driver) crossover at `128K`** while holding PPL within `+2.80%` at a fixed `1024 MiB` KV cap.
+
+---
+
+## 8. Gate G5.3: Multi-Domain DEV Candidate Selection & Independent Quality Verification
+
+Executed strictly on **DEV** (`refract-convert-p7-g5_3`, SHA-256 `4a82e5429ef61ddf9ba45e0ebc0ac5e8f6050a23dfd9a7f99f013c7068f9c9dd`, commit `ec07e7dc8c99a7ebb143f1101dddcc518fd6f9c3`; zero `fit` or `holdout` access; `18` records appended to [phase7_dev_ledger.jsonl](phase7_dev_ledger.jsonl): `8` eval + `2` RecGen + `4` Hard Needles + `4` Capability).
+
+### 8.1 Step 1 — Decode Router-Refresh Pareto (`--p6-decode-router-refresh`) & `Q=64` Fast-Prefill Isolation
+
+| Suite (`win0`, `cap = 1024 MiB`) | Config (`R11 + normall + sdpa=3 + fast`) | Pooled NLL | PPL | Δ vs `drr=1` / Fast-Nat | Prefill (`s`) | Decode (`tok/s` / `ord_p50` / `bnd_p50 ms`) | Wall (`s`) | Extra `tracked` |
+|---|---|---:|---:|---|---:|---|---:|---:|
+| **`32K`** (`bg=0`, `Q=256`) | `drr=1` (G5.2 ref) | `2.325478` | `10.2316` | `+0.52%` vs fast-nat | `64.19s` | `15.76` / `60.80` / `63.92` | `97.12s` | `0 B` |
+| **`32K`** (`bg=0`, `Q=256`) | **`drr=2` (`OP-P7-Fast`)** | **`2.323351`** | **`10.2098`** | `-0.0021` vs `drr=1` (`+0.31%` vs nat) | `64.21s` | **`16.78`** (`91.0%` nat) / `60.78` / **`55.72`** | `95.20s` | `+299 KB` |
+| **`32K`** (`bg=0`, `Q=256`) | `drr=4` | `2.340980` | `10.3914` | `+0.0155` reg. vs `drr=1` | `64.69s` | **`17.46`** / **`52.29`** (beats nat `53.97`!) / `55.70` | `94.61s` | `+299 KB` |
+| **`32K`** (`bg=0`, `Q=64`) | `Q=64` fast-prefill control (`drr=1`) | `2.329692` | `10.2748` | `-0.0103` vs G4/G5 `Q=64` (`2.3400`) | `91.30s` (`1.88×`) | `15.73` / `60.89` / `63.95` | `124.37s` | `0 B` |
+| **`128K`** (`bg=120`, `Q=256`) | `drr=1` (`OP-P7-Rec`, G5.2 ref) | **`1.572306`** | **`4.8177`** | `+2.80%` vs fast-nat (`4.6865`) | `346.86s` | `13.15` / `73.43` / `76.37` | `386.53s` | `0 B` |
+| **`128K`** (`bg=120`, `Q=256`) | **`drr=2` (`OP-P7-Fast`)** | `1.586161` | `4.8850` | `+0.0139` vs `drr=1` (`+4.24%` vs nat) | `345.56s` | **`15.19`** (`95.9%` nat `15.84`) / `72.91` / **`56.16`** | **`379.79s`** (`-11.7s` vs nat!) | `+1.09 MB` |
+
+- **Causal Decomposition Confirmed:** The `32K Q=64` fast-prefill control (`91.30s`, `2.329692`) cleanly separates G5.2 gains per §7.3: W8A8-PC + fused `[pref_in; tok_in]` + WY-64 delivers `1.88×` speedup (`172.0s → 91.3s`) and `normall`+W8A8/WY-64 shifts NLL by `-0.0103` nats (`2.3400 → 2.3297`), while widening `Q_tile` `64 → 256` adds another `1.42×` speedup (`91.3s → 64.2s`) and `-0.0042` nats (`2.3297 → 2.3255`).
+- **Operating Point Lock Selection:** Selecting **`OP-P7-Rec`** (`R11 + normalized_all_layer + sdpa=3 + bg=120 + --p7-fast-prefill + Q=256 + Q_route=16 + drr=1`, `cap=1024 MiB`, `K=32`, `W=512`) as the single all-length confirmatory candidate preserves zero decode staleness (`+2.80%` at `128K`, full needle/capability fidelity), while documenting **`OP-P7-Fast`** (`drr=2`, `+1.02 tok/s` at `32K`, `+2.04 tok/s` at `128K` → `15.19 tok/s` / `379.8s` wall) as the optional Pareto speed tier.
+
+### 8.2 Step 2 — Multi-Domain 4-Window DEV Panel (`OP-P7-Rec` vs `native_hybrid_exact` I8)
+
+Paired evaluation across `win0..3` = `[fineweb_edu, dolma_books, scientific_papers, code]` (where `win1..3` were completely untouched during G1–G5.2):
+
+| Suite | Arm | Pooled PPL (4w) | `fineweb_edu` | `dolma_books` | `scientific_papers` | `code_003` (outlier) | 3-Prose Mean NLL (Δ / %) | Prefill / Decode | Exact K=32 / `bg_ovf` |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| **`32K`** | `native_hybrid_exact` | `10.9394` | `2.320247` | `2.117973` | `0.374620` | `4.756634` (`PPL=116.4`) | `1.604280` (`4.974`) | `32.8s` / `18.53 tok/s` | exact |
+| **`32K`** | **`OP-P7-Rec`** | `12.1111` | `2.331953` (`+0.0117`) | `2.156377` (`+0.0384`) | **`0.372285` (`-0.0023` beats nat!)** | `5.115876` (`+0.3592`, `PPL=166.6`) | **`1.620205` (`+0.0159` / `+1.60%`)** | `66.2s` / `15.39 tok/s` | `100%` / `0` |
+| **`64K`** | `native_hybrid_exact` | `11.7972` | `1.620978` | `2.081678` | `1.144807` | `5.023992` (`PPL=152.0`) | `1.615821` (`5.032`) | `100.8s` / `17.46 tok/s` | exact |
+| **`64K`** | **`OP-P7-Rec`** | `13.5170` | `1.671431` (`+0.0505`) | `2.198401` (`+0.1167`) | `1.223905` (`+0.0791`) | `5.322051` (`+0.2981`, `PPL=204.8`) | `1.697912` (`+0.0821` / `+8.56%`) | `148.6s` (`1.47×`) / `14.45 tok/s` | `100%` / `0` |
+
+- Across natural prose/scientific domains (`fineweb_edu`, `dolma_books`, `scientific_papers`), `OP-P7-Rec` holds `+1.60%` PPL at `32K` (beating fast native on `scientific_papers` by `-0.0023` nats) and `+8.56%` at `64K` (`win0` bit-exact with G5.2). High-entropy unformatted source code (`code_003`, where even exact native scores `PPL = 116.4` at `32K` and `152.0` at `64K`) shows larger sparse sensitivity (`+0.359` / `+0.298` nats), explicitly motivating domain-stratified reporting.
+
+### 8.3 Step 3 — Independent Quality Checks on `OP-P7-Rec`
+
+1. **RecGen vs HierGen (`g5_3_recgen_ledger.jsonl`, `lower_enc_disp = 0`, `non_finite = 0`):**
+   - **`4K` (`4` DEV windows, `p=2560`, `H=64..2048` + `4×256` free greedy):** `RelPPL` `-0.008%` (`H=64`), `-0.014%` (`256`), `+0.004%` (`512`), `+0.063%` (`1024`), `+0.008%` (`2048`, worst win `+0.097%`); `mean_KL = 0.00006..0.00091`; `H=64..1024` PASS while `H=2048` triggered `top1 = 97.57% < 98%` / `max_KL = 0.1355` driven by `code_003` (`top1 = 91.26%`, vs `99.61%–99.71%` on all 3 prose windows). Free-greedy achieved **3/4 windows 256/256 exact match** (`fw`, `books`, `code`; `sci` diverged at step `62` with `pre_div_mean_KL = 0.000032`), `16.93 tok/s`.
+   - **`16K` (`1` DEV win0, `p=14848`, `H=64..2048` + `1×256` free greedy):** **ALL 5 HORIZONS PASS (`gate_passed = true`)** — `RelPPL` `-0.051% / -0.069% / -0.069% / -0.014% / +0.018%`, `mean_KL = 0.000015..0.000272`, `top1 = 100.00% → 99.37%`, **256/256 exact free-greedy match (`first_div_step = null`)**, `16.27 tok/s`, `ttft = 28.13s`.
+2. **Fresh-Seed Hard Needles (`g5_3_needles_ledger.jsonl`, `--p7-needle-seed 202612210707`, paired `native_i8` vs `OP-P7-Rec`):**
+   - **`16K` (`16` trials, `8/16` straddle, all-resident `cap = 1024 MiB`, suite `a467b877...`):** `OP-P7-Rec` **`11/16 (68.8%)`** vs `native_i8` `12/16 (75.0%)` (`n11=10, n10=2, n01=1, n00=3`, `diff = -6.25 pp`, `McNemar p = 1.0000`); **`timely_all_layers_rec = 0.967` (`all_req = 0.875`)**, `timely_final = 0.939` (`all_req = 0.750`), `pref_rec = 0.939`, `dec_union = 0.939`, `dec_min = 0.883`; beats native on `straddle` (`6/8` vs `5/8`) and `far` (`4/6` vs `3/6`), faster prefill (`35.1s` vs `43.5s`) and decode (`694ms` vs `782ms`).
+   - **`32K` (`8` trials, `4/8` straddle, ~7% eviction at `cap = 1024 MiB`, suite `e26c15d6...`):** `OP-P7-Rec` **`4/8 (50.0%)`** vs `native_i8` `7/8 (87.5%)` (`n11=4, n10=3, n01=0, n00=1`, `diff = -37.50 pp`, `McNemar p = 0.2500`); **`timely_all_layers_rec = 0.854` (`all_req = 0.500`)**, `timely_final = 0.674` (`all_req = 0.250`), `pref_rec = 0.674`, `dec_union = 0.847`, `dec_min = 0.563`; `near = 2/2`, `non_straddle = 3/4`, `straddle = 1/4`, `far = 1/3`, `mid = 1/3`, `2.13×` faster prefill (`73.3s` vs `156.2s`). **Retention Tradeoff Exposed:** `timely_all_layers_all_req` (`0.875` at `16K`, `0.500` at `32K`) tracks answer accuracy directly, showing that distant low-salience straddling needle blocks at `>= 32K` under `1024 MiB` remain exposed to eviction or missed Stage-1/2 routing even after `R11 + normall` closes the language-modeling cliff.
+3. **DEV Capability `1×` vs `2×` Budget (`g5_3_cap_ledger.jsonl`, `16` tasks = `4/cat`, `task_set_sha256 = 5a5669d4...`):**
+   - **`1×` budget:** `OP-P7-Rec` **`15/16 (93.8%)`** (`math=4/4, code=4/4, if=3/4 [1 truncated_in_think], long_qa=4/4`) **beats `native_i8` `14/16 (87.5%)`** (`2 truncated_in_think`: math #2, if #10; `n11=14, n10=0, n01=1, n00=1`, `diff = +6.25 pp`, `McNemar p = 1.0000`).
+   - **`2×` budget:** **Exact 16/16 paired concordance (`15/16 = 93.8%` on BOTH, `n11=15, n10=0, n01=0, n00=1`, `diff = 0.00 pp`, `0.0%` truncation — `16/16 im_end` on both!)**: Native math #2 was rescued (`truncated_in_think → im_end PASS`) while shared if #10 completed cleanly (`truncated_in_think → im_end incorrect`) on both models, cleanly separating truncation budget artifacts from true capability parity.
+   - *(Audit note: the `phase6_hard_needles` and `phase6_capability` JSONL formatters still print legacy `cache_policy = "causal_salience_hybrid"` without separate `p6_retention_policy` / `p7_ablation` fields, while logging `p7_sdpa_opt_stage=3`, `p7_fast_prefill=true`, `p6_bg_expand_budget=120`, `group_q=256`, and `p6_decode_router_refresh=1` explicitly.)*

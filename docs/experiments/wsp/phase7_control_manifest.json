@@ -42,6 +42,9 @@
     "g3_docs_commit_sha": "7abca95ac3ba33584a99d7c1448acd5947c03aea",
     "g5_2_commit_sha": "1c87afb2d5b7acc79833695d21629c785fd4fed1",
     "g4_g5_docs_commit_sha": "ac483f3b6dc10bb2d623c27826792678b0339aad",
+    "g5_3_commit_sha": "ec07e7dc8c99a7ebb143f1101dddcc518fd6f9c3",
+    "g5_2_docs_commit_sha": "f6064d1d91bf5f90f2aa568a08124a264004b0ec",
+    "g6_lock_commit_sha": "b25cfc1e9b792d943e1f6fd349fc047cc656f219",
     "parent_1_exp_wsp_sha": "4121cc217ae6dc255d86a60b6c280e3888d6585c",
     "parent_2_main_sha": "b0c35c74cd80407a67392012586a0327f12ceb82",
     "merge_base_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
@@ -122,6 +125,64 @@
     "P6_filter": { "passed": 59, "total": 59, "root_1": 58, "root_2": 1 },
     "AWSP_P5_filter": { "passed": 77, "total": 77, "root_1": 76, "root_2": 1 },
     "diff_check_clean": true
+  },
+  "g5_3_binaries": {
+    "refract_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract",
+      "git_sha": "ec07e7dc8c99a7ebb143f1101dddcc518fd6f9c3",
+      "build_flags": "zig build -Doptimize=ReleaseFast",
+      "file_sha256": "57caad44fbcfaec54b900780926442d58671ecb4b15a98e7b90ce66e858cfece"
+    },
+    "refract_convert_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract-convert-p7-g5_3",
+      "cache_build_path": "/Users/sebastian/Developer/refract-wsp-phase7/.zig-cache/o/bc87d29700c73ef085f65a4f213d18a5/refract-convert",
+      "git_sha": "ec07e7dc8c99a7ebb143f1101dddcc518fd6f9c3",
+      "build_flags": "zig build convert -Doptimize=ReleaseFast",
+      "file_sha256": "4a82e5429ef61ddf9ba45e0ebc0ac5e8f6050a23dfd9a7f99f013c7068f9c9dd"
+    }
+  },
+  "g5_3_test_receipts": {
+    "git_sha": "ec07e7dc8c99a7ebb143f1101dddcc518fd6f9c3",
+    "P7_filter": { "passed": 25, "total": 25, "root_1": 24, "root_2": 1, "gpu_leaks": 0 },
+    "P6_filter": { "passed": 59, "total": 59, "root_1": 58, "root_2": 1 },
+    "AWSP_P5_filter": { "passed": 77, "total": 77, "root_1": 76, "root_2": 1 },
+    "diff_check_clean": true
+  },
+  "g6_locked_binaries": {
+    "refract_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract",
+      "git_sha": "b25cfc1e9b792d943e1f6fd349fc047cc656f219",
+      "build_flags": "zig build -Doptimize=ReleaseFast",
+      "file_sha256": "b5f8b3a59e270526a8fc47b4357c537518c13f1f5e269aee1ad72cb9455c56cf"
+    },
+    "refract_convert_releasefast": {
+      "path": "/Users/sebastian/Developer/refract-wsp-phase7/zig-out/bin/refract-convert-p7-g6-locked",
+      "cache_build_path": "/Users/sebastian/Developer/refract-wsp-phase7/.zig-cache/o/2ac776a3c913b0c46a842b33bf35deec/refract-convert",
+      "git_sha": "b25cfc1e9b792d943e1f6fd349fc047cc656f219",
+      "build_flags": "zig build convert -Doptimize=ReleaseFast",
+      "file_sha256": "bb7b4ea22a1f0a0501d82b181969eeb3ac9198901a0735a9fc1971a2d59908c1"
+    }
+  },
+  "g6_lock_test_receipts": {
+    "git_sha": "b25cfc1e9b792d943e1f6fd349fc047cc656f219",
+    "P7_LOCK_filter": { "passed": 4, "total": 4, "root_1": 3, "root_2": 1 },
+    "P7_filter": { "passed": 28, "total": 28, "root_1": 27, "root_2": 1, "gpu_leaks": 0 },
+    "P6_filter": { "passed": 59, "total": 59, "root_1": 58, "root_2": 1 },
+    "AWSP_P5_filter": { "passed": 77, "total": 77, "root_1": 76, "root_2": 1 },
+    "diff_check_clean": true
+  },
+  "g6_promotion_lock_binding": {
+    "lock_path": "docs/experiments/wsp/phase7_promotion_lock.json",
+    "schema": "phase7_promotion_lock_v1",
+    "schema_version": 1,
+    "operating_point_name": "OP-P7-Rec",
+    "canonical_sha256": "8fba265e6ce61f808dd21dd5307832bdb6dfef3729b9dadd68808865ad570a1f",
+    "file_sha256": "50745908db16fd2dace150420207b78856bf98705de41f3722c847acf2caf1da",
+    "corpus_manifest_doc_path": "docs/experiments/wsp/phase7_corpus_manifest.json",
+    "corpus_manifest_doc_sha256": "f0ead3f3aab9eff7b68a525aa0dfe9b2f2c7a37f37ca9724a10314f59f0f6845",
+    "confirmatory_partition_manifest_sha256": "0be3aa6491b6645c0a310eb486a39a9c83fb17529018698a9c2d3286f80135df",
+    "expected_run_id": "p7_g6_confirm",
+    "expected_ledger_path": "docs/experiments/wsp/phase7_ledger.jsonl"
   },
   "g1_binaries": {
     "refract_releasefast": {
