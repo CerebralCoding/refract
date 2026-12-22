@@ -150,7 +150,7 @@ pub const Pipeline = struct {
             if (job.dst_opt) |opt_ptr| opt_ptr.* = null;
         }
 
-        const MAX_STACK_JOBS = 256;
+        const MAX_STACK_JOBS = 512;
         if (jobs.len > MAX_STACK_JOBS or jobs.len < 4) {
             var built: usize = 0;
             errdefer {
