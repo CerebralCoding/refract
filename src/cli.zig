@@ -4814,6 +4814,23 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             }
         } else if (want_mtp or want_suffix) {
             var df_k_ctrl = serve.q4_backend.DFlash2VerifyKController{};
+            var mtp_vocab_specials: [5]u32 = undefined;
+            var mtp_vocab_special_n: usize = 0;
+            mtp_vocab_specials[mtp_vocab_special_n] = weights.config.eos_token_id;
+            mtp_vocab_special_n += 1;
+            for (weights.config.stop_token_ids[0..weights.config.stop_token_count]) |st| {
+                if (mtp_vocab_special_n < mtp_vocab_specials.len) {
+                    mtp_vocab_specials[mtp_vocab_special_n] = st;
+                    mtp_vocab_special_n += 1;
+                }
+            }
+            var mtp_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(
+                weights.config.vocab_size,
+                mtp_vocab_specials[0..mtp_vocab_special_n],
+            );
+            mtp_vocab_ctrl.observePromptTail(effective_prompt);
+            mtp_vocab_ctrl.observeToken(first_tok);
+            defer sess.setMtpDraftVocabWindow(.full);
             var pending_mtp_accepted: [qwen4.session.MAX_VERIFY_TOKENS]u32 = undefined;
             var pending_mtp_accepted_len: usize = 0;
 
@@ -4825,6 +4842,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     const nt = try sess.decodeStepGreedy(cur_tok);
                     if (isStop(&weights.config, nt, opts.ignore_eos)) break;
                     try generated.append(alloc, nt);
+                    mtp_vocab_ctrl.observeToken(nt);
                     if (suffix_drafter) |*sd| try sd.appendToken(nt);
                     cur_tok = nt;
                     break;
@@ -4851,6 +4869,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     else
                         df_k_ctrl.mtpDraftDepth(@min(max_k, @as(usize, 6)));
                     var mtp_probs: [6]f32 = undefined;
+                    sess.setMtpDraftVocabWindow(mtp_vocab_ctrl.currentWindow());
                     const n_mtp = try sess.mtpDraftMultiStepGreedy(
                         pending_mtp_accepted[0..pending_mtp_accepted_len],
                         cur_tok,
@@ -4885,6 +4904,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     spec_steps += 1;
                     if (isStop(&weights.config, nt, opts.ignore_eos)) break;
                     try generated.append(alloc, nt);
+                    mtp_vocab_ctrl.observeToken(nt);
                     if (suffix_drafter) |*sd| try sd.appendToken(nt);
                     cur_tok = nt;
                     continue;
@@ -4939,12 +4959,14 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                         break;
                     }
                     try generated.append(alloc, draft_buf[ai]);
+                    mtp_vocab_ctrl.observeToken(draft_buf[ai]);
                     if (suffix_drafter) |*sd| try sd.appendToken(draft_buf[ai]);
                     if (generated.items.len >= opts.max_tokens) break;
                 }
                 if (hit_stop or generated.items.len >= opts.max_tokens) break;
                 if (isStop(&weights.config, ver.next_token, opts.ignore_eos)) break;
                 try generated.append(alloc, ver.next_token);
+                mtp_vocab_ctrl.observeToken(ver.next_token);
                 if (suffix_drafter) |*sd| try sd.appendToken(ver.next_token);
                 cur_tok = ver.next_token;
             }

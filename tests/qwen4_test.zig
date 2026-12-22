@@ -6946,3 +6946,484 @@ test "QWEN4-28: Qwen4 MtpLoadPolicy, all 5 draft modes (none/suffix/dflash2/mtp/
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-29: MTP Adaptive Draft Vocab Window (D=2048 & session), In-GPU Indirect Early-Exit, & Lossless Parity (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+    dir.createDirPath(io, "zig-out") catch {};
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+
+        // 1. Direct kernel test at Qwen4-35B-A3B hidden dim D=2048 (`groups == 32` fast path):
+        //    verifies inline FWHT-256 bit-parity + exact vocab-window masking (`[0..prefix) U [tail..V)`).
+        {
+            const V: usize = 1024;
+            const D: usize = 2048;
+            const k_cands: usize = 32;
+            const slots_per_step = qwen4.metal_kernels.Qwen4KernelLib.MTP_INDIRECT_SLOTS_PER_STEP;
+
+            var x_in_buf = try device.allocShared(D * @sizeOf(f32));
+            defer x_in_buf.deinit();
+            var x_rot_ref_buf = try device.allocShared(D * @sizeOf(f32));
+            defer x_rot_ref_buf.deinit();
+            var x_rot_inline_buf = try device.allocShared(D * @sizeOf(f32));
+            defer x_rot_inline_buf.deinit();
+            var lm_w_buf = try device.allocShared(V * D);
+            defer lm_w_buf.deinit();
+            var lm_s_buf = try device.allocShared(V * @sizeOf(f32));
+            defer lm_s_buf.deinit();
+            var coarse_w_buf = try device.allocPrivate(V * (D / 4));
+            defer coarse_w_buf.deinit();
+            var coarse_sb_buf = try device.allocPrivate(V * (D / 64) * 2 * @sizeOf(f16));
+            defer coarse_sb_buf.deinit();
+            var part_ids_buf = try device.allocPrivate(qwen4.metal_kernels.Qwen4KernelLib.COARSE2_STAGE1_CANDS * @sizeOf(u32));
+            defer part_ids_buf.deinit();
+            var part_vals_buf = try device.allocPrivate(qwen4.metal_kernels.Qwen4KernelLib.COARSE2_STAGE1_CANDS * @sizeOf(f32));
+            defer part_vals_buf.deinit();
+            var cand_ids_buf = try device.allocPrivate(k_cands * @sizeOf(u32));
+            defer cand_ids_buf.deinit();
+            var rescore_vals_buf = try device.allocPrivate(k_cands * @sizeOf(f32));
+            defer rescore_vals_buf.deinit();
+            var next_tok_buf = try device.allocShared(@sizeOf(u32));
+            defer next_tok_buf.deinit();
+            var out_tokens = try device.allocShared(8 * @sizeOf(u32));
+            defer out_tokens.deinit();
+            var out_probs = try device.allocShared(8 * @sizeOf(f32));
+            defer out_probs.deinit();
+            var out_topk_ids = try device.allocShared(8 * 32 * @sizeOf(u32));
+            defer out_topk_ids.deinit();
+            var out_topk_probs = try device.allocShared(8 * 32 * @sizeOf(f32));
+            defer out_topk_probs.deinit();
+            var out_topk_lens = try device.allocShared(8 * @sizeOf(u32));
+            defer out_topk_lens.deinit();
+            var ctrl_buf = try device.allocShared(4 * @sizeOf(u32));
+            defer ctrl_buf.deinit();
+            var ind_buf = try device.allocShared(2 * slots_per_step * 4 * @sizeOf(u32));
+            defer ind_buf.deinit();
+
+            var prng = std.Random.DefaultPrng.init(0x2929_D2048);
+            const rand = prng.random();
+            const x_in = (try x_in_buf.asSliceMut(f32))[0..D];
+            for (x_in) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.5;
+
+            // Compute reference rotated vector `x_rot_ref` on GPU first so we can plant exact targets!
+            {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try i8_k.encodeRotateHint8B256(
+                    &enc,
+                    metal.BufferSlice.whole(&x_in_buf),
+                    metal.BufferSlice.whole(&x_rot_ref_buf),
+                    1,
+                    D,
+                    qwen4.config.HINT8_SEED,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "qwen4_29_rot_ref");
+            }
+            const x_rot_ref = (try x_rot_ref_buf.asSliceConst(f32))[0..D];
+
+            // Fill random HINT8 rows, then align row 500 (mid-vocab, strongest), row 1000 (tail, 2nd),
+            // and row 42 (prefix, 3rd) along `sign(x_rot_ref)` so each window's argmax is deterministic!
+            const lm_w = (try lm_w_buf.asSliceMut(i8))[0 .. V * D];
+            const lm_s = (try lm_s_buf.asSliceMut(f32))[0..V];
+            for (0..V) |r| {
+                lm_s[r] = 0.005;
+                for (0..D) |c| {
+                    lm_w[r * D + c] = @intCast(rand.intRangeAtMost(i32, -30, 30));
+                }
+            }
+            const targets = [_]struct { row: usize, scale: f32 }{
+                .{ .row = 500, .scale = 0.040 }, // mid-vocab: wins full vocab
+                .{ .row = 1000, .scale = 0.030 }, // special tail [960..1024): wins prefix+tail
+                .{ .row = 42, .scale = 0.020 }, // prefix [0..256): wins prefix-only
+            };
+            for (targets) |t| {
+                lm_s[t.row] = t.scale;
+                for (0..D) |c| {
+                    lm_w[t.row * D + c] = if (x_rot_ref[c] >= 0.0) 100 else -100;
+                }
+            }
+
+            {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try q4_k.encodeHint8ToCoarse2G64(
+                    &enc,
+                    metal.BufferSlice.whole(&lm_w_buf),
+                    metal.BufferSlice.whole(&lm_s_buf),
+                    metal.BufferSlice.whole(&coarse_w_buf),
+                    metal.BufferSlice.whole(&coarse_sb_buf),
+                    V,
+                    D,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "qwen4_29_to_coarse2");
+            }
+
+            const WindowCase = struct {
+                prefix: usize,
+                tail: usize,
+                expect_tok: u32,
+            };
+            const wcases = [_]WindowCase{
+                .{ .prefix = 0, .tail = 0, .expect_tok = 500 },
+                .{ .prefix = 256, .tail = 960, .expect_tok = 1000 },
+                .{ .prefix = 256, .tail = V, .expect_tok = 42 },
+            };
+            for (wcases) |wc| {
+                const ctrl_m = try ctrl_buf.asSliceMut(u32);
+                ctrl_m[0] = 0;
+                ctrl_m[1] = 0;
+                ctrl_m[2] = @bitCast(@as(f32, 1.0));
+                ctrl_m[3] = 1;
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try q4_k.encodeCoarse2FusedRescoreAndSampleMtp(
+                    &enc,
+                    metal.BufferSlice.whole(&x_in_buf),
+                    metal.BufferSlice.whole(&x_rot_inline_buf),
+                    metal.BufferSlice.whole(&coarse_w_buf),
+                    metal.BufferSlice.whole(&coarse_sb_buf),
+                    metal.BufferSlice.whole(&lm_w_buf),
+                    metal.BufferSlice.whole(&lm_s_buf),
+                    metal.BufferSlice.whole(&part_ids_buf),
+                    metal.BufferSlice.whole(&part_vals_buf),
+                    metal.BufferSlice.whole(&cand_ids_buf),
+                    metal.BufferSlice.whole(&rescore_vals_buf),
+                    metal.BufferSlice.whole(&next_tok_buf),
+                    metal.BufferSlice.whole(&out_tokens),
+                    metal.BufferSlice.whole(&out_probs),
+                    metal.BufferSlice.whole(&out_topk_ids),
+                    metal.BufferSlice.whole(&out_topk_probs),
+                    metal.BufferSlice.whole(&out_topk_lens),
+                    metal.BufferSlice.whole(&ctrl_buf),
+                    metal.BufferSlice.whole(&ind_buf),
+                    V,
+                    D,
+                    k_cands,
+                    16,
+                    wc.prefix,
+                    wc.tail,
+                    true,
+                    0,
+                    1,
+                    slots_per_step,
+                    true,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "qwen4_29_coarse2_d2048");
+
+                // Inline FWHT-256 written by tg_id==0 must match standalone `encodeRotateHint8B256`!
+                const x_rot_in = (try x_rot_inline_buf.asSliceConst(f32))[0..D];
+                try testing.expect(maxAbsDiff(x_rot_ref, x_rot_in) <= 1e-5);
+
+                const got_tok = (try out_tokens.asSliceConst(u32))[0];
+                try testing.expectEqual(wc.expect_tok, got_tok);
+                const got_len = (try out_topk_lens.asSliceConst(u32))[0];
+                const got_ids = (try out_topk_ids.asSliceConst(u32))[0..got_len];
+                for (got_ids) |id| {
+                    if (wc.prefix > 0) {
+                        const in_win = (id < wc.prefix) or (id >= wc.tail and id < V);
+                        try testing.expect(in_win);
+                    } else {
+                        try testing.expect(id < V);
+                    }
+                }
+            }
+        }
+
+        // 2. Session-level Adaptive Draft Vocab Window + In-GPU Indirect Early-Exit on synthetic Qwen4 MTP
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.vocab_size = 256;
+        cfg.bos_token_id = 254;
+        cfg.eos_token_id = 254;
+        cfg.stop_token_ids = .{ 255, 254, 0, 0 };
+        cfg.has_mtp = true;
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2929_5555);
+        defer host.deinit();
+        const tmp_path = "zig-out/test-qwen4-29-mtp-vocab-earlyexit.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer mw.deinit();
+
+        // Exact full-HINT8 reference logits before building coarse2
+        var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_ref.deinit();
+        sess_ref.setMtpEnabled(true);
+
+        const prompt = [_]u32{ 5, 11, 19, 27, 35, 43, 51, 59 };
+        _ = try sess_ref.prefill(&prompt);
+        _ = try sess_ref.mtpDraftStepTopK(&.{}, 21, false, 16);
+        const exact_mtp_logits = try allocator.dupe(f32, (try sess_ref.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(exact_mtp_logits);
+
+        try mw.ensureMtpCoarseLmHead(&device, &q4_k);
+
+        var sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer sess.deinit();
+        sess.setMtpEnabled(true);
+
+        // 2a. Exact vocab-window parity on single-step (`mtpDraftStepTopK`) and fused multi-step (`mtpDraftMultiStep*`)
+        const win_sub = qwen38.dflash2.DFlash2DraftVocabWindow{ .prefix_len = 64, .tail_start = 240 };
+        var sess_f32 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_f32.deinit();
+        sess_f32.setMtpEnabled(true);
+        sess_f32.setMtpDraftVocabWindow(win_sub);
+        _ = try sess_f32.prefill(&prompt);
+        const w_tk = try sess_f32.mtpDraftStepTopK(&.{}, 21, false, 16);
+        try testing.expectEqual(@as(u32, 0), w_tk.flags[0]);
+        for (0..w_tk.top_k) |i| {
+            const vid = w_tk.ids[i];
+            try testing.expect((vid < 64) or (vid >= 240 and vid < 256));
+            try testing.expect(@abs(w_tk.vals[i] - exact_mtp_logits[vid]) <= 1e-3);
+            if (i > 0) try testing.expect(w_tk.vals[i - 1] >= w_tk.vals[i]);
+        }
+
+        // Also check fused multi-step greedy + stochastic respect `[0..64) U [240..256)`
+        try sess_f32.reset();
+        _ = try sess_f32.prefill(&prompt);
+        var w_toks: [5]u32 = undefined;
+        var w_probs: [5]f32 = undefined;
+        const w_n = try sess_f32.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.0, 0.0, &w_toks, &w_probs);
+        try testing.expectEqual(@as(usize, 5), w_n);
+        for (w_toks[0..w_n]) |tok| {
+            try testing.expect((tok < 64) or (tok >= 240 and tok < 256));
+        }
+        try testing.expect(@abs(exact_mtp_logits[w_toks[0]] - exact_mtp_logits[w_tk.ids[0]]) <= 1e-3);
+
+        try sess_f32.reset();
+        _ = try sess_f32.prefill(&prompt);
+        var rng_w = refract.generation.SplitMix64.init(0x2929_ABCD);
+        const samp_w = refract.generation.SamplingConfig{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .top_k = 16 };
+        const w_st = try sess_f32.mtpDraftMultiStepStochastic(&.{}, 21, 4, samp_w, &rng_w, 0.0, 0.0);
+        try testing.expectEqual(@as(usize, 4), w_st.len);
+        for (0..w_st.len) |s| {
+            try testing.expect((w_st.tokens[s] < 64) or (w_st.tokens[s] >= 240 and w_st.tokens[s] < 256));
+            for (0..w_st.topk_lens[s]) |i| {
+                const vid = w_st.topk_ids[s][i];
+                try testing.expect((vid < 64) or (vid >= 240 and vid < 256));
+            }
+        }
+
+        // Verify invalid small window (`prefix_len < 32`) falls back cleanly to full vocab
+        sess_f32.setMtpDraftVocabWindow(.{ .prefix_len = 16, .tail_start = 240 });
+        try sess_f32.reset();
+        _ = try sess_f32.prefill(&prompt);
+        const fb_tk = try sess_f32.mtpDraftStepTopK(&.{}, 21, false, 16);
+        try testing.expectEqual(@as(u32, 0), fb_tk.flags[0]);
+        for (0..fb_tk.top_k) |i| {
+            try testing.expect(@abs(fb_tk.vals[i] - exact_mtp_logits[fb_tk.ids[i]]) <= 1e-3);
+        }
+        sess_f32.setMtpDraftVocabWindow(.full);
+
+        // 2b. In-GPU Indirect Early-Exit Confidence Stop (greedy & stochastic)
+        const slots_per_step = qwen4.metal_kernels.Qwen4KernelLib.MTP_INDIRECT_SLOTS_PER_STEP;
+
+        // Baseline full 5-step run (`min_step_prob = 0, min_cum_prob = 0`)
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        const mtp_pos_pre = sess.mtp_pos;
+        var full_toks: [5]u32 = undefined;
+        var full_probs: [5]f32 = undefined;
+        const n_full = try sess.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.0, 0.0, &full_toks, &full_probs);
+        try testing.expectEqual(@as(usize, 5), n_full);
+        try testing.expect(!sess.lastMtpEarlyExitStopped());
+        try testing.expectEqual(@as(usize, 5), sess.lastMtpExecutedSteps());
+        try testing.expectEqual(mtp_pos_pre + 1, sess.mtp_pos);
+        // Greedy top1_p must be calibrated over all K=32 rescored candidates (not stuck at 1.0!)
+        try testing.expect(full_probs[0] > 0.0 and full_probs[0] < 0.999);
+
+        // Step-0 early-exit (`min_step_prob = 0.9999` -> executes step 0 only, zeroes indirect args for steps 1..4!)
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        var s0_toks: [5]u32 = undefined;
+        var s0_probs: [5]f32 = undefined;
+        const n_s0 = try sess.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.9999, 0.0, &s0_toks, &s0_probs);
+        try testing.expectEqual(@as(usize, 1), n_s0);
+        try testing.expect(sess.lastMtpEarlyExitStopped());
+        try testing.expectEqual(@as(usize, 1), sess.lastMtpExecutedSteps());
+        try testing.expectEqual(full_toks[0], s0_toks[0]);
+        try testing.expect(@abs(full_probs[0] - s0_probs[0]) <= 1e-6);
+        try testing.expectEqual(mtp_pos_pre + 1, sess.mtp_pos);
+        {
+            const ind = try sess.mtp_indirect_args.?.asSliceConst(u32);
+            for (0..(4 * slots_per_step * 4)) |idx| {
+                try testing.expectEqual(@as(u32, 0), ind[idx]);
+            }
+        }
+
+        // Mid-chain `min_cum_prob` early-exit (strictly between `cum[1]` and `cum[2]` -> stops at step 2!)
+        const cum0 = full_probs[0];
+        const cum1 = cum0 * full_probs[1];
+        const cum2 = cum1 * full_probs[2];
+        if (cum1 > cum2 * 1.001) {
+            const mid_thresh: f32 = 0.5 * (cum1 + cum2);
+            try sess.reset();
+            _ = try sess.prefill(&prompt);
+            var mid_toks: [5]u32 = undefined;
+            var mid_probs: [5]f32 = undefined;
+            const n_mid = try sess.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.0, mid_thresh, &mid_toks, &mid_probs);
+            try testing.expectEqual(@as(usize, 3), n_mid);
+            try testing.expect(sess.lastMtpEarlyExitStopped());
+            try testing.expectEqual(@as(usize, 3), sess.lastMtpExecutedSteps());
+            for (0..n_mid) |k| {
+                try testing.expectEqual(full_toks[k], mid_toks[k]);
+                try testing.expect(@abs(full_probs[k] - mid_probs[k]) <= 1e-6);
+            }
+            const ind = try sess.mtp_indirect_args.?.asSliceConst(u32);
+            // Steps 1 & 2 (indirect bands 0 & 1) executed -> slot 0 of each band has non-zero grid_x!
+            try testing.expect(ind[0] > 0);
+            try testing.expect(ind[slots_per_step * 4] > 0);
+            // Steps 3 & 4 (indirect bands 2 & 3) were zeroed on GPU!
+            for ((2 * slots_per_step * 4)..(4 * slots_per_step * 4)) |idx| {
+                try testing.expectEqual(@as(u32, 0), ind[idx]);
+            }
+        }
+
+        // Stochastic early-exit parity (same RNG seed -> step 0 identical, remaining steps zeroed on GPU)
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        var rng_full = refract.generation.SplitMix64.init(0x2929_7777);
+        const st_full = try sess.mtpDraftMultiStepStochastic(&.{}, 21, 4, samp_w, &rng_full, 0.0, 0.0);
+        try testing.expectEqual(@as(usize, 4), st_full.len);
+        try testing.expect(!sess.lastMtpEarlyExitStopped());
+
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        var rng_stop = refract.generation.SplitMix64.init(0x2929_7777);
+        const st_stop = try sess.mtpDraftMultiStepStochastic(&.{}, 21, 4, samp_w, &rng_stop, 0.9999, 0.0);
+        try testing.expectEqual(@as(usize, 1), st_stop.len);
+        try testing.expect(sess.lastMtpEarlyExitStopped());
+        try testing.expectEqual(st_full.tokens[0], st_stop.tokens[0]);
+        try testing.expectEqual(st_full.topk_lens[0], st_stop.topk_lens[0]);
+        var sum_p: f64 = 0.0;
+        for (0..st_stop.topk_lens[0]) |i| sum_p += st_stop.topk_probs[0][i];
+        try testing.expect(@abs(sum_p - 1.0) < 1e-4);
+        {
+            const ind = try sess.mtp_indirect_args.?.asSliceConst(u32);
+            for (0..(3 * slots_per_step * 4)) |idx| {
+                try testing.expectEqual(@as(u32, 0), ind[idx]);
+            }
+        }
+
+        // 3. End-to-end lossless Greedy & Stochastic verification in Qwen4ServeEngine with MTP
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        var eng_none = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 128,
+            .prefill_chunk = 32,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+        });
+        defer eng_none.destroy();
+        var sink_none = Sink{ .alloc = allocator };
+        defer sink_none.toks.deinit(allocator);
+        _ = try eng_none.runRequest(.{
+            .prompt = &prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_none), .push_fn = Sink.push },
+            .io = io,
+        });
+
+        var eng_mtp = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 128,
+            .prefill_chunk = 32,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+        });
+        defer eng_mtp.destroy();
+        var sink_mtp = Sink{ .alloc = allocator };
+        defer sink_mtp.toks.deinit(allocator);
+        _ = try eng_mtp.runRequest(.{
+            .prompt = &prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_mtp), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqualSlices(u32, sink_none.toks.items, sink_mtp.toks.items);
+        try testing.expectEqual(@as(usize, 0), eng_mtp.session.mtp_draft_vocab_window.prefix_len);
+
+        // Lossless stochastic MTP run through Qwen4ServeEngine
+        var sink_stoch = Sink{ .alloc = allocator };
+        defer sink_stoch.toks.deinit(allocator);
+        const st_out = try eng_mtp.runRequest(.{
+            .prompt = &prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_stoch), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), st_out.tokens_emitted);
+        try testing.expectEqual(@as(usize, 12), sink_stoch.toks.items.len);
+        for (sink_stoch.toks.items) |tok| try testing.expect(tok < cfg.vocab_size);
+        try testing.expectEqual(@as(usize, 0), eng_mtp.session.mtp_draft_vocab_window.prefix_len);
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

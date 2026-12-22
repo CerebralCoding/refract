@@ -158,9 +158,34 @@ pub const ComputeEncoder = struct {
     pub const max_bindings: usize = 31;
     const fast_buf_cap: usize = 8;
 
+    pub const IndirectGate = struct {
+        buf: *const Buffer,
+        slots: [][4]u32,
+        next_slot: usize,
+        end_slot: usize,
+    };
+
     cmd: *CommandBuffer,
     handle: c.ComputeEncoderHandle,
     is_concurrent: bool = false,
+    indirect_gate: ?IndirectGate = null,
+
+    pub fn setIndirectGate(self: *ComputeEncoder, buf: *Buffer, start_slot: usize, max_slots: usize) MetalError!void {
+        const raw = buf.asSliceMut(u32) catch return error.PrivateBufferNotCpuAccessible;
+        const total_slots = raw.len / 4;
+        if (start_slot + max_slots > total_slots) return error.InvalidBufferBinding;
+        const slots_ptr: [*][4]u32 = @ptrCast(@alignCast(raw.ptr));
+        self.indirect_gate = .{
+            .buf = buf,
+            .slots = slots_ptr[0..total_slots],
+            .next_slot = start_slot,
+            .end_slot = start_slot + max_slots,
+        };
+    }
+
+    pub fn clearIndirectGate(self: *ComputeEncoder) void {
+        self.indirect_gate = null;
+    }
 
     inline fn validateThreadgroup(self: *const ComputeEncoder, pipeline: *const Pipeline, tg: [3]u64) MetalError!void {
         if (tg[0] == 0 or tg[1] == 0 or tg[2] == 0) return error.InvalidThreadgroupSize;
@@ -300,6 +325,26 @@ pub const ComputeEncoder = struct {
         if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return error.InvalidThreadgroupSize;
         try self.validateThreadgroup(pipeline, tg);
 
+        if (self.indirect_gate) |*gate| {
+            if (gate.next_slot >= gate.end_slot) return error.InvalidBufferBinding;
+            const slot = gate.next_slot;
+            gate.next_slot += 1;
+            gate.slots[slot] = .{
+                @intCast((grid[0] + tg[0] - 1) / tg[0]),
+                @intCast((grid[1] + tg[1] - 1) / tg[1]),
+                @intCast((grid[2] + tg[2] - 1) / tg[2]),
+                0,
+            };
+            return self.dispatchThreadgroupsIndirect(
+                pipeline,
+                gate.buf,
+                @as(u64, slot) * 16,
+                tg,
+                buffers,
+                bytes_bindings,
+            );
+        }
+
         if (buffers.len > fast_buf_cap) {
             return self.dispatchThreadsLarge(pipeline, grid, tg, buffers, bytes_bindings);
         }
@@ -333,6 +378,26 @@ pub const ComputeEncoder = struct {
     ) MetalError!void {
         if (tg_grid[0] == 0 or tg_grid[1] == 0 or tg_grid[2] == 0) return error.InvalidThreadgroupSize;
         try self.validateThreadgroup(pipeline, tg);
+
+        if (self.indirect_gate) |*gate| {
+            if (gate.next_slot >= gate.end_slot) return error.InvalidBufferBinding;
+            const slot = gate.next_slot;
+            gate.next_slot += 1;
+            gate.slots[slot] = .{
+                @intCast(tg_grid[0]),
+                @intCast(tg_grid[1]),
+                @intCast(tg_grid[2]),
+                0,
+            };
+            return self.dispatchThreadgroupsIndirect(
+                pipeline,
+                gate.buf,
+                @as(u64, slot) * 16,
+                tg,
+                buffers,
+                bytes_bindings,
+            );
+        }
 
         if (buffers.len > fast_buf_cap) {
             return self.dispatchThreadgroupsLarge(pipeline, tg_grid, tg, buffers, bytes_bindings);

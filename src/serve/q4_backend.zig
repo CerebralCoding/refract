@@ -2896,6 +2896,7 @@ pub const Qwen4ServeEngine = struct {
         df_vocab_ctrl.observePromptTail(req.prompt);
         if (have_next) df_vocab_ctrl.observeToken(next_tok);
         defer if (df_opt) |df| df.setDraftVocabWindow(.full);
+        defer sess.setMtpDraftVocabWindow(.full);
         var pending_df_ingest_n: usize = 0;
         var pending_mtp_accepted: [16]u32 = undefined;
         var pending_mtp_accepted_len: usize = 0;
@@ -3139,6 +3140,7 @@ pub const Qwen4ServeEngine = struct {
                     const want_mtp = draft_len == 0 and has_mtp and mtp_synced and
                         (!can_use_dflash2 or df_k_ctrl.shouldUseMtpForContext(true, sess.pos));
                     if (want_mtp) {
+                        sess.setMtpDraftVocabWindow(df_vocab_ctrl.currentWindow());
                         if (req.sampling.mode == .greedy) {
                             const mtp_cap: usize = df_k_ctrl.mtpDraftDepth(@min(max_k, @as(usize, 6)));
                             var mtp_probs: [6]f32 = undefined;

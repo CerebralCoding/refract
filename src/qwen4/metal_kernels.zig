@@ -50,7 +50,7 @@ const GroupRmsNormParams = extern struct {
     group_size: u32,
     eps: f32,
     seed: u32 = config_mod.HINT8_SEED,
-    _pad0: u32 = 0,
+    per_group_rot: u32 = 0,
     _pad1: u32 = 0,
     _pad2: u32 = 0,
 };
@@ -171,6 +171,10 @@ const Coarse2LmHeadParams = extern struct {
     d: u32,
     groups: u32,
     top_k: u32,
+    prefix_len: u32 = 0,
+    tail_start: u32 = 0,
+    rotate_input: u32 = 0,
+    seed: u32 = config_mod.HINT8_SEED,
 };
 
 const MtpSampleStepParams = extern struct {
@@ -182,6 +186,10 @@ const MtpSampleStepParams = extern struct {
     top_p: f32,
     min_p: f32,
     u_rand: f32,
+    min_step_prob: f32,
+    min_cum_prob: f32,
+    max_k: u32,
+    slots_per_step: u32,
 };
 
 const PleConvParams = extern struct {
@@ -1706,11 +1714,28 @@ pub const Qwen4KernelLib = struct {
         group_size: usize,
         eps: f32,
     ) MetalError!void {
+        return self.encodeGroupRmsNormRotateH8Bf16Ex(enc, x, weight, out_normed, out_rot, seq_len, groups, group_size, eps, false);
+    }
+
+    pub fn encodeGroupRmsNormRotateH8Bf16Ex(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        weight: BufferSlice,
+        out_normed: BufferSlice,
+        out_rot: BufferSlice,
+        seq_len: usize,
+        groups: usize,
+        group_size: usize,
+        eps: f32,
+        per_group_rot: bool,
+    ) MetalError!void {
         const params = GroupRmsNormParams{
             .seq_len = @intCast(seq_len),
             .groups = @intCast(groups),
             .group_size = @intCast(group_size),
             .eps = eps,
+            .per_group_rot = if (per_group_rot) 1 else 0,
         };
         const blocks = group_size / config_mod.HINT8_BLOCK_SIZE;
         const sgs: u64 = @min(@as(u64, 8), @max(@as(u64, 1), @as(u64, @intCast(blocks))));
@@ -7148,12 +7173,29 @@ pub const Qwen4KernelLib = struct {
         vocab_size: usize,
         d: usize,
     ) MetalError!void {
+        return self.encodeCoarse2LmHeadWindowedF32(enc, x_rot, coarse_w, coarse_sb, logits_out, vocab_size, d, 0, 0);
+    }
+
+    pub fn encodeCoarse2LmHeadWindowedF32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        logits_out: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+        prefix_len: usize,
+        tail_start: usize,
+    ) MetalError!void {
         if (vocab_size == 0 or d == 0 or (d % 64) != 0) return error.InvalidThreadgroupSize;
         const params = Coarse2LmHeadParams{
             .vocab_size = @intCast(vocab_size),
             .d = @intCast(d),
             .groups = @intCast(d / 64),
             .top_k = 0,
+            .prefix_len = @intCast(prefix_len),
+            .tail_start = @intCast(tail_start),
         };
         const gx: u64 = (@as(u64, @intCast(vocab_size)) + 15) / 16;
         try enc.dispatchThreadgroups(
@@ -7215,12 +7257,15 @@ pub const Qwen4KernelLib = struct {
     }
 
     pub const COARSE2_STAGE1_CANDS: usize = 512 * 4;
+    pub const MTP_INDIRECT_SLOTS_PER_STEP: usize = 96;
+    pub const MTP_MAX_GATED_STEPS: usize = 7;
 
-    /// Fused 2-bit Coarse LM Head + Top-32 selection + Exact HINT8 rescore + In-kernel Greedy/Stochastic
-    /// Sampler & next-token chaining (ZERO `logits_buf` write, ZERO CPU sync between MTP steps!).
+    /// Fused 2-bit Coarse LM Head (+ optional inline FWHT-256 + Adaptive Vocab Window) -> Top-32 ->
+    /// Exact HINT8 rescore -> In-kernel Greedy/Stochastic Sampler + Next-token chaining + GPU Early-Exit Gate!
     pub fn encodeCoarse2FusedRescoreAndSampleMtp(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
+        x_in: BufferSlice,
         x_rot: BufferSlice,
         coarse_w: BufferSlice,
         coarse_sb: BufferSlice,
@@ -7236,16 +7281,25 @@ pub const Qwen4KernelLib = struct {
         out_topk_ids: BufferSlice,
         out_topk_probs: BufferSlice,
         out_topk_lens: BufferSlice,
+        mtp_ctrl: BufferSlice,
+        indirect_args: BufferSlice,
         vocab_size: usize,
         d: usize,
         k_cands: usize,
         k_out: usize,
+        prefix_len: usize,
+        tail_start: usize,
+        rotate_input: bool,
         step_idx: usize,
+        max_k: usize,
+        slots_per_step: usize,
         is_stochastic: bool,
         inv_temp: f32,
         top_p: f32,
         min_p: f32,
         u_rand: f32,
+        min_step_prob: f32,
+        min_cum_prob: f32,
     ) MetalError!void {
         if (vocab_size == 0 or d == 0 or (d % 64) != 0 or k_cands == 0 or k_cands > 32) {
             return error.InvalidThreadgroupSize;
@@ -7255,14 +7309,25 @@ pub const Qwen4KernelLib = struct {
             .d = @intCast(d),
             .groups = @intCast(d / 64),
             .top_k = @intCast(k_cands),
+            .prefix_len = @intCast(prefix_len),
+            .tail_start = @intCast(tail_start),
+            .rotate_input = if (rotate_input) 1 else 0,
+            .seed = config_mod.HINT8_SEED,
         };
-        // 1. Fused Coarse2 GEMV + per-SG Top-4 (128 TGs x 4 SGs = 512 SGs -> 2048 candidates)
+        // 1. Fused Coarse2 GEMV (+ inline FWHT-256 + vocab window) + per-SG Top-4 (512 SGs -> 2048 candidates)
         try enc.dispatchThreadgroups(
             &self.coarse2_lm_head_topk_stage1_f32,
             .{ 128, 1, 1 },
             .{ 128, 1, 1 },
-            &.{ x_rot.binding(0), coarse_w.binding(1), coarse_sb.binding(2), part_ids.binding(3), part_vals.binding(4) },
-            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
+            &.{
+                x_in.binding(0),
+                coarse_w.binding(1),
+                coarse_sb.binding(2),
+                part_ids.binding(3),
+                part_vals.binding(4),
+                x_rot.binding(5),
+            },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 6)},
         );
         enc.memoryBarrier();
         // 2. 1-TG Global Top-K (`<= 32`) reduction over 2048 candidates
@@ -7283,7 +7348,7 @@ pub const Qwen4KernelLib = struct {
             &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
         );
         enc.memoryBarrier();
-        // 4. 1-SG Sort + Greedy/Stochastic Sampler + Next-token write into `next_tok_buf[0]`
+        // 4. 1-SG Sort + Greedy/Stochastic Sampler + Next-token write + GPU Early-Exit indirect zeroing
         const s_params = MtpSampleStepParams{
             .top_k_cand = @intCast(k_cands),
             .top_k_out = @intCast(@min(k_out, k_cands)),
@@ -7293,6 +7358,10 @@ pub const Qwen4KernelLib = struct {
             .top_p = top_p,
             .min_p = min_p,
             .u_rand = u_rand,
+            .min_step_prob = min_step_prob,
+            .min_cum_prob = min_cum_prob,
+            .max_k = @intCast(max_k),
+            .slots_per_step = @intCast(slots_per_step),
         };
         try enc.dispatchThreadgroups(
             &self.rescore_sort_sample_mtp_f32,
@@ -7307,8 +7376,10 @@ pub const Qwen4KernelLib = struct {
                 out_topk_ids.binding(5),
                 out_topk_probs.binding(6),
                 out_topk_lens.binding(7),
+                mtp_ctrl.binding(8),
+                indirect_args.binding(9),
             },
-            &.{BytesBinding.fromValue(MtpSampleStepParams, &s_params, 8)},
+            &.{BytesBinding.fromValue(MtpSampleStepParams, &s_params, 10)},
         );
     }
 };

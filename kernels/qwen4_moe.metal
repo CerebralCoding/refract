@@ -508,7 +508,7 @@ struct GroupRmsNormParams {
     uint group_size; // D (2048, multiple of 256)
     float eps;
     uint seed;
-    uint _pad0;
+    uint per_group_rot; // 0: global_col = grp * group_size + local_col; 1: global_col = local_col
     uint _pad1;
     uint _pad2;
 };
@@ -627,7 +627,7 @@ kernel void qwen4_group_rmsnorm_rotate_h8_bf16(
     const uint gs4 = p.group_size >> 2;
 
     const uint blocks_in_grp = p.group_size >> 8;
-    const uint grp_col_base = grp * p.group_size;
+    const uint grp_col_base = (p.per_group_rot != 0u) ? 0u : (grp * p.group_size);
 
     // Fast single-read path (e.g. D=2048, 8 SGs -> each thread owns exactly 8 floats, reads `x` ONCE!)
     if (blocks_in_grp == simd_groups) {
@@ -16184,9 +16184,13 @@ kernel void qwen4_topk_splitv_stats_stage2_f32(
 
 struct Coarse2LmHeadParams {
     uint vocab_size;
-    uint d;          // multiple of 64 (2048 for Qwen4-35B-A3B)
-    uint groups;     // d / 64
-    uint top_k;      // <= 64
+    uint d;            // multiple of 64 (2048 for Qwen4-35B-A3B)
+    uint groups;       // d / 64
+    uint top_k;        // <= 64
+    uint prefix_len;   // 0 or >= vocab_size => full vocab; else scan [0..prefix_len) U [tail_start..vocab_size)
+    uint tail_start;   // >= vocab_size or <= prefix_len => no tail
+    uint rotate_input; // 1: x_in is unrotated mixed_buf -> inline FWHT-256 into tg_x & (tg_id==0) x_rot_out
+    uint seed;         // HINT8_SEED when rotate_input != 0
 };
 
 // One-time GPU quantization of HINT8-PC `lm_head` [V, D] -> 2-bit Affine-G64 coarse `lm_head` (~159 MB at 248K x 2048).
@@ -16258,6 +16262,10 @@ kernel void qwen4_coarse2_lm_head_f32(
     const uint r_base = tg_id * 16u + simd_id * 4u;
     if (r_base >= p.vocab_size) return;
 
+    const uint eff_prefix = (p.prefix_len > 0u && p.prefix_len < p.vocab_size) ? p.prefix_len : p.vocab_size;
+    const uint eff_tail_start = (eff_prefix < p.vocab_size && p.tail_start >= eff_prefix && p.tail_start < p.vocab_size)
+        ? p.tail_start
+        : p.vocab_size;
     const uint groups = p.groups;
 
     if (use_tg && groups == 32u) {
@@ -16269,6 +16277,10 @@ kernel void qwen4_coarse2_lm_head_f32(
         for (uint rr = 0u; rr < 4u; ++rr) {
             const uint r = r_base + rr;
             if (r >= p.vocab_size) break;
+            if (r >= eff_prefix && r < eff_tail_start) {
+                if (simd_lane == 0u) logits_out[r] = -1e30f;
+                continue;
+            }
             const uint4 w4 = reinterpret_cast<device const uint4*>(coarse_w + (ulong)r * (ulong)(p.d >> 2))[simd_lane];
             const half2 sb = coarse_sb[(ulong)r * 32ul + (ulong)simd_lane];
             const float sc = (float)sb.x;
@@ -16295,6 +16307,10 @@ kernel void qwen4_coarse2_lm_head_f32(
     for (uint rr = 0u; rr < 4u; ++rr) {
         const uint r = r_base + rr;
         if (r >= p.vocab_size) break;
+        if (r >= eff_prefix && r < eff_tail_start) {
+            if (simd_lane == 0u) logits_out[r] = -1e30f;
+            continue;
+        }
         device const uint4* rw = reinterpret_cast<device const uint4*>(coarse_w + (ulong)r * (ulong)(p.d >> 2));
         device const half2* rsb = coarse_sb + (ulong)r * (ulong)groups;
         float acc = 0.0f;
@@ -16420,17 +16436,22 @@ struct MtpSampleStepParams {
     float top_p;
     float min_p;
     float u_rand;
+    float min_step_prob;
+    float min_cum_prob;
+    uint max_k;          // 1..8
+    uint slots_per_step; // indirect arg slots per gated step
 };
 
-// Fused 2-bit Coarse LM Head GEMV + per-SG Top-4 Candidate Extraction (ZERO logits_buf DRAM write!).
-// Grid: (128, 1, 1), TG: (128, 1, 1) -> 512 SGs striped across V, emitting 512 * 4 = 2048 candidates.
+// Fused 2-bit Coarse LM Head GEMV + optional inline FWHT-256 + Adaptive Vocab Window + per-SG Top-4.
+// Grid: (128, 1, 1), TG: (128, 1, 1) -> 512 SGs striped across active vocab rows, emitting 2048 candidates.
 kernel void qwen4_coarse2_lm_head_topk_stage1_f32(
-    device const float* x_rot           [[buffer(0)]],
+    device const float* x_in            [[buffer(0)]],
     device const uchar* coarse_w        [[buffer(1)]],
     device const half2* coarse_sb       [[buffer(2)]],
     device uint* part_ids               [[buffer(3)]], // [512 * 4]
     device float* part_vals             [[buffer(4)]], // [512 * 4]
-    constant Coarse2LmHeadParams& p     [[buffer(5)]],
+    device float* x_rot_out             [[buffer(5)]], // written by tg_id == 0 when rotate_input != 0
+    constant Coarse2LmHeadParams& p     [[buffer(6)]],
     uint tg_id                          [[threadgroup_position_in_grid]],
     uint tid                            [[thread_index_in_threadgroup]],
     uint simd_lane                      [[thread_index_in_simdgroup]],
@@ -16439,8 +16460,34 @@ kernel void qwen4_coarse2_lm_head_topk_stage1_f32(
     threadgroup half tg_x[2048];
     const bool use_tg = (p.d <= 2048u);
     if (use_tg) {
-        for (uint i = tid; i < p.d; i += 128u) {
-            tg_x[i] = half(x_rot[i]);
+        if (p.rotate_input != 0u && (p.d & 255u) == 0u) {
+            const uint num_blocks = p.d >> 8;
+            for (uint blk = simd_id; blk < num_blocks; blk += 4u) {
+                const uint col_base = blk * 256u + simd_lane * 8u;
+                const float4 a4 = *reinterpret_cast<device const float4*>(x_in + col_base);
+                const float4 b4 = *reinterpret_cast<device const float4*>(x_in + col_base + 4u);
+                float v[8] = {
+                    a4.x * hadamard_sign_f32(col_base + 0u, p.seed),
+                    a4.y * hadamard_sign_f32(col_base + 1u, p.seed),
+                    a4.z * hadamard_sign_f32(col_base + 2u, p.seed),
+                    a4.w * hadamard_sign_f32(col_base + 3u, p.seed),
+                    b4.x * hadamard_sign_f32(col_base + 4u, p.seed),
+                    b4.y * hadamard_sign_f32(col_base + 5u, p.seed),
+                    b4.z * hadamard_sign_f32(col_base + 6u, p.seed),
+                    b4.w * hadamard_sign_f32(col_base + 7u, p.seed),
+                };
+                fwht256_in_register(v, simd_lane);
+                *reinterpret_cast<threadgroup half4*>(&tg_x[col_base + 0u]) = half4(v[0], v[1], v[2], v[3]);
+                *reinterpret_cast<threadgroup half4*>(&tg_x[col_base + 4u]) = half4(v[4], v[5], v[6], v[7]);
+                if (tg_id == 0u) {
+                    *reinterpret_cast<device float4*>(x_rot_out + col_base + 0u) = float4(v[0], v[1], v[2], v[3]);
+                    *reinterpret_cast<device float4*>(x_rot_out + col_base + 4u) = float4(v[4], v[5], v[6], v[7]);
+                }
+            }
+        } else {
+            for (uint i = tid; i < p.d; i += 128u) {
+                tg_x[i] = half(x_in[i]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -16450,6 +16497,12 @@ kernel void qwen4_coarse2_lm_head_topk_stage1_f32(
     const uint groups = p.groups;
     const uint row_bytes = p.d >> 2;
 
+    const uint eff_prefix = (p.prefix_len > 0u && p.prefix_len < p.vocab_size) ? p.prefix_len : p.vocab_size;
+    const uint eff_tail_start = (eff_prefix < p.vocab_size && p.tail_start >= eff_prefix && p.tail_start < p.vocab_size)
+        ? p.tail_start
+        : p.vocab_size;
+    const uint total_rows = eff_prefix + (p.vocab_size - eff_tail_start);
+
     float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
     uint bi0 = 0xffffffffu, bi1 = 0xffffffffu, bi2 = 0xffffffffu, bi3 = 0xffffffffu;
 
@@ -16458,7 +16511,8 @@ kernel void qwen4_coarse2_lm_head_topk_stage1_f32(
         float x_sum = 0.0f;
         for (uint i = 0u; i < 64u; ++i) x_sum += float(tg_x[x_off + i]);
 
-        for (uint r = sg_global; r < p.vocab_size; r += num_sgs) {
+        for (uint idx = sg_global; idx < total_rows; idx += num_sgs) {
+            const uint r = (idx < eff_prefix) ? idx : (eff_tail_start + (idx - eff_prefix));
             const uint4 w4 = reinterpret_cast<device const uint4*>(coarse_w + (ulong)r * (ulong)row_bytes)[simd_lane];
             const half2 sb = coarse_sb[(ulong)r * 32ul + (ulong)simd_lane];
             const float sc = (float)sb.x;
@@ -16495,7 +16549,8 @@ kernel void qwen4_coarse2_lm_head_topk_stage1_f32(
             }
         }
     } else {
-        for (uint r = sg_global; r < p.vocab_size; r += num_sgs) {
+        for (uint idx = sg_global; idx < total_rows; idx += num_sgs) {
+            const uint r = (idx < eff_prefix) ? idx : (eff_tail_start + (idx - eff_prefix));
             device const uint4* rw = reinterpret_cast<device const uint4*>(coarse_w + (ulong)r * (ulong)row_bytes);
             device const half2* rsb = coarse_sb + (ulong)r * (ulong)groups;
             float acc = 0.0f;
@@ -16512,7 +16567,7 @@ kernel void qwen4_coarse2_lm_head_topk_stage1_f32(
                     uint word = words[wi];
                     const uint base_i = x_off + wi * 16u;
                     for (uint j = 0u; j < 16u; ++j) {
-                        const float xv = use_tg ? float(tg_x[base_i + j]) : x_rot[base_i + j];
+                        const float xv = use_tg ? float(tg_x[base_i + j]) : x_in[base_i + j];
                         xs += xv;
                         dq = fma((float)(word & 3u), xv, dq);
                         word >>= 2;
@@ -16616,7 +16671,7 @@ kernel void qwen4_coarse2_topk_stage2_f32(
     }
 }
 
-// 1-SG Rescore Sort + Exact Greedy/Stochastic Sampler + Next-Token Chaining for Single-CB MTP-N!
+// 1-SG Rescore Sort + Exact Greedy/Stochastic Sampler + Next-Token Chaining + GPU Early-Exit Gate!
 // Grid: (1, 1, 1), TG: (32, 1, 1).
 kernel void qwen4_rescore_sort_sample_mtp_f32(
     device const uint* cand_ids         [[buffer(0)]],
@@ -16627,7 +16682,9 @@ kernel void qwen4_rescore_sort_sample_mtp_f32(
     device uint* out_topk_ids           [[buffer(5)]], // [8 * 32]
     device float* out_topk_probs        [[buffer(6)]], // [8 * 32]
     device uint* out_topk_lens          [[buffer(7)]], // [8]
-    constant MtpSampleStepParams& p     [[buffer(8)]],
+    device uint* mtp_ctrl               [[buffer(8)]], // [4]: stop_flag, executed_steps, cum_prob_bits, max_k
+    device uint* indirect_args          [[buffer(9)]], // [(max_k - 1) * slots_per_step * 4] u32
+    constant MtpSampleStepParams& p     [[buffer(10)]],
     uint simd_lane                      [[thread_index_in_simdgroup]])
 {
     const uint K = p.top_k_cand;
@@ -16653,7 +16710,7 @@ kernel void qwen4_rescore_sort_sample_mtp_f32(
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint n_in = min(K, max(1u, p.top_k_out));
+    const uint n_in = (p.is_stochastic != 0u) ? min(K, max(1u, p.top_k_out)) : K;
     const float gmax = s_val[0];
     const float inv_t_log2 = ((p.is_stochastic != 0u) ? p.inv_temp : 1.0f) * M_LOG2E_F;
     const float w_lane = (simd_lane < n_in && isfinite(s_val[simd_lane]))
@@ -16665,59 +16722,80 @@ kernel void qwen4_rescore_sort_sample_mtp_f32(
     tg_w[simd_lane] = w_lane;
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
+    uint stop_now_lane0 = 0u;
     if (simd_lane == 0u) {
         const uint base_out = p.step_idx * 32u;
+        float step_top1_p = 0.0f;
         if (p.is_stochastic == 0u || !(w_sum > 0.0f) || !isfinite(w_sum)) {
             const uint tok = (s_id[0] != 0xffffffffu) ? s_id[0] : 0u;
-            const float top1_p = (w_sum > 0.0f && isfinite(w_sum)) ? (tg_w[0] / w_sum) : 0.0f;
+            step_top1_p = (w_sum > 0.0f && isfinite(w_sum)) ? (tg_w[0] / w_sum) : 0.0f;
             next_tok_buf[0] = tok;
             out_tokens[p.step_idx] = tok;
-            out_top1_probs[p.step_idx] = top1_p;
+            out_top1_probs[p.step_idx] = step_top1_p;
             out_topk_ids[base_out] = tok;
             out_topk_probs[base_out] = 1.0f;
             out_topk_lens[p.step_idx] = 1u;
-            return;
-        }
-
-        uint n_eff = n_in;
-        if (p.min_p > 0.0f) {
-            const float thresh = tg_w[0] * p.min_p;
-            uint keep = 1u;
-            while (keep < n_eff && tg_w[keep] >= thresh) ++keep;
-            n_eff = keep;
-        }
-        if (p.top_p > 0.0f && p.top_p < 1.0f) {
-            float csum = 0.0f;
-            uint keep = 0u;
-            while (keep < n_eff) {
-                csum += tg_w[keep] / w_sum;
-                ++keep;
-                if (csum >= p.top_p) break;
+        } else {
+            uint n_eff = n_in;
+            if (p.min_p > 0.0f) {
+                const float thresh = tg_w[0] * p.min_p;
+                uint keep = 1u;
+                while (keep < n_eff && tg_w[keep] >= thresh) ++keep;
+                n_eff = keep;
             }
-            n_eff = max(1u, min(keep, n_eff));
-        }
-
-        float eff_sum = 0.0f;
-        for (uint i = 0u; i < n_eff; ++i) eff_sum += tg_w[i];
-        const float inv_eff = (eff_sum > 0.0f) ? (1.0f / eff_sum) : 0.0f;
-
-        float cdf = 0.0f;
-        uint picked = n_eff - 1u;
-        bool found = false;
-        for (uint i = 0u; i < n_eff; ++i) {
-            const float pi = tg_w[i] * inv_eff;
-            out_topk_ids[base_out + i] = s_id[i];
-            out_topk_probs[base_out + i] = pi;
-            cdf += pi;
-            if (!found && p.u_rand <= cdf) {
-                picked = i;
-                found = true;
+            if (p.top_p > 0.0f && p.top_p < 1.0f) {
+                float csum = 0.0f;
+                uint keep = 0u;
+                while (keep < n_eff) {
+                    csum += tg_w[keep] / w_sum;
+                    ++keep;
+                    if (csum >= p.top_p) break;
+                }
+                n_eff = max(1u, min(keep, n_eff));
             }
+
+            float eff_sum = 0.0f;
+            for (uint i = 0u; i < n_eff; ++i) eff_sum += tg_w[i];
+            const float inv_eff = (eff_sum > 0.0f) ? (1.0f / eff_sum) : 0.0f;
+
+            float cdf = 0.0f;
+            uint picked = n_eff - 1u;
+            bool found = false;
+            for (uint i = 0u; i < n_eff; ++i) {
+                const float pi = tg_w[i] * inv_eff;
+                out_topk_ids[base_out + i] = s_id[i];
+                out_topk_probs[base_out + i] = pi;
+                cdf += pi;
+                if (!found && p.u_rand <= cdf) {
+                    picked = i;
+                    found = true;
+                }
+            }
+            const uint tok = (s_id[picked] != 0xffffffffu) ? s_id[picked] : 0u;
+            step_top1_p = tg_w[0] * inv_eff;
+            next_tok_buf[0] = tok;
+            out_tokens[p.step_idx] = tok;
+            out_top1_probs[p.step_idx] = step_top1_p;
+            out_topk_lens[p.step_idx] = n_eff;
         }
-        const uint tok = (s_id[picked] != 0xffffffffu) ? s_id[picked] : 0u;
-        next_tok_buf[0] = tok;
-        out_tokens[p.step_idx] = tok;
-        out_top1_probs[p.step_idx] = tg_w[0] * inv_eff;
-        out_topk_lens[p.step_idx] = n_eff;
+
+        const float prev_cum = (p.step_idx == 0u) ? 1.0f : as_type<float>(mtp_ctrl[2]);
+        const float new_cum = prev_cum * step_top1_p;
+        mtp_ctrl[1] = p.step_idx + 1u;
+        mtp_ctrl[2] = as_type<uint>(new_cum);
+        if (step_top1_p < p.min_step_prob || new_cum < p.min_cum_prob) {
+            mtp_ctrl[0] = 1u;
+            stop_now_lane0 = 1u;
+        }
+    }
+
+    const uint stop_now = simd_broadcast(stop_now_lane0, 0u);
+    if (stop_now != 0u && p.slots_per_step > 0u && (p.step_idx + 1u) < p.max_k) {
+        const uint start_slot = p.step_idx * p.slots_per_step;
+        const uint end_slot = (p.max_k - 1u) * p.slots_per_step;
+        device uint4* ind4 = reinterpret_cast<device uint4*>(indirect_args);
+        for (uint sl = start_slot + simd_lane; sl < end_slot; sl += 32u) {
+            ind4[sl] = uint4(0u, 0u, 0u, 0u);
+        }
     }
 }
