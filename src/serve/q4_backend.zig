@@ -1395,18 +1395,18 @@ else
 /// Measured Apple M5 Max Qwen4-35B-A3B verify step latencies (ms) for native MTP-N
 /// (GPU PLE Engram + 40-layer MoE HINT8-PC, indexed by `M - 1` for `k in 0..8`).
 pub const MTP_VERIFY_STEP_TIME_MS = [9]f64{
-    8.75, 11.40, 13.90, 16.00, 17.85, 19.60, 21.15, 22.55, 23.85,
+    8.75, 11.70, 13.62, 14.75, 15.55, 16.52, 17.78, 18.98, 20.10,
 };
 
 /// Sunk MTP draft overhead (ms) baseline retained for external reference.
 pub const MTP_DRAFT_STEP_OVERHEAD_MS: f64 = 2.60;
 /// Measured marginal per-step Q4-G64 MTP draft latency (ms) in `.tight`/`.compact` vs `.full` vocab windows.
-pub const MTP_DRAFT_STEP_MS_TIGHT: f64 = 0.38;
-pub const MTP_DRAFT_STEP_MS_FULL: f64 = 0.55;
+pub const MTP_DRAFT_STEP_MS_TIGHT: f64 = 0.32;
+pub const MTP_DRAFT_STEP_MS_FULL: f64 = 0.63;
 
 /// Measured linear QSA KV-scan verify latency slope per 1024 context tokens on M5 Max
-/// (`+0.85 ms` across `M = 1..8` from `ctx = 64` to `ctx = 16384`), capped at `+4.0 ms`.
-pub const VERIFY_CTX_COST_MS_PER_1K: f64 = 0.052;
+/// (`+0.30..0.73 ms` across `M = 1..8` from `ctx = 64` to `ctx = 16384`), capped at `+4.0 ms`.
+pub const VERIFY_CTX_COST_MS_PER_1K: f64 = 0.038;
 
 /// Ex-ante confidence- and MoE-cost-aware optimal MTP verify width `K* in 0..min(slot_probs.len, 8)`
 /// adjusted for live context length `ctx_len` and actual sunk draft overhead `draft_overhead_ms`.
