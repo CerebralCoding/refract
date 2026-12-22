@@ -279,7 +279,7 @@ pub const CommandQueue = struct {
 
 pub const ComputeEncoder = struct {
     pub const max_bindings: usize = 31;
-    const fast_buf_cap: usize = 8;
+    const fast_buf_cap: usize = 24;
 
     pub const IndirectGate = struct {
         buf: *const Buffer,

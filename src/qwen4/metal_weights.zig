@@ -619,33 +619,53 @@ pub const StackedQ4G64Bank = struct {
     }
 };
 
+pub const MetalHcQ4Weights = struct {
+    hc_norm: Buffer, // [hc_dim] bf16
+    down: MetalQ4G64Weight, // [logical_down_rows, hc_dim]
+    logical_down_rows: usize,
+    up: MetalQ4G64Weight, // [hc_dim, hc_lowrank]
+    use_combine: bool,
+
+    pub fn deinit(self: *MetalHcQ4Weights) void {
+        self.up.deinit();
+        self.down.deinit();
+        self.hc_norm.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalHcQ4Weights) u64 {
+        return self.hc_norm.logical_bytes + self.down.gpuBytes() + self.up.gpuBytes();
+    }
+};
+
 pub const MetalMtpHint8Body = struct {
     fc_embedding: MetalHint8Weight, // [D, D]
     fc_hidden: MetalHint8Weight, // [D, D]
     layer: MetalLayerWeights, // full_attention + MoE
+    hc_mixer: MetalHcWeights, // use_combine=false
 
     pub fn deinit(self: *MetalMtpHint8Body) void {
+        self.hc_mixer.deinit();
         self.layer.deinit();
         self.fc_hidden.deinit();
         self.fc_embedding.deinit();
     }
 
     pub fn gpuBytes(self: *const MetalMtpHint8Body) u64 {
-        return self.fc_embedding.gpuBytes() + self.fc_hidden.gpuBytes() + self.layer.gpuBytes();
+        return self.fc_embedding.gpuBytes() + self.fc_hidden.gpuBytes() + self.layer.gpuBytes() + self.hc_mixer.gpuBytes();
     }
 };
 
 pub const MetalMtpQ4Body = struct {
     fc_embedding: MetalQ4G64Weight, // [D, D]
     fc_hidden: MetalQ4G64Weight, // [D, D]
-    attn_hc: MetalHcWeights,
+    attn_hc: MetalHcQ4Weights,
     qkv_idx_bank: StackedQ4G64Bank, // [q_proj; k_proj; v_proj; idx_qk]
     o_proj: MetalQ4G64Weight, // [D, qDim]
     q_norm: Buffer, // [hd] bf16
     k_norm: Buffer, // [hd] bf16
     indexer_q_norm: Buffer, // [idx_hd] bf16
     indexer_k_norm: Buffer, // [idx_hd] bf16
-    mlp_hc: MetalHcWeights,
+    mlp_hc: MetalHcQ4Weights,
     router_gate: Buffer, // [num_experts, D] bf16
     experts_gate: MetalQ4G64Weight, // [E, moe_ff, D]
     experts_up: MetalQ4G64Weight, // [E, moe_ff, D]
@@ -653,8 +673,10 @@ pub const MetalMtpQ4Body = struct {
     shared_gate_up_bank: StackedQ4G64Bank, // [shared_gate; shared_up]
     shared_down: MetalQ4G64Weight, // [D, shared_ff]
     shared_expert_gate: Buffer, // [D] bf16
+    hc_mixer: MetalHcQ4Weights, // use_combine=false
 
     pub fn deinit(self: *MetalMtpQ4Body) void {
+        self.hc_mixer.deinit();
         self.shared_expert_gate.deinit();
         self.shared_down.deinit();
         self.shared_gate_up_bank.deinit();
@@ -691,7 +713,8 @@ pub const MetalMtpQ4Body = struct {
             self.experts_down.gpuBytes() +
             self.shared_gate_up_bank.gpuBytes() +
             self.shared_down.gpuBytes() +
-            self.shared_expert_gate.logical_bytes;
+            self.shared_expert_gate.logical_bytes +
+            self.hc_mixer.gpuBytes();
     }
 };
 
@@ -718,14 +741,13 @@ pub const MetalMtpWeights = struct {
     pre_fc_norm_embedding: Buffer, // [D] bf16
     pre_fc_norm_hidden: Buffer, // [hc_dim] bf16
     body: MetalMtpBody,
-    hc_mixer: MetalHcWeights, // use_combine=false
 
     pub fn isQ4(self: *const MetalMtpWeights) bool {
         return self.body == .q4_g64;
     }
 
-    /// On-the-fly GPU conversion of all MTP linear & MoE expert HINT8-PC weights to Affine Q4-G64
-    /// in a single concurrent CommandBuffer, immediately freeing all 8-bit MTP linear/MoE buffers.
+    /// On-the-fly GPU conversion of all MTP linear, HC, & MoE expert HINT8-PC weights to Affine Q4-G64
+    /// in a single concurrent CommandBuffer, immediately freeing all 8-bit MTP linear/HC/MoE buffers.
     pub fn compressToQ4(
         self: *MetalMtpWeights,
         device: *Device,
@@ -736,15 +758,26 @@ pub const MetalMtpWeights = struct {
         if (h8.layer.attn != .full_attention) return error.InvalidThreadgroupSize;
         const qsa = &h8.layer.attn.full_attention;
         const moe = &h8.layer.moe;
+        const attn_hc = &h8.layer.attn_hc;
+        const mlp_hc = &h8.layer.mlp_hc;
+        const mix_hc = &h8.hc_mixer;
 
         var q_fc_emb = try MetalQ4G64Weight.allocEmpty(device, 1, h8.fc_embedding.rows_per_expert, h8.fc_embedding.cols, h8.fc_embedding.seed);
         errdefer q_fc_emb.deinit();
         var q_fc_hid = try MetalQ4G64Weight.allocEmpty(device, 1, h8.fc_hidden.rows_per_expert, h8.fc_hidden.cols, h8.fc_hidden.seed);
         errdefer q_fc_hid.deinit();
+        var q_attn_down = try MetalQ4G64Weight.allocEmpty(device, 1, attn_hc.logical_down_rows, attn_hc.down.cols, attn_hc.down.seed);
+        errdefer q_attn_down.deinit();
+        var q_attn_up = try MetalQ4G64Weight.allocEmpty(device, 1, attn_hc.up.rows_per_expert, attn_hc.up.cols, attn_hc.up.seed);
+        errdefer q_attn_up.deinit();
         var q_qkv = try StackedQ4G64Bank.allocEmptyLike(device, &qsa.qkv_idx_bank);
         errdefer q_qkv.deinit();
         var q_o = try MetalQ4G64Weight.allocEmpty(device, 1, qsa.o_proj.rows_per_expert, qsa.o_proj.cols, qsa.o_proj.seed);
         errdefer q_o.deinit();
+        var q_mlp_down = try MetalQ4G64Weight.allocEmpty(device, 1, mlp_hc.logical_down_rows, mlp_hc.down.cols, mlp_hc.down.seed);
+        errdefer q_mlp_down.deinit();
+        var q_mlp_up = try MetalQ4G64Weight.allocEmpty(device, 1, mlp_hc.up.rows_per_expert, mlp_hc.up.cols, mlp_hc.up.seed);
+        errdefer q_mlp_up.deinit();
         var q_eg = try MetalQ4G64Weight.allocEmpty(device, moe.experts_gate.num_experts, moe.experts_gate.rows_per_expert, moe.experts_gate.cols, moe.experts_gate.seed);
         errdefer q_eg.deinit();
         var q_eu = try MetalQ4G64Weight.allocEmpty(device, moe.experts_up.num_experts, moe.experts_up.rows_per_expert, moe.experts_up.cols, moe.experts_up.seed);
@@ -755,6 +788,10 @@ pub const MetalMtpWeights = struct {
         errdefer q_sh_gu.deinit();
         var q_sh_dn = try MetalQ4G64Weight.allocEmpty(device, 1, moe.shared_down.rows_per_expert, moe.shared_down.cols, moe.shared_down.seed);
         errdefer q_sh_dn.deinit();
+        var q_mix_down = try MetalQ4G64Weight.allocEmpty(device, 1, mix_hc.logical_down_rows, mix_hc.down.cols, mix_hc.down.seed);
+        errdefer q_mix_down.deinit();
+        var q_mix_up = try MetalQ4G64Weight.allocEmpty(device, 1, mix_hc.up.rows_per_expert, mix_hc.up.cols, mix_hc.up.seed);
+        errdefer q_mix_up.deinit();
 
         {
             var cmd = try device.beginCommandBuffer();
@@ -764,48 +801,79 @@ pub const MetalMtpWeights = struct {
                 errdefer enc.end();
                 try q_fc_emb.encodeFromHint8(&enc, kernels, &h8.fc_embedding);
                 try q_fc_hid.encodeFromHint8(&enc, kernels, &h8.fc_hidden);
+                try q_attn_down.encodeFromHint8(&enc, kernels, &attn_hc.down);
+                try q_attn_up.encodeFromHint8(&enc, kernels, &attn_hc.up);
                 try q_qkv.encodeFromHint8Bank(&enc, kernels, &qsa.qkv_idx_bank);
                 try q_o.encodeFromHint8(&enc, kernels, &qsa.o_proj);
+                try q_mlp_down.encodeFromHint8(&enc, kernels, &mlp_hc.down);
+                try q_mlp_up.encodeFromHint8(&enc, kernels, &mlp_hc.up);
                 try q_eg.encodeFromHint8(&enc, kernels, &moe.experts_gate);
                 try q_eu.encodeFromHint8(&enc, kernels, &moe.experts_up);
                 try q_ed.encodeFromHint8(&enc, kernels, &moe.experts_down);
                 try q_sh_gu.encodeFromHint8Bank(&enc, kernels, &moe.shared_gate_up_bank);
                 try q_sh_dn.encodeFromHint8(&enc, kernels, &moe.shared_down);
+                try q_mix_down.encodeFromHint8(&enc, kernels, &mix_hc.down);
+                try q_mix_up.encodeFromHint8(&enc, kernels, &mix_hc.up);
                 enc.end();
             }
             _ = try cmd.commitAndWait(null, "qwen4_compress_mtp_q4_g64");
         }
 
-        const kept_attn_hc = h8.layer.attn_hc;
+        const kept_attn_norm = attn_hc.hc_norm;
+        const kept_attn_lrows = attn_hc.logical_down_rows;
+        const kept_attn_comb = attn_hc.use_combine;
         const kept_q_norm = qsa.q_norm;
         const kept_k_norm = qsa.k_norm;
         const kept_idx_qn = qsa.indexer_q_norm;
         const kept_idx_kn = qsa.indexer_k_norm;
-        const kept_mlp_hc = h8.layer.mlp_hc;
+        const kept_mlp_norm = mlp_hc.hc_norm;
+        const kept_mlp_lrows = mlp_hc.logical_down_rows;
+        const kept_mlp_comb = mlp_hc.use_combine;
         const kept_router_gate = moe.router_gate;
         const kept_sh_egate = moe.shared_expert_gate;
+        const kept_mix_norm = mix_hc.hc_norm;
+        const kept_mix_lrows = mix_hc.logical_down_rows;
+        const kept_mix_comb = mix_hc.use_combine;
 
+        mix_hc.up.deinit();
+        mix_hc.down.deinit();
         moe.shared_down.deinit();
         moe.shared_gate_up_bank.deinit();
         moe.experts_down.deinit();
         moe.experts_up.deinit();
         moe.experts_gate.deinit();
+        mlp_hc.up.deinit();
+        mlp_hc.down.deinit();
         qsa.o_proj.deinit();
         qsa.qkv_idx_bank.deinit();
+        attn_hc.up.deinit();
+        attn_hc.down.deinit();
         h8.fc_hidden.deinit();
         h8.fc_embedding.deinit();
 
         self.body = .{ .q4_g64 = .{
             .fc_embedding = q_fc_emb,
             .fc_hidden = q_fc_hid,
-            .attn_hc = kept_attn_hc,
+            .attn_hc = .{
+                .hc_norm = kept_attn_norm,
+                .down = q_attn_down,
+                .logical_down_rows = kept_attn_lrows,
+                .up = q_attn_up,
+                .use_combine = kept_attn_comb,
+            },
             .qkv_idx_bank = q_qkv,
             .o_proj = q_o,
             .q_norm = kept_q_norm,
             .k_norm = kept_k_norm,
             .indexer_q_norm = kept_idx_qn,
             .indexer_k_norm = kept_idx_kn,
-            .mlp_hc = kept_mlp_hc,
+            .mlp_hc = .{
+                .hc_norm = kept_mlp_norm,
+                .down = q_mlp_down,
+                .logical_down_rows = kept_mlp_lrows,
+                .up = q_mlp_up,
+                .use_combine = kept_mlp_comb,
+            },
             .router_gate = kept_router_gate,
             .experts_gate = q_eg,
             .experts_up = q_eu,
@@ -813,11 +881,17 @@ pub const MetalMtpWeights = struct {
             .shared_gate_up_bank = q_sh_gu,
             .shared_down = q_sh_dn,
             .shared_expert_gate = kept_sh_egate,
+            .hc_mixer = .{
+                .hc_norm = kept_mix_norm,
+                .down = q_mix_down,
+                .logical_down_rows = kept_mix_lrows,
+                .up = q_mix_up,
+                .use_combine = kept_mix_comb,
+            },
         } };
     }
 
     pub fn deinit(self: *MetalMtpWeights) void {
-        self.hc_mixer.deinit();
         self.body.deinit();
         self.pre_fc_norm_hidden.deinit();
         self.pre_fc_norm_embedding.deinit();
@@ -826,8 +900,7 @@ pub const MetalMtpWeights = struct {
     pub fn gpuBytes(self: *const MetalMtpWeights) u64 {
         return self.pre_fc_norm_embedding.logical_bytes +
             self.pre_fc_norm_hidden.logical_bytes +
-            self.body.gpuBytes() +
-            self.hc_mixer.gpuBytes();
+            self.body.gpuBytes();
     }
 };
 
@@ -1080,8 +1153,8 @@ pub const Qwen4MetalWeights = struct {
                     .fc_embedding = fe,
                     .fc_hidden = fh,
                     .layer = ml,
+                    .hc_mixer = mm,
                 } },
-                .hc_mixer = mm,
             };
         }
 
@@ -1669,8 +1742,8 @@ pub const Qwen4MetalWeights = struct {
                     .fc_embedding = fe,
                     .fc_hidden = fh,
                     .layer = ml,
+                    .hc_mixer = mm,
                 } },
-                .hc_mixer = mm,
             };
         }
 

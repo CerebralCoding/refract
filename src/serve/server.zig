@@ -4109,10 +4109,7 @@ pub const RefractServer = struct {
                     self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
                     q4_backend.MAX_BATCH_SLOTS,
                 );
-                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
-                    (pending.items.len >= 2 or
-                    (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
-                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
+                if (peers_init > pending.items.len or pending.items.len >= 2) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
                     var last_activity_ns = start_ns;

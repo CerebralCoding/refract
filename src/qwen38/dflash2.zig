@@ -4020,8 +4020,8 @@ pub const AdaptiveDraftVocabController = struct {
     pub const DEFAULT_TAIL_ROWS: usize = 512;
     pub const MAX_TAIL_ROWS: usize = 4_096;
     pub const PROMPT_TAIL_WINDOW: usize = 64;
-    pub const SHRINK_STREAK: usize = 24;
-    pub const TIGHT_SHRINK_STREAK: usize = 16;
+    pub const SHRINK_STREAK: usize = 6;
+    pub const TIGHT_SHRINK_STREAK: usize = 8;
 
     pub const Tier = enum(u8) {
         tight = 0,

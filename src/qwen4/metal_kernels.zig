@@ -190,6 +190,32 @@ const MtpSampleStepParams = extern struct {
     min_cum_prob: f32,
     max_k: u32,
     slots_per_step: u32,
+    emp_step_acc: f32 = 0.0,
+    cur_verify_ms: f32 = 0.0,
+    step_draft_ms: f32 = 0.0,
+    next_verify_delta_ms: f32 = 0.0,
+};
+
+const HcDownQ4Params = extern struct {
+    m: u32,
+    down_rows: u32,
+    hc_dim: u32,
+    groups: u32,
+    lowrank: u32,
+    hc_count: u32,
+    use_combine: u32,
+    _pad0: u32 = 0,
+};
+
+const HcUpMixQ4Params = extern struct {
+    m: u32,
+    d: u32,
+    lowrank: u32,
+    groups: u32,
+    hc_count: u32,
+    seed: u32 = config_mod.HINT8_SEED,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
 };
 
 const ConvertQ4G64Params = extern struct {
@@ -755,6 +781,8 @@ pub const Qwen4KernelLib = struct {
     moe_sparse_gate_up_silu_q4_g64: Pipeline,
     moe_sparse_down_q4_g64_f16: Pipeline,
     silu_mul_rotate_f16: Pipeline,
+    hc_down_act_q4_g64: Pipeline,
+    hc_up_mix_q4_g64: Pipeline,
     matmul_q4_g64_nax_f16in_f32: ?Pipeline,
     matmul_q4_g64_stacked4_nax_f16in_f32: ?Pipeline,
     moe_grouped_gate_up_silu_q4_g64_nax: ?Pipeline,
@@ -947,6 +975,8 @@ pub const Qwen4KernelLib = struct {
             .{ .fn_name = "qwen4_moe_sparse_gate_up_silu_q4_g64", .dst_req = &lib.moe_sparse_gate_up_silu_q4_g64 },
             .{ .fn_name = "qwen4_moe_sparse_down_q4_g64_f16", .dst_req = &lib.moe_sparse_down_q4_g64_f16 },
             .{ .fn_name = "qwen4_silu_mul_rotate_f16", .dst_req = &lib.silu_mul_rotate_f16 },
+            .{ .fn_name = "qwen4_hc_down_act_q4_g64_f32", .dst_req = &lib.hc_down_act_q4_g64 },
+            .{ .fn_name = "qwen4_hc_up_mix_q4_g64_f32", .dst_req = &lib.hc_up_mix_q4_g64 },
             .{ .fn_name = "qwen4_matmul_q4_g64_nax_f16in_f32", .dst_opt = &lib.matmul_q4_g64_nax_f16in_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_matmul_q4_g64_stacked4_nax_f16in_f32", .dst_opt = &lib.matmul_q4_g64_stacked4_nax_f16in_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_q4_g64_nax", .dst_opt = &lib.moe_grouped_gate_up_silu_q4_g64_nax, .enabled = supports_nax },
@@ -973,6 +1003,8 @@ pub const Qwen4KernelLib = struct {
         if (self.moe_grouped_gate_up_silu_q4_g64_nax) |*p| p.deinit();
         if (self.matmul_q4_g64_stacked4_nax_f16in_f32) |*p| p.deinit();
         if (self.matmul_q4_g64_nax_f16in_f32) |*p| p.deinit();
+        self.hc_up_mix_q4_g64.deinit();
+        self.hc_down_act_q4_g64.deinit();
         self.silu_mul_rotate_f16.deinit();
         self.moe_sparse_down_q4_g64_f16.deinit();
         self.moe_sparse_gate_up_silu_q4_g64.deinit();
@@ -7079,6 +7111,93 @@ pub const Qwen4KernelLib = struct {
         min_step_prob: f32,
         min_cum_prob: f32,
     ) MetalError!void {
+        return self.encodeCoarse2FusedRescoreAndSampleMtpWithRateGate(
+            enc,
+            x_in,
+            x_rot,
+            coarse_w,
+            coarse_sb,
+            lm_w,
+            lm_s,
+            part_ids,
+            part_vals,
+            cand_ids,
+            rescored_vals,
+            next_tok_buf,
+            out_tokens,
+            out_top1_probs,
+            out_topk_ids,
+            out_topk_probs,
+            out_topk_lens,
+            mtp_ctrl,
+            indirect_args,
+            vocab_size,
+            d,
+            k_cands,
+            k_out,
+            prefix_len,
+            tail_start,
+            rotate_input,
+            step_idx,
+            max_k,
+            slots_per_step,
+            is_stochastic,
+            inv_temp,
+            top_p,
+            min_p,
+            u_rand,
+            min_step_prob,
+            min_cum_prob,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+    }
+
+    pub fn encodeCoarse2FusedRescoreAndSampleMtpWithRateGate(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_in: BufferSlice,
+        x_rot: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        cand_ids: BufferSlice,
+        rescored_vals: BufferSlice,
+        next_tok_buf: BufferSlice,
+        out_tokens: BufferSlice,
+        out_top1_probs: BufferSlice,
+        out_topk_ids: BufferSlice,
+        out_topk_probs: BufferSlice,
+        out_topk_lens: BufferSlice,
+        mtp_ctrl: BufferSlice,
+        indirect_args: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+        k_cands: usize,
+        k_out: usize,
+        prefix_len: usize,
+        tail_start: usize,
+        rotate_input: bool,
+        step_idx: usize,
+        max_k: usize,
+        slots_per_step: usize,
+        is_stochastic: bool,
+        inv_temp: f32,
+        top_p: f32,
+        min_p: f32,
+        u_rand: f32,
+        min_step_prob: f32,
+        min_cum_prob: f32,
+        emp_step_acc: f32,
+        cur_verify_ms: f32,
+        step_draft_ms: f32,
+        next_verify_delta_ms: f32,
+    ) MetalError!void {
         if (vocab_size == 0 or d == 0 or (d % 64) != 0 or k_cands == 0 or k_cands > 32) {
             return error.InvalidThreadgroupSize;
         }
@@ -7140,6 +7259,10 @@ pub const Qwen4KernelLib = struct {
             .min_cum_prob = min_cum_prob,
             .max_k = @intCast(max_k),
             .slots_per_step = @intCast(slots_per_step),
+            .emp_step_acc = emp_step_acc,
+            .cur_verify_ms = cur_verify_ms,
+            .step_draft_ms = step_draft_ms,
+            .next_verify_delta_ms = next_verify_delta_ms,
         };
         try enc.dispatchThreadgroups(
             &self.rescore_sort_sample_mtp_f32,
@@ -7926,6 +8049,70 @@ pub const Qwen4KernelLib = struct {
                 sorted_down.binding(5),
             },
             &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeHcDownActQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        normed_rot: BufferSlice,
+        w: BufferSlice,
+        sb: BufferSlice,
+        low_out: BufferSlice,
+        inject_out: BufferSlice,
+        m: usize,
+        down_rows: usize,
+        hc_dim: usize,
+        lowrank: usize,
+        hc_count: usize,
+        use_combine: bool,
+    ) MetalError!void {
+        if (m == 0 or m > 8 or down_rows == 0 or hc_dim == 0 or (hc_dim % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = HcDownQ4Params{
+            .m = @intCast(m),
+            .down_rows = @intCast(down_rows),
+            .hc_dim = @intCast(hc_dim),
+            .groups = @intCast(hc_dim / 64),
+            .lowrank = @intCast(lowrank),
+            .hc_count = @intCast(hc_count),
+            .use_combine = if (use_combine) 1 else 0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.hc_down_act_q4_g64,
+            .{ @intCast((down_rows + 1) / 2), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ normed_rot.binding(0), w.binding(1), sb.binding(2), low_out.binding(3), inject_out.binding(4) },
+            &.{BytesBinding.fromValue(HcDownQ4Params, &params, 5)},
+        );
+    }
+
+    pub fn encodeHcUpMixQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        hc_low: BufferSlice,
+        w_up: BufferSlice,
+        sb_up: BufferSlice,
+        normed: BufferSlice,
+        mixed_out: BufferSlice,
+        m: usize,
+        d: usize,
+        lowrank: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        if (m == 0 or m > 8 or d == 0 or lowrank == 0 or (lowrank % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = HcUpMixQ4Params{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .lowrank = @intCast(lowrank),
+            .groups = @intCast(lowrank / 64),
+            .hc_count = @intCast(hc_count),
+        };
+        try enc.dispatchThreadgroups(
+            &self.hc_up_mix_q4_g64,
+            .{ @intCast((d + 15) / 16), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ hc_low.binding(0), w_up.binding(1), sb_up.binding(2), normed.binding(3), mixed_out.binding(4) },
+            &.{BytesBinding.fromValue(HcUpMixQ4Params, &params, 5)},
         );
     }
 };

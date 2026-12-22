@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 
-#define REFRACT_MTL4_CONST_INIT_CAP (256ULL * 1024ULL)
+#define REFRACT_MTL4_CONST_INIT_CAP (1024ULL * 1024ULL)
 
 typedef void (*RefractSetAddressFn)(id, SEL, MTLGPUAddress, NSUInteger);
 typedef void (*RefractSetPipeFn)(id, SEL, id<MTLComputePipelineState>);
