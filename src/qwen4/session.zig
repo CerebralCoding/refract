@@ -7462,6 +7462,31 @@ pub const Qwen4MetalSession = struct {
         out: BufferSlice,
         m: usize,
     ) MetalError!void {
+        if (m > 8 and self.qwen4_kernels.hasQ4Nax()) {
+            const x_f16_cap: usize = @intCast(self.x_i8_buf.logical_bytes / (w.cols * @sizeOf(f16)));
+            const max_strip: usize = @max(@as(usize, 1), x_f16_cap);
+            var off: usize = 0;
+            while (off < m) {
+                const strip = @min(max_strip, m - off);
+                const x_sl = BufferSlice.at(x.buffer, x.offset + @as(u64, @intCast(off * w.cols * @sizeOf(f32))));
+                const o_sl = BufferSlice.at(out.buffer, out.offset + @as(u64, @intCast(off * w.rows_per_expert * @sizeOf(f32))));
+                try self.qwen4_kernels.encodeRotateHint8B256F16(enc, x_sl, BufferSlice.whole(&self.x_i8_buf), strip, w.cols, w.seed);
+                enc.memoryBarrier();
+                try self.qwen4_kernels.encodeMatmulQ4G64NaxF16InF32(
+                    enc,
+                    BufferSlice.whole(&self.x_i8_buf),
+                    w.weightsSlice(),
+                    w.sbSlice(),
+                    o_sl,
+                    strip,
+                    w.rows_per_expert,
+                    w.cols,
+                );
+                off += strip;
+                if (off < m) enc.memoryBarrier();
+            }
+            return;
+        }
         const x_rot_floats: usize = @intCast(self.x_rot_buf.logical_bytes / @sizeOf(f32));
         const max_strip: usize = @max(@as(usize, 1), x_rot_floats / w.cols);
         var off: usize = 0;
@@ -7497,6 +7522,39 @@ pub const Qwen4MetalSession = struct {
         out3: ?BufferSlice,
         m: usize,
     ) MetalError!void {
+        if (m > 8 and self.qwen4_kernels.hasQ4Nax()) {
+            const x_f16_cap: usize = @intCast(self.x_i8_buf.logical_bytes / (bank.cols * @sizeOf(f16)));
+            const max_strip: usize = @max(@as(usize, 1), x_f16_cap);
+            var off: usize = 0;
+            while (off < m) {
+                const strip = @min(max_strip, m - off);
+                const x_sl = BufferSlice.at(x.buffer, x.offset + @as(u64, @intCast(off * bank.cols * @sizeOf(f32))));
+                const o0 = BufferSlice.at(out0.buffer, out0.offset + @as(u64, @intCast(off * bank.slice_rows[0] * @sizeOf(f32))));
+                const o1: ?BufferSlice = if (out1) |b| BufferSlice.at(b.buffer, b.offset + @as(u64, @intCast(off * bank.slice_rows[1] * @sizeOf(f32)))) else null;
+                const o2: ?BufferSlice = if (out2) |b| BufferSlice.at(b.buffer, b.offset + @as(u64, @intCast(off * bank.slice_rows[2] * @sizeOf(f32)))) else null;
+                const o3: ?BufferSlice = if (out3) |b| BufferSlice.at(b.buffer, b.offset + @as(u64, @intCast(off * bank.slice_rows[3] * @sizeOf(f32)))) else null;
+                try self.qwen4_kernels.encodeRotateHint8B256F16(enc, x_sl, BufferSlice.whole(&self.x_i8_buf), strip, bank.cols, bank.seed);
+                enc.memoryBarrier();
+                try self.qwen4_kernels.encodeMatmulQ4G64Stacked4NaxF16InF32(
+                    enc,
+                    BufferSlice.whole(&self.x_i8_buf),
+                    bank.weightsSlice(),
+                    bank.sbSlice(),
+                    o0,
+                    o1,
+                    o2,
+                    o3,
+                    strip,
+                    bank.cols,
+                    bank.num_slices,
+                    bank.slice_rows,
+                    bank.sb_elem_offsets,
+                );
+                off += strip;
+                if (off < m) enc.memoryBarrier();
+            }
+            return;
+        }
         const x_rot_floats: usize = @intCast(self.x_rot_buf.logical_bytes / @sizeOf(f32));
         const max_strip: usize = @max(@as(usize, 1), x_rot_floats / bank.cols);
         var off: usize = 0;
@@ -12309,6 +12367,170 @@ pub const Qwen4MetalSession = struct {
         const hc_dim = cfg.hcDim();
 
         try self.encodeHcForward(enc, &q4.mlp_hc, seq_len, false);
+
+        // Full-chunk M5 NAX Q4-G64 prefill path (M > 8): reuses existing scratch buffers (0 extra VRAM!),
+        // running ALL 4096 tokens in ONE pass instead of 32 x 128-token SIMT strips!
+        if (seq_len > 8 and self.qwen4_kernels.hasQ4Nax() and
+            ((d + 127) / 128) <= 1023 and ((cfg.moe_intermediate_size + 127) / 128) <= 1023)
+        {
+            const x_f16_cap: usize = @intCast(self.x_i8_buf.logical_bytes / (d * @sizeOf(f16)));
+            const act_rot_buf: *const Buffer = if (self.moe_sorted_x_i8.logical_bytes >= self.moe_act_rot.logical_bytes)
+                &self.moe_sorted_x_i8
+            else
+                &self.moe_act_rot;
+            const act_rot_cap: usize = @intCast(act_rot_buf.logical_bytes / (cfg.num_experts_per_tok * cfg.moe_intermediate_size * @sizeOf(f16)));
+            const sh_rot_buf: *const Buffer = if (self.sub_out.logical_bytes >= self.moe_sh_act_rot.logical_bytes)
+                &self.sub_out
+            else
+                &self.moe_sh_act_rot;
+            const sh_rot_cap: usize = @intCast(sh_rot_buf.logical_bytes / (cfg.shared_expert_intermediate_size * @sizeOf(f16)));
+            const nax_strip_cap: usize = @max(@as(usize, 1), @min(x_f16_cap, @min(act_rot_cap, sh_rot_cap)));
+
+            var tok_off: usize = 0;
+            while (tok_off < seq_len) {
+                const chunk = @min(nax_strip_cap, seq_len - tok_off);
+                const chunk_pairs = chunk * cfg.num_experts_per_tok;
+                const x_in = BufferSlice.at(&self.mixed_buf, @intCast(tok_off * d * @sizeOf(f32)));
+                const hc_inj_in = BufferSlice.at(&self.hc_inject, @intCast(tok_off * hc * @sizeOf(f32)));
+                const hyp_in = BufferSlice.at(&self.hyper_buf, @intCast(tok_off * hc_dim * @sizeOf(f32)));
+
+                // Wave 1: FWHT-256 -> FP16 into x_i8_buf || Router Top-K
+                try self.qwen4_kernels.encodeRotateHint8B256F16(enc, x_in, BufferSlice.whole(&self.x_i8_buf), chunk, d, HINT8_SEED);
+                try self.qwen4_kernels.encodeMoeRouter(
+                    enc,
+                    x_in,
+                    BufferSlice.whole(&q4.router_gate),
+                    BufferSlice.whole(&q4.shared_expert_gate),
+                    BufferSlice.whole(&self.moe_router_logits),
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    chunk,
+                    d,
+                    cfg.num_experts,
+                    cfg.num_experts_per_tok,
+                );
+                enc.memoryBarrier();
+
+                // Wave 2: Bucket Sort (NAX 128-col indirect grids) || Shared Gate+Up NAX
+                try self.qwen4_kernels.encodeMoeBucketSortWithIndirectQ4Nax(
+                    enc,
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_slot_to_sorted),
+                    BufferSlice.whole(&self.moe_worklist),
+                    chunk,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts,
+                    cfg.num_experts_per_tok,
+                );
+                try self.qwen4_kernels.encodeMatmulQ4G64Stacked4NaxF16InF32(
+                    enc,
+                    BufferSlice.whole(&self.x_i8_buf),
+                    q4.shared_gate_up_bank.weightsSlice(),
+                    q4.shared_gate_up_bank.sbSlice(),
+                    BufferSlice.whole(&self.moe_sh_act),
+                    BufferSlice.whole(&self.moe_sh_up_tmp),
+                    null,
+                    null,
+                    chunk,
+                    q4.shared_gate_up_bank.cols,
+                    q4.shared_gate_up_bank.num_slices,
+                    q4.shared_gate_up_bank.slice_rows,
+                    q4.shared_gate_up_bank.sb_elem_offsets,
+                );
+                enc.memoryBarrier();
+
+                // Wave 3: Routed Gate+Up+SiLU NAX (gathers x_i8_buf inline!) || Shared SiLU*Up + FWHT-256 -> FP16
+                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluQ4G64NaxIndirect(
+                    enc,
+                    BufferSlice.whole(&self.x_i8_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_worklist),
+                    q4.experts_gate.weightsSlice(),
+                    q4.experts_gate.sbSlice(),
+                    q4.experts_up.weightsSlice(),
+                    q4.experts_up.sbSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    chunk,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+                try self.qwen4_kernels.encodeSiluMulRotateF16(
+                    enc,
+                    BufferSlice.whole(&self.moe_sh_act),
+                    BufferSlice.whole(&self.moe_sh_up_tmp),
+                    BufferSlice.whole(sh_rot_buf),
+                    chunk,
+                    cfg.shared_expert_intermediate_size,
+                    HINT8_SEED,
+                );
+                enc.memoryBarrier();
+
+                // Wave 4: Routed Act FWHT-256 -> FP16 || Shared Down NAX
+                try self.qwen4_kernels.encodeRotateHint8B256F16(
+                    enc,
+                    BufferSlice.whole(&self.moe_act),
+                    BufferSlice.whole(act_rot_buf),
+                    chunk_pairs,
+                    cfg.moe_intermediate_size,
+                    HINT8_SEED,
+                );
+                try self.qwen4_kernels.encodeMatmulQ4G64NaxF16InF32(
+                    enc,
+                    BufferSlice.whole(sh_rot_buf),
+                    q4.shared_down.weightsSlice(),
+                    q4.shared_down.sbSlice(),
+                    BufferSlice.whole(&self.moe_sh_down),
+                    chunk,
+                    d,
+                    cfg.shared_expert_intermediate_size,
+                );
+                enc.memoryBarrier();
+
+                // Wave 5: Routed Down NAX -> FP16 sorted_down
+                try self.qwen4_kernels.encodeMoeGroupedDownQ4G64NaxF16Indirect(
+                    enc,
+                    BufferSlice.whole(act_rot_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_worklist),
+                    q4.experts_down.weightsSlice(),
+                    q4.experts_down.sbSlice(),
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    chunk,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+                enc.memoryBarrier();
+
+                // Wave 6: Gather + Reduce + HC Inject
+                try self.qwen4_kernels.encodeMoeGatherReduceHcInjectF16(
+                    enc,
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    BufferSlice.whole(&self.moe_slot_to_sorted),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    BufferSlice.whole(&self.moe_sh_down),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    hc_inj_in,
+                    hyp_in,
+                    chunk,
+                    d,
+                    cfg.num_experts_per_tok,
+                    hc,
+                );
+                enc.memoryBarrier();
+
+                tok_off += chunk;
+            }
+            return;
+        }
 
         const x_rot_cap: usize = @intCast(self.x_rot_buf.logical_bytes / (d * @sizeOf(f32)));
         const moe_act_f16_cap: usize = @intCast(self.moe_act_rot.logical_bytes / (cfg.num_experts_per_tok * cfg.moe_intermediate_size * @sizeOf(f16)));

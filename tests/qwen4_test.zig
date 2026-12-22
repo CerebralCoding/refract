@@ -7687,11 +7687,11 @@ test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>
             .{ .n = 256, .k = 2048, .m = 1 },
             .{ .n = 256, .k = 2048, .m = 3 },
             .{ .n = 256, .k = 2048, .m = 6 },
-            .{ .n = 256, .k = 2048, .m = 12 },
+            .{ .n = 320, .k = 2048, .m = 40 },
             .{ .n = 256, .k = 512, .m = 1 },
             .{ .n = 256, .k = 512, .m = 3 },
             .{ .n = 256, .k = 512, .m = 6 },
-            .{ .n = 256, .k = 512, .m = 12 },
+            .{ .n = 320, .k = 512, .m = 40 },
         };
         var rng_mat = refract.generation.SplitMix64.init(0x5140_C0DE);
         for (gemv_cases) |gc| {
@@ -7713,11 +7713,19 @@ test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>
             const x_sl = (try x_buf.asSliceMut(f32))[0 .. gc.m * gc.k];
             for (x_sl) |*v| v.* = @floatCast((rng_mat.nextUnitF64() - 0.5) * 2.0);
 
+            var x_f16_buf = try device.allocShared(gc.m * gc.k * @sizeOf(f16));
+            defer x_f16_buf.deinit();
+            const x_f16_sl = (try x_f16_buf.asSliceMut(f16))[0 .. gc.m * gc.k];
+            for (x_sl, x_f16_sl) |v, *d| d.* = @floatCast(v);
+
             var out_h8 = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
             defer out_h8.deinit();
             var out_q4 = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
             defer out_q4.deinit();
+            var out_nax = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
+            defer out_nax.deinit();
 
+            const run_nax = (gc.m > 8 and q4_k.hasQ4Nax());
             var cmd = try device.beginCommandBuffer();
             defer cmd.deinit();
             {
@@ -7746,6 +7754,18 @@ test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>
                     gc.n,
                     gc.k,
                 );
+                if (run_nax) {
+                    try q4_k.encodeMatmulQ4G64NaxF16InF32(
+                        &enc,
+                        metal.BufferSlice.whole(&x_f16_buf),
+                        w_q4.weightsSlice(),
+                        w_q4.sbSlice(),
+                        metal.BufferSlice.whole(&out_nax),
+                        gc.m,
+                        gc.n,
+                        gc.k,
+                    );
+                }
                 enc.end();
             }
             _ = try cmd.commitAndWait(null, "qwen4_q4_gemv_parity");
@@ -7754,6 +7774,11 @@ test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>
             const q4_y = (try out_q4.asSliceConst(f32))[0 .. gc.m * gc.n];
             const cos_y = cosineSimilarity(ref_y, q4_y);
             try testing.expect(cos_y >= 0.994);
+            if (run_nax) {
+                const nax_y = (try out_nax.asSliceConst(f32))[0 .. gc.m * gc.n];
+                const cos_nax = cosineSimilarity(ref_y, nax_y);
+                try testing.expect(cos_nax >= 0.994);
+            }
         }
 
         // 2. Full MTP Layer Test with D=1024 (uint4 path), moe_ff=512 (paired 2-expert path), E=32, K=4:
@@ -7815,6 +7840,7 @@ test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>
         defer mw_q4.deinit();
 
         const mtp_bytes_before = mw_q4.mtp.?.gpuBytes();
+        const drv_before = device.driverCurrentAllocatedBytes();
         const t0_ns = metal.profiler.hostTimeNs();
         try mw_q4.compressMtpToQ4(&device, &q4_k);
         const compress_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0_ns)) / 1e6;
@@ -7822,9 +7848,12 @@ test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>
         // Idempotent second call must be a no-op with 0 buffer leaks!
         try mw_q4.compressMtpToQ4(&device, &q4_k);
         const mtp_bytes_after = mw_q4.mtp.?.gpuBytes();
+        const drv_after = device.driverCurrentAllocatedBytes();
 
-        // Must cut MTP VRAM substantially (~40%+ reduction on E=32, ~43%+ on 35B E=256) and finish in < 50 ms!
+        // Must cut BOTH tracked MTP VRAM and real Metal driver allocated bytes substantially (~40%+ on E=32, ~43%+ on 35B)!
         try testing.expect(mtp_bytes_after * 100 < mtp_bytes_before * 65);
+        try testing.expect(drv_after < drv_before);
+        try testing.expect(drv_before - drv_after >= (mtp_bytes_before - mtp_bytes_after) * 3 / 4);
         try testing.expect(compress_ms < 50.0);
 
         var sess_h8 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw_h8, .{
