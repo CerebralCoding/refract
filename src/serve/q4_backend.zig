@@ -177,13 +177,13 @@ pub const Qwen4ContinuousBatch = struct {
     }
 
     fn activeDFlash2(self: *Qwen4ContinuousBatch) ?*qwen38.dflash2.DFlash2MetalSession {
-        if (self.engine.config.draft_mode != .cascade) return null;
+        if (self.engine.config.draft_mode != .cascade and self.engine.config.draft_mode != .dflash2) return null;
         if (self.engine.dflash2_session) |*df| return df;
         return null;
     }
 
     fn useSuffix(self: *const Qwen4ContinuousBatch) bool {
-        return self.engine.config.draft_mode == .cascade;
+        return self.engine.config.draft_mode == .cascade or self.engine.config.draft_mode == .suffix;
     }
 
     fn ensureTapsConfigured(self: *Qwen4ContinuousBatch) !void {
@@ -1554,28 +1554,10 @@ pub const DFlash2VerifyKController = struct {
     }
 
     /// Context-aware MTP / DFlash-2 router:
-    /// - At `ctx_len >= MTP_LONG_CTX_THRESHOLD` (beyond DFlash-2's 2K sliding window), prefers
-    ///   native Qwen4 MTP-N (full 1M QSA attention + ~0.47 ms/step coarse-2 lm_head), probing
-    ///   DFlash-2 periodically (`MTP_LONG_CTX_PROBE_INTERVAL`) so repetitive code/JSON bursts can
-    ///   still leap with `K=7..15` while hot (`long_ctx_df_hot`).
-    /// - At `ctx_len < MTP_LONG_CTX_THRESHOLD`, uses DFlash-2 primary with MTP fallback on novel streaks.
+    /// Keeps DFlash-2 primary across all context lengths (including long-context drafters such as
+    /// `incoai/Qwen4-35B-A3B-DFlash2`) and only falls back to MTP on sustained novel stalls.
     pub fn shouldUseMtpForContext(self: *DFlash2VerifyKController, has_mtp: bool, ctx_len: usize) bool {
-        if (!has_mtp) return false;
-        if (ctx_len >= MTP_LONG_CTX_THRESHOLD) {
-            if (self.long_ctx_df_hot) return false;
-            if (!self.mtp_active) {
-                self.mtp_active = true;
-                self.mtp_steps_since_probe = 0;
-                self.mtp_zero_streak = 0;
-                return true;
-            }
-            if (self.mtp_steps_since_probe >= MTP_LONG_CTX_PROBE_INTERVAL) {
-                self.mtp_steps_since_probe = 0;
-                return false;
-            }
-            return true;
-        }
-        self.long_ctx_df_hot = false;
+        _ = ctx_len;
         return self.shouldUseMtp(has_mtp);
     }
 
@@ -1820,8 +1802,9 @@ pub const Qwen4ServeEngine = struct {
         rfrt_path: []const u8,
         cfg: Qwen4ServeConfig,
     ) !*Qwen4ServeEngine {
-        if (cfg.draft_mode != .cascade and cfg.draft_mode != .none) {
-            return error.InvalidConfig;
+        switch (cfg.draft_mode) {
+            .none, .suffix, .dflash2, .mtp, .cascade => {},
+            else => return error.InvalidConfig,
         }
 
         const self = try allocator.create(Qwen4ServeEngine);
@@ -1832,15 +1815,29 @@ pub const Qwen4ServeEngine = struct {
         var q38_kernels = try qwen38.Qwen38KernelLib.init(device);
         errdefer q38_kernels.deinit();
 
-        var weights = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, device, dir, io, rfrt_path);
+        const mtp_policy: qwen4.Qwen4MetalWeights.MtpLoadPolicy = switch (cfg.draft_mode) {
+            .mtp => .always,
+            .cascade => if (cfg.dflash2_dir != null) .never else .only_if_no_dflash2,
+            .none, .suffix, .dflash2 => .never,
+            else => .never,
+        };
+        var weights = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, device, dir, io, rfrt_path, .{
+            .mtp_policy = mtp_policy,
+        });
         errdefer weights.deinit();
-        try weights.ensureMtpCoarseLmHead(device, &q4_kernels);
+        if (weights.mtp != null) {
+            try weights.ensureMtpCoarseLmHead(device, &q4_kernels);
+        }
 
-        const has_mtp_weights: bool = if (@hasField(qwen4.Qwen4Config, "has_mtp"))
-            weights.config.has_mtp
-        else
-            false;
-        const want_dflash2 = (cfg.draft_mode == .cascade) and (cfg.dflash2_dir != null or weights.config.has_dflash2);
+        const has_mtp_weights = weights.mtp != null;
+        const want_dflash2 = (cfg.draft_mode == .cascade or cfg.draft_mode == .dflash2) and
+            (cfg.dflash2_dir != null or weights.config.has_dflash2);
+        if (cfg.draft_mode == .dflash2 and !want_dflash2) {
+            return error.InvalidConfig;
+        }
+        if (cfg.draft_mode == .mtp and !has_mtp_weights) {
+            return error.InvalidConfig;
+        }
         if (cfg.draft_mode == .cascade and !want_dflash2 and !has_mtp_weights) {
             return error.InvalidConfig;
         }
@@ -1974,7 +1971,7 @@ pub const Qwen4ServeEngine = struct {
         dw: qwen38.dflash2.DFlash2MetalWeights,
         draft_mode: DraftMode,
     ) !void {
-        if (draft_mode != .cascade) return error.InvalidConfig;
+        if (draft_mode != .cascade and draft_mode != .dflash2) return error.InvalidConfig;
         if (dw.config.hidden_size != self.weights.config.hidden_size or
             dw.config.vocab_size != self.weights.config.vocab_size)
         {
@@ -2327,7 +2324,9 @@ pub const Qwen4ServeEngine = struct {
                 },
             );
         }
-        if (self.config.draft_mode == .cascade and self.dflash2_weights != null) {
+        const guest_use_dflash2 = (self.config.draft_mode == .cascade or self.config.draft_mode == .dflash2);
+        const guest_use_suffix = (self.config.draft_mode == .cascade or self.config.draft_mode == .suffix);
+        if (guest_use_dflash2 and self.dflash2_weights != null) {
             if (self.guest_dflash2_session == null) {
                 self.guest_dflash2_session = try qwen38.dflash2.DFlash2MetalSession.init(
                     self.allocator,
@@ -2344,12 +2343,12 @@ pub const Qwen4ServeEngine = struct {
                     },
                 );
             }
-            if (self.guest_suffix_drafter == null) {
-                self.guest_suffix_drafter = try suffix_draft.AdaptiveSuffixDrafter.init(self.allocator, .{
-                    .max_draft = QWEN4_MAX_VERIFY - 1,
-                    .enable_cross_turn = false,
-                });
-            }
+        }
+        if (guest_use_suffix and self.guest_suffix_drafter == null) {
+            self.guest_suffix_drafter = try suffix_draft.AdaptiveSuffixDrafter.init(self.allocator, .{
+                .max_draft = QWEN4_MAX_VERIFY - 1,
+                .enable_cross_turn = false,
+            });
         }
         return &self.guest_session.?;
     }
@@ -2514,11 +2513,15 @@ pub const Qwen4ServeEngine = struct {
 
         const has_penalties = req.sampling.hasPenalties();
         const has_images = req.preprocessed_images.len > 0;
+        const allow_dflash2 = (self.config.draft_mode == .cascade or self.config.draft_mode == .dflash2);
+        const allow_suffix = (self.config.draft_mode == .cascade or self.config.draft_mode == .suffix);
         var df_opt: ?*qwen38.dflash2.DFlash2MetalSession = if (is_guest)
-            (if (self.config.draft_mode == .cascade and self.guest_dflash2_session != null) &self.guest_dflash2_session.? else null)
+            (if (allow_dflash2 and self.guest_dflash2_session != null) &self.guest_dflash2_session.? else null)
         else
-            (if (self.config.draft_mode == .cascade and self.dflash2_session != null) &self.dflash2_session.? else null);
-        const suf_drafter_opt: ?*suffix_draft.AdaptiveSuffixDrafter = if (is_guest)
+            (if (allow_dflash2 and self.dflash2_session != null) &self.dflash2_session.? else null);
+        const suf_drafter_opt: ?*suffix_draft.AdaptiveSuffixDrafter = if (!allow_suffix)
+            null
+        else if (is_guest)
             (if (self.guest_suffix_drafter != null) &self.guest_suffix_drafter.? else null)
         else
             &self.suffix_drafter;
@@ -2528,8 +2531,10 @@ pub const Qwen4ServeEngine = struct {
                 if (!is_guest) self.dflash2_synced = true;
             }
         }
+        var keep_dflash2_synced = df_opt != null and (is_guest or self.dflash2_synced);
+        const allow_mtp = (self.config.draft_mode == .mtp) or (self.config.draft_mode == .cascade and !keep_dflash2_synced);
         const has_mtp_decl = comptime @hasDecl(qwen4.Qwen4MetalSession, "hasMtp");
-        const has_mtp = if (has_mtp_decl) sess.hasMtp() else false;
+        const has_mtp = if (has_mtp_decl) (allow_mtp and sess.hasMtp()) else false;
         if (has_mtp_decl and has_mtp) {
             sess.setMtpEnabled(true);
         }
@@ -2537,8 +2542,7 @@ pub const Qwen4ServeEngine = struct {
             sess.setMtpEnabled(false);
         };
 
-        var keep_dflash2_synced = df_opt != null and (is_guest or self.dflash2_synced);
-        const use_spec = (keep_dflash2_synced or (self.config.draft_mode == .cascade and has_mtp)) and
+        const use_spec = (keep_dflash2_synced or has_mtp or suf_drafter_opt != null) and
             req.mask == null and
             !req.return_logprobs and
             req.think_budget == null;

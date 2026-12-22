@@ -681,6 +681,16 @@ pub const Qwen4MetalWeights = struct {
         };
     }
 
+    pub const MtpLoadPolicy = enum {
+        always,
+        only_if_no_dflash2,
+        never,
+    };
+
+    pub const LoadOptions = struct {
+        mtp_policy: MtpLoadPolicy = .always,
+    };
+
     /// Loads a `qwen4-moe` HINT8-B256 `.rfrt` checkpoint directly into Metal unified memory using
     /// 8 parallel `pread` workers for Zone 0 (GPU weights + optional 27-layer Vision tower)
     /// and zero-copy `mmap` for Zone 1 (CPU Engram tables).
@@ -690,6 +700,17 @@ pub const Qwen4MetalWeights = struct {
         dir: Io.Dir,
         io: Io,
         rfrt_path: []const u8,
+    ) !Qwen4MetalWeights {
+        return loadFromRfrtWithOpts(allocator, device, dir, io, rfrt_path, .{});
+    }
+
+    pub fn loadFromRfrtWithOpts(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        dir: Io.Dir,
+        io: Io,
+        rfrt_path: []const u8,
+        opts: LoadOptions,
     ) !Qwen4MetalWeights {
         var rfrt = try Q4RfrtFile.open(allocator, dir, io, rfrt_path);
         errdefer rfrt.deinit();
@@ -1066,7 +1087,12 @@ pub const Qwen4MetalWeights = struct {
 
         var mtp: ?MetalMtpWeights = null;
         errdefer if (mtp) |*m| m.deinit();
-        if (cfg.has_mtp and rfrt.find("mtp.pre_fc_norm_emb") != null) {
+        const want_mtp = switch (opts.mtp_policy) {
+            .always => true,
+            .only_if_no_dflash2 => !cfg.has_dflash2,
+            .never => false,
+        };
+        if (want_mtp and cfg.has_mtp and rfrt.find("mtp.pre_fc_norm_emb") != null) {
             var pne = try loader.queueBuf("mtp.pre_fc_norm_emb", .bf16);
             errdefer pne.deinit();
             var pnh = try loader.queueBuf("mtp.pre_fc_norm_hid", .bf16);

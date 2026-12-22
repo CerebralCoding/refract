@@ -820,7 +820,7 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
         try qwen4.rfrt_io.writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, tmp_path, &host_w, &df_host);
         defer dir.deleteFile(io, tmp_path) catch {};
 
-        // Obsolete / losing draft modes (`mtp`, `suffix`, `dflash2`) MUST be rejected cleanly!
+        // Missing-weight / unsupported draft modes MUST be rejected cleanly!
         try testing.expectError(
             error.InvalidConfig,
             refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
@@ -832,12 +832,12 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             error.InvalidConfig,
             refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
                 .max_context_tokens = 256,
-                .draft_mode = .suffix,
+                .draft_mode = .external,
             }),
         );
         try testing.expectError(
             error.InvalidConfig,
-            refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, base_path, .{
                 .max_context_tokens = 256,
                 .draft_mode = .dflash2,
             }),
@@ -2132,7 +2132,7 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
             defer ref_engine.destroy();
             try testing.expect(!ref_engine.hasDFlash2());
 
-            // CLI argument validation: convert-qwen4 accepts `--dflash2-dir`, generate-qwen4 accepts ONLY `cascade|none` and rejects `--mtp` / `mtp` / `suffix` / `dflash2`!
+            // CLI argument validation: convert-qwen4 accepts `--dflash2-dir`, generate-qwen4 accepts `cascade|dflash2|mtp|suffix|none` and rejects `--mtp` / `external`!
             {
                 const conv_args = [_][]const u8{ "convert-qwen4", "--source", "src_dir", "--output", "out.rfrt", "--dflash2-dir", "df_dir" };
                 const conv_cmd = try refract.cli.parseArgs(&conv_args);
@@ -2146,17 +2146,23 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
                 const cmd_none = try refract.cli.parseArgs(&ok_none);
                 try testing.expectEqual(qwen38.DraftMode.none, cmd_none.generate_qwen4.draft_mode);
 
+                const ok_mtp = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "mtp" };
+                const cmd_mtp = try refract.cli.parseArgs(&ok_mtp);
+                try testing.expectEqual(qwen38.DraftMode.mtp, cmd_mtp.generate_qwen4.draft_mode);
+
+                const ok_suf = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "suffix" };
+                const cmd_suf = try refract.cli.parseArgs(&ok_suf);
+                try testing.expectEqual(qwen38.DraftMode.suffix, cmd_suf.generate_qwen4.draft_mode);
+
+                const ok_df = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "dflash2" };
+                const cmd_df = try refract.cli.parseArgs(&ok_df);
+                try testing.expectEqual(qwen38.DraftMode.dflash2, cmd_df.generate_qwen4.draft_mode);
+
                 const bad_mtp_flag = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--mtp" };
                 try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_mtp_flag));
 
-                const bad_mtp_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "mtp" };
-                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_mtp_mode));
-
-                const bad_suf_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "suffix" };
-                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_suf_mode));
-
-                const bad_df_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "dflash2" };
-                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_df_mode));
+                const bad_ext_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "external" };
+                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_ext_mode));
             }
 
             const Sink = struct {
@@ -6827,6 +6833,116 @@ test "QWEN4-27: Zero-copy GPU PLE Engram gather + 2-bit coarse lm_head exact HIN
         try testing.expect(sess_c.pending_commit_replay == null);
         try testing.expect(cosineSimilarity(ref_next, gpu_next) >= 0.9999);
         try testing.expectEqual(argmaxF32(ref_next), argmaxF32(gpu_next));
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-28: Qwen4 MtpLoadPolicy, all 5 draft modes (none/suffix/dflash2/mtp/cascade), long-ctx DFlash-2 priority, & lossless parity (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    // 1. Long-context DFlash-2 controller stays primary at >= 4K context (no forced MTP takeover)
+    {
+        var ctrl = refract.serve.q4_backend.DFlash2VerifyKController{};
+        try testing.expect(!ctrl.shouldUseMtpForContext(true, 16384));
+        try testing.expect(!ctrl.shouldUseMtpForContext(true, 65536));
+    }
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.has_mtp = true;
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2828_1111);
+        defer host_w.deinit();
+        var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, makeTinyDFlash2Config(&cfg), 0x2828_DF02);
+        defer df_host.deinit();
+
+        const tmp_path = "zig-out/test-qwen4-28-modes.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, tmp_path, &host_w, &df_host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        // 2. Verify MtpLoadPolicy gating directly
+        {
+            var w_never = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .never });
+            defer w_never.deinit();
+            try testing.expect(w_never.mtp == null);
+            try testing.expect(w_never.mtp_coarse_lm_head == null);
+
+            var w_only = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .only_if_no_dflash2 });
+            defer w_only.deinit();
+            try testing.expect(w_only.mtp == null);
+
+            var w_always = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .always });
+            defer w_always.deinit();
+            try testing.expect(w_always.mtp != null);
+        }
+
+        // 3. Verify all 5 draft modes in Qwen4ServeEngine produce bit-identical greedy output
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        const Case = struct {
+            mode: qwen38.DraftMode,
+            expect_df: bool,
+            expect_mtp: bool,
+        };
+        const cases = [_]Case{
+            .{ .mode = .none, .expect_df = false, .expect_mtp = false },
+            .{ .mode = .suffix, .expect_df = false, .expect_mtp = false },
+            .{ .mode = .dflash2, .expect_df = true, .expect_mtp = false },
+            .{ .mode = .cascade, .expect_df = true, .expect_mtp = false },
+            .{ .mode = .mtp, .expect_df = false, .expect_mtp = true },
+        };
+
+        var ref_toks: ?[]u32 = null;
+        defer if (ref_toks) |rt| allocator.free(rt);
+
+        for (cases) |tc| {
+            var engine = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 128,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = tc.mode,
+                .draft_k = 7,
+            });
+            defer engine.destroy();
+            try testing.expectEqual(tc.expect_df, engine.hasDFlash2());
+            try testing.expectEqual(tc.expect_mtp, engine.hasMtp());
+
+            var sink = Sink{ .alloc = allocator };
+            defer sink.toks.deinit(allocator);
+            const out = try engine.runRequest(.{
+                .prompt = &prompt,
+                .max_new_tokens = 8,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 8), out.tokens_emitted);
+            try testing.expectEqual(@as(usize, 8), sink.toks.items.len);
+            if (ref_toks) |rt| {
+                try testing.expectEqualSlices(u32, rt, sink.toks.items);
+            } else {
+                ref_toks = try allocator.dupe(u32, sink.toks.items);
+            }
+        }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
