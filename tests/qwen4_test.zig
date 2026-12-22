@@ -3907,8 +3907,6 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             defer allocator.free(conv_w);
             const conv_in = try allocator.alloc(f32, conv_dim * 4);
             defer allocator.free(conv_in);
-            const z_in = try allocator.alloc(f32, m_cap * val_dim);
-            defer allocator.free(z_in);
             const a_in = try allocator.alloc(f32, m_cap * nv);
             defer allocator.free(a_in);
             const b_in = try allocator.alloc(f32, m_cap * nv);
@@ -3917,20 +3915,16 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             defer allocator.free(a_log);
             const dt_bias = try allocator.alloc(f32, nv);
             defer allocator.free(dt_bias);
-            const norm_w = try allocator.alloc(f32, hd);
-            defer allocator.free(norm_w);
             const state_init = try allocator.alloc(f32, nv * hd * hd);
             defer allocator.free(state_init);
 
             for (qkv) |*v| v.* = (rand.float(f32) - 0.5) * 0.8;
             for (conv_w) |*v| v.* = (rand.float(f32) - 0.5) * 0.4;
             for (conv_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.5;
-            for (z_in) |*v| v.* = (rand.float(f32) - 0.5) * 1.2;
             for (a_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.6;
             for (b_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.6;
             for (a_log) |*v| v.* = -0.5 + rand.float(f32) * 0.4;
             for (dt_bias) |*v| v.* = (rand.float(f32) - 0.5) * 0.2;
-            for (norm_w) |*v| v.* = 0.8 + rand.float(f32) * 0.4;
             for (state_init) |*v| v.* = (rand.float(f32) - 0.5) * 0.2;
 
             var d_qkv = try device.allocShared(qkv.len * 4);
@@ -3944,9 +3938,6 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             try d_cin.writeSlice(f32, conv_in);
             var d_cout = try device.allocShared(conv_in.len * 4);
             defer d_cout.deinit();
-            var d_z = try device.allocShared(z_in.len * 4);
-            defer d_z.deinit();
-            try d_z.writeSlice(f32, z_in);
             var d_a = try device.allocShared(a_in.len * 4);
             defer d_a.deinit();
             try d_a.writeSlice(f32, a_in);
@@ -3959,9 +3950,6 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             var d_dtb = try device.allocShared(dt_bias.len * 4);
             defer d_dtb.deinit();
             try d_dtb.writeSlice(f32, dt_bias);
-            var d_nw = try device.allocShared(norm_w.len * 4);
-            defer d_nw.deinit();
-            try d_nw.writeSlice(f32, norm_w);
             var d_sbase = try device.allocShared(state_init.len * 4);
             defer d_sbase.deinit();
             try d_sbase.writeSlice(f32, state_init);
@@ -3983,7 +3971,7 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             {
                 var enc = try cmd_cap.beginComputeEncoder();
                 defer enc.end();
-                try q4_k.encodeGdnConvStepMultiPingPongHd128(&enc, bs(&d_qkv), bs(&d_cw), bs(&d_cin), bs(&d_cout), bs(&d_z), bs(&d_a), bs(&d_b), bs(&d_alog), bs(&d_dtb), bs(&d_nw), bs(&d_sbase), bs(&d_salt), bs(&d_out), bs(&d_cq), bs(&d_csk), bs(&d_cdel), bs(&d_cdec), m_cap, nk, nv, 1e-6, 1);
+                try q4_k.encodeGdnConvStepMultiPingPongHd128(&enc, bs(&d_qkv), bs(&d_cw), bs(&d_cin), bs(&d_cout), bs(&d_a), bs(&d_b), bs(&d_alog), bs(&d_dtb), bs(&d_sbase), bs(&d_salt), bs(&d_out), bs(&d_cq), bs(&d_csk), bs(&d_cdel), bs(&d_cdec), m_cap, nk, nv, 1e-6, 1);
             }
             _ = try cmd_cap.commitAndWait(null, "qwen4_17_gdn_capture");
 
