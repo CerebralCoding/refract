@@ -619,7 +619,9 @@ uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device) 
         dev_box_reap_completed_locked(box);
         if (box->active_cmd_count == 0) {
             dev_box_drain_deferred_locked(box);
-            dev_box_flush_residency_locked(box);
+            if (box->pending_removes > 0) {
+                dev_box_flush_residency_locked(box);
+            }
         }
         os_unfair_lock_unlock(&box->lock);
         return (uint64_t)[box->dev currentAllocatedSize];

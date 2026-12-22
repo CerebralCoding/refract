@@ -762,632 +762,199 @@ pub const Qwen4KernelLib = struct {
     has_nax: bool,
 
     pub fn init(device: *Device) MetalError!Qwen4KernelLib {
-        var library = try Library.initFromData(device, QWEN4_MOE_METALLIB_BYTES);
-        errdefer library.deinit();
+        var lib: Qwen4KernelLib = undefined;
+        lib.library = try Library.initFromData(device, QWEN4_MOE_METALLIB_BYTES);
+        errdefer lib.library.deinit();
 
-        var rotate_h8_f16 = try Pipeline.init(device, &library, "qwen4_rotate_hint8_b256_f16");
-        errdefer rotate_h8_f16.deinit();
-        var a8g64_to_hint8 = try Pipeline.init(device, &library, "qwen4_a8g64_to_hint8_pc");
-        errdefer a8g64_to_hint8.deinit();
-        var bf16_to_hint8 = try Pipeline.init(device, &library, "qwen4_bf16_to_hint8_pc");
-        errdefer bf16_to_hint8.deinit();
-        var embed_tile = try Pipeline.init(device, &library, "qwen4_embed_tile_a8g64");
-        errdefer embed_tile.deinit();
-        var embed_tile_f16 = try Pipeline.init(device, &library, "qwen4_embed_tile_a8g64_f16");
-        errdefer embed_tile_f16.deinit();
-        var embed_tile_mm = try Pipeline.init(device, &library, "qwen4_embed_tile_multimodal_a8g64");
-        errdefer embed_tile_mm.deinit();
-        var embed_tile_mm_f16 = try Pipeline.init(device, &library, "qwen4_embed_tile_multimodal_a8g64_f16");
-        errdefer embed_tile_mm_f16.deinit();
-        var f16_to_f32_p = try Pipeline.init(device, &library, "qwen4_f16_to_f32");
-        errdefer f16_to_f32_p.deinit();
-        var group_rms = try Pipeline.init(device, &library, "qwen4_group_rmsnorm_bf16");
-        errdefer group_rms.deinit();
-        var group_rms_f16in = try Pipeline.init(device, &library, "qwen4_group_rmsnorm_bf16_f16in");
-        errdefer group_rms_f16in.deinit();
-        var group_rms_rot = try Pipeline.init(device, &library, "qwen4_group_rmsnorm_rotate_h8_bf16");
-        errdefer group_rms_rot.deinit();
-        var group_rms_i8_pc = try Pipeline.init(device, &library, "qwen4_group_rmsnorm_fwht_i8_pc_bf16");
-        errdefer group_rms_i8_pc.deinit();
-        var group_rms_i8_pc_f16 = try Pipeline.init(device, &library, "qwen4_group_rmsnorm_fwht_i8_pc_bf16_f16");
-        errdefer group_rms_i8_pc_f16.deinit();
-        var hc_down_mv = try Pipeline.init(device, &library, "qwen4_hc_down_act_h8_mv_f32");
-        errdefer hc_down_mv.deinit();
-        var hc_down_sm = try Pipeline.init(device, &library, "qwen4_hc_down_act_h8_smallm_f32");
-        errdefer hc_down_sm.deinit();
-        var hc_up_mv = try Pipeline.init(device, &library, "qwen4_hc_up_mix_h8_mv_f32");
-        errdefer hc_up_mv.deinit();
-        var hc_up_sm = try Pipeline.init(device, &library, "qwen4_hc_up_mix_h8_smallm_f32");
-        errdefer hc_up_sm.deinit();
         const supports_nax = device.info.supports_apple10 and device.info.supports_metal4;
-        var hc_down_act = try Pipeline.init(device, &library, "qwen4_hc_down_act");
-        errdefer hc_down_act.deinit();
-        var hc_down_act_i8 = try Pipeline.init(device, &library, "qwen4_hc_down_act_fwht_i8_b256");
-        errdefer hc_down_act_i8.deinit();
-        var hc_up_mix_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_hc_up_mix_w8a8_nax") catch null
-        else
-            null;
-        errdefer if (hc_up_mix_nax) |*p| p.deinit();
-        var hc_up_mix_nax_f16: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_hc_up_mix_w8a8_nax_f16norm") catch null
-        else
-            null;
-        errdefer if (hc_up_mix_nax_f16) |*p| p.deinit();
-        var hc_up_mix_nax_narrow: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_hc_up_mix_w8a8_nax_narrow") catch null
-        else
-            null;
-        errdefer if (hc_up_mix_nax_narrow) |*p| p.deinit();
-        var hc_down_act_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_hc_down_act_fwht_i8_w8a8_nax") catch null
-        else
-            null;
-        errdefer if (hc_down_act_nax) |*p| p.deinit();
-        var hc_down_act_nax_m32: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_hc_down_act_fwht_i8_w8a8_nax_m32") catch null
-        else
-            null;
-        errdefer if (hc_down_act_nax_m32) |*p| p.deinit();
-        var narrow_hc_inj_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32") catch null
-        else
-            null;
-        errdefer if (narrow_hc_inj_nax) |*p| p.deinit();
-        var hc_mix = try Pipeline.init(device, &library, "qwen4_hc_mix_reduce");
-        errdefer hc_mix.deinit();
-        var hc_inj = try Pipeline.init(device, &library, "qwen4_hc_inject");
-        errdefer hc_inj.deinit();
-        var hc_inj_f16 = try Pipeline.init(device, &library, "qwen4_hc_inject_f16");
-        errdefer hc_inj_f16.deinit();
-        var stacked_m1 = try Pipeline.init(device, &library, "qwen4_gemv_hint8_inline_stacked_m1_f32");
-        errdefer stacked_m1.deinit();
-        var stacked_m2 = try Pipeline.init(device, &library, "qwen4_gemv_hint8_inline_stacked_m2_f32");
-        errdefer stacked_m2.deinit();
-        var mv_inj_inline = try Pipeline.init(device, &library, "qwen4_h8_mv_hc_inject_inline_f32");
-        errdefer mv_inj_inline.deinit();
-        var mv_inj_gdn_norm = try Pipeline.init(device, &library, "qwen4_h8_mv_hc_inject_gdn_norm_inline_f32");
-        errdefer mv_inj_gdn_norm.deinit();
-        var m2_inj_inline = try Pipeline.init(device, &library, "qwen4_h8_m2_hc_inject_inline_f32");
-        errdefer m2_inj_inline.deinit();
-        var mv_inj = try Pipeline.init(device, &library, "qwen4_h8_mv_hc_inject_f32");
-        errdefer mv_inj.deinit();
-        var m2_inj = try Pipeline.init(device, &library, "qwen4_h8_m2_hc_inject_f32");
-        errdefer m2_inj.deinit();
-        var sm_inj = try Pipeline.init(device, &library, "qwen4_h8_smallm_hc_inject_f32");
-        errdefer sm_inj.deinit();
-        var ple_gather = try Pipeline.init(device, &library, "qwen4_ple_engram_gather_a8g64");
-        errdefer ple_gather.deinit();
-        var ple_g = try Pipeline.init(device, &library, "qwen4_ple_gate");
-        errdefer ple_g.deinit();
-        var ple_c = try Pipeline.init(device, &library, "qwen4_ple_dilated_conv1d_add");
-        errdefer ple_c.deinit();
-        var ple_c_f16 = try Pipeline.init(device, &library, "qwen4_ple_dilated_conv1d_add_f16");
-        errdefer ple_c_f16.deinit();
-        var ple_c_m2 = try Pipeline.init(device, &library, "qwen4_ple_dilated_conv1d_add_m2_pingpong");
-        errdefer ple_c_m2.deinit();
-        var ple_c_pp = try Pipeline.init(device, &library, "qwen4_ple_dilated_conv1d_add_pingpong");
-        errdefer ple_c_pp.deinit();
-        var ple_c_rep = try Pipeline.init(device, &library, "qwen4_ple_conv_commit_replay");
-        errdefer ple_c_rep.deinit();
-        var gdn_c_m2 = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_silu_m2_pingpong_f32");
-        errdefer gdn_c_m2.deinit();
-        var gdn_c_prefill = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_silu_prefill_f32");
-        errdefer gdn_c_prefill.deinit();
-        var gdn_c_st_upd = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_state_update_f32");
-        errdefer gdn_c_st_upd.deinit();
-        var gdn_c_rep = try Pipeline.init(device, &library, "qwen4_gdn_conv_commit_replay_f32");
-        errdefer gdn_c_rep.deinit();
-        var gdn_c_multi = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_silu_multi_pingpong_f32");
-        errdefer gdn_c_multi.deinit();
-        var gdn_cs_m1 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m1_hd128_f32");
-        errdefer gdn_cs_m1.deinit();
-        var gdn_cs_m1_dv = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m1_hd128_dvsplit_f32");
-        errdefer gdn_cs_m1_dv.deinit();
-        var gdn_cs_m1_fwht = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m1_hd128_fwht_f32");
-        errdefer gdn_cs_m1_fwht.deinit();
-        var gdn_cs_batch_f32 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_f32");
-        errdefer gdn_cs_batch_f32.deinit();
-        var gdn_cs_batch_fwht = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_fwht_f32");
-        errdefer gdn_cs_batch_fwht.deinit();
-        var gdn_cs_batch_fwht_i8 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_fwht_i8_pc");
-        errdefer gdn_cs_batch_fwht_i8.deinit();
-        var gdn_cs_m2 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m2_pingpong_hd128_f32");
-        errdefer gdn_cs_m2.deinit();
-        var gdn_cs_m3 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_multi_pingpong_hd128_m3_f32");
-        errdefer gdn_cs_m3.deinit();
-        var gdn_cs_m4 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_multi_pingpong_hd128_m4_f32");
-        errdefer gdn_cs_m4.deinit();
-        var gdn_cs_multi = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_multi_pingpong_hd128_f32");
-        errdefer gdn_cs_multi.deinit();
-        var gdn_cs_m9to16 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_multi_pingpong_hd128_m9to16_f32");
-        errdefer gdn_cs_m9to16.deinit();
-        var gdn_rep_hd128 = try Pipeline.init(device, &library, "qwen4_gdn_commit_replay_hd128_f32");
-        errdefer gdn_rep_hd128.deinit();
-        var gdn_s_m2_hd128 = try Pipeline.init(device, &library, "qwen4_gdn_step_m2_pingpong_hd128_f32");
-        errdefer gdn_s_m2_hd128.deinit();
-        var gdn_s_m2 = try Pipeline.init(device, &library, "qwen4_gdn_step_m2_pingpong_f32");
-        errdefer gdn_s_m2.deinit();
-        var gdn_s_multi = try Pipeline.init(device, &library, "qwen4_gdn_step_multi_pingpong_f32");
-        errdefer gdn_s_multi.deinit();
-        var gdn_rep = try Pipeline.init(device, &library, "qwen4_gdn_commit_replay_f32");
-        errdefer gdn_rep.deinit();
-        var gdn_norm = try Pipeline.init(device, &library, "qwen4_gdn_rms_norm_gated_bf16");
-        errdefer gdn_norm.deinit();
-        var gdn_norm_rot = try Pipeline.init(device, &library, "qwen4_gdn_norm_gate_rotate_h8");
-        errdefer gdn_norm_rot.deinit();
-        var attn_sg = try Pipeline.init(device, &library, "qwen4_attn_sigmoid_gate");
-        errdefer attn_sg.deinit();
-        var attn_sgr = try Pipeline.init(device, &library, "qwen4_attn_sigmoid_gate_rotate_h8");
-        errdefer attn_sgr.deinit();
-        var attn_sgfi8_pc = try Pipeline.init(device, &library, "qwen4_attn_sigmoid_gate_fwht_i8_pc");
-        errdefer attn_sgfi8_pc.deinit();
-        var moe_rp = try Pipeline.init(device, &library, "qwen4_moe_router_proj_bf16");
-        errdefer moe_rp.deinit();
-        var moe_rp_sm = try Pipeline.init(device, &library, "qwen4_moe_router_proj_smallm_bf16");
-        errdefer moe_rp_sm.deinit();
-        var sh_swiglu_sm = try Pipeline.init(device, &library, "qwen4_shared_swiglu_smallm_h8_f32");
-        errdefer sh_swiglu_sm.deinit();
-        var sh_swiglu_f14 = try Pipeline.init(device, &library, "qwen4_shared_swiglu_fwht_m1to4_h8_f32");
-        errdefer sh_swiglu_f14.deinit();
-        var moe_rp_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_router_proj_bf16_nax") catch null
-        else
-            null;
-        errdefer if (moe_rp_nax) |*p| p.deinit();
-        var moe_rp_sm_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_router_proj_smallm_bf16_nax") catch null
-        else
-            null;
-        errdefer if (moe_rp_sm_nax) |*p| p.deinit();
-        var moe_rt = try Pipeline.init(device, &library, "qwen4_moe_router_topk_select");
-        errdefer moe_rt.deinit();
-        var moe_rt_dedup = try Pipeline.init(device, &library, "qwen4_moe_router_topk_dedup_smallm");
-        errdefer moe_rt_dedup.deinit();
-        var moe_gu = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_h8");
-        errdefer moe_gu.deinit();
-        var moe_tgu = try Pipeline.init(device, &library, "qwen4_moe_topk_gate_up_silu_h8");
-        errdefer moe_tgu.deinit();
-        var moe_gu_fwht = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_fwht_h8");
-        errdefer moe_gu_fwht.deinit();
-        var moe_di = try Pipeline.init(device, &library, "qwen4_moe_down_inject_h8");
-        errdefer moe_di.deinit();
-        var moe_di_inline = try Pipeline.init(device, &library, "qwen4_moe_down_inject_inline_h8");
-        errdefer moe_di_inline.deinit();
-        var moe_gu_single = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_single_h8");
-        errdefer moe_gu_single.deinit();
-        var moe_gu_dedup = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_h8");
-        errdefer moe_gu_dedup.deinit();
-        var moe_gu_dedup_m2 = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_m2_h8");
-        errdefer moe_gu_dedup_m2.deinit();
-        var moe_gu_single_fwht_f16 = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_single_fwht_h8_f16");
-        errdefer moe_gu_single_fwht_f16.deinit();
-        var moe_gu_dedup_fwht_f16 = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_fwht_h8_f16");
-        errdefer moe_gu_dedup_fwht_f16.deinit();
-        var moe_di_dedup = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_h8");
-        errdefer moe_di_dedup.deinit();
-        var moe_di_dedup_m34_f16 = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_m3to4_h8_f16");
-        errdefer moe_di_dedup_m34_f16.deinit();
-        var moe_di_dedup_f16 = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_h8_f16");
-        errdefer moe_di_dedup_f16.deinit();
-        var moe_di_dedup_m2 = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_m2_h8");
-        errdefer moe_di_dedup_m2.deinit();
-        var moe_di_dedup_m2_inline = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_m2_inline_h8");
-        errdefer moe_di_dedup_m2_inline.deinit();
-        var moe_di_dedup_m2_f16 = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_m2_h8_f16");
-        errdefer moe_di_dedup_m2_f16.deinit();
-        var moe_bs = try Pipeline.init(device, &library, "qwen4_moe_bucket_sort");
-        errdefer moe_bs.deinit();
-        var moe_gx = try Pipeline.init(device, &library, "qwen4_moe_gather_x_i8");
-        errdefer moe_gx.deinit();
-
-        var moe_grp_gu_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_w8a8_nax") catch null
-        else
-            null;
-        errdefer if (moe_grp_gu_nax) |*p| p.deinit();
-        var moe_grp_gu_fwht_nax_pc: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc") catch null
-        else
-            null;
-        errdefer if (moe_grp_gu_fwht_nax_pc) |*p| p.deinit();
-        var moe_grp_dn_nax_pc: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_grouped_down_w8a8_nax_pc") catch null
-        else
-            null;
-        errdefer if (moe_grp_dn_nax_pc) |*p| p.deinit();
-
-        var moe_grp_gu = try Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_h8");
-        errdefer moe_grp_gu.deinit();
-        var moe_grp_dn = try Pipeline.init(device, &library, "qwen4_moe_grouped_down_h8");
-        errdefer moe_grp_dn.deinit();
-        var moe_sp_gu = try Pipeline.init(device, &library, "qwen4_moe_sparse_gate_up_silu_h8");
-        errdefer moe_sp_gu.deinit();
-        var moe_sp_dn = try Pipeline.init(device, &library, "qwen4_moe_sparse_down_h8_f16");
-        errdefer moe_sp_dn.deinit();
-        var moe_gr_inj = try Pipeline.init(device, &library, "qwen4_moe_gather_reduce_hc_inject_f16");
-        errdefer moe_gr_inj.deinit();
-        var moe_gr_inj_f16 = try Pipeline.init(device, &library, "qwen4_moe_gather_reduce_hc_inject_f16_hyper");
-        errdefer moe_gr_inj_f16.deinit();
-
-        var qsa_pq = try Pipeline.init(device, &library, "qwen4_qsa_prep_q_bf16");
-        errdefer qsa_pq.deinit();
-        var qsa_pk = try Pipeline.init(device, &library, "qwen4_qsa_prep_k_bf16");
-        errdefer qsa_pk.deinit();
-        var qsa_ip = try Pipeline.init(device, &library, "qwen4_qsa_indexer_prep");
-        errdefer qsa_ip.deinit();
-        var qsa_ubk = try Pipeline.init(device, &library, "qwen4_qsa_update_block_keys");
-        errdefer qsa_ubk.deinit();
-        var copy_f16 = try Pipeline.init(device, &library, "qwen4_copy_f16_rows");
-        errdefer copy_f16.deinit();
-        var qsa_sb = try Pipeline.init(device, &library, "qwen4_qsa_score_blocks");
-        errdefer qsa_sb.deinit();
-        var qsa_sb_batched = try Pipeline.init(device, &library, "qwen4_qsa_score_blocks_batched_hd128");
-        errdefer qsa_sb_batched.deinit();
-        var qsa_sb_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_qsa_score_blocks_nax") catch null
-        else
-            null;
-        errdefer if (qsa_sb_nax) |*p| p.deinit();
-        var qsa_st = try Pipeline.init(device, &library, "qwen4_qsa_select_topk");
-        errdefer qsa_st.deinit();
-        var qsa_st_m1 = try Pipeline.init(device, &library, "qwen4_qsa_select_topk_multi_stage1");
-        errdefer qsa_st_m1.deinit();
-        var qsa_st_m2 = try Pipeline.init(device, &library, "qwen4_qsa_select_topk_multi_stage2");
-        errdefer qsa_st_m2.deinit();
-        var qsa_kv_i8 = try Pipeline.init(device, &library, "qwen4_qsa_kv_write_i8_g64");
-        errdefer qsa_kv_i8.deinit();
-        var qsa_pk_kv_i8 = try Pipeline.init(device, &library, "qwen4_qsa_prep_k_kv_write_i8_g64");
-        errdefer qsa_pk_kv_i8.deinit();
-        var qsa_union = try Pipeline.init(device, &library, "qwen4_qsa_build_block_union");
-        errdefer qsa_union.deinit();
-        var qsa_gqa_f32: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_f32") catch null
-        else
-            null;
-        errdefer if (qsa_gqa_f32) |*p| p.deinit();
-        var qsa_gqa_i8: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_i8") catch null
-        else
-            null;
-        errdefer if (qsa_gqa_i8) |*p| p.deinit();
-        var qsa_gqa_bq4_f32: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_bq4_f32") catch null
-        else
-            null;
-        errdefer if (qsa_gqa_bq4_f32) |*p| p.deinit();
-        var qsa_gqa_bq4_i8: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_bq4_i8") catch null
-        else
-            null;
-        errdefer if (qsa_gqa_bq4_i8) |*p| p.deinit();
-        var qsa_dense_f32: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_prefill_gqa_nax_f32") catch null
-        else
-            null;
-        errdefer if (qsa_dense_f32) |*p| p.deinit();
-        var qsa_dense_i8: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_prefill_gqa_nax_i8") catch null
-        else
-            null;
-        errdefer if (qsa_dense_i8) |*p| p.deinit();
-        var qsa_sf32 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_f32");
-        errdefer qsa_sf32.deinit();
-        var qsa_si8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_i8");
-        errdefer qsa_si8.deinit();
-        var qsa_dsi8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_i8");
-        errdefer qsa_dsi8.deinit();
-        var qsa_sg2i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa2_i8");
-        errdefer qsa_sg2i8.deinit();
-        var qsa_dsg2i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa2_i8");
-        errdefer qsa_dsg2i8.deinit();
-        var qsa_sg4i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa4_i8");
-        errdefer qsa_sg4i8.deinit();
-        var qsa_dsg4i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa4_i8");
-        errdefer qsa_dsg4i8.deinit();
-        var qsa_sg8i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa8_i8");
-        errdefer qsa_sg8i8.deinit();
-        var qsa_dsg8i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa8_i8");
-        errdefer qsa_dsg8i8.deinit();
-        var qsa_sm = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge");
-        errdefer qsa_sm.deinit();
-        var qsa_sm_gf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht");
-        errdefer qsa_sm_gf.deinit();
-        var qsa_sm_gfi8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht_i8");
-        errdefer qsa_sm_gfi8.deinit();
-        var qsa_pq_batch = try Pipeline.init(device, &library, "qwen4_qsa_prep_q_batch_bf16");
-        errdefer qsa_pq_batch.deinit();
-        var qsa_pk_kv_batch = try Pipeline.init(device, &library, "qwen4_qsa_prep_k_kv_write_batch_i8_g64");
-        errdefer qsa_pk_kv_batch.deinit();
-        var qsa_ip_batch = try Pipeline.init(device, &library, "qwen4_qsa_indexer_prep_batch");
-        errdefer qsa_ip_batch.deinit();
-        var qsa_sg1_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa1_i8");
-        errdefer qsa_sg1_batch.deinit();
-        var qsa_sg2_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa2_i8");
-        errdefer qsa_sg2_batch.deinit();
-        var qsa_sg4_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa4_i8");
-        errdefer qsa_sg4_batch.deinit();
-        var qsa_sg8_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa8_i8");
-        errdefer qsa_sg8_batch.deinit();
-        var qsa_sm_gf_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht_batch");
-        errdefer qsa_sm_gf_batch.deinit();
-        var qsa_sm_gfi8_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht_i8_batch");
-        errdefer qsa_sm_gfi8_batch.deinit();
-        var mtp_comb_p = try Pipeline.init(device, &library, "qwen4_mtp_combine");
-        errdefer mtp_comb_p.deinit();
-        var gather_last_p = try Pipeline.init(device, &library, "qwen4_gather_last_rows_f32");
-        errdefer gather_last_p.deinit();
-        var argmax_p = try Pipeline.init(device, &library, "qwen4_argmax_f32");
-        errdefer argmax_p.deinit();
-        var argmax_sv1 = try Pipeline.init(device, &library, "qwen4_argmax_splitv_stage1_f32");
-        errdefer argmax_sv1.deinit();
-        var argmax_sv2 = try Pipeline.init(device, &library, "qwen4_argmax_splitv_stage2_f32");
-        errdefer argmax_sv2.deinit();
-        var argmax_psv1 = try Pipeline.init(device, &library, "qwen4_argmax_prob_splitv_stage1_f32");
-        errdefer argmax_psv1.deinit();
-        var argmax_psv2 = try Pipeline.init(device, &library, "qwen4_argmax_prob_splitv_stage2_f32");
-        errdefer argmax_psv2.deinit();
-        var apply_pen_p = try Pipeline.init(device, &library, "qwen4_apply_penalties_verify_f32");
-        errdefer apply_pen_p.deinit();
-        var topk_s1_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stage1_f32");
-        errdefer topk_s1_p.deinit();
-        var topk_s2_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stage2_f32");
-        errdefer topk_s2_p.deinit();
-        var topk_st1_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stats_stage1_f32");
-        errdefer topk_st1_p.deinit();
-        var topk_st2_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stats_stage2_f32");
-        errdefer topk_st2_p.deinit();
-        var h8_to_c2_p = try Pipeline.init(device, &library, "qwen4_hint8_to_coarse2_g64");
-        errdefer h8_to_c2_p.deinit();
-        var c2_lm_p = try Pipeline.init(device, &library, "qwen4_coarse2_lm_head_f32");
-        errdefer c2_lm_p.deinit();
-        var h8_rescore_p = try Pipeline.init(device, &library, "qwen4_hint8_rescore_candidates_f32");
-        errdefer h8_rescore_p.deinit();
-        var rescore_sort_p = try Pipeline.init(device, &library, "qwen4_rescore_sort_topk_f32");
-        errdefer rescore_sort_p.deinit();
-        var c2_tk1_p = try Pipeline.init(device, &library, "qwen4_coarse2_lm_head_topk_stage1_f32");
-        errdefer c2_tk1_p.deinit();
-        var c2_tk2_p = try Pipeline.init(device, &library, "qwen4_coarse2_topk_stage2_f32");
-        errdefer c2_tk2_p.deinit();
-        var rescore_samp_p = try Pipeline.init(device, &library, "qwen4_rescore_sort_sample_mtp_f32");
-        errdefer rescore_samp_p.deinit();
-        var h8_to_q4_p = try Pipeline.init(device, &library, "qwen4_hint8_to_q4_g64");
-        errdefer h8_to_q4_p.deinit();
-        var gemv_q4_p = try Pipeline.init(device, &library, "qwen4_gemv_q4_g64_f32");
-        errdefer gemv_q4_p.deinit();
-        var gemv_q4_st4_p = try Pipeline.init(device, &library, "qwen4_gemv_q4_g64_stacked4_f32");
-        errdefer gemv_q4_st4_p.deinit();
-        var q4_mv_inj_p = try Pipeline.init(device, &library, "qwen4_q4_g64_mv_hc_inject_f32");
-        errdefer q4_mv_inj_p.deinit();
-        var q4_sm_inj_p = try Pipeline.init(device, &library, "qwen4_q4_g64_smallm_hc_inject_f32");
-        errdefer q4_sm_inj_p.deinit();
-        var q4_sh_sw_p = try Pipeline.init(device, &library, "qwen4_shared_swiglu_smallm_q4_g64_f32");
-        errdefer q4_sh_sw_p.deinit();
-        var q4_moe_tgu_p = try Pipeline.init(device, &library, "qwen4_moe_topk_gate_up_silu_q4_g64");
-        errdefer q4_moe_tgu_p.deinit();
-        var q4_moe_gu_p = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_q4_g64");
-        errdefer q4_moe_gu_p.deinit();
-        var q4_moe_di_p = try Pipeline.init(device, &library, "qwen4_moe_down_inject_q4_g64");
-        errdefer q4_moe_di_p.deinit();
-        var q4_moe_sgu_p = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_single_q4_g64");
-        errdefer q4_moe_sgu_p.deinit();
-        var q4_moe_dgu_p = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_q4_g64");
-        errdefer q4_moe_dgu_p.deinit();
-        var q4_moe_ddi_p = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_q4_g64_f16");
-        errdefer q4_moe_ddi_p.deinit();
-        var q4_moe_sp_gu_p = try Pipeline.init(device, &library, "qwen4_moe_sparse_gate_up_silu_q4_g64");
-        errdefer q4_moe_sp_gu_p.deinit();
-        var q4_moe_sp_dn_p = try Pipeline.init(device, &library, "qwen4_moe_sparse_down_q4_g64_f16");
-        errdefer q4_moe_sp_dn_p.deinit();
-        var silu_mul_rot_f16_p = try Pipeline.init(device, &library, "qwen4_silu_mul_rotate_f16");
-        errdefer silu_mul_rot_f16_p.deinit();
-        var q4_mm_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_matmul_q4_g64_nax_f16in_f32") catch null
-        else
-            null;
-        errdefer if (q4_mm_nax) |*p| p.deinit();
-        var q4_st4_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_matmul_q4_g64_stacked4_nax_f16in_f32") catch null
-        else
-            null;
-        errdefer if (q4_st4_nax) |*p| p.deinit();
-        var q4_moe_gu_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_q4_g64_nax") catch null
-        else
-            null;
-        errdefer if (q4_moe_gu_nax) |*p| p.deinit();
-        const q4_moe_dn_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_grouped_down_q4_g64_nax_f16") catch null
-        else
-            null;
-
-        return .{
-            .library = library,
-            .rotate_hint8_b256_f16 = rotate_h8_f16,
-            .a8g64_to_hint8_pc = a8g64_to_hint8,
-            .bf16_to_hint8_pc = bf16_to_hint8,
-            .embed_tile_a8g64 = embed_tile,
-            .embed_tile_a8g64_f16 = embed_tile_f16,
-            .embed_tile_multimodal_a8g64 = embed_tile_mm,
-            .embed_tile_multimodal_a8g64_f16 = embed_tile_mm_f16,
-            .f16_to_f32 = f16_to_f32_p,
-            .group_rmsnorm_bf16 = group_rms,
-            .group_rmsnorm_bf16_f16in = group_rms_f16in,
-            .group_rmsnorm_rotate_h8_bf16 = group_rms_rot,
-            .group_rmsnorm_fwht_i8_pc_bf16 = group_rms_i8_pc,
-            .group_rmsnorm_fwht_i8_pc_bf16_f16 = group_rms_i8_pc_f16,
-            .hc_down_act_h8_mv = hc_down_mv,
-            .hc_down_act_h8_smallm = hc_down_sm,
-            .hc_up_mix_h8_mv = hc_up_mv,
-            .hc_up_mix_h8_smallm = hc_up_sm,
-            .hc_down_act = hc_down_act,
-            .hc_down_act_fwht_i8_b256 = hc_down_act_i8,
-            .hc_up_mix_w8a8_nax = hc_up_mix_nax,
-            .hc_up_mix_w8a8_nax_f16norm = hc_up_mix_nax_f16,
-            .hc_up_mix_w8a8_nax_narrow = hc_up_mix_nax_narrow,
-            .hc_down_act_fwht_i8_w8a8_nax = hc_down_act_nax,
-            .hc_down_act_fwht_i8_w8a8_nax_m32 = hc_down_act_nax_m32,
-            .matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32 = narrow_hc_inj_nax,
-            .hc_mix_reduce = hc_mix,
-            .hc_inject = hc_inj,
-            .hc_inject_f16 = hc_inj_f16,
-            .gemv_hint8_inline_stacked_m1 = stacked_m1,
-            .gemv_hint8_inline_stacked_m2 = stacked_m2,
-            .h8_mv_hc_inject_inline = mv_inj_inline,
-            .h8_mv_hc_inject_gdn_norm_inline = mv_inj_gdn_norm,
-            .h8_m2_hc_inject_inline = m2_inj_inline,
-            .h8_mv_hc_inject = mv_inj,
-            .h8_m2_hc_inject = m2_inj,
-            .h8_smallm_hc_inject = sm_inj,
-            .ple_engram_gather_a8g64 = ple_gather,
-            .ple_gate = ple_g,
-            .ple_dilated_conv1d_add = ple_c,
-            .ple_dilated_conv1d_add_f16 = ple_c_f16,
-            .ple_dilated_conv1d_add_m2_pingpong = ple_c_m2,
-            .ple_dilated_conv1d_add_pingpong = ple_c_pp,
-            .ple_conv_commit_replay = ple_c_rep,
-            .gdn_conv1d_silu_m2_pingpong = gdn_c_m2,
-            .gdn_conv1d_silu_prefill = gdn_c_prefill,
-            .gdn_conv1d_state_update = gdn_c_st_upd,
-            .gdn_conv_commit_replay = gdn_c_rep,
-            .gdn_conv1d_silu_multi_pingpong = gdn_c_multi,
-            .gdn_conv_step_m1_hd128 = gdn_cs_m1,
-            .gdn_conv_step_m1_hd128_dvsplit = gdn_cs_m1_dv,
-            .gdn_conv_step_m1_hd128_fwht = gdn_cs_m1_fwht,
-            .gdn_conv_step_batch_hd128_f32 = gdn_cs_batch_f32,
-            .gdn_conv_step_batch_hd128_fwht = gdn_cs_batch_fwht,
-            .gdn_conv_step_batch_hd128_fwht_i8_pc = gdn_cs_batch_fwht_i8,
-            .gdn_conv_step_m2_pingpong_hd128 = gdn_cs_m2,
-            .gdn_conv_step_multi_pingpong_hd128_m3 = gdn_cs_m3,
-            .gdn_conv_step_multi_pingpong_hd128_m4 = gdn_cs_m4,
-            .gdn_conv_step_multi_pingpong_hd128 = gdn_cs_multi,
-            .gdn_conv_step_multi_pingpong_hd128_m9to16 = gdn_cs_m9to16,
-            .gdn_commit_replay_hd128 = gdn_rep_hd128,
-            .gdn_step_m2_pingpong_hd128 = gdn_s_m2_hd128,
-            .gdn_step_m2_pingpong = gdn_s_m2,
-            .gdn_step_multi_pingpong = gdn_s_multi,
-            .gdn_commit_replay = gdn_rep,
-            .gdn_rms_norm_gated_bf16 = gdn_norm,
-            .gdn_norm_gate_rotate_h8 = gdn_norm_rot,
-            .attn_sigmoid_gate = attn_sg,
-            .attn_sigmoid_gate_rotate_h8 = attn_sgr,
-            .attn_sigmoid_gate_fwht_i8_pc = attn_sgfi8_pc,
-            .moe_router_proj_bf16 = moe_rp,
-            .moe_router_proj_smallm_bf16 = moe_rp_sm,
-            .shared_swiglu_smallm_h8_f32 = sh_swiglu_sm,
-            .shared_swiglu_fwht_m1to4_h8_f32 = sh_swiglu_f14,
-            .moe_router_proj_bf16_nax = moe_rp_nax,
-            .moe_router_proj_smallm_bf16_nax = moe_rp_sm_nax,
-            .moe_router_topk_select = moe_rt,
-            .moe_router_topk_dedup_smallm = moe_rt_dedup,
-            .moe_gate_up_silu_h8 = moe_gu,
-            .moe_topk_gate_up_silu_h8 = moe_tgu,
-            .moe_gate_up_silu_fwht_h8 = moe_gu_fwht,
-            .moe_down_inject_h8 = moe_di,
-            .moe_down_inject_inline_h8 = moe_di_inline,
-            .moe_gate_up_silu_single_h8 = moe_gu_single,
-            .moe_gate_up_silu_dedup_h8 = moe_gu_dedup,
-            .moe_gate_up_silu_dedup_m2_h8 = moe_gu_dedup_m2,
-            .moe_gate_up_silu_single_fwht_h8_f16 = moe_gu_single_fwht_f16,
-            .moe_gate_up_silu_dedup_fwht_h8_f16 = moe_gu_dedup_fwht_f16,
-            .moe_down_inject_dedup_h8 = moe_di_dedup,
-            .moe_down_inject_dedup_m3to4_h8_f16 = moe_di_dedup_m34_f16,
-            .moe_down_inject_dedup_h8_f16 = moe_di_dedup_f16,
-            .moe_down_inject_dedup_m2_h8 = moe_di_dedup_m2,
-            .moe_down_inject_dedup_m2_inline_h8 = moe_di_dedup_m2_inline,
-            .moe_down_inject_dedup_m2_h8_f16 = moe_di_dedup_m2_f16,
-            .moe_bucket_sort = moe_bs,
-            .moe_gather_x_i8 = moe_gx,
-            .moe_grouped_gate_up_silu_w8a8_nax = moe_grp_gu_nax,
-            .moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc = moe_grp_gu_fwht_nax_pc,
-            .moe_grouped_down_w8a8_nax_pc = moe_grp_dn_nax_pc,
-            .moe_grouped_gate_up_silu_h8 = moe_grp_gu,
-            .moe_grouped_down_h8 = moe_grp_dn,
-            .moe_sparse_gate_up_silu_h8 = moe_sp_gu,
-            .moe_sparse_down_h8_f16 = moe_sp_dn,
-            .moe_gather_reduce_hc_inject_f16 = moe_gr_inj,
-            .moe_gather_reduce_hc_inject_f16_hyper = moe_gr_inj_f16,
-            .qsa_prep_q_bf16 = qsa_pq,
-            .qsa_prep_k_bf16 = qsa_pk,
-            .qsa_indexer_prep = qsa_ip,
-            .qsa_update_block_keys = qsa_ubk,
-            .copy_f16_rows = copy_f16,
-            .qsa_score_blocks = qsa_sb,
-            .qsa_score_blocks_batched_hd128 = qsa_sb_batched,
-            .qsa_score_blocks_nax = qsa_sb_nax,
-            .qsa_select_topk = qsa_st,
-            .qsa_select_topk_multi_stage1 = qsa_st_m1,
-            .qsa_select_topk_multi_stage2 = qsa_st_m2,
-            .qsa_kv_write_i8_g64 = qsa_kv_i8,
-            .qsa_prep_k_kv_write_i8_g64 = qsa_pk_kv_i8,
-            .qsa_build_block_union = qsa_union,
-            .qsa_sdpa_prefill_gqa_nax_f32 = qsa_gqa_f32,
-            .qsa_sdpa_prefill_gqa_nax_i8 = qsa_gqa_i8,
-            .qsa_sdpa_prefill_gqa_nax_bq4_f32 = qsa_gqa_bq4_f32,
-            .qsa_sdpa_prefill_gqa_nax_bq4_i8 = qsa_gqa_bq4_i8,
-            .qsa_sdpa_dense_prefill_gqa_nax_f32 = qsa_dense_f32,
-            .qsa_sdpa_dense_prefill_gqa_nax_i8 = qsa_dense_i8,
-            .qsa_sdpa_splitk_f32 = qsa_sf32,
-            .qsa_sdpa_splitk_i8 = qsa_si8,
-            .qsa_sdpa_dense_splitk_i8 = qsa_dsi8,
-            .qsa_sdpa_splitk_gqa2_i8 = qsa_sg2i8,
-            .qsa_sdpa_dense_splitk_gqa2_i8 = qsa_dsg2i8,
-            .qsa_sdpa_splitk_gqa4_i8 = qsa_sg4i8,
-            .qsa_sdpa_dense_splitk_gqa4_i8 = qsa_dsg4i8,
-            .qsa_sdpa_splitk_gqa8_i8 = qsa_sg8i8,
-            .qsa_sdpa_dense_splitk_gqa8_i8 = qsa_dsg8i8,
-            .qsa_sdpa_splitk_merge = qsa_sm,
-            .qsa_sdpa_splitk_merge_gate_fwht = qsa_sm_gf,
-            .qsa_sdpa_splitk_merge_gate_fwht_i8 = qsa_sm_gfi8,
-            .qsa_prep_q_batch_bf16 = qsa_pq_batch,
-            .qsa_prep_k_kv_write_batch_i8_g64 = qsa_pk_kv_batch,
-            .qsa_indexer_prep_batch = qsa_ip_batch,
-            .qsa_sdpa_splitk_batch_gqa1_i8 = qsa_sg1_batch,
-            .qsa_sdpa_splitk_batch_gqa2_i8 = qsa_sg2_batch,
-            .qsa_sdpa_splitk_batch_gqa4_i8 = qsa_sg4_batch,
-            .qsa_sdpa_splitk_batch_gqa8_i8 = qsa_sg8_batch,
-            .qsa_sdpa_splitk_merge_gate_fwht_batch = qsa_sm_gf_batch,
-            .qsa_sdpa_splitk_merge_gate_fwht_i8_batch = qsa_sm_gfi8_batch,
-            .mtp_combine = mtp_comb_p,
-            .gather_last_rows_f32 = gather_last_p,
-            .argmax_f32 = argmax_p,
-            .argmax_splitv_stage1_f32 = argmax_sv1,
-            .argmax_splitv_stage2_f32 = argmax_sv2,
-            .argmax_prob_splitv_stage1_f32 = argmax_psv1,
-            .argmax_prob_splitv_stage2_f32 = argmax_psv2,
-            .apply_penalties_verify_f32 = apply_pen_p,
-            .topk_splitv_stage1_f32 = topk_s1_p,
-            .topk_splitv_stage2_f32 = topk_s2_p,
-            .topk_splitv_stats_stage1_f32 = topk_st1_p,
-            .topk_splitv_stats_stage2_f32 = topk_st2_p,
-            .hint8_to_coarse2_g64 = h8_to_c2_p,
-            .coarse2_lm_head_f32 = c2_lm_p,
-            .hint8_rescore_candidates_f32 = h8_rescore_p,
-            .rescore_sort_topk_f32 = rescore_sort_p,
-            .coarse2_lm_head_topk_stage1_f32 = c2_tk1_p,
-            .coarse2_topk_stage2_f32 = c2_tk2_p,
-            .rescore_sort_sample_mtp_f32 = rescore_samp_p,
-            .hint8_to_q4_g64 = h8_to_q4_p,
-            .gemv_q4_g64_f32 = gemv_q4_p,
-            .gemv_q4_g64_stacked4_f32 = gemv_q4_st4_p,
-            .q4_g64_mv_hc_inject_f32 = q4_mv_inj_p,
-            .q4_g64_smallm_hc_inject_f32 = q4_sm_inj_p,
-            .shared_swiglu_smallm_q4_g64_f32 = q4_sh_sw_p,
-            .moe_topk_gate_up_silu_q4_g64 = q4_moe_tgu_p,
-            .moe_gate_up_silu_q4_g64 = q4_moe_gu_p,
-            .moe_down_inject_q4_g64 = q4_moe_di_p,
-            .moe_gate_up_silu_single_q4_g64 = q4_moe_sgu_p,
-            .moe_gate_up_silu_dedup_q4_g64 = q4_moe_dgu_p,
-            .moe_down_inject_dedup_q4_g64_f16 = q4_moe_ddi_p,
-            .moe_sparse_gate_up_silu_q4_g64 = q4_moe_sp_gu_p,
-            .moe_sparse_down_q4_g64_f16 = q4_moe_sp_dn_p,
-            .silu_mul_rotate_f16 = silu_mul_rot_f16_p,
-            .matmul_q4_g64_nax_f16in_f32 = q4_mm_nax,
-            .matmul_q4_g64_stacked4_nax_f16in_f32 = q4_st4_nax,
-            .moe_grouped_gate_up_silu_q4_g64_nax = q4_moe_gu_nax,
-            .moe_grouped_down_q4_g64_nax_f16 = q4_moe_dn_nax,
-            .has_nax = supports_nax and moe_grp_gu_nax != null and moe_grp_dn_nax_pc != null,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "qwen4_rotate_hint8_b256_f16", .dst_req = &lib.rotate_hint8_b256_f16 },
+            .{ .fn_name = "qwen4_a8g64_to_hint8_pc", .dst_req = &lib.a8g64_to_hint8_pc },
+            .{ .fn_name = "qwen4_bf16_to_hint8_pc", .dst_req = &lib.bf16_to_hint8_pc },
+            .{ .fn_name = "qwen4_embed_tile_a8g64", .dst_req = &lib.embed_tile_a8g64 },
+            .{ .fn_name = "qwen4_embed_tile_a8g64_f16", .dst_req = &lib.embed_tile_a8g64_f16 },
+            .{ .fn_name = "qwen4_embed_tile_multimodal_a8g64", .dst_req = &lib.embed_tile_multimodal_a8g64 },
+            .{ .fn_name = "qwen4_embed_tile_multimodal_a8g64_f16", .dst_req = &lib.embed_tile_multimodal_a8g64_f16 },
+            .{ .fn_name = "qwen4_f16_to_f32", .dst_req = &lib.f16_to_f32 },
+            .{ .fn_name = "qwen4_group_rmsnorm_bf16", .dst_req = &lib.group_rmsnorm_bf16 },
+            .{ .fn_name = "qwen4_group_rmsnorm_bf16_f16in", .dst_req = &lib.group_rmsnorm_bf16_f16in },
+            .{ .fn_name = "qwen4_group_rmsnorm_rotate_h8_bf16", .dst_req = &lib.group_rmsnorm_rotate_h8_bf16 },
+            .{ .fn_name = "qwen4_group_rmsnorm_fwht_i8_pc_bf16", .dst_req = &lib.group_rmsnorm_fwht_i8_pc_bf16 },
+            .{ .fn_name = "qwen4_group_rmsnorm_fwht_i8_pc_bf16_f16", .dst_req = &lib.group_rmsnorm_fwht_i8_pc_bf16_f16 },
+            .{ .fn_name = "qwen4_hc_down_act_h8_mv_f32", .dst_req = &lib.hc_down_act_h8_mv },
+            .{ .fn_name = "qwen4_hc_down_act_h8_smallm_f32", .dst_req = &lib.hc_down_act_h8_smallm },
+            .{ .fn_name = "qwen4_hc_up_mix_h8_mv_f32", .dst_req = &lib.hc_up_mix_h8_mv },
+            .{ .fn_name = "qwen4_hc_up_mix_h8_smallm_f32", .dst_req = &lib.hc_up_mix_h8_smallm },
+            .{ .fn_name = "qwen4_hc_down_act", .dst_req = &lib.hc_down_act },
+            .{ .fn_name = "qwen4_hc_down_act_fwht_i8_b256", .dst_req = &lib.hc_down_act_fwht_i8_b256 },
+            .{ .fn_name = "qwen4_hc_up_mix_w8a8_nax", .dst_opt = &lib.hc_up_mix_w8a8_nax, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_hc_up_mix_w8a8_nax_f16norm", .dst_opt = &lib.hc_up_mix_w8a8_nax_f16norm, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_hc_up_mix_w8a8_nax_narrow", .dst_opt = &lib.hc_up_mix_w8a8_nax_narrow, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_hc_down_act_fwht_i8_w8a8_nax", .dst_opt = &lib.hc_down_act_fwht_i8_w8a8_nax, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_hc_down_act_fwht_i8_w8a8_nax_m32", .dst_opt = &lib.hc_down_act_fwht_i8_w8a8_nax_m32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_hc_mix_reduce", .dst_req = &lib.hc_mix_reduce },
+            .{ .fn_name = "qwen4_hc_inject", .dst_req = &lib.hc_inject },
+            .{ .fn_name = "qwen4_hc_inject_f16", .dst_req = &lib.hc_inject_f16 },
+            .{ .fn_name = "qwen4_gemv_hint8_inline_stacked_m1_f32", .dst_req = &lib.gemv_hint8_inline_stacked_m1 },
+            .{ .fn_name = "qwen4_gemv_hint8_inline_stacked_m2_f32", .dst_req = &lib.gemv_hint8_inline_stacked_m2 },
+            .{ .fn_name = "qwen4_h8_mv_hc_inject_inline_f32", .dst_req = &lib.h8_mv_hc_inject_inline },
+            .{ .fn_name = "qwen4_h8_mv_hc_inject_gdn_norm_inline_f32", .dst_req = &lib.h8_mv_hc_inject_gdn_norm_inline },
+            .{ .fn_name = "qwen4_h8_m2_hc_inject_inline_f32", .dst_req = &lib.h8_m2_hc_inject_inline },
+            .{ .fn_name = "qwen4_h8_mv_hc_inject_f32", .dst_req = &lib.h8_mv_hc_inject },
+            .{ .fn_name = "qwen4_h8_m2_hc_inject_f32", .dst_req = &lib.h8_m2_hc_inject },
+            .{ .fn_name = "qwen4_h8_smallm_hc_inject_f32", .dst_req = &lib.h8_smallm_hc_inject },
+            .{ .fn_name = "qwen4_ple_engram_gather_a8g64", .dst_req = &lib.ple_engram_gather_a8g64 },
+            .{ .fn_name = "qwen4_ple_gate", .dst_req = &lib.ple_gate },
+            .{ .fn_name = "qwen4_ple_dilated_conv1d_add", .dst_req = &lib.ple_dilated_conv1d_add },
+            .{ .fn_name = "qwen4_ple_dilated_conv1d_add_f16", .dst_req = &lib.ple_dilated_conv1d_add_f16 },
+            .{ .fn_name = "qwen4_ple_dilated_conv1d_add_m2_pingpong", .dst_req = &lib.ple_dilated_conv1d_add_m2_pingpong },
+            .{ .fn_name = "qwen4_ple_dilated_conv1d_add_pingpong", .dst_req = &lib.ple_dilated_conv1d_add_pingpong },
+            .{ .fn_name = "qwen4_ple_conv_commit_replay", .dst_req = &lib.ple_conv_commit_replay },
+            .{ .fn_name = "qwen4_gdn_conv1d_silu_m2_pingpong_f32", .dst_req = &lib.gdn_conv1d_silu_m2_pingpong },
+            .{ .fn_name = "qwen4_gdn_conv1d_silu_prefill_f32", .dst_req = &lib.gdn_conv1d_silu_prefill },
+            .{ .fn_name = "qwen4_gdn_conv1d_state_update_f32", .dst_req = &lib.gdn_conv1d_state_update },
+            .{ .fn_name = "qwen4_gdn_conv_commit_replay_f32", .dst_req = &lib.gdn_conv_commit_replay },
+            .{ .fn_name = "qwen4_gdn_conv1d_silu_multi_pingpong_f32", .dst_req = &lib.gdn_conv1d_silu_multi_pingpong },
+            .{ .fn_name = "qwen4_gdn_conv_step_m1_hd128_f32", .dst_req = &lib.gdn_conv_step_m1_hd128 },
+            .{ .fn_name = "qwen4_gdn_conv_step_m1_hd128_dvsplit_f32", .dst_req = &lib.gdn_conv_step_m1_hd128_dvsplit },
+            .{ .fn_name = "qwen4_gdn_conv_step_m1_hd128_fwht_f32", .dst_req = &lib.gdn_conv_step_m1_hd128_fwht },
+            .{ .fn_name = "qwen4_gdn_conv_step_batch_hd128_f32", .dst_req = &lib.gdn_conv_step_batch_hd128_f32 },
+            .{ .fn_name = "qwen4_gdn_conv_step_batch_hd128_fwht_f32", .dst_req = &lib.gdn_conv_step_batch_hd128_fwht },
+            .{ .fn_name = "qwen4_gdn_conv_step_batch_hd128_fwht_i8_pc", .dst_req = &lib.gdn_conv_step_batch_hd128_fwht_i8_pc },
+            .{ .fn_name = "qwen4_gdn_conv_step_m2_pingpong_hd128_f32", .dst_req = &lib.gdn_conv_step_m2_pingpong_hd128 },
+            .{ .fn_name = "qwen4_gdn_conv_step_multi_pingpong_hd128_m3_f32", .dst_req = &lib.gdn_conv_step_multi_pingpong_hd128_m3 },
+            .{ .fn_name = "qwen4_gdn_conv_step_multi_pingpong_hd128_m4_f32", .dst_req = &lib.gdn_conv_step_multi_pingpong_hd128_m4 },
+            .{ .fn_name = "qwen4_gdn_conv_step_multi_pingpong_hd128_f32", .dst_req = &lib.gdn_conv_step_multi_pingpong_hd128 },
+            .{ .fn_name = "qwen4_gdn_conv_step_multi_pingpong_hd128_m9to16_f32", .dst_req = &lib.gdn_conv_step_multi_pingpong_hd128_m9to16 },
+            .{ .fn_name = "qwen4_gdn_commit_replay_hd128_f32", .dst_req = &lib.gdn_commit_replay_hd128 },
+            .{ .fn_name = "qwen4_gdn_step_m2_pingpong_hd128_f32", .dst_req = &lib.gdn_step_m2_pingpong_hd128 },
+            .{ .fn_name = "qwen4_gdn_step_m2_pingpong_f32", .dst_req = &lib.gdn_step_m2_pingpong },
+            .{ .fn_name = "qwen4_gdn_step_multi_pingpong_f32", .dst_req = &lib.gdn_step_multi_pingpong },
+            .{ .fn_name = "qwen4_gdn_commit_replay_f32", .dst_req = &lib.gdn_commit_replay },
+            .{ .fn_name = "qwen4_gdn_rms_norm_gated_bf16", .dst_req = &lib.gdn_rms_norm_gated_bf16 },
+            .{ .fn_name = "qwen4_gdn_norm_gate_rotate_h8", .dst_req = &lib.gdn_norm_gate_rotate_h8 },
+            .{ .fn_name = "qwen4_attn_sigmoid_gate", .dst_req = &lib.attn_sigmoid_gate },
+            .{ .fn_name = "qwen4_attn_sigmoid_gate_rotate_h8", .dst_req = &lib.attn_sigmoid_gate_rotate_h8 },
+            .{ .fn_name = "qwen4_attn_sigmoid_gate_fwht_i8_pc", .dst_req = &lib.attn_sigmoid_gate_fwht_i8_pc },
+            .{ .fn_name = "qwen4_moe_router_proj_bf16", .dst_req = &lib.moe_router_proj_bf16 },
+            .{ .fn_name = "qwen4_moe_router_proj_smallm_bf16", .dst_req = &lib.moe_router_proj_smallm_bf16 },
+            .{ .fn_name = "qwen4_shared_swiglu_smallm_h8_f32", .dst_req = &lib.shared_swiglu_smallm_h8_f32 },
+            .{ .fn_name = "qwen4_shared_swiglu_fwht_m1to4_h8_f32", .dst_req = &lib.shared_swiglu_fwht_m1to4_h8_f32 },
+            .{ .fn_name = "qwen4_moe_router_proj_bf16_nax", .dst_opt = &lib.moe_router_proj_bf16_nax, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_moe_router_proj_smallm_bf16_nax", .dst_opt = &lib.moe_router_proj_smallm_bf16_nax, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_moe_router_topk_select", .dst_req = &lib.moe_router_topk_select },
+            .{ .fn_name = "qwen4_moe_router_topk_dedup_smallm", .dst_req = &lib.moe_router_topk_dedup_smallm },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_h8", .dst_req = &lib.moe_gate_up_silu_h8 },
+            .{ .fn_name = "qwen4_moe_topk_gate_up_silu_h8", .dst_req = &lib.moe_topk_gate_up_silu_h8 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_fwht_h8", .dst_req = &lib.moe_gate_up_silu_fwht_h8 },
+            .{ .fn_name = "qwen4_moe_down_inject_h8", .dst_req = &lib.moe_down_inject_h8 },
+            .{ .fn_name = "qwen4_moe_down_inject_inline_h8", .dst_req = &lib.moe_down_inject_inline_h8 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_single_h8", .dst_req = &lib.moe_gate_up_silu_single_h8 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_dedup_h8", .dst_req = &lib.moe_gate_up_silu_dedup_h8 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_dedup_m2_h8", .dst_req = &lib.moe_gate_up_silu_dedup_m2_h8 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_single_fwht_h8_f16", .dst_req = &lib.moe_gate_up_silu_single_fwht_h8_f16 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_dedup_fwht_h8_f16", .dst_req = &lib.moe_gate_up_silu_dedup_fwht_h8_f16 },
+            .{ .fn_name = "qwen4_moe_down_inject_dedup_h8", .dst_req = &lib.moe_down_inject_dedup_h8 },
+            .{ .fn_name = "qwen4_moe_down_inject_dedup_m3to4_h8_f16", .dst_req = &lib.moe_down_inject_dedup_m3to4_h8_f16 },
+            .{ .fn_name = "qwen4_moe_down_inject_dedup_h8_f16", .dst_req = &lib.moe_down_inject_dedup_h8_f16 },
+            .{ .fn_name = "qwen4_moe_down_inject_dedup_m2_h8", .dst_req = &lib.moe_down_inject_dedup_m2_h8 },
+            .{ .fn_name = "qwen4_moe_down_inject_dedup_m2_inline_h8", .dst_req = &lib.moe_down_inject_dedup_m2_inline_h8 },
+            .{ .fn_name = "qwen4_moe_down_inject_dedup_m2_h8_f16", .dst_req = &lib.moe_down_inject_dedup_m2_h8_f16 },
+            .{ .fn_name = "qwen4_moe_bucket_sort", .dst_req = &lib.moe_bucket_sort },
+            .{ .fn_name = "qwen4_moe_gather_x_i8", .dst_req = &lib.moe_gather_x_i8 },
+            .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_w8a8_nax", .dst_opt = &lib.moe_grouped_gate_up_silu_w8a8_nax, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc", .dst_opt = &lib.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_moe_grouped_down_w8a8_nax_pc", .dst_opt = &lib.moe_grouped_down_w8a8_nax_pc, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_h8", .dst_req = &lib.moe_grouped_gate_up_silu_h8 },
+            .{ .fn_name = "qwen4_moe_grouped_down_h8", .dst_req = &lib.moe_grouped_down_h8 },
+            .{ .fn_name = "qwen4_moe_sparse_gate_up_silu_h8", .dst_req = &lib.moe_sparse_gate_up_silu_h8 },
+            .{ .fn_name = "qwen4_moe_sparse_down_h8_f16", .dst_req = &lib.moe_sparse_down_h8_f16 },
+            .{ .fn_name = "qwen4_moe_gather_reduce_hc_inject_f16", .dst_req = &lib.moe_gather_reduce_hc_inject_f16 },
+            .{ .fn_name = "qwen4_moe_gather_reduce_hc_inject_f16_hyper", .dst_req = &lib.moe_gather_reduce_hc_inject_f16_hyper },
+            .{ .fn_name = "qwen4_qsa_prep_q_bf16", .dst_req = &lib.qsa_prep_q_bf16 },
+            .{ .fn_name = "qwen4_qsa_prep_k_bf16", .dst_req = &lib.qsa_prep_k_bf16 },
+            .{ .fn_name = "qwen4_qsa_indexer_prep", .dst_req = &lib.qsa_indexer_prep },
+            .{ .fn_name = "qwen4_qsa_update_block_keys", .dst_req = &lib.qsa_update_block_keys },
+            .{ .fn_name = "qwen4_copy_f16_rows", .dst_req = &lib.copy_f16_rows },
+            .{ .fn_name = "qwen4_qsa_score_blocks", .dst_req = &lib.qsa_score_blocks },
+            .{ .fn_name = "qwen4_qsa_score_blocks_batched_hd128", .dst_req = &lib.qsa_score_blocks_batched_hd128 },
+            .{ .fn_name = "qwen4_qsa_score_blocks_nax", .dst_opt = &lib.qsa_score_blocks_nax, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_qsa_select_topk", .dst_req = &lib.qsa_select_topk },
+            .{ .fn_name = "qwen4_qsa_select_topk_multi_stage1", .dst_req = &lib.qsa_select_topk_multi_stage1 },
+            .{ .fn_name = "qwen4_qsa_select_topk_multi_stage2", .dst_req = &lib.qsa_select_topk_multi_stage2 },
+            .{ .fn_name = "qwen4_qsa_kv_write_i8_g64", .dst_req = &lib.qsa_kv_write_i8_g64 },
+            .{ .fn_name = "qwen4_qsa_prep_k_kv_write_i8_g64", .dst_req = &lib.qsa_prep_k_kv_write_i8_g64 },
+            .{ .fn_name = "qwen4_qsa_build_block_union", .dst_req = &lib.qsa_build_block_union },
+            .{ .fn_name = "qwen4_qsa_sdpa_prefill_gqa_nax_f32", .dst_opt = &lib.qsa_sdpa_prefill_gqa_nax_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_qsa_sdpa_prefill_gqa_nax_i8", .dst_opt = &lib.qsa_sdpa_prefill_gqa_nax_i8, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_qsa_sdpa_prefill_gqa_nax_bq4_f32", .dst_opt = &lib.qsa_sdpa_prefill_gqa_nax_bq4_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_qsa_sdpa_prefill_gqa_nax_bq4_i8", .dst_opt = &lib.qsa_sdpa_prefill_gqa_nax_bq4_i8, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_qsa_sdpa_dense_prefill_gqa_nax_f32", .dst_opt = &lib.qsa_sdpa_dense_prefill_gqa_nax_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_qsa_sdpa_dense_prefill_gqa_nax_i8", .dst_opt = &lib.qsa_sdpa_dense_prefill_gqa_nax_i8, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_f32", .dst_req = &lib.qsa_sdpa_splitk_f32 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_i8", .dst_req = &lib.qsa_sdpa_splitk_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_dense_splitk_i8", .dst_req = &lib.qsa_sdpa_dense_splitk_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_gqa2_i8", .dst_req = &lib.qsa_sdpa_splitk_gqa2_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_dense_splitk_gqa2_i8", .dst_req = &lib.qsa_sdpa_dense_splitk_gqa2_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_gqa4_i8", .dst_req = &lib.qsa_sdpa_splitk_gqa4_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_dense_splitk_gqa4_i8", .dst_req = &lib.qsa_sdpa_dense_splitk_gqa4_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_gqa8_i8", .dst_req = &lib.qsa_sdpa_splitk_gqa8_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_dense_splitk_gqa8_i8", .dst_req = &lib.qsa_sdpa_dense_splitk_gqa8_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_merge", .dst_req = &lib.qsa_sdpa_splitk_merge },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_merge_gate_fwht", .dst_req = &lib.qsa_sdpa_splitk_merge_gate_fwht },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_merge_gate_fwht_i8", .dst_req = &lib.qsa_sdpa_splitk_merge_gate_fwht_i8 },
+            .{ .fn_name = "qwen4_qsa_prep_q_batch_bf16", .dst_req = &lib.qsa_prep_q_batch_bf16 },
+            .{ .fn_name = "qwen4_qsa_prep_k_kv_write_batch_i8_g64", .dst_req = &lib.qsa_prep_k_kv_write_batch_i8_g64 },
+            .{ .fn_name = "qwen4_qsa_indexer_prep_batch", .dst_req = &lib.qsa_indexer_prep_batch },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_batch_gqa1_i8", .dst_req = &lib.qsa_sdpa_splitk_batch_gqa1_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_batch_gqa2_i8", .dst_req = &lib.qsa_sdpa_splitk_batch_gqa2_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_batch_gqa4_i8", .dst_req = &lib.qsa_sdpa_splitk_batch_gqa4_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_batch_gqa8_i8", .dst_req = &lib.qsa_sdpa_splitk_batch_gqa8_i8 },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_merge_gate_fwht_batch", .dst_req = &lib.qsa_sdpa_splitk_merge_gate_fwht_batch },
+            .{ .fn_name = "qwen4_qsa_sdpa_splitk_merge_gate_fwht_i8_batch", .dst_req = &lib.qsa_sdpa_splitk_merge_gate_fwht_i8_batch },
+            .{ .fn_name = "qwen4_mtp_combine", .dst_req = &lib.mtp_combine },
+            .{ .fn_name = "qwen4_gather_last_rows_f32", .dst_req = &lib.gather_last_rows_f32 },
+            .{ .fn_name = "qwen4_argmax_f32", .dst_req = &lib.argmax_f32 },
+            .{ .fn_name = "qwen4_argmax_splitv_stage1_f32", .dst_req = &lib.argmax_splitv_stage1_f32 },
+            .{ .fn_name = "qwen4_argmax_splitv_stage2_f32", .dst_req = &lib.argmax_splitv_stage2_f32 },
+            .{ .fn_name = "qwen4_argmax_prob_splitv_stage1_f32", .dst_req = &lib.argmax_prob_splitv_stage1_f32 },
+            .{ .fn_name = "qwen4_argmax_prob_splitv_stage2_f32", .dst_req = &lib.argmax_prob_splitv_stage2_f32 },
+            .{ .fn_name = "qwen4_apply_penalties_verify_f32", .dst_req = &lib.apply_penalties_verify_f32 },
+            .{ .fn_name = "qwen4_topk_splitv_stage1_f32", .dst_req = &lib.topk_splitv_stage1_f32 },
+            .{ .fn_name = "qwen4_topk_splitv_stage2_f32", .dst_req = &lib.topk_splitv_stage2_f32 },
+            .{ .fn_name = "qwen4_topk_splitv_stats_stage1_f32", .dst_req = &lib.topk_splitv_stats_stage1_f32 },
+            .{ .fn_name = "qwen4_topk_splitv_stats_stage2_f32", .dst_req = &lib.topk_splitv_stats_stage2_f32 },
+            .{ .fn_name = "qwen4_hint8_to_coarse2_g64", .dst_req = &lib.hint8_to_coarse2_g64 },
+            .{ .fn_name = "qwen4_coarse2_lm_head_f32", .dst_req = &lib.coarse2_lm_head_f32 },
+            .{ .fn_name = "qwen4_hint8_rescore_candidates_f32", .dst_req = &lib.hint8_rescore_candidates_f32 },
+            .{ .fn_name = "qwen4_rescore_sort_topk_f32", .dst_req = &lib.rescore_sort_topk_f32 },
+            .{ .fn_name = "qwen4_coarse2_lm_head_topk_stage1_f32", .dst_req = &lib.coarse2_lm_head_topk_stage1_f32 },
+            .{ .fn_name = "qwen4_coarse2_topk_stage2_f32", .dst_req = &lib.coarse2_topk_stage2_f32 },
+            .{ .fn_name = "qwen4_rescore_sort_sample_mtp_f32", .dst_req = &lib.rescore_sort_sample_mtp_f32 },
+            .{ .fn_name = "qwen4_hint8_to_q4_g64", .dst_req = &lib.hint8_to_q4_g64 },
+            .{ .fn_name = "qwen4_gemv_q4_g64_f32", .dst_req = &lib.gemv_q4_g64_f32 },
+            .{ .fn_name = "qwen4_gemv_q4_g64_stacked4_f32", .dst_req = &lib.gemv_q4_g64_stacked4_f32 },
+            .{ .fn_name = "qwen4_q4_g64_mv_hc_inject_f32", .dst_req = &lib.q4_g64_mv_hc_inject_f32 },
+            .{ .fn_name = "qwen4_q4_g64_smallm_hc_inject_f32", .dst_req = &lib.q4_g64_smallm_hc_inject_f32 },
+            .{ .fn_name = "qwen4_shared_swiglu_smallm_q4_g64_f32", .dst_req = &lib.shared_swiglu_smallm_q4_g64_f32 },
+            .{ .fn_name = "qwen4_moe_topk_gate_up_silu_q4_g64", .dst_req = &lib.moe_topk_gate_up_silu_q4_g64 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_q4_g64", .dst_req = &lib.moe_gate_up_silu_q4_g64 },
+            .{ .fn_name = "qwen4_moe_down_inject_q4_g64", .dst_req = &lib.moe_down_inject_q4_g64 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_single_q4_g64", .dst_req = &lib.moe_gate_up_silu_single_q4_g64 },
+            .{ .fn_name = "qwen4_moe_gate_up_silu_dedup_q4_g64", .dst_req = &lib.moe_gate_up_silu_dedup_q4_g64 },
+            .{ .fn_name = "qwen4_moe_down_inject_dedup_q4_g64_f16", .dst_req = &lib.moe_down_inject_dedup_q4_g64_f16 },
+            .{ .fn_name = "qwen4_moe_sparse_gate_up_silu_q4_g64", .dst_req = &lib.moe_sparse_gate_up_silu_q4_g64 },
+            .{ .fn_name = "qwen4_moe_sparse_down_q4_g64_f16", .dst_req = &lib.moe_sparse_down_q4_g64_f16 },
+            .{ .fn_name = "qwen4_silu_mul_rotate_f16", .dst_req = &lib.silu_mul_rotate_f16 },
+            .{ .fn_name = "qwen4_matmul_q4_g64_nax_f16in_f32", .dst_opt = &lib.matmul_q4_g64_nax_f16in_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_matmul_q4_g64_stacked4_nax_f16in_f32", .dst_opt = &lib.matmul_q4_g64_stacked4_nax_f16in_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_q4_g64_nax", .dst_opt = &lib.moe_grouped_gate_up_silu_q4_g64_nax, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_moe_grouped_down_q4_g64_nax_f16", .dst_opt = &lib.moe_grouped_down_q4_g64_nax_f16, .enabled = supports_nax },
         };
+        try Pipeline.initManyParallel(device, &lib.library, &jobs);
+        lib.has_nax = supports_nax and lib.moe_grouped_gate_up_silu_w8a8_nax != null and lib.moe_grouped_down_w8a8_nax_pc != null;
+        return lib;
     }
 
     pub fn hasQ4Nax(self: *const Qwen4KernelLib) bool {

@@ -3380,26 +3380,95 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         return error.InvalidArgument;
     }
 
-    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, vocab_size, out);
-    defer tok.deinit();
-
-    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
-    defer if (chat_tmpl) |*ct| ct.deinit();
+    if (opts.tokenizer_path == null and vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        try out.flush();
+        return error.TokenizerRequired;
+    }
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
 
+    // Overlap tokenizer JSON parsing + Jinja template compilation + VocabByteTable build with
+    // Metal kernel compilation and zero-copy weight loading!
+    const TokLoadState = struct {
+        tok: ?model.Tokenizer = null,
+        chat_tmpl: ?serve.ChatTemplate = null,
+        vocab_table: ?serve.VocabByteTable = null,
+        vocab_mismatch: bool = false,
+        tok_vocab_size: u32 = 0,
+        err: ?anyerror = null,
+
+        fn run(
+            st: *@This(),
+            a: std.mem.Allocator,
+            io_in: Io,
+            tok_path: ?[]const u8,
+            tmpl_path: ?[]const u8,
+            expected_vocab: u32,
+        ) void {
+            var loaded_tok = if (tok_path) |p|
+                model.Tokenizer.bpeFromFile(a, Io.Dir.cwd(), io_in, p) catch |e| {
+                    st.err = e;
+                    return;
+                }
+            else
+                model.Tokenizer.byteTokenizer();
+            if (!tokenizerVocabCompatible(&loaded_tok, expected_vocab)) {
+                st.tok_vocab_size = loaded_tok.vocabSize();
+                loaded_tok.deinit();
+                st.vocab_mismatch = true;
+                return;
+            }
+            var loaded_tmpl = resolveChatTemplate(a, Io.Dir.cwd(), io_in, tmpl_path, tok_path) catch |e| {
+                loaded_tok.deinit();
+                st.err = e;
+                return;
+            };
+            const loaded_vt = serve.VocabByteTable.init(a, &loaded_tok) catch |e| {
+                if (loaded_tmpl) |*ct| ct.deinit();
+                loaded_tok.deinit();
+                st.err = e;
+                return;
+            };
+            st.tok = loaded_tok;
+            st.chat_tmpl = loaded_tmpl;
+            st.vocab_table = loaded_vt;
+        }
+    };
+
+    const t_load0 = metal.profiler.hostTimeNs();
+    var tok_state = TokLoadState{};
+    const t_tok = std.Thread.spawn(.{}, TokLoadState.run, .{
+        &tok_state,
+        alloc,
+        io,
+        opts.tokenizer_path,
+        opts.chat_template_path,
+        vocab_size,
+    }) catch null;
+
     const default_q4_k: usize = 7;
     const max_q4_k: usize = qwen4.session.MAX_VERIFY_TOKENS - 1;
-    const t_load0 = metal.profiler.hostTimeNs();
-    var engine = serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
+    const engine_res = serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
         .max_context_tokens = effective_max_ctx,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .draft_mode = effective_draft_mode,
         .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, max_q4_k) else default_q4_k,
         .dflash2_dir = opts.dflash2_model_path,
-    }) catch |err| {
+        .async_warmup = true,
+    });
+
+    if (t_tok) |t| t.join() else TokLoadState.run(&tok_state, alloc, io, opts.tokenizer_path, opts.chat_template_path, vocab_size);
+
+    var engine = engine_res catch |err| {
+        if (tok_state.vocab_table) |*vt| vt.deinit();
+        if (tok_state.chat_tmpl) |*ct| ct.deinit();
+        if (tok_state.tok) |*t| t.deinit();
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(
                 "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-PC or legacy format). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-PC checkpoint.\n",
@@ -3410,11 +3479,31 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         return err;
     };
     defer engine.destroy();
+
+    if (tok_state.vocab_mismatch) {
+        try out.print(
+            "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
+            .{ tok_state.tok_vocab_size, opts.tokenizer_path orelse "", vocab_size },
+        );
+        try out.flush();
+        return error.TokenizerVocabMismatch;
+    }
+    if (tok_state.err) |e| return e;
+
+    var tok = tok_state.tok.?;
+    defer tok.deinit();
+    var chat_tmpl = tok_state.chat_tmpl;
+    defer if (chat_tmpl) |*ct| ct.deinit();
+    var prebuilt_vt = tok_state.vocab_table;
+    errdefer if (prebuilt_vt) |*vt| vt.deinit();
+
     const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
 
     const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
 
-    var srv = try serve.RefractServer.initQwen4(alloc, io, &device, engine, &tok, .{
+    const vt_arg = prebuilt_vt;
+    prebuilt_vt = null;
+    var srv = try serve.RefractServer.initQwen4WithVocabTable(alloc, io, &device, engine, &tok, vt_arg, .{
         .host = opts.host,
         .port = opts.port,
         .model_id = model_id,

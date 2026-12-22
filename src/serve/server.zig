@@ -511,6 +511,18 @@ pub const RefractServer = struct {
         tokenizer: *const model.Tokenizer,
         config: ServerConfig,
     ) !*RefractServer {
+        return initQwen4WithVocabTable(allocator, io, device, engine, tokenizer, null, config);
+    }
+
+    pub fn initQwen4WithVocabTable(
+        allocator: std.mem.Allocator,
+        io: Io,
+        device: *metal.Device,
+        engine: *q4_backend.Qwen4ServeEngine,
+        tokenizer: *const model.Tokenizer,
+        prebuilt_vocab_table: ?json_mask.VocabByteTable,
+        config: ServerConfig,
+    ) !*RefractServer {
         const self = try allocator.create(RefractServer);
         errdefer allocator.destroy(self);
 
@@ -520,7 +532,7 @@ pub const RefractServer = struct {
         var auth_state = try auth_mod.AuthState.initFromConfig(allocator, Io.Dir.cwd(), io, eff_config.auth);
         errdefer auth_state.deinit();
 
-        var vocab_table = try json_mask.VocabByteTable.init(allocator, tokenizer);
+        var vocab_table = if (prebuilt_vocab_table) |vt| vt else try json_mask.VocabByteTable.init(allocator, tokenizer);
         errdefer vocab_table.deinit();
 
         const now_ts = Io.Timestamp.now(io, .real);

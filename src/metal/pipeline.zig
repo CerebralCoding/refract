@@ -128,6 +128,129 @@ pub const Pipeline = struct {
         c.refract_metal_pipeline_release(self.handle);
         self.handle = null;
     }
+
+    pub const ParallelJob = struct {
+        fn_name: [:0]const u8,
+        dst_req: ?*Pipeline = null,
+        dst_opt: ?*?Pipeline = null,
+        enabled: bool = true,
+    };
+
+    /// Compiles a batch of Metal compute pipelines from `library` concurrently across up to 8
+    /// threads. On failure of any required pipeline, every already-created pipeline is released.
+    pub fn initManyParallel(
+        device: *Device,
+        library: *const Library,
+        jobs: []const ParallelJob,
+    ) MetalError!void {
+        if (jobs.len == 0) return;
+
+        // Initialize all optional outputs to null up front so cleanup is always well-defined.
+        for (jobs) |job| {
+            if (job.dst_opt) |opt_ptr| opt_ptr.* = null;
+        }
+
+        const MAX_STACK_JOBS = 256;
+        if (jobs.len > MAX_STACK_JOBS or jobs.len < 4) {
+            var built: usize = 0;
+            errdefer {
+                var i: usize = built;
+                while (i > 0) {
+                    i -= 1;
+                    const job = jobs[i];
+                    if (job.dst_req) |p| p.deinit();
+                    if (job.dst_opt) |opt_p| {
+                        if (opt_p.*) |*p| p.deinit();
+                        opt_p.* = null;
+                    }
+                }
+            }
+            for (jobs) |job| {
+                if (job.dst_opt) |opt_p| {
+                    opt_p.* = if (job.enabled) Pipeline.init(device, library, job.fn_name) catch null else null;
+                } else if (job.dst_req) |req_p| {
+                    req_p.* = try Pipeline.init(device, library, job.fn_name);
+                }
+                built += 1;
+            }
+            return;
+        }
+
+        var created: [MAX_STACK_JOBS]std.atomic.Value(bool) = undefined;
+        for (0..jobs.len) |i| created[i] = std.atomic.Value(bool).init(false);
+
+        const Ctx = struct {
+            device: *Device,
+            library: *const Library,
+            jobs: []const ParallelJob,
+            created: []std.atomic.Value(bool),
+            next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            err_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            first_err: ?MetalError = null,
+
+            fn worker(ctx: *@This()) void {
+                while (true) {
+                    if (ctx.failed.load(.acquire)) return;
+                    const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.jobs.len) return;
+                    const job = ctx.jobs[idx];
+                    if (job.dst_opt) |opt_p| {
+                        if (job.enabled) {
+                            if (Pipeline.init(ctx.device, ctx.library, job.fn_name)) |p| {
+                                opt_p.* = p;
+                                ctx.created[idx].store(true, .release);
+                            } else |_| {
+                                opt_p.* = null;
+                            }
+                        } else {
+                            opt_p.* = null;
+                        }
+                    } else if (job.dst_req) |req_p| {
+                        const p = Pipeline.init(ctx.device, ctx.library, job.fn_name) catch |err| {
+                            while (ctx.err_lock.swap(true, .acquire)) {}
+                            if (ctx.first_err == null) ctx.first_err = err;
+                            ctx.err_lock.store(false, .release);
+                            ctx.failed.store(true, .release);
+                            return;
+                        };
+                        req_p.* = p;
+                        ctx.created[idx].store(true, .release);
+                    }
+                }
+            }
+        };
+
+        var ctx = Ctx{
+            .device = device,
+            .library = library,
+            .jobs = jobs,
+            .created = created[0..jobs.len],
+        };
+
+        const n_threads: usize = @min(@as(usize, 8), jobs.len);
+        var threads: [8]?std.Thread = @splat(null);
+        for (0..n_threads - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, Ctx.worker, .{&ctx}) catch null;
+        }
+        Ctx.worker(&ctx);
+        for (0..n_threads - 1) |ti| {
+            if (threads[ti]) |t| t.join();
+        }
+
+        if (ctx.first_err) |err| {
+            for (0..jobs.len) |i| {
+                if (!created[i].load(.acquire)) continue;
+                const job = jobs[i];
+                if (job.dst_req) |p| p.deinit();
+                if (job.dst_opt) |opt_p| {
+                    if (opt_p.*) |*p| p.deinit();
+                    opt_p.* = null;
+                }
+            }
+            return err;
+        }
+    }
 };
 
 pub const CommandQueue = struct {

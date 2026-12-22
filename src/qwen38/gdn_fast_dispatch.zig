@@ -101,165 +101,65 @@ pub const Qwen38FastKernelLib = struct {
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!Qwen38FastKernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
-
-        var gdn_prefill_wy64_hd128_f32 = try library.createPipeline("qwen38_gdn_prefill_wy64_hd128_f32");
-        errdefer gdn_prefill_wy64_hd128_f32.deinit();
-
-        var gdn_prefill_wy64_hd128_f16out = try library.createPipeline("qwen38_gdn_prefill_wy64_hd128_f16out");
-        errdefer gdn_prefill_wy64_hd128_f16out.deinit();
-
-        var block_sparse_score_decode = try library.createPipeline("qwen38_block_sparse_score_decode");
-        errdefer block_sparse_score_decode.deinit();
-
-        var block_sparse_score_prefill = try library.createPipeline("qwen38_block_sparse_score_prefill");
-        errdefer block_sparse_score_prefill.deinit();
-
-        var block_sparse_radix_topk = try library.createPipeline("qwen38_block_sparse_radix_topk");
-        errdefer block_sparse_radix_topk.deinit();
-
-        var block_sparse_sdpa_prefill_fast_f32 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_fast_f32");
-        errdefer block_sparse_sdpa_prefill_fast_f32.deinit();
-
-        var block_sparse_sdpa_prefill_fast_i8 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_fast_i8");
-        errdefer block_sparse_sdpa_prefill_fast_i8.deinit();
-
-        var block_sparse_sdpa_prefill_fast_q4 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_fast_q4");
-        errdefer block_sparse_sdpa_prefill_fast_q4.deinit();
-
-        var block_sparse_sdpa_prefill_fast_splitk_i8 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_fast_splitk_i8");
-        errdefer block_sparse_sdpa_prefill_fast_splitk_i8.deinit();
-
-        var block_sparse_sdpa_prefill_fast_splitk_q4 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_fast_splitk_q4");
-        errdefer block_sparse_sdpa_prefill_fast_splitk_q4.deinit();
-
-        var block_sparse_sdpa_decode_splitk_f32 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_splitk_f32");
-        errdefer block_sparse_sdpa_decode_splitk_f32.deinit();
-
-        var block_sparse_sdpa_decode_splitk_i8 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_splitk_i8");
-        errdefer block_sparse_sdpa_decode_splitk_i8.deinit();
-
-        var block_sparse_sdpa_decode_splitk_q4 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_splitk_q4");
-        errdefer block_sparse_sdpa_decode_splitk_q4.deinit();
-
-        var dense_sdpa_prefill_fast_f32 = try library.createPipeline("qwen38_dense_sdpa_prefill_fast_f32");
-        errdefer dense_sdpa_prefill_fast_f32.deinit();
-
-        var dense_sdpa_prefill_fast_i8 = try library.createPipeline("qwen38_dense_sdpa_prefill_fast_i8");
-        errdefer dense_sdpa_prefill_fast_i8.deinit();
-
-        var dense_sdpa_prefill_fast_q4 = try library.createPipeline("qwen38_dense_sdpa_prefill_fast_q4");
-        errdefer dense_sdpa_prefill_fast_q4.deinit();
-
-        var dense_sdpa_prefill_fast_splitk_f32 = try library.createPipeline("qwen38_dense_sdpa_prefill_fast_splitk_f32");
-        errdefer dense_sdpa_prefill_fast_splitk_f32.deinit();
-
-        var dense_sdpa_prefill_fast_splitk_i8 = try library.createPipeline("qwen38_dense_sdpa_prefill_fast_splitk_i8");
-        errdefer dense_sdpa_prefill_fast_splitk_i8.deinit();
-
-        var dense_sdpa_prefill_fast_splitk_q4 = try library.createPipeline("qwen38_dense_sdpa_prefill_fast_splitk_q4");
-        errdefer dense_sdpa_prefill_fast_splitk_q4.deinit();
-
-        var dense_sdpa_decode_splitk_f32 = try library.createPipeline("qwen38_dense_sdpa_decode_splitk_f32");
-        errdefer dense_sdpa_decode_splitk_f32.deinit();
-
-        var dense_sdpa_decode_splitk_i8 = try library.createPipeline("qwen38_dense_sdpa_decode_splitk_i8");
-        errdefer dense_sdpa_decode_splitk_i8.deinit();
-
-        var dense_sdpa_decode_gqa6_splitk_i8 = try library.createPipeline("qwen38_dense_sdpa_decode_gqa6_splitk_i8");
-        errdefer dense_sdpa_decode_gqa6_splitk_i8.deinit();
-
-        var dense_sdpa_decode_splitk_q4 = try library.createPipeline("qwen38_dense_sdpa_decode_splitk_q4");
-        errdefer dense_sdpa_decode_splitk_q4.deinit();
-
-        var block_sparse_splitk_merge = try library.createPipeline("qwen38_block_sparse_splitk_merge");
-        errdefer block_sparse_splitk_merge.deinit();
+        var lib: Qwen38FastKernelLib = undefined;
+        lib.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer lib.library.deinit();
 
         const hw_nax = device.info.supports_apple10 and device.info.supports_metal4;
-        var gdn_wy64_par_stage1_nax: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage1_nax") catch null else null;
-        errdefer if (gdn_wy64_par_stage1_nax) |*p| p.deinit();
-
-        var gdn_wy64_par_stage2_dv32_nax: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage2_dv32_nax") catch null else null;
-        errdefer if (gdn_wy64_par_stage2_dv32_nax) |*p| p.deinit();
-
-        var gdn_wy64_par_stage2_dv64_nax: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage2_dv64_nax") catch null else null;
-        errdefer if (gdn_wy64_par_stage2_dv64_nax) |*p| p.deinit();
-
-        var gdn_wy64_par_stage3_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage3_nax_f32") catch null else null;
-        errdefer if (gdn_wy64_par_stage3_nax_f32) |*p| p.deinit();
-
-        var gdn_wy64_par_stage3_nax_f16out: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage3_nax_f16out") catch null else null;
-        errdefer if (gdn_wy64_par_stage3_nax_f16out) |*p| p.deinit();
-
-        var dense_sdpa_prefill_gqa_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa_nax_f32") catch null else null;
-        errdefer if (dense_sdpa_prefill_gqa_nax_f32) |*p| p.deinit();
-
-        var dense_sdpa_prefill_gqa_nax_i8: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa_nax_i8") catch null else null;
-        errdefer if (dense_sdpa_prefill_gqa_nax_i8) |*p| p.deinit();
-
-        var dense_sdpa_prefill_gqa32_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa32_nax_f32") catch null else null;
-        errdefer if (dense_sdpa_prefill_gqa32_nax_f32) |*p| p.deinit();
-
-        var dense_sdpa_prefill_gqa32_nax_i8: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa32_nax_i8") catch null else null;
-        errdefer if (dense_sdpa_prefill_gqa32_nax_i8) |*p| p.deinit();
-
-        var dense_sdpa_verify_gqa32_splitk_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_verify_gqa32_splitk_nax_f32") catch null else null;
-        errdefer if (dense_sdpa_verify_gqa32_splitk_nax_f32) |*p| p.deinit();
-
-        var dense_sdpa_verify_gqa32_splitk_nax_i8: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_verify_gqa32_splitk_nax_i8") catch null else null;
-        errdefer if (dense_sdpa_verify_gqa32_splitk_nax_i8) |*p| p.deinit();
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "qwen38_gdn_prefill_wy64_hd128_f32", .dst_req = &lib.gdn_prefill_wy64_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_wy64_hd128_f16out", .dst_req = &lib.gdn_prefill_wy64_hd128_f16out },
+            .{ .fn_name = "qwen38_block_sparse_score_decode", .dst_req = &lib.block_sparse_score_decode },
+            .{ .fn_name = "qwen38_block_sparse_score_prefill", .dst_req = &lib.block_sparse_score_prefill },
+            .{ .fn_name = "qwen38_block_sparse_radix_topk", .dst_req = &lib.block_sparse_radix_topk },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_fast_f32", .dst_req = &lib.block_sparse_sdpa_prefill_fast_f32 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_fast_i8", .dst_req = &lib.block_sparse_sdpa_prefill_fast_i8 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_fast_q4", .dst_req = &lib.block_sparse_sdpa_prefill_fast_q4 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_fast_splitk_i8", .dst_req = &lib.block_sparse_sdpa_prefill_fast_splitk_i8 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_fast_splitk_q4", .dst_req = &lib.block_sparse_sdpa_prefill_fast_splitk_q4 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_decode_splitk_f32", .dst_req = &lib.block_sparse_sdpa_decode_splitk_f32 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_decode_splitk_i8", .dst_req = &lib.block_sparse_sdpa_decode_splitk_i8 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_decode_splitk_q4", .dst_req = &lib.block_sparse_sdpa_decode_splitk_q4 },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_fast_f32", .dst_req = &lib.dense_sdpa_prefill_fast_f32 },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_fast_i8", .dst_req = &lib.dense_sdpa_prefill_fast_i8 },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_fast_q4", .dst_req = &lib.dense_sdpa_prefill_fast_q4 },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_fast_splitk_f32", .dst_req = &lib.dense_sdpa_prefill_fast_splitk_f32 },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_fast_splitk_i8", .dst_req = &lib.dense_sdpa_prefill_fast_splitk_i8 },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_fast_splitk_q4", .dst_req = &lib.dense_sdpa_prefill_fast_splitk_q4 },
+            .{ .fn_name = "qwen38_dense_sdpa_decode_splitk_f32", .dst_req = &lib.dense_sdpa_decode_splitk_f32 },
+            .{ .fn_name = "qwen38_dense_sdpa_decode_splitk_i8", .dst_req = &lib.dense_sdpa_decode_splitk_i8 },
+            .{ .fn_name = "qwen38_dense_sdpa_decode_gqa6_splitk_i8", .dst_req = &lib.dense_sdpa_decode_gqa6_splitk_i8 },
+            .{ .fn_name = "qwen38_dense_sdpa_decode_splitk_q4", .dst_req = &lib.dense_sdpa_decode_splitk_q4 },
+            .{ .fn_name = "qwen38_block_sparse_splitk_merge", .dst_req = &lib.block_sparse_splitk_merge },
+            .{ .fn_name = "qwen38_gdn_wy64_par_stage1_nax", .dst_opt = &lib.gdn_wy64_par_stage1_nax, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_gdn_wy64_par_stage2_dv32_nax", .dst_opt = &lib.gdn_wy64_par_stage2_dv32_nax, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_gdn_wy64_par_stage2_dv64_nax", .dst_opt = &lib.gdn_wy64_par_stage2_dv64_nax, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_gdn_wy64_par_stage3_nax_f32", .dst_opt = &lib.gdn_wy64_par_stage3_nax_f32, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_gdn_wy64_par_stage3_nax_f16out", .dst_opt = &lib.gdn_wy64_par_stage3_nax_f16out, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_gqa_nax_f32", .dst_opt = &lib.dense_sdpa_prefill_gqa_nax_f32, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_gqa_nax_i8", .dst_opt = &lib.dense_sdpa_prefill_gqa_nax_i8, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_gqa32_nax_f32", .dst_opt = &lib.dense_sdpa_prefill_gqa32_nax_f32, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_prefill_gqa32_nax_i8", .dst_opt = &lib.dense_sdpa_prefill_gqa32_nax_i8, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_verify_gqa32_splitk_nax_f32", .dst_opt = &lib.dense_sdpa_verify_gqa32_splitk_nax_f32, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_verify_gqa32_splitk_nax_i8", .dst_opt = &lib.dense_sdpa_verify_gqa32_splitk_nax_i8, .enabled = hw_nax },
+        };
+        try Pipeline.initManyParallel(device, &lib.library, &jobs);
 
         const has_par_nax = hw_nax and
-            gdn_wy64_par_stage1_nax != null and
-            gdn_wy64_par_stage2_dv32_nax != null and
-            gdn_wy64_par_stage2_dv64_nax != null and
-            gdn_wy64_par_stage3_nax_f32 != null and
-            gdn_wy64_par_stage3_nax_f16out != null;
+            lib.gdn_wy64_par_stage1_nax != null and
+            lib.gdn_wy64_par_stage2_dv32_nax != null and
+            lib.gdn_wy64_par_stage2_dv64_nax != null and
+            lib.gdn_wy64_par_stage3_nax_f32 != null and
+            lib.gdn_wy64_par_stage3_nax_f16out != null;
 
-        var gdn_wy64_scratch: ?Buffer = if (has_par_nax) try device.allocPrivate(GDN_WY64_SCRATCH_BYTES) else null;
-        errdefer if (gdn_wy64_scratch) |*b| b.deinit();
+        lib.has_nax = has_par_nax;
+        lib.gdn_wy64_scratch = if (has_par_nax) device.allocPrivate(GDN_WY64_SCRATCH_BYTES) catch |err| {
+            lib.gdn_wy64_scratch = null;
+            lib.deinit();
+            return err;
+        } else null;
 
-        return .{
-            .library = library,
-            .has_nax = has_par_nax,
-            .gdn_prefill_wy64_hd128_f32 = gdn_prefill_wy64_hd128_f32,
-            .gdn_prefill_wy64_hd128_f16out = gdn_prefill_wy64_hd128_f16out,
-            .gdn_wy64_par_stage1_nax = gdn_wy64_par_stage1_nax,
-            .gdn_wy64_par_stage2_dv32_nax = gdn_wy64_par_stage2_dv32_nax,
-            .gdn_wy64_par_stage2_dv64_nax = gdn_wy64_par_stage2_dv64_nax,
-            .gdn_wy64_par_stage3_nax_f32 = gdn_wy64_par_stage3_nax_f32,
-            .gdn_wy64_par_stage3_nax_f16out = gdn_wy64_par_stage3_nax_f16out,
-            .gdn_wy64_scratch = gdn_wy64_scratch,
-            .block_sparse_score_decode = block_sparse_score_decode,
-            .block_sparse_score_prefill = block_sparse_score_prefill,
-            .block_sparse_radix_topk = block_sparse_radix_topk,
-            .block_sparse_sdpa_prefill_fast_f32 = block_sparse_sdpa_prefill_fast_f32,
-            .block_sparse_sdpa_prefill_fast_i8 = block_sparse_sdpa_prefill_fast_i8,
-            .block_sparse_sdpa_prefill_fast_q4 = block_sparse_sdpa_prefill_fast_q4,
-            .block_sparse_sdpa_prefill_fast_splitk_i8 = block_sparse_sdpa_prefill_fast_splitk_i8,
-            .block_sparse_sdpa_prefill_fast_splitk_q4 = block_sparse_sdpa_prefill_fast_splitk_q4,
-            .block_sparse_sdpa_decode_splitk_f32 = block_sparse_sdpa_decode_splitk_f32,
-            .block_sparse_sdpa_decode_splitk_i8 = block_sparse_sdpa_decode_splitk_i8,
-            .block_sparse_sdpa_decode_splitk_q4 = block_sparse_sdpa_decode_splitk_q4,
-            .dense_sdpa_prefill_fast_f32 = dense_sdpa_prefill_fast_f32,
-            .dense_sdpa_prefill_fast_i8 = dense_sdpa_prefill_fast_i8,
-            .dense_sdpa_prefill_gqa_nax_f32 = dense_sdpa_prefill_gqa_nax_f32,
-            .dense_sdpa_prefill_gqa_nax_i8 = dense_sdpa_prefill_gqa_nax_i8,
-            .dense_sdpa_prefill_gqa32_nax_f32 = dense_sdpa_prefill_gqa32_nax_f32,
-            .dense_sdpa_prefill_gqa32_nax_i8 = dense_sdpa_prefill_gqa32_nax_i8,
-            .dense_sdpa_verify_gqa32_splitk_nax_f32 = dense_sdpa_verify_gqa32_splitk_nax_f32,
-            .dense_sdpa_verify_gqa32_splitk_nax_i8 = dense_sdpa_verify_gqa32_splitk_nax_i8,
-            .dense_sdpa_prefill_fast_q4 = dense_sdpa_prefill_fast_q4,
-            .dense_sdpa_prefill_fast_splitk_f32 = dense_sdpa_prefill_fast_splitk_f32,
-            .dense_sdpa_prefill_fast_splitk_i8 = dense_sdpa_prefill_fast_splitk_i8,
-            .dense_sdpa_prefill_fast_splitk_q4 = dense_sdpa_prefill_fast_splitk_q4,
-            .dense_sdpa_decode_splitk_f32 = dense_sdpa_decode_splitk_f32,
-            .dense_sdpa_decode_splitk_i8 = dense_sdpa_decode_splitk_i8,
-            .dense_sdpa_decode_gqa6_splitk_i8 = dense_sdpa_decode_gqa6_splitk_i8,
-            .dense_sdpa_decode_splitk_q4 = dense_sdpa_decode_splitk_q4,
-            .block_sparse_splitk_merge = block_sparse_splitk_merge,
-        };
+        return lib;
     }
 
     pub fn deinit(self: *Qwen38FastKernelLib) void {

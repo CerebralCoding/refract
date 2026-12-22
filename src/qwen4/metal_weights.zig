@@ -19,6 +19,11 @@ const Qwen4EngramMmap = rfrt_io.Qwen4EngramMmap;
 const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
 const HINT8_SEED = config_mod.HINT8_SEED;
 
+pub const BufferOwnership = enum {
+    separate,
+    shared_weight_buf,
+};
+
 /// Device-resident Affine-U8 Group-64 lookup table (used ONLY for `embed_tokens` row lookups).
 pub const MetalAffineG64Weight = struct {
     rows: usize,
@@ -26,15 +31,42 @@ pub const MetalAffineG64Weight = struct {
     weight: Buffer, // [rows, cols] u8
     scales: Buffer, // [rows, cols/64] bf16
     biases: Buffer, // [rows, cols/64] bf16
+    weight_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    biases_offset: u64 = 0,
+    weight_bytes: u64 = 0,
+    scales_bytes: u64 = 0,
+    biases_bytes: u64 = 0,
+    ownership: BufferOwnership = .separate,
 
     pub fn deinit(self: *MetalAffineG64Weight) void {
-        self.biases.deinit();
-        self.scales.deinit();
-        self.weight.deinit();
+        switch (self.ownership) {
+            .separate => {
+                self.biases.deinit();
+                self.scales.deinit();
+                self.weight.deinit();
+            },
+            .shared_weight_buf => self.weight.deinit(),
+        }
     }
 
     pub fn gpuBytes(self: *const MetalAffineG64Weight) u64 {
-        return self.weight.logical_bytes + self.scales.logical_bytes + self.biases.logical_bytes;
+        return switch (self.ownership) {
+            .separate => self.weight.logical_bytes + self.scales.logical_bytes + self.biases.logical_bytes,
+            .shared_weight_buf => self.weight_bytes + self.scales_bytes + self.biases_bytes,
+        };
+    }
+
+    pub fn weightsSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.weight, self.weight_offset);
+    }
+
+    pub fn scalesSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.scales, self.scales_offset);
+    }
+
+    pub fn biasesSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.biases, self.biases_offset);
     }
 
     pub fn uploadFromHost(device: *Device, mat: *const AffineG64HostMatrix) MetalError!MetalAffineG64Weight {
@@ -159,6 +191,11 @@ pub const MetalHint8Weight = struct {
     cols: usize,
     weight: Buffer,
     scales: Buffer,
+    weight_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    weight_bytes: u64 = 0,
+    scales_bytes: u64 = 0,
+    ownership: BufferOwnership = .separate,
     seed: u32 = HINT8_SEED,
 
     pub fn totalRows(self: *const MetalHint8Weight) usize {
@@ -170,20 +207,28 @@ pub const MetalHint8Weight = struct {
     }
 
     pub fn deinit(self: *MetalHint8Weight) void {
-        self.scales.deinit();
-        self.weight.deinit();
+        switch (self.ownership) {
+            .separate => {
+                self.scales.deinit();
+                self.weight.deinit();
+            },
+            .shared_weight_buf => self.weight.deinit(),
+        }
     }
 
     pub fn gpuBytes(self: *const MetalHint8Weight) u64 {
-        return self.weight.logical_bytes + self.scales.logical_bytes;
+        return switch (self.ownership) {
+            .separate => self.weight.logical_bytes + self.scales.logical_bytes,
+            .shared_weight_buf => self.weight_bytes + self.scales_bytes,
+        };
     }
 
     pub fn weightsSlice(self: *const MetalHint8Weight) BufferSlice {
-        return BufferSlice.whole(&self.weight);
+        return BufferSlice.at(&self.weight, self.weight_offset);
     }
 
     pub fn scalesSlice(self: *const MetalHint8Weight) BufferSlice {
-        return BufferSlice.whole(&self.scales);
+        return BufferSlice.at(&self.scales, self.scales_offset);
     }
 
     /// Returns a non-owning `qwen38.MetalLinearWeight` view for sharing this HINT8 weight
@@ -199,8 +244,8 @@ pub const MetalHint8Weight = struct {
                 .scheme = .per_row,
                 .group_size = self.cols,
                 .num_groups_per_row = 1,
-                .weights_offset = 0,
-                .scales_offset = 0,
+                .weights_offset = self.weight_offset,
+                .scales_offset = self.scales_offset,
                 .owns_buffers = false,
                 .is_hint8 = true,
                 .hint8_seed = self.seed,
@@ -852,6 +897,11 @@ pub const Qwen4MetalWeights = struct {
     mtp_coarse_lm_head: ?MetalCoarse2LmHead = null,
     vision: ?qwen38.vision.Qwen38VisionMetalWeights = null,
 
+    // Zero-copy mmap backing for Zone 0 read-only GPU weights (`embed_tokens`, MoE experts, dense projections, `lm_head`).
+    // Individual weight tensors hold page-aligned `allocSharedNoCopy` sub-buffers pointing into `zone0_mmap`.
+    zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null,
+    zone0_warm_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
     // Engram lookup source: either zero-copy GPU buffer + mmap of `.rfrt` Zone 1 OR host pointer for synthetic tests.
     engram_gpu_buf: ?Buffer = null,
     engram_mmap: ?Qwen4EngramMmap = null,
@@ -860,7 +910,8 @@ pub const Qwen4MetalWeights = struct {
     engram_hash_spec: ?config_mod.EngramHashSpec = null,
 
     pub fn deinit(self: *Qwen4MetalWeights) void {
-        // Release no-copy GPU buffer BEFORE `munmap` in `engram_mmap.deinit()`!
+        self.zone0_warm_stop.store(true, .release);
+        // Release no-copy GPU buffers BEFORE `munmap` in `engram_mmap.deinit()` / `zone0_mmap`!
         if (self.engram_gpu_buf) |*b| b.deinit();
         if (self.engram_mmap) |*m| m.deinit();
         if (self.engram_rfrt) |*f| f.deinit();
@@ -873,6 +924,10 @@ pub const Qwen4MetalWeights = struct {
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
         self.embed_tokens.deinit();
+        if (self.zone0_mmap) |zm| {
+            std.posix.munmap(zm);
+            self.zone0_mmap = null;
+        }
         self.config.deinit();
     }
 
@@ -1088,6 +1143,44 @@ pub const Qwen4MetalWeights = struct {
         var cfg = try rfrt.header.config.clone(allocator);
         errdefer cfg.deinit();
 
+        // Zero-copy mmap Zone 0 (read-only GPU weights). Individual read-only tensors bind tight,
+        // page-aligned `allocSharedNoCopy` sub-buffers into this mapping so Metal only wires the
+        // pages actually referenced by each command buffer (avoiding a 34+ GiB synchronous wire-up
+        // during startup MTP coarse-LM-head prep).
+        var zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null;
+        errdefer if (zone0_mmap) |zm| std.posix.munmap(zm);
+        var zone0_base: u64 = 0;
+
+        {
+            var z0_min: u64 = std.math.maxInt(u64);
+            var z0_max: u64 = 0;
+            for (rfrt.entries) |*e| {
+                if (e.residency != .gpu or e.byte_len == 0) continue;
+                z0_min = @min(z0_min, e.data_offset);
+                z0_max = @max(z0_max, e.data_offset + e.byte_len);
+            }
+            if (z0_min < z0_max) {
+                const page_size: u64 = std.heap.pageSize();
+                const aligned_base: u64 = z0_min & ~(page_size - 1);
+                const raw_span: u64 = z0_max - aligned_base;
+                const map_len_u64: u64 = std.mem.alignForward(u64, raw_span, page_size);
+                if (map_len_u64 > 0) {
+                    const map_len: usize = @intCast(map_len_u64);
+                    if (std.posix.mmap(
+                        null,
+                        map_len,
+                        .{ .READ = true, .WRITE = true },
+                        .{ .TYPE = .PRIVATE },
+                        rfrt.file.handle,
+                        @intCast(aligned_base),
+                    )) |raw_map| {
+                        zone0_mmap = raw_map;
+                        zone0_base = aligned_base;
+                    } else |_| {}
+                }
+            }
+        }
+
         const ReadJob = struct {
             file_offset: u64,
             dst_ptr: [*]u8,
@@ -1103,6 +1196,33 @@ pub const Qwen4MetalWeights = struct {
             dev: *Device,
             file: *const Q4RfrtFile,
             jobs: *std.ArrayList(ReadJob),
+            zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null,
+            zone0_base: u64 = 0,
+
+            const SubBuf = struct {
+                buf: Buffer,
+                base_file_offset: u64,
+            };
+
+            fn allocZone0SubBuf(self: *const @This(), min_off: u64, max_end: u64) ?SubBuf {
+                const zm = self.zone0_mmap orelse return null;
+                if (min_off < self.zone0_base or max_end <= min_off) return null;
+                const rel_start = min_off - self.zone0_base;
+                const rel_end = max_end - self.zone0_base;
+                if (rel_end > zm.len) return null;
+                const page_size: u64 = std.heap.pageSize();
+                const aligned_rel_start = rel_start & ~(page_size - 1);
+                const aligned_rel_end = std.mem.alignForward(u64, rel_end, page_size);
+                if (aligned_rel_end > zm.len) return null;
+                const sub_len = aligned_rel_end - aligned_rel_start;
+                if (sub_len == 0 or sub_len > self.dev.info.max_buffer_length) return null;
+                const sub_ptr = zm.ptr + @as(usize, @intCast(aligned_rel_start));
+                const buf = self.dev.allocSharedNoCopy(@constCast(sub_ptr), @intCast(sub_len)) catch return null;
+                return .{
+                    .buf = buf,
+                    .base_file_offset = self.zone0_base + aligned_rel_start,
+                };
+            }
 
             fn queueBuf(self: *@This(), name: []const u8, expected_dtype: rfrt_io.Q4DType) !Buffer {
                 const e = try self.file.require(name);
@@ -1150,6 +1270,40 @@ pub const Qwen4MetalWeights = struct {
 
             fn queueAffine(self: *@This(), prefix: []const u8, rows: usize, cols: usize) !MetalAffineG64Weight {
                 var nb: [128]u8 = undefined;
+                const we = try self.file.require(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable);
+                if (we.dtype != .u8) return error.TensorDTypeMismatch;
+                const se = try self.file.require(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable);
+                if (se.dtype != .bf16) return error.TensorDTypeMismatch;
+                const be = try self.file.require(std.fmt.bufPrint(&nb, "{s}.biases", .{prefix}) catch unreachable);
+                if (be.dtype != .bf16) return error.TensorDTypeMismatch;
+
+                if (we.residency == .gpu and se.residency == .gpu and be.residency == .gpu) {
+                    const min_off = @min(we.data_offset, @min(se.data_offset, be.data_offset));
+                    const max_end = @max(
+                        we.data_offset + we.byte_len,
+                        @max(se.data_offset + se.byte_len, be.data_offset + be.byte_len),
+                    );
+                    const sum_bytes = we.byte_len + se.byte_len + be.byte_len;
+                    if (max_end - min_off <= sum_bytes + 64 * 1024) {
+                        if (self.allocZone0SubBuf(min_off, max_end)) |sub| {
+                            return .{
+                                .rows = rows,
+                                .cols = cols,
+                                .weight = sub.buf,
+                                .scales = sub.buf,
+                                .biases = sub.buf,
+                                .weight_offset = we.data_offset - sub.base_file_offset,
+                                .scales_offset = se.data_offset - sub.base_file_offset,
+                                .biases_offset = be.data_offset - sub.base_file_offset,
+                                .weight_bytes = we.byte_len,
+                                .scales_bytes = se.byte_len,
+                                .biases_bytes = be.byte_len,
+                                .ownership = .shared_weight_buf,
+                            };
+                        }
+                    }
+                }
+
                 var w = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable, .u8);
                 errdefer w.deinit();
                 var s = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable, .bf16);
@@ -1160,6 +1314,33 @@ pub const Qwen4MetalWeights = struct {
 
             fn queueHint8(self: *@This(), prefix: []const u8, num_experts: usize, rows_per_expert: usize, cols: usize) !MetalHint8Weight {
                 var nb: [128]u8 = undefined;
+                const we = try self.file.require(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable);
+                if (we.dtype != .i8) return error.TensorDTypeMismatch;
+                const se = try self.file.require(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable);
+                if (se.dtype != .f32) return error.TensorDTypeMismatch;
+
+                if (we.residency == .gpu and se.residency == .gpu) {
+                    const min_off = @min(we.data_offset, se.data_offset);
+                    const max_end = @max(we.data_offset + we.byte_len, se.data_offset + se.byte_len);
+                    const sum_bytes = we.byte_len + se.byte_len;
+                    if (max_end - min_off <= sum_bytes + 64 * 1024) {
+                        if (self.allocZone0SubBuf(min_off, max_end)) |sub| {
+                            return .{
+                                .num_experts = num_experts,
+                                .rows_per_expert = rows_per_expert,
+                                .cols = cols,
+                                .weight = sub.buf,
+                                .scales = sub.buf,
+                                .weight_offset = we.data_offset - sub.base_file_offset,
+                                .scales_offset = se.data_offset - sub.base_file_offset,
+                                .weight_bytes = we.byte_len,
+                                .scales_bytes = se.byte_len,
+                                .ownership = .shared_weight_buf,
+                            };
+                        }
+                    }
+                }
+
                 var w = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable, .i8);
                 errdefer w.deinit();
                 const s = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable, .f32);
@@ -1403,7 +1584,14 @@ pub const Qwen4MetalWeights = struct {
             }
         };
 
-        var loader = Loader{ .alloc = allocator, .dev = device, .file = &rfrt, .jobs = &jobs };
+        var loader = Loader{
+            .alloc = allocator,
+            .dev = device,
+            .file = &rfrt,
+            .jobs = &jobs,
+            .zone0_mmap = zone0_mmap,
+            .zone0_base = zone0_base,
+        };
 
         var embed = try loader.queueAffine("embed_tokens", cfg.vocab_size, cfg.hidden_size);
         errdefer embed.deinit();
@@ -1520,7 +1708,8 @@ pub const Qwen4MetalWeights = struct {
             vis = vw;
         }
 
-        // Execute all GPU weight pread jobs across 8 parallel threads!
+        // Execute remaining copy/conversion jobs (stacked/padded/vision/norm buffers) across 8 parallel threads!
+        // When Zone 0 is mmap'd, copies come straight from `zone0_mmap` with zero `pread` syscalls.
         var next_job = std.atomic.Value(usize).init(0);
         var failed = std.atomic.Value(bool).init(false);
         const WorkerCtx = struct {
@@ -1528,6 +1717,8 @@ pub const Qwen4MetalWeights = struct {
             jobs: []const ReadJob,
             next_job: *std.atomic.Value(usize),
             failed: *std.atomic.Value(bool),
+            zone0_map: ?[]const u8 = null,
+            zone0_base: u64 = 0,
 
             fn run(ctx: *@This()) void {
                 while (true) {
@@ -1535,19 +1726,36 @@ pub const Qwen4MetalWeights = struct {
                     if (idx >= ctx.jobs.len) break;
                     if (ctx.failed.load(.monotonic)) break;
                     const job = ctx.jobs[idx];
+                    const mapped_src: ?[]const u8 = if (ctx.zone0_map) |zm| blk: {
+                        if (job.file_offset >= ctx.zone0_base) {
+                            const rel: usize = @intCast(job.file_offset - ctx.zone0_base);
+                            if (rel + job.byte_len <= zm.len) break :blk zm[rel .. rel + job.byte_len];
+                        }
+                        break :blk null;
+                    } else null;
+
                     if (job.convert_bf16_to_f32) {
                         const f32_ptr = job.dst_f32_ptr.?;
                         const numel = job.byte_len / 2;
-                        const dst_bytes: [*]u8 = @ptrCast(f32_ptr);
-                        const tmp_slice = dst_bytes[job.byte_len .. job.byte_len * 2];
-                        preadAll(ctx.fd, job.file_offset, tmp_slice) catch {
-                            ctx.failed.store(true, .monotonic);
-                            return;
-                        };
-                        const src_u16: [*]const u16 = @ptrCast(@alignCast(tmp_slice.ptr));
-                        for (0..numel) |i| {
-                            f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
+                        if (mapped_src) |ms| {
+                            const src_u16: [*]const u16 = @ptrCast(@alignCast(ms.ptr));
+                            for (0..numel) |i| {
+                                f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
+                            }
+                        } else {
+                            const dst_bytes: [*]u8 = @ptrCast(f32_ptr);
+                            const tmp_slice = dst_bytes[job.byte_len .. job.byte_len * 2];
+                            preadAll(ctx.fd, job.file_offset, tmp_slice) catch {
+                                ctx.failed.store(true, .monotonic);
+                                return;
+                            };
+                            const src_u16: [*]const u16 = @ptrCast(@alignCast(tmp_slice.ptr));
+                            for (0..numel) |i| {
+                                f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
+                            }
                         }
+                    } else if (mapped_src) |ms| {
+                        @memcpy(job.dst_ptr[0..job.byte_len], ms);
                     } else {
                         preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {
                             ctx.failed.store(true, .monotonic);
@@ -1563,17 +1771,21 @@ pub const Qwen4MetalWeights = struct {
             .jobs = jobs.items,
             .next_job = &next_job,
             .failed = &failed,
+            .zone0_map = if (zone0_mmap) |zm| zm else null,
+            .zone0_base = zone0_base,
         };
-        const n_threads: usize = @min(@as(usize, 8), @max(@as(usize, 1), jobs.items.len));
-        var threads: [8]?std.Thread = @splat(null);
-        for (0..n_threads - 1) |ti| {
-            threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx}) catch null;
+        if (jobs.items.len > 0) {
+            const n_threads: usize = @min(@as(usize, 8), jobs.items.len);
+            var threads: [8]?std.Thread = @splat(null);
+            for (0..n_threads - 1) |ti| {
+                threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx}) catch null;
+            }
+            WorkerCtx.run(&wctx);
+            for (0..n_threads - 1) |ti| {
+                if (threads[ti]) |t| t.join();
+            }
+            if (failed.load(.monotonic)) return error.TruncatedFile;
         }
-        WorkerCtx.run(&wctx);
-        for (0..n_threads - 1) |ti| {
-            if (threads[ti]) |t| t.join();
-        }
-        if (failed.load(.monotonic)) return error.TruncatedFile;
 
         // Zone 1 (Engram tables): CPU mmap + automatic zero-copy GPU buffer when UMA working set has >= 24 GiB headroom!
         var engram_mmap: ?Qwen4EngramMmap = null;
@@ -1608,6 +1820,7 @@ pub const Qwen4MetalWeights = struct {
             .lm_head = lm_head,
             .mtp = mtp,
             .vision = vis,
+            .zone0_mmap = zone0_mmap,
             .engram_gpu_buf = engram_gpu_buf,
             .engram_mmap = engram_mmap,
             .engram_rfrt = if (cfg.has_ple) rfrt else blk: {

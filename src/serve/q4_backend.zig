@@ -279,6 +279,7 @@ pub const Qwen4ContinuousBatch = struct {
     /// Adopts a single-stream request handed over mid-decode into `handover.slot_idx`.
     /// Transfers ownership of `handover.penalty_state` into the batch slot.
     pub fn adoptHandover(self: *Qwen4ContinuousBatch, handover: *BatchHandoverState, user_ctx: *anyopaque) !usize {
+        try self.engine.ensureWarmupReady();
         const si = handover.slot_idx;
         if (si >= MAX_BATCH_SLOTS or self.slots[si].phase != .empty) return error.InvalidConfig;
         try self.ensureTapsConfigured();
@@ -324,6 +325,7 @@ pub const Qwen4ContinuousBatch = struct {
     /// reusing ANY matching self-contained prefix checkpoint (both exact 0-prefill hits and strict
     /// prefix hits!) directly into that slot!
     pub fn admitRequest(self: *Qwen4ContinuousBatch, req: Q38pRunRequest, user_ctx: *anyopaque) !usize {
+        try self.engine.ensureWarmupReady();
         if (req.prompt.len == 0) return error.EmptyPrompt;
         if (req.preprocessed_images.len > 0) return error.InvalidConfig;
         const cfg = &self.engine.weights.config;
@@ -1367,6 +1369,7 @@ pub const Qwen4ServeConfig = struct {
     draft_k: usize = 15,
     dflash2_dir: ?[]const u8 = null,
     use_wy64_prefill: bool = true,
+    async_warmup: bool = false,
 };
 
 /// Measured Apple M5 Max pure-8-bit (`HINT8-PC` + indirect MoE / W8A8 NAX BM=16) Qwen4-35B-A3B
@@ -1906,8 +1909,9 @@ pub const Qwen4ServeEngine = struct {
 
     qwen4_kernels: qwen4.Qwen4KernelLib,
     qwen38_kernels: qwen38.Qwen38KernelLib,
+    fast_kernels: qwen38.Qwen38FastKernelLib,
+    int8_kernels: metal.int8_kernels.Int8KernelLib,
     photon_kernels: ?metal.PhotonKernelLib = null,
-    int8_kernels: ?metal.int8_kernels.Int8KernelLib = null,
     vision_kernels: ?qwen38.Qwen38VisionKernelLib = null,
     dflash2_kernels: ?qwen38.dflash2.DFlash2KernelLib = null,
     dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null,
@@ -1929,6 +1933,12 @@ pub const Qwen4ServeEngine = struct {
     logits_scratch: []f32,
     suffix_drafter: suffix_draft.AdaptiveSuffixDrafter,
     spec_ctrl: AdaptiveSpecController,
+
+    // Background post-startup warmup (parallel mmap pre-fault + Metal residency commit + MTP Q4/coarse prep)
+    warmup_thread: ?std.Thread = null,
+    warmup_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    warmup_err: ?anyerror = null,
+    initial_weights_gpu_bytes: u64 = 0,
 
     // Telemetry
     prefix_reuse_hits: u64 = 0,
@@ -1955,25 +1965,98 @@ pub const Qwen4ServeEngine = struct {
         const self = try allocator.create(Qwen4ServeEngine);
         errdefer allocator.destroy(self);
 
-        var q4_kernels = try qwen4.Qwen4KernelLib.init(device);
-        errdefer q4_kernels.deinit();
-        var q38_kernels = try qwen38.Qwen38KernelLib.init(device);
-        errdefer q38_kernels.deinit();
-
         const mtp_policy: qwen4.Qwen4MetalWeights.MtpLoadPolicy = switch (cfg.draft_mode) {
             .mtp => .always,
             .cascade => if (cfg.dflash2_dir != null) .never else .only_if_no_dflash2,
             .none, .suffix, .dflash2 => .never,
             else => .never,
         };
-        var weights = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, device, dir, io, rfrt_path, .{
-            .mtp_policy = mtp_policy,
-        });
+
+        // Overlap Metal kernel library compilation (Q4 + Q38 + Q38Fast + Int8) with zero-copy weight loading!
+        const Q38Result = @typeInfo(@TypeOf(qwen38.Qwen38KernelLib.init)).@"fn".return_type.?;
+        const FastResult = @typeInfo(@TypeOf(qwen38.Qwen38FastKernelLib.init)).@"fn".return_type.?;
+        const I8Result = @typeInfo(@TypeOf(metal.int8_kernels.Int8KernelLib.init)).@"fn".return_type.?;
+        const WeightsResult = @typeInfo(@TypeOf(qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts)).@"fn".return_type.?;
+        var q38_res: ?Q38Result = null;
+        var fast_res: ?FastResult = null;
+        var i8_res: ?I8Result = null;
+        var weights_res: ?WeightsResult = null;
+
+        const Q38Init = struct {
+            fn run(dev: *Device, out: *?Q38Result) void {
+                out.* = qwen38.Qwen38KernelLib.init(dev);
+            }
+        };
+        const FastInit = struct {
+            fn run(dev: *Device, out: *?FastResult) void {
+                out.* = qwen38.Qwen38FastKernelLib.init(dev);
+            }
+        };
+        const I8Init = struct {
+            fn run(dev: *Device, out: *?I8Result) void {
+                out.* = metal.int8_kernels.Int8KernelLib.init(dev);
+            }
+        };
+        const WeightsInit = struct {
+            fn run(
+                a: std.mem.Allocator,
+                dev: *Device,
+                d: Io.Dir,
+                io_in: Io,
+                path: []const u8,
+                policy: qwen4.Qwen4MetalWeights.MtpLoadPolicy,
+                out: *?WeightsResult,
+            ) void {
+                out.* = qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(a, dev, d, io_in, path, .{
+                    .mtp_policy = policy,
+                });
+            }
+        };
+
+        const t_q38 = std.Thread.spawn(.{}, Q38Init.run, .{ device, &q38_res }) catch null;
+        const t_fast = std.Thread.spawn(.{}, FastInit.run, .{ device, &fast_res }) catch null;
+        const t_i8 = std.Thread.spawn(.{}, I8Init.run, .{ device, &i8_res }) catch null;
+        const t_weights = std.Thread.spawn(.{}, WeightsInit.run, .{ allocator, device, dir, io, rfrt_path, mtp_policy, &weights_res }) catch null;
+
+        const q4_res = qwen4.Qwen4KernelLib.init(device);
+        if (t_q38) |t| t.join() else Q38Init.run(device, &q38_res);
+        if (t_fast) |t| t.join() else FastInit.run(device, &fast_res);
+        if (t_i8) |t| t.join() else I8Init.run(device, &i8_res);
+        if (t_weights) |t| t.join() else WeightsInit.run(allocator, device, dir, io, rfrt_path, mtp_policy, &weights_res);
+
+        // Clean up any succeeded concurrent results before returning on error.
+        var q4_kernels = q4_res catch |err| {
+            if (q38_res.?) |*ok| ok.deinit() else |_| {}
+            if (fast_res.?) |*ok| ok.deinit() else |_| {}
+            if (i8_res.?) |*ok| ok.deinit() else |_| {}
+            if (weights_res.?) |*ok| ok.deinit() else |_| {}
+            return err;
+        };
+        errdefer q4_kernels.deinit();
+
+        var q38_kernels = q38_res.? catch |err| {
+            if (fast_res.?) |*ok| ok.deinit() else |_| {}
+            if (i8_res.?) |*ok| ok.deinit() else |_| {}
+            if (weights_res.?) |*ok| ok.deinit() else |_| {}
+            return err;
+        };
+        errdefer q38_kernels.deinit();
+
+        var fast_kernels = fast_res.? catch |err| {
+            if (i8_res.?) |*ok| ok.deinit() else |_| {}
+            if (weights_res.?) |*ok| ok.deinit() else |_| {}
+            return err;
+        };
+        errdefer fast_kernels.deinit();
+
+        var int8_kernels = i8_res.? catch |err| {
+            if (weights_res.?) |*ok| ok.deinit() else |_| {}
+            return err;
+        };
+        errdefer int8_kernels.deinit();
+
+        var weights = try weights_res.?;
         errdefer weights.deinit();
-        if (weights.mtp != null) {
-            try weights.ensureMtpCoarseLmHead(device, &q4_kernels);
-            try weights.compressMtpToQ4(device, &q4_kernels);
-        }
 
         const has_mtp_weights = weights.mtp != null;
         const want_dflash2 = (cfg.draft_mode == .cascade or cfg.draft_mode == .dflash2) and
@@ -1988,25 +2071,17 @@ pub const Qwen4ServeEngine = struct {
             return error.InvalidConfig;
         }
 
+        // Vision & Photon pipelines are compiled lazily on first multimodal request unless DFlash-2 needs Photon now.
         var photon_kernels: ?metal.PhotonKernelLib = null;
         errdefer if (photon_kernels) |*pk| pk.deinit();
-        var int8_kernels: ?metal.int8_kernels.Int8KernelLib = null;
-        errdefer if (int8_kernels) |*ik| ik.deinit();
-        var vision_kernels: ?qwen38.Qwen38VisionKernelLib = null;
-        errdefer if (vision_kernels) |*vk| vk.deinit();
+        const vision_kernels: ?qwen38.Qwen38VisionKernelLib = null;
         var dflash2_kernels: ?qwen38.dflash2.DFlash2KernelLib = null;
         errdefer if (dflash2_kernels) |*dk| dk.deinit();
         var dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null;
         errdefer if (dflash2_weights) |*dw| dw.deinit();
 
-        if (weights.vision != null or want_dflash2) {
-            photon_kernels = try metal.PhotonKernelLib.init(device);
-        }
-        if (weights.vision != null) {
-            vision_kernels = try qwen38.Qwen38VisionKernelLib.init(device);
-        }
         if (want_dflash2) {
-            int8_kernels = try metal.int8_kernels.Int8KernelLib.init(device);
+            photon_kernels = try metal.PhotonKernelLib.init(device);
             dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
             var dw = if (cfg.dflash2_dir) |df_dir|
                 try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
@@ -2056,8 +2131,9 @@ pub const Qwen4ServeEngine = struct {
             .config = cfg,
             .qwen4_kernels = q4_kernels,
             .qwen38_kernels = q38_kernels,
-            .photon_kernels = photon_kernels,
+            .fast_kernels = fast_kernels,
             .int8_kernels = int8_kernels,
+            .photon_kernels = photon_kernels,
             .vision_kernels = vision_kernels,
             .dflash2_kernels = dflash2_kernels,
             .dflash2_weights = dflash2_weights,
@@ -2083,6 +2159,8 @@ pub const Qwen4ServeEngine = struct {
                 .max_verify_tokens = max_verify,
                 .kv_precision = cfg.kv_precision,
                 .use_wy64_prefill = cfg.use_wy64_prefill,
+                .borrowed_fast_kernels = &self.fast_kernels,
+                .borrowed_int8_kernels = &self.int8_kernels,
             },
         );
         errdefer self.session.deinit();
@@ -2093,7 +2171,7 @@ pub const Qwen4ServeEngine = struct {
                 device,
                 &self.photon_kernels.?,
                 &self.qwen38_kernels,
-                &self.int8_kernels.?,
+                &self.int8_kernels,
                 &self.dflash2_kernels.?,
                 &self.dflash2_weights.?,
                 .{
@@ -2104,11 +2182,53 @@ pub const Qwen4ServeEngine = struct {
             );
         }
 
-        if (self.weights.engram_mmap) |*mm| {
-            mm.startBackgroundWarmup();
+        self.initial_weights_gpu_bytes = self.weights.gpuBytes() +
+            (if (self.dflash2_weights) |*dw| dw.gpuByteLen() else 0);
+        self.warmup_done.store(false, .release);
+        self.weights.zone0_warm_stop.store(false, .release);
+        if (cfg.async_warmup) {
+            self.warmup_thread = std.Thread.spawn(.{}, warmupWorker, .{self}) catch null;
+        }
+        if (self.warmup_thread == null) {
+            warmupWorker(self);
+            if (self.warmup_err) |e| return e;
         }
 
         return self;
+    }
+
+    fn warmupWorker(self: *Qwen4ServeEngine) void {
+        defer self.warmup_done.store(true, .release);
+        if (self.weights.zone0_warm_stop.load(.acquire)) return;
+
+        if (self.weights.mtp != null) {
+            self.weights.ensureMtpCoarseLmHead(self.device, &self.qwen4_kernels) catch |err| {
+                self.warmup_err = err;
+                return;
+            };
+            if (self.weights.zone0_warm_stop.load(.acquire)) return;
+            self.weights.compressMtpToQ4(self.device, &self.qwen4_kernels) catch |err| {
+                self.warmup_err = err;
+                return;
+            };
+        } else {
+            // Flush Metal 4 residency set in background so the first request hits warm GPU page tables.
+            if (self.device.beginCommandBuffer()) |cb_val| {
+                var cb = cb_val;
+                defer cb.deinit();
+                _ = cb.commitAndWait(null, "qwen4_residency_warmup") catch {};
+            } else |_| {}
+        }
+    }
+
+    pub fn ensureWarmupReady(self: *Qwen4ServeEngine) !void {
+        if (!self.warmup_done.load(.acquire) or self.warmup_thread != null) {
+            if (self.warmup_thread) |t| {
+                t.join();
+                self.warmup_thread = null;
+            }
+        }
+        if (self.warmup_err) |e| return e;
     }
 
     /// Attaches pre-loaded/synthetic DFlash-2 Metal weights to an initialized engine (transfers ownership of `dw`).
@@ -2117,6 +2237,7 @@ pub const Qwen4ServeEngine = struct {
         dw: qwen38.dflash2.DFlash2MetalWeights,
         draft_mode: DraftMode,
     ) !void {
+        try self.ensureWarmupReady();
         if (draft_mode != .cascade and draft_mode != .dflash2) return error.InvalidConfig;
         if (dw.config.hidden_size != self.weights.config.hidden_size or
             dw.config.vocab_size != self.weights.config.vocab_size)
@@ -2125,9 +2246,6 @@ pub const Qwen4ServeEngine = struct {
         }
         if (self.photon_kernels == null) {
             self.photon_kernels = try metal.PhotonKernelLib.init(self.device);
-        }
-        if (self.int8_kernels == null) {
-            self.int8_kernels = try metal.int8_kernels.Int8KernelLib.init(self.device);
         }
         if (self.dflash2_kernels == null) {
             self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(self.device);
@@ -2150,7 +2268,7 @@ pub const Qwen4ServeEngine = struct {
             self.device,
             &self.photon_kernels.?,
             &self.qwen38_kernels,
-            &self.int8_kernels.?,
+            &self.int8_kernels,
             &self.dflash2_kernels.?,
             &self.dflash2_weights.?,
             .{
@@ -2164,6 +2282,11 @@ pub const Qwen4ServeEngine = struct {
     }
 
     pub fn destroy(self: *Qwen4ServeEngine) void {
+        self.weights.zone0_warm_stop.store(true, .release);
+        if (self.warmup_thread) |t| {
+            t.join();
+            self.warmup_thread = null;
+        }
         if (self.guest_dflash2_session) |*gds| gds.deinit();
         if (self.guest_suffix_drafter) |*gsd| gsd.deinit();
         if (self.dflash2_session) |*ds| ds.deinit();
@@ -2180,8 +2303,9 @@ pub const Qwen4ServeEngine = struct {
         if (self.dflash2_kernels) |*dk| dk.deinit();
         self.weights.deinit();
         if (self.vision_kernels) |*vk| vk.deinit();
-        if (self.int8_kernels) |*ik| ik.deinit();
         if (self.photon_kernels) |*pk| pk.deinit();
+        self.int8_kernels.deinit();
+        self.fast_kernels.deinit();
         self.qwen38_kernels.deinit();
         self.qwen4_kernels.deinit();
         self.allocator.destroy(self);
@@ -2205,6 +2329,7 @@ pub const Qwen4ServeEngine = struct {
     }
 
     pub fn weightsGpuBytes(self: *const Qwen4ServeEngine) u64 {
+        if (!self.warmup_done.load(.acquire)) return self.initial_weights_gpu_bytes;
         var total = self.weights.gpuBytes();
         if (self.dflash2_weights) |*dw| total += dw.gpuByteLen();
         return total;
@@ -2227,7 +2352,16 @@ pub const Qwen4ServeEngine = struct {
     }
 
     pub fn hasVision(self: *const Qwen4ServeEngine) bool {
-        return self.weights.vision != null and self.photon_kernels != null and self.vision_kernels != null;
+        return self.weights.vision != null;
+    }
+
+    fn ensureVisionKernels(self: *Qwen4ServeEngine) !void {
+        if (self.photon_kernels == null) {
+            self.photon_kernels = try metal.PhotonKernelLib.init(self.device);
+        }
+        if (self.vision_kernels == null) {
+            self.vision_kernels = try qwen38.Qwen38VisionKernelLib.init(self.device);
+        }
     }
 
     pub fn visionConfig(self: *const Qwen4ServeEngine) ?qwen38.VisionMetadata {
@@ -2467,6 +2601,8 @@ pub const Qwen4ServeEngine = struct {
                     .max_verify_tokens = QWEN4_MAX_VERIFY,
                     .kv_precision = self.config.kv_precision,
                     .use_wy64_prefill = self.config.use_wy64_prefill,
+                    .borrowed_fast_kernels = &self.fast_kernels,
+                    .borrowed_int8_kernels = &self.int8_kernels,
                 },
             );
         }
@@ -2479,7 +2615,7 @@ pub const Qwen4ServeEngine = struct {
                     self.device,
                     &self.photon_kernels.?,
                     &self.qwen38_kernels,
-                    &self.int8_kernels.?,
+                    &self.int8_kernels,
                     &self.dflash2_kernels.?,
                     &self.dflash2_weights.?,
                     .{
@@ -2538,6 +2674,7 @@ pub const Qwen4ServeEngine = struct {
         shadow_text: []const u8,
         waiting_peers: ?*const std.atomic.Value(usize),
     ) !RunOrHandover {
+        try self.ensureWarmupReady();
         if (req.prompt.len == 0) return error.EmptyPrompt;
         const vocab_size = self.weights.config.vocab_size;
         for (req.prompt) |tok| {
@@ -2721,6 +2858,7 @@ pub const Qwen4ServeEngine = struct {
 
         if (has_images) {
             if (!self.hasVision()) return error.InvalidConfig;
+            try self.ensureVisionKernels();
             try encoded_imgs.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
             try img_spans.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
             for (req.preprocessed_images) |*pre| {

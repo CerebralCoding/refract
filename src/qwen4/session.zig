@@ -67,6 +67,10 @@ pub const Qwen4SessionConfig = struct {
     /// Optional GPU memory budget for self-contained QSA KV prefix checkpoints (`null` auto-caps
     /// at `clamp(15% of recommended_max_working_set_size, 256 MiB, 4 GiB)`).
     max_prefix_cache_gpu_bytes: ?u64 = null,
+    /// Optional pre-compiled kernel libraries borrowed from the caller (`Qwen4ServeEngine`) so
+    /// session creation skips redundant Metal pipeline compilation.
+    borrowed_fast_kernels: ?*const Qwen38FastKernelLib = null,
+    borrowed_int8_kernels: ?*const Int8KernelLib = null,
 };
 
 const MultimodalChunkSpec = struct {
@@ -982,6 +986,8 @@ pub const Qwen4MetalSession = struct {
     qwen38_kernels: *const Qwen38KernelLib,
     fast_kernels: Qwen38FastKernelLib,
     int8_kernels: Int8KernelLib,
+    owns_fast_kernels: bool = true,
+    owns_int8_kernels: bool = true,
     weights: *const Qwen4MetalWeights,
     scfg: Qwen4SessionConfig,
 
@@ -1155,11 +1161,13 @@ pub const Qwen4MetalSession = struct {
         const hc = cfg.hc_count;
         const hc_dim = cfg.hcDim();
 
-        var fast_kernels = try Qwen38FastKernelLib.init(device);
-        errdefer fast_kernels.deinit();
+        const owns_fast_kernels = scfg.borrowed_fast_kernels == null;
+        var fast_kernels = if (scfg.borrowed_fast_kernels) |fk| fk.* else try Qwen38FastKernelLib.init(device);
+        errdefer if (owns_fast_kernels) fast_kernels.deinit();
 
-        var int8_kernels = try Int8KernelLib.init(device);
-        errdefer int8_kernels.deinit();
+        const owns_int8_kernels = scfg.borrowed_int8_kernels == null;
+        var int8_kernels = if (scfg.borrowed_int8_kernels) |ik| ik.* else try Int8KernelLib.init(device);
+        errdefer if (owns_int8_kernels) int8_kernels.deinit();
 
         const init_raw = @min(scfg.max_seq, scfg.initial_kv_cap orelse INITIAL_QSA_KV_CAP);
         const init_kv_cap = @max(@as(usize, 32), ((init_raw + 31) / 32) * 32);
@@ -1526,6 +1534,8 @@ pub const Qwen4MetalSession = struct {
             .qwen38_kernels = qwen38_kernels,
             .fast_kernels = fast_kernels,
             .int8_kernels = int8_kernels,
+            .owns_fast_kernels = owns_fast_kernels,
+            .owns_int8_kernels = owns_int8_kernels,
             .weights = weights,
             .scfg = scfg,
             .mtp_enabled = (weights.mtp != null),
@@ -1756,8 +1766,8 @@ pub const Qwen4MetalSession = struct {
         }
         for (self.layer_states) |*st| st.deinit();
         self.allocator.free(self.layer_states);
-        self.int8_kernels.deinit();
-        self.fast_kernels.deinit();
+        if (self.owns_int8_kernels) self.int8_kernels.deinit();
+        if (self.owns_fast_kernels) self.fast_kernels.deinit();
     }
 
     inline fn curPleConv(self: *Qwen4MetalSession) ?*Buffer {
@@ -2067,9 +2077,9 @@ pub const Qwen4MetalSession = struct {
         return .{
             .embed_tokens = .{
                 .affine_u8_g64 = .{
-                    .weight = BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    .scales = BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    .biases = BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    .weight = self.weights.embed_tokens.weightsSlice(),
+                    .scales = self.weights.embed_tokens.scalesSlice(),
+                    .biases = self.weights.embed_tokens.biasesSlice(),
                 },
             },
             .lm_head = lm_head_view_storage,
@@ -2619,9 +2629,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTileF16(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     seq_len,
                     d,
@@ -2631,9 +2641,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     seq_len,
                     d,
@@ -2797,9 +2807,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTileF16(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     total_m,
                     d,
@@ -2809,9 +2819,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     total_m,
                     d,
@@ -3130,9 +3140,9 @@ pub const Qwen4MetalSession = struct {
             try self.qwen4_kernels.encodeEmbedTile(
                 &enc,
                 BufferSlice.whole(tok_buf),
-                BufferSlice.whole(&self.weights.embed_tokens.weight),
-                BufferSlice.whole(&self.weights.embed_tokens.scales),
-                BufferSlice.whole(&self.weights.embed_tokens.biases),
+                self.weights.embed_tokens.weightsSlice(),
+                self.weights.embed_tokens.scalesSlice(),
+                self.weights.embed_tokens.biasesSlice(),
                 BufferSlice.whole(&self.hyper_buf),
                 total_m,
                 d,
@@ -3239,9 +3249,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     total_m,
                     d,
@@ -3535,9 +3545,9 @@ pub const Qwen4MetalSession = struct {
             try self.qwen4_kernels.encodeEmbedTile(
                 &enc,
                 BufferSlice.whole(tok_buf),
-                BufferSlice.whole(&self.weights.embed_tokens.weight),
-                BufferSlice.whole(&self.weights.embed_tokens.scales),
-                BufferSlice.whole(&self.weights.embed_tokens.biases),
+                self.weights.embed_tokens.weightsSlice(),
+                self.weights.embed_tokens.scalesSlice(),
+                self.weights.embed_tokens.biasesSlice(),
                 BufferSlice.whole(&self.hyper_buf),
                 b_len,
                 d,
@@ -3593,9 +3603,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     b_len,
                     d,
@@ -3803,9 +3813,9 @@ pub const Qwen4MetalSession = struct {
             try self.qwen4_kernels.encodeEmbedTile(
                 &enc,
                 BufferSlice.whole(tok_buf),
-                BufferSlice.whole(&self.weights.embed_tokens.weight),
-                BufferSlice.whole(&self.weights.embed_tokens.scales),
-                BufferSlice.whole(&self.weights.embed_tokens.biases),
+                self.weights.embed_tokens.weightsSlice(),
+                self.weights.embed_tokens.scalesSlice(),
+                self.weights.embed_tokens.biasesSlice(),
                 BufferSlice.whole(&self.hyper_buf),
                 1,
                 d,
@@ -3891,9 +3901,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     1,
                     d,
@@ -5168,9 +5178,9 @@ pub const Qwen4MetalSession = struct {
             try self.qwen4_kernels.encodeEmbedTile(
                 enc,
                 BufferSlice.whole(self.curTokBuf()),
-                BufferSlice.whole(&self.weights.embed_tokens.weight),
-                BufferSlice.whole(&self.weights.embed_tokens.scales),
-                BufferSlice.whole(&self.weights.embed_tokens.biases),
+                self.weights.embed_tokens.weightsSlice(),
+                self.weights.embed_tokens.scalesSlice(),
+                self.weights.embed_tokens.biasesSlice(),
                 BufferSlice.whole(&self.mtp_emb_buf.?),
                 m_mtp,
                 d,
@@ -5283,9 +5293,9 @@ pub const Qwen4MetalSession = struct {
             try self.qwen4_kernels.encodeEmbedTile(
                 enc,
                 BufferSlice.whole(self.curTokBuf()),
-                BufferSlice.whole(&self.weights.embed_tokens.weight),
-                BufferSlice.whole(&self.weights.embed_tokens.scales),
-                BufferSlice.whole(&self.weights.embed_tokens.biases),
+                self.weights.embed_tokens.weightsSlice(),
+                self.weights.embed_tokens.scalesSlice(),
+                self.weights.embed_tokens.biasesSlice(),
                 BufferSlice.whole(&self.mtp_emb_buf.?),
                 m_mtp,
                 d,
@@ -5750,9 +5760,9 @@ pub const Qwen4MetalSession = struct {
                     BufferSlice.whole(tok_buf),
                     mm.img_slots,
                     mm.img_embeds,
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     seq_len,
                     d,
@@ -5762,9 +5772,9 @@ pub const Qwen4MetalSession = struct {
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
                     BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    self.weights.embed_tokens.weightsSlice(),
+                    self.weights.embed_tokens.scalesSlice(),
+                    self.weights.embed_tokens.biasesSlice(),
                     BufferSlice.whole(&self.hyper_buf),
                     seq_len,
                     d,
@@ -5863,9 +5873,9 @@ pub const Qwen4MetalSession = struct {
                             BufferSlice.whole(tok_buf),
                             mm.img_slots,
                             mm.img_embeds,
-                            BufferSlice.whole(&self.weights.embed_tokens.weight),
-                            BufferSlice.whole(&self.weights.embed_tokens.scales),
-                            BufferSlice.whole(&self.weights.embed_tokens.biases),
+                            self.weights.embed_tokens.weightsSlice(),
+                            self.weights.embed_tokens.scalesSlice(),
+                            self.weights.embed_tokens.biasesSlice(),
                             BufferSlice.whole(&self.hyper_buf),
                             seq_len,
                             d,
@@ -5875,9 +5885,9 @@ pub const Qwen4MetalSession = struct {
                         try self.qwen4_kernels.encodeEmbedTileF16(
                             &enc,
                             BufferSlice.whole(tok_buf),
-                            BufferSlice.whole(&self.weights.embed_tokens.weight),
-                            BufferSlice.whole(&self.weights.embed_tokens.scales),
-                            BufferSlice.whole(&self.weights.embed_tokens.biases),
+                            self.weights.embed_tokens.weightsSlice(),
+                            self.weights.embed_tokens.scalesSlice(),
+                            self.weights.embed_tokens.biasesSlice(),
                             BufferSlice.whole(&self.hyper_buf),
                             seq_len,
                             d,
@@ -5890,9 +5900,9 @@ pub const Qwen4MetalSession = struct {
                         BufferSlice.whole(tok_buf),
                         mm.img_slots,
                         mm.img_embeds,
-                        BufferSlice.whole(&self.weights.embed_tokens.weight),
-                        BufferSlice.whole(&self.weights.embed_tokens.scales),
-                        BufferSlice.whole(&self.weights.embed_tokens.biases),
+                        self.weights.embed_tokens.weightsSlice(),
+                        self.weights.embed_tokens.scalesSlice(),
+                        self.weights.embed_tokens.biasesSlice(),
                         BufferSlice.whole(&self.hyper_buf),
                         seq_len,
                         d,
@@ -5902,9 +5912,9 @@ pub const Qwen4MetalSession = struct {
                     try self.qwen4_kernels.encodeEmbedTile(
                         &enc,
                         BufferSlice.whole(tok_buf),
-                        BufferSlice.whole(&self.weights.embed_tokens.weight),
-                        BufferSlice.whole(&self.weights.embed_tokens.scales),
-                        BufferSlice.whole(&self.weights.embed_tokens.biases),
+                        self.weights.embed_tokens.weightsSlice(),
+                        self.weights.embed_tokens.scalesSlice(),
+                        self.weights.embed_tokens.biasesSlice(),
                         BufferSlice.whole(&self.hyper_buf),
                         seq_len,
                         d,
@@ -6134,9 +6144,9 @@ pub const Qwen4MetalSession = struct {
                             tok_slice,
                             mslots,
                             mm.img_embeds,
-                            BufferSlice.whole(&self.weights.embed_tokens.weight),
-                            BufferSlice.whole(&self.weights.embed_tokens.scales),
-                            BufferSlice.whole(&self.weights.embed_tokens.biases),
+                            self.weights.embed_tokens.weightsSlice(),
+                            self.weights.embed_tokens.scalesSlice(),
+                            self.weights.embed_tokens.biasesSlice(),
                             BufferSlice.whole(&self.mtp_emb_buf.?),
                             m_mtp,
                             d,
@@ -6146,9 +6156,9 @@ pub const Qwen4MetalSession = struct {
                         try self.qwen4_kernels.encodeEmbedTile(
                             &enc,
                             tok_slice,
-                            BufferSlice.whole(&self.weights.embed_tokens.weight),
-                            BufferSlice.whole(&self.weights.embed_tokens.scales),
-                            BufferSlice.whole(&self.weights.embed_tokens.biases),
+                            self.weights.embed_tokens.weightsSlice(),
+                            self.weights.embed_tokens.scalesSlice(),
+                            self.weights.embed_tokens.biasesSlice(),
                             BufferSlice.whole(&self.mtp_emb_buf.?),
                             m_mtp,
                             d,
@@ -6159,9 +6169,9 @@ pub const Qwen4MetalSession = struct {
                     try self.qwen4_kernels.encodeEmbedTile(
                         &enc,
                         tok_slice,
-                        BufferSlice.whole(&self.weights.embed_tokens.weight),
-                        BufferSlice.whole(&self.weights.embed_tokens.scales),
-                        BufferSlice.whole(&self.weights.embed_tokens.biases),
+                        self.weights.embed_tokens.weightsSlice(),
+                        self.weights.embed_tokens.scalesSlice(),
+                        self.weights.embed_tokens.biasesSlice(),
                         BufferSlice.whole(&self.mtp_emb_buf.?),
                         m_mtp,
                         d,
