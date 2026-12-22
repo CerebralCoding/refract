@@ -43,9 +43,19 @@ const QSA_DECODE_SPLITS: usize = 8;
 const QSA_BATCH_MAX_SPLITS: usize = 16;
 const QSA_TOPK_MULTI_MAX_M: usize = MAX_BATCH_SLOTS;
 const QSA_SCORE_TILE: usize = 256;
+const QSA_SCORE_BUF_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 pub const MOE_SPARSE_PAIR_MAX_M: usize = 32;
 const HINT8_SEED: u32 = config_mod.HINT8_SEED;
 const HINT8_BLOCK_SIZE: usize = config_mod.HINT8_BLOCK_SIZE;
+
+fn computeQsaScoreTileRows(max_batch: usize, max_blocks: usize) usize {
+    if (max_batch < 1024) {
+        return @max(MAX_BATCH_SLOTS, @min(max_batch, QSA_SCORE_TILE));
+    }
+    const row_bytes = @max(@as(usize, 1), max_blocks) * @sizeOf(f32);
+    const budget_rows = QSA_SCORE_BUF_BUDGET_BYTES / row_bytes;
+    return @max(MAX_BATCH_SLOTS, @min(max_batch, @max(QSA_SCORE_TILE, budget_rows)));
+}
 
 fn nextQsaScoreTileLen(remaining: usize, tile_cap: usize) usize {
     if (remaining <= tile_cap) return remaining;
@@ -1358,7 +1368,7 @@ pub const Qwen4MetalSession = struct {
         const idx_raw_k_scratch_rows = MAX_BATCH_SLOTS * @max(@as(usize, 1), cfg.indexer_compress_ratio) + max_batch;
         var idx_raw_k_scratch = try device.allocPrivate(idx_raw_k_scratch_rows * cfg.indexer_head_dim * @sizeOf(f16));
         errdefer idx_raw_k_scratch.deinit();
-        const idx_scores_tile_rows = @max(MAX_BATCH_SLOTS, @min(max_batch, QSA_SCORE_TILE));
+        const idx_scores_tile_rows = computeQsaScoreTileRows(max_batch, max_blocks);
         var idx_scores_buf = try device.allocPrivate(idx_scores_tile_rows * max_blocks * @sizeOf(f32));
         errdefer idx_scores_buf.deinit();
         var idx_sel_buf = try device.allocPrivate(max_batch * max_sel * @sizeOf(u32));
@@ -1997,10 +2007,11 @@ pub const Qwen4MetalSession = struct {
             if (bs_opt) |bs| needed_blocks_cap = @max(needed_blocks_cap, bs.kv_cap);
         }
         const target_blocks = @max(@as(usize, 1), (needed_blocks_cap + cfg.indexer_compress_ratio - 1) / cfg.indexer_compress_ratio);
+        const target_tile_rows = computeQsaScoreTileRows(self.max_batch, target_blocks);
         var new_scores: ?Buffer = null;
         errdefer if (new_scores) |*b| b.deinit();
-        if (target_blocks < self.idx_scores_max_blocks) {
-            new_scores = try self.device.allocPrivate(self.idx_scores_tile_rows * target_blocks * @sizeOf(f32));
+        if (target_blocks < self.idx_scores_max_blocks or target_tile_rows != self.idx_scores_tile_rows) {
+            new_scores = try self.device.allocPrivate(target_tile_rows * target_blocks * @sizeOf(f32));
         }
 
         var qi: usize = 0;
@@ -2019,6 +2030,7 @@ pub const Qwen4MetalSession = struct {
             self.idx_scores_buf.deinit();
             self.idx_scores_buf = ns;
             self.idx_scores_max_blocks = target_blocks;
+            self.idx_scores_tile_rows = target_tile_rows;
         }
         for (&self.prefix_ckpts) |*ck_opt| {
             if (ck_opt.*) |*ck| {
@@ -2262,10 +2274,11 @@ pub const Qwen4MetalSession = struct {
         }
 
         const new_max_blocks = @max(@as(usize, 1), (target + cfg.indexer_compress_ratio - 1) / cfg.indexer_compress_ratio);
+        const new_tile_rows = computeQsaScoreTileRows(self.max_batch, new_max_blocks);
         var new_scores: ?Buffer = null;
         errdefer if (new_scores) |*b| b.deinit();
         if (new_max_blocks > self.idx_scores_max_blocks) {
-            new_scores = try self.device.allocPrivate(self.idx_scores_tile_rows * new_max_blocks * @sizeOf(f32));
+            new_scores = try self.device.allocPrivate(new_tile_rows * new_max_blocks * @sizeOf(f32));
         }
 
         if (live_main_pos > 0 or (new_mtp_qsa != null and live_mtp_pos > 0)) {
@@ -2310,6 +2323,7 @@ pub const Qwen4MetalSession = struct {
             self.idx_scores_buf.deinit();
             self.idx_scores_buf = ns;
             self.idx_scores_max_blocks = new_max_blocks;
+            self.idx_scores_tile_rows = new_tile_rows;
         }
         self.kv_cap = target;
     }
@@ -2383,10 +2397,11 @@ pub const Qwen4MetalSession = struct {
         }
 
         const new_max_blocks = @max(@as(usize, 1), (target + cfg.indexer_compress_ratio - 1) / cfg.indexer_compress_ratio);
+        const new_tile_rows = computeQsaScoreTileRows(self.max_batch, new_max_blocks);
         var new_scores: ?Buffer = null;
         errdefer if (new_scores) |*b| b.deinit();
         if (new_max_blocks > self.idx_scores_max_blocks) {
-            new_scores = try self.device.allocPrivate(self.idx_scores_tile_rows * new_max_blocks * @sizeOf(f32));
+            new_scores = try self.device.allocPrivate(new_tile_rows * new_max_blocks * @sizeOf(f32));
         }
 
         if (slot.pos > 0) {
@@ -2419,6 +2434,7 @@ pub const Qwen4MetalSession = struct {
             self.idx_scores_buf.deinit();
             self.idx_scores_buf = ns;
             self.idx_scores_max_blocks = new_max_blocks;
+            self.idx_scores_tile_rows = new_tile_rows;
         }
         slot.kv_cap = target;
     }
@@ -2656,9 +2672,10 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
 
             const slot_ple_cur: ?*Buffer = slot.curPleConv();
+            const slot_ple_alt: ?*Buffer = slot.altPleConv();
             for (0..cfg.num_hidden_layers) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
-                    try self.encodePleLayerWithState(&enc, seq_len, .none, null, use_f16_hyper, slot_ple_cur, null);
+                    try self.encodePleLayerWithState(&enc, seq_len, .none, null, use_f16_hyper, slot_ple_cur, slot_ple_alt, &slot.ple_active);
                 }
                 var view = LayerStateView.fromBatch(&slot.layer_states[li]);
                 try self.encodeDecoderLayerView(
@@ -6958,7 +6975,7 @@ pub const Qwen4MetalSession = struct {
         verify_snap: ?*VerifySnapshot,
         use_f16_hyper: bool,
     ) MetalError!void {
-        return self.encodePleLayerWithState(enc, seq_len, verify_mode, verify_snap, use_f16_hyper, self.curPleConv(), self.altPleConv());
+        return self.encodePleLayerWithState(enc, seq_len, verify_mode, verify_snap, use_f16_hyper, self.curPleConv(), self.altPleConv(), &self.ple_active);
     }
 
     fn encodePleLayerWithState(
@@ -6970,6 +6987,7 @@ pub const Qwen4MetalSession = struct {
         use_f16_hyper: bool,
         ple_conv_cur: ?*Buffer,
         ple_conv_alt: ?*Buffer,
+        ple_active_ptr: ?*u1,
     ) MetalError!void {
         const ple_w = &(self.weights.ple orelse return);
         const cfg = &self.weights.config;
@@ -6978,8 +6996,6 @@ pub const Qwen4MetalSession = struct {
         const hc_dim = cfg.hcDim();
 
         const emb = BufferSlice.whole(self.curPleEmb().?);
-        try self.encodePleEngramIfGpu(enc, seq_len);
-        try self.encodeHint8Prepare(enc, emb, seq_len, cfg.ple_embed_dim);
         if (use_f16_hyper) {
             try self.qwen4_kernels.encodeGroupRmsNormBf16F16In(
                 enc,
@@ -7003,6 +7019,8 @@ pub const Qwen4MetalSession = struct {
                 cfg.rms_norm_eps,
             );
         }
+        try self.encodePleEngramIfGpu(enc, seq_len);
+        try self.encodeHint8Prepare(enc, emb, seq_len, cfg.ple_embed_dim);
         enc.memoryBarrier();
 
         // Single-dispatch Stacked HINT8 PLE `[key_proj; value_proj]`
@@ -7017,41 +7035,60 @@ pub const Qwen4MetalSession = struct {
         );
         enc.memoryBarrier();
 
-        try self.qwen4_kernels.encodeGroupRmsNormBf16(
-            enc,
-            BufferSlice.whole(&self.ple_key_raw.?),
-            BufferSlice.whole(&ple_w.norm_key),
-            BufferSlice.whole(&self.ple_key_norm.?),
-            seq_len,
-            hc,
-            d,
-            cfg.rms_norm_eps,
-        );
-        enc.memoryBarrier();
+        if (use_f16_hyper) {
+            // Fused `norm_key + ple_gate + norm_conv` (-2 barriers, -768 MiB DRAM @ 8K!)
+            try self.qwen4_kernels.encodePleNormKeyGateNormConvBf16(
+                enc,
+                BufferSlice.whole(&self.ple_key_raw.?),
+                BufferSlice.whole(&ple_w.norm_key),
+                BufferSlice.whole(&self.ple_query_norm.?),
+                BufferSlice.whole(&self.ple_value.?),
+                BufferSlice.whole(&ple_w.norm_conv),
+                BufferSlice.whole(&self.ple_gated.?),
+                BufferSlice.whole(&self.ple_conv_in.?),
+                seq_len,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+        } else {
+            try self.qwen4_kernels.encodeGroupRmsNormBf16(
+                enc,
+                BufferSlice.whole(&self.ple_key_raw.?),
+                BufferSlice.whole(&ple_w.norm_key),
+                BufferSlice.whole(&self.ple_key_norm.?),
+                seq_len,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
 
-        try self.qwen4_kernels.encodePleGate(
-            enc,
-            BufferSlice.whole(&self.ple_key_norm.?),
-            BufferSlice.whole(&self.ple_query_norm.?),
-            BufferSlice.whole(&self.ple_value.?),
-            BufferSlice.whole(&self.ple_gated.?),
-            seq_len,
-            d,
-            hc,
-        );
-        enc.memoryBarrier();
+            try self.qwen4_kernels.encodePleGate(
+                enc,
+                BufferSlice.whole(&self.ple_key_norm.?),
+                BufferSlice.whole(&self.ple_query_norm.?),
+                BufferSlice.whole(&self.ple_value.?),
+                BufferSlice.whole(&self.ple_gated.?),
+                seq_len,
+                d,
+                hc,
+            );
+            enc.memoryBarrier();
 
-        try self.qwen4_kernels.encodeGroupRmsNormBf16(
-            enc,
-            BufferSlice.whole(&self.ple_gated.?),
-            BufferSlice.whole(&ple_w.norm_conv),
-            BufferSlice.whole(&self.ple_conv_in.?),
-            seq_len,
-            hc,
-            d,
-            cfg.rms_norm_eps,
-        );
-        enc.memoryBarrier();
+            try self.qwen4_kernels.encodeGroupRmsNormBf16(
+                enc,
+                BufferSlice.whole(&self.ple_gated.?),
+                BufferSlice.whole(&ple_w.norm_conv),
+                BufferSlice.whole(&self.ple_conv_in.?),
+                seq_len,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+        }
 
         switch (verify_mode) {
             .ping_pong_m2 => {
@@ -7086,18 +7123,35 @@ pub const Qwen4MetalSession = struct {
             },
             .none => {
                 if (use_f16_hyper) {
-                    try self.qwen4_kernels.encodePleDilatedConv1dAddF16(
-                        enc,
-                        BufferSlice.whole(&self.hyper_buf),
-                        BufferSlice.whole(&self.ple_gated.?),
-                        BufferSlice.whole(&self.ple_conv_in.?),
-                        BufferSlice.whole(&ple_w.conv1d_weight),
-                        BufferSlice.whole(ple_conv_cur.?),
-                        seq_len,
-                        hc_dim,
-                        cfg.ple_conv_kernel_size,
-                        cfg.ngram_size,
-                    );
+                    if (ple_conv_alt != null and ple_active_ptr != null) {
+                        try self.qwen4_kernels.encodePleDilatedConv1dAddPrefillF16(
+                            enc,
+                            BufferSlice.whole(&self.hyper_buf),
+                            BufferSlice.whole(&self.ple_gated.?),
+                            BufferSlice.whole(&self.ple_conv_in.?),
+                            BufferSlice.whole(&ple_w.conv1d_weight),
+                            BufferSlice.whole(ple_conv_cur.?),
+                            BufferSlice.whole(ple_conv_alt.?),
+                            seq_len,
+                            hc_dim,
+                            cfg.ple_conv_kernel_size,
+                            cfg.ngram_size,
+                        );
+                        ple_active_ptr.?.* ^= 1;
+                    } else {
+                        try self.qwen4_kernels.encodePleDilatedConv1dAddF16(
+                            enc,
+                            BufferSlice.whole(&self.hyper_buf),
+                            BufferSlice.whole(&self.ple_gated.?),
+                            BufferSlice.whole(&self.ple_conv_in.?),
+                            BufferSlice.whole(&ple_w.conv1d_weight),
+                            BufferSlice.whole(ple_conv_cur.?),
+                            seq_len,
+                            hc_dim,
+                            cfg.ple_conv_kernel_size,
+                            cfg.ngram_size,
+                        );
+                    }
                 } else {
                     try self.qwen4_kernels.encodePleDilatedConv1dAdd(
                         enc,
@@ -7227,8 +7281,6 @@ pub const Qwen4MetalSession = struct {
         const hc_dim = cfg.hcDim();
 
         const emb = BufferSlice.whole(self.curPleEmb().?);
-        try self.encodePleEngramIfGpu(enc, total_m);
-        try self.encodeHint8Prepare(enc, emb, total_m, cfg.ple_embed_dim);
         if (use_f16_hyper) {
             try self.qwen4_kernels.encodeGroupRmsNormBf16F16In(
                 enc,
@@ -7252,6 +7304,8 @@ pub const Qwen4MetalSession = struct {
                 cfg.rms_norm_eps,
             );
         }
+        try self.encodePleEngramIfGpu(enc, total_m);
+        try self.encodeHint8Prepare(enc, emb, total_m, cfg.ple_embed_dim);
         enc.memoryBarrier();
 
         try self.encodeHint8StackedPrepared(
@@ -7265,41 +7319,59 @@ pub const Qwen4MetalSession = struct {
         );
         enc.memoryBarrier();
 
-        try self.qwen4_kernels.encodeGroupRmsNormBf16(
-            enc,
-            BufferSlice.whole(&self.ple_key_raw.?),
-            BufferSlice.whole(&ple_w.norm_key),
-            BufferSlice.whole(&self.ple_key_norm.?),
-            total_m,
-            hc,
-            d,
-            cfg.rms_norm_eps,
-        );
-        enc.memoryBarrier();
+        if (use_f16_hyper) {
+            try self.qwen4_kernels.encodePleNormKeyGateNormConvBf16(
+                enc,
+                BufferSlice.whole(&self.ple_key_raw.?),
+                BufferSlice.whole(&ple_w.norm_key),
+                BufferSlice.whole(&self.ple_query_norm.?),
+                BufferSlice.whole(&self.ple_value.?),
+                BufferSlice.whole(&ple_w.norm_conv),
+                BufferSlice.whole(&self.ple_gated.?),
+                BufferSlice.whole(&self.ple_conv_in.?),
+                total_m,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+        } else {
+            try self.qwen4_kernels.encodeGroupRmsNormBf16(
+                enc,
+                BufferSlice.whole(&self.ple_key_raw.?),
+                BufferSlice.whole(&ple_w.norm_key),
+                BufferSlice.whole(&self.ple_key_norm.?),
+                total_m,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
 
-        try self.qwen4_kernels.encodePleGate(
-            enc,
-            BufferSlice.whole(&self.ple_key_norm.?),
-            BufferSlice.whole(&self.ple_query_norm.?),
-            BufferSlice.whole(&self.ple_value.?),
-            BufferSlice.whole(&self.ple_gated.?),
-            total_m,
-            d,
-            hc,
-        );
-        enc.memoryBarrier();
+            try self.qwen4_kernels.encodePleGate(
+                enc,
+                BufferSlice.whole(&self.ple_key_norm.?),
+                BufferSlice.whole(&self.ple_query_norm.?),
+                BufferSlice.whole(&self.ple_value.?),
+                BufferSlice.whole(&self.ple_gated.?),
+                total_m,
+                d,
+                hc,
+            );
+            enc.memoryBarrier();
 
-        try self.qwen4_kernels.encodeGroupRmsNormBf16(
-            enc,
-            BufferSlice.whole(&self.ple_gated.?),
-            BufferSlice.whole(&ple_w.norm_conv),
-            BufferSlice.whole(&self.ple_conv_in.?),
-            total_m,
-            hc,
-            d,
-            cfg.rms_norm_eps,
-        );
-        enc.memoryBarrier();
+            try self.qwen4_kernels.encodeGroupRmsNormBf16(
+                enc,
+                BufferSlice.whole(&self.ple_gated.?),
+                BufferSlice.whole(&ple_w.norm_conv),
+                BufferSlice.whole(&self.ple_conv_in.?),
+                total_m,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+        }
 
         const row_bytes: u64 = @as(u64, hc_dim) * @sizeOf(f32);
         const row_bytes_f16: u64 = @as(u64, hc_dim) * @sizeOf(f16);
@@ -7308,18 +7380,35 @@ pub const Qwen4MetalSession = struct {
             const off_f32 = @as(u64, @intCast(row_off[bi])) * row_bytes;
             if (use_f16_hyper) {
                 const off_f16 = @as(u64, @intCast(row_off[bi])) * row_bytes_f16;
-                try self.qwen4_kernels.encodePleDilatedConv1dAddF16(
-                    enc,
-                    BufferSlice.at(&self.hyper_buf, off_f16),
-                    BufferSlice.at(&self.ple_gated.?, off_f32),
-                    BufferSlice.at(&self.ple_conv_in.?, off_f32),
-                    BufferSlice.whole(&ple_w.conv1d_weight),
-                    BufferSlice.whole(slot.curPleConv().?),
-                    lens[bi],
-                    hc_dim,
-                    cfg.ple_conv_kernel_size,
-                    cfg.ngram_size,
-                );
+                if (slot.altPleConv()) |alt_ple| {
+                    try self.qwen4_kernels.encodePleDilatedConv1dAddPrefillF16(
+                        enc,
+                        BufferSlice.at(&self.hyper_buf, off_f16),
+                        BufferSlice.at(&self.ple_gated.?, off_f32),
+                        BufferSlice.at(&self.ple_conv_in.?, off_f32),
+                        BufferSlice.whole(&ple_w.conv1d_weight),
+                        BufferSlice.whole(slot.curPleConv().?),
+                        BufferSlice.whole(alt_ple),
+                        lens[bi],
+                        hc_dim,
+                        cfg.ple_conv_kernel_size,
+                        cfg.ngram_size,
+                    );
+                    slot.ple_active ^= 1;
+                } else {
+                    try self.qwen4_kernels.encodePleDilatedConv1dAddF16(
+                        enc,
+                        BufferSlice.at(&self.hyper_buf, off_f16),
+                        BufferSlice.at(&self.ple_gated.?, off_f32),
+                        BufferSlice.at(&self.ple_conv_in.?, off_f32),
+                        BufferSlice.whole(&ple_w.conv1d_weight),
+                        BufferSlice.whole(slot.curPleConv().?),
+                        lens[bi],
+                        hc_dim,
+                        cfg.ple_conv_kernel_size,
+                        cfg.ngram_size,
+                    );
+                }
             } else {
                 try self.qwen4_kernels.encodePleDilatedConv1dAdd(
                     enc,
@@ -7513,6 +7602,36 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
             try self.qwen4_kernels.encodeMatmulI8W8A8NaxNarrowHcInject(
+                enc,
+                BufferSlice.whole(&self.x_i8_buf),
+                BufferSlice.whole(&self.x_scales_buf),
+                out_w.weightsSlice(),
+                out_w.scalesSlice(),
+                BufferSlice.whole(&self.hc_inject),
+                BufferSlice.whole(&self.hyper_buf),
+                seq_len,
+                out_w.rows_per_expert,
+                out_w.cols,
+                hc,
+            );
+            enc.memoryBarrier();
+            return;
+        }
+
+        if (use_f16_hyper and self.useW8A8Nax(seq_len) and
+            self.qwen4_kernels.matmul_i8_w8a8_nax_pc_layouts_hc_inject_f16 != null)
+        {
+            try self.int8_kernels.encodeFwhtQuantizeI8Pc(
+                enc,
+                src,
+                BufferSlice.whole(&self.x_i8_buf),
+                BufferSlice.whole(&self.x_scales_buf),
+                seq_len,
+                out_w.cols,
+                HINT8_SEED,
+            );
+            enc.memoryBarrier();
+            try self.qwen4_kernels.encodeMatmulI8W8A8NaxLayoutsHcInjectF16(
                 enc,
                 BufferSlice.whole(&self.x_i8_buf),
                 BufferSlice.whole(&self.x_scales_buf),
@@ -8128,16 +8247,18 @@ pub const Qwen4MetalSession = struct {
                     gs.advanceConv();
                 } else {
                     if (seq_len >= 16) {
-                        try self.qwen4_kernels.encodeGdnConv1dSiluPrefill(
+                        try self.qwen4_kernels.encodeGdnConv1dSiluPrefillPingPong(
                             enc,
                             BufferSlice.whole(&self.gdn_qkv),
                             BufferSlice.whole(&gw.conv1d_weight),
                             BufferSlice.whole(gs.cur_conv),
+                            BufferSlice.whole(gs.next_conv1),
                             BufferSlice.whole(&self.gdn_qkv_conv),
                             seq_len,
                             cfg.gdnConvDim(),
                             cfg.linear_conv_kernel_dim,
                         );
+                        gs.advanceConv();
                     } else {
                         try self.qwen38_kernels.encodeGdnConv1dSilu(
                             enc,
@@ -8154,7 +8275,55 @@ pub const Qwen4MetalSession = struct {
 
                     const use_wy64 = self.scfg.use_wy64_prefill and seq_len >= 16 and
                         cfg.linear_key_head_dim == 128 and cfg.linear_value_head_dim == 128;
-                    if (use_wy64) {
+                    const use_gdn_f16_out = use_f16_hyper and use_wy64 and self.fast_kernels.has_nax and
+                        seq_len > 64 and cfg.gdnValueDim() >= 1024 and self.useW8A8Nax(seq_len) and
+                        self.int8_kernels.hasFwhtQuantizeI8PcF16() and
+                        self.qwen4_kernels.matmul_i8_w8a8_nax_pc_layouts_hc_inject_f16 != null;
+                    if (use_gdn_f16_out) {
+                        try self.fast_kernels.encodeGdnPrefillWy64Hd128F16OutWithGate(
+                            enc,
+                            BufferSlice.whole(&self.gdn_qkv_conv),
+                            BufferSlice.whole(&self.gdn_z),
+                            BufferSlice.whole(&self.gdn_a),
+                            BufferSlice.whole(&self.gdn_b),
+                            BufferSlice.whole(&gw.a_log),
+                            BufferSlice.whole(&gw.dt_bias),
+                            BufferSlice.whole(&gw.norm_weight),
+                            BufferSlice.whole(gs.cur_ssm),
+                            BufferSlice.whole(&self.gdn_out),
+                            seq_len,
+                            cfg.linear_num_key_heads,
+                            cfg.linear_num_value_heads,
+                            cfg.rms_norm_eps,
+                            gate_mode,
+                        );
+                        enc.memoryBarrier();
+                        try self.int8_kernels.encodeFwhtQuantizeI8PcF16(
+                            enc,
+                            BufferSlice.whole(&self.gdn_out),
+                            BufferSlice.whole(&self.x_i8_buf),
+                            BufferSlice.whole(&self.x_scales_buf),
+                            seq_len,
+                            gw.out_proj.cols,
+                            HINT8_SEED,
+                        );
+                        enc.memoryBarrier();
+                        try self.qwen4_kernels.encodeMatmulI8W8A8NaxLayoutsHcInjectF16(
+                            enc,
+                            BufferSlice.whole(&self.x_i8_buf),
+                            BufferSlice.whole(&self.x_scales_buf),
+                            gw.out_proj.weightsSlice(),
+                            gw.out_proj.scalesSlice(),
+                            BufferSlice.whole(&self.hc_inject),
+                            BufferSlice.whole(&self.hyper_buf),
+                            seq_len,
+                            gw.out_proj.rows_per_expert,
+                            gw.out_proj.cols,
+                            hc,
+                        );
+                        enc.memoryBarrier();
+                        gdn_injected = true;
+                    } else if (use_wy64) {
                         try self.fast_kernels.encodeGdnPrefillWy64Hd128F32WithGate(
                             enc,
                             BufferSlice.whole(&self.gdn_qkv_conv),
@@ -8246,22 +8415,92 @@ pub const Qwen4MetalSession = struct {
                 const new_tail_len = total_raw_rows % r_comp;
                 const use_raw_k_scratch = (num_new_blks > 0) or (verify_mode != .none);
 
+                const use_qsa_sparse = kv_len > cfg.indexer_budget;
+                const max_sel = cfg.indexerBlockTopK() + 1;
+                const qsa_bq = Qwen4KernelLib.qsaBatchedQFactor(cfg.num_attention_heads, cfg.num_key_value_heads);
+                const qsa_bq8 = Qwen4KernelLib.qsaBatchedQFactor64(cfg.num_attention_heads, cfg.num_key_value_heads);
+                const packed_q8_bytes: u64 = if (qsa_bq8 > 0)
+                    @as(u64, cfg.num_key_value_heads) * @as(u64, (seq_len + qsa_bq8 - 1) / qsa_bq8) * 64 * 256 * @sizeOf(f16)
+                else
+                    std.math.maxInt(u64);
+                const use_qsa_dense_bq8_t32 = !use_qsa_sparse and (seq_len >= 64) and
+                    (packed_q8_bytes <= self.q_buf.logical_bytes) and
+                    self.qwen4_kernels.canUseQsaSdpaDensePrefillGqaNaxBq8T32(
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        cfg.rotaryDim(),
+                        qs.kv_precision == .i8,
+                    );
+                const packed_q_bytes: u64 = if (qsa_bq > 0)
+                    @as(u64, cfg.num_key_value_heads) * @as(u64, (seq_len + qsa_bq - 1) / qsa_bq) * 32 * 256 * @sizeOf(f16)
+                else
+                    std.math.maxInt(u64);
+                const use_qsa_bq4_t32 = !use_qsa_dense_bq8_t32 and (seq_len > 16) and
+                    (packed_q_bytes <= self.q_buf.logical_bytes) and
+                    self.qwen4_kernels.canUseQsaSdpaPrefillGqaNaxBq4T32(
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        cfg.rotaryDim(),
+                        cfg.indexer_compress_ratio,
+                        max_sel,
+                        qs.kv_precision == .i8,
+                        use_qsa_sparse,
+                    );
+
                 // Q RMSNorm + M-RoPE + K-prep/KV-write + Indexer prep (all concurrent!)
-                try self.qwen4_kernels.encodeQsaPrepQ(
-                    enc,
-                    BufferSlice.whole(&self.q_gate_buf),
-                    q_norm_sl,
-                    BufferSlice.whole(&self.q_buf),
-                    BufferSlice.whole(&self.gate_buf),
-                    seq_len,
-                    cfg.num_attention_heads,
-                    cfg.head_dim,
-                    cfg.rotaryDim(),
-                    rope_pos_offset,
-                    cfg.rope_theta,
-                    cfg.rms_norm_eps,
-                    mrope,
-                );
+                if (use_qsa_dense_bq8_t32) {
+                    try self.qwen4_kernels.encodeQsaPrepQPackedF16Bq8(
+                        enc,
+                        BufferSlice.whole(&self.q_gate_buf),
+                        q_norm_sl,
+                        BufferSlice.whole(&self.q_buf),
+                        BufferSlice.whole(&self.gate_buf),
+                        seq_len,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        cfg.rotaryDim(),
+                        rope_pos_offset,
+                        cfg.rope_theta,
+                        cfg.rms_norm_eps,
+                        mrope,
+                    );
+                } else if (use_qsa_bq4_t32) {
+                    try self.qwen4_kernels.encodeQsaPrepQPackedF16(
+                        enc,
+                        BufferSlice.whole(&self.q_gate_buf),
+                        q_norm_sl,
+                        BufferSlice.whole(&self.q_buf),
+                        BufferSlice.whole(&self.gate_buf),
+                        seq_len,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        cfg.rotaryDim(),
+                        rope_pos_offset,
+                        cfg.rope_theta,
+                        cfg.rms_norm_eps,
+                        mrope,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeQsaPrepQ(
+                        enc,
+                        BufferSlice.whole(&self.q_gate_buf),
+                        q_norm_sl,
+                        BufferSlice.whole(&self.q_buf),
+                        BufferSlice.whole(&self.gate_buf),
+                        seq_len,
+                        cfg.num_attention_heads,
+                        cfg.head_dim,
+                        cfg.rotaryDim(),
+                        rope_pos_offset,
+                        cfg.rope_theta,
+                        cfg.rms_norm_eps,
+                        mrope,
+                    );
+                }
                 if (can_fuse_prep_k_i8) {
                     try self.qwen4_kernels.encodeQsaPrepKKvWriteI8G64(
                         enc,
@@ -8444,7 +8683,6 @@ pub const Qwen4MetalSession = struct {
                         }
                     }
                 }
-                const use_qsa_sparse = kv_len > cfg.indexer_budget;
                 if (!can_fuse_prep_k_i8 or (use_qsa_sparse and num_new_blks > 0)) {
                     enc.memoryBarrier();
                 }
@@ -8459,7 +8697,11 @@ pub const Qwen4MetalSession = struct {
 
                 if (use_qsa_sparse) {
                     const max_complete = kv_len / r_comp;
-                    const score_tile_cap = self.idx_scores_tile_rows;
+                    const dyn_score_rows: usize = if (self.max_batch >= 1024 and max_complete > 0)
+                        @intCast(self.idx_scores_buf.logical_bytes / (@as(u64, max_complete) * @sizeOf(f32)))
+                    else
+                        self.idx_scores_tile_rows;
+                    const score_tile_cap = @max(@as(usize, 1), @max(self.idx_scores_tile_rows, dyn_score_rows));
                     if (seq_len <= score_tile_cap) {
                         if (max_complete > 0) {
                             try self.qwen4_kernels.encodeQsaScoreBlocksOnly(
@@ -8551,9 +8793,40 @@ pub const Qwen4MetalSession = struct {
                         }
                     }
 
-                    const max_sel = cfg.indexerBlockTopK() + 1;
-                    const qsa_bq = Qwen4KernelLib.qsaBatchedQFactor(cfg.num_attention_heads, cfg.num_key_value_heads);
-                    if (seq_len > 16 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNaxBq4(
+                    if (use_qsa_bq4_t32) {
+                        try self.qwen4_kernels.encodeQsaBuildBlockUnion(
+                            enc,
+                            BufferSlice.whole(&self.idx_sel_buf),
+                            BufferSlice.whole(&self.idx_num_sel_buf),
+                            BufferSlice.whole(&self.qsa_union_blks),
+                            BufferSlice.whole(&self.qsa_union_counts),
+                            seq_len,
+                            max_sel,
+                            qsa_bq,
+                        );
+                        enc.memoryBarrier();
+                        try self.qwen4_kernels.encodeQsaSdpaPrefillGqaNaxBq4T32(
+                            enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&qs.k_cache),
+                            BufferSlice.whole(&qs.v_cache),
+                            if (qs.k_scales) |*b| BufferSlice.whole(b) else null,
+                            if (qs.v_scales) |*b| BufferSlice.whole(b) else null,
+                            BufferSlice.whole(&self.qsa_union_blks),
+                            BufferSlice.whole(&self.qsa_union_counts),
+                            BufferSlice.whole(&self.attn_out),
+                            seq_len,
+                            kv_len,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            pos_offset,
+                            cfg.indexer_compress_ratio,
+                            qs.padded_seq,
+                            qsa_bq * max_sel,
+                            qsa_bq,
+                        );
+                    } else if (seq_len > 16 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNaxBq4(
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
@@ -8847,13 +9120,48 @@ pub const Qwen4MetalSession = struct {
                         }
                     }
                 } else if (seq_len > 8) {
-                    if (self.qwen4_kernels.canUseQsaSdpaDensePrefillGqaNax(
+                    if (use_qsa_dense_bq8_t32) {
+                        try self.qwen4_kernels.encodeQsaSdpaDensePrefillGqaNaxBq8T32(
+                            enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&qs.k_cache),
+                            BufferSlice.whole(&qs.v_cache),
+                            if (qs.k_scales) |*b| BufferSlice.whole(b) else null,
+                            if (qs.v_scales) |*b| BufferSlice.whole(b) else null,
+                            BufferSlice.whole(&self.attn_out),
+                            seq_len,
+                            kv_len,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            pos_offset,
+                            qs.padded_seq,
+                            qsa_bq8,
+                        );
+                    } else if (use_qsa_bq4_t32) {
+                        try self.qwen4_kernels.encodeQsaSdpaDensePrefillGqaNaxBq4T32(
+                            enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&qs.k_cache),
+                            BufferSlice.whole(&qs.v_cache),
+                            if (qs.k_scales) |*b| BufferSlice.whole(b) else null,
+                            if (qs.v_scales) |*b| BufferSlice.whole(b) else null,
+                            BufferSlice.whole(&self.attn_out),
+                            seq_len,
+                            kv_len,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            pos_offset,
+                            qs.padded_seq,
+                            qsa_bq,
+                        );
+                    } else if (self.qwen4_kernels.canUseQsaSdpaDensePrefillGqaNax(
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
                         qs.kv_precision == .i8,
                     )) {
-                        const qsa_bq = Qwen4KernelLib.qsaBatchedQFactor(cfg.num_attention_heads, cfg.num_key_value_heads);
                         try self.qwen4_kernels.encodeQsaSdpaDensePrefillGqaNax(
                             enc,
                             BufferSlice.whole(&self.q_buf),
@@ -8916,7 +9224,6 @@ pub const Qwen4MetalSession = struct {
                         cfg.head_dim,
                         qs.kv_precision == .i8,
                     )) {
-                        const qsa_bq = Qwen4KernelLib.qsaBatchedQFactor(cfg.num_attention_heads, cfg.num_key_value_heads);
                         const total_tiles = (kv_len + 15) / 16;
                         const splits: usize = @min(total_tiles, if (seq_len <= 4) @as(usize, 32) else @as(usize, 20));
                         try self.qwen4_kernels.encodeQsaSdpaDenseVerifySplitKGqaNaxBq4I8(
@@ -9319,6 +9626,21 @@ pub const Qwen4MetalSession = struct {
                             self.qwen4_kernels.matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32 != null)
                         {
                             try self.qwen4_kernels.encodeMatmulI8W8A8NaxNarrowHcInject(
+                                enc,
+                                BufferSlice.whole(&self.x_i8_buf),
+                                BufferSlice.whole(&self.x_scales_buf),
+                                aw.o_proj.weightsSlice(),
+                                aw.o_proj.scalesSlice(),
+                                BufferSlice.whole(&self.hc_inject),
+                                BufferSlice.whole(&self.hyper_buf),
+                                seq_len,
+                                aw.o_proj.rows_per_expert,
+                                aw.o_proj.cols,
+                                hc,
+                            );
+                            enc.memoryBarrier();
+                        } else if (use_f16_hyper and self.qwen4_kernels.matmul_i8_w8a8_nax_pc_layouts_hc_inject_f16 != null) {
+                            try self.qwen4_kernels.encodeMatmulI8W8A8NaxLayoutsHcInjectF16(
                                 enc,
                                 BufferSlice.whole(&self.x_i8_buf),
                                 BufferSlice.whole(&self.x_scales_buf),
@@ -10552,16 +10874,18 @@ pub const Qwen4MetalSession = struct {
                     const ro64: u64 = @intCast(row_off[bi]);
                     const len_b = lens[bi];
                     if (len_b >= 16) {
-                        try self.qwen4_kernels.encodeGdnConv1dSiluPrefill(
+                        try self.qwen4_kernels.encodeGdnConv1dSiluPrefillPingPong(
                             enc,
                             BufferSlice.at(&self.gdn_qkv, ro64 * qkv_row_bytes),
                             BufferSlice.whole(&gw.conv1d_weight),
                             BufferSlice.whole(gs.curConv()),
+                            BufferSlice.whole(gs.nextConv1()),
                             BufferSlice.at(&self.gdn_qkv_conv, ro64 * qkv_row_bytes),
                             len_b,
                             cfg.gdnConvDim(),
                             cfg.linear_conv_kernel_dim,
                         );
+                        gs.conv_active ^= 1;
                     } else {
                         try self.qwen38_kernels.encodeGdnConv1dSilu(
                             enc,
@@ -11161,6 +11485,21 @@ pub const Qwen4MetalSession = struct {
                         self.qwen4_kernels.matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32 != null)
                     {
                         try self.qwen4_kernels.encodeMatmulI8W8A8NaxNarrowHcInject(
+                            enc,
+                            BufferSlice.whole(&self.x_i8_buf),
+                            BufferSlice.whole(&self.x_scales_buf),
+                            aw.o_proj.weightsSlice(),
+                            aw.o_proj.scalesSlice(),
+                            BufferSlice.whole(&self.hc_inject),
+                            BufferSlice.whole(&self.hyper_buf),
+                            total_m,
+                            aw.o_proj.rows_per_expert,
+                            aw.o_proj.cols,
+                            hc,
+                        );
+                        enc.memoryBarrier();
+                    } else if (use_f16_hyper and self.qwen4_kernels.matmul_i8_w8a8_nax_pc_layouts_hc_inject_f16 != null) {
+                        try self.qwen4_kernels.encodeMatmulI8W8A8NaxLayoutsHcInjectF16(
                             enc,
                             BufferSlice.whole(&self.x_i8_buf),
                             BufferSlice.whole(&self.x_scales_buf),
@@ -12534,6 +12873,10 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
         } else if (self.qwen4_kernels.has_nax and self.int8_kernels.hasW8A8Nax()) {
+            const use_fused_moe_gu_fwht = cfg.moe_intermediate_size == 512 and
+                self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc != null;
+
+            // Wave 1: FWHT + per-row i8 quantize || Router projection (NAX)
             try self.int8_kernels.encodeFwhtQuantizeI8Pc(
                 enc,
                 BufferSlice.whole(&self.mixed_buf),
@@ -12543,14 +12886,12 @@ pub const Qwen4MetalSession = struct {
                 d,
                 HINT8_SEED,
             );
-            try self.qwen4_kernels.encodeMoeRouter(
+            try self.qwen4_kernels.encodeMoeRouterProjOnly(
                 enc,
                 BufferSlice.whole(&self.mixed_buf),
                 BufferSlice.whole(&mw.router_gate),
                 BufferSlice.whole(&mw.shared_expert_gate),
                 BufferSlice.whole(&self.moe_router_logits),
-                BufferSlice.whole(&self.moe_topk_idx),
-                BufferSlice.whole(&self.moe_topk_w),
                 BufferSlice.whole(&self.moe_sh_gate),
                 seq_len,
                 d,
@@ -12559,17 +12900,14 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Bucket-sort routed slots (+ flattened tile worklist + indirect dispatch args) || Single-dispatch Stacked Shared `[gate; up]`!
-            try self.qwen4_kernels.encodeMoeBucketSortWithIndirect(
+            // Wave 2: Router top-K select || Single-dispatch Stacked Shared `[gate; up]` (shifted 1 wave earlier!)
+            try self.qwen4_kernels.encodeMoeRouterTopkOnly(
                 enc,
+                BufferSlice.whole(&self.moe_router_logits),
                 BufferSlice.whole(&self.moe_topk_idx),
-                BufferSlice.whole(&self.moe_exp_offsets),
-                BufferSlice.whole(&self.moe_sorted_slots),
-                BufferSlice.whole(&self.moe_slot_to_sorted),
-                BufferSlice.whole(&self.moe_worklist),
+                BufferSlice.whole(&self.moe_topk_w),
                 seq_len,
                 d,
-                cfg.moe_intermediate_size,
                 cfg.num_experts,
                 cfg.num_experts_per_tok,
             );
@@ -12592,18 +12930,19 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Gather expert-sorted x_i8 || Fused SiLU*up + FWHT + per-row i8 quantize for shared expert
-            try self.qwen4_kernels.encodeMoeGatherXI8(
+            // Wave 3: Parallel 8-SG bucket-sort || Shared SiLU*up + FWHT + i8
+            try self.qwen4_kernels.encodeMoeBucketSortWithIndirect(
                 enc,
-                BufferSlice.whole(&self.x_i8_buf),
-                BufferSlice.whole(&self.x_scales_buf),
+                BufferSlice.whole(&self.moe_topk_idx),
+                BufferSlice.whole(&self.moe_exp_offsets),
                 BufferSlice.whole(&self.moe_sorted_slots),
-                BufferSlice.whole(&self.moe_sorted_x_i8),
-                BufferSlice.whole(&self.moe_sorted_x_scales),
+                BufferSlice.whole(&self.moe_slot_to_sorted),
+                BufferSlice.whole(&self.moe_worklist),
                 seq_len,
                 d,
-                cfg.num_experts_per_tok,
+                cfg.moe_intermediate_size,
                 cfg.num_experts,
+                cfg.num_experts_per_tok,
             );
             try self.int8_kernels.encodeSiluMulFwhtI8Pc(
                 enc,
@@ -12617,9 +12956,34 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Indirect-grid Fused Grouped W8A8 NAX routed gate+up+SiLU+FWHT-256+i8 || W8A8 NAX shared expert down
-            const use_fused_moe_gu_fwht = cfg.moe_intermediate_size == 512 and
-                self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc != null;
+            // Wave 4: Gather expert-sorted x_i8 || Shared expert down (completes shared expert before routed MoE!)
+            try self.qwen4_kernels.encodeMoeGatherXI8(
+                enc,
+                BufferSlice.whole(&self.x_i8_buf),
+                BufferSlice.whole(&self.x_scales_buf),
+                BufferSlice.whole(&self.moe_sorted_slots),
+                BufferSlice.whole(&self.moe_sorted_x_i8),
+                BufferSlice.whole(&self.moe_sorted_x_scales),
+                seq_len,
+                d,
+                cfg.num_experts_per_tok,
+                cfg.num_experts,
+            );
+            try self.int8_kernels.encodeMatmulI8W8A8Pc(
+                enc,
+                BufferSlice.whole(&self.moe_sh_act_i8),
+                BufferSlice.whole(&self.moe_sh_act_scales),
+                mw.shared_down.weightsSlice(),
+                mw.shared_down.scalesSlice(),
+                null,
+                BufferSlice.whole(&self.moe_sh_down),
+                seq_len,
+                d,
+                cfg.shared_expert_intermediate_size,
+            );
+            enc.memoryBarrier();
+
+            // Wave 5: Indirect-grid Fused Grouped W8A8 NAX routed gate+up+SiLU+FWHT-256+i8
             if (use_fused_moe_gu_fwht) {
                 try self.qwen4_kernels.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(
                     enc,
@@ -12658,18 +13022,6 @@ pub const Qwen4MetalSession = struct {
                     cfg.num_experts,
                 );
             }
-            try self.int8_kernels.encodeMatmulI8W8A8Pc(
-                enc,
-                BufferSlice.whole(&self.moe_sh_act_i8),
-                BufferSlice.whole(&self.moe_sh_act_scales),
-                mw.shared_down.weightsSlice(),
-                mw.shared_down.scalesSlice(),
-                null,
-                BufferSlice.whole(&self.moe_sh_down),
-                seq_len,
-                d,
-                cfg.shared_expert_intermediate_size,
-            );
             enc.memoryBarrier();
 
             if (!use_fused_moe_gu_fwht) {
@@ -12686,7 +13038,7 @@ pub const Qwen4MetalSession = struct {
                 enc.memoryBarrier();
             }
 
-            // Indirect-grid Grouped W8A8 NAX routed down -> FP16 `moe_sorted_down`!
+            // Wave 6: Direct-Device Indirect-grid Grouped W8A8 NAX routed down -> FP16 `moe_sorted_down`!
             try self.qwen4_kernels.encodeMoeGroupedDownW8A8NaxIndirect(
                 enc,
                 BufferSlice.whole(&self.moe_sorted_act_i8),

@@ -6139,10 +6139,15 @@ kernel void qwen38_gdn_wy64_par_stage1_nax(
     }
     for (uint r = simd_id; r < GDN_WY64_CHUNK; r += 8u) {
         if (r < C) {
-            const device float* k_ptr = qkv_conv + (ulong)(c0 + r) * (ulong)conv_dim + key_dim + h_k * 128u;
-            const float ik = sh.inv_k[r];
-            reinterpret_cast<threadgroup half4*>(sh.bankA.mat_h[r])[simd_lane] =
-                half4(reinterpret_cast<device const float4*>(k_ptr)[simd_lane] * ik);
+            if (is_k_writer) {
+                reinterpret_cast<threadgroup half4*>(sh.bankA.mat_h[r])[simd_lane] =
+                    reinterpret_cast<device const half4*>(kn_out + r * 128u)[simd_lane];
+            } else {
+                const device float* k_ptr = qkv_conv + (ulong)(c0 + r) * (ulong)conv_dim + key_dim + h_k * 128u;
+                const float ik = sh.inv_k[r];
+                reinterpret_cast<threadgroup half4*>(sh.bankA.mat_h[r])[simd_lane] =
+                    half4(reinterpret_cast<device const float4*>(k_ptr)[simd_lane] * ik);
+            }
         } else {
             reinterpret_cast<threadgroup half4*>(sh.bankA.mat_h[r])[simd_lane] = half4(0.0h);
         }

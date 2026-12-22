@@ -31,7 +31,7 @@ pub const GdnWy64ParParams = extern struct {
     _pad1: f32 = 0.0,
 };
 
-pub const GDN_WY64_PAR_MAX_V_SLOTS: usize = 768; // 16 chunks * 48 heads -> 1 window per 1024-tok chunk!
+pub const GDN_WY64_PAR_MAX_V_SLOTS: usize = 512; // 16 chunks * 32 heads (1024 tok/window, 32.5 MiB fits in M5 Max SLC)
 pub const GDN_WY64_PAR_MAX_K_SLOTS: usize = 256; // 16 chunks * 16 k-heads
 const GDN_WY64_TILE_BYTES: usize = 64 * 128 * @sizeOf(f16);
 const GDN_WY64_META_BYTES: usize = 1024;
@@ -491,6 +491,43 @@ pub const Qwen38FastKernelLib = struct {
         num_v_heads: usize,
         norm_eps: f32,
     ) MetalError!void {
+        return self.encodeGdnPrefillWy64Hd128F16OutWithGate(
+            enc,
+            qkv_conv,
+            z_in,
+            a_in,
+            b_in,
+            a_log,
+            dt_bias,
+            norm_w,
+            state,
+            out_f16,
+            seq_len,
+            num_k_heads,
+            num_v_heads,
+            norm_eps,
+            0,
+        );
+    }
+
+    pub fn encodeGdnPrefillWy64Hd128F16OutWithGate(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state: BufferSlice,
+        out_f16: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
         if (seq_len == 0) return;
         if (self.has_nax and seq_len > 64 and num_k_heads > 0 and num_v_heads > 0 and
             num_v_heads <= GDN_WY64_PAR_MAX_V_SLOTS and num_k_heads <= GDN_WY64_PAR_MAX_K_SLOTS)
@@ -510,7 +547,7 @@ pub const Qwen38FastKernelLib = struct {
                 num_k_heads,
                 num_v_heads,
                 norm_eps,
-                0,
+                gate_mode,
                 true,
                 4,
             );
@@ -525,6 +562,7 @@ pub const Qwen38FastKernelLib = struct {
             .eps = 1e-6,
             .norm_eps = norm_eps,
             .q_scale = q_scale,
+            .gate_mode = gate_mode,
         };
         try enc.dispatchThreadgroups(
             &self.gdn_prefill_wy64_hd128_f16out,
