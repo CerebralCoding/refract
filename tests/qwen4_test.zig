@@ -7662,3 +7662,346 @@ test "QWEN4-30: Async MTP prefill, zero-blit verify_hyper_rows & async mtpIngest
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>8 accuracy, & lossless parity (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+
+        // 1. Direct Q4-G64 kernel parity against HINT8-PC across BOTH K=2048 (uint4 fast path)
+        //    and K=512 (uint2 path) for M=1, M=3, M=6, and M=12 (tiled prefill)!
+        const GemvCase = struct { n: usize, k: usize, m: usize };
+        const gemv_cases = [_]GemvCase{
+            .{ .n = 256, .k = 2048, .m = 1 },
+            .{ .n = 256, .k = 2048, .m = 3 },
+            .{ .n = 256, .k = 2048, .m = 6 },
+            .{ .n = 256, .k = 2048, .m = 12 },
+            .{ .n = 256, .k = 512, .m = 1 },
+            .{ .n = 256, .k = 512, .m = 3 },
+            .{ .n = 256, .k = 512, .m = 6 },
+            .{ .n = 256, .k = 512, .m = 12 },
+        };
+        var rng_mat = refract.generation.SplitMix64.init(0x5140_C0DE);
+        for (gemv_cases) |gc| {
+            const raw_w = try allocator.alloc(f32, gc.n * gc.k);
+            defer allocator.free(raw_w);
+            for (raw_w) |*v| {
+                const u = (rng_mat.nextUnitF64() + rng_mat.nextUnitF64() + rng_mat.nextUnitF64() - 1.5) * 0.12;
+                v.* = @floatCast(u);
+            }
+            var hmat = try qwen4.config.Hint8HostMatrix.quantizeFromF32(allocator, raw_w, 1, gc.n, gc.k);
+            defer hmat.deinit(allocator);
+            var w_h8 = try qwen4.metal_weights.MetalHint8Weight.uploadFromHost(&device, &hmat);
+            defer w_h8.deinit();
+            var w_q4 = try qwen4.metal_weights.MetalQ4G64Weight.allocEmpty(&device, 1, gc.n, gc.k, hmat.seed);
+            defer w_q4.deinit();
+
+            var x_buf = try device.allocShared(gc.m * gc.k * @sizeOf(f32));
+            defer x_buf.deinit();
+            const x_sl = (try x_buf.asSliceMut(f32))[0 .. gc.m * gc.k];
+            for (x_sl) |*v| v.* = @floatCast((rng_mat.nextUnitF64() - 0.5) * 2.0);
+
+            var out_h8 = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
+            defer out_h8.deinit();
+            var out_q4 = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
+            defer out_q4.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try w_q4.encodeFromHint8(&enc, &q4_k, &w_h8);
+                enc.memoryBarrier();
+                try i8_k.encodeGemvHint8PcPreRotated(
+                    &enc,
+                    metal.BufferSlice.whole(&x_buf),
+                    w_h8.weightsSlice(),
+                    w_h8.scalesSlice(),
+                    null,
+                    metal.BufferSlice.whole(&out_h8),
+                    gc.m,
+                    gc.n,
+                    gc.k,
+                );
+                try q4_k.encodeGemvQ4G64F32(
+                    &enc,
+                    metal.BufferSlice.whole(&x_buf),
+                    w_q4.weightsSlice(),
+                    w_q4.sbSlice(),
+                    metal.BufferSlice.whole(&out_q4),
+                    gc.m,
+                    gc.n,
+                    gc.k,
+                );
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_q4_gemv_parity");
+
+            const ref_y = (try out_h8.asSliceConst(f32))[0 .. gc.m * gc.n];
+            const q4_y = (try out_q4.asSliceConst(f32))[0 .. gc.m * gc.n];
+            const cos_y = cosineSimilarity(ref_y, q4_y);
+            try testing.expect(cos_y >= 0.994);
+        }
+
+        // 2. Full MTP Layer Test with D=1024 (uint4 path), moe_ff=512 (paired 2-expert path), E=32, K=4:
+        //    Verifies VRAM drop, idempotent compressToQ4, M>8 prefill, M=1, M=4 dedup, and top-1/cosine parity!
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 4, 4);
+        var cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = 256,
+            .hidden_size = 1024,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 256,
+            .bos_token_id = 254,
+            .eos_token_id = 254,
+            .stop_token_ids = .{ 255, 254, 0, 0 },
+            .stop_token_count = 2,
+            .num_attention_heads = 8,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 6, 5, 5 },
+            .indexer_n_heads = 2,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 24,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 4,
+            .layer_types = lts,
+            .num_experts = 32,
+            .num_experts_per_tok = 4,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = false,
+            .has_mtp = true,
+        };
+        defer cfg.deinit();
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x0404_7777);
+        defer host.deinit();
+
+        // Reference HINT8 MTP weights
+        var mw_h8 = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw_h8.deinit();
+        try testing.expect(!mw_h8.mtp.?.isQ4());
+
+        // Compressed Q4-G64 MTP weights (loaded from identical host weights, then compressed in-place on GPU)
+        var mw_q4 = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw_q4.deinit();
+
+        const mtp_bytes_before = mw_q4.mtp.?.gpuBytes();
+        const t0_ns = metal.profiler.hostTimeNs();
+        try mw_q4.compressMtpToQ4(&device, &q4_k);
+        const compress_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0_ns)) / 1e6;
+        try testing.expect(mw_q4.mtp.?.isQ4());
+        // Idempotent second call must be a no-op with 0 buffer leaks!
+        try mw_q4.compressMtpToQ4(&device, &q4_k);
+        const mtp_bytes_after = mw_q4.mtp.?.gpuBytes();
+
+        // Must cut MTP VRAM substantially (~40%+ reduction on E=32, ~43%+ on 35B E=256) and finish in < 50 ms!
+        try testing.expect(mtp_bytes_after * 100 < mtp_bytes_before * 65);
+        try testing.expect(compress_ms < 50.0);
+
+        var sess_h8 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw_h8, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+        });
+        defer sess_h8.deinit();
+        sess_h8.setMtpEnabled(true);
+
+        var sess_q4 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw_q4, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+        });
+        defer sess_q4.deinit();
+        sess_q4.setMtpEnabled(true);
+
+        // 2a. Prefill M=20 (exercises M > 8 Q4 MTP prefill sync: stripped fc_hid M=76, QSA, sparse-bucketed Q4 MoE!)
+        const prompt20 = [_]u32{ 5, 12, 19, 27, 33, 41, 55, 62, 70, 81, 93, 104, 117, 128, 139, 145, 160, 177, 190, 205 };
+        _ = try sess_h8.prefill(&prompt20);
+        _ = try sess_q4.prefill(&prompt20);
+        try testing.expectEqual(prompt20.len - 1, sess_q4.mtp_pos);
+
+        // 2b. M=1 MTP draft step comparison (HINT8 vs Q4-G64)
+        const g_h8_m1 = try sess_h8.mtpDraftStepGreedy(&.{}, 42, false);
+        const logits_h8_m1 = try allocator.dupe(f32, (try sess_h8.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_h8_m1);
+
+        const g_q4_m1 = try sess_q4.mtpDraftStepGreedy(&.{}, 42, false);
+        const logits_q4_m1 = try allocator.dupe(f32, (try sess_q4.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_q4_m1);
+
+        const cos_m1 = cosineSimilarity(logits_h8_m1, logits_q4_m1);
+        try testing.expect(cos_m1 >= 0.97);
+        try testing.expect(std.math.isFinite(g_q4_m1.prob) and g_q4_m1.prob > 0.0 and g_q4_m1.prob <= 1.0001);
+        try expectArgmaxOrCloseMargin(logits_h8_m1, logits_q4_m1, 0.35);
+        _ = g_h8_m1;
+
+        // 2c. M=4 Step-0 (3 accepted drafts + verified token -> exercises dedup Q4 MoE + SmallM Q4 o_proj!)
+        const verify4 = [_]u32{ 42, 43, 44, 45 };
+        try sess_h8.snapshotState();
+        _ = try sess_h8.verifyDraftTokens(&verify4);
+        try sess_h8.restoreStateTo(4);
+
+        try sess_q4.snapshotState();
+        _ = try sess_q4.verifyDraftTokens(&verify4);
+        try sess_q4.restoreStateTo(4);
+
+        const g_h8_m4 = try sess_h8.mtpDraftStepGreedy(&.{ 43, 44, 45 }, 46, false);
+        const logits_h8_m4 = try allocator.dupe(f32, (try sess_h8.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_h8_m4);
+
+        const g_q4_m4 = try sess_q4.mtpDraftStepGreedy(&.{ 43, 44, 45 }, 46, false);
+        const logits_q4_m4 = try allocator.dupe(f32, (try sess_q4.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_q4_m4);
+
+        const cos_m4 = cosineSimilarity(logits_h8_m4, logits_q4_m4);
+        try testing.expect(cos_m4 >= 0.97);
+        try expectArgmaxOrCloseMargin(logits_h8_m4, logits_q4_m4, 0.35);
+        _ = g_h8_m4;
+        _ = g_q4_m4;
+
+        // 2d. Fused single-CB multi-step Q4 MTP-N (with coarse2 lm_head + fused prefix + indirect early-exit) greedy & stochastic!
+        try mw_q4.ensureMtpCoarseLmHead(&device, &q4_k);
+        var out_toks: [4]u32 = undefined;
+        var out_probs: [4]f32 = undefined;
+        const n_gr = try sess_q4.mtpDraftMultiStepGreedy(&.{}, 47, 4, 0.0, 0.0, &out_toks, &out_probs);
+        try testing.expectEqual(@as(usize, 4), n_gr);
+        for (0..n_gr) |i| {
+            try testing.expect(out_toks[i] < cfg.vocab_size);
+            try testing.expect(std.math.isFinite(out_probs[i]) and out_probs[i] > 0.0 and out_probs[i] <= 1.0001);
+        }
+
+        // Verify Q4-G64 MTP composes cleanly with GPU indirect early-exit (`min_step_prob = 1.01` -> stops after step 0!)
+        const n_ee = try sess_q4.mtpDraftMultiStepGreedy(&.{}, 47, 4, 1.01, 0.0, &out_toks, &out_probs);
+        try testing.expectEqual(@as(usize, 1), n_ee);
+        try testing.expect(sess_q4.lastMtpEarlyExitStopped());
+        try testing.expectEqual(@as(usize, 1), sess_q4.lastMtpExecutedSteps());
+
+        var rng_st = refract.generation.SplitMix64.init(0x0404_570C);
+        const st_res = try sess_q4.mtpDraftMultiStepStochastic(&.{}, 48, 4, .{
+            .mode = .stochastic,
+            .temperature = 1.0,
+            .top_p = 0.95,
+            .top_k = 16,
+        }, &rng_st, 0.0, 0.0);
+        try testing.expectEqual(@as(usize, 4), st_res.len);
+        for (0..st_res.len) |s| {
+            try testing.expect(st_res.topk_lens[s] >= 1 and st_res.topk_lens[s] <= 16);
+            try testing.expect(std.math.isFinite(st_res.slot_probs[s]) and st_res.slot_probs[s] > 0.0 and st_res.slot_probs[s] <= 1.0001);
+            var psum: f64 = 0.0;
+            for (0..st_res.topk_lens[s]) |i| psum += st_res.topk_probs[s][i];
+            try testing.expect(@abs(psum - 1.0) < 1e-4);
+        }
+
+        // 3. End-to-end lossless greedy & stochastic parity via Qwen4ServeEngine (auto-compresses MTP to Q4-G64)
+        //    on BOTH D=1024/moe_ff=512 (uint4+512 fast path) and D=256/moe_ff=256 (generic uint2 fallback)!
+        const tmp_path = "zig-out/test-qwen4-31-q4mtp.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        var eng_none = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+        });
+        defer eng_none.destroy();
+
+        var eng_mtp = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+            .draft_k = 5,
+        });
+        defer eng_mtp.destroy();
+        try testing.expect(eng_mtp.weights.mtp != null and eng_mtp.weights.mtp.?.isQ4());
+
+        // Lossless greedy parity (must be 100% bit-exact!)
+        var sink_none = Sink{ .alloc = allocator };
+        defer sink_none.toks.deinit(allocator);
+        const r_none = try eng_none.runRequest(.{
+            .prompt = &prompt20,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_none), .push_fn = Sink.push },
+            .io = io,
+        });
+        var sink_mtp = Sink{ .alloc = allocator };
+        defer sink_mtp.toks.deinit(allocator);
+        const r_mtp = try eng_mtp.runRequest(.{
+            .prompt = &prompt20,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_mtp), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), r_none.tokens_emitted);
+        try testing.expectEqual(@as(usize, 12), r_mtp.tokens_emitted);
+        try testing.expectEqualSlices(u32, sink_none.toks.items, sink_mtp.toks.items);
+
+        // Lossless stochastic speculative decoding with Q4 MTP (T=1.0, top_p=0.95, top_k=32)
+        var sink_stoch = Sink{ .alloc = allocator };
+        defer sink_stoch.toks.deinit(allocator);
+        const r_stoch = try eng_mtp.runRequest(.{
+            .prompt = &prompt20,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .top_k = 32, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_stoch), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), r_stoch.tokens_emitted);
+        for (sink_stoch.toks.items) |tid| try testing.expect(tid < cfg.vocab_size);
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

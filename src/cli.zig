@@ -4187,6 +4187,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     defer weights.deinit();
     if (weights.mtp != null) {
         try weights.ensureMtpCoarseLmHead(&device, &q4_kernels);
+        try weights.compressMtpToQ4(&device, &q4_kernels);
     }
     if (weights.engram_mmap) |*mm| {
         mm.startBackgroundWarmup();

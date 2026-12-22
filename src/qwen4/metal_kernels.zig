@@ -192,6 +192,71 @@ const MtpSampleStepParams = extern struct {
     slots_per_step: u32,
 };
 
+const ConvertQ4G64Params = extern struct {
+    total_rows: u32,
+    cols: u32,
+    groups: u32,
+    _pad0: u32 = 0,
+};
+
+const Q4G64GemvParams = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    groups: u32,
+};
+
+const Q4G64Stacked4Params = extern struct {
+    m: u32,
+    k: u32,
+    groups: u32,
+    num_slices: u32,
+    slice_rows: [4]u32,
+    sb_elem_offsets: [4]u32,
+};
+
+const Q4G64HcInjectParams = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    groups: u32,
+    hc_count: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const Q4G64SharedSwiGluParams = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    groups: u32,
+};
+
+const Q4G64MoeParams = extern struct {
+    m: u32,
+    d: u32,
+    moe_ff: u32,
+    shared_ff: u32,
+    top_k: u32,
+    num_experts: u32,
+    d_groups: u32,
+    ff_groups: u32,
+    sh_ff_groups: u32,
+    hc_count: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(ConvertQ4G64Params) != 16) @compileError("ConvertQ4G64Params ABI size mismatch");
+    if (@sizeOf(Q4G64GemvParams) != 16) @compileError("Q4G64GemvParams ABI size mismatch");
+    if (@sizeOf(Q4G64Stacked4Params) != 48) @compileError("Q4G64Stacked4Params ABI size mismatch");
+    if (@sizeOf(Q4G64HcInjectParams) != 32) @compileError("Q4G64HcInjectParams ABI size mismatch");
+    if (@sizeOf(Q4G64SharedSwiGluParams) != 16) @compileError("Q4G64SharedSwiGluParams ABI size mismatch");
+    if (@sizeOf(Q4G64MoeParams) != 48) @compileError("Q4G64MoeParams ABI size mismatch");
+}
+
 const PleConvParams = extern struct {
     seq_len: u32,
     hc_dim: u32,
@@ -675,6 +740,20 @@ pub const Qwen4KernelLib = struct {
     coarse2_lm_head_topk_stage1_f32: Pipeline,
     coarse2_topk_stage2_f32: Pipeline,
     rescore_sort_sample_mtp_f32: Pipeline,
+    hint8_to_q4_g64: Pipeline,
+    gemv_q4_g64_f32: Pipeline,
+    gemv_q4_g64_stacked4_f32: Pipeline,
+    q4_g64_mv_hc_inject_f32: Pipeline,
+    q4_g64_smallm_hc_inject_f32: Pipeline,
+    shared_swiglu_smallm_q4_g64_f32: Pipeline,
+    moe_topk_gate_up_silu_q4_g64: Pipeline,
+    moe_gate_up_silu_q4_g64: Pipeline,
+    moe_down_inject_q4_g64: Pipeline,
+    moe_gate_up_silu_single_q4_g64: Pipeline,
+    moe_gate_up_silu_dedup_q4_g64: Pipeline,
+    moe_down_inject_dedup_q4_g64_f16: Pipeline,
+    moe_sparse_gate_up_silu_q4_g64: Pipeline,
+    moe_sparse_down_q4_g64_f16: Pipeline,
     has_nax: bool,
 
     pub fn init(device: *Device) MetalError!Qwen4KernelLib {
@@ -1065,7 +1144,35 @@ pub const Qwen4KernelLib = struct {
         errdefer c2_tk1_p.deinit();
         var c2_tk2_p = try Pipeline.init(device, &library, "qwen4_coarse2_topk_stage2_f32");
         errdefer c2_tk2_p.deinit();
-        const rescore_samp_p = try Pipeline.init(device, &library, "qwen4_rescore_sort_sample_mtp_f32");
+        var rescore_samp_p = try Pipeline.init(device, &library, "qwen4_rescore_sort_sample_mtp_f32");
+        errdefer rescore_samp_p.deinit();
+        var h8_to_q4_p = try Pipeline.init(device, &library, "qwen4_hint8_to_q4_g64");
+        errdefer h8_to_q4_p.deinit();
+        var gemv_q4_p = try Pipeline.init(device, &library, "qwen4_gemv_q4_g64_f32");
+        errdefer gemv_q4_p.deinit();
+        var gemv_q4_st4_p = try Pipeline.init(device, &library, "qwen4_gemv_q4_g64_stacked4_f32");
+        errdefer gemv_q4_st4_p.deinit();
+        var q4_mv_inj_p = try Pipeline.init(device, &library, "qwen4_q4_g64_mv_hc_inject_f32");
+        errdefer q4_mv_inj_p.deinit();
+        var q4_sm_inj_p = try Pipeline.init(device, &library, "qwen4_q4_g64_smallm_hc_inject_f32");
+        errdefer q4_sm_inj_p.deinit();
+        var q4_sh_sw_p = try Pipeline.init(device, &library, "qwen4_shared_swiglu_smallm_q4_g64_f32");
+        errdefer q4_sh_sw_p.deinit();
+        var q4_moe_tgu_p = try Pipeline.init(device, &library, "qwen4_moe_topk_gate_up_silu_q4_g64");
+        errdefer q4_moe_tgu_p.deinit();
+        var q4_moe_gu_p = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_q4_g64");
+        errdefer q4_moe_gu_p.deinit();
+        var q4_moe_di_p = try Pipeline.init(device, &library, "qwen4_moe_down_inject_q4_g64");
+        errdefer q4_moe_di_p.deinit();
+        var q4_moe_sgu_p = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_single_q4_g64");
+        errdefer q4_moe_sgu_p.deinit();
+        var q4_moe_dgu_p = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_q4_g64");
+        errdefer q4_moe_dgu_p.deinit();
+        var q4_moe_ddi_p = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_q4_g64_f16");
+        errdefer q4_moe_ddi_p.deinit();
+        var q4_moe_sp_gu_p = try Pipeline.init(device, &library, "qwen4_moe_sparse_gate_up_silu_q4_g64");
+        errdefer q4_moe_sp_gu_p.deinit();
+        const q4_moe_sp_dn_p = try Pipeline.init(device, &library, "qwen4_moe_sparse_down_q4_g64_f16");
 
         return .{
             .library = library,
@@ -1233,6 +1340,20 @@ pub const Qwen4KernelLib = struct {
             .coarse2_lm_head_topk_stage1_f32 = c2_tk1_p,
             .coarse2_topk_stage2_f32 = c2_tk2_p,
             .rescore_sort_sample_mtp_f32 = rescore_samp_p,
+            .hint8_to_q4_g64 = h8_to_q4_p,
+            .gemv_q4_g64_f32 = gemv_q4_p,
+            .gemv_q4_g64_stacked4_f32 = gemv_q4_st4_p,
+            .q4_g64_mv_hc_inject_f32 = q4_mv_inj_p,
+            .q4_g64_smallm_hc_inject_f32 = q4_sm_inj_p,
+            .shared_swiglu_smallm_q4_g64_f32 = q4_sh_sw_p,
+            .moe_topk_gate_up_silu_q4_g64 = q4_moe_tgu_p,
+            .moe_gate_up_silu_q4_g64 = q4_moe_gu_p,
+            .moe_down_inject_q4_g64 = q4_moe_di_p,
+            .moe_gate_up_silu_single_q4_g64 = q4_moe_sgu_p,
+            .moe_gate_up_silu_dedup_q4_g64 = q4_moe_dgu_p,
+            .moe_down_inject_dedup_q4_g64_f16 = q4_moe_ddi_p,
+            .moe_sparse_gate_up_silu_q4_g64 = q4_moe_sp_gu_p,
+            .moe_sparse_down_q4_g64_f16 = q4_moe_sp_dn_p,
             .has_nax = supports_nax and moe_grp_gu_nax != null and moe_grp_dn_nax_pc != null,
         };
     }
@@ -1242,6 +1363,20 @@ pub const Qwen4KernelLib = struct {
     }
 
     pub fn deinit(self: *Qwen4KernelLib) void {
+        self.moe_sparse_down_q4_g64_f16.deinit();
+        self.moe_sparse_gate_up_silu_q4_g64.deinit();
+        self.moe_down_inject_dedup_q4_g64_f16.deinit();
+        self.moe_gate_up_silu_dedup_q4_g64.deinit();
+        self.moe_gate_up_silu_single_q4_g64.deinit();
+        self.moe_down_inject_q4_g64.deinit();
+        self.moe_gate_up_silu_q4_g64.deinit();
+        self.moe_topk_gate_up_silu_q4_g64.deinit();
+        self.shared_swiglu_smallm_q4_g64_f32.deinit();
+        self.q4_g64_smallm_hc_inject_f32.deinit();
+        self.q4_g64_mv_hc_inject_f32.deinit();
+        self.gemv_q4_g64_stacked4_f32.deinit();
+        self.gemv_q4_g64_f32.deinit();
+        self.hint8_to_q4_g64.deinit();
         self.rescore_sort_sample_mtp_f32.deinit();
         self.coarse2_topk_stage2_f32.deinit();
         self.coarse2_lm_head_topk_stage1_f32.deinit();
@@ -7380,6 +7515,568 @@ pub const Qwen4KernelLib = struct {
                 indirect_args.binding(9),
             },
             &.{BytesBinding.fromValue(MtpSampleStepParams, &s_params, 10)},
+        );
+    }
+
+    pub fn encodeHint8ToQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        src_w: BufferSlice,
+        src_s: BufferSlice,
+        dst_w: BufferSlice,
+        dst_sb: BufferSlice,
+        total_rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (total_rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = ConvertQ4G64Params{
+            .total_rows = @intCast(total_rows),
+            .cols = @intCast(cols),
+            .groups = @intCast(cols / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.hint8_to_q4_g64,
+            .{ @intCast(total_rows), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ src_w.binding(0), src_s.binding(1), dst_w.binding(2), dst_sb.binding(3) },
+            &.{BytesBinding.fromValue(ConvertQ4G64Params, &params, 4)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64F32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w: BufferSlice,
+        sb: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64GemvParams{
+            .m = @intCast(m),
+            .n = @intCast(n),
+            .k = @intCast(k),
+            .groups = @intCast(k / 64),
+        };
+        const gx: u64 = if (m <= 4) (@as(u64, @intCast(n)) + 7) / 8 else (@as(u64, @intCast(n)) + 3) / 4;
+        const gy: u64 = if (m <= 4) 1 else (@as(u64, @intCast(m)) + 7) / 8;
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_f32,
+            .{ gx, gy, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), w.binding(1), sb.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(Q4G64GemvParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64Stacked4F32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_stacked: BufferSlice,
+        sb_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        sb_elem_offsets: [4]usize,
+    ) MetalError!void {
+        if (m == 0 or k == 0 or (k % 64) != 0 or num_slices == 0 or num_slices > 4) return error.InvalidThreadgroupSize;
+        var total_rows: usize = 0;
+        var sr_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        var so_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..num_slices) |i| {
+            sr_u32[i] = @intCast(slice_rows[i]);
+            so_u32[i] = @intCast(sb_elem_offsets[i]);
+            total_rows += slice_rows[i];
+        }
+        const params = Q4G64Stacked4Params{
+            .m = @intCast(m),
+            .k = @intCast(k),
+            .groups = @intCast(k / 64),
+            .num_slices = @intCast(num_slices),
+            .slice_rows = sr_u32,
+            .sb_elem_offsets = so_u32,
+        };
+        const gx: u64 = if (m <= 4) (@as(u64, @intCast(total_rows)) + 7) / 8 else (@as(u64, @intCast(total_rows)) + 3) / 4;
+        const gy: u64 = if (m <= 4) 1 else (@as(u64, @intCast(m)) + 7) / 8;
+        const o1 = out1 orelse out0;
+        const o2 = out2 orelse out0;
+        const o3 = out3 orelse out0;
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_stacked4_f32,
+            .{ gx, gy, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                w_stacked.binding(1),
+                sb_stacked.binding(2),
+                out0.binding(3),
+                o1.binding(4),
+                o2.binding(5),
+                o3.binding(6),
+            },
+            &.{BytesBinding.fromValue(Q4G64Stacked4Params, &params, 7)},
+        );
+    }
+
+    pub fn encodeQ4G64MvHcInject(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w: BufferSlice,
+        sb: BufferSlice,
+        hc_inject: BufferSlice,
+        hyper: BufferSlice,
+        n: usize,
+        k: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        if (n == 0 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64HcInjectParams{
+            .m = 1,
+            .n = @intCast(n),
+            .k = @intCast(k),
+            .groups = @intCast(k / 64),
+            .hc_count = @intCast(hc_count),
+        };
+        const gx: u64 = (@as(u64, @intCast(n)) + 7) / 8;
+        try enc.dispatchThreadgroups(
+            &self.q4_g64_mv_hc_inject_f32,
+            .{ gx, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), w.binding(1), sb.binding(2), hc_inject.binding(3), hyper.binding(4) },
+            &.{BytesBinding.fromValue(Q4G64HcInjectParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeQ4G64SmallMHcInject(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w: BufferSlice,
+        sb: BufferSlice,
+        hc_inject: BufferSlice,
+        hyper: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        if (m == 0 or m > 8 or n == 0 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        if (m == 1) return self.encodeQ4G64MvHcInject(enc, x_rot, w, sb, hc_inject, hyper, n, k, hc_count);
+        const params = Q4G64HcInjectParams{
+            .m = @intCast(m),
+            .n = @intCast(n),
+            .k = @intCast(k),
+            .groups = @intCast(k / 64),
+            .hc_count = @intCast(hc_count),
+        };
+        const gx: u64 = (@as(u64, @intCast(n)) + 3) / 4;
+        try enc.dispatchThreadgroups(
+            &self.q4_g64_smallm_hc_inject_f32,
+            .{ gx, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), w.binding(1), sb.binding(2), hc_inject.binding(3), hyper.binding(4) },
+            &.{BytesBinding.fromValue(Q4G64HcInjectParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeSharedSwiGluSmallMQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_gate: BufferSlice,
+        sb_gate: BufferSlice,
+        w_up: BufferSlice,
+        sb_up: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64SharedSwiGluParams{
+            .m = @intCast(m),
+            .n = @intCast(n),
+            .k = @intCast(k),
+            .groups = @intCast(k / 64),
+        };
+        const gx: u64 = if (m <= 4) (@as(u64, @intCast(n)) + 7) / 8 else (@as(u64, @intCast(n)) + 3) / 4;
+        const gy: u64 = if (m <= 4) 1 else (@as(u64, @intCast(m)) + 7) / 8;
+        try enc.dispatchThreadgroups(
+            &self.shared_swiglu_smallm_q4_g64_f32,
+            .{ gx, gy, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_rot.binding(0), w_gate.binding(1), sb_gate.binding(2), w_up.binding(3), sb_up.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(Q4G64SharedSwiGluParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeMoeTopkGateUpSiluQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        router_logits: BufferSlice,
+        topk_idx: BufferSlice,
+        topk_w: BufferSlice,
+        gate_w: BufferSlice,
+        gate_sb: BufferSlice,
+        up_w: BufferSlice,
+        up_sb: BufferSlice,
+        act_out: BufferSlice,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = Q4G64MoeParams{
+            .m = 1,
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / 64),
+            .ff_groups = @intCast(moe_ff / 64),
+            .sh_ff_groups = 0,
+        };
+        const gx: u64 = (@as(u64, @intCast(moe_ff)) + 7) / 8;
+        try enc.dispatchThreadgroups(
+            &self.moe_topk_gate_up_silu_q4_g64,
+            .{ gx, @intCast(top_k), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                router_logits.binding(1),
+                topk_idx.binding(2),
+                topk_w.binding(3),
+                gate_w.binding(4),
+                gate_sb.binding(5),
+                up_w.binding(6),
+                up_sb.binding(7),
+                act_out.binding(8),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 9)},
+        );
+    }
+
+    pub fn encodeMoeGateUpSiluQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        topk_idx: BufferSlice,
+        gate_w: BufferSlice,
+        gate_sb: BufferSlice,
+        up_w: BufferSlice,
+        up_sb: BufferSlice,
+        act_out: BufferSlice,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = Q4G64MoeParams{
+            .m = 1,
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / 64),
+            .ff_groups = @intCast(moe_ff / 64),
+            .sh_ff_groups = 0,
+        };
+        const gx: u64 = (@as(u64, @intCast(moe_ff)) + 7) / 8;
+        try enc.dispatchThreadgroups(
+            &self.moe_gate_up_silu_q4_g64,
+            .{ gx, @intCast(top_k), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                topk_idx.binding(1),
+                gate_w.binding(2),
+                gate_sb.binding(3),
+                up_w.binding(4),
+                up_sb.binding(5),
+                act_out.binding(6),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeMoeDownInjectQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        moe_act_rot: BufferSlice,
+        topk_idx: BufferSlice,
+        topk_w: BufferSlice,
+        down_w: BufferSlice,
+        down_sb: BufferSlice,
+        sh_act_rot: BufferSlice,
+        sh_gate: BufferSlice,
+        sh_down_w: BufferSlice,
+        sh_down_sb: BufferSlice,
+        hc_inject: BufferSlice,
+        hyper: BufferSlice,
+        d: usize,
+        moe_ff: usize,
+        shared_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = Q4G64MoeParams{
+            .m = 1,
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = @intCast(shared_ff),
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / 64),
+            .ff_groups = @intCast(moe_ff / 64),
+            .sh_ff_groups = @intCast(shared_ff / 64),
+            .hc_count = @intCast(hc_count),
+        };
+        const gx: u64 = (@as(u64, @intCast(d)) + 7) / 8;
+        try enc.dispatchThreadgroups(
+            &self.moe_down_inject_q4_g64,
+            .{ gx, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                moe_act_rot.binding(0),
+                topk_idx.binding(1),
+                topk_w.binding(2),
+                down_w.binding(3),
+                down_sb.binding(4),
+                sh_act_rot.binding(5),
+                sh_gate.binding(6),
+                sh_down_w.binding(7),
+                sh_down_sb.binding(8),
+                hc_inject.binding(9),
+                hyper.binding(10),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 11)},
+        );
+    }
+
+    pub fn encodeMoeGateUpSiluDedupQ4G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        unique_meta: BufferSlice,
+        unique_masks: BufferSlice,
+        gate_w: BufferSlice,
+        gate_sb: BufferSlice,
+        up_w: BufferSlice,
+        up_sb: BufferSlice,
+        act_out: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = Q4G64MoeParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / 64),
+            .ff_groups = @intCast(moe_ff / 64),
+            .sh_ff_groups = 0,
+        };
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_gate_up_silu_single_q4_g64,
+            unique_meta.buffer,
+            unique_meta.offset + 140 * @sizeOf(u32),
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                unique_meta.binding(1),
+                gate_w.binding(2),
+                gate_sb.binding(3),
+                up_w.binding(4),
+                up_sb.binding(5),
+                act_out.binding(6),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 7)},
+        );
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_gate_up_silu_dedup_q4_g64,
+            unique_meta.buffer,
+            unique_meta.offset + 144 * @sizeOf(u32),
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                unique_meta.binding(1),
+                unique_masks.binding(2),
+                gate_w.binding(3),
+                gate_sb.binding(4),
+                up_w.binding(5),
+                up_sb.binding(6),
+                act_out.binding(7),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 8)},
+        );
+    }
+
+    pub fn encodeMoeDownInjectDedupQ4G64F16(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        moe_act_rot_f16: BufferSlice,
+        unique_meta: BufferSlice,
+        unique_masks: BufferSlice,
+        topk_w: BufferSlice,
+        down_w: BufferSlice,
+        down_sb: BufferSlice,
+        sh_act_rot_f16: BufferSlice,
+        sh_gate: BufferSlice,
+        sh_down_w: BufferSlice,
+        sh_down_sb: BufferSlice,
+        hc_inject: BufferSlice,
+        hyper: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        shared_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = Q4G64MoeParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = @intCast(shared_ff),
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / 64),
+            .ff_groups = @intCast(moe_ff / 64),
+            .sh_ff_groups = @intCast(shared_ff / 64),
+            .hc_count = @intCast(hc_count),
+        };
+        const gx: u64 = (@as(u64, @intCast(d)) + 3) / 4;
+        try enc.dispatchThreadgroups(
+            &self.moe_down_inject_dedup_q4_g64_f16,
+            .{ gx, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                moe_act_rot_f16.binding(0),
+                unique_meta.binding(1),
+                unique_masks.binding(2),
+                topk_w.binding(3),
+                down_w.binding(4),
+                down_sb.binding(5),
+                sh_act_rot_f16.binding(6),
+                sh_gate.binding(7),
+                sh_down_w.binding(8),
+                sh_down_sb.binding(9),
+                hc_inject.binding(10),
+                hyper.binding(11),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 12)},
+        );
+    }
+
+    pub fn encodeMoeSparseGateUpSiluQ4G64Indirect(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        exp_offsets: BufferSlice,
+        sorted_slots: BufferSlice,
+        worklist: BufferSlice,
+        gate_w: BufferSlice,
+        gate_sb: BufferSlice,
+        up_w: BufferSlice,
+        up_sb: BufferSlice,
+        sorted_act: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = Q4G64MoeParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / 64),
+            .ff_groups = @intCast(moe_ff / 64),
+            .sh_ff_groups = 0,
+        };
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_sparse_gate_up_silu_q4_g64,
+            exp_offsets.buffer,
+            exp_offsets.offset + moeBucketSortIndirectOffset(num_experts, 0),
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                exp_offsets.binding(1),
+                sorted_slots.binding(2),
+                worklist.binding(3),
+                gate_w.binding(4),
+                gate_sb.binding(5),
+                up_w.binding(6),
+                up_sb.binding(7),
+                sorted_act.binding(8),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 9)},
+        );
+    }
+
+    pub fn encodeMoeSparseDownQ4G64F16Indirect(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        sorted_act_rot_f16: BufferSlice,
+        exp_offsets: BufferSlice,
+        worklist: BufferSlice,
+        down_w: BufferSlice,
+        down_sb: BufferSlice,
+        sorted_down: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = Q4G64MoeParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / 64),
+            .ff_groups = @intCast(moe_ff / 64),
+            .sh_ff_groups = 0,
+        };
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_sparse_down_q4_g64_f16,
+            exp_offsets.buffer,
+            exp_offsets.offset + moeBucketSortIndirectOffset(num_experts, 1),
+            .{ 128, 1, 1 },
+            &.{
+                sorted_act_rot_f16.binding(0),
+                exp_offsets.binding(1),
+                worklist.binding(2),
+                down_w.binding(3),
+                down_sb.binding(4),
+                sorted_down.binding(5),
+            },
+            &.{BytesBinding.fromValue(Q4G64MoeParams, &params, 6)},
         );
     }
 };

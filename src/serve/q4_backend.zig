@@ -1972,6 +1972,7 @@ pub const Qwen4ServeEngine = struct {
         errdefer weights.deinit();
         if (weights.mtp != null) {
             try weights.ensureMtpCoarseLmHead(device, &q4_kernels);
+            try weights.compressMtpToQ4(device, &q4_kernels);
         }
 
         const has_mtp_weights = weights.mtp != null;
