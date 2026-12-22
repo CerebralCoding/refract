@@ -1389,9 +1389,49 @@ pub const QWEN4_MAX_VERIFY: usize = if (@hasDecl(qwen4.session, "MAX_VERIFY_TOKE
 else
     8;
 
+/// Measured Apple M5 Max Qwen4-35B-A3B verify step latencies (ms) for native MTP-N
+/// (GPU PLE Engram + 40-layer MoE HINT8-PC, indexed by `M - 1` for `k in 0..8`).
+pub const MTP_VERIFY_STEP_TIME_MS = [9]f64{
+    8.75, 11.40, 13.90, 16.00, 17.85, 19.60, 21.15, 22.55, 23.85,
+};
+
+/// Sunk MTP draft overhead (ms) amortized into the denominator of `selectOptimalMtpVerifyKForContext`.
+pub const MTP_DRAFT_STEP_OVERHEAD_MS: f64 = 2.60;
+
 /// Measured linear QSA KV-scan verify latency slope per 1024 context tokens on M5 Max
 /// (`+0.85 ms` across `M = 1..8` from `ctx = 64` to `ctx = 16384`), capped at `+4.0 ms`.
 pub const VERIFY_CTX_COST_MS_PER_1K: f64 = 0.052;
+
+/// Ex-ante confidence- and MoE-cost-aware optimal MTP verify width `K* in 0..min(slot_probs.len, 8)`
+/// adjusted for live context length `ctx_len`. Returns `0` when verifying even `K = 1` (`M = 2`)
+/// has lower expected throughput than `M = 1` decode (`8.75 ms`).
+pub fn selectOptimalMtpVerifyKForContext(slot_probs: []const f32, ctx_len: usize) usize {
+    const max_k: usize = @min(slot_probs.len, MTP_VERIFY_STEP_TIME_MS.len - 1);
+    const ctx_extra_ms: f64 = @min(4.0, (@as(f64, @floatFromInt(ctx_len)) / 1024.0) * 0.025);
+    const base_overhead = MTP_DRAFT_STEP_OVERHEAD_MS + ctx_extra_ms;
+    var best_k: usize = 0;
+    var best_rate: f64 = 1.0 / (base_overhead + MTP_VERIFY_STEP_TIME_MS[0]);
+
+    var cum_accept: f64 = 0.0;
+    var prefix_prob: f64 = 1.0;
+    for (0..max_k) |i| {
+        const raw_p = slot_probs[i];
+        const p: f64 = if (std.math.isFinite(raw_p)) std.math.clamp(@as(f64, raw_p), 0.0, 1.0) else 0.0;
+        prefix_prob *= p;
+        cum_accept += prefix_prob;
+        const k = i + 1;
+        const rate = (1.0 + cum_accept) / (base_overhead + MTP_VERIFY_STEP_TIME_MS[k]);
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
+pub fn selectOptimalMtpVerifyK(slot_probs: []const f32) usize {
+    return selectOptimalMtpVerifyKForContext(slot_probs, 0);
+}
 
 /// Ex-ante confidence- and MoE-cost-aware optimal verify width `K* in 0..min(slot_probs.len, 7)`
 /// adjusted for live context length `ctx_len`.
@@ -1521,9 +1561,15 @@ pub const DFlash2VerifyKController = struct {
     pub const MTP_LONG_CTX_THRESHOLD: usize = 4096;
     pub const MTP_LONG_CTX_PROBE_INTERVAL: usize = 12;
 
+    pub const MTP_MAX_K: usize = 8;
+    pub const MTP_MIN_K: usize = 2;
+
     cur_k: usize = 4,
     ema_df_accepted: f32 = 3.0,
     ema_mtp_accepted: f32 = 3.2,
+    ema_mtp_step_acc: f32 = 0.78,
+    mtp_cur_k: usize = 5,
+    mtp_early_exit_streak: usize = 0,
     consecutive_zeros: usize = 0,
     early_exit_streak: usize = 0,
     novel_miss_streak: usize = 0,
@@ -1563,29 +1609,95 @@ pub const DFlash2VerifyKController = struct {
 
     pub fn mtpDraftDepth(self: DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
-        const target: usize = if (self.ema_mtp_accepted < 1.3)
-            3
-        else if (self.ema_mtp_accepted < 2.3)
-            4
-        else if (self.ema_mtp_accepted < 3.4)
-            5
-        else
-            6;
-        return @min(max_k, target);
+        const cap = @min(max_k, MTP_MAX_K);
+        const floor = @min(cap, MTP_MIN_K);
+        return @min(cap, @max(floor, self.mtp_cur_k));
     }
 
-    pub fn recordMtpStep(self: *DFlash2VerifyKController, accepted: usize) void {
-        self.ema_mtp_accepted = 0.70 * self.ema_mtp_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
+    /// Ex-ante MTP verify width selector for both greedy and lossless stochastic sampling.
+    /// In stochastic mode, `1 - TV(p, q)` exceeds raw `top1_p`, so per-step acceptance is estimated
+    /// by blending the empirical geometric step acceptance EMA with `slot_probs[i]` (and discounting
+    /// truncated flat distributions where `top1_p < 0.08`). Includes a bounded periodic `K = 1`
+    /// probe after `EARLY_EXIT_PROBE_INTERVAL` consecutive `K* == 0` early-exits.
+    pub fn resolveMtpVerifyKForContext(
+        self: *DFlash2VerifyKController,
+        slot_probs: []const f32,
+        max_k: usize,
+        ctx_len: usize,
+        is_stochastic: bool,
+    ) usize {
+        const avail = @min(@min(slot_probs.len, max_k), MTP_MAX_K);
+        if (avail == 0) return 0;
+
+        var eff_probs: [MTP_MAX_K]f32 = undefined;
+        if (is_stochastic) {
+            const base_acc = std.math.clamp(self.ema_mtp_step_acc, 0.25, 0.94);
+            var chain_decay: f32 = 1.0;
+            for (0..avail) |i| {
+                const raw = slot_probs[i];
+                const top1 = if (std.math.isFinite(raw)) std.math.clamp(raw, 0.0, 1.0) else 0.0;
+                const emp = base_acc * chain_decay;
+                eff_probs[i] = if (top1 < 0.08)
+                    @max(top1, emp * 0.55)
+                else
+                    @max(top1, emp);
+                chain_decay *= 0.94;
+            }
+        } else {
+            for (0..avail) |i| {
+                eff_probs[i] = slot_probs[i];
+            }
+        }
+
+        const k_star = @min(avail, selectOptimalMtpVerifyKForContext(eff_probs[0..avail], ctx_len));
+        if (k_star > 0) {
+            self.mtp_early_exit_streak = 0;
+            return k_star;
+        }
+        if (self.mtp_early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
+            self.mtp_early_exit_streak = 0;
+            return 1;
+        }
+        self.mtp_early_exit_streak += 1;
+        return 0;
+    }
+
+    pub fn recordMtpEarlyExit(self: *DFlash2VerifyKController) void {
+        self.ema_mtp_accepted = 0.70 * self.ema_mtp_accepted;
+        self.ema_mtp_step_acc = 0.70 * self.ema_mtp_step_acc + 0.30 * 0.15;
+        self.mtp_cur_k = @max(MTP_MIN_K, self.mtp_cur_k -| 1);
         self.mtp_steps_since_probe += 1;
-        if (accepted == 0) {
+    }
+
+    pub fn recordMtpVerifiedStep(self: *DFlash2VerifyKController, draft_len: usize, accepted: usize, max_k: usize) void {
+        const cap = @min(@max(max_k, MTP_MIN_K), MTP_MAX_K);
+        self.ema_mtp_accepted = 0.70 * self.ema_mtp_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
+        const obs_step_acc: f32 = if (draft_len > 0 and accepted >= draft_len)
+            @min(@as(f32, 0.96), @as(f32, @floatFromInt(draft_len)) / (@as(f32, @floatFromInt(draft_len)) + 0.5))
+        else
+            @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(accepted + 1));
+        self.ema_mtp_step_acc = 0.70 * self.ema_mtp_step_acc + 0.30 * obs_step_acc;
+        self.mtp_steps_since_probe += 1;
+
+        if (draft_len > 0 and accepted >= draft_len) {
+            self.mtp_zero_streak = 0;
+            self.mtp_cur_k = @min(cap, @max(self.mtp_cur_k, draft_len) + 2);
+        } else if (accepted == 0) {
             self.mtp_zero_streak += 1;
+            self.mtp_cur_k = @max(MTP_MIN_K, self.mtp_cur_k -| 1);
             if (self.mtp_zero_streak >= 3) {
                 self.mtp_active = false;
                 self.mtp_zero_streak = 0;
             }
         } else {
             self.mtp_zero_streak = 0;
+            const desired = @max(MTP_MIN_K, @min(cap, accepted + 2));
+            self.mtp_cur_k = @min(cap, (self.mtp_cur_k + desired + 1) / 2);
         }
+    }
+
+    pub fn recordMtpStep(self: *DFlash2VerifyKController, accepted: usize) void {
+        self.recordMtpVerifiedStep(self.mtp_cur_k, accepted, MTP_MAX_K);
     }
 
     /// Consumes one deferred `M=1` skip slot during sustained hard-novel streaks so we pay only
@@ -3134,51 +3246,64 @@ pub const Qwen4ServeEngine = struct {
                     }
                 }
 
-                // 2. Tier-2a Native Qwen4 MTP-N (full 1M QSA attention + 2-bit coarse lm_head + exact Top-64 HINT8 rescore)
-                // Active for BOTH greedy and lossless stochastic sampling on long context (>= 4K) or novel streaks!
+                // 2. Tier-2a Native Qwen4 MTP-N (full 1M QSA attention + 2-bit coarse lm_head + exact Top-32 HINT8 rescore)
+                // Dynamic K=2..8 depth + ex-ante cost-aware verify truncation for both greedy & lossless stochastic!
+                var mtp_early_exited = false;
                 if (has_mtp_decl) {
                     const want_mtp = draft_len == 0 and has_mtp and mtp_synced and
                         (!can_use_dflash2 or df_k_ctrl.shouldUseMtpForContext(true, sess.pos));
                     if (want_mtp) {
                         sess.setMtpDraftVocabWindow(df_vocab_ctrl.currentWindow());
                         if (req.sampling.mode == .greedy) {
-                            const mtp_cap: usize = df_k_ctrl.mtpDraftDepth(@min(max_k, @as(usize, 6)));
-                            var mtp_probs: [6]f32 = undefined;
+                            const mtp_max_k: usize = @min(max_k, DFlash2VerifyKController.MTP_MAX_K);
+                            const mtp_cap: usize = df_k_ctrl.mtpDraftDepth(mtp_max_k);
+                            var mtp_probs: [DFlash2VerifyKController.MTP_MAX_K]f32 = undefined;
                             const n_mtp = try sess.mtpDraftMultiStepGreedy(
                                 pending_mtp_accepted[0..pending_mtp_accepted_len],
                                 next_tok,
                                 mtp_cap,
-                                0.15,
-                                0.08,
+                                0.18,
+                                0.10,
                                 draft_buf[0..mtp_cap],
                                 mtp_probs[0..mtp_cap],
                             );
                             pending_mtp_accepted_len = 0;
                             mtp_step_ingested = true;
-                            if (n_mtp > 0) {
-                                draft_len = n_mtp;
+                            const k_opt = df_k_ctrl.resolveMtpVerifyKForContext(mtp_probs[0..n_mtp], n_mtp, sess.pos, false);
+                            if (k_opt > 0) {
+                                draft_len = k_opt;
                                 used_mtp = true;
                                 if (keep_dflash2_synced and pending_df_ingest_n > 0) {
                                     const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
                                     try df_opt.?.stashTargetContextGpu(tap_range, pending_df_ingest_n);
                                     pending_df_ingest_n = 0;
                                 }
+                            } else {
+                                df_k_ctrl.recordMtpEarlyExit();
+                                mtp_early_exited = true;
                             }
                         } else {
-                            const mtp_cap: usize = df_k_ctrl.mtpDraftDepth(@min(max_k, qwen4.Qwen4MetalSession.MAX_MTP_STOCHASTIC_K));
+                            const mtp_max_k: usize = @min(max_k, qwen4.Qwen4MetalSession.MAX_MTP_STOCHASTIC_K);
+                            const mtp_cap: usize = df_k_ctrl.mtpDraftDepth(mtp_max_k);
                             step_mtp_stoch = try sess.mtpDraftMultiStepStochastic(
                                 pending_mtp_accepted[0..pending_mtp_accepted_len],
                                 next_tok,
                                 mtp_cap,
                                 req.sampling,
                                 &sampler.rng,
-                                0.0,
-                                0.0,
+                                0.05,
+                                0.01,
                             );
                             pending_mtp_accepted_len = 0;
                             mtp_step_ingested = true;
-                            if (step_mtp_stoch.len > 0) {
-                                draft_len = step_mtp_stoch.len;
+                            const k_opt = df_k_ctrl.resolveMtpVerifyKForContext(
+                                step_mtp_stoch.slot_probs[0..step_mtp_stoch.len],
+                                step_mtp_stoch.len,
+                                sess.pos,
+                                true,
+                            );
+                            if (k_opt > 0) {
+                                draft_len = k_opt;
                                 @memcpy(draft_buf[0..draft_len], step_mtp_stoch.tokens[0..draft_len]);
                                 for (0..draft_len) |j| {
                                     const n_k = step_mtp_stoch.topk_lens[j];
@@ -3193,13 +3318,16 @@ pub const Qwen4ServeEngine = struct {
                                     try df_opt.?.stashTargetContextGpu(tap_range, pending_df_ingest_n);
                                     pending_df_ingest_n = 0;
                                 }
+                            } else {
+                                df_k_ctrl.recordMtpEarlyExit();
+                                mtp_early_exited = true;
                             }
                         }
                     }
                 }
 
                 // 3. Tier-2b DFlash-2-Agent (fused post-verify tap ingest + dynamic `eff_dl` lm_head + ex-ante K* truncation!)
-                if (draft_len == 0 and can_use_dflash2) {
+                if (draft_len == 0 and !mtp_early_exited and can_use_dflash2) {
                     const df = df_opt.?;
                     if (df_k_ctrl.shouldSkipDraft()) {
                         // Sustained hard-novel streak: async stash pending tap (40 KB GPU blit) and run pure M=1 (~5.85 ms)!
@@ -3474,7 +3602,7 @@ pub const Qwen4ServeEngine = struct {
                         df_k_ctrl.recordVerifiedStep(df_eff_dl, draft_len, accepted, k_cap);
                     }
                     if (used_mtp) {
-                        df_k_ctrl.recordMtpStep(accepted);
+                        df_k_ctrl.recordMtpVerifiedStep(draft_len, accepted, @min(max_k, DFlash2VerifyKController.MTP_MAX_K));
                     }
 
                     // Restore trunk to exact committed count:

@@ -2571,3 +2571,46 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "SERVE-12: Qwen4 MTP-N K=2..8 dynamic depth, ex-ante verify-K (greedy & stochastic TV-aware), & bounded early-exit probe" {
+    const q4b = serve.q4_backend;
+
+    // 1. Ex-ante cost-aware MTP verify width (`selectOptimalMtpVerifyK` / `selectOptimalMtpVerifyKForContext`)
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalMtpVerifyK(&.{}));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalMtpVerifyK(&.{ 0.15, 0.15, 0.15 }));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalMtpVerifyK(&.{ std.math.nan(f32), 0.99 }));
+    try testing.expectEqual(@as(usize, 1), q4b.selectOptimalMtpVerifyK(&.{ 0.35, 0.20, 0.15 }));
+    try testing.expectEqual(@as(usize, 2), q4b.selectOptimalMtpVerifyK(&.{ 0.90, 0.85, 0.12, 0.10 }));
+    // Hot bursts ramp cleanly all the way to K=7..8
+    try testing.expect(q4b.selectOptimalMtpVerifyK(&.{ 0.96, 0.95, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84 }) >= 7);
+    // Long context (>= 16K) amortizes QSA overhead and never shrinks K* relative to short context
+    const med = [_]f32{ 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62 };
+    try testing.expect(q4b.selectOptimalMtpVerifyKForContext(&med, 32768) >= q4b.selectOptimalMtpVerifyKForContext(&med, 0));
+
+    // 2. Dynamic `mtpDraftDepth` ramping across K=2..8 (fast +2 saturation boost, quick novel pullback)
+    var ctrl = q4b.DFlash2VerifyKController{};
+    try testing.expectEqual(@as(usize, 5), ctrl.mtpDraftDepth(8));
+    ctrl.recordMtpVerifiedStep(5, 5, 8);
+    try testing.expectEqual(@as(usize, 7), ctrl.mtpDraftDepth(8));
+    ctrl.recordMtpVerifiedStep(7, 7, 8);
+    try testing.expectEqual(@as(usize, 8), ctrl.mtpDraftDepth(8));
+    try testing.expectEqual(@as(usize, 4), ctrl.mtpDraftDepth(4));
+    try testing.expectEqual(@as(usize, 0), ctrl.mtpDraftDepth(0));
+    // Sustained 0-accept / early-exit pulls depth down smoothly to floor K=2
+    for (0..8) |_| ctrl.recordMtpEarlyExit();
+    try testing.expectEqual(@as(usize, 2), ctrl.mtpDraftDepth(8));
+
+    // 3. Greedy vs stochastic `resolveMtpVerifyKForContext` + bounded early-exit probe
+    var g_ctrl = q4b.DFlash2VerifyKController{};
+    const cold_p = [_]f32{ 0.12, 0.10, 0.08 };
+    for (0..q4b.DFlash2VerifyKController.EARLY_EXIT_PROBE_INTERVAL) |_| {
+        try testing.expectEqual(@as(usize, 0), g_ctrl.resolveMtpVerifyKForContext(&cold_p, 3, 0, false));
+    }
+    // Periodic K=1 probe prevents stalling in miscalibrated regimes
+    try testing.expectEqual(@as(usize, 1), g_ctrl.resolveMtpVerifyKForContext(&cold_p, 3, 0, false));
+
+    // Stochastic mode with moderate top1_p (0.30) and healthy empirical EMA keeps K >= 2 instead of false greedy truncation
+    var s_ctrl = q4b.DFlash2VerifyKController{};
+    const stoch_p = [_]f32{ 0.30, 0.28, 0.25, 0.22, 0.20 };
+    try testing.expect(s_ctrl.resolveMtpVerifyKForContext(&stoch_p, 5, 0, true) >= 2);
+}

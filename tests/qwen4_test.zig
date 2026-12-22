@@ -7427,3 +7427,238 @@ test "QWEN4-29: MTP Adaptive Draft Vocab Window (D=2048 & session), In-GPU Indir
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-30: Async MTP prefill, zero-blit verify_hyper_rows & async mtpIngestBatch parity, K=8 stochastic MTP & MTP-cascade (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.has_mtp = true;
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2929_3333);
+        defer host_w.deinit();
+
+        try dir.createDirPath(io, "zig-out");
+        const tmp_path = "zig-out/test-qwen4-30-mtp-algo.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .always });
+        defer mw.deinit();
+        try mw.ensureMtpCoarseLmHead(&device, &q4_k);
+
+        // 1. Multi-chunk async prefill with MTP enabled (FP32 chunk=16 & FP16 chunk=64) matches single-chunk prefill!
+        var prompt: [140]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast((i * 17 + 9) % cfg.vocab_size);
+
+        var sess_one = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 256,
+            .max_verify_tokens = 16,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_one.deinit();
+        sess_one.setMtpEnabled(true);
+        const lg_one = try allocator.dupe(f32, try sess_one.prefill(&prompt));
+        defer allocator.free(lg_one);
+        try testing.expectEqual(prompt.len - 1, sess_one.mtp_pos);
+        const mtp_ref_tk = try sess_one.mtpDraftStepTopK(&.{}, 21, false, 16);
+        const mtp_ref_ids = try allocator.dupe(u32, mtp_ref_tk.ids);
+        defer allocator.free(mtp_ref_ids);
+
+        for ([_]usize{ 16, 64 }) |chunk_sz| {
+            // Compare 2-deep async pipelined `prefill` against strictly synchronous `prefillChunk`
+            // at the SAME chunk size: must be bit-identical on both trunk AND MTP step-0 logits!
+            var sess_sync = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = chunk_sz,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_sync.deinit();
+            sess_sync.setMtpEnabled(true);
+            var lg_sync_slice: []const f32 = &.{};
+            var off: usize = 0;
+            while (off < prompt.len) {
+                const take = @min(chunk_sz, prompt.len - off);
+                const is_last = (off + take == prompt.len);
+                const lg_opt = try sess_sync.prefillChunk(prompt[off .. off + take], is_last);
+                if (is_last) lg_sync_slice = lg_opt.?;
+                off += take;
+            }
+            const lg_sync = try allocator.dupe(f32, lg_sync_slice);
+            defer allocator.free(lg_sync);
+            const mtp_sync_tk = try sess_sync.mtpDraftStepTopK(&.{}, 21, false, 16);
+            const mtp_sync_ids = try allocator.dupe(u32, mtp_sync_tk.ids);
+            defer allocator.free(mtp_sync_ids);
+            const mtp_sync_vals = try allocator.dupe(f32, mtp_sync_tk.vals);
+            defer allocator.free(mtp_sync_vals);
+
+            var sess_ch = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = chunk_sz,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_ch.deinit();
+            sess_ch.setMtpEnabled(true);
+            const lg_ch = try sess_ch.prefill(&prompt);
+            try testing.expectEqual(prompt.len - 1, sess_ch.mtp_pos);
+            try testing.expect(maxAbsDiff(lg_sync, lg_ch) <= 1e-5);
+            try testing.expectEqual(argmaxF32(lg_sync), argmaxF32(lg_ch));
+            try testing.expect(cosineSimilarity(lg_one, lg_ch) >= 0.99);
+            try testing.expectEqual(argmaxF32(lg_one), argmaxF32(lg_ch));
+
+            const mtp_ch_tk = try sess_ch.mtpDraftStepTopK(&.{}, 21, false, 16);
+            try testing.expectEqualSlices(u32, mtp_sync_ids, mtp_ch_tk.ids);
+            try testing.expect(maxAbsDiff(mtp_sync_vals, mtp_ch_tk.vals) <= 1e-5);
+            try testing.expectEqual(mtp_ref_ids[0], mtp_ch_tk.ids[0]);
+        }
+
+        // 2. Zero-blit `verify_hyper_rows` handoff (full-accept, partial-accept, M=2 accept) + async `mtpIngestBatch`
+        {
+            const short_p = prompt[0..12];
+            var sess_a = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = 64,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_a.deinit();
+            sess_a.setMtpEnabled(true);
+
+            var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = 64,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_ref.deinit();
+            sess_ref.setMtpEnabled(true);
+
+            _ = try sess_a.prefill(short_p);
+            _ = try sess_ref.prefill(short_p);
+
+            // Step A: Async `mtpIngestBatch` + full-accept verify (M=3) -> `verify_hyper_rows == 3`
+            try sess_a.mtpIngestBatch(0, &.{30}, true);
+            try testing.expect(sess_a.in_flight_is_mtp_ingest);
+            try sess_a.snapshotState();
+            _ = try sess_a.verifyDraftTokensGreedy(&.{ 30, 31, 32 });
+            try testing.expect(!sess_a.in_flight_is_mtp_ingest);
+            try sess_a.restoreStateTo(3);
+            try testing.expect(sess_a.pending_commit_replay == null);
+            try testing.expectEqual(@as(usize, 3), sess_a.verify_hyper_rows);
+
+            // Step B: Full-accept zero-blit K=8 stochastic draft + `slot_probs` check
+            var rng_a = refract.generation.SplitMix64.init(0x2929_5555);
+            const stoch_cfg = refract.generation.SamplingConfig{
+                .mode = .stochastic,
+                .temperature = 1.0,
+                .top_p = 0.95,
+                .top_k = 20,
+            };
+            const stoch8 = try sess_a.mtpDraftMultiStepStochastic(&.{ 31, 32 }, 33, 8, stoch_cfg, &rng_a, 0.0, 0.0);
+            try testing.expectEqual(@as(usize, 8), stoch8.len);
+            for (0..8) |s| {
+                try testing.expect(std.math.isFinite(stoch8.slot_probs[s]));
+                try testing.expect(stoch8.slot_probs[s] > 0.0 and stoch8.slot_probs[s] <= 1.0001);
+            }
+
+            // Step C: M=2 ping-pong accept=1 (`last_hyper_override_row0 == true`, `verify_hyper_rows == 1`) + async ingest + `decodeStepGreedy`
+            try sess_a.snapshotState();
+            _ = try sess_a.verifyDraftTokensGreedy(&.{ 33, 34 });
+            try sess_a.restoreStateTo(1);
+            try testing.expectEqual(@as(usize, 1), sess_a.verify_hyper_rows);
+            try sess_a.mtpIngestBatch(0, &.{35}, true);
+            const g_tok = try sess_a.decodeStepGreedy(35);
+            try testing.expectEqual(@as(usize, 0), sess_a.verify_hyper_rows);
+
+            // Compare exact greedy token against sequential reference session!
+            _ = try sess_ref.decodeStep(30);
+            _ = try sess_ref.decodeStep(31);
+            _ = try sess_ref.decodeStep(32);
+            _ = try sess_ref.decodeStep(33);
+            const ref_tok = try sess_ref.decodeStepGreedy(35);
+            try testing.expectEqual(ref_tok, g_tok);
+        }
+
+        // 3. End-to-end `Qwen4ServeEngine` lossless greedy parity & stochastic execution for `.none`, `.mtp`, and `.cascade` (MTP + SAM)
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+        const p_serve = prompt[0..24];
+
+        var greedy_ref: ?[]u32 = null;
+        defer if (greedy_ref) |gr| allocator.free(gr);
+
+        for ([_]qwen38.DraftMode{ .none, .mtp, .cascade }) |mode| {
+            var engine = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 256,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = mode,
+                .draft_k = 8,
+            });
+            defer engine.destroy();
+            try testing.expectEqual(mode != .none, engine.hasMtp());
+
+            var s_g = Sink{ .alloc = allocator };
+            defer s_g.toks.deinit(allocator);
+            const o_g = try engine.runRequest(.{
+                .prompt = p_serve,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_g), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 12), o_g.tokens_emitted);
+            if (greedy_ref) |gr| {
+                try testing.expectEqualSlices(u32, gr, s_g.toks.items);
+            } else {
+                greedy_ref = try allocator.dupe(u32, s_g.toks.items);
+            }
+
+            // Lossless stochastic (T=1.0, top_p=0.95) executes cleanly without leaks
+            var s_st = Sink{ .alloc = allocator };
+            defer s_st.toks.deinit(allocator);
+            const o_st = try engine.runRequest(.{
+                .prompt = p_serve,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .seed = 42 },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_st), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 12), o_st.tokens_emitted);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

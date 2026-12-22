@@ -4864,26 +4864,33 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     }
                 }
                 if (draft_len == 0 and want_mtp) {
+                    const mtp_max_k = @min(max_k, serve.q4_backend.DFlash2VerifyKController.MTP_MAX_K);
                     const mtp_cap: usize = if (opts.draft_k_explicit)
-                        @min(max_k, @min(opts.draft_k, @as(usize, 6)))
+                        @min(mtp_max_k, opts.draft_k)
                     else
-                        df_k_ctrl.mtpDraftDepth(@min(max_k, @as(usize, 6)));
-                    var mtp_probs: [6]f32 = undefined;
+                        df_k_ctrl.mtpDraftDepth(mtp_max_k);
+                    var mtp_probs: [serve.q4_backend.DFlash2VerifyKController.MTP_MAX_K]f32 = undefined;
                     sess.setMtpDraftVocabWindow(mtp_vocab_ctrl.currentWindow());
                     const n_mtp = try sess.mtpDraftMultiStepGreedy(
                         pending_mtp_accepted[0..pending_mtp_accepted_len],
                         cur_tok,
                         mtp_cap,
-                        0.15,
-                        0.08,
+                        if (opts.draft_k_explicit) 0.0 else 0.18,
+                        if (opts.draft_k_explicit) 0.0 else 0.10,
                         draft_buf[0..mtp_cap],
                         mtp_probs[0..mtp_cap],
                     );
                     pending_mtp_accepted_len = 0;
                     mtp_step_ingested = true;
-                    if (n_mtp > 0) {
-                        draft_len = n_mtp;
+                    const k_opt = if (opts.draft_k_explicit)
+                        n_mtp
+                    else
+                        df_k_ctrl.resolveMtpVerifyKForContext(mtp_probs[0..n_mtp], n_mtp, sess.pos, false);
+                    if (k_opt > 0) {
+                        draft_len = k_opt;
                         used_mtp = true;
+                    } else {
+                        df_k_ctrl.recordMtpEarlyExit();
                     }
                 }
                 if (want_mtp and !mtp_step_ingested) {
@@ -4942,7 +4949,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 if (used_suffix) {
                     if (suffix_drafter) |*sd| sd.recordOutcome(draft_len, ver.accepted_count);
                 } else if (used_mtp) {
-                    df_k_ctrl.recordMtpStep(ver.accepted_count);
+                    df_k_ctrl.recordMtpVerifiedStep(draft_len, ver.accepted_count, @min(max_k, serve.q4_backend.DFlash2VerifyKController.MTP_MAX_K));
                 }
                 if (want_mtp) {
                     const acc_keep = if (consumed > 0) consumed - 1 else 0;
