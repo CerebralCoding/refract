@@ -1619,6 +1619,56 @@ pub const DFlash2VerifyKController = struct {
     /// by blending the empirical geometric step acceptance EMA with `slot_probs[i]` (and discounting
     /// truncated flat distributions where `top1_p < 0.08`). Includes a bounded periodic `K = 1`
     /// probe after `EARLY_EXIT_PROBE_INTERVAL` consecutive `K* == 0` early-exits.
+    /// Nucleus-concentration-aware stochastic MTP verify width selector.
+    /// Combines each step's filtered nucleus size `topk_lens[i]` (1..32) and `slot_probs[i]` (`top1_p`)
+    /// with the live empirical step-acceptance EMA, avoiding both greedy-style false truncation on
+    /// healthy tight stochastic nuclei (`n_eff <= 6`) and over-verifying diffuse truncated tails (`n_eff >= 24`).
+    pub fn resolveMtpStochasticVerifyKForContext(
+        self: *DFlash2VerifyKController,
+        slot_probs: []const f32,
+        topk_lens: []const usize,
+        max_k: usize,
+        ctx_len: usize,
+    ) usize {
+        const avail = @min(@min(slot_probs.len, max_k), MTP_MAX_K);
+        if (avail == 0) return 0;
+
+        var eff_probs: [MTP_MAX_K]f32 = undefined;
+        const emp = std.math.clamp(self.ema_mtp_step_acc, 0.35, 0.94);
+        var chain_decay: f32 = 1.0;
+        for (0..avail) |i| {
+            const raw = slot_probs[i];
+            const top1 = if (std.math.isFinite(raw)) std.math.clamp(raw, 0.0, 1.0) else 0.0;
+            const n_eff: usize = if (i < topk_lens.len and topk_lens[i] > 0) topk_lens[i] else 8;
+            const conc_acc: f32 = if (n_eff <= 2)
+                @max(top1, 0.88)
+            else if (n_eff <= 6)
+                @max(top1, 0.80)
+            else if (n_eff <= 12)
+                @max(top1, 0.72)
+            else if (n_eff <= 20)
+                @max(top1, 0.62)
+            else if (n_eff < 30)
+                @max(top1, 0.50)
+            else
+                @max(top1, 0.40);
+            eff_probs[i] = std.math.clamp((0.60 * conc_acc + 0.40 * emp) * chain_decay, 0.0, 0.98);
+            chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 16) @as(f32, 0.88) else @as(f32, 0.78);
+        }
+
+        const k_star = @min(avail, selectOptimalMtpVerifyKForContext(eff_probs[0..avail], ctx_len));
+        if (k_star > 0) {
+            self.mtp_early_exit_streak = 0;
+            return k_star;
+        }
+        if (self.mtp_early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
+            self.mtp_early_exit_streak = 0;
+            return 1;
+        }
+        self.mtp_early_exit_streak += 1;
+        return 0;
+    }
+
     pub fn resolveMtpVerifyKForContext(
         self: *DFlash2VerifyKController,
         slot_probs: []const f32,
@@ -1626,30 +1676,13 @@ pub const DFlash2VerifyKController = struct {
         ctx_len: usize,
         is_stochastic: bool,
     ) usize {
+        if (is_stochastic) {
+            return self.resolveMtpStochasticVerifyKForContext(slot_probs, &.{}, max_k, ctx_len);
+        }
         const avail = @min(@min(slot_probs.len, max_k), MTP_MAX_K);
         if (avail == 0) return 0;
 
-        var eff_probs: [MTP_MAX_K]f32 = undefined;
-        if (is_stochastic) {
-            const base_acc = std.math.clamp(self.ema_mtp_step_acc, 0.25, 0.94);
-            var chain_decay: f32 = 1.0;
-            for (0..avail) |i| {
-                const raw = slot_probs[i];
-                const top1 = if (std.math.isFinite(raw)) std.math.clamp(raw, 0.0, 1.0) else 0.0;
-                const emp = base_acc * chain_decay;
-                eff_probs[i] = if (top1 < 0.08)
-                    @max(top1, emp * 0.55)
-                else
-                    @max(top1, emp);
-                chain_decay *= 0.94;
-            }
-        } else {
-            for (0..avail) |i| {
-                eff_probs[i] = slot_probs[i];
-            }
-        }
-
-        const k_star = @min(avail, selectOptimalMtpVerifyKForContext(eff_probs[0..avail], ctx_len));
+        const k_star = @min(avail, selectOptimalMtpVerifyKForContext(slot_probs[0..avail], ctx_len));
         if (k_star > 0) {
             self.mtp_early_exit_streak = 0;
             return k_star;
@@ -3291,16 +3324,16 @@ pub const Qwen4ServeEngine = struct {
                                 mtp_cap,
                                 req.sampling,
                                 &sampler.rng,
-                                0.05,
-                                0.01,
+                                0.14,
+                                0.035,
                             );
                             pending_mtp_accepted_len = 0;
                             mtp_step_ingested = true;
-                            const k_opt = df_k_ctrl.resolveMtpVerifyKForContext(
+                            const k_opt = df_k_ctrl.resolveMtpStochasticVerifyKForContext(
                                 step_mtp_stoch.slot_probs[0..step_mtp_stoch.len],
+                                step_mtp_stoch.topk_lens[0..step_mtp_stoch.len],
                                 step_mtp_stoch.len,
                                 sess.pos,
-                                true,
                             );
                             if (k_opt > 0) {
                                 draft_len = k_opt;
@@ -3732,6 +3765,14 @@ pub const Qwen4ServeEngine = struct {
                     self.allocator,
                     tk_res.ids[0..tk_res.top_k],
                     tk_res.vals[0..tk_res.top_k],
+                    tk_res.flags[0],
+                    tk_res.sum_exp[0],
+                    req.sampling,
+                    &m1_sparse_scratch,
+                ) or try speculative.tryExtractTopPFromKnownSumExp(
+                    self.allocator,
+                    tk_res.logits[0..vocab_size],
+                    tk_res.vals[0],
                     tk_res.flags[0],
                     tk_res.sum_exp[0],
                     req.sampling,

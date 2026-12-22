@@ -2613,4 +2613,58 @@ test "SERVE-12: Qwen4 MTP-N K=2..8 dynamic depth, ex-ante verify-K (greedy & sto
     var s_ctrl = q4b.DFlash2VerifyKController{};
     const stoch_p = [_]f32{ 0.30, 0.28, 0.25, 0.22, 0.20 };
     try testing.expect(s_ctrl.resolveMtpVerifyKForContext(&stoch_p, 5, 0, true) >= 2);
+
+    // 4. Nucleus-aware stochastic verify-K keeps tight nuclei (n_eff <= 6) wide and trims saturated wide nuclei (n_eff = 32)
+    var ns_ctrl = q4b.DFlash2VerifyKController{};
+    const tight_lens = [_]usize{ 2, 3, 2, 4, 3, 2 };
+    const tight_probs = [_]f32{ 0.45, 0.40, 0.42, 0.38, 0.40, 0.44 };
+    const wide_lens = [_]usize{ 32, 32, 32, 32, 32, 32 };
+    const wide_probs = [_]f32{ 0.10, 0.08, 0.07, 0.06, 0.06, 0.05 };
+    const k_tight = ns_ctrl.resolveMtpStochasticVerifyKForContext(&tight_probs, &tight_lens, 6, 0);
+    const k_wide = ns_ctrl.resolveMtpStochasticVerifyKForContext(&wide_probs, &wide_lens, 6, 0);
+    try testing.expect(k_tight >= 4);
+    try testing.expect(k_wide >= 1 and k_wide < k_tight);
+
+    // 5. Fast 1-pass `tryExtractTopPFromKnownSumExp` exact parity with `extractFilteredSupport` on >64-token spill row!
+    {
+        const allocator = testing.allocator;
+        const vocab: usize = 4096;
+        const logits = try allocator.alloc(f32, vocab);
+        defer allocator.free(logits);
+        // 120 tokens in the top band (~equal logits -> spills well past Top-64 at T=1.0, top_p=0.95)
+        for (0..vocab) |i| {
+            logits[i] = if (i < 120)
+                10.0 - @as(f32, @floatFromInt(i)) * 0.015
+            else
+                -5.0 - @as(f32, @floatFromInt(i % 64)) * 0.05;
+        }
+        const cfg = generation.SamplingConfig{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95 };
+        var max_v: f32 = -std.math.inf(f32);
+        for (logits) |v| max_v = @max(max_v, v);
+        var sum_e: f64 = 0.0;
+        for (logits) |v| sum_e += @exp(@as(f64, @floatCast(v - max_v)));
+
+        var ref_cands: std.ArrayList(generation.speculative.SparseProb) = .empty;
+        defer ref_cands.deinit(allocator);
+        try generation.speculative.extractFilteredSupport(allocator, logits, cfg, &ref_cands);
+        try testing.expect(ref_cands.items.len > 64);
+
+        var fast_cands: std.ArrayList(generation.speculative.SparseProb) = .empty;
+        defer fast_cands.deinit(allocator);
+        const ok = try generation.speculative.tryExtractTopPFromKnownSumExp(
+            allocator,
+            logits,
+            max_v,
+            0,
+            @floatCast(sum_e),
+            cfg,
+            &fast_cands,
+        );
+        try testing.expect(ok);
+        try testing.expectEqual(ref_cands.items.len, fast_cands.items.len);
+        for (ref_cands.items, fast_cands.items) |rc, fc| {
+            try testing.expectEqual(rc.idx, fc.idx);
+            try testing.expect(@abs(rc.p - fc.p) <= 1e-6);
+        }
+    }
 }
