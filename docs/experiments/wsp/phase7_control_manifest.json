@@ -45,6 +45,7 @@
     "g5_3_commit_sha": "ec07e7dc8c99a7ebb143f1101dddcc518fd6f9c3",
     "g5_2_docs_commit_sha": "f6064d1d91bf5f90f2aa568a08124a264004b0ec",
     "g6_lock_commit_sha": "b25cfc1e9b792d943e1f6fd349fc047cc656f219",
+    "g6_lock_docs_commit_sha": "32a8cd17f261e533a1b1fdaae0bbb05b9d4a5a74",
     "parent_1_exp_wsp_sha": "4121cc217ae6dc255d86a60b6c280e3888d6585c",
     "parent_2_main_sha": "b0c35c74cd80407a67392012586a0327f12ceb82",
     "merge_base_sha": "2f31cc4dcbdaa2f35dd21bd0b2cd59f738a9aba8",
@@ -183,6 +184,25 @@
     "confirmatory_partition_manifest_sha256": "0be3aa6491b6645c0a310eb486a39a9c83fb17529018698a9c2d3286f80135df",
     "expected_run_id": "p7_g6_confirm",
     "expected_ledger_path": "docs/experiments/wsp/phase7_ledger.jsonl"
+  },
+  "g7_confirmation_receipts": {
+    "completed_utc": "2026-12-22T08:24:35Z",
+    "confirmatory_partition": "fit_disjoint_confirmatory",
+    "holdout_untouched": true,
+    "locked_binary_sha256": "bb7b4ea22a1f0a0501d82b181969eeb3ac9198901a0735a9fc1971a2d59908c1",
+    "lock_canonical_sha256": "8fba265e6ce61f808dd21dd5307832bdb6dfef3729b9dadd68808865ad570a1f",
+    "phase7_ledger_path": "docs/experiments/wsp/phase7_ledger.jsonl",
+    "phase7_ledger_rows": 39,
+    "phase7_ledger_quality_rows": 18,
+    "phase7_ledger_timing_rows": 21,
+    "phase7_ledger_chain_sha256": "f5fc3c4c00c26c08a58b41e820959981ee6b0427e71bff6edc31b4a79ca63dde",
+    "phase7_ledger_file_sha256": "1617cd7f8a59d3c7b81523f312c5a5dfaae03799f54b275ffcc26f9c67697b32",
+    "phase7_report_path": "docs/experiments/wsp/PHASE7_REPORT.md",
+    "phase7_report_sha256": "6a060872042ac80d11e38bfa9cf2679155a929ae5bf87b8ac4ed286d616ee7c2",
+    "raw_g7_quality_ledger_sha256": "ddfb1e5e7d79c2038a97e5254c16331518b33a78e82f83b850236315351e9ccd",
+    "raw_g7_timing_ledger_sha256": "8dbb291c2e4cf929cc0cf92d24160f4e8f3b14ce9de764cd109f9b8eb09cb707",
+    "native_phase7_lock_verify_passed": true,
+    "gradient_status": "INVESTIGATE_ANALYTICAL"
   },
   "g1_binaries": {
     "refract_releasefast": {
