@@ -395,7 +395,120 @@ pub fn permutedWindowIndex(cursor: u64, total_windows: u64, seed: u64) u64 {
     return mul_mod;
 }
 
-/// Tokenizes plain-text files (`.txt`, `.md`) or Hugging Face JSON rows (`{"rows":[{"row":{"text":"..."}}]}`)
+fn isPackableCodeOrTextFile(name: []const u8) bool {
+    const exts = [_][]const u8{
+        ".txt",   ".md",   ".json", ".jsonl",
+        ".zig",   ".c",    ".h",    ".m",
+        ".metal", ".rs",   ".py",   ".go",
+        ".ts",    ".js",   ".swift", ".cpp",
+    };
+    for (exts) |ext| {
+        if (std.mem.endsWith(u8, name, ext)) return true;
+    }
+    return false;
+}
+
+fn appendChatTurn(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    role: []const u8,
+    content: []const u8,
+    reasoning: ?[]const u8,
+) !void {
+    try buf.appendSlice(allocator, "<|im_start|>");
+    try buf.appendSlice(allocator, role);
+    try buf.append(allocator, '\n');
+    if (reasoning) |r| {
+        if (r.len > 0) {
+            try buf.appendSlice(allocator, "<think>\n");
+            try buf.appendSlice(allocator, r);
+            try buf.appendSlice(allocator, "\n</think>\n");
+        }
+    }
+    try buf.appendSlice(allocator, content);
+    try buf.appendSlice(allocator, "<|im_end|>\n");
+}
+
+fn mapShareGptRole(raw_role: []const u8) []const u8 {
+    if (std.mem.eql(u8, raw_role, "human")) return "user";
+    if (std.mem.eql(u8, raw_role, "gpt")) return "assistant";
+    return raw_role;
+}
+
+/// Formats a structured JSON row (prose `text`/`content`/`code`, QA `query`+`answer` or
+/// `instruction`+[`input`]+`output`, or multi-turn `messages`/`conversations`) into `out_buf`.
+/// Returns `true` if non-empty text was extracted.
+pub fn formatStructuredRow(
+    allocator: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    out_buf: *std.ArrayList(u8),
+) !bool {
+    out_buf.clearRetainingCapacity();
+
+    // 1. Multi-turn ChatML: `messages` ([{role, content, reasoning_content?}]) or `conversations` ([{from, value}])
+    if (obj.get("messages") orelse obj.get("conversations")) |arr_v| {
+        if (arr_v == .array and arr_v.array.items.len > 0) {
+            for (arr_v.array.items) |msg| {
+                if (msg != .object) continue;
+                const role_v = msg.object.get("role") orelse msg.object.get("from") orelse continue;
+                const content_v = msg.object.get("content") orelse msg.object.get("value") orelse continue;
+                if (role_v != .string or content_v != .string) continue;
+                if (role_v.string.len == 0 or content_v.string.len == 0) continue;
+                const reasoning_opt: ?[]const u8 = if (msg.object.get("reasoning_content") orelse msg.object.get("thinking")) |rv|
+                    (if (rv == .string and rv.string.len > 0) rv.string else null)
+                else
+                    null;
+                try appendChatTurn(allocator, out_buf, mapShareGptRole(role_v.string), content_v.string, reasoning_opt);
+            }
+            if (out_buf.items.len > 0) return true;
+        }
+    }
+
+    // 2. Instruction/QA pairs: `query`+`answer` (CodeFeedback) or `instruction`+[`input`]+`output`
+    if (obj.get("query")) |qv| {
+        if (obj.get("answer")) |av| {
+            if (qv == .string and av == .string and qv.string.len > 0 and av.string.len > 0) {
+                try appendChatTurn(allocator, out_buf, "user", qv.string, null);
+                try appendChatTurn(allocator, out_buf, "assistant", av.string, null);
+                return true;
+            }
+        }
+    }
+    if (obj.get("instruction")) |iv| {
+        if (obj.get("output") orelse obj.get("response")) |ov| {
+            if (iv == .string and ov == .string and iv.string.len > 0 and ov.string.len > 0) {
+                try out_buf.appendSlice(allocator, "<|im_start|>user\n");
+                try out_buf.appendSlice(allocator, iv.string);
+                if (obj.get("input")) |inp_v| {
+                    if (inp_v == .string and inp_v.string.len > 0) {
+                        try out_buf.appendSlice(allocator, "\n\n");
+                        try out_buf.appendSlice(allocator, inp_v.string);
+                    }
+                }
+                try out_buf.appendSlice(allocator, "<|im_end|>\n");
+                try appendChatTurn(allocator, out_buf, "assistant", ov.string, null);
+                return true;
+            }
+        }
+    }
+
+    // 3. Raw prose or code text: `text`, `content`, `code`, `func_code_string`
+    const raw_fields = [_][]const u8{ "text", "content", "code", "func_code_string" };
+    for (raw_fields) |field| {
+        if (obj.get(field)) |fv| {
+            if (fv == .string and fv.string.len > 0) {
+                try out_buf.appendSlice(allocator, fv.string);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/// Tokenizes plain-text/code files, JSONL records, or Hugging Face JSON rows
+/// (`{"rows":[{"row":{...}}]}` supporting prose `text`/`content`/`code`, QA `query`+`answer` /
+/// `instruction`+`output`, and multi-turn `messages`/`conversations` formatted in Qwen3 ChatML)
 /// from a file or directory using `BpeTokenizer` and writes a packed `RFDS` v1 shard.
 pub fn packInputToTokenShard(
     allocator: std.mem.Allocator,
@@ -417,10 +530,7 @@ pub fn packInputToTokenShard(
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".txt") and
-                !std.mem.endsWith(u8, entry.name, ".md") and
-                !std.mem.endsWith(u8, entry.name, ".json") and
-                !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+            if (!isPackableCodeOrTextFile(entry.name)) continue;
             try paths.append(allocator, try std.fs.path.join(allocator, &.{ input_path, entry.name }));
         }
         std.mem.sort([]u8, paths.items, {}, struct {
@@ -436,6 +546,8 @@ pub fn packInputToTokenShard(
 
     var all_tokens: std.ArrayList(u32) = .empty;
     defer all_tokens.deinit(allocator);
+    var row_text_buf: std.ArrayList(u8) = .empty;
+    defer row_text_buf.deinit(allocator);
 
     for (paths.items) |fp| {
         const raw = try Io.Dir.cwd().readFileAlloc(io, fp, allocator, .unlimited);
@@ -451,12 +563,12 @@ pub fn packInputToTokenShard(
                             if (item != .object) continue;
                             const row_v = item.object.get("row") orelse continue;
                             if (row_v != .object) continue;
-                            const txt_v = row_v.object.get("text") orelse continue;
-                            if (txt_v != .string or txt_v.string.len == 0) continue;
-                            const ids = try tok.encode(allocator, txt_v.string);
-                            defer allocator.free(ids);
-                            try all_tokens.appendSlice(allocator, ids);
-                            try all_tokens.append(allocator, eos_token_id);
+                            if (try formatStructuredRow(allocator, row_v.object, &row_text_buf)) {
+                                const ids = try tok.encode(allocator, row_text_buf.items);
+                                defer allocator.free(ids);
+                                try all_tokens.appendSlice(allocator, ids);
+                                try all_tokens.append(allocator, eos_token_id);
+                            }
                         }
                         continue;
                     }
@@ -470,12 +582,12 @@ pub fn packInputToTokenShard(
                 var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch continue;
                 defer parsed.deinit();
                 if (parsed.value != .object) continue;
-                const txt_v = parsed.value.object.get("text") orelse parsed.value.object.get("content") orelse continue;
-                if (txt_v != .string or txt_v.string.len == 0) continue;
-                const ids = try tok.encode(allocator, txt_v.string);
-                defer allocator.free(ids);
-                try all_tokens.appendSlice(allocator, ids);
-                try all_tokens.append(allocator, eos_token_id);
+                if (try formatStructuredRow(allocator, parsed.value.object, &row_text_buf)) {
+                    const ids = try tok.encode(allocator, row_text_buf.items);
+                    defer allocator.free(ids);
+                    try all_tokens.appendSlice(allocator, ids);
+                    try all_tokens.append(allocator, eos_token_id);
+                }
             }
             continue;
         }

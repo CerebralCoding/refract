@@ -719,3 +719,48 @@ test "TRAIN-SCALE-5: Metal grad_checkpoint exact gradient parity & detach_recall
     }
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+test "TRAIN-SCALE-6: Structured code and ChatML row formatting for RFDS shard packing" {
+    const allocator = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    // 1. Multi-turn messages with reasoning_content -> Qwen3 ChatML + <think>
+    {
+        const raw =
+            \\{"messages":[{"role":"user","content":"Add 2+2"},{"role":"assistant","reasoning_content":"2+2=4","content":"4"}]}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        try testing.expect(try training.dataset.formatStructuredRow(allocator, parsed.value.object, &out));
+        try testing.expectEqualStrings(
+            "<|im_start|>user\nAdd 2+2<|im_end|>\n<|im_start|>assistant\n<think>\n2+2=4\n</think>\n4<|im_end|>\n",
+            out.items,
+        );
+    }
+
+    // 2. CodeFeedback query + answer -> Qwen3 ChatML
+    {
+        const raw =
+            \\{"query":"Write fib in Zig","answer":"fn fib(n: u64) u64 { return n; }"}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        try testing.expect(try training.dataset.formatStructuredRow(allocator, parsed.value.object, &out));
+        try testing.expectEqualStrings(
+            "<|im_start|>user\nWrite fib in Zig<|im_end|>\n<|im_start|>assistant\nfn fib(n: u64) u64 { return n; }<|im_end|>\n",
+            out.items,
+        );
+    }
+
+    // 3. Raw code field fallback
+    {
+        const raw =
+            \\{"code":"pub fn main() void {}"}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        try testing.expect(try training.dataset.formatStructuredRow(allocator, parsed.value.object, &out));
+        try testing.expectEqualStrings("pub fn main() void {}", out.items);
+    }
+}

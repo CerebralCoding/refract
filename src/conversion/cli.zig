@@ -108,6 +108,9 @@ const CliOptions = struct {
     bench_only: bool = false,
     fetch_wikitext_pages: usize = 0,
     fetch_fineweb_pages: usize = 0,
+    fetch_code_pages: usize = 0,
+    fetch_chat_pages: usize = 0,
+    fetch_start_page: usize = 0,
     fetch_only: bool = false,
     // Track F: Streaming WSP Stage A + Offline Teacher Top-K Cache + Frozen-Backbone LoRA
     wsp_init: bool = false,
@@ -432,6 +435,18 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.fetch_fineweb_pages = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--fetch-code-pages")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.fetch_code_pages = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--fetch-chat-pages")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.fetch_chat_pages = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--fetch-start-page")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.fetch_start_page = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--fetch-only")) {
             opts.fetch_only = true;
         } else if (std.mem.eql(u8, arg, "--wsp-init")) {
@@ -1119,6 +1134,9 @@ pub fn main(init: std.process.Init) !void {
             \\  --bench-only                   Exit after running --bench-speedup benchmark
             \\  --fetch-wikitext-pages <N>     Fetch N train pages (100 rows/page) of WikiText-2 into --corpus-dir
             \\  --fetch-fineweb-pages <N>      Fetch N train pages (100 rows/page) of FineWeb-Edu into --corpus-dir
+            \\  --fetch-code-pages <N>         Fetch N pages (100 rows/page) of CodeFeedback-Filtered-Instruction (Apache-2.0)
+            \\  --fetch-chat-pages <N>         Fetch N pages (100 rows/page) of SmolTalk all (Apache-2.0)
+            \\  --fetch-start-page <P>         Starting page offset for --fetch-*-pages (for disjoint val splits; default: 0)
             \\  --fetch-only                   Exit after fetching corpus pages
             \\  --gen-tokens <K>               Generated tokens per prompt (default: 48)
             \\  --drift-tokens <K>             Rollout steps for HierGen vs RecGen drift (default: 32)
@@ -1132,8 +1150,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     // Optional pure-Zig HF Datasets Server corpus download into gitignored --corpus-dir
-    if (opts.fetch_wikitext_pages > 0 or opts.fetch_fineweb_pages > 0) {
-        try out.print("=== Pure-Zig HF Datasets Server Corpus Fetch -> {s} ===\n", .{opts.corpus_dir});
+    if (opts.fetch_wikitext_pages > 0 or opts.fetch_fineweb_pages > 0 or opts.fetch_code_pages > 0 or opts.fetch_chat_pages > 0) {
+        try out.print("=== Pure-Zig HF Datasets Server Corpus Fetch -> {s} (start_page={d}) ===\n", .{ opts.corpus_dir, opts.fetch_start_page });
         try out.flush();
         if (opts.fetch_wikitext_pages > 0) {
             const n = try calibrate.fetchHfDatasetPages(
@@ -1145,7 +1163,7 @@ pub fn main(init: std.process.Init) !void {
                 "train",
                 "train_wt_",
                 opts.fetch_wikitext_pages,
-                0,
+                opts.fetch_start_page,
                 out,
             );
             try out.print("  WikiText-2 train: {d} newly downloaded pages.\n", .{n});
@@ -1160,10 +1178,40 @@ pub fn main(init: std.process.Init) !void {
                 "train",
                 "train_fw_",
                 opts.fetch_fineweb_pages,
-                0,
+                opts.fetch_start_page,
                 out,
             );
             try out.print("  FineWeb-Edu (sample-10BT, ODC-By): {d} newly downloaded pages.\n", .{n});
+        }
+        if (opts.fetch_code_pages > 0) {
+            const n = try calibrate.fetchHfDatasetPages(
+                gpa,
+                io,
+                opts.corpus_dir,
+                "m-a-p%2FCodeFeedback-Filtered-Instruction",
+                "default",
+                "train",
+                "train_code_",
+                opts.fetch_code_pages,
+                opts.fetch_start_page,
+                out,
+            );
+            try out.print("  CodeFeedback-Filtered-Instruction (Apache-2.0): {d} newly downloaded pages.\n", .{n});
+        }
+        if (opts.fetch_chat_pages > 0) {
+            const n = try calibrate.fetchHfDatasetPages(
+                gpa,
+                io,
+                opts.corpus_dir,
+                "HuggingFaceTB%2Fsmoltalk",
+                "all",
+                "train",
+                "train_chat_",
+                opts.fetch_chat_pages,
+                opts.fetch_start_page,
+                out,
+            );
+            try out.print("  SmolTalk (all, Apache-2.0): {d} newly downloaded pages.\n", .{n});
         }
         try out.flush();
         if (opts.fetch_only) return;
