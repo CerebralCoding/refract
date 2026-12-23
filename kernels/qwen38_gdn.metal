@@ -66,6 +66,8 @@ struct FullQPrepParams {
     float yarn_beta_slow;
     float log_theta_hi;
     float log_theta_lo;
+    uint phase_step;
+    uint half_phase;
 };
 
 struct FullKvPrepParams {
@@ -85,6 +87,8 @@ struct FullKvPrepParams {
     float log_theta_hi;
     float log_theta_lo;
     uint _pad;
+    uint phase_step;
+    uint half_phase;
 };
 
 struct PartialMropeParams {
@@ -1649,7 +1653,7 @@ static inline float2 df_exp(float2 x) {
 
 static inline float2 qwen38_partial_rope_cs(
     uint i,
-    uint pos,
+    float pos,
     uint rotary_dim,
     float rope_theta,
     float yarn_factor,
@@ -1745,7 +1749,7 @@ kernel void qwen38_full_q_prep_f32(
         }
     }
 
-    const uint pos = p.pos_offset + s;
+    const float pos = float(p.pos_offset + s * p.phase_step) + 0.5f * float(p.half_phase);
     const uint half_rot = p.rotary_dim >> 1;
     if (p.rotary_dim == 64u && p.head_dim >= 64u) {
         const float2 cs = qwen38_partial_rope_cs(
@@ -1968,7 +1972,7 @@ kernel void qwen38_full_kv_prep_i8(
         }
     }
 
-    const uint rope_pos = p.rope_pos_offset + s;
+    const float rope_pos = float(p.rope_pos_offset + s * p.phase_step) + 0.5f * float(p.half_phase);
     const uint half_rot = p.rotary_dim >> 1;
     if (p.rotary_dim == 64u && p.head_dim >= 64u) {
         const float2 cs = qwen38_partial_rope_cs(
@@ -3730,6 +3734,12 @@ struct BlockSparseSelectParams {
     uint _pad1;
 };
 
+struct Phase8Mass {
+    uint lo, hi;
+    float bias;
+    uint fine_lo[4], fine_hi[4];
+};
+
 struct BlockSparseSdpaParams {
     uint q_len;
     uint kv_len;
@@ -3743,7 +3753,18 @@ struct BlockSparseSdpaParams {
     uint num_groups;
     float scale;
     uint _pad0;
+    Phase8Mass phase8_mass;
 };
+
+static inline float phase8_log_mass(constant BlockSparseSdpaParams& p, uint token) {
+    constant Phase8Mass& m = p.phase8_mass;
+    if (m.bias == 0.0f || token < m.lo || token >= m.hi) return 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+        if (token >= m.fine_lo[i] && token < m.fine_hi[i]) return 0.0f;
+    }
+    return m.bias;
+}
 
 static inline half half_round_down(float x) {
     if (x <= -65504.0f) return (half)-65504.0f;
@@ -7168,7 +7189,7 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
                 const uint r = simd_id + k * 4u;
                 const uint my_tile_len = (valid_kv_row[k] > tile_start) ? min(tile_len, valid_kv_row[k] - tile_start) : 0u;
                 if (my_tile_len > 0u) {
-                    const float s = (simd_lane < my_tile_len) ? s_row[k] : -FLT_MAX;
+                    const float s = (simd_lane < my_tile_len) ? s_row[k] + (DENSE && KV_FMT == 1 ? phase8_log_mass(params, tile_start + simd_lane) : 0.0f) : -FLT_MAX;
                     const float tile_max = simd_max(s);
                     const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
                     const float rs = (l_i[k] > 0.0f) ? exp2((m_i[k] - new_max) * M_LOG2E_F) : 0.0f;
@@ -7436,7 +7457,7 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
             for (uint r = 0u; r < 8u; ++r) {
                 const uint my_tile_len = (valid_kv_row[r] > tile_start) ? min(tile_len, valid_kv_row[r] - tile_start) : 0u;
                 if (my_tile_len > 0u) {
-                    const float s = (simd_lane < my_tile_len) ? s_row[r] : -FLT_MAX;
+                    const float s = (simd_lane < my_tile_len) ? s_row[r] + (DENSE && KV_FMT == 1 ? phase8_log_mass(params, tile_start + simd_lane) : 0.0f) : -FLT_MAX;
                     const float tile_max = simd_max(s);
                     const float new_max = (l_i[r] > 0.0f) ? max(m_i[r], tile_max) : tile_max;
                     const float rs = (l_i[r] > 0.0f) ? exp2((m_i[r] - new_max) * M_LOG2E_F) : 0.0f;
@@ -7867,7 +7888,7 @@ static inline void qwen38_dense_sdpa_prefill_gqa_nax_impl(
             const uint r = simd_id + k * 4u;
             const uint my_tile_len = (valid_kv_row[k] > tile_start) ? min(tile_len, valid_kv_row[k] - tile_start) : 0u;
             if (my_tile_len > 0u) {
-                const float s = (simd_lane < my_tile_len) ? s_row[k] : -FLT_MAX;
+                const float s = (simd_lane < my_tile_len) ? s_row[k] + (KV_FMT == 1 ? phase8_log_mass(params, tile_start + simd_lane) : 0.0f) : -FLT_MAX;
                 const float tile_max = simd_max(s);
                 const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
                 const float rs = (l_i[k] > 0.0f) ? exp2((m_i[k] - new_max) * M_LOG2E_F) : 0.0f;
@@ -8134,7 +8155,7 @@ static inline void qwen38_dense_sdpa_gqa32_nax_impl(
             const uint r = simd_id + k * 8u;
             const uint my_tile_len = (valid_kv_row[k] > tile_start) ? min(tile_len, valid_kv_row[k] - tile_start) : 0u;
             if (my_tile_len > 0u) {
-                const float s = (simd_lane < my_tile_len) ? sh.s_nax[r][simd_lane] : -FLT_MAX;
+                const float s = (simd_lane < my_tile_len) ? sh.s_nax[r][simd_lane] + (KV_FMT == 1 ? phase8_log_mass(params, tile_start + simd_lane) : 0.0f) : -FLT_MAX;
                 const float tile_max = simd_max(s);
                 const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
                 const float rs = (l_i[k] > 0.0f) ? exp2((m_i[k] - new_max) * M_LOG2E_F) : 0.0f;
@@ -8505,7 +8526,7 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
                 }
             }
 
-            const float score = (KV_FMT == 1) ? (simd_sum(partial) * k_scale) : simd_sum(partial);
+            const float score = (KV_FMT == 1) ? (simd_sum(partial) * k_scale + (DENSE ? phase8_log_mass(p, tp) * M_LOG2E_F : 0.0f)) : simd_sum(partial);
             if (!sg_active) {
                 sg_max = score;
                 sg_sum = 1.0f;
@@ -8753,7 +8774,7 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
             if (gh < gqa) {
                 const float4 qa = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][simd_lane * 4u]);
                 const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
-                sg_max[gh] = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks;
+                sg_max[gh] = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks + phase8_log_mass(p, tp) * M_LOG2E_F;
                 sg_sum[gh] = 1.0f;
                 acc_a[gh] = va_s;
                 acc_b[gh] = vb_s;
@@ -8779,7 +8800,7 @@ static inline void qwen38_dense_sdpa_decode_gqa_splitk_i8_impl(
             if (gh < gqa) {
                 const float4 qa = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][simd_lane * 4u]);
                 const float4 qb = *reinterpret_cast<threadgroup const float4*>(&sh.q_tg[gh][128u + simd_lane * 4u]);
-                const float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks;
+                const float score = simd_sum(dot(qa, ka) + dot(qb, kb)) * ks + phase8_log_mass(p, tp) * M_LOG2E_F;
                 const float diff = score - sg_max[gh];
                 const float e = exp2(-fabs(diff));
                 const bool gt = (diff > 0.0f);
@@ -10090,7 +10111,7 @@ static inline void qwen38_dense_sdpa_gqa64_nax_impl(
             const uint r = simd_id + k * 8u;
             const uint my_tile_len = (vkv0[k] > tile_start) ? min(tile_len, vkv0[k] - tile_start) : 0u;
             if (my_tile_len > 0u) {
-                const float s = (simd_lane < my_tile_len) ? sh.s_nax[r][simd_lane] : -FLT_MAX;
+                const float s = (simd_lane < my_tile_len) ? sh.s_nax[r][simd_lane] + (KV_FMT == 1 ? phase8_log_mass(params, tile_start + simd_lane) : 0.0f) : -FLT_MAX;
                 const float tile_max = simd_max(s);
                 const float new_max = (l0[k] > 0.0f) ? max(m0[k], tile_max) : tile_max;
                 const float rs = (l0[k] > 0.0f) ? exp2((m0[k] - new_max) * M_LOG2E_F) : 0.0f;
@@ -10116,7 +10137,7 @@ static inline void qwen38_dense_sdpa_gqa64_nax_impl(
                 const uint r = simd_id + k * 8u;
                 const uint my_tile_len = (vkv1[k] > tile_start) ? min(tile_len, vkv1[k] - tile_start) : 0u;
                 if (my_tile_len > 0u) {
-                    const float s = (simd_lane < my_tile_len) ? sh.s_nax[r][simd_lane] : -FLT_MAX;
+                    const float s = (simd_lane < my_tile_len) ? sh.s_nax[r][simd_lane] + (KV_FMT == 1 ? phase8_log_mass(params, tile_start + simd_lane) : 0.0f) : -FLT_MAX;
                     const float tile_max = simd_max(s);
                     const float new_max = (l1[k] > 0.0f) ? max(m1[k], tile_max) : tile_max;
                     const float rs = (l1[k] > 0.0f) ? exp2((m1[k] - new_max) * M_LOG2E_F) : 0.0f;

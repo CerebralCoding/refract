@@ -1,4 +1,5 @@
 const std = @import("std");
+const Protection = @import("photon_retention_p8.zig").Protection;
 
 pub const CacheP6Error = error{
     InvalidConfig,
@@ -430,8 +431,10 @@ pub const BoundedHistoricalCache = struct {
         relevant_hits_by_dist: [NUM_DIST_BUCKETS]u64,
         relevant_misses_by_dist: [NUM_DIST_BUCKETS]u64,
         slots: []SlotMeta,
+        p8: ?Protection.Snapshot = null,
 
         pub fn deinit(self: *Snapshot) void {
+            if (self.p8) |*p| p.deinit();
             if (self.slots.len > 0) self.allocator.free(self.slots);
             self.slots = &.{};
             self.total_slots = 0;
@@ -441,6 +444,7 @@ pub const BoundedHistoricalCache = struct {
     allocator: std.mem.Allocator,
     config: CacheConfig,
     slots: []SlotMeta,
+    p8: ?*Protection = null,
     blk_to_slot: std.AutoHashMapUnmanaged(usize, u32) = .empty,
     pin_end: usize,
 
@@ -486,6 +490,7 @@ pub const BoundedHistoricalCache = struct {
     }
 
     pub fn reset(self: *BoundedHistoricalCache) void {
+        if (self.p8) |p| p.reset();
         if (self.slots.len > 0) @memset(self.slots, SlotMeta{});
         self.blk_to_slot.clearRetainingCapacity();
         self.epoch +%= 1;
@@ -1153,6 +1158,18 @@ pub const BoundedHistoricalCache = struct {
         }
 
         // Step C: Evict `comp_slot` and write incoming `blk_id` directly into `comp_slot` as `.recent`.
+        if (self.p8) |p| {
+            const alternate = try p.chooseVictim(self, comp_slot, step_id);
+            if (alternate != comp_slot) {
+                const role = self.slots[alternate].role;
+                self.slots[comp_slot].role = role;
+                self.slots[comp_slot].stratum = if (role == .coverage)
+                    self.computeStratum(@intCast(self.slots[comp_slot].blk_id), self.max_ingested_blk)
+                else
+                    0;
+                comp_slot = alternate;
+            }
+        }
         std.debug.assert(comp_slot >= self.pin_end);
         const ev = try self.writeSlotInternal(comp_slot, blk_id, .recent, step_id, 0.0, 0, 0);
         return .{
@@ -1207,8 +1224,10 @@ pub const BoundedHistoricalCache = struct {
 
     pub fn captureSnapshot(self: *const BoundedHistoricalCache, allocator: std.mem.Allocator) CacheP6Error!Snapshot {
         const copy: []SlotMeta = if (self.slots.len == 0) &.{} else try allocator.dupe(SlotMeta, self.slots);
+        errdefer if (copy.len > 0) allocator.free(copy);
         return .{
             .allocator = allocator,
+            .p8 = if (self.p8) |p| try p.snapshot(allocator) else null,
             .policy = self.config.policy,
             .total_slots = self.config.budget.total_slots,
             .epoch = self.epoch,
@@ -1235,6 +1254,10 @@ pub const BoundedHistoricalCache = struct {
     }
 
     pub fn restoreSnapshot(self: *BoundedHistoricalCache, snap: *const Snapshot) CacheP6Error!void {
+        if ((self.p8 == null) != (snap.p8 == null)) return error.SnapshotMismatch;
+        if (self.p8) |p| {
+            if (!p.compatible(&snap.p8.?)) return error.SnapshotMismatch;
+        }
         if (snap.total_slots != self.config.budget.total_slots or snap.policy != self.config.policy) {
             return error.SnapshotMismatch;
         }
@@ -1268,6 +1291,7 @@ pub const BoundedHistoricalCache = struct {
         self.misses_by_dist = snap.misses_by_dist;
         self.relevant_hits_by_dist = snap.relevant_hits_by_dist;
         self.relevant_misses_by_dist = snap.relevant_misses_by_dist;
+        if (self.p8) |p| p.restore(&snap.p8.?);
     }
 };
 

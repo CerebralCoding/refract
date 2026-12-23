@@ -1861,6 +1861,12 @@ pub fn main(init: std.process.Init) !void {
     var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
     const out = &stdout_fw.interface;
 
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--p8-mode")) {
+        try conversion.phase8.execute(arena, io, args, out);
+        try out.flush();
+        return;
+    }
+    for (args) |arg| if (std.mem.startsWith(u8, arg, "--p8-")) return error.ConflictingPhase8Flags;
     const opts = parseArgs(args) catch {
         try out.writeAll("Usage: refract-convert [--backend <metal|cpu>] [--preset <auto|smol135m|smol360m|smol1.7b|smol3b|qwen38-27b>] [--hf-dir <dir>] [--corpus-dir <dir>] [--val-corpus-dir <dir>] [--out-dir <dir>] [--out-name <file>] [--seq-len <T>] [--batch-size <B>] [--phase1-steps <N>] [--phase2-steps <N>]\n");
         try out.flush();
@@ -1871,6 +1877,9 @@ pub fn main(init: std.process.Init) !void {
             \\
             \\Usage:
             \\  zig build convert -Doptimize=ReleaseFast -- [options]
+            \\  --p8-mode validate|eval|trace|fit|verify --p8-job <job.json>
+            \\    validate prints the resolved job and payload estimates without inference.
+            \\    Phase VIII uses exclusive-create local outputs. Confirmation is sealed.
             \\
             \\Options:
             \\  --backend <metal|cpu>          Execution backend (default: metal)

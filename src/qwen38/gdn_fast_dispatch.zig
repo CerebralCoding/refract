@@ -118,6 +118,7 @@ fn checkedU32(val: usize) MetalError!u32 {
 /// - Half-tile `B=32` `simdgroup_half8x8` Block-Sparse SDPA prefill (`f32`/`i8`/`q4`)
 /// - Split-KV (`S=4`) Block-Sparse SDPA decode (`f32`/`i8`/`q4`) + online-softmax merge
 pub const Qwen38FastKernelLib = struct {
+    phase8_mass: gdn_metal.Phase8Mass = .{},
     library: Library,
     has_nax: bool,
     gdn_prefill_wy64_hd128_f32: Pipeline,
@@ -179,6 +180,7 @@ pub const Qwen38FastKernelLib = struct {
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!Qwen38FastKernelLib {
         var lib: Qwen38FastKernelLib = undefined;
+        lib.phase8_mass = .{};
         lib.library = try device.loadLibraryFromData(metallib_bytes);
         errdefer lib.library.deinit();
 
@@ -1407,6 +1409,7 @@ pub const Qwen38FastKernelLib = struct {
     ) MetalError!void {
         if (q_len == 0) return;
         const params = BlockSparseSdpaParams{
+            .phase8_mass = self.phase8_mass,
             .q_len = try checkedU32(q_len),
             .kv_len = try checkedU32(kv_len),
             .n_heads = try checkedU32(n_heads),
@@ -1602,6 +1605,7 @@ pub const Qwen38FastKernelLib = struct {
         if (q_len == 0) return;
         const splits = @max(@as(usize, 1), num_splits);
         const params = BlockSparseSdpaParams{
+            .phase8_mass = self.phase8_mass,
             .q_len = try checkedU32(q_len),
             .kv_len = try checkedU32(kv_len),
             .n_heads = try checkedU32(n_heads),
@@ -1789,6 +1793,7 @@ pub const Qwen38FastKernelLib = struct {
         if (q_len == 0) return false;
         const splits = @max(@as(usize, 1), num_splits);
         const params = BlockSparseSdpaParams{
+            .phase8_mass = self.phase8_mass,
             .q_len = try checkedU32(q_len),
             .kv_len = try checkedU32(kv_len),
             .n_heads = try checkedU32(n_heads),
@@ -1847,6 +1852,7 @@ pub const Qwen38FastKernelLib = struct {
         if (q_len == 0) return;
         const splits = @max(@as(usize, 1), num_splits);
         const params = BlockSparseSdpaParams{
+            .phase8_mass = self.phase8_mass,
             .q_len = try checkedU32(q_len),
             .kv_len = try checkedU32(kv_len),
             .n_heads = try checkedU32(n_heads),
@@ -1983,6 +1989,7 @@ pub const Qwen38FastKernelLib = struct {
         const gqa = n_heads / n_kv_heads;
         const q_tiles: u64 = @intCast((q_len * gqa + 63) / 64);
         const params = BlockSparseSdpaParams{
+            .phase8_mass = self.phase8_mass,
             .q_len = try checkedU32(q_len),
             .kv_len = try checkedU32(kv_len),
             .n_heads = try checkedU32(n_heads),
@@ -2030,6 +2037,7 @@ pub const Qwen38FastKernelLib = struct {
         const gqa = n_heads / n_kv_heads;
         const q_tiles: u64 = @intCast((q_len * gqa + 63) / 64);
         const params = BlockSparseSdpaParams{
+            .phase8_mass = self.phase8_mass,
             .q_len = try checkedU32(q_len),
             .kv_len = try checkedU32(kv_len),
             .n_heads = try checkedU32(n_heads),

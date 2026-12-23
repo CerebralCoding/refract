@@ -1,0 +1,1 @@
+{"mode":"eval","source":"p6_debug","debug_id":"p6_dev_4k_fineweb_edu_000","n":4096,"limit":64,"output":"zig-out/phase8/web-debug.jsonl","cells":[{"id":"native","arm":"n8"},{"id":"a4","arm":"a","c":4,"jump":true,"mass":true}]}

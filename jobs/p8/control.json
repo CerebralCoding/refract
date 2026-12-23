@@ -1,0 +1,3 @@
+{"mode":"eval","source":"copy","n":2049,"limit":16,"output":"zig-out/phase8/control.jsonl","cells":[
+{"id":"native","arm":"n8"},{"id":"repeat","arm":"n8"},{"id":"identity","arm":"a1"},{"id":"n256","arm":"n8","chunk":256},{"id":"n512","arm":"n8","chunk":512},{"id":"n2048","arm":"n8","chunk":2048},{"id":"nf","arm":"nf"},{"id":"nv","arm":"nv"}
+]}

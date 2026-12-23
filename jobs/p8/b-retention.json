@@ -1,0 +1,8 @@
+{"mode":"eval","source":"copy","n":4096,"limit":16,"output":"zig-out/phase8/b-retention.jsonl","cells":[
+{"id":"p7","arm":"p7"},
+{"id":"cap64","arm":"p7","retention":{"cache_mib":64}},
+{"id":"matched","arm":"p7","retention":{"policy":"matched","cache_mib":64}},
+{"id":"rare5","arm":"p7","retention":{"policy":"rarity","cache_mib":64,"percent":5}},
+{"id":"all5","arm":"p7","retention":{"policy":"all","cache_mib":64,"percent":5}},
+{"id":"all10","arm":"p7","retention":{"policy":"all","cache_mib":64,"percent":10}}
+]}

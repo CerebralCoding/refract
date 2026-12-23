@@ -441,7 +441,7 @@ struct CausalSdpaSwaCkvI8BgIndirectParams {
     uint bg_count_from_meta; // 1 => read bg_count from router_meta[4] when bg_use_l0_bitset == 0
     float scale;
     float bg_l0_log_w;
-    uint _pad1;
+    uint p8_probe;
     uint _pad2;
 };
 
@@ -464,7 +464,7 @@ struct CausalSdpaGroupFrontierCkvI8IndirectParams {
     float scale;
     float bg_l0_log_w;
     uint _pad0;
-    uint _pad1;
+    uint p8_probe;
     uint _pad2;
 };
 
@@ -7479,6 +7479,9 @@ kernel void p6_select_submodular_topk_f32(
         if (params.record_layer_ord < 48u && params.router_meta_words >= 16u + params.record_layer_ord + 1u) {
             out_router_meta[16u + params.record_layer_ord] = ck;
         }
+        if (params.router_meta_words == 64u && params.record_layer_ord < 16u) {
+            out_router_meta[14] = params.record_layer_ord;
+        }
     }
 }
 
@@ -9772,7 +9775,7 @@ static inline void causal_sdpa_swa_ckv_i8_bg_indirect_gqa_impl(
     device const float* k_ckv_scales,
     device const float* v_ckv_scales,
     device const uint* selected_slots,
-    device const uint* router_meta,
+    device uint* router_meta,
     device const float* k_ring,
     device const float* v_ring,
     device const float* k_bg,
@@ -9840,6 +9843,7 @@ static inline void causal_sdpa_swa_ckv_i8_bg_indirect_gqa_impl(
     }
 
     // Region 2: Exact INT8 Recall (each KV row read ONCE for all gqa query heads)
+    uint consumed = 0u;
     for (uint bi = 0u; bi < chosen_k; ++bi) {
         const uint slot = selected_slots[bi];
         if (slot == 0xFFFFFFFFu) continue;
@@ -9856,6 +9860,11 @@ static inline void causal_sdpa_swa_ckv_i8_bg_indirect_gqa_impl(
                 float4(v4[simd_lane]), float4(v4[32u + simd_lane]),
                 ks, sv, 0.0f, acc_a, acc_b, sg_max, sg_sum, sg_active);
         }
+        if (params.p8_probe) consumed |= 1u << (bi & 31u);
+    }
+    if (params.p8_probe && kh == 0u && lid == 0u) {
+        router_meta[32u + (router_meta[14] & 15u)] = consumed;
+        router_meta[48u + (router_meta[14] & 15u)] = params.start_tok_pos + 1u;
     }
 
     // Region 3: SWA Ring FP32 (each KV row read ONCE for all gqa query heads)
@@ -9904,7 +9913,7 @@ kernel void causal_sdpa_swa_ckv_i8_bg_indirect_gqa_f32(
     device const float* k_ckv_scales [[buffer(5)]],
     device const float* v_ckv_scales [[buffer(6)]],
     device const uint* selected_slots [[buffer(7)]],
-    device const uint* router_meta [[buffer(8)]],
+    device uint* router_meta [[buffer(8)]],
     device const float* k_ring [[buffer(9)]],
     device const float* v_ring [[buffer(10)]],
     device const float* k_bg [[buffer(11)]],
@@ -9944,7 +9953,7 @@ static inline void causal_sdpa_group_frontier_ckv_i8_indirect_gqa_impl(
     device const float* k_ckv_scales,
     device const float* v_ckv_scales,
     device const uint* selected_slots,
-    device const uint* router_meta,
+    device uint* router_meta,
     device const float* k_ring,
     device const float* v_ring,
     device const float* k_bg,
@@ -10018,6 +10027,7 @@ static inline void causal_sdpa_group_frontier_ckv_i8_indirect_gqa_impl(
             1.0f, 1.0f, 0.0f, acc_a, acc_b, sg_max, sg_sum, sg_active);
     }
 
+    uint consumed = 0u;
     for (uint bi = 0u; bi < chosen_k; ++bi) {
         const uint slot = selected_slots[bi];
         if (slot == 0xFFFFFFFFu) continue;
@@ -10034,6 +10044,11 @@ static inline void causal_sdpa_group_frontier_ckv_i8_indirect_gqa_impl(
                 float4(v4[simd_lane]), float4(v4[32u + simd_lane]),
                 ks, sv, 0.0f, acc_a, acc_b, sg_max, sg_sum, sg_active);
         }
+        if (params.p8_probe) consumed |= 1u << (bi & 31u);
+    }
+    if (params.p8_probe && kh == 0u && lid == 0u && q_idx + 1u == params.q_len) {
+        router_meta[32u + (router_meta[14] & 15u)] = consumed;
+        router_meta[48u + (router_meta[14] & 15u)] = p + 1u;
     }
 
     for (uint ti = simd_id; ti < local_keys; ti += simd_groups) {
@@ -10080,7 +10095,7 @@ kernel void causal_sdpa_group_frontier_ckv_i8_indirect_gqa_f32(
     device const float* k_ckv_scales [[buffer(5)]],
     device const float* v_ckv_scales [[buffer(6)]],
     device const uint* selected_slots [[buffer(7)]],
-    device const uint* router_meta [[buffer(8)]],
+    device uint* router_meta [[buffer(8)]],
     device const float* k_ring [[buffer(9)]],
     device const float* v_ring [[buffer(10)]],
     device const float* k_bg [[buffer(11)]],

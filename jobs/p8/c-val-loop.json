@@ -1,0 +1,8 @@
+{"mode":"eval","role":"calibration_val","source":"timetable","n":8192,"output":"zig-out/phase8/c-val-loop.jsonl","cells":[
+{"id":"n8","arm":"n8"},{"id":"a4","arm":"a","c":4,"jump":true,"mass":true},
+{"id":"zero","arm":"c","c":4,"jump":true,"mass":true,"sidecar":"zig-out/phase8/zero.bin"},
+{"id":"interp","arm":"c","c":4,"jump":true,"mass":true,"sidecar":"zig-out/phase8/interp.bin"},
+{"id":"ridge","arm":"c","c":4,"jump":true,"mass":true,"sidecar":"zig-out/phase8/ridge.bin"},
+{"id":"beta55","arm":"a","c":4,"jump":true,"mass":true,"beta":0.55},
+{"id":"beta75","arm":"a","c":4,"jump":true,"mass":true,"beta":0.75}
+]}

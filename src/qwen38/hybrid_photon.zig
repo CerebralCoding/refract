@@ -1,4 +1,5 @@
 const std = @import("std");
+const phase8 = @import("phase8_runtime.zig");
 const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
@@ -2084,6 +2085,7 @@ pub const Qwen38HybridPhotonSession = struct {
         }
     };
 
+    p8: ?*phase8.Run = null,
     allocator: std.mem.Allocator,
     device: *Device,
     photon_kernels: *const PhotonKernelLib,
@@ -3236,7 +3238,7 @@ pub const Qwen38HybridPhotonSession = struct {
         return self.restorePrefixCheckpointAt(0);
     }
 
-    fn ensureMainKvCapacity(
+    pub fn ensureMainKvCapacity(
         self: *Qwen38HybridPhotonSession,
         needed_pos: usize,
         preserve_existing: bool,
@@ -3433,6 +3435,7 @@ pub const Qwen38HybridPhotonSession = struct {
         k: usize,
     ) MetalError!bool {
         if (self.useSingleReadW8A8Pc(m, n, k)) {
+            if (self.p8) |p| p.counts.single_read += 1;
             try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(enc, x_i8, x_sc, w_i8, w_sc, residual, out, m, n, k);
             return true;
         }
@@ -3463,6 +3466,7 @@ pub const Qwen38HybridPhotonSession = struct {
         var bank_total_rows: usize = 0;
         for (0..bank.num_slices) |si| bank_total_rows += bank.slice_rows[si];
         if (bank.is_per_channel and self.useSingleReadW8A8Pc(m, bank_total_rows, bank.cols)) {
+            if (self.p8) |p| p.counts.stacked_single_read += 1;
             try self.fast_kernels.encodeMatmulI8W8A8PcStacked4SingleRead(
                 enc,
                 x_i8,
@@ -3824,6 +3828,7 @@ pub const Qwen38HybridPhotonSession = struct {
     ) MetalRuntimeError!void {
         const cfg = &self.weights.config;
         const seq_len = tokens.len;
+        const stage = if (self.p8) |p| p.stage else phase8.Stage.fine;
         const d = cfg.hidden_size;
         var total_ov_rows: usize = 0;
         if (mm_input) |mm| {
@@ -3863,7 +3868,7 @@ pub const Qwen38HybridPhotonSession = struct {
 
         const is_exact = (self.hcfg.recall_mode == .exact);
         if (is_exact) {
-            try self.ensureMainKvCapacity(self.pos + seq_len, true);
+            if (stage != .early) try self.ensureMainKvCapacity(self.pos + seq_len + (if (self.p8) |p| p.expanded else 0), true);
         }
         const first_chunk = self.pos / b_chunk;
         const last_chunk = (self.pos + seq_len - 1) / b_chunk;
@@ -3949,7 +3954,9 @@ pub const Qwen38HybridPhotonSession = struct {
         }
 
         // 1. Embedding lookup (+ visual embedding injection) + batched GPU coarse chunk means + trailing accumulator update
-        if (mm_input) |mm| {
+        if (stage == .pooled) {
+            // The early pass left the complete, pooled residuals in hidden_a.
+        } else if (mm_input) |mm| {
             try metal_mod.encodeMultimodalChunkEmbeddings(
                 self.photon_kernels,
                 self.qwen38_kernels,
@@ -4074,9 +4081,24 @@ pub const Qwen38HybridPhotonSession = struct {
         const cur_out = BufferSlice.whole(&self.hidden_b);
         var deferred_mlp_res: bool = false;
 
-        for (0..cfg.num_hidden_layers) |li| {
+        const first_layer: usize = if (stage == .pooled) 3 else 0;
+        const last_layer: usize = if (stage == .early) 3 else cfg.num_hidden_layers;
+        for (first_layer..last_layer) |li| {
+            const physical = self.pos;
+            const mass = self.fast_kernels.phase8_mass;
+            defer {
+                self.pos = physical;
+                self.fast_kernels.phase8_mass = mass;
+            }
+            if (self.p8) |p| {
+                p.counts.record(stage, li, seq_len, use_w8a8, use_hint8_decode);
+                if (li == 3 and p.expanded > 0) {
+                    if (stage != .pooled) self.pos += p.expanded;
+                    self.fast_kernels.phase8_mass = .{};
+                }
+            }
             const defer_next_mlp_res = (use_w8a8 and is_exact and seq_len >= 64 and
-                li + 1 < cfg.num_hidden_layers and !self.isTapLayer(li));
+                li + 1 < last_layer and !self.isTapLayer(li) and !(stage == .teacher and li == 2));
             switch (self.weights.layers[li]) {
                 .linear_attention => |*w| {
                     const st = &self.layer_states[li].linear_attention;
@@ -4147,6 +4169,12 @@ pub const Qwen38HybridPhotonSession = struct {
                     }
                     enc.memoryBarrier();
 
+                    if (stage == .pooled and self.p8.?.jump) {
+                        const p = self.p8.?;
+                        const c: f32 = @floatFromInt(p.c);
+                        try p.kernel.encodeGates(&enc, a_dst, b_dst, BufferSlice.whole(&w.dt_bias), seq_len, hv, c, c * p.beta);
+                        p.counts.jumps += seq_len;
+                    }
                     var gdn_f16: ?BufferSlice = null;
                     if (use_gdn_ping_pong) {
                         const sn = save_gdn_inputs.?;
@@ -4429,6 +4457,14 @@ pub const Qwen38HybridPhotonSession = struct {
                     }
                     enc.memoryBarrier();
 
+                    if (self.p8) |p| if (li == 3 and (stage == .pooled or stage == .teacher)) {
+                        if (p.capture) |cap| {
+                            try self.qwen38_kernels.encodeCopyF32(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.at(&cap.k, p.dest * kv_dim * 4), seq_len * kv_dim);
+                            try self.qwen38_kernels.encodeCopyF32(&enc, BufferSlice.whole(&self.v_buf), BufferSlice.at(&cap.v, p.dest * kv_dim * 4), seq_len * kv_dim);
+                            enc.memoryBarrier();
+                        }
+                    };
+                    const oracle_kv = li == 3 and stage == .pooled and self.p8.?.expanded > 0;
                     const fused_exact_i8_prep = (mm_input == null and is_exact and hd <= 256 and self.layer_states[li].full_attention.exact.format == .i8);
                     // Keep TG-SRAM zero-spill 3-barrier gqa32 NAX SDPA on hot path (gqa64 spills cT_o0/cT_o1).
                     const use_gqa64_nax_i8 = false;
@@ -4436,6 +4472,7 @@ pub const Qwen38HybridPhotonSession = struct {
                     if (fused_exact_i8_prep) {
                         const st = &self.layer_states[li].full_attention.exact;
                         const base_pos = cpu_mod.effectiveRopePos(self.pos, self.mrope_pos_offset);
+                        const series: metal_mod.RopeSeries = if (self.p8) |p| p.rope(base_pos, seq_len, li) else .{ .start = base_pos };
                         const q_src = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
                         if (use_gqa64_nax_i8) {
                             try self.qwen38_kernels.encodeFullQPrepGqaF16(
@@ -4469,7 +4506,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                 n_heads,
                                 hd,
                                 rdim,
-                                base_pos,
+                                series,
                                 cfg.attn_output_gate,
                                 cfg.rms_norm_eps,
                                 cfg.rope_theta,
@@ -4479,7 +4516,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                 cfg.rope_yarn_beta_slow,
                             );
                         }
-                        try self.qwen38_kernels.encodeFullKvPrepI8(
+                        if (!oracle_kv) try self.qwen38_kernels.encodeFullKvPrepI8(
                             &enc,
                             BufferSlice.whole(&self.k_buf),
                             BufferSlice.whole(&self.v_buf),
@@ -4493,7 +4530,7 @@ pub const Qwen38HybridPhotonSession = struct {
                             hd,
                             rdim,
                             self.pos,
-                            base_pos,
+                            series,
                             st.padded_seq,
                             cfg.rms_norm_eps,
                             cfg.rope_theta,
@@ -4682,6 +4719,9 @@ pub const Qwen38HybridPhotonSession = struct {
                         // Keep small `.f32` prefill (`kv_len <= 2048`) on pure-FP32 SDPA for strict 1e-4 FP32 parity tests;
                         // `.i8`/`.q4` prefill/verify, long `.f32` prefill, and all decode paths use 100% exact dense SDPA.
                         const use_dense_exact = dense_exact_enabled and (st.format != .f32 or !use_prefill_sdpa or kv_len > 2048);
+                        if (self.p8) |p| {
+                            if (use_dense_exact) p.counts.dense += seq_len else if (dense_exact_enabled and st.format == .f32) p.counts.short_f32 += seq_len else p.counts.sparse += seq_len;
+                        }
                         const skip_bounds_update = (st.format != .f32) and
                             (self.hcfg.recall_top_k >= DEFAULT_RECALL_TOP_K) and
                             (self.hcfg.exact_dense_max_tokens >= self.max_seq);
@@ -4740,7 +4780,15 @@ pub const Qwen38HybridPhotonSession = struct {
                         const splitk_total_q_splits: usize = exactSplitKTotalQSplits(self.max_verify_tokens);
                         if (use_dense_exact) {
                             const total_blks = (kv_len + st.block_size - 1) / st.block_size;
-                            if (use_prefill_sdpa) {
+                            if (oracle_kv) {
+                                // Each diagnostic query sees only the teacher prefix through the end of its group.
+                                const p = self.p8.?;
+                                for (0..seq_len) |row| {
+                                    const end = p.logical + (row + 1) * p.c;
+                                    try self.fast_kernels.encodeDenseSdpaDecodeSplitKI8(&enc, BufferSlice.at(&self.q_buf, row * q_dim * 4), BufferSlice.whole(&st.k_fine), BufferSlice.whole(&st.v_fine), BufferSlice.whole(&st.k_scales.?), BufferSlice.whole(&st.v_scales.?), BufferSlice.whole(&self.splitk_partial_out.?), BufferSlice.whole(&self.splitk_partial_ml.?), BufferSlice.at(&self.attn_out, row * q_dim * 4), 1, end, n_heads, n_kv, hd, end - 1, st.block_size, st.padded_seq, 1);
+                                }
+                                enc.memoryBarrier();
+                            } else if (use_prefill_sdpa) {
                                 const use_prefill_splitk = (seq_len <= 16 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
                                 const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
                                 const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
@@ -5311,6 +5359,12 @@ pub const Qwen38HybridPhotonSession = struct {
                         enc.memoryBarrier();
                     }
 
+                    if (self.p8) |p| if (li == 3 and (stage == .pooled or stage == .teacher)) {
+                        if (p.capture) |cap| {
+                            try self.qwen38_kernels.encodeCopyF32(&enc, BufferSlice.at(&self.attn_out, (seq_len - 1) * q_dim * 4), BufferSlice.whole(&cap.attention), q_dim);
+                            enc.memoryBarrier();
+                        }
+                    };
                     // Attention output sigmoid gate (fused directly into HINT8 rotate / W8A8-PC quantize / FP16!)
                     var attn_f16: ?BufferSlice = null;
                     const fuse_gate_hint8 = (cfg.attn_output_gate and use_hint8_decode and self.int8_kernels.?.hasSigmoidGateRotateHint8());
@@ -5466,6 +5520,11 @@ pub const Qwen38HybridPhotonSession = struct {
                 },
             }
 
+            if (stage == .teacher and li == 2) {
+                const p = self.p8.?;
+                try self.qwen38_kernels.encodeCopyF32(&enc, cur_in, BufferSlice.at(&p.capture.?.x, p.dest * d * 4), seq_len * d);
+                enc.memoryBarrier();
+            }
             if (self.num_tap_layers > 0) {
                 if (self.tap_hidden_buf) |*tb| {
                     var tapped = false;
@@ -5489,6 +5548,16 @@ pub const Qwen38HybridPhotonSession = struct {
             }
         }
 
+        if (stage == .early) {
+            const p = self.p8.?;
+            if (p.capture) |cap| {
+                try self.qwen38_kernels.encodeCopyF32(&enc, cur_in, BufferSlice.at(&cap.x, p.dest * p.c * d * 4), seq_len * d);
+                enc.memoryBarrier();
+            }
+            try p.kernel.encode(&enc, cur_in, cur_out, seq_len / p.c, d, p.c, cfg.rms_norm_eps, p.pool);
+            try self.qwen38_kernels.encodeCopyF32(&enc, cur_out, cur_in, seq_len / p.c * d);
+            enc.memoryBarrier();
+        }
         if (self.capture_mtp_hiddens and !all_logits) {
             try self.photon_kernels.encodeRmsNorm(
                 &enc,
@@ -5721,7 +5790,7 @@ pub const Qwen38HybridPhotonSession = struct {
                 self.active_chunk_idx = last_chunk;
             }
         }
-        self.pos += seq_len;
+        if (stage != .early) self.pos += seq_len;
         self.last_chunk_len = seq_len;
         self.last_all_logits = all_logits;
         self.tap_last_rows = if (self.num_tap_layers > 0) (verify_row_offset + seq_len) else 0;

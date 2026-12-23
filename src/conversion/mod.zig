@@ -1,3 +1,11 @@
+pub const phase8 = @import("phase8.zig");
+pub const phase8_plan = @import("../qwen38/phase8_plan.zig");
+pub const phase8_calibration = @import("phase8_calibration.zig");
+pub const phase8_trace = @import("phase8_trace.zig");
+pub const phase8_evidence = @import("phase8_evidence.zig");
+pub const phase8_retention = @import("phase8_retention.zig");
+pub const phase8_contract = @import("phase8_contract.zig");
+pub const phase8_lock = @import("phase8_lock.zig");
 pub const teacher = @import("teacher.zig");
 pub const init = @import("init.zig");
 pub const calibrate = @import("calibrate.zig");

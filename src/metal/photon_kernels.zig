@@ -476,7 +476,7 @@ pub const CausalSdpaSwaCkvI8BgIndirectParams = extern struct {
     bg_count_from_meta: u32 = 0,
     scale: f32,
     bg_l0_log_w: f32,
-    _pad1: u32 = 0,
+    p8_probe: u32 = 0,
     _pad2: u32 = 0,
 };
 
@@ -499,7 +499,7 @@ pub const CausalSdpaGroupFrontierCkvI8IndirectParams = extern struct {
     scale: f32,
     bg_l0_log_w: f32,
     _pad0: u32 = 0,
-    _pad1: u32 = 0,
+    p8_probe: u32 = 0,
     _pad2: u32 = 0,
 };
 
@@ -650,6 +650,7 @@ fn divCeilU64(num: u64, den: u64) u64 {
 /// Compiles and caches every `MTLComputePipelineState` once at `init`, enabling
 /// zero-overhead multi-op encoding into a single `CommandBuffer` / `ComputeEncoder`.
 pub const PhotonKernelLib = struct {
+    p8_probe: bool = false,
     library: Library,
     rmsnorm_f32: Pipeline,
     rope_f32: Pipeline,
@@ -5154,6 +5155,7 @@ pub const PhotonKernelLib = struct {
             return error.InvalidThreadgroupSize;
         }
         const meta_avail_words: usize = @intCast((out_router_meta.buffer.logical_bytes - out_router_meta.offset) / @sizeOf(u32));
+        if (self.p8_probe and (meta_avail_words != 64 or record_layer_ord == null or record_layer_ord.? >= 16 or k_max > 32)) return error.InvalidBufferBinding;
         const params = P6SubmodularTopKParams{
             .elig_blocks = try checkedU32(elig_blocks),
             .max_shortlist_stride = try checkedU32(max_shortlist_stride),
@@ -5405,7 +5407,9 @@ pub const PhotonKernelLib = struct {
             return error.InvalidThreadgroupSize;
         }
         const grid_x: u64 = if (use_gqa) @intCast(n_kv_heads) else @intCast(n_heads);
+        if (self.p8_probe and (!use_gqa or router_meta.buffer.logical_bytes != 64 * @sizeOf(u32) or router_meta.offset != 0)) return error.InvalidBufferBinding;
         const params = CausalSdpaSwaCkvI8BgIndirectParams{
+            .p8_probe = @intFromBool(self.p8_probe),
             .prefix_len = try checkedU32(prefix_len),
             .elig_blocks = try checkedU32(elig_blocks),
             .bg_count = try checkedU32(bg_count),
@@ -5630,7 +5634,9 @@ pub const PhotonKernelLib = struct {
             return error.InvalidThreadgroupSize;
         }
         const grid_x: u64 = if (use_gqa) @intCast(n_kv_heads) else @intCast(n_heads);
+        if (self.p8_probe and (!use_gqa or router_meta.buffer.logical_bytes != 64 * @sizeOf(u32) or router_meta.offset != 0)) return error.InvalidBufferBinding;
         const params = CausalSdpaGroupFrontierCkvI8IndirectParams{
+            .p8_probe = @intFromBool(self.p8_probe),
             .q_len = try checkedU32(q_len),
             .prefix_len = try checkedU32(prefix_len),
             .elig_blocks = try checkedU32(elig_blocks),

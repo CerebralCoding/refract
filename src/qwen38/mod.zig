@@ -3,6 +3,9 @@ pub const gdn_cpu = @import("gdn_cpu.zig");
 pub const gdn_metal = @import("gdn_metal.zig");
 pub const gdn_fast_dispatch = @import("gdn_fast_dispatch.zig");
 pub const hybrid_photon = @import("hybrid_photon.zig");
+pub const phase8_plan = @import("phase8_plan.zig");
+pub const phase8_pool = @import("phase8_pool.zig");
+
 pub const q38p_io = @import("q38p_io.zig");
 pub const convert = @import("convert.zig");
 pub const drafter = @import("drafter.zig");

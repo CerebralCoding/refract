@@ -239,6 +239,16 @@ pub fn build(b: *std.Build) void {
     const install_qwen38_metallib = b.addInstallFile(qwen38_gdn_metallib, "share/refract/qwen38_gdn.metallib");
     b.getInstallStep().dependOn(&install_qwen38_metallib.step);
 
+    const pool_air = b.addSystemCommand(&.{ "xcrun", "--sdk", "macosx", "metal", b.fmt("-std={s}", .{metal_std}), metal_min_flag, "-O2", "-fno-fast-math", "-c" });
+    pool_air.addFileArg(b.path("kernels/phase8_pool.metal"));
+    pool_air.addArg("-o");
+    const pool_link = b.addSystemCommand(&.{ "xcrun", "--sdk", "macosx", "metal", metal_min_flag });
+    pool_link.addFileArg(pool_air.addOutputFileArg("phase8_pool.air"));
+    pool_link.addArg("-o");
+    const pool_metallib = pool_link.addOutputFileArg("phase8_pool.metallib");
+    const pool_install = b.addInstallFile(pool_metallib, "share/refract/phase8_pool.metallib");
+    b.getInstallStep().dependOn(&pool_install.step);
+
     // Compile kernels/qwen38_dflash2.metal -> qwen38_dflash2.air -> qwen38_dflash2.metallib via Xcode Metal toolchain.
     // Use -fno-fast-math for strict FP32 parity against the DFlash-2 FP64 CPU reference oracle.
     const compile_dflash2_air = b.addSystemCommand(&.{
@@ -442,6 +452,7 @@ pub fn build(b: *std.Build) void {
     refract_mod.addAnonymousImport("qwen38_gdn_metallib", .{
         .root_source_file = qwen38_gdn_metallib,
     });
+    refract_mod.addAnonymousImport("phase8_pool_metallib", .{ .root_source_file = pool_metallib });
     refract_mod.addAnonymousImport("qwen38_dflash2_metallib", .{
         .root_source_file = qwen38_dflash2_metallib,
     });

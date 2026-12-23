@@ -1,0 +1,1 @@
+{"mode":"trace","source":"telemetry","role":"calibration_fit","n":2048,"output":"zig-out/phase8/c-fit.jsonl","trace":"zig-out/phase8/telemetry.bin","cells":[{"id":"telemetry","arm":"a","c":4,"mass":true,"jump":true}]}

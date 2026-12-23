@@ -7092,6 +7092,9 @@ pub const MetalSession = struct {
     p5_decode_pending_blk_commit: ?usize = null,
     p5_cache_dir: ?cache_p5.HistoricalCacheDirectory = null,
     p6_cache_dir: ?cache_p6.BoundedHistoricalCache = null,
+    p8_staging: ?*Buffer = null,
+    p8_resident: []bool = &.{},
+    p8_tile_start: usize = 0,
     p5_cache_single_slot_buf: ?Buffer = null,
     p5_pending_salience_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
     p5_pending_salience_rkv_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
@@ -13909,6 +13912,21 @@ pub const MetalSession = struct {
             enc.memoryBarrier();
             }
 
+            // B1 uses the completed block's last residual and normalized key at the first full layer.
+            if (cur_full_ord == 0 and n_new_blks > 0) {
+                if (self.p8_staging) |staging| {
+                    if ((d + kv_dim) * n_new_blks * @sizeOf(f32) > staging.logical_bytes) return error.BufferTooSmall;
+                    for (blk_begin..blk_end, 0..) |blk, i| {
+                        const row = (blk + 1) * B - 1 - span_start;
+                        if (row >= m) return error.ShapeMismatch;
+                        const off = i * (d + kv_dim) * @sizeOf(f32);
+                        try encodeCopyFloats(self.kernels, &enc, sliceRowOffset(tok_in, row, d), BufferSlice.at(staging, off), 1, d);
+                        try encodeCopyFloats(self.kernels, &enc, sliceRowOffset(k_tok, row, kv_dim), BufferSlice.at(staging, off + d * @sizeOf(f32)), 1, kv_dim);
+                    }
+                    enc.memoryBarrier();
+                }
+            }
+
             // 3. Strictly causal per-layer routing at group start `a_group` (reused verbatim on sub-group continuations),
             //    or exact 1-token routing on `q_{T-1}` when `exact_token_route == true`,
             //    or strictly causal turn-start routing on `q_{span_start}` when post-decode `appendTokens`
@@ -15613,6 +15631,13 @@ pub const MetalSession = struct {
             }
         }
         const cache_sync_t0 = if (prof_stages) profiler_mod.hostTimeNs() else 0;
+        if (is_final_subspan and self.p8_resident.len > 0) {
+            self.p8_tile_start = span_start;
+            @memset(self.p8_resident, false);
+            for (self.p6_cache_dir.?.slots) |slot| {
+                if (slot.blk_id >= 0 and slot.blk_id < self.p8_resident.len) self.p8_resident[@intCast(slot.blk_id)] = true;
+            }
+        }
         self.commitPendingCompressedKvWrites();
 
         // P5-G3: Commit newly completed post-RoPE blocks into per-layer extrema trees & bounded cache policy directory.
@@ -15626,6 +15651,13 @@ pub const MetalSession = struct {
             }
             if (self.hasCustomCacheDir()) {
                 for (blk_begin..blk_end) |blk_id| {
+                    if (self.p8_staging) |staging| {
+                        const protection = self.p6_cache_dir.?.p8 orelse return error.InvalidConfig;
+                        const off = (blk_id - blk_begin) * (d + kv_dim);
+                        const row = (try staging.asSliceConst(f32))[off..][0 .. d + kv_dim];
+                        if ((blk_id + 1) * B > self.history_tokens.items.len) return error.ShapeMismatch;
+                        try protection.observe(blk_id, self.history_tokens.items[blk_id * B ..][0..B], row[0..d], row[d..]);
+                    }
                     const blk_step: u64 = @intCast((blk_id + 1) * B - 1);
                     try self.ingestAndQuantizeCustomCacheBlock(blk_id, blk_step, &self.swa_kv, blk_id * B, ring_cap);
                 }

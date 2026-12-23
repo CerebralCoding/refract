@@ -17,6 +17,15 @@ pub const cli = @import("cli.zig");
 pub const build_options = @import("build_options");
 
 test {
+    _ = conversion.phase8;
+    _ = conversion.phase8_evidence;
+    _ = conversion.phase8_retention;
+    _ = conversion.phase8_trace;
+    _ = conversion.phase8_calibration;
+    _ = conversion.phase8_contract;
+    _ = conversion.phase8_lock;
+    _ = qwen38.phase8_plan;
+    _ = qwen38.phase8_pool;
     _ = core.quant;
     _ = serve.muse_backend;
     _ = qwen38.dflash2;

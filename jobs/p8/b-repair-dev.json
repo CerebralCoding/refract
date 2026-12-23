@@ -1,0 +1,12 @@
+{"mode":"eval","source":"copy","n":4096,"limit":32,"output":"zig-out/phase8/b-repair-dev.jsonl","cells":[
+{"id":"n8","arm":"n8"},
+{"id":"off","arm":"a","c":4,"jump":true,"mass":true},
+{"id":"append1","arm":"append_replay","c":4,"jump":true,"mass":true,"policy":"lexical","spans":1},
+{"id":"append4","arm":"append_replay","c":4,"jump":true,"mass":true,"policy":"lexical","spans":4},
+{"id":"random","arm":"append_replay","c":4,"jump":true,"mass":true,"policy":"random","spans":4},
+{"id":"last","arm":"append_replay","c":4,"jump":true,"mass":true,"policy":"last","spans":4},
+{"id":"abs","arm":"a","c":4,"jump":true,"mass":true,"position":"end"},
+{"id":"replace","arm":"replacement","c":4,"jump":true,"mass":true,"position":"end","policy":"lexical","spans":4},
+{"id":"replace_random","arm":"replacement","c":4,"jump":true,"mass":true,"position":"end","policy":"random","spans":4},
+{"id":"oracle","arm":"oracle_repair","contract":"offline_oracle","c":4,"jump":true,"mass":true,"position":"end"}
+]}

@@ -70,6 +70,16 @@ pub const PartialRopeParams = extern struct {
     log_theta_lo: f32 = 0.0,
 };
 
+pub const RopeSeries = struct {
+    start: usize,
+    step: u32 = 1,
+    half: bool = false,
+
+    fn from(pos: anytype) RopeSeries {
+        return if (@TypeOf(pos) == RopeSeries) pos else .{ .start = pos };
+    }
+};
+
 const FullQPrepParams = extern struct {
     seq_len: u32,
     n_heads: u32,
@@ -85,6 +95,8 @@ const FullQPrepParams = extern struct {
     yarn_beta_slow: f32 = 1.0,
     log_theta_hi: f32 = 0.0,
     log_theta_lo: f32 = 0.0,
+    step: u32,
+    half: u32,
 };
 
 const FullKvPrepParams = extern struct {
@@ -104,6 +116,8 @@ const FullKvPrepParams = extern struct {
     log_theta_hi: f32 = 0.0,
     log_theta_lo: f32 = 0.0,
     _pad: u32 = 0,
+    step: u32,
+    half: u32,
 };
 
 pub const PartialMropeParams = extern struct {
@@ -268,6 +282,14 @@ pub const BlockSparseSelectParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const Phase8Mass = extern struct {
+    lo: u32 = 0,
+    hi: u32 = 0,
+    bias: f32 = 0,
+    fine_lo: [4]u32 = @splat(0),
+    fine_hi: [4]u32 = @splat(0),
+};
+
 pub const BlockSparseSdpaParams = extern struct {
     q_len: u32,
     kv_len: u32,
@@ -281,6 +303,7 @@ pub const BlockSparseSdpaParams = extern struct {
     num_groups: u32,
     scale: f32,
     _pad0: u32 = 0,
+    phase8_mass: Phase8Mass = .{},
 };
 
 comptime {
@@ -303,7 +326,8 @@ comptime {
     std.debug.assert(@sizeOf(KvWriteParams) == 32);
     std.debug.assert(@sizeOf(BlockBoundsParams) == 32);
     std.debug.assert(@sizeOf(BlockSparseSelectParams) == 48);
-    std.debug.assert(@sizeOf(BlockSparseSdpaParams) == 48);
+    std.debug.assert(@offsetOf(BlockSparseSdpaParams, "phase8_mass") == 48);
+    std.debug.assert(@sizeOf(BlockSparseSdpaParams) == 92);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -1176,7 +1200,7 @@ pub const Qwen38KernelLib = struct {
         n_heads: usize,
         head_dim: usize,
         rotary_dim: usize,
-        pos_offset: usize,
+        pos_offset: anytype,
         attn_output_gate: bool,
         eps: f32,
         rope_theta: f32,
@@ -1194,7 +1218,9 @@ pub const Qwen38KernelLib = struct {
             .n_heads = try checkedU32(n_heads),
             .head_dim = try checkedU32(head_dim),
             .rotary_dim = try checkedU32(rotary_dim),
-            .pos_offset = try checkedU32(pos_offset),
+            .pos_offset = try checkedU32(RopeSeries.from(pos_offset).start),
+            .step = RopeSeries.from(pos_offset).step,
+            .half = @intFromBool(RopeSeries.from(pos_offset).half),
             .attn_output_gate = if (attn_output_gate) 1 else 0,
             .eps = eps,
             .rope_theta = rope_theta,
@@ -1284,7 +1310,7 @@ pub const Qwen38KernelLib = struct {
         head_dim: usize,
         rotary_dim: usize,
         pos_offset: usize,
-        rope_pos_offset: usize,
+        rope_pos_offset: anytype,
         max_seq: usize,
         eps: f32,
         rope_theta: f32,
@@ -1303,7 +1329,9 @@ pub const Qwen38KernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .rotary_dim = try checkedU32(rotary_dim),
             .pos_offset = try checkedU32(pos_offset),
-            .rope_pos_offset = try checkedU32(rope_pos_offset),
+            .rope_pos_offset = try checkedU32(RopeSeries.from(rope_pos_offset).start),
+            .step = RopeSeries.from(rope_pos_offset).step,
+            .half = @intFromBool(RopeSeries.from(rope_pos_offset).half),
             .max_seq = try checkedU32(max_seq),
             .eps = eps,
             .rope_theta = rope_theta,
