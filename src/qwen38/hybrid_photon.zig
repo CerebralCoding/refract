@@ -27,6 +27,26 @@ const MetalGdnLayerState = metal_mod.MetalGdnLayerState;
 const MetalLinearWeight = metal_mod.MetalLinearWeight;
 const WeightPrecision = metal_mod.WeightPrecision;
 
+test "P8-A actual single-read dispatch on coarse and remainder rows" {
+    var device = try Device.initDefault();
+    defer device.deinit();
+    const s = try std.testing.allocator.create(Qwen38HybridPhotonSession);
+    defer std.testing.allocator.destroy(s);
+    // The eligibility predicate reads only the fast pipeline bank.
+    s.fast_kernels = try Qwen38FastKernelLib.init(&device);
+    defer s.fast_kernels.deinit();
+    const available = s.fast_kernels.hasW8A8PcSingleRead();
+    for ([_]usize{ 1, 2, 8, 15, 16, 17, 19, 31, 32, 47, 48, 49, 63, 64, 65, 127, 128, 255, 256, 1024 }) |m| {
+        const small = switch (m) {
+            17, 19, 31, 32, 47, 48, 49, 63, 64 => true,
+            else => false,
+        };
+        try std.testing.expectEqual(available and small, s.useSingleReadW8A8Pc(m, 16384, 5120));
+        try std.testing.expectEqual(available and small and m < 48, s.useSingleReadW8A8Pc(m, 17408, 5120));
+        try std.testing.expect(!s.useSingleReadW8A8Pc(m, 16384, 5119));
+    }
+}
+
 /// Recall engine mode for Hybrid PHOTON full-attention layers:
 /// - `.exact`: Quest bounding-box (`k_min`/`k_max`, B=64) coarse-to-fine sparse block recall
 ///   over paged Fine KV (`q4`/`i8`/`f32`) with always-on BOS sink + local window -> Vanilla-grade

@@ -26,6 +26,7 @@ test {
     _ = conversion.phase8_lock;
     _ = qwen38.phase8_plan;
     _ = qwen38.phase8_pool;
+    _ = qwen38.hybrid_photon;
     _ = core.quant;
     _ = serve.muse_backend;
     _ = qwen38.dflash2;
