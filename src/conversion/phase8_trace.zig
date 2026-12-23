@@ -53,7 +53,7 @@ pub const Meta = struct {
     }
 
     pub fn compatible(m: Meta, other: Meta) bool {
-        return std.mem.eql(u8, &m.model, &other.model) and std.mem.eql(u8, &m.config, &other.config) and
+        return std.mem.eql(u8, &m.binary, &other.binary) and std.mem.eql(u8, &m.model, &other.model) and std.mem.eql(u8, &m.config, &other.config) and
             m.d == other.d and m.k == other.k and m.c == other.c and m.heads == other.heads and
             m.depth == other.depth and m.layer == other.layer and m.precision == other.precision and m.position == other.position;
     }

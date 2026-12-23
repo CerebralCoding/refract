@@ -11,6 +11,7 @@ const B = retention.block_size;
 
 pub const Config = struct {
     policy: Policy = .baseline,
+    intervention: retention.Intervention = .none,
     percent: u8 = 0,
     cache_mib: u32 = 1024,
     required: ?evidence.Span = null,
@@ -18,14 +19,40 @@ pub const Config = struct {
 
     pub fn validate(self: Config, n: usize) !void {
         if (self.cache_mib == 0 or self.cache_mib > 8192 or self.padding > 262144) return error.InvalidConfig;
+        if (self.intervention != .none) {
+            if (self.policy != .baseline) return error.InvalidConfig;
+            if (n != 0 and self.required == null) return error.InvalidRequired;
+        }
         switch (self.policy) {
             .baseline, .matched => if (self.percent != 0) return error.InvalidConfig,
             .rarity, .all => if (self.percent != 5 and self.percent != 10) return error.InvalidConfig,
         }
         if (self.required) |req| {
             if (req.start >= req.end or req.end > n or (req.end - 1) / B - req.start / B >= 64) return error.InvalidRequired;
+            if (self.intervention != .none and (req.start < B or req.end > queryBoundary(n) -| 512)) return error.InvalidRequired;
         }
     }
+};
+
+fn queryBoundary(n: usize) usize {
+    return std.mem.alignBackward(usize, n -| 256, 256);
+}
+
+const Step = struct {
+    logits_wyhash: u64,
+    top1: u32,
+    directory_wyhash: u64,
+    route_wyhash: ?u64,
+};
+
+const Divergence = struct {
+    prefill_directory_position: ?usize = null,
+    prefill_map_position: ?usize = null,
+    route: ?usize = null,
+    directory: ?usize = null,
+    logits: ?usize = null,
+    top1: ?usize = null,
+    nll: ?usize = null,
 };
 
 const Point = struct {
@@ -50,6 +77,7 @@ pub const Result = struct {
     prompt_len: usize,
     target_count: usize,
     session_capacity: usize,
+    reservation: usize = 512,
     layer_count: usize,
     cold_ns: u64,
     index_init_ns: u64,
@@ -58,6 +86,12 @@ pub const Result = struct {
     decode_ns: u64,
     mean_nll: f64,
     first_target_nll: f64,
+    nll: []const f64,
+    first_logits_sha256: [64]u8,
+    trajectory: []const Step,
+    boundaries: []const retention.Boundary,
+    visibility: ?retention.Visibility,
+    first_change_vs_first_cell: ?Divergence = null,
     first_wrong_target: ?usize,
     correct: usize,
     slots: usize,
@@ -78,6 +112,22 @@ pub const Result = struct {
     post_release: Point,
     post_decode: Point,
     lifetime_peak_bytes: ?u64,
+
+    pub fn compare(self: *Result, ref: *const Result) void {
+        var first: Divergence = .{};
+        for (self.boundaries, ref.boundaries) |x, y| {
+            if (first.prefill_directory_position == null and (x.position != y.position or x.directory_wyhash != y.directory_wyhash)) first.prefill_directory_position = x.position;
+            if (first.prefill_map_position == null and (x.position != y.position or x.active_map_wyhash != y.active_map_wyhash)) first.prefill_map_position = x.position;
+        }
+        for (self.trajectory, ref.trajectory, 0..) |x, y, i| {
+            if (first.route == null and x.route_wyhash != y.route_wyhash) first.route = i;
+            if (first.directory == null and x.directory_wyhash != y.directory_wyhash) first.directory = i;
+            if (first.logits == null and x.logits_wyhash != y.logits_wyhash) first.logits = i;
+            if (first.top1 == null and x.top1 != y.top1) first.top1 = i;
+            if (first.nll == null and self.nll[i] != ref.nll[i]) first.nll = i;
+        }
+        self.first_change_vs_first_cell = first;
+    }
 };
 
 const Coverage = struct {
@@ -88,14 +138,16 @@ const Coverage = struct {
     sample_count: usize = 0,
     first_all_ns: ?u64 = null,
     resident_at_prefill_end: usize = 0,
+    physical_at_prefill_end: usize = 0,
     selected_at_prefill_end: usize = 0,
     consumed_at_prefill_end: usize = 0,
     min_consumed: usize = 0,
     union_consumed: usize = 0,
     first_all_consumed: ?usize = null,
 
-    fn observe(self: *Coverage, session: *const metal.MetalSession, required: evidence.Span, step: usize, seen: *u64, nll: f64, elapsed: u64) !void {
+    fn observe(self: *Coverage, session: *const metal.MetalSession, required: evidence.Span, step: usize, seen: *u64, nll: f64, elapsed: u64) !u64 {
         const scratch = &session.p6_router_scratch.?;
+        const map = try scratch.block_to_ckv_slot.asSliceConst(u32);
         const meta = try scratch.router_meta.asSliceConst(u32);
         const ids = try scratch.layer_selected_blocks.?.asSliceConst(u32);
         const layers = session.numFullAttnLayers();
@@ -106,8 +158,9 @@ const Coverage = struct {
                 meta[16 + layer] > scratch.max_k) return error.MissingLayerTrace;
             digest.update(std.mem.sliceAsBytes(ids[layer * scratch.max_k ..][0..meta[16 + layer]]));
         }
+        const route_hash = digest.final();
         if (self.sample_count < self.samples.len and (step < 8 or step & (step + 1) == 0)) {
-            self.samples[self.sample_count] = .{ .step = step, .nll = nll, .route_wyhash = digest.final() };
+            self.samples[self.sample_count] = .{ .step = step, .nll = nll, .route_wyhash = route_hash };
             self.sample_count += 1;
         }
         var active: usize = 0;
@@ -115,7 +168,10 @@ const Coverage = struct {
             const block = required.start / B + i;
             if (step == 0 and session.p8_resident[block]) self.resident_before_final_tile += 1;
             var selected = false;
-            if (step == 0 and session.p6_cache_dir.?.lookup(block).hit) self.resident_at_prefill_end += 1;
+            const visible = session.p8_visibility.?.active(map, block);
+            if (step == 0 and session.p6_cache_dir.?.lookup(block).hit) self.physical_at_prefill_end += 1;
+            if (step == 0 and visible) self.resident_at_prefill_end += 1;
+            if (session.p8_visibility.?.intervention == .removed and visible) return error.FailedRemoval;
             for (0..layers) |layer| {
                 const route = ids[layer * scratch.max_k ..][0..meta[16 + layer]];
                 if (std.mem.indexOfScalar(u32, route, @intCast(block))) |index| {
@@ -140,6 +196,8 @@ const Coverage = struct {
         }
         self.min_consumed = @min(self.min_consumed, active);
         self.union_consumed = @popCount(seen.*);
+        if (session.p8_visibility.?.intervention == .removed and active != 0) return error.FailedRemoval;
+        return route_hash;
     }
 };
 
@@ -155,9 +213,9 @@ fn load(allocator: std.mem.Allocator, io: std.Io, device: *metal.Device, path: [
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, prompt: []const u32, targets: []const u32, tokenizer: anytype, config: Config) !Result {
-    if (prompt.len == 0 or targets.len == 0 or prompt.len > 262144 or targets.len > 262144) return error.InvalidLength;
+    if (prompt.len == 0 or targets.len == 0 or prompt.len > 262144 or targets.len > 512) return error.InvalidLength;
     try config.validate(prompt.len);
-    const cap = prompt.len + targets.len + config.padding;
+    const cap = prompt.len + 512 + config.padding;
     if (cap > 262144) return error.ContextLengthExceeded;
 
     const pool = metal.c_abi.refract_metal_autorelease_pool_push();
@@ -237,6 +295,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, prompt: [
     defer sess.deinit();
     if (sess.cum_strides[cfg.num_levels] != B or sess.p6_cache_dir == null or sess.effective_prefill_group_q != 256) return error.UnsupportedMode;
     const dir = &sess.p6_cache_dir.?;
+    var boundaries: std.ArrayList(retention.Boundary) = .empty;
+    errdefer boundaries.deinit(allocator);
+    sess.p8_boundaries = &boundaries;
+    var visibility: ?retention.Visibility = null;
     if (protection) |*p| {
         if (p.policy != .matched) {
             dir.p8 = p;
@@ -247,6 +309,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, prompt: [
     const resident = try allocator.alloc(bool, if (coverage == null) 0 else max_slots);
     defer allocator.free(resident);
     if (coverage != null) {
+        if (config.intervention != .none and dir.slots.len < cap / B) return error.InvalidBudgetPartition;
+        visibility = .{
+            .intervention = config.intervention,
+            .boundary = queryBoundary(prompt.len),
+            .first = config.required.?.start / B,
+            .end = (config.required.?.end - 1) / B + 1,
+        };
+        sess.p8_visibility = &visibility.?;
         sess.p8_resident = resident;
         const scratch = &sess.p6_router_scratch.?;
         if (sess.numFullAttnLayers() > 16 or scratch.layer_selected_blocks == null or scratch.hasDecodeRouteCache()) return error.UnsupportedMode;
@@ -262,6 +332,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, prompt: [
     const prefill_start = now();
     try sess.prefill(prompt);
     const prefill_ns = now() -| prefill_start;
+    if (visibility) |probe| if (!probe.applied) return error.MissingIntervention;
     if (protection) |*p| {
         if (p.policy != .matched and p.stats.observed != prompt.len / B) return error.MissingSummaries;
     }
@@ -277,6 +348,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, prompt: [
     var correct: usize = 0;
     var first_wrong_target: ?usize = null;
     var seen: u64 = 0;
+    const nlls = try allocator.alloc(f64, targets.len);
+    errdefer allocator.free(nlls);
+    const trajectory = try allocator.alloc(Step, targets.len);
+    errdefer allocator.free(trajectory);
+    var first_logits_sha256: [64]u8 = undefined;
     for (targets, 0..) |target, step| {
         const logits = try sess.nextLogits();
         if (target >= logits.len) return error.InvalidToken;
@@ -291,9 +367,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, prompt: [
         var sum: f64 = 0;
         for (logits) |logit| sum += @exp(@as(f64, logit) - hi);
         const nll = @log(sum) + hi - logits[target];
-        if (step == 0) first_target_nll = nll;
+        if (step == 0) {
+            first_target_nll = nll;
+            first_logits_sha256 = @import("phase3_eval.zig").hashBytesHex(std.mem.sliceAsBytes(logits));
+        }
+        nlls[step] = nll;
         loss += nll;
-        if (coverage) |*cov| try cov.observe(&sess, config.required.?, step, &seen, nll, index_init_ns + prefill_ns + decode_ns + (if (step == 0) @as(u64, 0) else release_ns));
+        trajectory[step] = .{
+            .logits_wyhash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(logits)),
+            .top1 = @intCast(best),
+            .directory_wyhash = retention.directoryDigest(dir),
+            .route_wyhash = if (coverage) |*cov| try cov.observe(&sess, config.required.?, step, &seen, nll, index_init_ns + prefill_ns + decode_ns + (if (step == 0) @as(u64, 0) else release_ns)) else null,
+        };
         if (step + 1 == targets.len) break;
         const t = now();
         _ = try sess.stepForcedToken(target);
@@ -317,6 +402,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, prompt: [
         .decode_ns = decode_ns,
         .mean_nll = loss / @as(f64, @floatFromInt(targets.len)),
         .first_target_nll = first_target_nll,
+        .nll = nlls,
+        .trajectory = trajectory,
+        .boundaries = try boundaries.toOwnedSlice(allocator),
+        .visibility = visibility,
+        .first_logits_sha256 = first_logits_sha256,
         .first_wrong_target = first_wrong_target,
         .correct = correct,
         .slots = dir.slots.len,
@@ -351,6 +441,66 @@ test "P8-B1 invalid requests never initialize a device" {
     try t.expectError(error.InvalidConfig, run(t.allocator, t.io, "", &.{1}, &.{2}, Fixture{}, .{ .policy = .rarity }));
     try t.expectError(error.InvalidRequired, (Config{ .required = .{ .start = 10, .end = 12 } }).validate(11));
     try t.expectError(error.InvalidConfig, (Config{ .policy = .matched, .percent = 10 }).validate(2048));
+    try t.expectError(error.InvalidRequired, (Config{ .intervention = .removed }).validate(2049));
+    try t.expectError(error.InvalidRequired, (Config{ .intervention = .removed, .required = .{ .start = 1280, .end = 1281 } }).validate(2049));
+    try t.expectError(error.InvalidConfig, (Config{ .intervention = .reinstated, .policy = .matched }).validate(0));
+    try t.expectEqual(1792, queryBoundary(2049));
+    try (Config{ .intervention = .removed, .required = .{ .start = 651, .end = 670 } }).validate(2049);
+}
+
+test "P8-B1 removal masks only requested slots across map rebuilds and reinstates the original routing" {
+    const t = std.testing;
+    const policy = directory.RetentionPolicy.normalized_all_layer_salience;
+    var cache = try directory.BoundedHistoricalCache.init(t.allocator, .{
+        .policy = policy,
+        .budget = directory.CacheBudget.autoPartition(policy, 128, 1, 32, 500),
+    });
+    defer cache.deinit();
+    var base: [128]u32 = @splat(std.math.maxInt(u32));
+    for (0..112) |b| base[b] = (try cache.ingestBlock(b, b)).slot.?;
+    const hash = retention.directoryDigest(&cache);
+    for ([_]retention.Intervention{ .none, .removed, .reinstated }) |arm| {
+        var probe = retention.Visibility{ .intervention = arm, .boundary = 1792, .first = 40, .end = 42 };
+        var map = base;
+        if (arm != .none) {
+            try t.expectError(error.InvalidConfig, probe.apply(&cache, &map, 41));
+            try t.expectEqualSlices(u32, &base, &map);
+        }
+        try probe.apply(&cache, &map, 80);
+        try t.expectError(error.InvalidConfig, probe.apply(&cache, &map, 80));
+        if (arm != .none) try t.expect(probe.hidden_wyhash.? != probe.before_wyhash);
+        try t.expectEqual(hash, retention.directoryDigest(&cache));
+        for (0..128) |b| {
+            if (arm == .removed and b >= 40 and b < 42) {
+                try t.expect(!probe.active(&map, b) and cache.lookup(b).hit);
+            } else try t.expectEqual(base[b], map[b]);
+        }
+        var rebuilt = base;
+        probe.maintain(&rebuilt);
+        try t.expectEqualSlices(u32, &map, &rebuilt);
+    }
+}
+
+test "P8-B1 first divergence records step zero and independent trajectory channels" {
+    const t = std.testing;
+    const step: Step = .{ .logits_wyhash = 16, .top1 = 1, .directory_wyhash = 54, .route_wyhash = 23 };
+    const reference = [_]Step{ step, step };
+    var changed = reference;
+    var baseline: Result = undefined;
+    baseline.nll = &.{ 1, 2 };
+    baseline.trajectory = &reference;
+    baseline.boundaries = &.{};
+    var trial: Result = undefined;
+    trial.boundaries = &.{};
+    trial.nll = baseline.nll;
+    trial.trajectory = &changed;
+    trial.compare(&baseline);
+    try t.expectEqualDeep(Divergence{}, trial.first_change_vs_first_cell.?);
+    trial.nll = &.{ 1, 3 };
+    changed[0].route_wyhash = 42;
+    changed[1].logits_wyhash += 1;
+    trial.compare(&baseline);
+    try t.expectEqualDeep(Divergence{ .route = 0, .logits = 1, .nll = 1 }, trial.first_change_vs_first_cell.?);
 }
 
 test "P8-B1 causality, special IDs, snapshot rollback and rejected identities" {

@@ -86,6 +86,10 @@ fn diff(t: *const metal.Buffer, f: *const metal.Buffer) !ErrorMetric {
 }
 const Result = struct {
     score: score.Score = undefined,
+    free: ?score.Greedy = null,
+    free_prefill_ns: ?u64 = null,
+    free_wall_ns: ?u64 = null,
+    free_counts: ?runtime.Counts = null,
     init: score.Sample = undefined,
     post_prefill: score.Sample = undefined,
     final: score.Sample = undefined,
@@ -154,12 +158,14 @@ fn teacher(a: A, s: *Session, run: *runtime.Run, cap: *runtime.Capture, w: data.
     return state;
 }
 
-fn predict(a: A, io: std.Io, s: *Session, kernel: *q.phase8_pool.Kernel, j: Job, c: Cell, w: data.Window, tok: *const model.BpeTokenizer, comp: *score.Comparison, binary: [64]u8, result: *Result) !void {
+fn predict(a: A, io: std.Io, s: *Session, kernel: *q.phase8_pool.Kernel, j: Job, c: Cell, w: data.Window, tok: *const model.BpeTokenizer, comp: *score.Comparison, binary: [64]u8, result: *Result, free: bool) !void {
     const plan = try Plan.init(j.n, c.c, c.tail);
     const cfg = &s.weights.config;
     const d = cfg.hidden_size;
     const k = cfg.kvDim();
     const prompt = w.ids[0..j.n];
+    if (free and (j.greedy_budget == 0 or c.oracle() or j.mode != .eval)) return error.UnsupportedGreedy;
+    try plan.preflight(cfg.max_position_embeddings, s.max_seq, 512, 0, 0);
     var p = runtime.Run{ .kernel = kernel, .pool = c.pool, .position = c.position, .jump = c.jump, .beta = c.beta, .c = c.c, .log_mass = c.mass };
     s.p8 = &p;
     defer s.p8 = null;
@@ -237,11 +243,14 @@ fn predict(a: A, io: std.Io, s: *Session, kernel: *q.phase8_pool.Kernel, j: Job,
             result.selection = try a.dupe(ev.Span, &.{r});
             result.selected_tokens = r.end - r.start;
         }
+        const replay = if (c.arm == .append_replay) result.selected_tokens else 0;
+        const extra = if (c.arm == .c or c.arm == .teacher_kv or c.arm == .replacement or c.arm == .oracle_repair) plan.n - plan.deep else if (c.arm == .last_group) c.c - 1 else replay;
+        try plan.preflight(cfg.max_position_embeddings, s.max_seq, 512, extra, 0);
         try s.prefillNoLogits(prompt[0..plan.head]);
         if (c.arm == .teacher_kv) try p.install(s, &t.?.k, &t.?.v, plan);
         const repair = (c.arm == .replacement or c.arm == .oracle_repair) and result.selection.len != 0;
         if (repair and !try s.savePrefixCheckpoint()) return error.CheckpointUnavailable;
-        try p.middle(s, prompt, plan, &.{});
+        if (c.arm == .last_group) try p.replayLast(s, prompt, plan) else try p.middle(s, prompt, plan, &.{});
         if (repair) {
             try s.restorePrefixCheckpoint();
             if (s.pos != plan.head) return error.BadCheckpoint;
@@ -274,13 +283,22 @@ fn predict(a: A, io: std.Io, s: *Session, kernel: *q.phase8_pool.Kernel, j: Job,
     result.kv_capacity = s.main_kv_cap;
     result.post_prefill = score.Sample.get(s.device);
     p.stage = .decode;
-    result.score = try score.score(a, s, w, j.n, first, comp, c.arm == .n8);
+    if (free) {
+        result.free = try score.greedy(a, s, tok, first, j.greedy_budget, comp, c.arm == .n8);
+        result.free_wall_ns = now() - start;
+    } else result.score = try score.score(a, s, w, j.n, first, comp, c.arm == .n8);
     result.final = score.Sample.get(s.device);
     result.counts = p.counts;
-    if (p.counts.sparse != 0 or p.counts.decode != 64 * (comp.nll.len - 1) or s.pos != result.physical + comp.nll.len - 1) return error.CountMismatch;
-    if (p.counts.replaced == 0 and c.arm != .replacement and c.arm != .oracle_repair) for (p.counts.rows, 0..) |rows, li| {
-        if (rows != (if (li < 3) plan.n else plan.deep) + result.duplicate_mass) return error.RowMismatch;
-    };
+    const steps = if (free) result.free.?.decode_steps else comp.nll.len - 1;
+    if (p.counts.sparse != 0 or p.counts.decode != 64 * steps or s.pos != result.physical + steps) return error.CountMismatch;
+    const repair_pass = c.arm == .replacement or c.arm == .oracle_repair or c.arm == .last_group;
+    const repaired = if (repair_pass) p.counts.replaced / 64 else 0;
+    if (repaired % c.c != 0 or repaired * 64 != p.counts.replaced or result.physical != plan.deep + result.duplicate_mass + repaired - repaired / c.c) return error.BadOwnership;
+    for (p.counts.rows, 0..) |rows, li| {
+        const rolled_back: usize = if (repaired == 0) 0 else if (c.arm == .last_group) (if (li < 3) c.c else 1) else if (li < 3) plan.middle else plan.groups;
+        const final_rows = if (li < 3) plan.n + result.duplicate_mass else result.physical;
+        if (rows != final_rows + rolled_back) return error.RowMismatch;
+    }
     if (j.trace) |path| {
         var pair = try trace.Pair.init(a, meta);
         defer pair.deinit();
@@ -371,7 +389,25 @@ fn native(out: *Output, j: Job, w: data.Window, tok: *const model.BpeTokenizer) 
             defer s.deinit();
             if (s.max_batch_chunk != c.chunk or s.max_verify_tokens != 1) return error.InvalidSession;
             r.init = score.Sample.get(&d);
-            try predict(a, io, &s, &kernel, j, c, w, tok, &comp, out.binary, &r);
+            try predict(a, io, &s, &kernel, j, c, w, tok, &comp, out.binary, &r, false);
+        }
+        d.drainDeferredReleases();
+        if (j.greedy_budget > 0) {
+            var h = loaded.hcfg;
+            h.recall_mode = .exact;
+            h.recall_top_k = 64;
+            h.exact_dense_max_tokens = cap;
+            h.fine_kv_format = if (c.arm == .nf) .f32 else .i8;
+            var fresh = try Session.initDirectWithPrefillChunk(a, &d, &ph, &g, &ik, &loaded.weights, &loaded.coarse_weights.?, h, cap, 1, c.chunk);
+            defer fresh.deinit();
+            var free_result: Result = .{};
+            try predict(a, io, &fresh, &kernel, j, c, w, tok, &comp, out.binary, &free_result, true);
+            if (r.physical != free_result.physical or !std.meta.eql(r.counts.?.rows, free_result.counts.?.rows)) return error.InconsistentReplay;
+            r.free = free_result.free;
+            r.free_counts = free_result.counts;
+            r.free_prefill_ns = free_result.prefill_ns;
+            r.free_wall_ns = free_result.free_wall_ns;
+            if (c.arm == .a1 and r.free.?.first_top1_change != null) return error.A1Diverged;
         }
         d.drainDeferredReleases();
         r.drained = score.Sample.get(&d);
@@ -387,7 +423,37 @@ pub fn execute(a: A, io: std.Io, args: []const [:0]const u8, out: *std.Io.Writer
     try j.check(mode);
     const binary = try eval.hashFileHex(a, io, try std.process.executablePathAlloc(io, a));
     const job = sha(raw);
-    const resolved = try std.json.Stringify.valueAlloc(a, .{ .job = j, .binary = &binary, .job_sha256 = &job, .no_drafting = true, .depth = 3, .head = 256, .batch = 1, .reservation = 512, .padding = 64, .max_verify_tokens = 1, .comparator = "n8", .dense_top_k = 64, .native = native_path, .p7 = p7_path, .native_bytes = 30196453664, .dense_i8_payload_bytes = (j.n + 576) * 16 * 2 * 8 * (256 + 4), .trace_f32_upper_bytes = (j.n * (5120 + 2 * 2048)) * 4 * 2 }, .{});
+    const p7_job = j.cells.len > 0 and j.cells[0].arm == .p7;
+    const plans = try a.alloc(Plan, if (p7_job) 0 else j.cells.len);
+    for (plans, 0..) |*plan, i| plan.* = try Plan.init(j.n, j.cells[i].c, j.cells[i].tail);
+    const resolved = try std.json.Stringify.valueAlloc(a, .{
+        .job = j,
+        .binary = &binary,
+        .job_sha256 = &job,
+        .plans = plans,
+        .no_drafting = true,
+        .depth = 3,
+        .head = 256,
+        .batch = 1,
+        .reservation = 512,
+        .padding = 64,
+        .max_verify_tokens = 1,
+        .comparator = if (p7_job) @as([]const u8, "p7") else "n8",
+        .dense_top_k = 64,
+        .pruning = false,
+        .early_kv = "none",
+        .prefix = "cold",
+        .native = native_path,
+        .native_sha256 = native_hash,
+        .p7 = p7_path,
+        .p7_sha256 = p7_hash,
+        .tokenizer = data.tokenizer_sha,
+        .native_bytes = 30196453664,
+        .dense_i8_payload_bytes = (j.n + 576) * 16 * 2 * 4 * (256 + 4),
+        .dense_f32_payload_bytes = (j.n + 576) * 16 * 2 * 4 * 256 * 4,
+        .trace_tf_arrays_upper_bytes = j.n * (5120 + 2 * 1024) * 4 * 2,
+        .workspace_included = false,
+    }, .{});
     try out.print("{s}\n", .{resolved});
     try out.flush();
     if (mode == .validate or j.mode == .validate) return;
@@ -412,11 +478,13 @@ pub fn execute(a: A, io: std.Io, args: []const [:0]const u8, out: *std.Io.Writer
         const w = try data.make(a, io, &tok, j.source, j.n, j.seed, j.debug_id);
         if (p7) {
             const targets = w.ids[j.n..][0 .. j.limit orelse 512];
+            var first: ?retention.Result = null;
             for (j.cells) |c| {
                 var config = c.retention;
                 config.required = w.required;
-                const r = try retention.run(a, io, path, w.ids[0..j.n], targets, &tok, config);
-                try ledger.emit(c.id, .{ .config = c, .partition = j.role, .source = j.source, .model = p7_hash, .group = &w.group, .seed = j.seed, .tokenizer = data.tokenizer_sha, .prompt = sha(std.mem.sliceAsBytes(w.ids[0..j.n])), .targets = sha(std.mem.sliceAsBytes(targets)), .mask = sha(w.roles[0 .. j.n + targets.len]), .result = r });
+                var r = try retention.run(a, io, path, w.ids[0..j.n], targets, &tok, config);
+                if (first) |*ref| r.compare(ref) else first = r;
+                try ledger.emit(c.id, .{ .config = c, .partition = j.role, .source = j.source, .source_sha256 = &w.source, .offset = w.offset, .answer_len = w.answer_len, .model = p7_hash, .group = &w.group, .seed = j.seed, .tokenizer = data.tokenizer_sha, .prompt = sha(std.mem.sliceAsBytes(w.ids[0..j.n])), .targets = sha(std.mem.sliceAsBytes(targets)), .mask = sha(w.roles[0 .. j.n + targets.len]), .reservation = 512, .padding = 64, .batch = 1, .drafter = false, .mtp = false, .speculation = false, .max_verify_tokens = 1, .result = r });
             }
         } else try native(&ledger, j, w, &tok);
     }

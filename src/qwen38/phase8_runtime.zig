@@ -140,6 +140,26 @@ pub const Run = struct {
         self.logical = end - s.pos;
     }
 
+    pub fn replayLast(self: *Run, s: anytype, ids: []const u32, plan: Plan.Plan) !void {
+        if (plan.groups == 0 or self.capture != null) return error.InvalidRepairRange;
+        const end = plan.head + plan.middle;
+        const start = end - self.c;
+        s.fast_kernels.phase8_mass = .{ .lo = @intCast(plan.head), .bias = if (self.log_mass) @log(@as(f32, @floatFromInt(self.c))) else 0 };
+        try self.coarse(s, ids, plan.head, start);
+        const pos = s.pos;
+        if (!try s.savePrefixCheckpoint()) return error.CheckpointUnavailable;
+        defer s.prefix_checkpoints[0].?.valid = false;
+        try self.coarse(s, ids, start, end);
+        try s.restorePrefixCheckpoint();
+        if (s.pos != pos) return error.BadCheckpoint;
+        s.fast_kernels.phase8_mass.hi = @intCast(pos);
+        self.stage = .replacement;
+        self.logical = start - pos;
+        try s.prefillNoLogits(ids[start..end]);
+        self.stage = .fine;
+        self.logical = end - s.pos;
+    }
+
     pub fn install(self: *Run, s: anytype, k: *metal.Buffer, v: *metal.Buffer, plan: Plan.Plan) !void {
         if ((s.pos != plan.head + plan.groups and s.pos != plan.head) or self.expanded != 0) return error.BadExpansion;
         const cfg = &s.weights.config;

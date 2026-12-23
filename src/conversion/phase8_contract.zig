@@ -5,7 +5,7 @@ const plan = @import("../qwen38/phase8_plan.zig");
 const retention = @import("phase8_retention.zig");
 const fit = @import("phase8_calibration.zig");
 pub const Mode = enum { validate, eval, trace, fit, verify };
-pub const Arm = enum { n8, nf, nv, p7, a1, a, append_replay, replacement, c, teacher_kv, teacher_conv, oracle_repair };
+pub const Arm = enum { n8, nf, nv, p7, a1, a, last_group, append_replay, replacement, c, teacher_kv, teacher_conv, oracle_repair };
 pub const Cell = struct {
     id: []const u8,
     arm: Arm,
@@ -23,7 +23,7 @@ pub const Cell = struct {
     sidecar: ?[]const u8 = null,
     contract: enum { final_prompt, offline_oracle } = .final_prompt,
     pub fn oracle(self: Cell) bool {
-        return self.arm == .teacher_kv or self.arm == .teacher_conv or self.arm == .oracle_repair;
+        return self.arm == .teacher_kv or self.arm == .teacher_conv or self.arm == .oracle_repair or self.retention.intervention != .none;
     }
     pub fn check(self: Cell, role: data.Role) !void {
         const c = self.c;
@@ -63,6 +63,7 @@ pub const Job = struct {
     n: usize = 4096,
     seed: u64 = 8,
     limit: ?usize = null,
+    greedy_budget: usize = 0,
     cells: []const Cell = &.{},
     output: []const u8,
     trace: ?[]const u8 = null,
@@ -77,13 +78,20 @@ pub const Job = struct {
         if (self.role == .confirm) return error.ConfirmationSealed;
         if (mode != .validate and mode != self.mode) return error.WrongMode;
         try local(self.output);
+        if (self.greedy_budget > 512 or (self.greedy_budget > 0 and (self.mode != .eval or self.role != .dev or self.cells.len == 0 or self.cells[0].arm != .n8))) return error.BadGreedyBudget;
+        if (self.mode != .verify and (self.rows != 0 or self.head != null or self.digest != null)) return error.InvalidReceipt;
+        if (self.mode != .fit and !std.meta.eql(self.options, fit.Options{})) return error.InvalidOptions;
         if (self.mode == .verify) {
+            if (self.fit_inputs.len != 0 or self.validation != null or self.sidecar != null or self.trace != null or self.limit != null or self.debug_id != null or self.role != .dev) return error.InvalidReceipt;
             if (self.digest == null or self.head == null or self.rows == 0 or self.cells.len != 0) return error.Incomplete;
+            if (self.head.?.len != 64 or self.digest.?.len != 64) return error.InvalidReceipt;
             return;
         }
         if (self.n == 0 or self.n > 131072 or (self.limit orelse 512) > 512) return error.BadLength;
         if (self.limit != null and (self.role != .dev or self.limit.? == 0)) return error.DevOnly;
         if (self.mode == .fit) {
+            if (self.debug_id != null or self.limit != null or self.options.rank > 128) return error.InvalidFit;
+            if (self.options.kind == .ridge and (std.mem.indexOfScalar(usize, &fit.ranks, self.options.rank) == null or std.mem.indexOfScalar(f64, &fit.etas, self.options.eta) == null)) return error.InvalidOptions;
             if (self.role != .calibration_fit or self.fit_inputs.len == 0 or self.validation == null or self.sidecar == null or self.cells.len != 0 or self.trace != null) return error.InvalidFit;
             for (self.fit_inputs) |p| try local(p);
             try local(self.validation.?);
@@ -100,6 +108,9 @@ pub const Job = struct {
         } else if (self.role == .calibration_fit) return error.FitOnly;
         for (self.cells, 0..) |v, i| {
             try v.check(self.role);
+            if (self.greedy_budget > 0 and (v.oracle() or v.arm == .nv)) return error.UnsupportedGreedy;
+            if (v.retention.intervention != .none and (self.source != .copy or self.n < 2048 or i == 0 or self.cells[0].oracle())) return error.NoPairedComparator;
+            if (v.retention.intervention != .none and v.retention.cache_mib != self.cells[0].retention.cache_mib) return error.BadRetention;
             if (v.arm == .a1 and (i == 0 or self.cells[0].arm != .n8 or self.cells[0].chunk != v.chunk)) return error.NoPairedComparator;
             if ((v.arm == .p7) != (self.cells[0].arm == .p7)) return error.MixedModels;
             for (self.cells[0..i]) |p| if (std.mem.eql(u8, p.id, v.id)) return error.DuplicateJob;
@@ -114,5 +125,7 @@ test "P8-strict control identity, job permissions and sealed confirmation" {
     try t.expectError(error.InvalidControl, (Cell{ .id = "x", .arm = .a1, .jump = true }).check(.dev));
     try t.expectError(error.OracleForbidden, (Cell{ .id = "x", .arm = .teacher_kv, .c = 4, .contract = .offline_oracle }).check(.calibration_val));
     try t.expectError(error.InvalidOutputPath, local("zig-out/phase8/../../docs/phase7_ledger.jsonl"));
+    try t.expectError(error.BadGreedyBudget, (Job{ .mode = .eval, .greedy_budget = 513, .cells = &.{.{ .id = "n8", .arm = .n8 }}, .output = "zig-out/phase8/x" }).check(.eval));
+    try t.expectError(error.OracleForbidden, (Cell{ .id = "test", .arm = .p7, .retention = .{ .intervention = .removed } }).check(.dev));
     try t.expectError(error.UnknownField, std.json.parseFromSliceLeaky(Job, t.allocator, "{\"drafter\":true}", .{}));
 }

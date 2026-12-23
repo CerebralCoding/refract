@@ -1,0 +1,6 @@
+{"mode":"eval","source":"copy","n":2049,"seed":8,"limit":16,"output":"zig-out/phase8/b-evict.jsonl","cells":[
+{"id":"p7","arm":"p7"},
+{"id":"repeat","arm":"p7"},
+{"id":"removed","arm":"p7","contract":"offline_oracle","retention":{"intervention":"removed"}},
+{"id":"reinstated","arm":"p7","contract":"offline_oracle","retention":{"intervention":"reinstated"}}
+]}

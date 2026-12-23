@@ -5,6 +5,70 @@ pub const Policy = enum { baseline, matched, rarity, all };
 pub const neighbors = 8;
 pub const regions = 4;
 pub const block_size = 16;
+const missing = @import("photon_router_p6.zig").INVALID_CKV_SLOT;
+pub const Intervention = enum { none, removed, reinstated };
+
+/// Development-only counterfactual. Keep physical KV, slot allocation, the
+/// hierarchy and SWA untouched. Only the exact router's device map changes.
+pub const Visibility = struct {
+    intervention: Intervention,
+    boundary: usize,
+    first: usize,
+    end: usize,
+    applied: bool = false,
+    before_wyhash: u64 = 0,
+    hidden_wyhash: ?u64 = null,
+    after_wyhash: u64 = 0,
+    elapsed_ns: u64 = 0,
+
+    pub fn apply(self: *Visibility, dir: anytype, map: []u32, eligible: usize) error{InvalidConfig}!void {
+        const t = now();
+        defer self.elapsed_ns += now() -| t;
+        if (self.applied or self.first >= self.end or self.end > map.len) return error.InvalidConfig;
+        self.before_wyhash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(map));
+        if (self.intervention != .none) {
+            if (self.first < dir.pin_end or self.end > eligible or dir.eviction_count != 0 or dir.p8 != null) return error.InvalidConfig;
+            for (self.first..self.end) |id| {
+                const slot = dir.lookup(id).slot orelse return error.InvalidConfig;
+                if (map[id] != slot) return error.InvalidConfig;
+            }
+            @memset(map[self.first..self.end], missing);
+            self.hidden_wyhash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(map));
+            if (self.intervention == .reinstated) {
+                for (self.first..self.end) |id| map[id] = dir.lookup(id).slot.?;
+            }
+        }
+        self.after_wyhash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(map));
+        if ((self.intervention == .removed) == (self.before_wyhash == self.after_wyhash)) return error.InvalidConfig;
+        self.applied = true;
+    }
+
+    pub fn maintain(self: *const Visibility, map: []u32) void {
+        if (self.applied and self.intervention == .removed) @memset(map[self.first..self.end], missing);
+    }
+
+    pub fn active(self: *const Visibility, map: []const u32, id: usize) bool {
+        _ = self;
+        return id < map.len and map[id] != missing;
+    }
+};
+
+pub fn directoryDigest(dir: anytype) u64 {
+    var hash = std.hash.Wyhash.init(0);
+    for (dir.slots) |slot| {
+        // Avoid hashing struct padding or allocator-dependent hash map order.
+        inline for (@typeInfo(@TypeOf(slot)).@"struct".field_names) |name| {
+            hash.update(std.mem.asBytes(&@field(slot, name)));
+        }
+    }
+    return hash.final();
+}
+
+pub const Boundary = struct {
+    position: usize,
+    directory_wyhash: u64,
+    active_map_wyhash: u64,
+};
 
 const Moments = struct {
     n: usize = 0,

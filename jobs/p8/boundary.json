@@ -1,0 +1,3 @@
+{"mode":"eval","source":"copy","n":2047,"limit":16,"output":"zig-out/phase8/boundary.jsonl","cells":[
+{"id":"native","arm":"n8"},{"id":"a4","arm":"a","c":4,"jump":true,"mass":true}
+]}

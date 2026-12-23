@@ -17,6 +17,7 @@ pub const router_p5 = @import("photon_router_p5.zig");
 pub const cache_p5 = @import("photon_cache_policy_p5.zig");
 pub const router_p6 = @import("photon_router_p6.zig");
 pub const cache_p6 = @import("photon_cache_p6.zig");
+const retention_p8 = @import("photon_retention_p8.zig");
 const memory_telemetry = @import("memory_telemetry.zig");
 
 const CommandBuffer = pipeline_mod.CommandBuffer;
@@ -7095,6 +7096,8 @@ pub const MetalSession = struct {
     p8_staging: ?*Buffer = null,
     p8_resident: []bool = &.{},
     p8_tile_start: usize = 0,
+    p8_visibility: ?*retention_p8.Visibility = null,
+    p8_boundaries: ?*std.ArrayList(retention_p8.Boundary) = null,
     p5_cache_single_slot_buf: ?Buffer = null,
     p5_pending_salience_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
     p5_pending_salience_rkv_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
@@ -9464,6 +9467,7 @@ pub const MetalSession = struct {
                 }
             }
         }
+        if (self.p8_visibility) |probe| probe.maintain(dst);
     }
 
     fn isCausalTurnTriggerToken(self: *const MetalSession, tok: u32) bool {
@@ -13238,6 +13242,13 @@ pub const MetalSession = struct {
         const elig_raw: usize = if (B > 0) h / B else 0;
         const elig_blocks = @min(elig_raw, if (self.bg_summary_kv != null) self.bg_blocks_written else elig_raw);
 
+        if (self.p8_visibility) |probe| {
+            if (span_start == probe.boundary) {
+                if (a_group != span_start or B != retention_p8.block_size) return error.InvalidConfig;
+                const map = try self.p6_router_scratch.?.block_to_ckv_slot.asSliceMut(u32);
+                try probe.apply(&self.p6_cache_dir.?, map, elig_blocks);
+            }
+        }
         const chunk_start = span_start / c_1;
         const chunk_end_incl = (span_end - 1) / c_1;
         const num_chunks = chunk_end_incl - chunk_start + 1;
@@ -15634,9 +15645,8 @@ pub const MetalSession = struct {
         if (is_final_subspan and self.p8_resident.len > 0) {
             self.p8_tile_start = span_start;
             @memset(self.p8_resident, false);
-            for (self.p6_cache_dir.?.slots) |slot| {
-                if (slot.blk_id >= 0 and slot.blk_id < self.p8_resident.len) self.p8_resident[@intCast(slot.blk_id)] = true;
-            }
+            const map = try self.p6_router_scratch.?.block_to_ckv_slot.asSliceConst(u32);
+            for (self.p8_resident, 0..) |*hit, id| hit.* = id < map.len and map[id] != router_p6.INVALID_CKV_SLOT;
         }
         self.commitPendingCompressedKvWrites();
 
@@ -15667,6 +15677,14 @@ pub const MetalSession = struct {
             self.prefill_profile.stage_cache_dir_blits_sync_ns += profiler_mod.hostTimeNs() -| cache_sync_t0;
         }
 
+        if (self.p8_boundaries) |boundaries| {
+            const map = try self.p6_router_scratch.?.block_to_ckv_slot.asSliceConst(u32);
+            try boundaries.append(self.allocator, .{
+                .position = span_end,
+                .directory_wyhash = retention_p8.directoryDigest(&self.p6_cache_dir.?),
+                .active_map_wyhash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(map)),
+            });
+        }
         self.swa_tokens_written = span_end;
         skv.len = @min(span_end, W + 1);
         self.active_dec0_chunk_idx = span_end / c_1;
