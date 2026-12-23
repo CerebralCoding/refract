@@ -2459,3 +2459,66 @@ test "SERVE-OPT-2: BPE lock-free L1 + 64-shard cache, ASCII LUT, SIMD added scan
         );
     }
 }
+
+test "SERVE-BRIDGE-1: Metal 4 bridge driver VRAM reclamation after buffer release and non-timing commit" {
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+
+    const live_before = device.accounting.live_buffer_count;
+    const alloc_bytes: usize = 32 * 1024 * 1024;
+
+    // Case A: pure shared + private buffer alloc/free without any command buffer
+    {
+        const drv0 = device.driverCurrentAllocatedBytes();
+        var buf_shared = try device.allocShared(alloc_bytes);
+        var buf_priv = try device.allocPrivate(alloc_bytes);
+        const drv_mid = device.driverCurrentAllocatedBytes();
+        buf_shared.deinit();
+        buf_priv.deinit();
+        const drv1 = device.driverCurrentAllocatedBytes();
+        try testing.expect(drv_mid >= drv0 + alloc_bytes);
+        try testing.expect(drv1 < drv_mid);
+        try testing.expect(drv_mid - drv1 >= alloc_bytes * 3 / 2);
+    }
+
+    // Case B: alloc -> non-timing commitAndWait -> free (mirrors compressMtpToQ4)
+    {
+        var buf_old = try device.allocShared(alloc_bytes);
+        const drv_before = device.driverCurrentAllocatedBytes();
+        var buf_new = try device.allocShared(alloc_bytes / 4);
+        defer buf_new.deinit();
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "serve_bridge_reclaim");
+        }
+        buf_old.deinit();
+        const drv_after = device.driverCurrentAllocatedBytes();
+        try testing.expect(drv_after < drv_before);
+        try testing.expect(drv_before - drv_after >= (alloc_bytes * 3 / 4) * 3 / 4);
+    }
+
+    // Case C: alloc -> blit copy + repeated non-timing commitAndWait -> free src (no VRAM growth)
+    {
+        var buf_old = try device.allocShared(alloc_bytes);
+        const drv_before = device.driverCurrentAllocatedBytes();
+        var buf_new = try device.allocShared(alloc_bytes / 4);
+        defer buf_new.deinit();
+        for (0..32) |_| {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            try cmd.encodeBlitCopy(&buf_old, 0, &buf_new, 0, 4096);
+            _ = try cmd.commitAndWait(null, "serve_bridge_blit_reclaim");
+        }
+        buf_old.deinit();
+        const drv_after = device.driverCurrentAllocatedBytes();
+        try testing.expect(drv_after < drv_before);
+        try testing.expect(drv_before - drv_after >= (alloc_bytes * 3 / 4) * 3 / 4);
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

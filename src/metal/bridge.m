@@ -141,7 +141,9 @@ static void write_error_string(NSError *error, char *err_buf, size_t err_buf_len
 
 static void dev_box_flush_residency_locked(RefractDeviceBox *dev_box) {
     if (dev_box->rset != nil && atomic_load_explicit(&dev_box->residency_dirty, memory_order_relaxed)) {
-        [dev_box->rset commit];
+        @autoreleasepool {
+            [dev_box->rset commit];
+        }
         atomic_store_explicit(&dev_box->residency_dirty, false, memory_order_release);
         dev_box->pending_removes = 0;
     }
@@ -891,35 +893,43 @@ void *refract_metal_buffer_contents(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return NULL;
     }
-    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    if ([buf storageMode] != MTLStorageModeShared) {
-        return NULL;
+    @autoreleasepool {
+        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        if ([buf storageMode] != MTLStorageModeShared) {
+            return NULL;
+        }
+        return [buf contents];
     }
-    return [buf contents];
 }
 
 uint64_t refract_metal_buffer_length(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return 0;
     }
-    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    return (uint64_t)[buf length];
+    @autoreleasepool {
+        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        return (uint64_t)[buf length];
+    }
 }
 
 uint64_t refract_metal_buffer_allocated_size(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return 0;
     }
-    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    return (uint64_t)[buf allocatedSize];
+    @autoreleasepool {
+        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        return (uint64_t)[buf allocatedSize];
+    }
 }
 
 uint64_t refract_metal_buffer_gpu_address(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return 0;
     }
-    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    return [buf gpuAddress];
+    @autoreleasepool {
+        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        return [buf gpuAddress];
+    }
 }
 
 RefractMetalLibrary refract_metal_library_create_from_data(
@@ -1578,11 +1588,11 @@ void refract_metal_compute_end(RefractMetalComputeEncoder encoder) {
     }
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
     if (slot->enc_ref != NULL) {
-        slot->enc_end_fn(slot->enc, @selector(endEncoding));
-        void *ref = slot->enc_ref;
-        slot->enc_ref = NULL;
-        slot->enc = nil;
         @autoreleasepool {
+            slot->enc_end_fn(slot->enc, @selector(endEncoding));
+            void *ref = slot->enc_ref;
+            slot->enc_ref = NULL;
+            slot->enc = nil;
             id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)CFBridgingRelease(ref);
             (void)enc;
         }
