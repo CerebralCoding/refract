@@ -1225,7 +1225,13 @@ pub fn main(init: std.process.Init) !void {
         defer hf_dir_p.close(io);
         var tok_p = try model.BpeTokenizer.openFile(gpa, hf_dir_p, io, "tokenizer.json");
         defer tok_p.deinit();
-        const eos_id: u32 = tok_p.eosId() orelse tok_p.bosId() orelse 0;
+        const cfg_eos_id: ?u32 = blk_eos: {
+            const cfg_bytes = hf_dir_p.readFileAlloc(io, "config.json", gpa, .unlimited) catch break :blk_eos null;
+            defer gpa.free(cfg_bytes);
+            const parsed = teacher.TeacherConfig.parseConfigJson(gpa, cfg_bytes) catch break :blk_eos null;
+            break :blk_eos if (parsed.eos_token_id != 0) parsed.eos_token_id else null;
+        };
+        const eos_id: u32 = cfg_eos_id orelse tok_p.eosId() orelse tok_p.bosId() orelse 0;
         const t0 = nowNs();
         const hdr = try training.packInputToTokenShard(gpa, io, in_path, &tok_p, out_path, eos_id);
         const hex = "0123456789abcdef";
