@@ -90,6 +90,7 @@ pub const BatchHandoverState = struct {
     df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController = qwen38.dflash2.AdaptiveDraftVocabController.init(0, &.{}),
     df_k_ctrl: DFlash2VerifyKController = .{},
     has_df_state: bool = false,
+    has_mtp_state: bool = false,
     cached_tokens: usize,
     emitted: usize,
     next_tok: u32,
@@ -136,6 +137,9 @@ pub const Qwen4ContinuousBatch = struct {
         df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController = qwen38.dflash2.AdaptiveDraftVocabController.init(0, &.{}),
         df_k_ctrl: DFlash2VerifyKController = .{},
         has_df_state: bool = false,
+        has_mtp_state: bool = false,
+        pending_mtp_accepted: [16]u32 = undefined,
+        pending_mtp_accepted_len: usize = 0,
         exact_hit_slot: ?usize = null,
         cached_tokens: usize = 0,
         prefill_off: usize = 0,
@@ -151,6 +155,7 @@ pub const Qwen4ContinuousBatch = struct {
     slots: [MAX_BATCH_SLOTS]Slot = @splat(.{}),
     active_count: usize = 0,
     taps_configured: bool = false,
+    mtp_configured: bool = false,
     pending_ing_slots: [MAX_BATCH_SLOTS]usize = undefined,
     pending_ing_row_offs: [MAX_BATCH_SLOTS]usize = undefined,
     pending_ing_counts: [MAX_BATCH_SLOTS]usize = undefined,
@@ -165,6 +170,11 @@ pub const Qwen4ContinuousBatch = struct {
         if (self.taps_configured) {
             self.engine.session.setHiddenTapLayers(&.{}) catch {};
             self.taps_configured = false;
+        }
+        if (self.mtp_configured) {
+            self.engine.session.setMtpEnabled(false);
+            self.engine.session.setMtpDraftVocabWindow(.full);
+            self.mtp_configured = false;
         }
         if (self.activeDFlash2()) |df| {
             df.setDraftVocabWindow(.full);
@@ -186,7 +196,17 @@ pub const Qwen4ContinuousBatch = struct {
         return self.engine.config.draft_mode == .cascade or self.engine.config.draft_mode == .suffix;
     }
 
+    fn useMtp(self: *const Qwen4ContinuousBatch) bool {
+        if (!self.engine.session.hasMtp()) return false;
+        return self.engine.config.draft_mode == .mtp or
+            (self.engine.config.draft_mode == .cascade and self.engine.dflash2_session == null);
+    }
+
     fn ensureTapsConfigured(self: *Qwen4ContinuousBatch) !void {
+        if (self.useMtp() and !self.mtp_configured) {
+            self.engine.session.setMtpEnabled(true);
+            self.mtp_configured = true;
+        }
         if (self.taps_configured) return;
         const df = self.activeDFlash2() orelse return;
         const tids = df.weights.config.targetLayers();
@@ -253,6 +273,8 @@ pub const Qwen4ContinuousBatch = struct {
         sl.phase = .empty;
         sl.user_ctx = null;
         sl.has_df_state = false;
+        sl.has_mtp_state = false;
+        sl.pending_mtp_accepted_len = 0;
         sl.exact_hit_slot = null;
         self.engine.session.releaseBatchSlot(slot_idx);
         self.active_count -= 1;
@@ -306,6 +328,8 @@ pub const Qwen4ContinuousBatch = struct {
             .df_vocab_ctrl = handover.df_vocab_ctrl,
             .df_k_ctrl = handover.df_k_ctrl,
             .has_df_state = handover.has_df_state,
+            .has_mtp_state = handover.has_mtp_state and self.useMtp() and self.engine.session.batchSlotHasMtpState(si),
+            .pending_mtp_accepted_len = 0,
             .exact_hit_slot = null,
             .cached_tokens = handover.cached_tokens,
             .prefill_off = handover.req.prompt.len,
@@ -381,6 +405,7 @@ pub const Qwen4ContinuousBatch = struct {
         var cached_toks: usize = 0;
         var exact_slot: ?usize = null;
         var has_df_state = (df_opt != null);
+        var has_mtp_state = self.useMtp();
 
         // Scan self-contained prefix checkpoints (`has_qsa_kv == true`) for exact or strict prefix match!
         var best_ck: ?usize = null;
@@ -406,6 +431,9 @@ pub const Qwen4ContinuousBatch = struct {
             if (best_exact) exact_slot = ci;
             self.engine.prefix_reuse_hits += 1;
             self.engine.total_cached_prompt_tokens += cached_toks;
+            if (has_mtp_state) {
+                has_mtp_state = sess.batchSlotHasMtpState(si);
+            }
             if (df_opt) |df| {
                 if (df.prefixCheckpointPosAt(ci) == best_len) {
                     df.restorePrefixCheckpointToBatchSlot(ci, si) catch {
@@ -436,6 +464,8 @@ pub const Qwen4ContinuousBatch = struct {
             .df_vocab_ctrl = df_vctrl,
             .df_k_ctrl = .{},
             .has_df_state = has_df_state,
+            .has_mtp_state = has_mtp_state,
+            .pending_mtp_accepted_len = 0,
             .exact_hit_slot = exact_slot,
             .cached_tokens = cached_toks,
             .prefill_off = cached_toks,
@@ -909,15 +939,25 @@ pub const Qwen4ContinuousBatch = struct {
         var slot_used_suffix: [MAX_BATCH_SLOTS]bool = @splat(false);
         var slot_want_df: [MAX_BATCH_SLOTS]bool = @splat(false);
         var slot_used_df: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_want_mtp: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_used_mtp: [MAX_BATCH_SLOTS]bool = @splat(false);
         var slot_df_eff_dl: [MAX_BATCH_SLOTS]usize = @splat(0);
         var slot_df_res: [MAX_BATCH_SLOTS]qwen38.dflash2.DFlash2DraftResult = undefined;
+        var slot_mtp_res: [MAX_BATCH_SLOTS]qwen4.Qwen4MetalSession.MtpStochasticDraftResult = undefined;
+        const batch_use_mtp = self.useMtp();
+        const mtp_batch_cap: usize = switch (b_len) {
+            1 => @min(DFlash2VerifyKController.MTP_MAX_K, self.engine.config.draft_k),
+            2 => 5,
+            3, 4 => 4,
+            else => 3,
+        };
 
         for (0..b_len) |bi| {
             const si = slot_ids[bi];
             const sl = &self.slots[si];
             verify_bufs[bi][0] = sl.next_tok;
 
-            const can_spec = (self.engine.config.draft_mode == .cascade or self.engine.config.draft_mode == .suffix) and
+            const can_spec = (self.engine.config.draft_mode == .cascade or self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .mtp) and
                 sl.req.mask == null and !sl.req.return_logprobs and sl.req.think_budget == null;
             if (!can_spec or hard_k_max == 0) continue;
 
@@ -928,7 +968,7 @@ pub const Qwen4ContinuousBatch = struct {
 
             if (sl.suffix) |*suf| {
                 const max_suf = @min(max_verify_m -| 1, @min(rem_gen, rem_ctx) -| 1);
-                const min_suf: usize = if (df_opt != null and sl.has_df_state) 3 else 2;
+                const min_suf: usize = if ((df_opt != null and sl.has_df_state) or (batch_use_mtp and sl.has_mtp_state)) 3 else 2;
                 if (max_suf >= min_suf) {
                     const prop = suf.propose(max_suf);
                     if (prop.shouldUse() and prop.len >= min_suf) {
@@ -952,6 +992,19 @@ pub const Qwen4ContinuousBatch = struct {
                     } else if (df_cap > 0 and !sl.df_k_ctrl.shouldSkipDraft()) {
                         want_k[bi] = sl.df_k_ctrl.draftLimit(df_cap);
                         slot_want_df[bi] = true;
+                    }
+                }
+            } else if (batch_use_mtp and sl.has_mtp_state) {
+                const mtp_cap = @min(mtp_batch_cap, slot_cap);
+                if (mtp_cap > 0) {
+                    if (b_len == 1) {
+                        if (!sl.df_k_ctrl.shouldSkipMtpDraft()) {
+                            want_k[bi] = sl.df_k_ctrl.mtpDraftDepth(mtp_cap);
+                            slot_want_mtp[bi] = true;
+                        }
+                    } else {
+                        want_k[bi] = mtp_cap;
+                        slot_want_mtp[bi] = true;
                     }
                 }
             }
@@ -981,16 +1034,37 @@ pub const Qwen4ContinuousBatch = struct {
         var df_batch_max_k: usize = 0;
         var merged_win: ?qwen38.dflash2.DFlash2DraftVocabWindow = null;
 
+        var mtp_req_slots: [MAX_BATCH_SLOTS]usize = undefined;
+        var mtp_req_bi: [MAX_BATCH_SLOTS]usize = undefined;
+        var mtp_req_acc: [MAX_BATCH_SLOTS][]const u32 = undefined;
+        var mtp_req_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
+        var mtp_req_samplings: [MAX_BATCH_SLOTS]?generation.SamplingConfig = undefined;
+        var mtp_req_rngs: [MAX_BATCH_SLOTS]?*generation.SplitMix64 = undefined;
+        var n_mtp_req: usize = 0;
+        var mtp_batch_max_k: usize = 0;
+        var mtp_merged_win: ?qwen38.dflash2.DFlash2DraftVocabWindow = null;
+
+        var mtp_ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
+        var mtp_ing_acc: [MAX_BATCH_SLOTS][]const u32 = undefined;
+        var mtp_ing_anchors: [MAX_BATCH_SLOTS]u32 = undefined;
+        var n_mtp_ing: usize = 0;
+
         for (0..b_len) |bi| {
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
             if (slot_used_suffix[bi]) {
                 if (alloc_k[bi] >= 2) {
                     slot_k[bi] = alloc_k[bi];
                 } else {
                     slot_used_suffix[bi] = false;
                 }
+                if (batch_use_mtp and sl.has_mtp_state) {
+                    mtp_ing_slots[n_mtp_ing] = si;
+                    mtp_ing_acc[n_mtp_ing] = sl.pending_mtp_accepted[0..sl.pending_mtp_accepted_len];
+                    mtp_ing_anchors[n_mtp_ing] = sl.next_tok;
+                    n_mtp_ing += 1;
+                }
             } else if (slot_want_df[bi] and alloc_k[bi] > 0) {
-                const si = slot_ids[bi];
-                const sl = &self.slots[si];
                 df_req_slots[n_df_req] = si;
                 df_req_bi[n_df_req] = bi;
                 df_req_anchors[n_df_req] = sl.next_tok;
@@ -1002,6 +1076,23 @@ pub const Qwen4ContinuousBatch = struct {
                 const w = sl.df_vocab_ctrl.currentWindow();
                 merged_win = if (merged_win) |mw| mergeVocabWindow(mw, w) else w;
                 n_df_req += 1;
+            } else if (slot_want_mtp[bi] and alloc_k[bi] > 0) {
+                mtp_req_slots[n_mtp_req] = si;
+                mtp_req_bi[n_mtp_req] = bi;
+                mtp_req_acc[n_mtp_req] = sl.pending_mtp_accepted[0..sl.pending_mtp_accepted_len];
+                mtp_req_anchors[n_mtp_req] = sl.next_tok;
+                const is_g = (sl.req.sampling.mode == .greedy);
+                mtp_req_samplings[n_mtp_req] = if (is_g) null else sl.req.sampling;
+                mtp_req_rngs[n_mtp_req] = if (is_g) null else &sl.spec_rng;
+                if (alloc_k[bi] > mtp_batch_max_k) mtp_batch_max_k = alloc_k[bi];
+                const w = sl.df_vocab_ctrl.currentWindow();
+                mtp_merged_win = if (mtp_merged_win) |mw| mergeVocabWindow(mw, w) else w;
+                n_mtp_req += 1;
+            } else if (batch_use_mtp and sl.has_mtp_state) {
+                mtp_ing_slots[n_mtp_ing] = si;
+                mtp_ing_acc[n_mtp_ing] = sl.pending_mtp_accepted[0..sl.pending_mtp_accepted_len];
+                mtp_ing_anchors[n_mtp_ing] = sl.next_tok;
+                n_mtp_ing += 1;
             }
         }
 
@@ -1049,15 +1140,37 @@ pub const Qwen4ContinuousBatch = struct {
                 const sl = &self.slots[si];
                 const avail = @min(df_out[di].len, alloc_k[bi]);
                 if (avail > 0) {
+                    const is_stoch = (sl.req.sampling.mode == .stochastic);
                     const k_take: usize = if (b_len == 1)
-                        sl.df_k_ctrl.resolveVerifyKForContext(df_out[di].slot_probs[0..avail], avail, saved_pos[bi])
+                        (if (is_stoch and df_out[di].top_k > 0)
+                            sl.df_k_ctrl.resolveDFlash2StochasticVerifyKForContext(
+                                df_out[di].slot_probs[0..avail],
+                                &df_out[di].topk_probs,
+                                df_out[di].top_k,
+                                avail,
+                                saved_pos[bi],
+                            )
+                        else
+                            sl.df_k_ctrl.resolveVerifyKForContext(df_out[di].slot_probs[0..avail], avail, saved_pos[bi]))
                     else blk: {
-                        // In B >= 2 MoE batches, trim hopeless tail drafts (cumulative prob < 0.08)
-                        // so novel slots don't bloat total M and expert fan-out for peer streams!
+                        // In B >= 2 MoE batches, trim hopeless tail drafts so novel slots don't bloat total M.
+                        // In stochastic mode, use nucleus-concentration-calibrated acceptance instead of raw top-1!
                         var k_keep: usize = 0;
                         var cum_p: f32 = 1.0;
+                        var chain_decay: f32 = 1.0;
+                        const emp = std.math.clamp(sl.df_k_ctrl.ema_df_step_acc, 0.35, 0.94);
                         for (0..avail) |j| {
-                            const p = if (std.math.isFinite(df_out[di].slot_probs[j])) df_out[di].slot_probs[j] else 0.0;
+                            const raw_p = if (std.math.isFinite(df_out[di].slot_probs[j])) df_out[di].slot_probs[j] else 0.0;
+                            const p: f32 = if (is_stoch and df_out[di].top_k > 0) sblk: {
+                                var n_eff: usize = 0;
+                                for (0..df_out[di].top_k) |tk_i| {
+                                    if (df_out[di].topk_probs[j][tk_i] > 0.0) n_eff += 1;
+                                }
+                                const conc: f32 = DFlash2VerifyKController.stochasticNucleusConc(raw_p, n_eff);
+                                const ep = std.math.clamp((0.60 * conc + 0.40 * emp) * chain_decay, 0.0, 0.98);
+                                chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 16) @as(f32, 0.88) else @as(f32, 0.78);
+                                break :sblk ep;
+                            } else raw_p;
                             cum_p *= p;
                             if (j == 0 and p < 0.12) break;
                             if (j > 0 and cum_p < 0.08) break;
@@ -1079,6 +1192,90 @@ pub const Qwen4ContinuousBatch = struct {
             try self.flushPendingBatchIngest();
         }
 
+        if (n_mtp_ing > 0) {
+            try sess.mtpIngestBatchSlots(mtp_ing_slots[0..n_mtp_ing], mtp_ing_acc[0..n_mtp_ing], mtp_ing_anchors[0..n_mtp_ing]);
+            for (0..n_mtp_ing) |ii| {
+                self.slots[mtp_ing_slots[ii]].pending_mtp_accepted_len = 0;
+            }
+        }
+
+        if (n_mtp_req > 0) {
+            const win: qwen38.dflash2.DFlash2DraftVocabWindow = mtp_merged_win orelse .full;
+            sess.setMtpDraftVocabWindow(win);
+            defer sess.setMtpDraftVocabWindow(.full);
+            var mtp_out: [MAX_BATCH_SLOTS]qwen4.Qwen4MetalSession.MtpStochasticDraftResult = undefined;
+            try sess.mtpDraftBatchSlotsMultiStep(
+                mtp_req_slots[0..n_mtp_req],
+                mtp_req_acc[0..n_mtp_req],
+                mtp_req_anchors[0..n_mtp_req],
+                mtp_batch_max_k,
+                mtp_req_samplings[0..n_mtp_req],
+                mtp_req_rngs[0..n_mtp_req],
+                mtp_out[0..n_mtp_req],
+            );
+            const step_ms: f64 = if (win.prefix_len == 0) MTP_DRAFT_STEP_MS_FULL else MTP_DRAFT_STEP_MS_TIGHT;
+            for (0..n_mtp_req) |di| {
+                const bi = mtp_req_bi[di];
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                sl.pending_mtp_accepted_len = 0;
+                const avail = @min(mtp_out[di].len, alloc_k[bi]);
+                if (avail > 0) {
+                    const is_stoch = (sl.req.sampling.mode == .stochastic);
+                    const k_take: usize = if (b_len == 1) blk: {
+                        const draft_ms = @as(f64, @floatFromInt(avail)) * step_ms;
+                        break :blk if (is_stoch)
+                            sl.df_k_ctrl.resolveMtpStochasticVerifyKForContextWithDraftMs(
+                                mtp_out[di].slot_probs[0..avail],
+                                mtp_out[di].topk_lens[0..avail],
+                                avail,
+                                saved_pos[bi],
+                                draft_ms,
+                            )
+                        else
+                            sl.df_k_ctrl.resolveMtpVerifyKForContextWithDraftMs(
+                                mtp_out[di].slot_probs[0..avail],
+                                avail,
+                                saved_pos[bi],
+                                false,
+                                draft_ms,
+                            );
+                    } else blk: {
+                        var k_keep: usize = 0;
+                        var cum_p: f32 = 1.0;
+                        var chain_decay: f32 = 1.0;
+                        const emp = std.math.clamp(sl.df_k_ctrl.ema_mtp_step_acc, 0.35, 0.94);
+                        for (0..avail) |j| {
+                            const raw_p = if (std.math.isFinite(mtp_out[di].slot_probs[j])) mtp_out[di].slot_probs[j] else 0.0;
+                            const ep: f32 = if (is_stoch) sblk: {
+                                const n_eff = mtp_out[di].topk_lens[j];
+                                const conc = DFlash2VerifyKController.stochasticNucleusConc(raw_p, n_eff);
+                                const v = std.math.clamp((0.60 * conc + 0.40 * emp) * chain_decay, 0.0, 0.98);
+                                chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 16) @as(f32, 0.88) else @as(f32, 0.78);
+                                break :sblk v;
+                            } else if (raw_p >= 0.20)
+                                @max(raw_p, @min(@as(f32, 0.95), @sqrt(raw_p) * (0.45 + 0.55 * emp)))
+                            else
+                                raw_p;
+                            cum_p *= ep;
+                            if (j == 0 and ep < 0.16) break;
+                            if (j > 0 and cum_p < 0.12) break;
+                            k_keep = j + 1;
+                        }
+                        break :blk k_keep;
+                    };
+                    if (k_take > 0) {
+                        @memcpy(verify_bufs[bi][1 .. 1 + k_take], mtp_out[di].tokens[0..k_take]);
+                        slot_k[bi] = k_take;
+                        slot_used_mtp[bi] = true;
+                        slot_mtp_res[bi] = mtp_out[di];
+                    } else if (b_len == 1) {
+                        sl.df_k_ctrl.recordMtpEarlyExit();
+                    }
+                }
+            }
+        }
+
         // Phase 2: Pack verification slices and run ONE 40-layer Qwen4 MoE verify pass!
         var tok_slices: [MAX_BATCH_SLOTS][]const u32 = undefined;
         var row_offs: [MAX_BATCH_SLOTS]usize = undefined;
@@ -1093,8 +1290,8 @@ pub const Qwen4ContinuousBatch = struct {
             self.engine.total_spec_proposed += slot_k[bi];
         }
 
-        // Pure M=1 fallback path when no slot has drafts AND DFlash-2 isn't capturing taps
-        if (!any_spec and df_opt == null and all_fast_greedy) {
+        // Pure M=1 fallback path when no slot has drafts AND neither DFlash-2 nor MTP is active
+        if (!any_spec and df_opt == null and !batch_use_mtp and all_fast_greedy) {
             var cur_toks: [MAX_BATCH_SLOTS]u32 = undefined;
             for (0..b_len) |bi| cur_toks[bi] = verify_bufs[bi][0];
             const argmax_toks = try sess.decodeBatchStepGreedy(slot_ids[0..b_len], cur_toks[0..b_len]);
@@ -1166,6 +1363,15 @@ pub const Qwen4ContinuousBatch = struct {
                         };
                     }
                     break :sblk sparse_dists[0..k_b];
+                } else if (k_b > 0 and slot_used_mtp[bi] and slot_mtp_res[bi].len >= k_b) mblk: {
+                    for (0..k_b) |j| {
+                        const nk = slot_mtp_res[bi].topk_lens[j];
+                        sparse_dists[j] = .{
+                            .ids = slot_mtp_res[bi].topk_ids[j][0..nk],
+                            .probs = slot_mtp_res[bi].topk_probs[j][0..nk],
+                        };
+                    }
+                    break :mblk sparse_dists[0..k_b];
                 } else null;
                 const v_out = try speculative.verifySparseStochasticFromTopK(
                     self.engine.allocator,
@@ -1193,6 +1399,15 @@ pub const Qwen4ContinuousBatch = struct {
                         };
                     }
                     break :sblk sparse_dists[0..k_b];
+                } else if (k_b > 0 and slot_used_mtp[bi] and slot_mtp_res[bi].len >= k_b) mblk: {
+                    for (0..k_b) |j| {
+                        const nk = slot_mtp_res[bi].topk_lens[j];
+                        sparse_dists[j] = .{
+                            .ids = slot_mtp_res[bi].topk_ids[j][0..nk],
+                            .probs = slot_mtp_res[bi].topk_probs[j][0..nk],
+                        };
+                    }
+                    break :mblk sparse_dists[0..k_b];
                 } else null;
                 const v_out = try speculative.verifySparseStochasticFromTopKWithSumExp(
                     self.engine.allocator,
@@ -1253,6 +1468,15 @@ pub const Qwen4ContinuousBatch = struct {
                             };
                         }
                         break :sblk sparse_dists[0..k_b];
+                    } else if (slot_used_mtp[bi] and slot_mtp_res[bi].len >= k_b) mblk: {
+                        for (0..k_b) |j| {
+                            const nk = slot_mtp_res[bi].topk_lens[j];
+                            sparse_dists[j] = .{
+                                .ids = slot_mtp_res[bi].topk_ids[j][0..nk],
+                                .probs = slot_mtp_res[bi].topk_probs[j][0..nk],
+                            };
+                        }
+                        break :mblk sparse_dists[0..k_b];
                     } else null;
                     const v_out = if (slot_has_pen) pblk: {
                         pen_recorded_in_verify = true;
@@ -1288,6 +1512,9 @@ pub const Qwen4ContinuousBatch = struct {
             if (slot_used_df[bi]) {
                 sl.df_k_ctrl.recordVerifiedStep(slot_df_eff_dl[bi], k_b, accepted, slot_df_cap[bi]);
             }
+            if (slot_used_mtp[bi]) {
+                sl.df_k_ctrl.recordMtpVerifiedStep(k_b, accepted, mtp_batch_cap);
+            }
 
             // Build coalesced emission burst (accepted drafts + bonus token, stopping cleanly on EOS / limits)
             var burst_toks: [QWEN4_MAX_VERIFY]u32 = undefined;
@@ -1311,6 +1538,13 @@ pub const Qwen4ContinuousBatch = struct {
 
             const commit_n = if (stop_idx) |stp| (1 + stp + 1) else (1 + emitted_drafts);
             try sess.commitBatchSlotVerify(si, commit_n);
+            if (batch_use_mtp and sl.has_mtp_state) {
+                const acc_keep = if (commit_n > 0) commit_n - 1 else 0;
+                if (acc_keep > 0) {
+                    @memcpy(sl.pending_mtp_accepted[0..acc_keep], verify_bufs[bi][1..commit_n]);
+                }
+                sl.pending_mtp_accepted_len = acc_keep;
+            }
 
             const will_emit_bonus = (stop_idx == null) and
                 (sl.emitted + burst_len < sl.req.max_new_tokens) and
@@ -1583,6 +1817,7 @@ pub const DFlash2VerifyKController = struct {
 
     cur_k: usize = 4,
     ema_df_accepted: f32 = 3.0,
+    ema_df_step_acc: f32 = 0.78,
     ema_mtp_accepted: f32 = 3.2,
     ema_mtp_step_acc: f32 = 0.78,
     mtp_cur_k: usize = 5,
@@ -1869,6 +2104,66 @@ pub const DFlash2VerifyKController = struct {
         return 0;
     }
 
+    pub inline fn stochasticNucleusConc(top1: f32, n_eff: usize) f32 {
+        const eff_n = if (n_eff > 0) n_eff else 8;
+        return if (eff_n <= 2)
+            @max(top1, 0.88)
+        else if (eff_n <= 6)
+            @max(top1, 0.80)
+        else if (eff_n <= 12)
+            @max(top1, 0.72)
+        else if (eff_n <= 20)
+            @max(top1, 0.62)
+        else if (eff_n < 30)
+            @max(top1, 0.50)
+        else
+            @max(top1, 0.40);
+    }
+
+    /// Nucleus-concentration-aware stochastic DFlash-2 verify width selector:
+    /// In lossless stochastic rejection sampling (`min(1, p_t(x) / p_d(x))`), expected acceptance tracks
+    /// `1 - TV(p_t, p_d)` rather than raw top-1 probability, preventing creative (`t=1.0, top_p=0.95`)
+    /// steps from over-truncating to M=1 when drafter and target share the same nucleus support.
+    pub fn resolveDFlash2StochasticVerifyKForContext(
+        self: *DFlash2VerifyKController,
+        slot_probs: []const f32,
+        topk_probs: *const [qwen38.dflash2.MAX_DFLASH2_BLOCK][qwen38.dflash2.MAX_DFLASH2_TOP_K]f64,
+        top_k: usize,
+        max_k: usize,
+        ctx_len: usize,
+    ) usize {
+        const avail = @min(@min(slot_probs.len, max_k), VERIFY_STEP_TIME_MS.len - 1);
+        if (avail == 0) return 0;
+
+        var eff_probs: [VERIFY_STEP_TIME_MS.len - 1]f32 = undefined;
+        const emp = std.math.clamp(self.ema_df_step_acc, 0.35, 0.94);
+        var chain_decay: f32 = 1.0;
+        const lim_tk = @min(top_k, qwen38.dflash2.MAX_DFLASH2_TOP_K);
+        for (0..avail) |i| {
+            const raw = slot_probs[i];
+            const top1 = if (std.math.isFinite(raw)) std.math.clamp(raw, 0.0, 1.0) else 0.0;
+            var n_eff: usize = 0;
+            for (0..lim_tk) |tk_i| {
+                if (topk_probs[i][tk_i] > 0.0) n_eff += 1;
+            }
+            const conc_acc = stochasticNucleusConc(top1, n_eff);
+            eff_probs[i] = std.math.clamp((0.60 * conc_acc + 0.40 * emp) * chain_decay, 0.0, 0.98);
+            chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 16) @as(f32, 0.88) else @as(f32, 0.78);
+        }
+
+        const k_star = @min(avail, selectOptimalVerifyKForContext(eff_probs[0..avail], ctx_len));
+        if (k_star > 0) {
+            self.early_exit_streak = 0;
+            return k_star;
+        }
+        if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
+            self.early_exit_streak = 0;
+            return 1;
+        }
+        self.early_exit_streak += 1;
+        return 0;
+    }
+
     pub fn resolveVerifyK(self: *DFlash2VerifyKController, slot_probs: []const f32, max_k: usize) usize {
         return self.resolveVerifyKForContext(slot_probs, max_k, 0);
     }
@@ -1876,6 +2171,7 @@ pub const DFlash2VerifyKController = struct {
     pub fn recordEarlyExit(self: *DFlash2VerifyKController, max_k: usize) void {
         if (max_k == 0) return;
         self.ema_df_accepted = 0.70 * self.ema_df_accepted;
+        self.ema_df_step_acc = 0.70 * self.ema_df_step_acc + 0.30 * 0.15;
         self.long_ctx_df_hot = false;
         self.consecutive_zeros += 1;
         self.novel_miss_streak += 1;
@@ -1904,6 +2200,11 @@ pub const DFlash2VerifyKController = struct {
             return;
         }
         self.ema_df_accepted = 0.70 * self.ema_df_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
+        const obs_df_step_acc: f32 = if (draft_len > 0 and accepted >= draft_len)
+            @min(@as(f32, 0.96), @as(f32, @floatFromInt(draft_len)) / (@as(f32, @floatFromInt(draft_len)) + 0.5))
+        else
+            @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(accepted + 1));
+        self.ema_df_step_acc = 0.70 * self.ema_df_step_acc + 0.30 * obs_df_step_acc;
         if (accepted >= 4) {
             self.long_ctx_df_hot = true;
             self.mtp_active = false;
@@ -3379,6 +3680,16 @@ pub const Qwen4ServeEngine = struct {
                                     }
                                 }
                             }
+                            var handover_mtp = false;
+                            if (has_mtp_decl) {
+                                if (has_mtp and mtp_synced) {
+                                    if (pending_mtp_accepted_len > 0) {
+                                        try sess.mtpIngestBatch(0, pending_mtp_accepted[0..pending_mtp_accepted_len], false);
+                                        pending_mtp_accepted_len = 0;
+                                    }
+                                    handover_mtp = true;
+                                }
+                            }
                             try self.session.copyFromSessionToBatchSlot(0, sess);
                             ho.* = .{
                                 .slot_idx = 0,
@@ -3389,6 +3700,7 @@ pub const Qwen4ServeEngine = struct {
                                 .df_vocab_ctrl = df_vocab_ctrl,
                                 .df_k_ctrl = df_k_ctrl,
                                 .has_df_state = handover_df,
+                                .has_mtp_state = handover_mtp,
                                 .cached_tokens = cached_tokens,
                                 .emitted = emitted,
                                 .next_tok = next_tok,
@@ -3645,7 +3957,16 @@ pub const Qwen4ServeEngine = struct {
                             );
                         }
                         const avail_df = @min(step_df_res.len, eff_dl);
-                        draft_len = df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, sess.pos);
+                        draft_len = if (!greedy and step_df_res.top_k > 0)
+                            df_k_ctrl.resolveDFlash2StochasticVerifyKForContext(
+                                step_df_res.slot_probs[0..avail_df],
+                                &step_df_res.topk_probs,
+                                step_df_res.top_k,
+                                avail_df,
+                                sess.pos,
+                            )
+                        else
+                            df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, sess.pos);
                         if (draft_len > 0) {
                             @memcpy(draft_buf[0..draft_len], step_df_res.slice()[0..draft_len]);
                             used_dflash2 = true;

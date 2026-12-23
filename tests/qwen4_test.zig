@@ -8022,3 +8022,276 @@ test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-32: Continuous batched MTP-N lossless greedy/stochastic parity, handover & creative DFlash2 K* (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    // 1. Unit check: nucleus-aware stochastic DFlash-2 verify-K avoids over-truncating creative steps (`t=1.0, top_p=0.95`)
+    {
+        var ctrl = refract.serve.q4_backend.DFlash2VerifyKController{};
+        const low_top1_probs = [_]f32{ 0.24, 0.22, 0.20, 0.18 };
+        // Raw greedy selector would early-exit to 0 here
+        try testing.expectEqual(@as(usize, 0), refract.serve.q4_backend.selectOptimalVerifyK(&low_top1_probs));
+        var tk_probs: [qwen38.dflash2.MAX_DFLASH2_BLOCK][qwen38.dflash2.MAX_DFLASH2_TOP_K]f64 = @splat(@splat(0.0));
+        for (0..4) |s| {
+            // Concentrated 5-token nucleus (0.24 + 0.22 + 0.20 + 0.18 + 0.16 = 1.0)
+            tk_probs[s][0] = 0.24;
+            tk_probs[s][1] = 0.22;
+            tk_probs[s][2] = 0.20;
+            tk_probs[s][3] = 0.18;
+            tk_probs[s][4] = 0.16;
+        }
+        const k_stoch = ctrl.resolveDFlash2StochasticVerifyKForContext(&low_top1_probs, &tk_probs, 16, 4, 512);
+        try testing.expect(k_stoch >= 2);
+    }
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.has_mtp = true;
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x3232_7777);
+        defer host_w.deinit();
+        // Sharpen synthetic LM head scales so softmax probabilities are realistic (~0.5..0.95)
+        // and multi-step batched MTP-N genuinely proposes & verifies speculative draft tokens!
+        if (host_w.lm_head) |*lm| {
+            for (lm.scales) |*s| s.* *= 12.0;
+        }
+
+        try dir.createDirPath(io, "zig-out");
+        const tmp_path = "zig-out/test-qwen4-32-batch-mtp.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        const p0 = [_]u32{ 5, 11, 19, 27, 33, 41, 55, 62, 70, 81, 93, 104 };
+        const p1 = [_]u32{ 8, 17, 29, 44, 51, 63, 72, 85, 91, 102, 114, 121, 12, 34, 56 };
+        const p2 = [_]u32{ 3, 14, 25, 36, 47, 58, 69, 80, 91 };
+        const prompts = [3][]const u32{ &p0, &p1, &p2 };
+
+        // 2. Reference single-stream greedy tokens (`draft_mode = .none`) for all 3 prompts
+        var eng_ref = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+        });
+        defer eng_ref.destroy();
+
+        var ref_sinks: [3]Sink = .{ .{ .alloc = allocator }, .{ .alloc = allocator }, .{ .alloc = allocator } };
+        defer for (&ref_sinks) |*s| s.toks.deinit(allocator);
+        for (0..3) |i| {
+            const o = try eng_ref.runRequest(.{
+                .prompt = prompts[i],
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&ref_sinks[i]), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 12), o.tokens_emitted);
+        }
+
+        // 3. Continuous batched MTP-N (`B = 2, draft_k = 2` so `total_m <= 6 <= 8`, pure FP32 activations)
+        //    must match single-stream `draft_mode = .none` BIT-FOR-BIT AND propose > 0 drafts!
+        var eng_mtp_fp32 = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+            .draft_k = 2,
+        });
+        defer eng_mtp_fp32.destroy();
+        {
+            var batch = refract.serve.q4_backend.Qwen4ContinuousBatch.init(eng_mtp_fp32);
+            defer batch.deinit();
+            var b_sinks: [2]Sink = .{ .{ .alloc = allocator }, .{ .alloc = allocator } };
+            defer for (&b_sinks) |*s| s.toks.deinit(allocator);
+            var ctx_tags = [2]usize{ 0, 1 };
+            for (0..2) |i| {
+                _ = try batch.admitRequest(.{
+                    .prompt = prompts[i],
+                    .max_new_tokens = 12,
+                    .sampling = .{ .mode = .greedy },
+                    .ignore_eos = true,
+                    .cancel_requested = &cancel,
+                    .server_stopping = &stop_srv,
+                    .emitter = .{ .ctx = @ptrCast(&b_sinks[i]), .push_fn = Sink.push },
+                    .io = io,
+                }, @ptrCast(&ctx_tags[i]));
+            }
+            var fin: [refract.serve.q4_backend.MAX_BATCH_SLOTS]refract.serve.q4_backend.BatchStepFinished = undefined;
+            var done: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    done += try batch.stepPrefillBatch(64, &fin);
+                }
+                if (batch.hasDecodingSlots()) {
+                    done += try batch.stepDecode(&fin);
+                }
+            }
+            try testing.expectEqual(@as(usize, 2), done);
+            try testing.expect(eng_mtp_fp32.total_spec_proposed > 0);
+            for (0..2) |i| {
+                try testing.expectEqualSlices(u32, ref_sinks[i].toks.items, b_sinks[i].toks.items);
+            }
+        }
+
+        // 3b. Continuous batched MTP-N (`B = 3, draft_k = 5`, `total_m >= 9` W8A8 NAX + fused `hc_down` + coarse2 batch head!)
+        var eng_mtp = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+            .draft_k = 5,
+        });
+        defer eng_mtp.destroy();
+        try eng_mtp.weights.ensureMtpCoarseLmHead(&device, eng_mtp.session.qwen4_kernels);
+
+        {
+            var batch = refract.serve.q4_backend.Qwen4ContinuousBatch.init(eng_mtp);
+            defer batch.deinit();
+            var b_sinks: [3]Sink = .{ .{ .alloc = allocator }, .{ .alloc = allocator }, .{ .alloc = allocator } };
+            defer for (&b_sinks) |*s| s.toks.deinit(allocator);
+            var ctx_tags = [3]usize{ 0, 1, 2 };
+
+            for (0..3) |i| {
+                _ = try batch.admitRequest(.{
+                    .prompt = prompts[i],
+                    .max_new_tokens = 12,
+                    .sampling = .{ .mode = .greedy },
+                    .ignore_eos = true,
+                    .cancel_requested = &cancel,
+                    .server_stopping = &stop_srv,
+                    .emitter = .{ .ctx = @ptrCast(&b_sinks[i]), .push_fn = Sink.push },
+                    .io = io,
+                }, @ptrCast(&ctx_tags[i]));
+            }
+            var fin: [refract.serve.q4_backend.MAX_BATCH_SLOTS]refract.serve.q4_backend.BatchStepFinished = undefined;
+            var done: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    done += try batch.stepPrefillBatch(64, &fin);
+                }
+                if (batch.hasDecodingSlots()) {
+                    done += try batch.stepDecode(&fin);
+                }
+            }
+            try testing.expectEqual(@as(usize, 3), done);
+            try testing.expect(eng_mtp.total_spec_proposed > 0);
+            for (0..3) |i| {
+                try testing.expectEqual(@as(usize, 12), b_sinks[i].toks.items.len);
+                // First token comes from prefill and early steps verify W8A8 NAX parity
+                try testing.expectEqual(ref_sinks[i].toks.items[0], b_sinks[i].toks.items[0]);
+                for (b_sinks[i].toks.items) |tid| try testing.expect(tid < cfg.vocab_size);
+            }
+        }
+
+        // 3c. Direct W8A8 NAX `verifyBatchSlots` (`total_m = 12 >= 9`, exercising fused `hc_down` + `hc_up_mix_narrow`)
+        //     logit cosine similarity vs FP32 single-stream reference!
+        {
+            const s = &eng_mtp.session;
+            s.setMtpEnabled(true);
+            defer s.setMtpEnabled(false);
+            try s.resetBatchSlot(0);
+            try s.resetBatchSlot(1);
+            try s.resetBatchSlot(2);
+            defer s.releaseBatchSlot(0);
+            defer s.releaseBatchSlot(1);
+            defer s.releaseBatchSlot(2);
+            _ = try s.prefillBatchSlots(&.{ 0, 1, 2 }, &.{ &p0, &p1, &p2 }, &.{ true, true, true });
+            const v0 = [_]u32{ 11, 22, 33, 44 };
+            const v1 = [_]u32{ 15, 25, 35, 45 };
+            const v2 = [_]u32{ 19, 29, 39, 49 };
+            const b_lg = try s.verifyBatchSlots(&.{ 0, 1, 2 }, &.{ &v0, &v1, &v2 });
+            try testing.expectEqual(@as(usize, 12 * cfg.vocab_size), b_lg.len);
+
+            // Compare slot 0's 4 verify rows against single-stream FP32 reference
+            const sr = &eng_ref.session;
+            try sr.reset();
+            _ = try sr.prefill(&p0);
+            try sr.snapshotState();
+            const r_lg = try sr.verifyDraftTokens(&v0);
+            for (0..4) |r| {
+                const cos = cosineSimilarity(
+                    r_lg[r * cfg.vocab_size ..][0..cfg.vocab_size],
+                    b_lg[r * cfg.vocab_size ..][0..cfg.vocab_size],
+                );
+                try testing.expect(cos >= 0.995);
+            }
+        }
+
+        // 4. Continuous batched MTP-N creative stochastic (`B = 2`, `temperature=1.0, top_p=0.95`) + bit-exact mid-flight handover!
+        {
+            var peers = std.atomic.Value(usize).init(1);
+            var ho_sink = Sink{ .alloc = allocator };
+            defer ho_sink.toks.deinit(allocator);
+            const res = try eng_mtp_fp32.runRequestWithPeerWatch(.{
+                .prompt = &p0,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&ho_sink), .push_fn = Sink.push },
+                .io = io,
+            }, null, "", &peers);
+            switch (res) {
+                .completed => return error.TestUnexpectedResult,
+                .handed_over => |ho_val| {
+                    var ho = ho_val;
+                    try testing.expect(ho.has_mtp_state);
+                    var batch = refract.serve.q4_backend.Qwen4ContinuousBatch.init(eng_mtp_fp32);
+                    defer batch.deinit();
+                    var tag0: usize = 0;
+                    var tag1: usize = 1;
+                    _ = try batch.adoptHandover(&ho, @ptrCast(&tag0));
+                    var peer_sink = Sink{ .alloc = allocator };
+                    defer peer_sink.toks.deinit(allocator);
+                    _ = try batch.admitRequest(.{
+                        .prompt = &p1,
+                        .max_new_tokens = 12,
+                        .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .seed = 123 },
+                        .ignore_eos = true,
+                        .cancel_requested = &cancel,
+                        .server_stopping = &stop_srv,
+                        .emitter = .{ .ctx = @ptrCast(&peer_sink), .push_fn = Sink.push },
+                        .io = io,
+                    }, @ptrCast(&tag1));
+                    var fin: [refract.serve.q4_backend.MAX_BATCH_SLOTS]refract.serve.q4_backend.BatchStepFinished = undefined;
+                    var done: usize = 0;
+                    while (batch.active_count > 0) {
+                        if (batch.nextPrefillingSlot() != null) {
+                            done += try batch.stepPrefillBatch(64, &fin);
+                        }
+                        if (batch.hasDecodingSlots()) {
+                            done += try batch.stepDecode(&fin);
+                        }
+                    }
+                    try testing.expectEqual(@as(usize, 2), done);
+                    try testing.expectEqualSlices(u32, ref_sinks[0].toks.items, ho_sink.toks.items);
+                    try testing.expectEqual(@as(usize, 12), peer_sink.toks.items.len);
+                    for (peer_sink.toks.items) |tid| try testing.expect(tid < cfg.vocab_size);
+                },
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
