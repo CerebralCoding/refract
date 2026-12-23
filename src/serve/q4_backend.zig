@@ -947,8 +947,8 @@ pub const Qwen4ContinuousBatch = struct {
         const batch_use_mtp = self.useMtp();
         const mtp_batch_cap: usize = switch (b_len) {
             1 => @min(DFlash2VerifyKController.MTP_MAX_K, self.engine.config.draft_k),
-            2 => 6,
-            3, 4 => 5,
+            2 => 5,
+            3, 4 => 4,
             else => 4,
         };
 
@@ -1003,7 +1003,7 @@ pub const Qwen4ContinuousBatch = struct {
                             slot_want_mtp[bi] = true;
                         }
                     } else {
-                        want_k[bi] = @min(mtp_cap, @max(@as(usize, 2), sl.df_k_ctrl.mtpDraftDepth(mtp_cap)));
+                        want_k[bi] = mtp_cap;
                         slot_want_mtp[bi] = true;
                     }
                 }

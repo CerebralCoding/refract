@@ -8410,20 +8410,27 @@ test "QWEN4-33: Wave 2 M=17..64 single-read NAX, 128x128 SG8, TILE_M=64 MoE, Bit
 
         // 2. Wave 2 NAX M=17..64 single-read linear, stacked4, hc_inject, lm_head_argmax, 128x128 SG8, & TILE_M=64 MoE
         if (q4_k.has_nax and i8_k.hasW8A8Nax()) {
-            // 2a. M=35 single-read linear, stacked4, hc_inject, and lm_head_argmax
-            {
-                const m: usize = 35;
+            // 2a. M=27 (32x32 4-SG Split-K) & M=45 (64x32 8-SG Split-K) single-read linear, padded stacked4, hc_inject, lm_head_argmax (padded & unpadded x_i8!)
+            for ([_]struct { m: usize, pad_x: bool }{
+                .{ .m = 27, .pad_x = true },
+                .{ .m = 27, .pad_x = false },
+                .{ .m = 45, .pad_x = true },
+                .{ .m = 45, .pad_x = false },
+            }) |tc| {
+                const m: usize = tc.m;
                 const k: usize = 512;
                 const n: usize = 4096;
-                const x_i8 = try allocator.alloc(i8, m * k);
+                const x_rows: usize = if (tc.pad_x) std.mem.alignForward(usize, m, 32) else m;
+                const x_i8 = try allocator.alloc(i8, x_rows * k);
                 defer allocator.free(x_i8);
+                @memset(x_i8, 0);
                 const x_sc = try allocator.alloc(f32, m);
                 defer allocator.free(x_sc);
                 const w_i8 = try allocator.alloc(i8, n * k);
                 defer allocator.free(w_i8);
                 const w_sc = try allocator.alloc(f32, n);
                 defer allocator.free(w_sc);
-                for (x_i8) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -60, 60));
+                for (x_i8[0 .. m * k]) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -60, 60));
                 for (x_sc) |*v| v.* = 0.01 + rand.float(f32) * 0.04;
                 for (w_i8) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -60, 60));
                 for (w_sc) |*v| v.* = 0.01 + rand.float(f32) * 0.04;
@@ -8446,7 +8453,7 @@ test "QWEN4-33: Wave 2 M=17..64 single-read NAX, 128x128 SG8, TILE_M=64 MoE, Bit
                 var b_got = try device.allocShared(m * n * 4);
                 defer b_got.deinit();
 
-                const n_tiles = (n + 63) / 64;
+                const n_tiles = (n + 31) / 32;
                 var b_pvals = try device.allocShared(m * n_tiles * 4);
                 defer b_pvals.deinit();
                 var b_pids = try device.allocShared(m * n_tiles * 4);

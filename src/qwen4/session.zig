@@ -8542,7 +8542,8 @@ pub const Qwen4MetalSession = struct {
         m: usize,
     ) MetalError!void {
         if (self.useW8A8Nax(m)) {
-            if (((m >= 17 and m <= 47) or (m >= 48 and m <= 64 and w.rows_per_expert >= 4096)) and
+            if (m >= 17 and m <= 47 and
+                self.qwen4_kernels.matmul_i8_w8a8_nax_pc_m32_sk4_f32 != null and
                 self.qwen4_kernels.matmul_i8_w8a8_nax_pc_m64_f32 != null)
             {
                 try self.qwen4_kernels.encodeMatmulI8W8A8NaxM64F32(
@@ -8625,10 +8626,10 @@ pub const Qwen4MetalSession = struct {
         m: usize,
     ) MetalError!void {
         const scratch = &self.verify_logits_buf.?;
-        const use_m64_lm = m >= 17 and m <= 64 and (lm.rows_per_expert % 64) == 0 and
+        const use_m64_lm = m >= 17 and m <= 64 and (lm.rows_per_expert % 32) == 0 and
+            self.qwen4_kernels.lm_head_argmax_w8a8_nax_m32_sk4_f32 != null and
             self.qwen4_kernels.lm_head_argmax_w8a8_nax_m64_f32 != null;
-        const tile_div: usize = if (use_m64_lm) 64 else 32;
-        const num_tiles = (lm.rows_per_expert + tile_div - 1) / tile_div;
+        const num_tiles = (lm.rows_per_expert + 31) / 32;
         const vals_bytes = std.mem.alignForward(usize, m * num_tiles * @sizeOf(f32), 256);
         const ids_bytes = m * num_tiles * @sizeOf(u32);
         if (self.canUseLmHeadNax16x64(lm, m) and
@@ -15202,8 +15203,8 @@ pub const Qwen4MetalSession = struct {
 
         if (use_sparse_pair_moe) {
             const can_fuse_topk_sort = (cfg.num_experts <= 256 and cfg.num_experts_per_tok <= 32);
-            // Wave 1: Overlap FP16 input rotation (2x less x_rot BW!) with BF16 router projection
-            try self.qwen4_kernels.encodeRotateHint8B256F16(enc, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.x_rot_buf), seq_len, d, HINT8_SEED);
+            // Wave 1: Overlap FP32 input rotation (L2-resident, zero FP16 unpack!) with BF16 router projection
+            try self.int8_kernels.encodeRotateHint8B256(enc, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.x_rot_buf), seq_len, d, HINT8_SEED);
             if (can_fuse_topk_sort) {
                 try self.qwen4_kernels.encodeMoeRouterProjOnly(
                     enc,
@@ -15235,7 +15236,7 @@ pub const Qwen4MetalSession = struct {
             }
             enc.memoryBarrier();
 
-            // Wave 2: Fused TopK + Bucket-Sort (kills 40 barriers/step!) || Single-dispatch 2D FP16-in Shared SwiGLU
+            // Wave 2: Fused TopK + Bucket-Sort (kills 40 barriers/step!) || Single-dispatch 2D FP32-in Shared SwiGLU
             if (can_fuse_topk_sort) {
                 try self.qwen4_kernels.encodeMoeRouterTopkBucketSortSparse(
                     enc,
@@ -15281,8 +15282,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 3: FP16-in Indirect Sparse-Pair Bucketed Routed Gate+Up+SiLU || Shared Down Prep
-            try self.qwen4_kernels.encodeMoeSparseGateUpSiluH8F16InIndirect(
+            // Wave 3: FP32-in Indirect Sparse-Pair Bucketed Routed Gate+Up+SiLU || Shared Down Prep
+            try self.qwen4_kernels.encodeMoeSparseGateUpSiluH8Indirect(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
                 BufferSlice.whole(&self.moe_exp_offsets),
@@ -15392,7 +15393,7 @@ pub const Qwen4MetalSession = struct {
             const use_fused_moe_gu_fwht = cfg.moe_intermediate_size == 512 and
                 self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc != null;
             const use_moe_tile64 = use_fused_moe_gu_fwht and
-                seq_len >= 1024 and
+                seq_len >= 4096 and
                 self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_m64_pc != null and
                 self.qwen4_kernels.moe_grouped_down_w8a8_nax_m64_pc != null;
 

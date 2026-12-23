@@ -774,9 +774,13 @@ pub const Qwen4KernelLib = struct {
     moe_sparse_gate_up_silu_h8_f16in: Pipeline,
     moe_sparse_down_h8_f16: Pipeline,
     shared_swiglu_batch_h8_f16in_f32: Pipeline,
+    matmul_i8_w8a8_nax_pc_m32_sk4_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_m64_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_stacked4_m32_sk4_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_stacked4_m64_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_m32_sk4_hc_inject_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_m64_hc_inject_f32: ?Pipeline,
+    lm_head_argmax_w8a8_nax_m32_sk4_f32: ?Pipeline,
     lm_head_argmax_w8a8_nax_m64_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_128x128_sg8_stacked4_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_128x128_sg8_hc_inject_f16: ?Pipeline,
@@ -1115,9 +1119,13 @@ pub const Qwen4KernelLib = struct {
             .{ .fn_name = "qwen4_moe_sparse_gate_up_silu_h8_f16in", .dst_req = &lib.moe_sparse_gate_up_silu_h8_f16in },
             .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_m64_pc", .dst_opt = &lib.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_m64_pc, .enabled = supports_nax },
             .{ .fn_name = "qwen4_moe_grouped_down_w8a8_nax_m64_pc", .dst_opt = &lib.moe_grouped_down_w8a8_nax_m64_pc, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_m32_sk4_f32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_m32_sk4_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_m64_f32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_m64_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_stacked4_m32_sk4_f32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_stacked4_m32_sk4_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_stacked4_m64_f32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_stacked4_m64_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_m32_sk4_hc_inject_f32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_m32_sk4_hc_inject_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_m64_hc_inject_f32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_m64_hc_inject_f32, .enabled = supports_nax },
+            .{ .fn_name = "qwen4_lm_head_argmax_w8a8_nax_m32_sk4_f32", .dst_opt = &lib.lm_head_argmax_w8a8_nax_m32_sk4_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_lm_head_argmax_w8a8_nax_m64_f32", .dst_opt = &lib.lm_head_argmax_w8a8_nax_m64_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_128x128_sg8_stacked4_f32", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_128x128_sg8_stacked4_f32, .enabled = supports_nax },
             .{ .fn_name = "qwen4_matmul_i8_w8a8_nax_pc_128x128_sg8_hc_inject_f16", .dst_opt = &lib.matmul_i8_w8a8_nax_pc_128x128_sg8_hc_inject_f16, .enabled = supports_nax },
@@ -1241,9 +1249,13 @@ pub const Qwen4KernelLib = struct {
         if (self.matmul_i8_w8a8_nax_pc_128x128_sg8_hc_inject_f16) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_128x128_sg8_stacked4_f32) |*p| p.deinit();
         if (self.lm_head_argmax_w8a8_nax_m64_f32) |*p| p.deinit();
+        if (self.lm_head_argmax_w8a8_nax_m32_sk4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_m64_hc_inject_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_m32_sk4_hc_inject_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_stacked4_m64_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_stacked4_m32_sk4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_m64_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_m32_sk4_f32) |*p| p.deinit();
         self.shared_swiglu_batch_h8_f16in_f32.deinit();
         self.moe_sparse_down_h8_f16.deinit();
         self.moe_sparse_gate_up_silu_h8_f16in.deinit();
@@ -2260,11 +2272,22 @@ pub const Qwen4KernelLib = struct {
             .hc_count = @intCast(hc_count),
         };
         if (m >= 17 and m <= 64 and (n % 32) == 0) {
-            if (self.matmul_i8_w8a8_nax_pc_m64_hc_inject_f32) |*pipe_m64| {
+            const is_m32 = (m <= 32);
+            const pipe_opt = if (is_m32) self.matmul_i8_w8a8_nax_pc_m32_sk4_hc_inject_f32 else self.matmul_i8_w8a8_nax_pc_m64_hc_inject_f32;
+            if (pipe_opt) |pipe_sk| {
+                const padded_m = std.mem.alignForward(usize, m, 32);
+                const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
+                const x_pad_bit: u32 = if (x_avail >= padded_m * k) 0x8000_0000 else 0;
+                const sk_params = NarrowHcInjectParams{
+                    .m = @intCast(m),
+                    .n = @intCast(n),
+                    .k = @intCast(k),
+                    .hc_count = @as(u32, @intCast(hc_count)) | x_pad_bit,
+                };
                 try enc.dispatchThreadgroups(
-                    pipe_m64,
+                    &pipe_sk,
                     .{ @intCast((n + 31) / 32), 1, 1 },
-                    .{ 64, 1, 1 },
+                    .{ if (is_m32) 128 else 256, 1, 1 },
                     &.{
                         x_i8.binding(0),
                         x_scales.binding(1),
@@ -2273,7 +2296,7 @@ pub const Qwen4KernelLib = struct {
                         hc_inject.binding(4),
                         hyper.binding(5),
                     },
-                    &.{BytesBinding.fromValue(NarrowHcInjectParams, &params, 6)},
+                    &.{BytesBinding.fromValue(NarrowHcInjectParams, &sk_params, 6)},
                 );
                 return;
             }
@@ -2344,17 +2367,24 @@ pub const Qwen4KernelLib = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
-        const pipe = &(self.matmul_i8_w8a8_nax_pc_m64_f32 orelse return error.FunctionNotFound);
+        const is_m32 = (m <= 32);
+        const pipe = if (is_m32)
+            &(self.matmul_i8_w8a8_nax_pc_m32_sk4_f32 orelse return error.FunctionNotFound)
+        else
+            &(self.matmul_i8_w8a8_nax_pc_m64_f32 orelse return error.FunctionNotFound);
+        const padded_m = std.mem.alignForward(usize, m, 32);
+        const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
+        const x_pad_bit: u32 = if (x_avail >= padded_m * k) 0x8000_0000 else 0;
         const params = NarrowHcInjectParams{
             .m = @intCast(m),
             .n = @intCast(n),
             .k = @intCast(k),
-            .hc_count = 0,
+            .hc_count = x_pad_bit,
         };
         try enc.dispatchThreadgroups(
             pipe,
-            .{ @intCast((n + 63) / 64), 1, 1 },
-            .{ 64, 1, 1 },
+            .{ @intCast((n + 31) / 32), 1, 1 },
+            .{ if (is_m32) 128 else 256, 1, 1 },
             &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), out.binding(4) },
             &.{BytesBinding.fromValue(NarrowHcInjectParams, &params, 5)},
         );
@@ -2377,6 +2407,12 @@ pub const Qwen4KernelLib = struct {
         slice_rows: [4]usize,
         scale_elem_offsets: [4]usize,
     ) MetalError!bool {
+        if (m < 17 or m > 47) return false;
+        const is_m32 = (m <= 32);
+        const pipe = if (is_m32)
+            &(self.matmul_i8_w8a8_nax_pc_stacked4_m32_sk4_f32 orelse return false)
+        else
+            &(self.matmul_i8_w8a8_nax_pc_stacked4_m64_f32 orelse return false);
         var total_n: usize = 0;
         var sr: [4]u32 = .{ 0, 0, 0, 0 };
         var so: [4]u32 = .{ 0, 0, 0, 0 };
@@ -2385,6 +2421,8 @@ pub const Qwen4KernelLib = struct {
             so[i] = @intCast(scale_elem_offsets[i]);
             total_n += slice_rows[i];
         }
+        const padded_m = std.mem.alignForward(usize, m, 32);
+        const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
         const params = InlineStackedHint8Params{
             .m = @intCast(m),
             .k = @intCast(k),
@@ -2393,23 +2431,19 @@ pub const Qwen4KernelLib = struct {
             .slice_rows = sr,
             .scale_offsets = so,
             .seed = config_mod.HINT8_SEED,
+            ._pad0 = if (x_avail >= padded_m * k) 1 else 0,
         };
         const o1 = out1 orelse out0;
         const o2 = out2 orelse out0;
         const o3 = out3 orelse out0;
-        if (m >= 17 and m <= 47) {
-            if (self.matmul_i8_w8a8_nax_pc_stacked4_m64_f32) |*pipe_m64| {
-                try enc.dispatchThreadgroups(
-                    pipe_m64,
-                    .{ @intCast((total_n + 63) / 64), 1, 1 },
-                    .{ 64, 1, 1 },
-                    &.{ x_i8.binding(0), x_scales.binding(1), w_stacked.binding(2), s_stacked.binding(3), out0.binding(4), o1.binding(5), o2.binding(6), o3.binding(7) },
-                    &.{BytesBinding.fromValue(InlineStackedHint8Params, &params, 8)},
-                );
-                return true;
-            }
-        }
-        return false;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast((total_n + 31) / 32), 1, 1 },
+            .{ if (is_m32) 128 else 256, 1, 1 },
+            &.{ x_i8.binding(0), x_scales.binding(1), w_stacked.binding(2), s_stacked.binding(3), out0.binding(4), o1.binding(5), o2.binding(6), o3.binding(7) },
+            &.{BytesBinding.fromValue(InlineStackedHint8Params, &params, 8)},
+        );
+        return true;
     }
 
     pub fn encodeHcMixReduce(
@@ -5245,7 +5279,7 @@ pub const Qwen4KernelLib = struct {
         top_k: usize,
     ) MetalError!void {
         const gx_gu: u32 = @intCast((moe_ff + 7) / 8);
-        const gx_down: u32 = @intCast((d + 15) / 16);
+        const gx_down: u32 = @intCast((d + 7) / 8);
         const packed_gx: u32 = (gx_gu & 0x3FF) | ((gx_down & 0x3FF) << 10) | (@as(u32, 1) << 20);
         const params = MoeRouterParams{
             .m = @intCast(m),
@@ -5285,7 +5319,7 @@ pub const Qwen4KernelLib = struct {
         top_k: usize,
     ) MetalError!void {
         const gx_gu: u32 = @intCast((moe_ff + 7) / 8);
-        const gx_down: u32 = @intCast((d + 15) / 16);
+        const gx_down: u32 = @intCast((d + 7) / 8);
         const packed_gx: u32 = (gx_gu & 0x3FF) | ((gx_down & 0x3FF) << 10) | (@as(u32, 1) << 20);
         const params = MoeRouterParams{
             .m = @intCast(m),
@@ -8453,18 +8487,25 @@ pub const Qwen4KernelLib = struct {
         k: usize,
     ) MetalError!void {
         if (m == 0) return;
-        const pipe = &(self.lm_head_argmax_w8a8_nax_m64_f32 orelse return error.FunctionNotFound);
-        const num_tiles: usize = (n + 63) / 64;
+        const is_m32 = (m <= 32);
+        const pipe = if (is_m32)
+            &(self.lm_head_argmax_w8a8_nax_m32_sk4_f32 orelse return error.FunctionNotFound)
+        else
+            &(self.lm_head_argmax_w8a8_nax_m64_f32 orelse return error.FunctionNotFound);
+        const num_tiles: usize = (n + 31) / 32;
+        const padded_m = std.mem.alignForward(usize, m, 32);
+        const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
+        const x_pad_bit: u32 = if (x_avail >= padded_m * k) 0x8000_0000 else 0;
         const params = LmHeadNaxParams{
             .m = @intCast(m),
             .n = @intCast(n),
             .k = @intCast(k),
-            .num_splits = @intCast(num_tiles),
+            .num_splits = @as(u32, @intCast(num_tiles)) | x_pad_bit,
         };
         try enc.dispatchThreadgroups(
             pipe,
             .{ @intCast(num_tiles), 1, 1 },
-            .{ 64, 1, 1 },
+            .{ if (is_m32) 128 else 256, 1, 1 },
             &.{
                 x_i8.binding(0),
                 x_scales.binding(1),
