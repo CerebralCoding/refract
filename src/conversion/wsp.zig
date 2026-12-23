@@ -1691,10 +1691,17 @@ pub const StreamingTeacherLayerGpu = struct {
         }
     }
 
+    pub const BlockAttnCaptureOpts = struct {
+        meta_stride: usize,
+        num_metas: usize,
+        weight: f32,
+    };
+
     pub const LayerBatchOut = struct {
         h_out: []f32, // [batch_size * seq_len * d] (valid until next call)
         q_rot: []f32, // [batch_size * seq_len * q_dim] (valid until next call)
         k_rot: []f32, // [batch_size * seq_len * kv_dim] (valid until next call)
+        block_attn: ?[]f32 = null, // [batch_size * num_metas * num_metas] when requested
     };
 
     /// Runs the currently uploaded teacher layer `li` forward on `h_in` (`[batch_size, seq_len, d]`),
@@ -1706,11 +1713,27 @@ pub const StreamingTeacherLayerGpu = struct {
         batch_size: usize,
         seq_len: usize,
     ) (core.MetalError || std.mem.Allocator.Error)!LayerBatchOut {
+        return self.forwardLayerBatchWithBlockAttn(li, h_in, batch_size, seq_len, null);
+    }
+
+    /// Runs the currently uploaded teacher layer `li` forward on `h_in`, optionally capturing
+    /// block-aggregated causal attention weights (`[batch_size, num_metas, num_metas]`) via
+    /// `teacher_block_attn_reduce_f32` for offline Lightning Indexer prose distillation.
+    pub fn forwardLayerBatchWithBlockAttn(
+        self: *StreamingTeacherLayerGpu,
+        li: usize,
+        h_in: []const f32,
+        batch_size: usize,
+        seq_len: usize,
+        ba_opts: ?BlockAttnCaptureOpts,
+    ) (core.MetalError || std.mem.Allocator.Error)!LayerBatchOut {
         const cfg = &self.cfg;
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const total_rows = batch_size * seq_len;
+        const capture_ba = ba_opts != null and ba_opts.?.num_metas > 0 and ba_opts.?.meta_stride > 0;
+        const tri_per_head: usize = if (capture_ba) (seq_len * (seq_len + 1)) / 2 else 0;
 
         var act_bytes: usize = 0;
         SharedArena.sizeFloats(&act_bytes, total_rows * d); // h
@@ -1724,6 +1747,10 @@ pub const StreamingTeacherLayerGpu = struct {
         SharedArena.sizeFloats(&act_bytes, total_rows * cfg.d_ff); // gate
         SharedArena.sizeFloats(&act_bytes, total_rows * cfg.d_ff); // up
         SharedArena.sizeFloats(&act_bytes, total_rows * cfg.d_ff); // ffn
+        if (capture_ba) {
+            SharedArena.sizeFloats(&act_bytes, batch_size * cfg.n_heads * tri_per_head);
+            SharedArena.sizeFloats(&act_bytes, batch_size * ba_opts.?.num_metas * ba_opts.?.num_metas);
+        }
         if (self.precision == .bf16_nax) {
             SharedArena.sizeU16s(&act_bytes, total_rows * @max(d, @max(q_dim, cfg.d_ff)));
         }
@@ -1742,6 +1769,8 @@ pub const StreamingTeacherLayerGpu = struct {
         const gate = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const up = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const ffn = self.act_arena.allocFloats(total_rows * cfg.d_ff);
+        const attn_probs_tmp = if (capture_ba) self.act_arena.allocFloats(batch_size * cfg.n_heads * tri_per_head) else null;
+        const block_attn_out = if (capture_ba) self.act_arena.allocFloats(batch_size * ba_opts.?.num_metas * ba_opts.?.num_metas) else null;
         const act_bf16 = if (self.precision == .bf16_nax)
             self.act_arena.allocU16s(total_rows * @max(d, @max(q_dim, cfg.d_ff)))
         else
@@ -1790,8 +1819,37 @@ pub const StreamingTeacherLayerGpu = struct {
             enc.memoryBarrier();
         }
 
-        try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+        try self.train_kernels.encodeBatchedCausalAttnFwd(
+            &enc,
+            q_buf.slice,
+            k_buf.slice,
+            v_buf.slice,
+            ctx_buf.slice,
+            if (capture_ba) attn_probs_tmp.?.slice else null,
+            batch_size,
+            seq_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+        );
         enc.memoryBarrier();
+
+        if (capture_ba) {
+            const ba = ba_opts.?;
+            try self.train_kernels.encodeTeacherBlockAttnReduce(
+                &enc,
+                attn_probs_tmp.?.slice,
+                block_attn_out.?.slice,
+                batch_size,
+                seq_len,
+                cfg.n_heads,
+                ba.meta_stride,
+                ba.num_metas,
+                false,
+                ba.weight,
+            );
+            enc.memoryBarrier();
+        }
 
         if (self.precision == .bf16_nax) {
             const ab = act_bf16.?.slice;
@@ -1839,6 +1897,7 @@ pub const StreamingTeacherLayerGpu = struct {
             .h_out = h_buf.data,
             .q_rot = q_buf.data,
             .k_rot = k_buf.data,
+            .block_attn = if (block_attn_out) |ba| ba.data else null,
         };
     }
 };

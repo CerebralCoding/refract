@@ -694,3 +694,284 @@ test "WSP-3: Retrieval-Head Pullback indexer init, Offline Top-K Cache RFTK roun
         try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
     }
 }
+
+test "WSP-4: 36L asymmetric split (2/10/4/20), RFTK offline block-attention parity, and 2-stage ReLoRA + offline indexer distillation (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Verify 36L asymmetric split default (`2/10/4/20`, zero dropped layers)
+    const asym36 = conversion.init.defaultAsymmetricCounts(36);
+    try testing.expectEqualSlices(usize, &.{ 2, 10, 4, 20 }, &asym36);
+    try testing.expectEqual(@as(usize, 36), asym36[0] + asym36[1] + asym36[2] + asym36[3]);
+
+    // 2. Verify RFTK header with `block_attn_metas` encodes/decodes and rejects out-of-range metas
+    const hdr_ba = conversion.lora.OfflineTopKHeader{
+        .vocab_size = 48,
+        .num_windows = 2,
+        .seq_len = 32,
+        .top_k = 8,
+        .temperature = 2.0,
+        .block_attn_metas = 8,
+    };
+    const encoded_ba = hdr_ba.encode();
+    const decoded_ba = try conversion.lora.OfflineTopKHeader.decode(&encoded_ba);
+    try testing.expectEqual(@as(u32, 8), decoded_ba.block_attn_metas);
+    try testing.expectEqual(hdr_ba.topKBytes() + 8 * 8 * @sizeOf(u16), decoded_ba.windowBytes());
+
+    const bad_ba = (conversion.lora.OfflineTopKHeader{
+        .vocab_size = 48,
+        .num_windows = 2,
+        .seq_len = 16,
+        .top_k = 8,
+        .temperature = 2.0,
+        .block_attn_metas = 17, // > seq_len
+    }).encode();
+    try testing.expectError(error.CacheShapeMismatch, conversion.lora.OfflineTopKHeader.decode(&bad_ba));
+
+    // 3. StreamingTeacherLayerGpu block-attn parity vs MetalTeacherRunner + offline RFTK + indexer + 2-stage ReLoRA
+    const t_cfg = conversion.teacher.TeacherConfig{
+        .vocab_size = 48,
+        .d_model = 32,
+        .d_ff = 64,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 4,
+        .max_position_embeddings = 128,
+        .rope_theta = 10000.0,
+        .norm_eps = 1e-5,
+        .tie_word_embeddings = false,
+    };
+    var tw = try conversion.teacher.TeacherWeights.allocZeroed(allocator, t_cfg);
+    defer tw.deinit();
+    var rng = reference.DeterministicRng.init(45020);
+    for (try tw.embed_tokens.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    for (try tw.lm_head.?.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    @memset(try tw.final_norm.asSliceMut(f32), 1.0);
+    for (tw.layers) |*l| {
+        @memset(try l.attn_norm.asSliceMut(f32), 1.0);
+        @memset(try l.ffn_norm.asSliceMut(f32), 1.0);
+        for (try l.w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for (try l.w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for (try l.w_v.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for (try l.w_o.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for (try l.w_gate.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for (try l.w_up.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+        for (try l.w_down.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.08);
+    }
+
+    const w0 = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15, 19, 23, 27, 31, 4, 8, 12, 16, 20, 24, 28, 32 };
+    const w1 = [_]u32{ 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23 };
+    const wins = [_][]const u32{ &w0, &w1 };
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    {
+        var tk = try metal.TrainKernelLib.init(&device);
+        defer tk.deinit();
+        var pk = try metal.PhotonKernelLib.init(&device);
+        defer pk.deinit();
+
+        // Compare online MetalTeacherRunner block-attention vs StreamingTeacherLayerGpu block-attention
+        var runner = try conversion.metal_distill.MetalTeacherRunner.initWithPrecision(allocator, &device, &tk, &pk, null, &tw, .f32);
+        defer runner.deinit();
+        const online_tk = try runner.forwardBatchTopKWithBlockAttn(&wins, 8, 2.0, 4);
+        const online_ba = online_tk.block_attn.?;
+        try testing.expectEqual(@as(usize, 8), online_tk.block_attn_metas);
+
+        var stream_gpu = try conversion.wsp.StreamingTeacherLayerGpu.init(allocator, &device, &tk, &pk, t_cfg, .f32);
+        defer stream_gpu.deinit();
+        const h_buf = try allocator.alloc(f32, 2 * 32 * 32);
+        defer allocator.free(h_buf);
+        const emb = try tw.embed_tokens.asSliceConst(f32);
+        try photon.ops.embedLookup(&w0, emb, 48, 32, h_buf[0 .. 32 * 32]);
+        try photon.ops.embedLookup(&w1, emb, 48, 32, h_buf[32 * 32 .. 64 * 32]);
+
+        const stream_ba = try allocator.alloc(f32, 2 * 8 * 8);
+        defer allocator.free(stream_ba);
+        @memset(stream_ba, 0.0);
+        for (0..4) |li| {
+            try stream_gpu.uploadLayer(&tw.layers[li]);
+            const out = try stream_gpu.forwardLayerBatchWithBlockAttn(li, h_buf, 2, 32, .{
+                .meta_stride = 4,
+                .num_metas = 8,
+                .weight = 1.0 / @as(f32, @floatFromInt(t_cfg.n_heads * 4)),
+            });
+            @memcpy(h_buf, out.h_out);
+            for (stream_ba, out.block_attn.?) |*dst_v, src_v| dst_v.* += src_v;
+        }
+        try testing.expect(maxAbsDiff(online_ba.data, stream_ba) <= 1e-4);
+
+        // Write an RFTK file containing both top-8 KL and the 8x8 block-attention tables
+        const tmp_dir = "zig-out/wsp-test-tmp";
+        try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+        const cache_path = tmp_dir ++ "/offline_ba.rftk";
+        {
+            var f = try std.Io.Dir.cwd().createFile(io, cache_path, .{ .truncate = true });
+            defer f.close(io);
+            var off: u64 = 0;
+            const hb = hdr_ba.encode();
+            try f.writePositionalAll(io, &hb, off);
+            off += hb.len;
+
+            const win_bytes = hdr_ba.windowBytes();
+            const topk_bytes = hdr_ba.topKBytes();
+            const win_buf = try allocator.alloc(u8, win_bytes);
+            defer allocator.free(win_buf);
+            const t_per_win: usize = 31;
+            for (0..2) |wi| {
+                const row_bytes = hdr_ba.rowBytes();
+                for (0..t_per_win) |r| {
+                    const dst = win_buf[r * row_bytes ..][0..row_bytes];
+                    for (0..8) |k| {
+                        const idx = (wi * t_per_win + r) * 8 + k;
+                        std.mem.writeInt(u32, dst[k * 4 ..][0..4], online_tk.ids.data[idx], .little);
+                        const pf16: f16 = @floatCast(@max(online_tk.probs.data[idx], 0.0));
+                        std.mem.writeInt(u16, dst[8 * 4 + k * 2 ..][0..2], @bitCast(pf16), .little);
+                    }
+                }
+                const ba_src = stream_ba[wi * 64 ..][0..64];
+                for (0..64) |ei| {
+                    const bf16: f16 = @floatCast(@max(ba_src[ei], 0.0));
+                    std.mem.writeInt(u16, win_buf[topk_bytes + ei * 2 ..][0..2], @bitCast(bf16), .little);
+                }
+                try f.writePositionalAll(io, win_buf, off);
+                off += win_buf.len;
+            }
+        }
+
+        // Verify openChecked enforces num_windows and block_attn_metas
+        try testing.expectError(error.CacheShapeMismatch, conversion.lora.OfflineTopKCacheReader.openChecked(allocator, io, cache_path, 48, 32, 8, 3, 8));
+        try testing.expectError(error.CacheShapeMismatch, conversion.lora.OfflineTopKCacheReader.openChecked(allocator, io, cache_path, 48, 32, 8, 2, 4));
+        var reader = try conversion.lora.OfflineTopKCacheReader.openChecked(allocator, io, cache_path, 48, 32, 8, 2, 8);
+        defer reader.deinit();
+        try testing.expect(reader.hasBlockAttn());
+
+        // Run 2-stage ReLoRA offline distillation (Stage 1 -> fold -> Stage 2) with needle + prose indexer loss
+        var cfg = try photon.PhotonConfig.initLevels(&.{ 2, 2 }, &.{ 2, 2 }, .{
+            .vocab_size = 48,
+            .d_0_enc = 16,
+            .d_model = 32,
+            .d_ff = 64,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .head_dim = 8,
+            .n_layers = 1,
+            .rope_theta = 10000.0,
+            .norm_eps = 1e-5,
+            .level1_chunker_type = .concat,
+            .chunker_type = .rmsnorm_linear,
+            .start_latent_mode = .learned,
+            .local_swa_window = 8, // < seq_len=32 so eligibleRecallBlockCount > 0!
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 2,
+        });
+        try cfg.validate();
+
+        var weights = try reference.initSyntheticWeights(allocator, cfg, 45021);
+        defer weights.deinit();
+
+        const init_iq = try allocator.dupe(f32, try weights.indexer_w_q.asSliceConst(f32));
+        defer allocator.free(init_iq);
+        const init_wh = try allocator.dupe(f32, try weights.indexer_w_head.asSliceConst(f32));
+        defer allocator.free(init_wh);
+        const init_dec_wq = try allocator.dupe(f32, try weights.levels[0].decoder.layers[0].w_q.asSliceConst(f32));
+        defer allocator.free(init_dec_wq);
+
+        const needle_tgts = [_]?conversion.metal_distill.NeedleSupervisionTarget{
+            null, // prose window -> supervised by offline RFTK block_attn!
+            .{
+                .answer_meta_start = 6,
+                .answer_meta_end = 7,
+                .needle_block_start = 1,
+                .needle_block_end = 1,
+                .answer_tok_start = 26,
+                .answer_tok_end = 30,
+            },
+        };
+        const mask = conversion.calibrate.TrainableMask.armBAdaptersOnly(&cfg);
+
+        // Stage 1: rank-4 LoRA + offline KL + offline prose block-attn + needle indexer loss (folds into `weights` on exit)
+        const s1 = try conversion.metal_distill.calibratePhotonMetal(
+            allocator,
+            &device,
+            &tk,
+            &pk,
+            null,
+            &weights,
+            mask,
+            &wins,
+            null,
+            null,
+            &wins,
+            .{
+                .steps = 3,
+                .batch_size = 2,
+                .seed = 45022,
+                .adapter_lr = 3e-3,
+                .min_lr = 3e-4,
+                .backbone_lr_scale = 0.0,
+                .vocab_lr_scale = 0.0,
+                .indexer_lr_scale = 5.0,
+                .indexer_loss_weight = 0.5,
+                .indexer_prose_loss_weight = 0.5,
+                .needle_targets = &needle_tgts,
+                .needle_answer_weight = 2.0,
+                .distill = .{ .lambda_ce = 0.5, .lambda_kl = 0.5, .temperature = 2.0, .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true } },
+                .precision = .f32,
+                .lora_cfg = .{ .rank = 4, .alpha = 8.0, .seed = 45023 },
+                .offline_topk_cache = &reader,
+                .grad_checkpoint = true,
+            },
+            null,
+        );
+        try testing.expect(std.math.isFinite(s1.final_step_nll));
+        // Confirm Lightning Indexer weights actually updated AND LoRA folded into frozen backbone w_q!
+        try testing.expect(maxAbsDiff(init_iq, try weights.indexer_w_q.asSliceConst(f32)) > 1e-5);
+        try testing.expect(maxAbsDiff(init_wh, try weights.indexer_w_head.asSliceConst(f32)) > 1e-5);
+        try testing.expect(maxAbsDiff(init_dec_wq, try weights.levels[0].decoder.layers[0].w_q.asSliceConst(f32)) > 1e-6);
+
+        const post_s1_wq = try allocator.dupe(f32, try weights.levels[0].decoder.layers[0].w_q.asSliceConst(f32));
+        defer allocator.free(post_s1_wq);
+
+        // Stage 2 (ReLoRA): fresh rank-4 LoRA on top of folded Stage 1 weights
+        const s2 = try conversion.metal_distill.calibratePhotonMetal(
+            allocator,
+            &device,
+            &tk,
+            &pk,
+            null,
+            &weights,
+            mask,
+            &wins,
+            null,
+            null,
+            &wins,
+            .{
+                .steps = 2,
+                .batch_size = 2,
+                .seed = 45024,
+                .adapter_lr = 1.5e-3,
+                .min_lr = 1.5e-4,
+                .backbone_lr_scale = 0.0,
+                .vocab_lr_scale = 0.0,
+                .indexer_lr_scale = 5.0,
+                .indexer_loss_weight = 0.5,
+                .indexer_prose_loss_weight = 0.5,
+                .needle_targets = &needle_tgts,
+                .rec_scheduled_p = 0.5,
+                .distill = .{ .lambda_ce = 0.5, .lambda_kl = 0.5, .temperature = 2.0, .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true } },
+                .precision = .f32,
+                .lora_cfg = .{ .rank = 4, .alpha = 8.0, .seed = 45025 },
+                .offline_topk_cache = &reader,
+                .grad_checkpoint = true,
+            },
+            null,
+        );
+        try testing.expect(std.math.isFinite(s2.final_step_nll));
+        try testing.expect(maxAbsDiff(post_s1_wq, try weights.levels[0].decoder.layers[0].w_q.asSliceConst(f32)) > 1e-6);
+    }
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}

@@ -12577,6 +12577,9 @@ pub fn calibratePhotonMetal(
     defer if (batch_needle_targets.len > 0) allocator.free(batch_needle_targets);
     const meta_stride_top = try weights.config.cumStride(weights.config.num_levels);
     const want_teacher_block_attn = cfg.indexer_prose_loss_weight > 0.0 and teacher_runner != null;
+    const want_offline_block_attn = cfg.indexer_prose_loss_weight > 0.0 and teacher_runner == null and
+        cfg.offline_topk_cache != null and cfg.offline_topk_cache.?.hasBlockAttn();
+    const offline_ba_metas: usize = if (want_offline_block_attn) cfg.offline_topk_cache.?.blockAttnMetas() else 0;
 
     const top_k: usize = if (cfg.offline_topk_cache) |oc|
         @intCast(oc.header.top_k)
@@ -12595,6 +12598,11 @@ pub fn calibratePhotonMetal(
     else
         &.{};
     defer if (batch_probs.len > 0) allocator.free(batch_probs);
+    const batch_offline_ba: []f32 = if (want_offline_block_attn and offline_ba_metas > 0)
+        try allocator.alloc(f32, cfg.batch_size * offline_ba_metas * offline_ba_metas)
+    else
+        &.{};
+    defer if (batch_offline_ba.len > 0) allocator.free(batch_offline_ba);
 
     const inv_accum: f32 = 1.0 / @as(f32, @floatFromInt(cfg.grad_accum_steps));
     const inv_eff_batch: f32 = 1.0 / @as(f32, @floatFromInt(cfg.batch_size * cfg.grad_accum_steps));
@@ -12673,9 +12681,17 @@ pub fn calibratePhotonMetal(
                     else
                         .none;
                 }
-            } else if (cfg.offline_topk_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
-                try cfg.offline_topk_cache.?.readWindowBatch(batch_indices, batch_ids, batch_probs);
-                break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
+            } else if (cfg.offline_topk_cache != null and top_k > 0 and (cfg.distill.lambda_kl > 0.0 or want_offline_block_attn)) blk: {
+                const ba_dst: ?[]f32 = if (want_offline_block_attn and batch_offline_ba.len > 0) batch_offline_ba else null;
+                try cfg.offline_topk_cache.?.readWindowBatchWithBlockAttn(batch_indices, batch_ids, batch_probs, ba_dst);
+                if (ba_dst) |ba| {
+                    teacher_ba_slice = ba;
+                    teacher_ba_metas = offline_ba_metas;
+                }
+                break :blk if (cfg.distill.lambda_kl > 0.0)
+                    .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } }
+                else
+                    .none;
             } else if (distill_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
                 const dc = distill_cache.?;
                 const stride = (seq_len - 1) * top_k;
@@ -13060,6 +13076,14 @@ pub fn calibratePhotonMetalStreaming(
     defer allocator.free(batch_windows);
     const batch_indices = try allocator.alloc(usize, cfg.batch_size);
     defer allocator.free(batch_indices);
+    const batch_needle_targets: []?NeedleSupervisionTarget = if (cfg.needle_targets != null)
+        try allocator.alloc(?NeedleSupervisionTarget, cfg.batch_size)
+    else
+        &.{};
+    defer if (batch_needle_targets.len > 0) allocator.free(batch_needle_targets);
+    const want_offline_block_attn = cfg.indexer_prose_loss_weight > 0.0 and
+        cfg.offline_topk_cache != null and cfg.offline_topk_cache.?.hasBlockAttn();
+    const offline_ba_metas: usize = if (want_offline_block_attn) cfg.offline_topk_cache.?.blockAttnMetas() else 0;
 
     const top_k: usize = if (cfg.offline_topk_cache) |oc| @intCast(oc.header.top_k) else 0;
     const use_host_topk_buf = (cfg.offline_topk_cache != null and top_k > 0);
@@ -13073,7 +13097,13 @@ pub fn calibratePhotonMetalStreaming(
     else
         &.{};
     defer if (batch_probs.len > 0) allocator.free(batch_probs);
+    const batch_offline_ba: []f32 = if (want_offline_block_attn and offline_ba_metas > 0)
+        try allocator.alloc(f32, cfg.batch_size * offline_ba_metas * offline_ba_metas)
+    else
+        &.{};
+    defer if (batch_offline_ba.len > 0) allocator.free(batch_offline_ba);
 
+    const inv_accum: f32 = 1.0 / @as(f32, @floatFromInt(cfg.grad_accum_steps));
     const inv_eff_batch: f32 = 1.0 / @as(f32, @floatFromInt(cfg.batch_size * cfg.grad_accum_steps));
     const ckpt_state_path: ?[]u8 = if (cfg.checkpoint_path) |cp|
         try std.fmt.allocPrint(allocator, "{s}.state", .{cp})
@@ -13114,12 +13144,25 @@ pub fn calibratePhotonMetalStreaming(
                     const wi: usize = @intCast(rng.nextU64() % train_windows.len);
                     batch_indices[bi] = wi;
                     batch_windows[bi] = train_windows[wi];
+                    if (cfg.needle_targets) |nts| {
+                        batch_needle_targets[bi] = nts[wi];
+                    }
                 }
             }
 
-            const distill_src: DistillTargetSource = if (cfg.offline_topk_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
-                try cfg.offline_topk_cache.?.readWindowBatch(batch_indices, batch_ids, batch_probs);
-                break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
+            var teacher_ba_slice: ?[]const f32 = null;
+            var teacher_ba_metas: usize = 0;
+            const distill_src: DistillTargetSource = if (cfg.offline_topk_cache != null and top_k > 0 and (cfg.distill.lambda_kl > 0.0 or want_offline_block_attn)) blk: {
+                const ba_dst: ?[]f32 = if (want_offline_block_attn and batch_offline_ba.len > 0) batch_offline_ba else null;
+                try cfg.offline_topk_cache.?.readWindowBatchWithBlockAttn(batch_indices, batch_ids, batch_probs, ba_dst);
+                if (ba_dst) |ba| {
+                    teacher_ba_slice = ba;
+                    teacher_ba_metas = offline_ba_metas;
+                }
+                break :blk if (cfg.distill.lambda_kl > 0.0)
+                    .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } }
+                else
+                    .none;
             } else .none;
 
             const use_sched = if (cfg.rec_scheduled_p > 0.0 and engine.config.num_levels >= 2) blk_s: {
@@ -13137,6 +13180,14 @@ pub fn calibratePhotonMetalStreaming(
                 .{
                     .use_scheduled_rollout = use_sched,
                     .use_ema_target = use_ema,
+                    .needle_targets = if (batch_needle_targets.len > 0) batch_needle_targets else null,
+                    .needle_answer_weight = cfg.needle_answer_weight,
+                    .teacher_block_attn = teacher_ba_slice,
+                    .teacher_block_attn_metas = teacher_ba_metas,
+                    .indexer_loss_weight = cfg.indexer_loss_weight * inv_accum,
+                    .indexer_prose_loss_weight = cfg.indexer_prose_loss_weight * inv_accum,
+                    .indexer_tau = cfg.indexer_tau,
+                    .indexer_enc_grad_scale = cfg.indexer_enc_grad_scale,
                     .grad_checkpoint = cfg.grad_checkpoint,
                     .detach_recall_kv = cfg.detach_recall_kv,
                 },

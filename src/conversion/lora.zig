@@ -56,6 +56,10 @@ pub const OfflineTopKHeader = struct {
     seq_len: u32,
     top_k: u32,
     temperature: f32,
+    /// Optional block-aggregated teacher attention grid width (`M = ceil(seq_len / meta_stride)`).
+    /// When `> 0`, each window stores an additional `[M, M]` FP16 causal block-attention table
+    /// right after its top-K rows for offline Lightning Indexer prose distillation.
+    block_attn_metas: u32 = 0,
 
     pub fn targetsPerWindow(self: OfflineTopKHeader) usize {
         return if (self.seq_len > 1) @as(usize, self.seq_len) - 1 else 0;
@@ -65,8 +69,17 @@ pub const OfflineTopKHeader = struct {
         return @as(usize, self.top_k) * (@sizeOf(u32) + @sizeOf(u16));
     }
 
-    pub fn windowBytes(self: OfflineTopKHeader) usize {
+    pub fn topKBytes(self: OfflineTopKHeader) usize {
         return self.targetsPerWindow() * self.rowBytes();
+    }
+
+    pub fn blockAttnBytes(self: OfflineTopKHeader) usize {
+        const m: usize = @intCast(self.block_attn_metas);
+        return m * m * @sizeOf(u16);
+    }
+
+    pub fn windowBytes(self: OfflineTopKHeader) usize {
+        return self.topKBytes() + self.blockAttnBytes();
     }
 
     pub fn encode(self: OfflineTopKHeader) [RFTK_HEADER_BYTES]u8 {
@@ -78,7 +91,7 @@ pub const OfflineTopKHeader = struct {
         std.mem.writeInt(u32, buf[16..20], self.seq_len, .little);
         std.mem.writeInt(u32, buf[20..24], self.top_k, .little);
         std.mem.writeInt(u32, buf[24..28], @bitCast(self.temperature), .little);
-        std.mem.writeInt(u32, buf[28..32], 0, .little);
+        std.mem.writeInt(u32, buf[28..32], self.block_attn_metas, .little);
         return buf;
     }
 
@@ -91,7 +104,8 @@ pub const OfflineTopKHeader = struct {
         const seq_len = std.mem.readInt(u32, buf[16..20], .little);
         const top_k = std.mem.readInt(u32, buf[20..24], .little);
         const temp: f32 = @bitCast(std.mem.readInt(u32, buf[24..28], .little));
-        if (vocab_size == 0 or num_windows == 0 or seq_len < 2 or top_k == 0 or top_k > 64 or !std.math.isFinite(temp) or temp <= 0.0) {
+        const ba_metas = std.mem.readInt(u32, buf[28..32], .little);
+        if (vocab_size == 0 or num_windows == 0 or seq_len < 2 or top_k == 0 or top_k > 64 or !std.math.isFinite(temp) or temp <= 0.0 or ba_metas > seq_len) {
             return error.CacheShapeMismatch;
         }
         return .{
@@ -100,6 +114,7 @@ pub const OfflineTopKHeader = struct {
             .seq_len = seq_len,
             .top_k = top_k,
             .temperature = temp,
+            .block_attn_metas = ba_metas,
         };
     }
 };
@@ -142,6 +157,30 @@ fn packTopKRowsToBytes(
     }
 }
 
+fn packBlockAttnWindowToBytes(src_f32: []const f32, out_bytes: []u8) void {
+    std.debug.assert(out_bytes.len == src_f32.len * @sizeOf(u16));
+    for (src_f32, 0..) |v, i| {
+        const vf: f16 = @floatCast(@max(v, 0.0));
+        std.mem.writeInt(u16, out_bytes[i * 2 ..][0..2], @bitCast(vf), .little);
+    }
+}
+
+fn isBlockAttnSampledLayer(li: usize, n_layers: usize) bool {
+    if (n_layers <= 4) return true;
+    return li == (n_layers / 2) or
+        li == ((5 * n_layers) / 8) or
+        li == ((3 * n_layers) / 4) or
+        li == (n_layers - 1);
+}
+
+fn countBlockAttnSampledLayers(n_layers: usize) usize {
+    var c: usize = 0;
+    for (0..n_layers) |li| {
+        if (isBlockAttnSampledLayer(li, n_layers)) c += 1;
+    }
+    return @max(c, 1);
+}
+
 /// Random-access reader for `RFTK` v1 offline teacher top-K caches.
 /// Keeps zero cache payload in RAM; streams only the active minibatch windows via positional reads!
 pub const OfflineTopKCacheReader = struct {
@@ -159,6 +198,19 @@ pub const OfflineTopKCacheReader = struct {
         expected_seq_len: usize,
         expected_top_k: usize,
     ) (LoraError || std.mem.Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError)!OfflineTopKCacheReader {
+        return openChecked(allocator, io, path, expected_vocab, expected_seq_len, expected_top_k, null, null);
+    }
+
+    pub fn openChecked(
+        allocator: std.mem.Allocator,
+        io: Io,
+        path: []const u8,
+        expected_vocab: usize,
+        expected_seq_len: usize,
+        expected_top_k: usize,
+        expected_num_windows: ?usize,
+        expected_block_attn_metas: ?usize,
+    ) (LoraError || std.mem.Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError)!OfflineTopKCacheReader {
         const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
         errdefer file.close(io);
 
@@ -169,6 +221,12 @@ pub const OfflineTopKCacheReader = struct {
         const hdr = try OfflineTopKHeader.decode(&hdr_bytes);
         if (hdr.vocab_size != expected_vocab or hdr.seq_len != expected_seq_len or hdr.top_k != expected_top_k) {
             return error.CacheShapeMismatch;
+        }
+        if (expected_num_windows) |nw| {
+            if (hdr.num_windows != nw) return error.CacheShapeMismatch;
+        }
+        if (expected_block_attn_metas) |bm| {
+            if (hdr.block_attn_metas != bm) return error.CacheShapeMismatch;
         }
 
         const raw_win_scratch = try allocator.alloc(u8, hdr.windowBytes());
@@ -181,6 +239,14 @@ pub const OfflineTopKCacheReader = struct {
             .raw_win_scratch = raw_win_scratch,
             .allocator = allocator,
         };
+    }
+
+    pub fn hasBlockAttn(self: *const OfflineTopKCacheReader) bool {
+        return self.header.block_attn_metas > 0;
+    }
+
+    pub fn blockAttnMetas(self: *const OfflineTopKCacheReader) usize {
+        return @intCast(self.header.block_attn_metas);
     }
 
     pub fn deinit(self: *OfflineTopKCacheReader) void {
@@ -197,13 +263,31 @@ pub const OfflineTopKCacheReader = struct {
         ids_out: []u32,
         probs_out: []f32,
     ) (LoraError || std.Io.File.ReadPositionalError)!void {
+        return self.readWindowBatchWithBlockAttn(window_indices, ids_out, probs_out, null);
+    }
+
+    /// Reads top-K `(ids, probs)` and optional teacher `[B, M, M]` block-attention distributions
+    /// for `window_indices`.
+    pub fn readWindowBatchWithBlockAttn(
+        self: *OfflineTopKCacheReader,
+        window_indices: []const usize,
+        ids_out: []u32,
+        probs_out: []f32,
+        block_attn_out: ?[]f32,
+    ) (LoraError || std.Io.File.ReadPositionalError)!void {
         const t_per_win = self.header.targetsPerWindow();
         const top_k: usize = @intCast(self.header.top_k);
         const row_bytes = self.header.rowBytes();
+        const topk_bytes = self.header.topKBytes();
         const win_bytes = self.header.windowBytes();
         const win_elems = t_per_win * top_k;
+        const ba_metas: usize = @intCast(self.header.block_attn_metas);
+        const ba_elems = ba_metas * ba_metas;
         std.debug.assert(ids_out.len == window_indices.len * win_elems);
         std.debug.assert(probs_out.len == window_indices.len * win_elems);
+        if (block_attn_out) |ba| {
+            std.debug.assert(ba_elems > 0 and ba.len == window_indices.len * ba_elems);
+        }
 
         for (window_indices, 0..) |wi_raw, bi| {
             const wi = wi_raw % @as(usize, self.header.num_windows);
@@ -233,6 +317,15 @@ pub const OfflineTopKCacheReader = struct {
                 } else {
                     const uni: f32 = 1.0 / @as(f32, @floatFromInt(top_k));
                     for (0..top_k) |k| dst_probs[r * top_k + k] = uni;
+                }
+            }
+            if (block_attn_out) |ba| {
+                const src_ba = self.raw_win_scratch[topk_bytes .. topk_bytes + ba_elems * @sizeOf(u16)];
+                const dst_ba = ba[bi * ba_elems ..][0..ba_elems];
+                for (0..ba_elems) |ei| {
+                    const bits = std.mem.readInt(u16, src_ba[ei * 2 ..][0..2], .little);
+                    const hf: f16 = @bitCast(bits);
+                    dst_ba[ei] = @max(@as(f32, @floatCast(hf)), 0.0);
                 }
             }
         }
@@ -362,6 +455,41 @@ pub fn generateOfflineTopKCacheStreaming(
     out_path: []const u8,
     log_writer: ?*Io.Writer,
 ) !void {
+    return generateOfflineTopKCacheStreamingWithBlockAttn(
+        allocator,
+        io,
+        device,
+        train_kernels,
+        photon_kernels,
+        hf_dir,
+        windows,
+        top_k,
+        temperature,
+        precision,
+        0,
+        out_path,
+        log_writer,
+    );
+}
+
+/// Generates an `RFTK` v1 offline teacher top-K cache on Metal GPU, optionally capturing
+/// `[M, M]` block-aggregated causal teacher attention tables (`block_attn_stride > 0`) for
+/// offline Lightning Indexer prose distillation (`ADR-0007`) with zero co-resident teacher RAM.
+pub fn generateOfflineTopKCacheStreamingWithBlockAttn(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *Device,
+    train_kernels: *const TrainKernelLib,
+    photon_kernels: *const PhotonKernelLib,
+    hf_dir: []const u8,
+    windows: []const []const u32,
+    top_k: usize,
+    temperature: f32,
+    precision: TrainPrecision,
+    block_attn_stride: usize,
+    out_path: []const u8,
+    log_writer: ?*Io.Writer,
+) !void {
     if (windows.len == 0 or windows[0].len < 2) return error.EmptyCorpus;
     if (top_k == 0 or top_k > 64) return error.CacheShapeMismatch;
     const t0 = nowNs();
@@ -382,12 +510,17 @@ pub fn generateOfflineTopKCacheStreaming(
     const v = t_cfg.vocab_size;
     const seq_len = windows[0].len;
     const t_per_win = seq_len - 1;
+    const capture_ba = block_attn_stride > 0 and seq_len >= block_attn_stride;
+    const ba_metas: usize = if (capture_ba) (seq_len + block_attn_stride - 1) / block_attn_stride else 0;
+    const ba_elems: usize = ba_metas * ba_metas;
+    const ba_weight: f32 = if (capture_ba) 1.0 / @as(f32, @floatFromInt(t_cfg.n_heads * countBlockAttnSampledLayers(t_cfg.n_layers))) else 0.0;
     const hdr = OfflineTopKHeader{
         .vocab_size = @intCast(v),
         .num_windows = @intCast(windows.len),
         .seq_len = @intCast(seq_len),
         .top_k = @intCast(top_k),
         .temperature = temperature,
+        .block_attn_metas = @intCast(ba_metas),
     };
 
     if (std.fs.path.dirname(out_path)) |parent| {
@@ -447,16 +580,23 @@ pub fn generateOfflineTopKCacheStreaming(
     var gpu_layer = try wsp.StreamingTeacherLayerGpu.init(allocator, device, train_kernels, photon_kernels, t_cfg, precision);
     defer gpu_layer.deinit();
 
-    // Process windows in mega-chunks (`<= 256 MiB` of activations) so each layer is read from disk
-    // only `ceil(windows / mega_chunk)` times while keeping total UMA tiny!
+    // Process windows in mega-chunks (`<= 8 GiB` of activations) so each layer is read from disk
+    // only `ceil(windows / mega_chunk)` times while keeping total UMA bounded!
     const target_act_bytes: usize = 8 * 1024 * 1024 * 1024;
-    const bytes_per_win = seq_len * d * @sizeOf(f32);
+    const bytes_per_win = seq_len * d * @sizeOf(f32) + ba_elems * @sizeOf(f32);
     const mega_chunk: usize = @max(@as(usize, 1), @min(windows.len, target_act_bytes / @max(bytes_per_win, 1)));
-    const micro_batch: usize = @min(mega_chunk, 16);
+    const max_mb_by_ba: usize = if (capture_ba) blk_ba_mb: {
+        const tri_bytes = t_cfg.n_heads * ((seq_len * (seq_len + 1)) / 2) * @sizeOf(f32);
+        const cap_bytes: usize = 512 * 1024 * 1024;
+        break :blk_ba_mb @max(@as(usize, 1), cap_bytes / @max(tri_bytes, 1));
+    } else 16;
+    const micro_batch: usize = @min(mega_chunk, @min(@as(usize, 16), max_mb_by_ba));
     const logit_chunk_wins: usize = @max(@as(usize, 1), @min(mega_chunk, (128 * 1024 * 1024) / @max(seq_len * v * @sizeOf(f32), 1)));
 
     const h_mega = try allocator.alloc(f32, mega_chunk * seq_len * d);
     defer allocator.free(h_mega);
+    const ba_mega: []f32 = if (capture_ba) try allocator.alloc(f32, mega_chunk * ba_elems) else &.{};
+    defer if (capture_ba) allocator.free(ba_mega);
 
     var h_gpu = try device.allocBuffer(logit_chunk_wins * seq_len * d * @sizeOf(f32), .shared);
     defer h_gpu.deinit();
@@ -478,8 +618,8 @@ pub fn generateOfflineTopKCacheStreaming(
 
     if (log_writer) |lw| {
         try lw.print(
-            "[Offline Top-K Cache] Streaming {d}L teacher over {d} windows x {d} tok (top-{d}, T={d:.2}, mega_chunk={d}) -> {s}\n",
-            .{ t_cfg.n_layers, windows.len, seq_len, top_k, temperature, mega_chunk, out_path },
+            "[Offline Top-K Cache] Streaming {d}L teacher over {d} windows x {d} tok (top-{d}, T={d:.2}, block_attn_metas={d}, mega_chunk={d}, mb={d}) -> {s}\n",
+            .{ t_cfg.n_layers, windows.len, seq_len, top_k, temperature, ba_metas, mega_chunk, micro_batch, out_path },
         );
         try lw.flush();
     }
@@ -494,18 +634,29 @@ pub fn generateOfflineTopKCacheStreaming(
         for (0..cur_wins) |wi| {
             try photon.ops.embedLookup(windows[w_start + wi], emb_slice, v, d, h_mega[wi * seq_len * d ..][0 .. seq_len * d]);
         }
+        if (capture_ba) {
+            @memset(ba_mega[0 .. cur_wins * ba_elems], 0.0);
+        }
 
         // Stream all teacher layers 0..N-1 ONE AT A TIME over this mega-chunk!
         for (0..t_cfg.n_layers) |li| {
             try stream.readLayerInto(li, &single_layer);
             try gpu_layer.uploadLayer(&single_layer);
+            const ba_opts: ?wsp.StreamingTeacherLayerGpu.BlockAttnCaptureOpts = if (capture_ba and isBlockAttnSampledLayer(li, t_cfg.n_layers))
+                .{ .meta_stride = block_attn_stride, .num_metas = ba_metas, .weight = ba_weight }
+            else
+                null;
             var mb_off: usize = 0;
             while (mb_off < cur_wins) {
                 const mb_end: usize = @min(mb_off + micro_batch, cur_wins);
                 const mb = mb_end - mb_off;
                 const h_mb = h_mega[mb_off * seq_len * d .. mb_end * seq_len * d];
-                const out = try gpu_layer.forwardLayerBatch(li, h_mb, mb, seq_len);
+                const out = try gpu_layer.forwardLayerBatchWithBlockAttn(li, h_mb, mb, seq_len, ba_opts);
                 @memcpy(h_mb, out.h_out);
+                if (out.block_attn) |ba_src| {
+                    const ba_dst = ba_mega[mb_off * ba_elems .. mb_end * ba_elems];
+                    for (ba_dst, ba_src) |*dst_v, src_v| dst_v.* += src_v;
+                }
                 mb_off = mb_end;
             }
         }
@@ -547,9 +698,24 @@ pub fn generateOfflineTopKCacheStreaming(
             const pr_bytes = (try probs_gpu.asBytesConst())[0 .. out_rows * top_k * @sizeOf(f32)];
             const pr_ptr: [*]const f32 = @ptrCast(@alignCast(pr_bytes.ptr));
 
-            const chunk_out_bytes = lc * hdr.windowBytes();
-            packTopKRowsToBytes(id_ptr[0 .. out_rows * top_k], pr_ptr[0 .. out_rows * top_k], out_rows, top_k, packed_chunk[0..chunk_out_bytes]);
-            try writeAllToFile(out_file, io, &file_off, packed_chunk[0..chunk_out_bytes]);
+            const win_bytes = hdr.windowBytes();
+            const topk_bytes = hdr.topKBytes();
+            const win_row_elems = t_per_win * top_k;
+            for (0..lc) |wi| {
+                const dst_win = packed_chunk[wi * win_bytes ..][0..win_bytes];
+                packTopKRowsToBytes(
+                    id_ptr[wi * win_row_elems ..][0..win_row_elems],
+                    pr_ptr[wi * win_row_elems ..][0..win_row_elems],
+                    t_per_win,
+                    top_k,
+                    dst_win[0..topk_bytes],
+                );
+                if (capture_ba) {
+                    const ba_win = ba_mega[(lc_off + wi) * ba_elems ..][0..ba_elems];
+                    packBlockAttnWindowToBytes(ba_win, dst_win[topk_bytes..win_bytes]);
+                }
+            }
+            try writeAllToFile(out_file, io, &file_off, packed_chunk[0 .. lc * win_bytes]);
 
             lc_off = lc_end;
         }
@@ -559,7 +725,7 @@ pub fn generateOfflineTopKCacheStreaming(
             const done_toks = w_start * seq_len;
             const tps = if (wall_s > 0.0) @as(f64, @floatFromInt(done_toks)) / wall_s else 0.0;
             try lw.print(
-                "  [Offline Top-K Cache Qwen3.8] progress: {d}/{d} win ({d} tok) in {d:.1}s ({d:.0} tok/s)\n",
+                "  [Offline Top-K Cache] progress: {d}/{d} win ({d} tok) in {d:.1}s ({d:.0} tok/s)\n",
                 .{ w_start, windows.len, done_toks, wall_s, tps },
             );
             try lw.flush();

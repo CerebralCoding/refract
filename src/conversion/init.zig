@@ -260,12 +260,12 @@ pub fn resolveTargetSpecWithLayerMap(
 }
 
 /// Default asymmetric `(enc1, enc2, dec2, dec1)` layer budget for a teacher with `N` layers:
-/// - `N == 36` (SmolLM3-3B / Qwen3-8B): `enc1=2, enc2=8, dec2=2, dec1=24`
+/// - `N == 36` (SmolLM3-3B / Qwen3-8B): `enc1=2, enc2=10, dec2=4, dec1=20`
 /// - `N == 32` (Llama-3-8B / SmolLM2-360M): `enc1=2, enc2=6, dec2=2, dec1=20`
 /// - `N == 28` (Qwen2.5-7B-Instruct): `enc1=2, enc2=6, dec2=2, dec1=18`
 /// - General `N >= 4`: `dec1 ~ 2/3 N`, `enc2 ~ 1/5 N`, `enc1 = max(1, N/16)`, `dec2 = max(1, N/16)`
 pub fn defaultAsymmetricCounts(teacher_layers: usize) [4]usize {
-    if (teacher_layers == 36) return .{ 2, 8, 2, 24 };
+    if (teacher_layers == 36) return .{ 2, 10, 4, 20 };
     if (teacher_layers == 32) return .{ 2, 6, 2, 20 };
     if (teacher_layers == 28) return .{ 2, 6, 2, 18 };
     if (teacher_layers >= 12) {

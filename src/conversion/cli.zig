@@ -2770,6 +2770,256 @@ fn runNeedleAudit(
     try out.flush();
 }
 
+fn flattenDatasetPrefixTokens(
+    gpa: std.mem.Allocator,
+    ds: *const training.TokenShardDataset,
+    seq_len: usize,
+    max_tokens: usize,
+) ![]u32 {
+    const total_wins = ds.totalWindows(seq_len, seq_len);
+    if (total_wins == 0) return try gpa.alloc(u32, 0);
+    const max_wins: usize = @max(@as(usize, 1), (max_tokens + seq_len - 1) / seq_len);
+    const take_wins: usize = @min(@as(usize, @intCast(total_wins)), max_wins);
+    const out = try gpa.alloc(u32, take_wins * seq_len);
+    errdefer gpa.free(out);
+    for (0..take_wins) |wi| {
+        const sl = try ds.windowSlice(@intCast(wi), seq_len, seq_len);
+        @memcpy(out[wi * seq_len ..][0..seq_len], sl);
+    }
+    return out;
+}
+
+const WspMixedTrainSet = struct {
+    gpa: std.mem.Allocator,
+    windows: []const []const u32,
+    owns_windows: bool = false,
+    needle_targets: ?[]?metal_distill.NeedleSupervisionTarget = null,
+    needle_train_set: ?metal_distill.NeedleTrialSet = null,
+    long_niah_sets: [5]?metal_distill.NiahTrialSet = .{ null, null, null, null, null },
+    long_multi_set: ?metal_distill.MultiNeedleTrialSet = null,
+    chat_train_set: ?metal_distill.ChatDistillWindowSet = null,
+    total_needle_added: usize = 0,
+    total_multi_added: usize = 0,
+    total_chat_added: usize = 0,
+
+    fn hasMix(self: *const WspMixedTrainSet) bool {
+        return self.total_needle_added > 0 or self.total_chat_added > 0;
+    }
+
+    fn deinit(self: *WspMixedTrainSet) void {
+        if (self.needle_targets) |nt| self.gpa.free(nt);
+        if (self.owns_windows) self.gpa.free(self.windows);
+        if (self.chat_train_set) |*cs| cs.deinit();
+        if (self.long_multi_set) |*ms| ms.deinit();
+        for (&self.long_niah_sets) |*opt_s| {
+            if (opt_s.*) |*s| s.deinit();
+        }
+        if (self.needle_train_set) |*ns| ns.deinit();
+    }
+
+    fn init(
+        gpa: std.mem.Allocator,
+        base_windows: []const []const u32,
+        haystack_tokens: []const u32,
+        unified_tok: *const model.Tokenizer,
+        target_cfg: *const photon.PhotonConfig,
+        opts: CliOptions,
+        out: *Io.Writer,
+    ) !WspMixedTrainSet {
+        var self = WspMixedTrainSet{
+            .gpa = gpa,
+            .windows = base_windows,
+        };
+        errdefer self.deinit();
+
+        if (opts.eval_only or base_windows.len == 0 or (opts.needle_mix_ratio == 0.0 and opts.chat_mix_ratio == 0.0)) {
+            return self;
+        }
+
+        const r_needle: f64 = @floatCast(opts.needle_mix_ratio);
+        const r_chat: f64 = @floatCast(opts.chat_mix_ratio);
+        const total_est: f64 = @as(f64, @floatFromInt(base_windows.len)) / (1.0 - r_needle - r_chat);
+        const n_needle: usize = if (opts.needle_mix_ratio > 0.0 and haystack_tokens.len >= opts.seq_len)
+            @min(@max(@as(usize, 1), @as(usize, @intFromFloat(@round(total_est * r_needle)))), 16384)
+        else
+            0;
+        const n_chat: usize = if (opts.chat_mix_ratio > 0.0)
+            @min(@max(@as(usize, 1), @as(usize, @intFromFloat(@round(total_est * r_chat)))), 16384)
+        else
+            0;
+        if (n_needle == 0 and n_chat == 0) return self;
+
+        const meta_stride_train = try target_cfg.cumStride(target_cfg.num_levels);
+
+        if (n_needle > 0) {
+            if (opts.seq_len >= 1024) {
+                const n_multi = (n_needle * 3) / 10;
+                const n_single = n_needle - n_multi;
+                const depths = [_]usize{ 10, 30, 50, 70, 90 };
+                const base_per_depth = n_single / depths.len;
+                const rem_depth = n_single % depths.len;
+                const swa_w = target_cfg.local_swa_window;
+
+                for (depths, 0..) |d_pct, di| {
+                    const cnt = base_per_depth + @as(usize, if (di < rem_depth) 1 else 0);
+                    if (cnt == 0) continue;
+                    self.long_niah_sets[di] = try metal_distill.buildNiahDepthTrials(
+                        gpa,
+                        unified_tok,
+                        haystack_tokens,
+                        opts.seq_len,
+                        d_pct,
+                        cnt,
+                        swa_w,
+                        meta_stride_train,
+                        (0x74726169_6E200001 ^ opts.seed) + @as(u64, @intCast(d_pct)) * 97,
+                        false,
+                    );
+                    self.total_needle_added += cnt;
+                }
+                if (n_multi > 0) {
+                    self.long_multi_set = try metal_distill.buildMultiNeedleTrials(
+                        gpa,
+                        unified_tok,
+                        haystack_tokens,
+                        opts.seq_len,
+                        n_multi,
+                        swa_w,
+                        meta_stride_train,
+                        0x74726169_6E300001 ^ opts.seed,
+                        false,
+                    );
+                    self.total_needle_added += n_multi;
+                    self.total_multi_added = n_multi;
+                }
+            } else {
+                self.needle_train_set = try metal_distill.buildNeedleTrials(
+                    gpa,
+                    unified_tok,
+                    haystack_tokens,
+                    n_needle,
+                    opts.seq_len,
+                    0x74726169_6E000001 ^ opts.seed,
+                    false,
+                );
+                self.total_needle_added = self.needle_train_set.?.trials.len;
+            }
+        }
+
+        if (n_chat > 0) {
+            self.chat_train_set = try metal_distill.buildChatToolWindows(
+                gpa,
+                unified_tok,
+                n_chat,
+                opts.seq_len,
+                0x63686174_746F6F6C ^ opts.seed,
+            );
+            self.total_chat_added = self.chat_train_set.?.windows.len;
+        }
+
+        const total_combined = base_windows.len + self.total_needle_added + self.total_chat_added;
+        const combined = try gpa.alloc([]const u32, total_combined);
+        @memcpy(combined[0..base_windows.len], base_windows);
+        self.windows = combined;
+        self.owns_windows = true;
+
+        if (self.total_needle_added > 0) {
+            const t = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, total_combined);
+            @memset(t, null);
+            self.needle_targets = t;
+        }
+
+        var cursor: usize = base_windows.len;
+        if (self.total_needle_added > 0) {
+            const targets = self.needle_targets.?;
+            if (opts.seq_len >= 1024) {
+                for (self.long_niah_sets) |opt_s| {
+                    if (opt_s) |ns| {
+                        for (ns.trials) |tr| {
+                            combined[cursor] = tr.tokens;
+                            targets[cursor] = .{
+                                .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
+                                .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
+                                .needle_block_start = tr.needle_code_start / meta_stride_train,
+                                .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
+                                .answer_tok_start = tr.answer_start,
+                                .answer_tok_end = tr.answer_start + tr.answer_len,
+                            };
+                            cursor += 1;
+                        }
+                    }
+                }
+                if (self.long_multi_set) |ms| {
+                    for (ms.trials) |tr| {
+                        combined[cursor] = tr.tokens;
+                        targets[cursor] = .{
+                            .answer_meta_start = (tr.answer1_start - 1) / meta_stride_train,
+                            .answer_meta_end = (tr.answer1_start + tr.answer1_len - 1) / meta_stride_train,
+                            .needle_block_start = tr.needle1_code_start / meta_stride_train,
+                            .needle_block_end = (tr.needle1_code_start + tr.needle1_code_len - 1) / meta_stride_train,
+                            .answer_tok_start = tr.answer1_start,
+                            .answer_tok_end = tr.answer1_start + tr.answer1_len,
+                            .has_second_span = true,
+                            .second_span = .{
+                                .answer_meta_start = (tr.answer2_start - 1) / meta_stride_train,
+                                .answer_meta_end = (tr.answer2_start + tr.answer2_len - 1) / meta_stride_train,
+                                .needle_block_start = tr.needle2_code_start / meta_stride_train,
+                                .needle_block_end = (tr.needle2_code_start + tr.needle2_code_len - 1) / meta_stride_train,
+                                .answer_tok_start = tr.answer2_start,
+                                .answer_tok_end = tr.answer2_start + tr.answer2_len,
+                            },
+                        };
+                        cursor += 1;
+                    }
+                }
+            } else if (self.needle_train_set) |ns| {
+                for (ns.trials) |tr| {
+                    combined[cursor] = tr.tokens;
+                    targets[cursor] = .{
+                        .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
+                        .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
+                        .needle_block_start = tr.needle_code_start / meta_stride_train,
+                        .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
+                        .answer_tok_start = tr.answer_start,
+                        .answer_tok_end = tr.answer_start + tr.answer_len,
+                    };
+                    cursor += 1;
+                }
+            }
+        }
+        if (self.chat_train_set) |cs| {
+            for (cs.windows) |cw| {
+                combined[cursor] = cw;
+                cursor += 1;
+            }
+        }
+
+        try out.print(
+            "  [WSP Mix] combined={d} windows (base={d}, needle={d} [multi={d}], chat={d}, T={d})\n",
+            .{ total_combined, base_windows.len, self.total_needle_added, self.total_multi_added, self.total_chat_added, opts.seq_len },
+        );
+        try out.flush();
+        return self;
+    }
+};
+
+fn resolveOfflineBlockAttnSpec(
+    target_cfg: *const photon.PhotonConfig,
+    opts: CliOptions,
+    is_hybrid_gdn: bool,
+) !struct { stride: usize, expected_metas: usize } {
+    if (is_hybrid_gdn) return .{ .stride = 0, .expected_metas = 0 };
+    if (target_cfg.lightning_indexer_dim == 0 or opts.indexer_prose_loss_weight <= 0.0) {
+        return .{ .stride = 0, .expected_metas = 0 };
+    }
+    if (opts.seq_len <= target_cfg.local_swa_window) {
+        return .{ .stride = 0, .expected_metas = 0 };
+    }
+    const stride = try target_cfg.cumStride(target_cfg.num_levels);
+    if (stride == 0 or opts.seq_len < stride) return .{ .stride = 0, .expected_metas = 0 };
+    return .{ .stride = stride, .expected_metas = (opts.seq_len + stride - 1) / stride };
+}
+
 /// Dedicated Streaming WSP Stage A + Offline-Teacher Top-K Cache + Frozen-Backbone LoRA Stage B
 /// pipeline. Never loads a full multi-GiB dense teacher into RAM simultaneously!
 fn runWspPipeline(
@@ -2860,9 +3110,19 @@ fn runWspPipeline(
     defer gpa.free(val_tokens);
 
     const train_windows: []const []const u32 = if (wsp_train_ds) |*ds| blk_wsp_tw: {
-        const cal_need: usize = @max((opts.wsp_cal_tokens + opts.seq_len - 1) / opts.seq_len, opts.offline_cache_windows);
-        if (opts.resume_path == null or opts.offline_teacher_cache != null) {
-            break :blk_wsp_tw try ds.collectWindowSlices(gpa, opts.seq_len, opts.seq_len, @max(cal_need, 64));
+        const need_slice_array = (opts.resume_path == null) or
+            (opts.offline_teacher_cache != null) or
+            (opts.needle_mix_ratio > 0.0) or
+            (opts.chat_mix_ratio > 0.0);
+        if (need_slice_array) {
+            const need_full_train = (opts.offline_teacher_cache != null) or
+                (opts.needle_mix_ratio > 0.0) or
+                (opts.chat_mix_ratio > 0.0);
+            const cap: usize = if (need_full_train)
+                (if (opts.offline_cache_windows > 0) opts.offline_cache_windows else opts.train_windows_cap)
+            else
+                @max((opts.wsp_cal_tokens + opts.seq_len - 1) / opts.seq_len, 64);
+            break :blk_wsp_tw try ds.collectWindowSlices(gpa, opts.seq_len, opts.seq_len, cap);
         }
         break :blk_wsp_tw try gpa.alloc([]const u32, 0);
     } else try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, opts.train_windows_cap);
@@ -2872,6 +3132,20 @@ fn runWspPipeline(
     else
         try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
     defer gpa.free(val_windows);
+
+    const shard_haystack_owned: []u32 = if (wsp_train_ds != null and opts.needle_mix_ratio > 0.0)
+        try flattenDatasetPrefixTokens(gpa, &wsp_train_ds.?, opts.seq_len, 2_097_152)
+    else
+        try gpa.alloc(u32, 0);
+    defer gpa.free(shard_haystack_owned);
+    const haystack_tokens: []const u32 = if (train_tokens.len > 0) train_tokens else shard_haystack_owned;
+
+    const shard_val_tokens_owned: []u32 = if (wsp_val_ds != null and (opts.long_eval or opts.needle_eval))
+        try flattenDatasetPrefixTokens(gpa, &wsp_val_ds.?, opts.eval_seq_len, @max(opts.long_eval_seq_len * 32, 65536))
+    else
+        try gpa.alloc(u32, 0);
+    defer gpa.free(shard_val_tokens_owned);
+    const effective_val_tokens: []const u32 = if (val_tokens.len > 0) val_tokens else shard_val_tokens_owned;
 
     const train_tok_report: u64 = if (wsp_train_ds) |*ds| ds.total_tokens else @intCast(train_tokens.len);
     const train_win_report: u64 = if (wsp_train_ds) |*ds| ds.totalWindows(opts.seq_len, opts.seq_len) else @intCast(train_windows.len);
@@ -3031,24 +3305,39 @@ fn runWspPipeline(
         var offline_reader_opt: ?lora.OfflineTopKCacheReader = null;
         defer if (offline_reader_opt) |*r| r.deinit();
 
-        const cache_wins: []const []const u32 = if (opts.offline_cache_windows > 0 and opts.offline_cache_windows < train_windows.len)
+        const base_stage_b_wins: []const []const u32 = if (opts.offline_cache_windows > 0 and opts.offline_cache_windows < train_windows.len)
             train_windows[0..opts.offline_cache_windows]
         else
             train_windows;
+        var mixed_set = try WspMixedTrainSet.init(gpa, base_stage_b_wins, haystack_tokens, &unified_tok, &adapter_rep.target_cfg, opts, out);
+        defer mixed_set.deinit();
+        const cache_wins = mixed_set.windows;
+
+        const is_hybrid_teacher = t_cfg.is_qwen38_hybrid or t_cfg.hasGdnLayers();
+        const ba_spec = try resolveOfflineBlockAttnSpec(&adapter_rep.target_cfg, opts, is_hybrid_teacher);
 
         if (!opts.eval_only and stage_b_steps > 0) {
+            if (opts.seq_len <= adapter_rep.target_cfg.local_swa_window) {
+                try out.print(
+                    "  [WSP WARNING] seq_len ({d}) <= swa_window ({d}): dec[1] SWA covers the entire window, giving enc[2]/dec[2] and Lightning Indexer zero long-range pressure. Use --seq-len 1024 or 2048 for real PHOTON training.\n",
+                    .{ opts.seq_len, adapter_rep.target_cfg.local_swa_window },
+                );
+                try out.flush();
+            }
             if (opts.offline_teacher_cache) |cache_path| {
-                offline_reader_opt = lora.OfflineTopKCacheReader.open(
+                offline_reader_opt = lora.OfflineTopKCacheReader.openChecked(
                     gpa,
                     io,
                     cache_path,
                     adapter_rep.target_cfg.vocab_size,
                     opts.seq_len,
                     opts.kl_topk,
+                    cache_wins.len,
+                    ba_spec.expected_metas,
                 ) catch |err| blk_gen: {
                     try out.print("[3/4] Generating Qwen3.8/streaming offline top-K cache ({s}) due to {s}...\n", .{ cache_path, @errorName(err) });
                     try out.flush();
-                    if (t_cfg.is_qwen38_hybrid or t_cfg.hasGdnLayers()) {
+                    if (is_hybrid_teacher) {
                         try lora.generateOfflineTopKCacheQwen38Streaming(
                             gpa,
                             io,
@@ -3065,7 +3354,7 @@ fn runWspPipeline(
                             out,
                         );
                     } else {
-                        try lora.generateOfflineTopKCacheStreaming(
+                        try lora.generateOfflineTopKCacheStreamingWithBlockAttn(
                             gpa,
                             io,
                             &device,
@@ -3076,17 +3365,20 @@ fn runWspPipeline(
                             opts.kl_topk,
                             opts.distill_temp,
                             effective_precision,
+                            ba_spec.stride,
                             cache_path,
                             out,
                         );
                     }
-                    break :blk_gen try lora.OfflineTopKCacheReader.open(
+                    break :blk_gen try lora.OfflineTopKCacheReader.openChecked(
                         gpa,
                         io,
                         cache_path,
                         adapter_rep.target_cfg.vocab_size,
                         opts.seq_len,
                         opts.kl_topk,
+                        cache_wins.len,
+                        ba_spec.expected_metas,
                     );
                 };
             }
@@ -3158,10 +3450,12 @@ fn runWspPipeline(
             };
             const log_ev = if (opts.log_every > 0) opts.log_every else @max(stage_b_steps / 10, 1);
             const eval_ev = if (opts.eval_every > 0) opts.eval_every else @max(stage_b_steps / 4, 1);
-            const use_streaming_ds_b = (wsp_train_ds != null and offline_reader_opt == null);
+            const use_streaming_ds_b = (wsp_train_ds != null and offline_reader_opt == null and !mixed_set.hasMix());
+            const eff_idx_needle_w: f32 = if (adapter_rep.target_cfg.lightning_indexer_dim > 0 and mixed_set.needle_targets != null) opts.indexer_loss_weight else 0.0;
+            const eff_idx_prose_w: f32 = if (adapter_rep.target_cfg.lightning_indexer_dim > 0 and offline_reader_opt != null and offline_reader_opt.?.hasBlockAttn()) opts.indexer_prose_loss_weight else 0.0;
 
             try out.print(
-                "[3/4] Streaming Stage B Polish ({s}, offline_cache={}, lora_r={d}, grad_accum={d}): steps={d} batch={d} seq={d} lr={d:.5} lambda_ce={d:.2} lambda_kl={d:.2}\n",
+                "[3/4] Streaming Stage B Polish ({s}, offline_cache={}, lora_r={d}, grad_accum={d}): steps={d} batch={d} seq={d} lr={d:.5} lambda_ce={d:.2} lambda_kl={d:.2} idx_needle_w={d:.2} idx_prose_w={d:.2}\n",
                 .{
                     effective_precision.name(),
                     offline_reader_opt != null,
@@ -3173,6 +3467,8 @@ fn runWspPipeline(
                     opts.adapter_lr,
                     distill_loss_cfg.lambda_ce,
                     distill_loss_cfg.lambda_kl,
+                    eff_idx_needle_w,
+                    eff_idx_prose_w,
                 },
             );
             try out.flush();
@@ -3193,6 +3489,10 @@ fn runWspPipeline(
                     .backbone_lr_scale = 0.0,
                     .vocab_lr_scale = 0.0,
                     .indexer_lr_scale = opts.indexer_lr_scale,
+                    .indexer_loss_weight = eff_idx_needle_w,
+                    .indexer_prose_loss_weight = eff_idx_prose_w,
+                    .needle_targets = mixed_set.needle_targets,
+                    .needle_answer_weight = opts.needle_answer_weight,
                     .weight_decay = 0.01,
                     .grad_clip_norm = 1.0,
                     .warmup_steps = @max(stage_b_steps / 10, 1),
@@ -3361,27 +3661,40 @@ fn runWspPipeline(
     else
         opts.phase1_steps;
     if (!opts.eval_only and stage_b_steps > 0) {
+        if (opts.seq_len <= weights.config.local_swa_window) {
+            try out.print(
+                "  [WSP WARNING] seq_len ({d}) <= swa_window ({d}): dec[1] SWA covers the entire window, giving enc[2]/dec[2] and Lightning Indexer zero long-range pressure. Use --seq-len 1024 or 2048 for real PHOTON training.\n",
+                .{ opts.seq_len, weights.config.local_swa_window },
+            );
+            try out.flush();
+        }
         var offline_reader_opt: ?lora.OfflineTopKCacheReader = null;
         defer if (offline_reader_opt) |*r| r.deinit();
 
-        const cache_wins: []const []const u32 = if (opts.offline_cache_windows > 0 and opts.offline_cache_windows < train_windows.len)
+        const base_stage_b_wins: []const []const u32 = if (opts.offline_cache_windows > 0 and opts.offline_cache_windows < train_windows.len)
             train_windows[0..opts.offline_cache_windows]
         else
             train_windows;
+        var mixed_set = try WspMixedTrainSet.init(gpa, base_stage_b_wins, haystack_tokens, &unified_tok, &weights.config, opts, out);
+        defer mixed_set.deinit();
+        const cache_wins = mixed_set.windows;
+        const ba_spec = try resolveOfflineBlockAttnSpec(&weights.config, opts, t_cfg.is_qwen38_hybrid or t_cfg.hasGdnLayers());
 
         if (opts.offline_teacher_cache) |cache_path| {
             // Try opening existing cache first; if missing or mismatched, stream teacher once to generate it!
-            offline_reader_opt = lora.OfflineTopKCacheReader.open(
+            offline_reader_opt = lora.OfflineTopKCacheReader.openChecked(
                 gpa,
                 io,
                 cache_path,
                 weights.config.vocab_size,
                 opts.seq_len,
                 opts.kl_topk,
+                cache_wins.len,
+                ba_spec.expected_metas,
             ) catch |err| blk_gen: {
                 try out.print("[3/4] Generating offline top-K cache ({s}) due to {s}...\n", .{ cache_path, @errorName(err) });
                 try out.flush();
-                try lora.generateOfflineTopKCacheStreaming(
+                try lora.generateOfflineTopKCacheStreamingWithBlockAttn(
                     gpa,
                     io,
                     &device,
@@ -3392,16 +3705,19 @@ fn runWspPipeline(
                     opts.kl_topk,
                     opts.distill_temp,
                     effective_precision,
+                    ba_spec.stride,
                     cache_path,
                     out,
                 );
-                break :blk_gen try lora.OfflineTopKCacheReader.open(
+                break :blk_gen try lora.OfflineTopKCacheReader.openChecked(
                     gpa,
                     io,
                     cache_path,
                     weights.config.vocab_size,
                     opts.seq_len,
                     opts.kl_topk,
+                    cache_wins.len,
+                    ba_spec.expected_metas,
                 );
             };
         }
@@ -3430,9 +3746,11 @@ fn runWspPipeline(
         };
         const log_ev = if (opts.log_every > 0) opts.log_every else @max(stage_b_steps / 10, 1);
         const eval_ev = if (opts.eval_every > 0) opts.eval_every else @max(stage_b_steps / 4, 1);
+        const eff_idx_needle_w: f32 = if (weights.config.lightning_indexer_dim > 0 and mixed_set.needle_targets != null) opts.indexer_loss_weight else 0.0;
+        const eff_idx_prose_w: f32 = if (weights.config.lightning_indexer_dim > 0 and offline_reader_opt != null and offline_reader_opt.?.hasBlockAttn()) opts.indexer_prose_loss_weight else 0.0;
 
         try out.print(
-            "[3/4] Stage B Polish ({s}, offline_cache={}, lora_r={d}, unfrozen={}, grad_accum={d}): steps={d} batch={d} seq={d} lr={d:.5} backbone_scale={d:.2} lambda_ce={d:.2} lambda_kl={d:.2}\n",
+            "[3/4] Stage B Polish ({s}, offline_cache={}, lora_r={d}, unfrozen={}, grad_accum={d}): steps={d} batch={d} seq={d} lr={d:.5} backbone_scale={d:.2} lambda_ce={d:.2} lambda_kl={d:.2} idx_needle_w={d:.2} idx_prose_w={d:.2}\n",
             .{
                 effective_precision.name(),
                 offline_reader_opt != null,
@@ -3446,11 +3764,13 @@ fn runWspPipeline(
                 stage_b_backbone_scale,
                 distill_loss_cfg.lambda_ce,
                 distill_loss_cfg.lambda_kl,
+                eff_idx_needle_w,
+                eff_idx_prose_w,
             },
         );
         try out.flush();
 
-        const use_streaming_ds_b = (wsp_train_ds != null and offline_reader_opt == null);
+        const use_streaming_ds_b = (wsp_train_ds != null and offline_reader_opt == null and !mixed_set.hasMix());
         const b_sum = try metal_distill.calibratePhotonMetal(
             gpa,
             &device,
@@ -3473,8 +3793,10 @@ fn runWspPipeline(
                 .backbone_lr_scale = stage_b_backbone_scale,
                 .vocab_lr_scale = stage_b_vocab_scale,
                 .indexer_lr_scale = opts.indexer_lr_scale,
-                .indexer_loss_weight = 0.0,
-                .indexer_prose_loss_weight = 0.0,
+                .indexer_loss_weight = eff_idx_needle_w,
+                .indexer_prose_loss_weight = eff_idx_prose_w,
+                .needle_targets = mixed_set.needle_targets,
+                .needle_answer_weight = opts.needle_answer_weight,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(stage_b_steps / 10, 1),
@@ -3547,7 +3869,7 @@ fn runWspPipeline(
 
     // 6. Optional long-context eval (val_ppl_512 + 192-tok RecGen agree) & NIAH (no teacher required!)
     if (opts.long_eval) {
-        const long_wins = try calibrate.buildPackedWindows(gpa, val_tokens, opts.long_eval_seq_len, opts.long_eval_seq_len, 16);
+        const long_wins = try calibrate.buildPackedWindows(gpa, effective_val_tokens, opts.long_eval_seq_len, opts.long_eval_seq_len, 16);
         defer gpa.free(long_wins);
         if (long_wins.len > 0) {
             var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecisionAndMask(
@@ -3589,7 +3911,7 @@ fn runWspPipeline(
     }
 
     if (opts.needle_eval) {
-        try runNeedleAudit(gpa, &device, &train_kernels, &photon_kernels, &weights, &unified_tok, val_tokens, opts, out);
+        try runNeedleAudit(gpa, &device, &train_kernels, &photon_kernels, &weights, &unified_tok, effective_val_tokens, opts, out);
     }
 
     try out.print(
