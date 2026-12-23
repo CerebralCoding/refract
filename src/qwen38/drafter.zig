@@ -289,6 +289,7 @@ pub const MAX_MTP_CHAIN_K: usize = 8;
 pub const MTP_SPARSE_TOP_K: usize = 32;
 pub const MTP_PREFILL_CHUNK: usize = 256;
 pub const MTP_MAX_PREFIX_CHECKPOINTS: usize = Qwen38HybridPhotonSession.MAX_PREFIX_CHECKPOINTS;
+pub const MTP_MAX_BATCH_SLOTS: usize = Qwen38HybridPhotonSession.MAX_BATCH_SLOTS;
 
 pub const MtpPendingBridge = struct {
     token_id: u32,
@@ -629,6 +630,182 @@ const MtpCoarse2State = struct {
     }
 };
 
+const MtpBatchSlot = struct {
+    kv: MetalFullKvState,
+    seed_hidden: Buffer, // [D] f32 private
+    bridge_hidden: Buffer, // [D] f32 private
+    pos: usize = 0,
+
+    fn init(device: *Device, cfg: *const Qwen38Config, max_seq: usize, precision: KvPrecision) MetalError!MtpBatchSlot {
+        var kv = try MetalFullKvState.init(device, cfg, max_seq, precision);
+        errdefer kv.deinit();
+        var seed_hidden = try device.allocPrivate(cfg.hidden_size * @sizeOf(f32));
+        errdefer seed_hidden.deinit();
+        const bridge_hidden = try device.allocPrivate(cfg.hidden_size * @sizeOf(f32));
+        return .{
+            .kv = kv,
+            .seed_hidden = seed_hidden,
+            .bridge_hidden = bridge_hidden,
+            .pos = 0,
+        };
+    }
+
+    fn deinit(self: *MtpBatchSlot) void {
+        self.bridge_hidden.deinit();
+        self.seed_hidden.deinit();
+        self.kv.deinit();
+    }
+};
+
+const MtpBatchState = struct {
+    slots: [MTP_MAX_BATCH_SLOTS]?MtpBatchSlot = @splat(null),
+    tok_buf: Buffer, // [8] u32 shared
+    bridge_tok_buf: Buffer, // [8] u32 shared
+    seed_h_buf: Buffer, // [16, D] f32 private (0..br_n = bridge, br_n..br_n+B = active seeds)
+    concat_buf: Buffer, // [8, 2*D] f32 private
+    hidden_a: Buffer, // [8, D] f32 private
+    hidden_b: Buffer, // [8, D] f32 private
+    normed: Buffer, // [8, D] f32 private
+    q_gate_buf: Buffer, // [8, q_proj_out] f32 private
+    q_buf: Buffer, // [8, q_dim] f32 private
+    gate_buf: Buffer, // [8, q_dim] f32 private
+    k_buf: Buffer, // [8, kv_dim] f32 private
+    v_buf: Buffer, // [8, kv_dim] f32 private
+    attn_out: Buffer, // [8, q_dim] f32 private
+    ffn_gate: Buffer, // [8, ff] f32 private
+    splitk_partial_out: Buffer, // [8, 32, H_q, hd] f32 private
+    splitk_partial_ml: Buffer, // [8, 32, H_q, 2] f32 private
+    part_ids: Buffer, // [8, 2048] u32 private
+    part_vals: Buffer, // [8, 2048] f32 private
+    cand_ids: Buffer, // [8, 32] u32 private
+    rescored_vals: Buffer, // [8, 32] f32 private
+    sample_params: Buffer, // [8 * 8] MtpBatchSlotSampleParam shared
+    out_tokens: Buffer, // [8 * 8] u32 shared
+    out_top1_probs: Buffer, // [8 * 8] f32 shared
+    out_topk_ids: Buffer, // [8 * 8 * 32] u32 shared
+    out_topk_probs: Buffer, // [8 * 8 * 32] f32 shared
+    out_topk_lens: Buffer, // [8 * 8] u32 shared
+
+    fn init(device: *Device, cfg: *const Qwen38Config) MetalError!MtpBatchState {
+        const B = MTP_MAX_BATCH_SLOTS;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        var tok_buf = try device.allocShared(B * @sizeOf(u32));
+        errdefer tok_buf.deinit();
+        var bridge_tok_buf = try device.allocShared(B * @sizeOf(u32));
+        errdefer bridge_tok_buf.deinit();
+        var seed_h_buf = try device.allocPrivate(2 * B * d * @sizeOf(f32));
+        errdefer seed_h_buf.deinit();
+        var concat_buf = try device.allocPrivate(B * 2 * d * @sizeOf(f32));
+        errdefer concat_buf.deinit();
+        var hidden_a = try device.allocPrivate(B * d * @sizeOf(f32));
+        errdefer hidden_a.deinit();
+        var hidden_b = try device.allocPrivate(B * d * @sizeOf(f32));
+        errdefer hidden_b.deinit();
+        var normed = try device.allocPrivate(B * d * @sizeOf(f32));
+        errdefer normed.deinit();
+        var q_gate_buf = try device.allocPrivate(B * cfg.qProjOutDim() * @sizeOf(f32));
+        errdefer q_gate_buf.deinit();
+        var q_buf = try device.allocPrivate(B * cfg.qDim() * @sizeOf(f32));
+        errdefer q_buf.deinit();
+        var gate_buf = try device.allocPrivate(B * cfg.qDim() * @sizeOf(f32));
+        errdefer gate_buf.deinit();
+        var k_buf = try device.allocPrivate(B * cfg.kvDim() * @sizeOf(f32));
+        errdefer k_buf.deinit();
+        var v_buf = try device.allocPrivate(B * cfg.kvDim() * @sizeOf(f32));
+        errdefer v_buf.deinit();
+        var attn_out = try device.allocPrivate(B * cfg.qDim() * @sizeOf(f32));
+        errdefer attn_out.deinit();
+        var ffn_gate = try device.allocPrivate(B * ff * @sizeOf(f32));
+        errdefer ffn_gate.deinit();
+        var splitk_partial_out = try device.allocPrivate(B * 32 * cfg.num_attention_heads * cfg.head_dim * @sizeOf(f32));
+        errdefer splitk_partial_out.deinit();
+        var splitk_partial_ml = try device.allocPrivate(B * 32 * cfg.num_attention_heads * 2 * @sizeOf(f32));
+        errdefer splitk_partial_ml.deinit();
+        var part_ids = try device.allocPrivate(B * gdn_metal.COARSE2_STAGE1_CANDS * @sizeOf(u32));
+        errdefer part_ids.deinit();
+        var part_vals = try device.allocPrivate(B * gdn_metal.COARSE2_STAGE1_CANDS * @sizeOf(f32));
+        errdefer part_vals.deinit();
+        var cand_ids = try device.allocPrivate(B * MTP_SPARSE_TOP_K * @sizeOf(u32));
+        errdefer cand_ids.deinit();
+        var rescored_vals = try device.allocPrivate(B * MTP_SPARSE_TOP_K * @sizeOf(f32));
+        errdefer rescored_vals.deinit();
+        var sample_params = try device.allocShared(MAX_MTP_CHAIN_K * B * @sizeOf(gdn_metal.MtpBatchSlotSampleParam));
+        errdefer sample_params.deinit();
+        var out_tokens = try device.allocShared(B * MAX_MTP_CHAIN_K * @sizeOf(u32));
+        errdefer out_tokens.deinit();
+        var out_top1_probs = try device.allocShared(B * MAX_MTP_CHAIN_K * @sizeOf(f32));
+        errdefer out_top1_probs.deinit();
+        var out_topk_ids = try device.allocShared(B * MAX_MTP_CHAIN_K * MTP_SPARSE_TOP_K * @sizeOf(u32));
+        errdefer out_topk_ids.deinit();
+        var out_topk_probs = try device.allocShared(B * MAX_MTP_CHAIN_K * MTP_SPARSE_TOP_K * @sizeOf(f32));
+        errdefer out_topk_probs.deinit();
+        const out_topk_lens = try device.allocShared(B * MAX_MTP_CHAIN_K * @sizeOf(u32));
+
+        return .{
+            .tok_buf = tok_buf,
+            .bridge_tok_buf = bridge_tok_buf,
+            .seed_h_buf = seed_h_buf,
+            .concat_buf = concat_buf,
+            .hidden_a = hidden_a,
+            .hidden_b = hidden_b,
+            .normed = normed,
+            .q_gate_buf = q_gate_buf,
+            .q_buf = q_buf,
+            .gate_buf = gate_buf,
+            .k_buf = k_buf,
+            .v_buf = v_buf,
+            .attn_out = attn_out,
+            .ffn_gate = ffn_gate,
+            .splitk_partial_out = splitk_partial_out,
+            .splitk_partial_ml = splitk_partial_ml,
+            .part_ids = part_ids,
+            .part_vals = part_vals,
+            .cand_ids = cand_ids,
+            .rescored_vals = rescored_vals,
+            .sample_params = sample_params,
+            .out_tokens = out_tokens,
+            .out_top1_probs = out_top1_probs,
+            .out_topk_ids = out_topk_ids,
+            .out_topk_probs = out_topk_probs,
+            .out_topk_lens = out_topk_lens,
+        };
+    }
+
+    fn deinit(self: *MtpBatchState) void {
+        for (&self.slots) |*s| {
+            if (s.*) |*sl| sl.deinit();
+            s.* = null;
+        }
+        self.out_topk_lens.deinit();
+        self.out_topk_probs.deinit();
+        self.out_topk_ids.deinit();
+        self.out_top1_probs.deinit();
+        self.out_tokens.deinit();
+        self.sample_params.deinit();
+        self.rescored_vals.deinit();
+        self.cand_ids.deinit();
+        self.part_vals.deinit();
+        self.part_ids.deinit();
+        self.splitk_partial_ml.deinit();
+        self.splitk_partial_out.deinit();
+        self.ffn_gate.deinit();
+        self.attn_out.deinit();
+        self.v_buf.deinit();
+        self.k_buf.deinit();
+        self.gate_buf.deinit();
+        self.q_buf.deinit();
+        self.q_gate_buf.deinit();
+        self.normed.deinit();
+        self.hidden_b.deinit();
+        self.hidden_a.deinit();
+        self.concat_buf.deinit();
+        self.seed_h_buf.deinit();
+        self.bridge_tok_buf.deinit();
+        self.tok_buf.deinit();
+    }
+};
+
 pub const MtpMetalSession = struct {
     device: *Device,
     photon_kernels: *const PhotonKernelLib,
@@ -681,6 +858,7 @@ pub const MtpMetalSession = struct {
     q4_body_init_attempted: bool = false,
     prefill_scratch: ?MtpPrefillScratch = null,
     prefix_ckpts: [MTP_MAX_PREFIX_CHECKPOINTS]?MtpPrefixKvCheckpoint = @splat(null),
+    batch_state: ?MtpBatchState = null,
 
     pub fn init(
         device: *Device,
@@ -778,6 +956,7 @@ pub const MtpMetalSession = struct {
     }
 
     pub fn deinit(self: *MtpMetalSession) void {
+        if (self.batch_state) |*bs| bs.deinit();
         for (&self.prefix_ckpts) |*ck| {
             if (ck.*) |*c| c.deinit();
             ck.* = null;
@@ -1125,6 +1304,816 @@ pub const MtpMetalSession = struct {
             off += take;
         }
         self.pos += tokens_shifted.len;
+    }
+
+    fn ensureBatchSlot(self: *MtpMetalSession, slot_idx: usize) MetalError!*MtpBatchSlot {
+        if (slot_idx >= MTP_MAX_BATCH_SLOTS) return error.InvalidBufferBinding;
+        if (self.batch_state == null) {
+            self.batch_state = try MtpBatchState.init(self.device, &self.target_weights.config);
+        }
+        const bs = &self.batch_state.?;
+        if (bs.slots[slot_idx] == null) {
+            bs.slots[slot_idx] = try MtpBatchSlot.init(self.device, &self.target_weights.config, self.max_seq, self.kv.precision);
+        }
+        return &bs.slots[slot_idx].?;
+    }
+
+    pub fn resetBatchSlot(self: *MtpMetalSession, slot_idx: usize) MetalError!void {
+        const sl = try self.ensureBatchSlot(slot_idx);
+        sl.pos = 0;
+    }
+
+    pub fn releaseBatchSlot(self: *MtpMetalSession, slot_idx: usize) void {
+        if (slot_idx >= MTP_MAX_BATCH_SLOTS) return;
+        if (self.batch_state) |*bs| {
+            if (bs.slots[slot_idx]) |*sl| sl.pos = 0;
+        }
+    }
+
+    pub fn batchSlotPos(self: *const MtpMetalSession, slot_idx: usize) usize {
+        if (slot_idx >= MTP_MAX_BATCH_SLOTS) return 0;
+        if (self.batch_state) |*bs| {
+            if (bs.slots[slot_idx]) |*sl| return sl.pos;
+        }
+        return 0;
+    }
+
+    pub fn rollbackBatchSlotTo(self: *MtpMetalSession, slot_idx: usize, new_pos: usize) void {
+        if (slot_idx >= MTP_MAX_BATCH_SLOTS) return;
+        if (self.batch_state) |*bs| {
+            if (bs.slots[slot_idx]) |*sl| {
+                sl.pos = @min(sl.pos, new_pos);
+            }
+        }
+    }
+
+    pub fn restorePrefixCheckpointToBatchSlot(self: *MtpMetalSession, ckpt_slot: usize, batch_slot: usize) MetalError!bool {
+        if (ckpt_slot >= MTP_MAX_PREFIX_CHECKPOINTS or batch_slot >= MTP_MAX_BATCH_SLOTS) return false;
+        const ck = &(self.prefix_ckpts[ckpt_slot] orelse return false);
+        if (!ck.valid or ck.saved_pos == 0 or ck.saved_pos > self.max_seq) return false;
+        if (ck.precision != self.kv.precision or ck.fast_layout != (self.fast_kernels != null)) return false;
+
+        const sl = try self.ensureBatchSlot(batch_slot);
+        const cfg = &self.target_weights.config;
+        const elem_bytes: usize = if (self.kv.precision == .i8) @sizeOf(i8) else @sizeOf(f32);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        if (ck.fast_layout) {
+            const n_kv = cfg.num_key_value_heads;
+            const rb = cfg.head_dim * elem_bytes;
+            const kv_copy: u64 = @intCast(ck.saved_pos * rb);
+            const sc_copy: u64 = @intCast(ck.saved_pos * @sizeOf(f32));
+            for (0..n_kv) |h| {
+                try blit.copy(&ck.k_cache, @intCast(h * ck.saved_pos * rb), &sl.kv.k_cache, @intCast(h * sl.kv.max_seq * rb), kv_copy);
+                try blit.copy(&ck.v_cache, @intCast(h * ck.saved_pos * rb), &sl.kv.v_cache, @intCast(h * sl.kv.max_seq * rb), kv_copy);
+                if (self.kv.precision == .i8) {
+                    try blit.copy(&ck.k_scales.?, @intCast(h * ck.saved_pos * @sizeOf(f32)), &sl.kv.k_scales.?, @intCast(h * sl.kv.max_seq * @sizeOf(f32)), sc_copy);
+                    try blit.copy(&ck.v_scales.?, @intCast(h * ck.saved_pos * @sizeOf(f32)), &sl.kv.v_scales.?, @intCast(h * sl.kv.max_seq * @sizeOf(f32)), sc_copy);
+                }
+            }
+        } else {
+            const kv_copy: u64 = @intCast(ck.saved_pos * cfg.kvDim() * elem_bytes);
+            try blit.copy(&ck.k_cache, 0, &sl.kv.k_cache, 0, kv_copy);
+            try blit.copy(&ck.v_cache, 0, &sl.kv.v_cache, 0, kv_copy);
+            if (self.kv.precision == .i8) {
+                const sc_copy: u64 = @intCast(ck.saved_pos * cfg.num_key_value_heads * @sizeOf(f32));
+                try blit.copy(&ck.k_scales.?, 0, &sl.kv.k_scales.?, 0, sc_copy);
+                try blit.copy(&ck.v_scales.?, 0, &sl.kv.v_scales.?, 0, sc_copy);
+            }
+        }
+        blit.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_restore_ckpt_to_batch");
+        sl.pos = ck.saved_pos;
+        return true;
+    }
+
+    pub fn savePrefixCheckpointFromBatchSlot(self: *MtpMetalSession, batch_slot: usize, ckpt_slot: usize) MetalError!bool {
+        if (ckpt_slot >= MTP_MAX_PREFIX_CHECKPOINTS or batch_slot >= MTP_MAX_BATCH_SLOTS) return false;
+        const bs = &(self.batch_state orelse return false);
+        const sl = &(bs.slots[batch_slot] orelse return false);
+        if (sl.pos == 0) return false;
+        if (self.prefix_ckpts[ckpt_slot]) |*old| {
+            old.deinit();
+            self.prefix_ckpts[ckpt_slot] = null;
+        }
+        const cfg = &self.target_weights.config;
+        const fast_layout = (self.fast_kernels != null);
+        var ckpt = try MtpPrefixKvCheckpoint.init(self.device, cfg, sl.pos, self.kv.precision, fast_layout);
+        errdefer ckpt.deinit();
+
+        const elem_bytes: usize = if (self.kv.precision == .i8) @sizeOf(i8) else @sizeOf(f32);
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        if (fast_layout) {
+            const n_kv = cfg.num_key_value_heads;
+            const rb = cfg.head_dim * elem_bytes;
+            const kv_copy: u64 = @intCast(sl.pos * rb);
+            const sc_copy: u64 = @intCast(sl.pos * @sizeOf(f32));
+            for (0..n_kv) |h| {
+                try blit.copy(&sl.kv.k_cache, @intCast(h * sl.kv.max_seq * rb), &ckpt.k_cache, @intCast(h * sl.pos * rb), kv_copy);
+                try blit.copy(&sl.kv.v_cache, @intCast(h * sl.kv.max_seq * rb), &ckpt.v_cache, @intCast(h * sl.pos * rb), kv_copy);
+                if (self.kv.precision == .i8) {
+                    try blit.copy(&sl.kv.k_scales.?, @intCast(h * sl.kv.max_seq * @sizeOf(f32)), &ckpt.k_scales.?, @intCast(h * sl.pos * @sizeOf(f32)), sc_copy);
+                    try blit.copy(&sl.kv.v_scales.?, @intCast(h * sl.kv.max_seq * @sizeOf(f32)), &ckpt.v_scales.?, @intCast(h * sl.pos * @sizeOf(f32)), sc_copy);
+                }
+            }
+        } else {
+            const kv_copy: u64 = @intCast(sl.pos * cfg.kvDim() * elem_bytes);
+            try blit.copy(&sl.kv.k_cache, 0, &ckpt.k_cache, 0, kv_copy);
+            try blit.copy(&sl.kv.v_cache, 0, &ckpt.v_cache, 0, kv_copy);
+            if (self.kv.precision == .i8) {
+                const sc_copy: u64 = @intCast(sl.pos * cfg.num_key_value_heads * @sizeOf(f32));
+                try blit.copy(&sl.kv.k_scales.?, 0, &ckpt.k_scales.?, 0, sc_copy);
+                try blit.copy(&sl.kv.v_scales.?, 0, &ckpt.v_scales.?, 0, sc_copy);
+            }
+        }
+        blit.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_save_ckpt_from_batch");
+        ckpt.valid = true;
+        self.prefix_ckpts[ckpt_slot] = ckpt;
+        return true;
+    }
+
+    pub fn handoverMainToBatchSlot(self: *MtpMetalSession, batch_slot: usize, seed_hidden_src: BufferSlice) MetalError!void {
+        const sl = try self.ensureBatchSlot(batch_slot);
+        const cfg = &self.target_weights.config;
+        const d_bytes: u64 = @intCast(cfg.hidden_size * @sizeOf(f32));
+        const fast_layout = (self.fast_kernels != null);
+        const elem_bytes: usize = if (self.kv.precision == .i8) @sizeOf(i8) else @sizeOf(f32);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try blit.copy(seed_hidden_src.buffer, seed_hidden_src.offset, &sl.seed_hidden, 0, d_bytes);
+        if (self.pos > 0) {
+            if (fast_layout) {
+                const n_kv = cfg.num_key_value_heads;
+                const rb = cfg.head_dim * elem_bytes;
+                const kv_copy: u64 = @intCast(self.pos * rb);
+                const sc_copy: u64 = @intCast(self.pos * @sizeOf(f32));
+                for (0..n_kv) |h| {
+                    try blit.copy(&self.kv.k_cache, @intCast(h * self.kv.max_seq * rb), &sl.kv.k_cache, @intCast(h * sl.kv.max_seq * rb), kv_copy);
+                    try blit.copy(&self.kv.v_cache, @intCast(h * self.kv.max_seq * rb), &sl.kv.v_cache, @intCast(h * sl.kv.max_seq * rb), kv_copy);
+                    if (self.kv.precision == .i8) {
+                        try blit.copy(&self.kv.k_scales.?, @intCast(h * self.kv.max_seq * @sizeOf(f32)), &sl.kv.k_scales.?, @intCast(h * sl.kv.max_seq * @sizeOf(f32)), sc_copy);
+                        try blit.copy(&self.kv.v_scales.?, @intCast(h * self.kv.max_seq * @sizeOf(f32)), &sl.kv.v_scales.?, @intCast(h * sl.kv.max_seq * @sizeOf(f32)), sc_copy);
+                    }
+                }
+            } else {
+                const kv_copy: u64 = @intCast(self.pos * cfg.kvDim() * elem_bytes);
+                try blit.copy(&self.kv.k_cache, 0, &sl.kv.k_cache, 0, kv_copy);
+                try blit.copy(&self.kv.v_cache, 0, &sl.kv.v_cache, 0, kv_copy);
+                if (self.kv.precision == .i8) {
+                    const sc_copy: u64 = @intCast(self.pos * cfg.num_key_value_heads * @sizeOf(f32));
+                    try blit.copy(&self.kv.k_scales.?, 0, &sl.kv.k_scales.?, 0, sc_copy);
+                    try blit.copy(&self.kv.v_scales.?, 0, &sl.kv.v_scales.?, 0, sc_copy);
+                }
+            }
+        }
+        blit.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_handover_to_batch");
+        sl.pos = self.pos;
+    }
+
+    pub fn saveBatchSlotSeedHiddens(
+        self: *MtpMetalSession,
+        src_buf: *const Buffer,
+        seed_slots: []const usize,
+        seed_src_rows: []const usize,
+        bridge_slots: []const usize,
+        bridge_src_rows: []const usize,
+    ) MetalError!void {
+        if (seed_slots.len == 0 and bridge_slots.len == 0) return;
+        const d_bytes: u64 = @intCast(self.target_weights.config.hidden_size * @sizeOf(f32));
+        for (seed_slots) |si| _ = try self.ensureBatchSlot(si);
+        for (bridge_slots) |si| _ = try self.ensureBatchSlot(si);
+        const bs = &self.batch_state.?;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        for (seed_slots, 0..) |si, i| {
+            const sl = &bs.slots[si].?;
+            try blit.copy(src_buf, @as(u64, @intCast(seed_src_rows[i])) * d_bytes, &sl.seed_hidden, 0, d_bytes);
+        }
+        for (bridge_slots, 0..) |si, i| {
+            const sl = &bs.slots[si].?;
+            try blit.copy(src_buf, @as(u64, @intCast(bridge_src_rows[i])) * d_bytes, &sl.bridge_hidden, 0, d_bytes);
+        }
+        blit.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_save_batch_seeds");
+    }
+
+    /// Packed KV-only batched MTP prompt prefill across multiple batch slots + seed hidden capture.
+    /// Runs `fc + k_proj + v_proj` ONCE across all packed prompt rows, then per-slot `FullKvPrepI8`.
+    pub fn prefillBatchSlotsKv(
+        self: *MtpMetalSession,
+        slot_ids: []const usize,
+        shifted_tokens: []const []const u32,
+        src_hiddens: *const Buffer,
+        src_row_offs: []const usize,
+        base_rope_poses: []const usize,
+        save_seed_slots: []const usize,
+        save_seed_src_rows: []const usize,
+    ) MetalRuntimeError!void {
+        const cfg = &self.target_weights.config;
+        const d = cfg.hidden_size;
+        const d_bytes: u64 = @intCast(d * @sizeOf(f32));
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rdim = cfg.rotaryDim();
+        const kv_dim = cfg.kvDim();
+        const mw = self.mtp_weights;
+        const w = &mw.layer0;
+        const has_nax_f16 = (self.int8_kernels != null and self.int8_kernels.?.hasNaxF16());
+        const use_fast_kv = (self.fast_kernels != null);
+
+        for (slot_ids) |si| _ = try self.ensureBatchSlot(si);
+        for (save_seed_slots) |si| _ = try self.ensureBatchSlot(si);
+        const bs = &self.batch_state.?;
+
+        var total_kv_toks: usize = 0;
+        for (slot_ids, 0..) |si, bi| {
+            const sl = &bs.slots[si].?;
+            const toks = shifted_tokens[bi];
+            if (sl.pos + toks.len > self.max_seq) return error.ContextLengthExceeded;
+            for (toks) |t| {
+                if (t >= cfg.vocab_size) return error.InvalidTokenId;
+            }
+            total_kv_toks += toks.len;
+        }
+
+        if (total_kv_toks == 0) {
+            if (save_seed_slots.len > 0) {
+                try self.saveBatchSlotSeedHiddens(src_hiddens, save_seed_slots, save_seed_src_rows, &.{}, &.{});
+            }
+            return;
+        }
+
+        if (self.prefill_scratch == null) {
+            self.prefill_scratch = try MtpPrefillScratch.init(self.device, cfg);
+        }
+        const ps = &self.prefill_scratch.?;
+
+        // Fast packed path when all slots fit in one `MTP_PREFILL_CHUNK` (always true for <=1024-tok prefill chunks!)
+        if (total_kv_toks <= MTP_PREFILL_CHUNK and use_fast_kv and self.kv.precision == .i8 and hd <= 256) {
+            const tok_dst = try ps.tok_buf.asSliceMut(u32);
+            var pack_off: usize = 0;
+            var slot_pack_off: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+            for (0..slot_ids.len) |bi| {
+                slot_pack_off[bi] = pack_off;
+                const toks = shifted_tokens[bi];
+                if (toks.len > 0) {
+                    @memcpy(tok_dst[pack_off .. pack_off + toks.len], toks);
+                    pack_off += toks.len;
+                }
+            }
+            const use_nax = has_nax_f16 and total_kv_toks >= Int8KernelLib.nax_f16_min_m;
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+
+            // 1. Blit seed hiddens + pack non-contiguous source hiddens into `ps.normed` (reused as packed prev_hid)
+            {
+                var blit = try cmd.beginBlitEncoder();
+                errdefer blit.end();
+                for (save_seed_slots, 0..) |si, i| {
+                    const sl = &bs.slots[si].?;
+                    try blit.copy(src_hiddens, @as(u64, @intCast(save_seed_src_rows[i])) * d_bytes, &sl.seed_hidden, 0, d_bytes);
+                }
+                for (0..slot_ids.len) |bi| {
+                    const n_tok = shifted_tokens[bi].len;
+                    if (n_tok == 0) continue;
+                    try blit.copy(
+                        src_hiddens,
+                        @as(u64, @intCast(src_row_offs[bi])) * d_bytes,
+                        &ps.normed,
+                        @as(u64, @intCast(slot_pack_off[bi])) * d_bytes,
+                        @as(u64, @intCast(n_tok)) * d_bytes,
+                    );
+                }
+                blit.end();
+            }
+
+            // 2. Packed `fc + k_proj + v_proj` ONCE across all slots, then concurrent per-slot `FullKvPrepI8`!
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+
+            try self.qwen38_kernels.encodeMtpPrepCombine(
+                &enc,
+                BufferSlice.whole(&ps.tok_buf),
+                BufferSlice.whole(&self.target_weights.embed_tokens),
+                self.target_weights.embed_is_f16,
+                BufferSlice.whole(&ps.normed),
+                BufferSlice.whole(&mw.pre_fc_norm_embedding),
+                BufferSlice.whole(&mw.pre_fc_norm_hidden),
+                BufferSlice.whole(&ps.concat_buf),
+                total_kv_toks,
+                cfg.vocab_size,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+
+            var fc_f16: ?BufferSlice = null;
+            if (use_nax and mw.fc == .i8 and !mw.fc.i8.is_hint8) {
+                try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&ps.concat_buf), BufferSlice.whole(&ps.x_f16), total_kv_toks * 2 * d);
+                enc.memoryBarrier();
+                fc_f16 = BufferSlice.whole(&ps.x_f16);
+            }
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&ps.concat_buf), fc_f16, &mw.fc, BufferSlice.whole(&ps.hidden), total_kv_toks, d, 2 * d);
+            enc.memoryBarrier();
+
+            var kv_f16: ?BufferSlice = null;
+            if (use_nax and w.k_proj == .i8 and !w.k_proj.i8.is_hint8) {
+                try self.photon_kernels.encodeRmsNormToF16(&enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.x_f16), total_kv_toks, d, cfg.rms_norm_eps);
+                kv_f16 = BufferSlice.whole(&ps.x_f16);
+            } else {
+                try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.normed), total_kv_toks, d, cfg.rms_norm_eps);
+            }
+            enc.memoryBarrier();
+
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&ps.normed), kv_f16, &w.k_proj, BufferSlice.whole(&ps.k_buf), total_kv_toks, kv_dim, d);
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&ps.normed), kv_f16, &w.v_proj, BufferSlice.whole(&ps.v_buf), total_kv_toks, kv_dim, d);
+            enc.memoryBarrier();
+
+            for (slot_ids, 0..) |si, bi| {
+                const n_tok = shifted_tokens[bi].len;
+                if (n_tok == 0) continue;
+                const sl = &bs.slots[si].?;
+                const kv_off: u64 = @intCast(slot_pack_off[bi] * kv_dim * @sizeOf(f32));
+                try self.qwen38_kernels.encodeFullKvPrepI8(
+                    &enc,
+                    BufferSlice.at(&ps.k_buf, kv_off),
+                    BufferSlice.at(&ps.v_buf, kv_off),
+                    BufferSlice.whole(&w.k_norm),
+                    BufferSlice.whole(&sl.kv.k_cache),
+                    BufferSlice.whole(&sl.kv.v_cache),
+                    BufferSlice.whole(&sl.kv.k_scales.?),
+                    BufferSlice.whole(&sl.kv.v_scales.?),
+                    n_tok,
+                    n_kv,
+                    hd,
+                    rdim,
+                    sl.pos,
+                    base_rope_poses[bi],
+                    sl.kv.max_seq,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                    cfg.rope_yarn_factor,
+                    cfg.rope_yarn_orig_max_pos,
+                    cfg.rope_yarn_beta_fast,
+                    cfg.rope_yarn_beta_slow,
+                );
+            }
+            enc.end();
+            _ = try cmd.commitAndWait(null, "qwen38_mtp_prefill_batch_kv");
+            for (slot_ids, 0..) |si, bi| {
+                bs.slots[si].?.pos += shifted_tokens[bi].len;
+            }
+            return;
+        }
+
+        // Generic chunked fallback for oversized batches
+        if (save_seed_slots.len > 0) {
+            try self.saveBatchSlotSeedHiddens(src_hiddens, save_seed_slots, save_seed_src_rows, &.{}, &.{});
+        }
+        for (slot_ids, 0..) |si, bi| {
+            const toks = shifted_tokens[bi];
+            if (toks.len == 0) continue;
+            var off: usize = 0;
+            while (off < toks.len) {
+                const take = @min(MTP_PREFILL_CHUNK, toks.len - off);
+                try self.prefillBatchSlotsKv(
+                    &.{si},
+                    &.{toks[off .. off + take]},
+                    src_hiddens,
+                    &.{src_row_offs[bi] + off},
+                    &.{base_rope_poses[bi] + off},
+                    &.{},
+                    &.{},
+                );
+                off += take;
+            }
+        }
+    }
+
+    fn encodeBatchBodyOnEncoder(
+        self: *const MtpMetalSession,
+        bs: *const MtpBatchState,
+        qb: *const MtpQ4Body,
+        fk: *const Qwen38FastKernelLib,
+        enc: *metal.ComputeEncoder,
+        slot_ids: []const usize,
+        tok_slice: BufferSlice,
+        prev_hiddens: BufferSlice,
+        rope_poses: []const usize,
+        kv_poses: []const usize,
+    ) MetalRuntimeError!void {
+        const b_len = slot_ids.len;
+        const cfg = &self.target_weights.config;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const n_heads = cfg.num_attention_heads;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rdim = cfg.rotaryDim();
+        const q_dim = cfg.qDim();
+        const q_proj_out = cfg.qProjOutDim();
+        const kv_dim = cfg.kvDim();
+        const mw = self.mtp_weights;
+        const w = &mw.layer0;
+        const cur_in = BufferSlice.whole(&bs.hidden_a);
+        const cur_out = BufferSlice.whole(&bs.hidden_b);
+
+        // 1. Batched embed + pre_fc_norm + concat -> Q4-G64 `fc` (reads weights ONCE across B slots!)
+        try self.qwen38_kernels.encodeMtpPrepCombine(
+            enc,
+            tok_slice,
+            BufferSlice.whole(&self.target_weights.embed_tokens),
+            self.target_weights.embed_is_f16,
+            prev_hiddens,
+            BufferSlice.whole(&mw.pre_fc_norm_embedding),
+            BufferSlice.whole(&mw.pre_fc_norm_hidden),
+            BufferSlice.whole(&bs.concat_buf),
+            b_len,
+            cfg.vocab_size,
+            d,
+            cfg.rms_norm_eps,
+        );
+        enc.memoryBarrier();
+        try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&bs.concat_buf), BufferSlice.whole(&qb.fc.w), BufferSlice.whole(&qb.fc.sb), null, cur_in, b_len, d, 2 * d);
+        enc.memoryBarrier();
+
+        // 2. input_layernorm + batched Q4-G64 QKV (reads QKV weights ONCE across B slots!)
+        try self.photon_kernels.encodeRmsNorm(enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&bs.normed), b_len, d, cfg.rms_norm_eps);
+        enc.memoryBarrier();
+        const q_dst = if (cfg.attn_output_gate) BufferSlice.whole(&bs.q_gate_buf) else BufferSlice.whole(&bs.q_buf);
+        const q_n = if (cfg.attn_output_gate) q_proj_out else q_dim;
+        try self.qwen38_kernels.encodeGemvQ4G64QkvBatch(
+            enc,
+            BufferSlice.whole(&bs.normed),
+            BufferSlice.whole(&qb.q_proj.w),
+            BufferSlice.whole(&qb.q_proj.sb),
+            BufferSlice.whole(&qb.k_proj.w),
+            BufferSlice.whole(&qb.k_proj.sb),
+            BufferSlice.whole(&qb.v_proj.w),
+            BufferSlice.whole(&qb.v_proj.sb),
+            q_dst,
+            BufferSlice.whole(&bs.k_buf),
+            BufferSlice.whole(&bs.v_buf),
+            b_len,
+            q_n,
+            kv_dim,
+            d,
+        );
+        enc.memoryBarrier();
+
+        // 3. Concurrent per-slot Q/K prep + KV write across all B slots!
+        for (slot_ids, 0..) |si, bi| {
+            const sl = &bs.slots[si].?;
+            const q_src_b = if (cfg.attn_output_gate)
+                BufferSlice.at(&bs.q_gate_buf, @intCast(bi * q_proj_out * @sizeOf(f32)))
+            else
+                BufferSlice.at(&bs.q_buf, @intCast(bi * q_dim * @sizeOf(f32)));
+            const q_out_b = BufferSlice.at(&bs.q_buf, @intCast(bi * q_dim * @sizeOf(f32)));
+            const gate_out_b = BufferSlice.at(&bs.gate_buf, @intCast(bi * q_dim * @sizeOf(f32)));
+            const k_b = BufferSlice.at(&bs.k_buf, @intCast(bi * kv_dim * @sizeOf(f32)));
+            const v_b = BufferSlice.at(&bs.v_buf, @intCast(bi * kv_dim * @sizeOf(f32)));
+
+            try self.qwen38_kernels.encodeFullQPrep(
+                enc,
+                q_src_b,
+                BufferSlice.whole(&w.q_norm),
+                q_out_b,
+                gate_out_b,
+                1,
+                n_heads,
+                hd,
+                rdim,
+                rope_poses[bi],
+                cfg.attn_output_gate,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+            try self.qwen38_kernels.encodeFullKvPrepI8(
+                enc,
+                k_b,
+                v_b,
+                BufferSlice.whole(&w.k_norm),
+                BufferSlice.whole(&sl.kv.k_cache),
+                BufferSlice.whole(&sl.kv.v_cache),
+                BufferSlice.whole(&sl.kv.k_scales.?),
+                BufferSlice.whole(&sl.kv.v_scales.?),
+                1,
+                n_kv,
+                hd,
+                rdim,
+                kv_poses[bi],
+                rope_poses[bi],
+                sl.kv.max_seq,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+        }
+        enc.memoryBarrier();
+
+        // 4. Concurrent Split-K Stage 1 across all B slots -> ONE shared barrier -> Split-K Merge!
+        const po_stride: u64 = @intCast(32 * n_heads * hd * @sizeOf(f32));
+        const pml_stride: u64 = @intCast(32 * n_heads * 2 * @sizeOf(f32));
+        var slot_splits: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        var slot_needs_merge: [MTP_MAX_BATCH_SLOTS]bool = @splat(false);
+        var any_merge = false;
+
+        for (slot_ids, 0..) |si, bi| {
+            const sl = &bs.slots[si].?;
+            const kv_len = kv_poses[bi] + 1;
+            const decode_splits: usize = if (kv_len < 384) 1 else @min(@as(usize, 32), @max(@as(usize, 2), kv_len / 128));
+            slot_splits[bi] = decode_splits;
+            const nm = try fk.encodeDenseSdpaDecodeSplitKI8Stage1(
+                enc,
+                BufferSlice.at(&bs.q_buf, @intCast(bi * q_dim * @sizeOf(f32))),
+                BufferSlice.whole(&sl.kv.k_cache),
+                BufferSlice.whole(&sl.kv.v_cache),
+                BufferSlice.whole(&sl.kv.k_scales.?),
+                BufferSlice.whole(&sl.kv.v_scales.?),
+                BufferSlice.at(&bs.splitk_partial_out, @as(u64, @intCast(bi)) * po_stride),
+                BufferSlice.at(&bs.splitk_partial_ml, @as(u64, @intCast(bi)) * pml_stride),
+                BufferSlice.at(&bs.attn_out, @intCast(bi * q_dim * @sizeOf(f32))),
+                1,
+                kv_len,
+                n_heads,
+                n_kv,
+                hd,
+                kv_poses[bi],
+                32,
+                sl.kv.max_seq,
+                decode_splits,
+            );
+            slot_needs_merge[bi] = nm;
+            if (nm) any_merge = true;
+        }
+        enc.memoryBarrier();
+        if (any_merge) {
+            for (0..b_len) |bi| {
+                if (!slot_needs_merge[bi]) continue;
+                try fk.encodeSplitKMerge(
+                    enc,
+                    BufferSlice.at(&bs.splitk_partial_out, @as(u64, @intCast(bi)) * po_stride),
+                    BufferSlice.at(&bs.splitk_partial_ml, @as(u64, @intCast(bi)) * pml_stride),
+                    BufferSlice.at(&bs.attn_out, @intCast(bi * q_dim * @sizeOf(f32))),
+                    1,
+                    n_heads,
+                    hd,
+                    slot_splits[bi],
+                );
+            }
+            enc.memoryBarrier();
+        }
+
+        if (cfg.attn_output_gate) {
+            try self.qwen38_kernels.encodeApplySigmoidGate(enc, BufferSlice.whole(&bs.attn_out), BufferSlice.whole(&bs.gate_buf), b_len * q_dim);
+            enc.memoryBarrier();
+        }
+
+        // 5. Batched Q4-G64 o_proj + res, RMSNorm, SwiGLU, mlp_down + res, final MTP norm!
+        try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&bs.attn_out), BufferSlice.whole(&qb.o_proj.w), BufferSlice.whole(&qb.o_proj.sb), cur_in, cur_out, b_len, d, q_dim);
+        enc.memoryBarrier();
+        try self.photon_kernels.encodeRmsNorm(enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), BufferSlice.whole(&bs.normed), b_len, d, cfg.rms_norm_eps);
+        enc.memoryBarrier();
+        try self.qwen38_kernels.encodeGemvQ4G64SwiGluBatch(enc, BufferSlice.whole(&bs.normed), BufferSlice.whole(&qb.mlp_gate.w), BufferSlice.whole(&qb.mlp_gate.sb), BufferSlice.whole(&qb.mlp_up.w), BufferSlice.whole(&qb.mlp_up.sb), BufferSlice.whole(&bs.ffn_gate), b_len, ff, d);
+        enc.memoryBarrier();
+        try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&bs.ffn_gate), BufferSlice.whole(&qb.mlp_down.w), BufferSlice.whole(&qb.mlp_down.sb), cur_out, cur_in, b_len, d, ff);
+        enc.memoryBarrier();
+        try self.photon_kernels.encodeRmsNorm(enc, cur_in, BufferSlice.whole(&mw.norm), BufferSlice.whole(&bs.normed), b_len, d, cfg.rms_norm_eps);
+        enc.memoryBarrier();
+    }
+
+    /// Single-CB Batched Q4-G64 + Windowed Coarse-2 MTP-N Chain across `B = 1..8` active batch slots!
+    /// Reads all 239 MB Q4-G64 MTP body weights & windowed 2-bit Coarse-2 LM head ONCE across all B slots!
+    /// Optionally fuses pending all-accepted KV bridges at step `-1` inside the SAME CommandBuffer.
+    pub fn draftBatchChain(
+        self: *MtpMetalSession,
+        slot_ids: []const usize,
+        anchor_tokens: []const u32,
+        base_rope_poses: []const usize,
+        k: usize,
+        samplings: []const SamplingConfig,
+        rngs: []const *SplitMix64,
+        vocab_window: dflash2.DFlash2DraftVocabWindow,
+        bridge_tokens: []const ?u32,
+        bridge_rope_poses: []const usize,
+        out_results: []MtpChainDraftResult,
+    ) DrafterError!bool {
+        const b_len = slot_ids.len;
+        if (b_len == 0 or b_len > MTP_MAX_BATCH_SLOTS or k == 0 or k > MAX_MTP_CHAIN_K) return false;
+        const fk = self.fast_kernels orelse return false;
+        const cfg = &self.target_weights.config;
+        if (self.kv.precision != .i8 or cfg.head_dim > 256) return false;
+        const qb = self.ensureQ4Body() orelse return false;
+        const c2 = self.ensureCoarse2() orelse return false;
+
+        for (slot_ids) |si| _ = try self.ensureBatchSlot(si);
+        const bs = &self.batch_state.?;
+        const d = cfg.hidden_size;
+        const d_bytes: u64 = @intCast(d * @sizeOf(f32));
+        const lm = self.target_weights.lm_head.?.i8;
+        const cand_k: usize = @min(@as(usize, MTP_SPARSE_TOP_K), cfg.vocab_size);
+
+        var br_slots: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        var br_ropes: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        var br_kv_poses: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        var br_count: usize = 0;
+        var step_kv_base: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+
+        const tok_mem = try bs.tok_buf.asSliceMut(u32);
+        const br_tok_mem = try bs.bridge_tok_buf.asSliceMut(u32);
+
+        for (slot_ids, 0..) |si, bi| {
+            const sl = &bs.slots[si].?;
+            if (anchor_tokens[bi] >= cfg.vocab_size) return error.InvalidTokenId;
+            tok_mem[bi] = anchor_tokens[bi];
+            var br_extra: usize = 0;
+            if (bridge_tokens[bi]) |bt| {
+                if (bt >= cfg.vocab_size) return error.InvalidTokenId;
+                br_tok_mem[br_count] = bt;
+                br_slots[br_count] = si;
+                br_ropes[br_count] = bridge_rope_poses[bi];
+                br_kv_poses[br_count] = sl.pos;
+                br_count += 1;
+                br_extra = 1;
+            }
+            if (sl.pos + br_extra + k > self.max_seq) return error.ContextLengthExceeded;
+            step_kv_base[bi] = sl.pos + br_extra;
+        }
+
+        // Pre-populate per-step per-slot sampling params (fresh RNG draws for stochastic slots)
+        const sp_mem = try bs.sample_params.asSliceMut(gdn_metal.MtpBatchSlotSampleParam);
+        for (0..k) |step| {
+            for (0..b_len) |bi| {
+                const sc = samplings[bi];
+                const greedy = (sc.mode == .greedy);
+                const out_tk: usize = if (greedy)
+                    1
+                else if (sc.top_k) |tk|
+                    @max(@as(usize, 1), @min(tk, cand_k))
+                else
+                    cand_k;
+                const inv_t: f32 = if (!greedy and sc.temperature > 0.0 and std.math.isFinite(sc.temperature))
+                    1.0 / sc.temperature
+                else
+                    1.0;
+                sp_mem[step * MTP_MAX_BATCH_SLOTS + bi] = .{
+                    .is_stochastic = if (greedy) 0 else 1,
+                    .top_k_out = @intCast(out_tk),
+                    .inv_temp = inv_t,
+                    .top_p = sc.top_p,
+                    .min_p = sc.min_p,
+                    .u_rand = if (greedy) 0.0 else @floatCast(rngs[bi].nextUnitF64()),
+                };
+            }
+        }
+
+        const win_prefix: usize = if (vocab_window.prefix_len == 0 or vocab_window.prefix_len >= cfg.vocab_size)
+            cfg.vocab_size
+        else
+            vocab_window.prefix_len;
+        const win_tail: usize = if (win_prefix >= cfg.vocab_size)
+            cfg.vocab_size
+        else if (vocab_window.tail_start <= win_prefix)
+            win_prefix
+        else
+            @min(vocab_window.tail_start, cfg.vocab_size);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+
+        // 1. Blit bridge + active seed hiddens into contiguous `bs.seed_h_buf`
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            for (0..br_count) |j| {
+                const sl = &bs.slots[br_slots[j]].?;
+                try blit.copy(&sl.bridge_hidden, 0, &bs.seed_h_buf, @as(u64, @intCast(j)) * d_bytes, d_bytes);
+            }
+            for (slot_ids, 0..) |si, bi| {
+                const sl = &bs.slots[si].?;
+                try blit.copy(&sl.seed_hidden, 0, &bs.seed_h_buf, @as(u64, @intCast(br_count + bi)) * d_bytes, d_bytes);
+            }
+            blit.end();
+        }
+
+        // 2. Single concurrent compute encoder: optional bridge + K chained MTP steps across all B slots!
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        errdefer enc.end();
+
+        if (br_count > 0) {
+            try self.encodeBatchBodyOnEncoder(
+                bs,
+                qb,
+                fk,
+                &enc,
+                br_slots[0..br_count],
+                BufferSlice.whole(&bs.bridge_tok_buf),
+                BufferSlice.whole(&bs.seed_h_buf),
+                br_ropes[0..br_count],
+                br_kv_poses[0..br_count],
+            );
+        }
+
+        var cur_hid = BufferSlice.at(&bs.seed_h_buf, @as(u64, @intCast(br_count)) * d_bytes);
+        var step_ropes: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        var step_kvs: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        for (0..k) |step| {
+            for (0..b_len) |bi| {
+                step_ropes[bi] = base_rope_poses[bi] + step;
+                step_kvs[bi] = step_kv_base[bi] + step;
+            }
+            try self.encodeBatchBodyOnEncoder(
+                bs,
+                qb,
+                fk,
+                &enc,
+                slot_ids,
+                BufferSlice.whole(&bs.tok_buf),
+                cur_hid,
+                step_ropes[0..b_len],
+                step_kvs[0..b_len],
+            );
+            const sp_slice = BufferSlice.at(&bs.sample_params, @intCast(step * MTP_MAX_BATCH_SLOTS * @sizeOf(gdn_metal.MtpBatchSlotSampleParam)));
+            try self.qwen38_kernels.encodeCoarse2FusedRescoreAndSampleMtpBatch(
+                &enc,
+                BufferSlice.whole(&bs.normed),
+                BufferSlice.whole(&c2.coarse_w),
+                BufferSlice.whole(&c2.coarse_sb),
+                lm.weightsSlice(),
+                lm.scalesSlice(),
+                BufferSlice.whole(&bs.part_ids),
+                BufferSlice.whole(&bs.part_vals),
+                BufferSlice.whole(&bs.cand_ids),
+                BufferSlice.whole(&bs.rescored_vals),
+                sp_slice,
+                BufferSlice.whole(&bs.tok_buf),
+                BufferSlice.whole(&bs.out_tokens),
+                BufferSlice.whole(&bs.out_top1_probs),
+                BufferSlice.whole(&bs.out_topk_ids),
+                BufferSlice.whole(&bs.out_topk_probs),
+                BufferSlice.whole(&bs.out_topk_lens),
+                b_len,
+                cfg.vocab_size,
+                d,
+                cand_k,
+                win_prefix,
+                win_tail,
+                step,
+            );
+            if (step + 1 < k) {
+                enc.memoryBarrier();
+                cur_hid = BufferSlice.whole(&bs.normed);
+            }
+        }
+        enc.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_batch_chain");
+
+        const gpu_toks = try bs.out_tokens.asSliceConst(u32);
+        const gpu_p1 = try bs.out_top1_probs.asSliceConst(f32);
+        const gpu_ids = try bs.out_topk_ids.asSliceConst(u32);
+        const gpu_probs = try bs.out_topk_probs.asSliceConst(f32);
+        const gpu_lens = try bs.out_topk_lens.asSliceConst(u32);
+
+        for (slot_ids, 0..) |si, bi| {
+            bs.slots[si].?.pos = step_kv_base[bi] + k;
+            var res = MtpChainDraftResult{ .saved_pos = step_kv_base[bi], .len = k };
+            for (0..k) |step| {
+                const slot_idx_flat = bi * MAX_MTP_CHAIN_K + step;
+                res.tokens[step] = gpu_toks[slot_idx_flat];
+                res.top1_probs[step] = gpu_p1[slot_idx_flat];
+                const n_k = @min(@as(usize, @intCast(gpu_lens[slot_idx_flat])), MTP_SPARSE_TOP_K);
+                res.topk_lens[step] = n_k;
+                const base = slot_idx_flat * MTP_SPARSE_TOP_K;
+                @memcpy(res.topk_ids[step][0..n_k], gpu_ids[base .. base + n_k]);
+                for (0..n_k) |ti| {
+                    res.topk_probs[step][ti] = @floatCast(gpu_probs[base + ti]);
+                }
+            }
+            out_results[bi] = res;
+        }
+        return true;
     }
 
     /// O(1) zero-copy MTP KV cache rollback (never advances past written KV slots).

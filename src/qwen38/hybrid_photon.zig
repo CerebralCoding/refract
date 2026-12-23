@@ -2469,7 +2469,7 @@ pub const Qwen38HybridPhotonSession = struct {
             const w8_max_rows = @max(@max(max_batch, clamped_verify), 16);
             w8a8_x_i8 = try device.allocPrivate(w8_max_rows * max_k * @sizeOf(i8));
             w8a8_x_scales = try device.allocPrivate(w8_max_rows * max_blocks * @sizeOf(f32));
-            w8a8_part_amax = try device.allocPrivate(w8_max_rows * @max(@as(usize, 1), (max_blocks + 3) / 4) * @sizeOf(f32));
+            w8a8_part_amax = try device.allocPrivate(w8_max_rows * max_blocks * @sizeOf(f32));
             hint8_x_rot = try device.allocPrivate(Int8KernelLib.hint8_small_m_max * max_k * @sizeOf(f32));
         }
 
@@ -3410,6 +3410,116 @@ pub const Qwen38HybridPhotonSession = struct {
         return BufferSlice.whole(buf);
     }
 
+    pub fn batchVerifyNormedBuffer(self: *const Qwen38HybridPhotonSession) *const Buffer {
+        return &self.normed;
+    }
+
+    inline fn useSingleReadW8A8Pc(self: *const Qwen38HybridPhotonSession, m: usize, n: usize, k: usize) bool {
+        return m >= 17 and m <= 64 and (m <= 47 or n <= 16384) and (k % 128) == 0 and self.fast_kernels.hasW8A8PcSingleRead();
+    }
+
+    fn encodeW8A8PcMatmulOrSingleRead(
+        self: *const Qwen38HybridPhotonSession,
+        ik: *const Int8KernelLib,
+        enc: *metal.ComputeEncoder,
+        x_i8: BufferSlice,
+        x_sc: BufferSlice,
+        w_i8: BufferSlice,
+        w_sc: BufferSlice,
+        residual: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!bool {
+        if (self.useSingleReadW8A8Pc(m, n, k)) {
+            try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(enc, x_i8, x_sc, w_i8, w_sc, residual, out, m, n, k);
+            return true;
+        }
+        if (residual) |res| {
+            if (m < 48 and ik.hasW8A8PcNarrowAddResidual()) {
+                try ik.encodeMatmulI8W8A8PcNarrowAddResidual(enc, x_i8, x_sc, w_i8, w_sc, null, res, out, m, n, k);
+                return true;
+            }
+            return false;
+        }
+        try ik.encodeMatmulI8W8A8Pc(enc, x_i8, x_sc, w_i8, w_sc, null, out, m, n, k);
+        return true;
+    }
+
+    fn encodeW8A8PcStacked4OrSingleRead(
+        self: *const Qwen38HybridPhotonSession,
+        ik: *const Int8KernelLib,
+        enc: *metal.ComputeEncoder,
+        x_i8: BufferSlice,
+        x_sc: BufferSlice,
+        bank: *const metal_mod.StackedHint8Bank,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+    ) MetalError!void {
+        var bank_total_rows: usize = 0;
+        for (0..bank.num_slices) |si| bank_total_rows += bank.slice_rows[si];
+        if (bank.is_per_channel and self.useSingleReadW8A8Pc(m, bank_total_rows, bank.cols)) {
+            try self.fast_kernels.encodeMatmulI8W8A8PcStacked4SingleRead(
+                enc,
+                x_i8,
+                x_sc,
+                BufferSlice.whole(&bank.weights),
+                BufferSlice.whole(&bank.scales),
+                out0,
+                out1,
+                out2,
+                out3,
+                m,
+                bank.cols,
+                bank.num_slices,
+                bank.slice_rows,
+                bank.scale_elem_offsets,
+            );
+            return;
+        }
+        if (bank.is_per_channel) {
+            try ik.encodeMatmulI8W8A8PcStacked4(
+                enc,
+                x_i8,
+                x_sc,
+                BufferSlice.whole(&bank.weights),
+                BufferSlice.whole(&bank.scales),
+                out0,
+                out1,
+                out2,
+                out3,
+                m,
+                bank.cols,
+                bank.num_slices,
+                bank.slice_rows,
+                bank.scale_elem_offsets,
+                false,
+            );
+            return;
+        }
+        try ik.encodeMatmulI8W8A8HadamardB256Stacked4(
+            enc,
+            x_i8,
+            x_sc,
+            BufferSlice.whole(&bank.weights),
+            BufferSlice.whole(&bank.scales),
+            out0,
+            out1,
+            out2,
+            out3,
+            m,
+            bank.cols,
+            bank.num_slices,
+            bank.slice_rows,
+            bank.scale_elem_offsets,
+            false,
+        );
+    }
+
     /// Configures optional post-layer hidden-state tapping (e.g. 5 layers for DFlash-2).
     /// Lazily allocates private `tap_hidden_buf: [max_batch_chunk, num_taps * D] f32`
     /// with zero overhead when `layer_indices.len == 0`.
@@ -4011,7 +4121,7 @@ pub const Qwen38HybridPhotonSession = struct {
                         }
                         enc.memoryBarrier();
                         if (ik.hasW8A8Stacked()) {
-                            try metal_mod.encodeGdnInW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.in_proj_bank, qkv_dst, BufferSlice.whole(&self.z_buf), a_dst, b_dst, seq_len);
+                            try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.in_proj_bank, qkv_dst, BufferSlice.whole(&self.z_buf), a_dst, b_dst, seq_len);
                         } else if (bank.in_proj_bank.is_per_channel) {
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.in_proj_qkv.weightsSlice(), w8.in_proj_qkv.scalesSlice(), null, qkv_dst, seq_len, conv_dim, d);
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.in_proj_z.weightsSlice(), w8.in_proj_z.scalesSlice(), null, BufferSlice.whole(&self.z_buf), seq_len, val_dim, d);
@@ -4103,7 +4213,13 @@ pub const Qwen38HybridPhotonSession = struct {
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, &w8.out_proj, null, BufferSlice.whole(&self.sub_out), seq_len);
+                        if (w8.out_proj.is_per_channel and self.useSingleReadW8A8Pc(seq_len, d, val_dim)) {
+                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, seq_len, val_dim, w8.out_proj.seed);
+                            enc.memoryBarrier();
+                            try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, val_dim);
+                        } else {
+                            try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, &w8.out_proj, null, BufferSlice.whole(&self.sub_out), seq_len);
+                        }
                         enc.memoryBarrier();
                         if (bank.mlp_gate_up_bank.is_per_channel) {
                             try ik.encodeResidualAddRmsNormFwhtI8Pc(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
@@ -4111,12 +4227,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
-                        const use_fused_swiglu_pc = false;
-                        if (use_fused_swiglu_pc) {
-                            try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
-                            enc.memoryBarrier();
-                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), x_i8, x_sc, seq_len, ff, w8_seed);
+                        // Keep stacked 64x128 single-acc NAX for M>=128 (16-SG 64x256 spills registers on M5 Max).
+                        const use_fused_mlp64x256 = false;
+                        if (use_fused_mlp64x256) {
+                            try self.fast_kernels.encodeMlpGateUpSiluFwhtI8Pc64x256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.w8a8_part_amax.?), x_i8, x_sc, seq_len, ff, d, w8_seed);
                             enc.memoryBarrier();
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
                             enc.memoryBarrier();
@@ -4128,10 +4242,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             }
                         } else {
                             if (ik.hasW8A8Stacked()) {
-                                try metal_mod.encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), seq_len);
+                                try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), null, null, seq_len);
                             } else if (bank.mlp_gate_up_bank.is_per_channel) {
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
                             } else {
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
@@ -4144,8 +4258,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                     try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                                 }
                                 enc.memoryBarrier();
-                                if (seq_len < 64 and ik.hasW8A8PcNarrowAddResidual()) {
-                                    try ik.encodeMatmulI8W8A8PcNarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
+                                if (try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), cur_out, cur_in, seq_len, d, ff)) {
                                     enc.memoryBarrier();
                                 } else {
                                     try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
@@ -4287,7 +4400,7 @@ pub const Qwen38HybridPhotonSession = struct {
                         enc.memoryBarrier();
                         const q_dst = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
                         if (ik.hasW8A8Stacked()) {
-                            try metal_mod.encodeQkvW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), seq_len);
+                            try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), null, seq_len);
                         } else if (bank.qkv_bank.is_per_channel) {
                             const q_out_dim = if (cfg.attn_output_gate) q_proj_out else q_dim;
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.q_proj.weightsSlice(), w8.q_proj.scalesSlice(), null, q_dst, seq_len, q_out_dim, d);
@@ -5254,7 +5367,11 @@ pub const Qwen38HybridPhotonSession = struct {
                         if (fuse_gate_w8a8_pc) {
                             try ik.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_i8, x_sc, seq_len, q_dim, w8.o_proj.seed);
                             enc.memoryBarrier();
-                            try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, q_dim);
+                            _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, q_dim);
+                        } else if (w8.o_proj.is_per_channel and self.useSingleReadW8A8Pc(seq_len, d, q_dim)) {
+                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out), x_i8, x_sc, seq_len, q_dim, w8.o_proj.seed);
+                            enc.memoryBarrier();
+                            try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, q_dim);
                         } else {
                             try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.attn_out), x_i8, x_sc, &w8.o_proj, null, BufferSlice.whole(&self.sub_out), seq_len);
                         }
@@ -5265,12 +5382,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
-                        const use_fused_swiglu_pc = false;
-                        if (use_fused_swiglu_pc) {
-                            try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
-                            enc.memoryBarrier();
-                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), x_i8, x_sc, seq_len, ff, w8_seed);
+                        // Keep stacked 64x128 single-acc NAX for M>=128 (16-SG 64x256 spills registers on M5 Max).
+                        const use_fused_mlp64x256 = false;
+                        if (use_fused_mlp64x256) {
+                            try self.fast_kernels.encodeMlpGateUpSiluFwhtI8Pc64x256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.w8a8_part_amax.?), x_i8, x_sc, seq_len, ff, d, w8_seed);
                             enc.memoryBarrier();
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
                             enc.memoryBarrier();
@@ -5282,10 +5397,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             }
                         } else {
                             if (ik.hasW8A8Stacked()) {
-                                try metal_mod.encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), seq_len);
+                                try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), null, null, seq_len);
                             } else if (bank.mlp_gate_up_bank.is_per_channel) {
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
                             } else {
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
@@ -5298,8 +5413,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                     try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                                 }
                                 enc.memoryBarrier();
-                                if (seq_len < 64 and ik.hasW8A8PcNarrowAddResidual()) {
-                                    try ik.encodeMatmulI8W8A8PcNarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
+                                if (try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), cur_out, cur_in, seq_len, d, ff)) {
                                     enc.memoryBarrier();
                                 } else {
                                     try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
@@ -6401,7 +6515,7 @@ pub const Qwen38HybridPhotonSession = struct {
                         }
                         enc.memoryBarrier();
                         if (ik.hasW8A8Stacked()) {
-                            try metal_mod.encodeGdnInW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.in_proj_bank, qkv_all, BufferSlice.whole(&self.z_buf), a_all, b_all, total_m);
+                            try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.in_proj_bank, qkv_all, BufferSlice.whole(&self.z_buf), a_all, b_all, total_m);
                         } else if (bank.in_proj_bank.is_per_channel) {
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.in_proj_qkv.weightsSlice(), w8.in_proj_qkv.scalesSlice(), null, qkv_all, total_m, conv_dim, d);
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.in_proj_z.weightsSlice(), w8.in_proj_z.scalesSlice(), null, BufferSlice.whole(&self.z_buf), total_m, val_dim, d);
@@ -6577,7 +6691,13 @@ pub const Qwen38HybridPhotonSession = struct {
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, &w8.out_proj, null, BufferSlice.whole(&self.sub_out), total_m);
+                        if (w8.out_proj.is_per_channel and self.useSingleReadW8A8Pc(total_m, d, val_dim)) {
+                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, total_m, val_dim, w8.out_proj.seed);
+                            enc.memoryBarrier();
+                            try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, val_dim);
+                        } else {
+                            try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, &w8.out_proj, null, BufferSlice.whole(&self.sub_out), total_m);
+                        }
                         enc.memoryBarrier();
                         if (bank.mlp_gate_up_bank.is_per_channel) {
                             try ik.encodeResidualAddRmsNormFwhtI8Pc(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, total_m, d, cfg.rms_norm_eps, w8_seed);
@@ -6585,12 +6705,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, total_m, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
-                        const use_fused_swiglu_pc = false;
-                        if (use_fused_swiglu_pc) {
-                            try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
-                            enc.memoryBarrier();
-                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), x_i8, x_sc, total_m, ff, w8_seed);
+                        // Keep stacked 64x128 single-acc NAX for M>=128 (16-SG 64x256 spills registers on M5 Max).
+                        const use_fused_mlp64x256 = false;
+                        if (use_fused_mlp64x256) {
+                            try self.fast_kernels.encodeMlpGateUpSiluFwhtI8Pc64x256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.w8a8_part_amax.?), x_i8, x_sc, total_m, ff, d, w8_seed);
                             enc.memoryBarrier();
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, ff);
                             enc.memoryBarrier();
@@ -6602,10 +6720,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             }
                         } else {
                             if (ik.hasW8A8Stacked()) {
-                                try metal_mod.encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), total_m);
+                                try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), null, null, total_m);
                             } else if (bank.mlp_gate_up_bank.is_per_channel) {
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), total_m, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), total_m, ff, d);
                             } else {
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), total_m, ff, d);
@@ -6618,8 +6736,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                     try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, total_m, ff, w8_seed);
                                 }
                                 enc.memoryBarrier();
-                                if (total_m < 48 and ik.hasW8A8PcNarrowAddResidual()) {
-                                    try ik.encodeMatmulI8W8A8PcNarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, total_m, d, ff);
+                                if (try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), cur_out, cur_in, total_m, d, ff)) {
                                     enc.memoryBarrier();
                                 } else {
                                     try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, ff);
@@ -6695,7 +6812,7 @@ pub const Qwen38HybridPhotonSession = struct {
                         enc.memoryBarrier();
                         const q_dst = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
                         if (ik.hasW8A8Stacked()) {
-                            try metal_mod.encodeQkvW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), total_m);
+                            try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), null, total_m);
                         } else if (bank.qkv_bank.is_per_channel) {
                             const q_out_dim = if (cfg.attn_output_gate) q_proj_out else q_dim;
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.q_proj.weightsSlice(), w8.q_proj.scalesSlice(), null, q_dst, total_m, q_out_dim, d);
@@ -7124,7 +7241,11 @@ pub const Qwen38HybridPhotonSession = struct {
                         if (fuse_gate_w8a8_pc) {
                             try ik.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_i8, x_sc, total_m, q_dim, w8.o_proj.seed);
                             enc.memoryBarrier();
-                            try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, q_dim);
+                            _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, q_dim);
+                        } else if (w8.o_proj.is_per_channel and self.useSingleReadW8A8Pc(total_m, d, q_dim)) {
+                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out), x_i8, x_sc, total_m, q_dim, w8.o_proj.seed);
+                            enc.memoryBarrier();
+                            try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, q_dim);
                         } else {
                             try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.attn_out), x_i8, x_sc, &w8.o_proj, null, BufferSlice.whole(&self.sub_out), total_m);
                         }
@@ -7135,12 +7256,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, total_m, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
-                        const use_fused_swiglu_pc = false;
-                        if (use_fused_swiglu_pc) {
-                            try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
-                            enc.memoryBarrier();
-                            try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), x_i8, x_sc, total_m, ff, w8_seed);
+                        // Keep stacked 64x128 single-acc NAX for M>=128 (16-SG 64x256 spills registers on M5 Max).
+                        const use_fused_mlp64x256 = false;
+                        if (use_fused_mlp64x256) {
+                            try self.fast_kernels.encodeMlpGateUpSiluFwhtI8Pc64x256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.w8a8_part_amax.?), x_i8, x_sc, total_m, ff, d, w8_seed);
                             enc.memoryBarrier();
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, ff);
                             enc.memoryBarrier();
@@ -7152,10 +7271,10 @@ pub const Qwen38HybridPhotonSession = struct {
                             }
                         } else {
                             if (ik.hasW8A8Stacked()) {
-                                try metal_mod.encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), total_m);
+                                try self.encodeW8A8PcStacked4OrSingleRead(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), null, null, total_m);
                             } else if (bank.mlp_gate_up_bank.is_per_channel) {
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
-                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), total_m, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
+                                _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), total_m, ff, d);
                             } else {
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
                                 try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), total_m, ff, d);
@@ -7168,8 +7287,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                     try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, total_m, ff, w8_seed);
                                 }
                                 enc.memoryBarrier();
-                                if (total_m < 48 and ik.hasW8A8PcNarrowAddResidual()) {
-                                    try ik.encodeMatmulI8W8A8PcNarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, total_m, d, ff);
+                                if (try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), cur_out, cur_in, total_m, d, ff)) {
                                     enc.memoryBarrier();
                                 } else {
                                     try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, ff);
@@ -7235,6 +7353,21 @@ pub const Qwen38HybridPhotonSession = struct {
                     if (tapped) enc.memoryBarrier();
                 }
             }
+        }
+
+        // Optional full-chunk post-final_norm hidden capture for batched MTP prompt KV prefill
+        const captured_batch_mtp = (!all_logits and self.capture_mtp_hiddens and self.mtp_prefill_normed_buf != null and total_m <= self.max_batch_chunk);
+        if (captured_batch_mtp) {
+            try self.photon_kernels.encodeRmsNorm(
+                &enc,
+                cur_in,
+                BufferSlice.whole(&self.weights.final_norm),
+                BufferSlice.whole(&self.mtp_prefill_normed_buf.?),
+                total_m,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
         }
 
         // 3. Final RMSNorm + batched `lm_head` (+ optional GPU batched argmax)
@@ -7389,6 +7522,7 @@ pub const Qwen38HybridPhotonSession = struct {
             sl.last_verify_m = if (speculative_verify) lens[bi] else 0;
         }
         self.tap_last_rows = if (self.num_tap_layers > 0) total_m else 0;
+        self.mtp_prefill_rows = if (captured_batch_mtp) total_m else 0;
         return .{ .total_m = total_m, .n_logits = n_logits };
     }
 };
