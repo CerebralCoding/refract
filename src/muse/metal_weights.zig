@@ -19,6 +19,11 @@ const HINT8_SEED = config_mod.HINT8_SEED;
 
 const SLICE_ALIGN_BYTES: usize = 256;
 
+pub const BufferOwnership = enum {
+    separate,
+    shared_weight_buf,
+};
+
 fn alignUp(val: usize, alignment: usize) usize {
     return (val + alignment - 1) & ~(alignment - 1);
 }
@@ -31,6 +36,16 @@ fn allocSharedCopy(device: *Device, bytes: []const u8) MetalError!Buffer {
     return buf;
 }
 
+fn preadAll(fd: std.posix.fd_t, offset: u64, dst: []u8) !void {
+    var done: usize = 0;
+    while (done < dst.len) {
+        const want = @min(@as(usize, 32 * 1024 * 1024), dst.len - done);
+        const rc = std.c.pread(fd, dst[done..].ptr, want, @intCast(offset + done));
+        if (rc <= 0) return error.TruncatedFile;
+        done += @intCast(rc);
+    }
+}
+
 /// Device-resident Affine-U8 Group-64 lookup table for `embed_tokens`.
 pub const MetalAffineG64Weight = struct {
     rows: usize,
@@ -38,15 +53,42 @@ pub const MetalAffineG64Weight = struct {
     weight: Buffer, // [rows, cols] u8
     scales: Buffer, // [rows, cols/64] bf16
     biases: Buffer, // [rows, cols/64] bf16
+    weight_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    biases_offset: u64 = 0,
+    weight_bytes: u64 = 0,
+    scales_bytes: u64 = 0,
+    biases_bytes: u64 = 0,
+    ownership: BufferOwnership = .separate,
 
     pub fn deinit(self: *MetalAffineG64Weight) void {
-        self.biases.deinit();
-        self.scales.deinit();
-        self.weight.deinit();
+        switch (self.ownership) {
+            .separate => {
+                self.biases.deinit();
+                self.scales.deinit();
+                self.weight.deinit();
+            },
+            .shared_weight_buf => self.weight.deinit(),
+        }
     }
 
     pub fn gpuBytes(self: *const MetalAffineG64Weight) u64 {
-        return self.weight.logical_bytes + self.scales.logical_bytes + self.biases.logical_bytes;
+        return switch (self.ownership) {
+            .separate => self.weight.logical_bytes + self.scales.logical_bytes + self.biases.logical_bytes,
+            .shared_weight_buf => self.weight_bytes + self.scales_bytes + self.biases_bytes,
+        };
+    }
+
+    pub fn weightsSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.weight, self.weight_offset);
+    }
+
+    pub fn scalesSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.scales, self.scales_offset);
+    }
+
+    pub fn biasesSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.biases, self.biases_offset);
     }
 
     pub fn uploadFromHost(device: *Device, mat: *const AffineG64HostMatrix) MetalError!MetalAffineG64Weight {
@@ -249,22 +291,35 @@ pub const MetalHint8Weight = struct {
     weight: Buffer, // [rows, cols] i8
     scales: Buffer, // [rows] f32
     seed: u32 = HINT8_SEED,
+    weight_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    weight_bytes: u64 = 0,
+    scales_bytes: u64 = 0,
+    ownership: BufferOwnership = .separate,
 
     pub fn deinit(self: *MetalHint8Weight) void {
-        self.scales.deinit();
-        self.weight.deinit();
+        switch (self.ownership) {
+            .separate => {
+                self.scales.deinit();
+                self.weight.deinit();
+            },
+            .shared_weight_buf => self.weight.deinit(),
+        }
     }
 
     pub fn gpuBytes(self: *const MetalHint8Weight) u64 {
-        return self.weight.logical_bytes + self.scales.logical_bytes;
+        return switch (self.ownership) {
+            .separate => self.weight.logical_bytes + self.scales.logical_bytes,
+            .shared_weight_buf => self.weight_bytes + self.scales_bytes,
+        };
     }
 
     pub fn weightsSlice(self: *const MetalHint8Weight) BufferSlice {
-        return BufferSlice.whole(&self.weight);
+        return BufferSlice.at(&self.weight, self.weight_offset);
     }
 
     pub fn scalesSlice(self: *const MetalHint8Weight) BufferSlice {
-        return BufferSlice.whole(&self.scales);
+        return BufferSlice.at(&self.scales, self.scales_offset);
     }
 
     /// Zero-VRAM-duplication non-owning view for sharing `lm_head` with `DFlash2MetalSession`.
@@ -278,8 +333,8 @@ pub const MetalHint8Weight = struct {
                 .scheme = .per_row,
                 .group_size = self.cols,
                 .num_groups_per_row = 1,
-                .weights_offset = 0,
-                .scales_offset = 0,
+                .weights_offset = self.weight_offset,
+                .scales_offset = self.scales_offset,
                 .owns_buffers = false,
                 .is_hint8 = true,
                 .hint8_seed = self.seed,
@@ -462,6 +517,7 @@ pub const MuseMetalWeights = struct {
     layers: []MuseLayerMetalWeights,
     vision: ?MuseVisionMetalWeights = null,
     dflash2: ?qwen38.dflash2.DFlash2MetalWeights = null,
+    zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null,
 
     pub fn deinit(self: *MuseMetalWeights) void {
         if (self.dflash2) |*df| df.deinit();
@@ -472,6 +528,10 @@ pub const MuseMetalWeights = struct {
         self.final_norm.deinit();
         self.embed_tokens.deinit();
         self.config.deinit();
+        if (self.zone0_mmap) |zm| {
+            std.posix.munmap(zm);
+            self.zone0_mmap = null;
+        }
     }
 
     pub fn gpuBytes(self: *const MuseMetalWeights) u64 {
@@ -655,11 +715,165 @@ pub const MuseMetalWeights = struct {
         const q_dim = cfg.qDim();
         const kv_dim = cfg.kvDim();
 
-        var embed = try MetalAffineG64Weight.loadFromRfrt(device, rfrt, "model.language_model.embed_tokens", cfg.vocab_size, d);
+        // Parallel `pread` into `allocShared` Metal buffers (sorted by `file_offset` for sequential
+        // NVMe & unified-memory cache streaming) without `mmap` page-fault lock contention or
+        // first-prefill GPU page wire-up stalls.
+        const ReadJob = struct {
+            file_offset: u64,
+            dst_ptr: [*]u8,
+            byte_len: usize,
+        };
+        var jobs: std.ArrayList(ReadJob) = .empty;
+        defer jobs.deinit(allocator);
+
+        const Loader = struct {
+            alloc: std.mem.Allocator,
+            dev: *Device,
+            file: *const MuseRfrtFile,
+            jobs: *std.ArrayList(ReadJob),
+
+            fn queueBuf(self: *@This(), name: []const u8, expected_dtype: rfrt_io.MuseDType, expected_bytes: usize) !Buffer {
+                const e = try self.file.require(name);
+                if (e.dtype != expected_dtype) return error.TensorDTypeMismatch;
+                if (e.byte_len != expected_bytes) return error.TensorShapeMismatch;
+                var buf = try self.dev.allocShared(@intCast(e.byte_len));
+                errdefer buf.deinit();
+                const dst = try buf.asBytesMut();
+                try self.jobs.append(self.alloc, .{
+                    .file_offset = e.data_offset,
+                    .dst_ptr = dst.ptr,
+                    .byte_len = dst.len,
+                });
+                return buf;
+            }
+
+            fn queueF32(self: *@This(), name: []const u8, expected_elems: usize) !Buffer {
+                return self.queueBuf(name, .f32, expected_elems * @sizeOf(f32));
+            }
+
+            fn queueF16(self: *@This(), name: []const u8, expected_elems: usize) !Buffer {
+                return self.queueBuf(name, .f16, expected_elems * @sizeOf(f16));
+            }
+
+            fn queueAffine(self: *@This(), base_name: []const u8, rows: usize, cols: usize) !MetalAffineG64Weight {
+                const groups = cols / config_mod.AFFINE_GROUP_SIZE;
+                var b0: [128]u8 = undefined;
+                var b1: [128]u8 = undefined;
+                var b2: [128]u8 = undefined;
+                const we = try self.file.require(std.fmt.bufPrint(&b0, "{s}.weight", .{base_name}) catch return error.CorruptTensorTable);
+                const se = try self.file.require(std.fmt.bufPrint(&b1, "{s}.scales", .{base_name}) catch return error.CorruptTensorTable);
+                const be = try self.file.require(std.fmt.bufPrint(&b2, "{s}.biases", .{base_name}) catch return error.CorruptTensorTable);
+                if (we.byte_len != rows * cols or se.byte_len != rows * groups * 2 or be.byte_len != rows * groups * 2) {
+                    return error.TensorShapeMismatch;
+                }
+                var w = try self.dev.allocShared(@intCast(we.byte_len));
+                errdefer w.deinit();
+                try self.jobs.append(self.alloc, .{ .file_offset = we.data_offset, .dst_ptr = (try w.asBytesMut()).ptr, .byte_len = @intCast(we.byte_len) });
+                var s = try self.dev.allocShared(@intCast(se.byte_len));
+                errdefer s.deinit();
+                try self.jobs.append(self.alloc, .{ .file_offset = se.data_offset, .dst_ptr = (try s.asBytesMut()).ptr, .byte_len = @intCast(se.byte_len) });
+                var b = try self.dev.allocShared(@intCast(be.byte_len));
+                errdefer b.deinit();
+                try self.jobs.append(self.alloc, .{ .file_offset = be.data_offset, .dst_ptr = (try b.asBytesMut()).ptr, .byte_len = @intCast(be.byte_len) });
+                return .{ .rows = rows, .cols = cols, .weight = w, .scales = s, .biases = b };
+            }
+
+            fn queueHint8(self: *@This(), base_name: []const u8, rows: usize, cols: usize) !MetalHint8Weight {
+                var b0: [128]u8 = undefined;
+                var b1: [128]u8 = undefined;
+                const we = try self.file.require(std.fmt.bufPrint(&b0, "{s}.weight", .{base_name}) catch return error.CorruptTensorTable);
+                const se = try self.file.require(std.fmt.bufPrint(&b1, "{s}.scales", .{base_name}) catch return error.CorruptTensorTable);
+                if (we.dtype != .i8 or se.dtype != .f32) return error.TensorDTypeMismatch;
+                if (we.byte_len != rows * cols or se.byte_len != rows * @sizeOf(f32)) return error.TensorShapeMismatch;
+                var w = try self.dev.allocShared(@intCast(we.byte_len));
+                errdefer w.deinit();
+                try self.jobs.append(self.alloc, .{ .file_offset = we.data_offset, .dst_ptr = (try w.asBytesMut()).ptr, .byte_len = @intCast(we.byte_len) });
+                var s = try self.dev.allocShared(@intCast(se.byte_len));
+                errdefer s.deinit();
+                try self.jobs.append(self.alloc, .{ .file_offset = se.data_offset, .dst_ptr = (try s.asBytesMut()).ptr, .byte_len = @intCast(se.byte_len) });
+                return .{ .rows = rows, .cols = cols, .weight = w, .scales = s, .seed = HINT8_SEED };
+            }
+
+            fn queueStackedHint8(self: *@This(), base_names: []const []const u8, rows_list: []const usize, cols: usize) !StackedHint8Bank {
+                std.debug.assert(base_names.len > 0 and base_names.len <= 4 and base_names.len == rows_list.len);
+                var slice_rows: [4]usize = .{ 0, 0, 0, 0 };
+                var weight_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+                var scale_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+                var scale_elem_offsets: [4]usize = .{ 0, 0, 0, 0 };
+                var w_entries: [4]*const rfrt_io.MuseTensorEntry = undefined;
+                var s_entries: [4]*const rfrt_io.MuseTensorEntry = undefined;
+
+                var total_w_bytes: usize = 0;
+                var total_s_bytes: usize = 0;
+                var nb: [128]u8 = undefined;
+                for (base_names, 0..) |bn, i| {
+                    const r = rows_list[i];
+                    const we = try self.file.require(std.fmt.bufPrint(&nb, "{s}.weight", .{bn}) catch return error.CorruptTensorTable);
+                    const se = try self.file.require(std.fmt.bufPrint(&nb, "{s}.scales", .{bn}) catch return error.CorruptTensorTable);
+                    if (we.dtype != .i8 or se.dtype != .f32) return error.TensorDTypeMismatch;
+                    if (we.byte_len != r * cols or se.byte_len != r * @sizeOf(f32)) return error.TensorShapeMismatch;
+                    w_entries[i] = we;
+                    s_entries[i] = se;
+
+                    slice_rows[i] = r;
+                    weight_offsets[i] = @intCast(total_w_bytes);
+                    total_w_bytes += r * cols;
+
+                    const s_off = alignUp(total_s_bytes, SLICE_ALIGN_BYTES);
+                    scale_offsets[i] = @intCast(s_off);
+                    scale_elem_offsets[i] = s_off / @sizeOf(f32);
+                    total_s_bytes = s_off + r * @sizeOf(f32);
+                }
+
+                var w_buf = try self.dev.allocShared(total_w_bytes);
+                errdefer w_buf.deinit();
+                var s_buf = try self.dev.allocShared(total_s_bytes);
+                errdefer s_buf.deinit();
+
+                const w_dst = try w_buf.asBytesMut();
+                const s_dst = try s_buf.asBytesMut();
+                @memset(s_dst, 0);
+                for (0..base_names.len) |i| {
+                    const w_off: usize = @intCast(weight_offsets[i]);
+                    const s_off: usize = @intCast(scale_offsets[i]);
+                    try self.jobs.append(self.alloc, .{
+                        .file_offset = w_entries[i].data_offset,
+                        .dst_ptr = w_dst[w_off..].ptr,
+                        .byte_len = @intCast(w_entries[i].byte_len),
+                    });
+                    try self.jobs.append(self.alloc, .{
+                        .file_offset = s_entries[i].data_offset,
+                        .dst_ptr = s_dst[s_off..].ptr,
+                        .byte_len = @intCast(s_entries[i].byte_len),
+                    });
+                }
+
+                return .{
+                    .weights = w_buf,
+                    .scales = s_buf,
+                    .num_slices = base_names.len,
+                    .cols = cols,
+                    .seed = HINT8_SEED,
+                    .slice_rows = slice_rows,
+                    .weight_offsets = weight_offsets,
+                    .scale_offsets = scale_offsets,
+                    .scale_elem_offsets = scale_elem_offsets,
+                };
+            }
+        };
+
+        var loader = Loader{
+            .alloc = allocator,
+            .dev = device,
+            .file = rfrt,
+            .jobs = &jobs,
+        };
+
+        var embed = try loader.queueAffine("model.language_model.embed_tokens", cfg.vocab_size, d);
         errdefer embed.deinit();
-        var final_norm = try loadF32Buf(device, rfrt, "model.language_model.norm.weight", d);
+        var final_norm = try loader.queueF32("model.language_model.norm.weight", d);
         errdefer final_norm.deinit();
-        var lm_head = try MetalHint8Weight.loadFromRfrt(device, rfrt, "lm_head", cfg.vocab_size, d);
+        var lm_head = try loader.queueHint8("lm_head", cfg.vocab_size, d);
         errdefer lm_head.deinit();
 
         const layers = try allocator.alloc(MuseLayerMetalWeights, cfg.num_hidden_layers);
@@ -674,31 +888,31 @@ pub const MuseMetalWeights = struct {
         var b2: [128]u8 = undefined;
         var b3: [128]u8 = undefined;
         for (0..cfg.num_hidden_layers) |li| {
-            var in_ln = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.input_layernorm.weight", .{li}) catch unreachable, d);
+            var in_ln = try loader.queueF32(std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.input_layernorm.weight", .{li}) catch unreachable, d);
             errdefer in_ln.deinit();
-            var post_attn_ln = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.post_attention_layernorm.weight", .{li}) catch unreachable, d);
+            var post_attn_ln = try loader.queueF32(std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.post_attention_layernorm.weight", .{li}) catch unreachable, d);
             errdefer post_attn_ln.deinit();
-            var pre_ffn_ln = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.pre_feedforward_layernorm.weight", .{li}) catch unreachable, d);
+            var pre_ffn_ln = try loader.queueF32(std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.pre_feedforward_layernorm.weight", .{li}) catch unreachable, d);
             errdefer pre_ffn_ln.deinit();
-            var post_ffn_ln = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.post_feedforward_layernorm.weight", .{li}) catch unreachable, d);
+            var post_ffn_ln = try loader.queueF32(std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.post_feedforward_layernorm.weight", .{li}) catch unreachable, d);
             errdefer post_ffn_ln.deinit();
 
             const nq = std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.self_attn.q_proj", .{li}) catch unreachable;
             const nk = std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.self_attn.k_proj", .{li}) catch unreachable;
             const nv = std.fmt.bufPrint(&b2, "model.language_model.layers.{d}.self_attn.v_proj", .{li}) catch unreachable;
             const ng = std.fmt.bufPrint(&b3, "model.language_model.layers.{d}.self_attn.gate_proj", .{li}) catch unreachable;
-            var qkvg = try StackedHint8Bank.loadFromRfrt(device, rfrt, &.{ nq, nk, nv, ng }, &.{ q_dim, kv_dim, kv_dim, q_dim }, d);
+            var qkvg = try loader.queueStackedHint8(&.{ nq, nk, nv, ng }, &.{ q_dim, kv_dim, kv_dim, q_dim }, d);
             errdefer qkvg.deinit();
 
-            var op = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.self_attn.o_proj", .{li}) catch unreachable, d, q_dim);
+            var op = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.self_attn.o_proj", .{li}) catch unreachable, d, q_dim);
             errdefer op.deinit();
 
             const nmg = std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.mlp.gate_proj", .{li}) catch unreachable;
             const nmu = std.fmt.bufPrint(&b1, "model.language_model.layers.{d}.mlp.up_proj", .{li}) catch unreachable;
-            var mgu = try StackedHint8Bank.loadFromRfrt(device, rfrt, &.{ nmg, nmu }, &.{ ff, ff }, d);
+            var mgu = try loader.queueStackedHint8(&.{ nmg, nmu }, &.{ ff, ff }, d);
             errdefer mgu.deinit();
 
-            var mdp = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.mlp.down_proj", .{li}) catch unreachable, d, ff);
+            var mdp = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.language_model.layers.{d}.mlp.down_proj", .{li}) catch unreachable, d, ff);
             errdefer mdp.deinit();
 
             layers[li] = .{
@@ -720,17 +934,17 @@ pub const MuseMetalWeights = struct {
             const vc = cfg.vision_config;
             const dv = vc.hidden_size;
             const dff_v = vc.intermediate_size;
-            var pe = try loadF16Buf(device, rfrt, "model.vision_tower.patch_embedder.patch_embedding.weight", dv * vc.patchInputDim());
+            var pe = try loader.queueF16("model.vision_tower.patch_embedder.patch_embedding.weight", dv * vc.patchInputDim());
             errdefer pe.deinit();
-            var pos = try loadF16Buf(device, rfrt, "model.vision_tower.patch_embedder.position_embedding_table.weight", vc.max_position_embeddings * dv);
+            var pos = try loader.queueF16("model.vision_tower.patch_embedder.position_embedding_table.weight", vc.max_position_embeddings * dv);
             errdefer pos.deinit();
-            var lpre_w = try loadF32Buf(device, rfrt, "model.vision_tower.ln_pre.weight", dv);
+            var lpre_w = try loader.queueF32("model.vision_tower.ln_pre.weight", dv);
             errdefer lpre_w.deinit();
-            var lpre_b = try loadF32Buf(device, rfrt, "model.vision_tower.ln_pre.bias", dv);
+            var lpre_b = try loader.queueF32("model.vision_tower.ln_pre.bias", dv);
             errdefer lpre_b.deinit();
-            var lpost_w = try loadF32Buf(device, rfrt, "model.vision_tower.ln_post.weight", dv);
+            var lpost_w = try loader.queueF32("model.vision_tower.ln_post.weight", dv);
             errdefer lpost_w.deinit();
-            var lpost_b = try loadF32Buf(device, rfrt, "model.vision_tower.ln_post.bias", dv);
+            var lpost_b = try loader.queueF32("model.vision_tower.ln_post.bias", dv);
             errdefer lpost_b.deinit();
 
             const vlayers = try allocator.alloc(MuseVisionLayerMetalWeights, vc.num_hidden_layers);
@@ -740,37 +954,37 @@ pub const MuseMetalWeights = struct {
                 allocator.free(vlayers);
             }
             for (0..vc.num_hidden_layers) |vli| {
-                var n1w = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm1.weight", .{vli}) catch unreachable, dv);
+                var n1w = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm1.weight", .{vli}) catch unreachable, dv);
                 errdefer n1w.deinit();
-                var n1b = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm1.bias", .{vli}) catch unreachable, dv);
+                var n1b = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm1.bias", .{vli}) catch unreachable, dv);
                 errdefer n1b.deinit();
-                var n2w = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm2.weight", .{vli}) catch unreachable, dv);
+                var n2w = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm2.weight", .{vli}) catch unreachable, dv);
                 errdefer n2w.deinit();
-                var n2b = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm2.bias", .{vli}) catch unreachable, dv);
+                var n2b = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.norm2.bias", .{vli}) catch unreachable, dv);
                 errdefer n2b.deinit();
-                var vq = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.q_proj", .{vli}) catch unreachable, dv, dv);
+                var vq = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.q_proj", .{vli}) catch unreachable, dv, dv);
                 errdefer vq.deinit();
-                var vqb = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.q_proj.bias", .{vli}) catch unreachable, dv);
+                var vqb = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.q_proj.bias", .{vli}) catch unreachable, dv);
                 errdefer vqb.deinit();
-                var vk = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.k_proj", .{vli}) catch unreachable, dv, dv);
+                var vk = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.k_proj", .{vli}) catch unreachable, dv, dv);
                 errdefer vk.deinit();
-                var vkb = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.k_proj.bias", .{vli}) catch unreachable, dv);
+                var vkb = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.k_proj.bias", .{vli}) catch unreachable, dv);
                 errdefer vkb.deinit();
-                var vv = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.v_proj", .{vli}) catch unreachable, dv, dv);
+                var vv = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.v_proj", .{vli}) catch unreachable, dv, dv);
                 errdefer vv.deinit();
-                var vvb = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.v_proj.bias", .{vli}) catch unreachable, dv);
+                var vvb = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.v_proj.bias", .{vli}) catch unreachable, dv);
                 errdefer vvb.deinit();
-                var vo = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.proj", .{vli}) catch unreachable, dv, dv);
+                var vo = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.proj", .{vli}) catch unreachable, dv, dv);
                 errdefer vo.deinit();
-                var vob = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.proj.bias", .{vli}) catch unreachable, dv);
+                var vob = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.attn.proj.bias", .{vli}) catch unreachable, dv);
                 errdefer vob.deinit();
-                var fc1 = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc1", .{vli}) catch unreachable, dff_v, dv);
+                var fc1 = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc1", .{vli}) catch unreachable, dff_v, dv);
                 errdefer fc1.deinit();
-                var fc1b = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc1.bias", .{vli}) catch unreachable, dff_v);
+                var fc1b = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc1.bias", .{vli}) catch unreachable, dff_v);
                 errdefer fc1b.deinit();
-                var fc2 = try MetalHint8Weight.loadFromRfrt(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc2", .{vli}) catch unreachable, dv, dff_v);
+                var fc2 = try loader.queueHint8(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc2", .{vli}) catch unreachable, dv, dff_v);
                 errdefer fc2.deinit();
-                var fc2b = try loadF32Buf(device, rfrt, std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc2.bias", .{vli}) catch unreachable, dv);
+                var fc2b = try loader.queueF32(std.fmt.bufPrint(&b0, "model.vision_tower.layers.{d}.mlp.fc2.bias", .{vli}) catch unreachable, dv);
                 errdefer fc2b.deinit();
 
                 vlayers[vli] = .{
@@ -793,11 +1007,11 @@ pub const MuseMetalWeights = struct {
                 };
                 vbuilt += 1;
             }
-            var afc1 = try MetalHint8Weight.loadFromRfrt(device, rfrt, "model.vision_adapter.fc1", vc.projector_hidden_size, vc.out_hidden_size);
+            var afc1 = try loader.queueHint8("model.vision_adapter.fc1", vc.projector_hidden_size, vc.out_hidden_size);
             errdefer afc1.deinit();
-            var afc2 = try MetalHint8Weight.loadFromRfrt(device, rfrt, "model.vision_adapter.fc2", vc.projector_hidden_size, vc.projector_hidden_size);
+            var afc2 = try loader.queueHint8("model.vision_adapter.fc2", vc.projector_hidden_size, vc.projector_hidden_size);
             errdefer afc2.deinit();
-            const vproj = try MetalHint8Weight.loadFromRfrt(device, rfrt, "model.vision_projection", d, vc.projector_hidden_size);
+            const vproj = try loader.queueHint8("model.vision_projection", d, vc.projector_hidden_size);
 
             vision_opt = .{
                 .patch_embedding = pe,
@@ -813,10 +1027,78 @@ pub const MuseMetalWeights = struct {
             };
         }
 
+        // Sort read jobs by ascending file offset for sequential NVMe / buffer-cache streaming,
+        // then execute across 8 parallel worker threads overlapped with optional embedded DFlash-2 loading!
+        std.mem.sort(ReadJob, jobs.items, {}, struct {
+            fn lessThan(_: void, a: ReadJob, b: ReadJob) bool {
+                return a.file_offset < b.file_offset;
+            }
+        }.lessThan);
+
+        const DfResult = anyerror!qwen38.dflash2.DFlash2MetalWeights;
+        var df_res: ?DfResult = null;
+        const DfLoader = struct {
+            fn run(a: std.mem.Allocator, dev: *Device, rf: *MuseRfrtFile, out: *?DfResult) void {
+                out.* = qwen38.dflash2.DFlash2MetalWeights.loadFromQ4Rfrt(a, dev, rf, .shared);
+            }
+        };
+        const want_df = load_dflash2 and rfrt.header.hasDFlash2();
+        const t_df = if (want_df) std.Thread.spawn(.{}, DfLoader.run, .{ allocator, device, rfrt, &df_res }) catch null else null;
+
+        var next_job = std.atomic.Value(usize).init(0);
+        var failed = std.atomic.Value(bool).init(false);
+        const WorkerCtx = struct {
+            fd: std.posix.fd_t,
+            jobs: []const ReadJob,
+            next_job: *std.atomic.Value(usize),
+            failed: *std.atomic.Value(bool),
+
+            fn run(ctx: *@This()) void {
+                while (true) {
+                    const idx = ctx.next_job.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.jobs.len) break;
+                    if (ctx.failed.load(.monotonic)) break;
+                    const job = ctx.jobs[idx];
+                    preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {
+                        ctx.failed.store(true, .monotonic);
+                        return;
+                    };
+                }
+            }
+        };
+        var wctx = WorkerCtx{
+            .fd = rfrt.file.handle,
+            .jobs = jobs.items,
+            .next_job = &next_job,
+            .failed = &failed,
+        };
+        if (jobs.items.len > 0) {
+            const n_threads: usize = @min(@as(usize, 8), jobs.items.len);
+            var threads: [8]?std.Thread = @splat(null);
+            for (0..n_threads - 1) |ti| {
+                threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx}) catch null;
+            }
+            WorkerCtx.run(&wctx);
+            for (0..n_threads - 1) |ti| {
+                if (threads[ti]) |t| t.join();
+            }
+        }
+        if (t_df) |t| t.join() else if (want_df) DfLoader.run(allocator, device, rfrt, &df_res);
+
+        if (failed.load(.monotonic)) {
+            if (df_res) |r| {
+                if (r) |*ok| {
+                    var tmp = ok.*;
+                    tmp.deinit();
+                } else |_| {}
+            }
+            return error.TruncatedFile;
+        }
+
         var df_opt: ?qwen38.dflash2.DFlash2MetalWeights = null;
         errdefer if (df_opt) |*df| df.deinit();
-        if (load_dflash2 and rfrt.header.hasDFlash2()) {
-            df_opt = try qwen38.dflash2.DFlash2MetalWeights.loadFromQ4Rfrt(allocator, device, rfrt, .shared);
+        if (want_df) {
+            df_opt = try df_res.?;
         }
 
         return .{

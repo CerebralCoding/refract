@@ -34,6 +34,7 @@ pub const Buffer = struct {
     logical_bytes: u64,
     allocated_bytes: u64,
     gpu_address: u64,
+    cpu_ptr: ?[*]u8 = null,
 
     pub fn init(device: *Device, length: usize, storage_mode: StorageMode) MetalError!Buffer {
         if (length == 0) return error.BufferAllocationFailed;
@@ -48,6 +49,10 @@ pub const Buffer = struct {
         const logical = c.refract_metal_buffer_length(handle);
         const allocated = c.refract_metal_buffer_allocated_size(handle);
         const gpu_addr = c.refract_metal_buffer_gpu_address(handle);
+        const cpu_ptr: ?[*]u8 = if (storage_mode == .shared)
+            @ptrCast(c.refract_metal_buffer_contents(handle))
+        else
+            null;
 
         device.recordBufferAlloc(storage_mode, logical, allocated);
 
@@ -58,6 +63,7 @@ pub const Buffer = struct {
             .logical_bytes = logical,
             .allocated_bytes = allocated,
             .gpu_address = gpu_addr,
+            .cpu_ptr = cpu_ptr,
         };
     }
 
@@ -76,6 +82,7 @@ pub const Buffer = struct {
         const logical = c.refract_metal_buffer_length(handle);
         const allocated = c.refract_metal_buffer_allocated_size(handle);
         const gpu_addr = c.refract_metal_buffer_gpu_address(handle);
+        const cpu_ptr: ?[*]u8 = @ptrCast(c.refract_metal_buffer_contents(handle) orelse pointer);
 
         device.recordBufferAlloc(.shared, logical, allocated);
 
@@ -86,6 +93,7 @@ pub const Buffer = struct {
             .logical_bytes = logical,
             .allocated_bytes = allocated,
             .gpu_address = gpu_addr,
+            .cpu_ptr = cpu_ptr,
         };
     }
 
@@ -93,22 +101,29 @@ pub const Buffer = struct {
         if (self.handle == null) return;
         c.refract_metal_buffer_release_on_device(self.device.handle, self.handle);
         self.handle = null;
+        self.cpu_ptr = null;
         self.device.recordBufferFree(self.storage_mode, self.logical_bytes, self.allocated_bytes);
     }
 
     pub fn asBytesMut(self: *Buffer) MetalError![]u8 {
         if (self.storage_mode != .shared) return error.PrivateBufferNotCpuAccessible;
-        const ptr = c.refract_metal_buffer_contents(self.handle) orelse
-            return error.PrivateBufferNotCpuAccessible;
-        const byte_ptr: [*]u8 = @ptrCast(ptr);
+        const byte_ptr = self.cpu_ptr orelse blk: {
+            const ptr = c.refract_metal_buffer_contents(self.handle) orelse
+                return error.PrivateBufferNotCpuAccessible;
+            const bp: [*]u8 = @ptrCast(ptr);
+            self.cpu_ptr = bp;
+            break :blk bp;
+        };
         return byte_ptr[0..@intCast(self.logical_bytes)];
     }
 
     pub fn asBytesConst(self: *const Buffer) MetalError![]const u8 {
         if (self.storage_mode != .shared) return error.PrivateBufferNotCpuAccessible;
-        const ptr = c.refract_metal_buffer_contents(self.handle) orelse
-            return error.PrivateBufferNotCpuAccessible;
-        const byte_ptr: [*]const u8 = @ptrCast(ptr);
+        const byte_ptr = self.cpu_ptr orelse blk: {
+            const ptr = c.refract_metal_buffer_contents(self.handle) orelse
+                return error.PrivateBufferNotCpuAccessible;
+            break :blk @as([*]u8, @ptrCast(ptr));
+        };
         return byte_ptr[0..@intCast(self.logical_bytes)];
     }
 

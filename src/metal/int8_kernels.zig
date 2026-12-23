@@ -557,6 +557,7 @@ pub const Int8KernelLib = struct {
     residual_add_rmsnorm_rotate_hint8_b256_f32: ?Pipeline,
     fwht_quantize_i8_b256_f32: ?Pipeline,
     fwht_quantize_i8_pc_f32: ?Pipeline,
+    fwht_quantize_i8_pc_f16: ?Pipeline,
     silu_mul_fwht_i8_b256_f32: ?Pipeline,
     silu_mul_fwht_i8_pc_f32: ?Pipeline,
     silu_mul_fwht_rot_amax_f32: ?Pipeline,
@@ -677,6 +678,9 @@ pub const Int8KernelLib = struct {
 
         var fwht_quantize_i8_pc_f32 = try createOptionalPipeline(&library, "fwht_quantize_i8_pc_f32");
         errdefer if (fwht_quantize_i8_pc_f32) |*p| p.deinit();
+
+        var fwht_quantize_i8_pc_f16 = try createOptionalPipeline(&library, "fwht_quantize_i8_pc_f16");
+        errdefer if (fwht_quantize_i8_pc_f16) |*p| p.deinit();
 
         var silu_mul_fwht_i8_b256_f32 = try createOptionalPipeline(&library, "silu_mul_fwht_i8_b256_f32");
         errdefer if (silu_mul_fwht_i8_b256_f32) |*p| p.deinit();
@@ -871,6 +875,7 @@ pub const Int8KernelLib = struct {
             .residual_add_rmsnorm_rotate_hint8_b256_f32 = residual_add_rmsnorm_rotate_hint8_b256_f32,
             .fwht_quantize_i8_b256_f32 = fwht_quantize_i8_b256_f32,
             .fwht_quantize_i8_pc_f32 = fwht_quantize_i8_pc_f32,
+            .fwht_quantize_i8_pc_f16 = fwht_quantize_i8_pc_f16,
             .silu_mul_fwht_i8_b256_f32 = silu_mul_fwht_i8_b256_f32,
             .silu_mul_fwht_i8_pc_f32 = silu_mul_fwht_i8_pc_f32,
             .silu_mul_fwht_rot_amax_f32 = silu_mul_fwht_rot_amax_f32,
@@ -974,6 +979,7 @@ pub const Int8KernelLib = struct {
         if (self.silu_mul_fwht_rot_amax_f32) |*p| p.deinit();
         if (self.silu_mul_fwht_i8_pc_f32) |*p| p.deinit();
         if (self.silu_mul_fwht_i8_b256_f32) |*p| p.deinit();
+        if (self.fwht_quantize_i8_pc_f16) |*p| p.deinit();
         if (self.fwht_quantize_i8_pc_f32) |*p| p.deinit();
         if (self.fwht_quantize_i8_b256_f32) |*p| p.deinit();
         if (self.residual_add_rmsnorm_rotate_hint8_b256_f32) |*p| p.deinit();
@@ -1074,6 +1080,10 @@ pub const Int8KernelLib = struct {
             self.fwht_quantize_i8_pc_f32 != null and
             self.matmul_i8_w8a8_nax_pc_layouts_f32 != null and
             self.matmul_i8_w8a8_nax_pc_narrow_16x32_f32 != null;
+    }
+
+    pub fn hasFwhtQuantizeI8PcF16(self: *const Int8KernelLib) bool {
+        return self.fwht_quantize_i8_pc_f16 != null;
     }
 
     /// Commits a batched `CommandBuffer`, waits for completion, and records timing in `profiler`.
@@ -1988,6 +1998,41 @@ pub const Int8KernelLib = struct {
             .{ @intCast(m), 1, 1 },
             .{ simd_w * simd_groups, 1, 1 },
             &.{ x_f32.binding(0), out_i8.binding(1), out_scales.binding(2) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 3)},
+        );
+    }
+
+    pub fn encodeFwhtQuantizeI8PcF16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        m: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.fwht_quantize_i8_pc_f16 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = 0,
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = 0,
+            .seed = seed,
+        };
+        const max_sgs: u64 = @min(@as(u64, 32), pipe.max_total_threads_per_threadgroup / simd_w);
+        const simd_groups: u64 = @max(@as(u64, 1), @min(@as(u64, @intCast(num_blocks)), max_sgs));
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f16.binding(0), out_i8.binding(1), out_scales.binding(2) },
             &.{BytesBinding.fromValue(LinearW8A8Params, &params, 3)},
         );
     }

@@ -358,12 +358,66 @@ const TopKSplitVStatsParams = extern struct {
 };
 
 pub const COARSE2_STAGE1_CANDS: usize = 512 * 4;
+pub const MTP_INDIRECT_SLOTS_PER_STEP: usize = 32;
+
+const FullQPrepGqaF16Params = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    pos_offset: u32,
+    attn_output_gate: u32,
+    padded_rows_per_kv: u32,
+    eps: f32,
+    scale: f32,
+    rope_theta: f32,
+    yarn_factor: f32,
+    yarn_orig_max_pos: u32,
+    yarn_beta_fast: f32,
+    yarn_beta_slow: f32,
+    log_theta_hi: f32,
+    log_theta_lo: f32,
+    _pad: u32 = 0,
+};
+
+const Q4G64Params = extern struct {
+    rows: u32,
+    cols: u32,
+    groups: u32,
+    add_res: u32 = 0,
+};
+
+const Q4G64QkvParams = extern struct {
+    n_q: u32,
+    n_kv: u32,
+    k: u32,
+    groups: u32,
+};
+
+const MtpPrepCombineParams = extern struct {
+    seq_len: u32,
+    vocab_size: u32,
+    d_model: u32,
+    eps: f32,
+};
 
 const Coarse2LmHeadParams = extern struct {
     vocab_size: u32,
     d: u32,
     groups: u32,
     top_k: u32,
+};
+
+const Coarse2WindowParams = extern struct {
+    vocab_size: u32,
+    d: u32,
+    groups: u32,
+    top_k: u32,
+    prefix_len: u32,
+    tail_start: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
 };
 
 const MtpSampleStepParams = extern struct {
@@ -375,6 +429,72 @@ const MtpSampleStepParams = extern struct {
     top_p: f32,
     min_p: f32,
     u_rand: f32,
+};
+
+const MtpSampleGatedParams = extern struct {
+    top_k_cand: u32,
+    top_k_out: u32,
+    step_idx: u32,
+    is_stochastic: u32,
+    inv_temp: f32,
+    top_p: f32,
+    min_p: f32,
+    u_rand: f32,
+    max_k: u32,
+    slots_per_step: u32,
+    min_top1_prob: f32,
+    min_cum_prob: f32,
+};
+
+const Q4G64BatchParams = extern struct {
+    batch_size: u32,
+    rows: u32,
+    cols: u32,
+    groups: u32,
+    add_res: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const Q4G64QkvBatchParams = extern struct {
+    batch_size: u32,
+    n_q: u32,
+    n_kv: u32,
+    k: u32,
+    groups: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const Coarse2BatchWindowParams = extern struct {
+    batch_size: u32,
+    vocab_size: u32,
+    d: u32,
+    groups: u32,
+    top_k: u32,
+    prefix_len: u32,
+    tail_start: u32,
+    _pad0: u32 = 0,
+};
+
+pub const MtpBatchSlotSampleParam = extern struct {
+    is_stochastic: u32 = 0,
+    top_k_out: u32 = 1,
+    inv_temp: f32 = 1.0,
+    top_p: f32 = 1.0,
+    min_p: f32 = 0.0,
+    u_rand: f32 = 0.0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+const MtpBatchSampleParams = extern struct {
+    batch_size: u32,
+    top_k_cand: u32,
+    step_idx: u32,
+    _pad0: u32 = 0,
 };
 
 pub const VerifyPenaltySpec = struct {
@@ -510,6 +630,7 @@ pub const Qwen38KernelLib = struct {
     gdn_replay_direct_hd128_f32: Pipeline,
     rope_partial_f32: Pipeline,
     full_q_prep_f32: Pipeline,
+    full_q_prep_gqa_f16: Pipeline,
     full_kv_prep_i8: Pipeline,
     rope_partial_mrope_f32: Pipeline,
     rope_partial_chunked_prefix_f32: Pipeline,
@@ -535,9 +656,24 @@ pub const Qwen38KernelLib = struct {
     topk_splitv_stats_stage2_f32: Pipeline,
     i8_to_coarse2_g64: Pipeline,
     coarse2_lm_head_topk_stage1_f32: Pipeline,
+    coarse2_lm_head_topk_windowed_stage1_f32: Pipeline,
     coarse2_topk_stage2_f32: Pipeline,
     i8_rescore_candidates_f32: Pipeline,
     rescore_sort_sample_mtp_f32: Pipeline,
+    rescore_sort_sample_mtp_gated_f32: Pipeline,
+    i8_to_q4_g64: Pipeline,
+    mtp_prep_combine_f16emb_f32: Pipeline,
+    mtp_prep_combine_f32emb_f32: Pipeline,
+    gemv_q4_g64_f32: Pipeline,
+    gemv_q4_g64_qkv_f32: Pipeline,
+    gemv_q4_g64_swiglu_f32: Pipeline,
+    gemv_q4_g64_batch_f32: Pipeline,
+    gemv_q4_g64_qkv_batch_f32: Pipeline,
+    gemv_q4_g64_swiglu_batch_f32: Pipeline,
+    coarse2_lm_head_topk_windowed_batch_stage1_f32: Pipeline,
+    coarse2_lm_head_topk_stage2_batch_f32: Pipeline,
+    coarse2_rescore_i8_batch_f32: Pipeline,
+    rescore_sort_sample_mtp_batch_f32: Pipeline,
     pack_i8_to_w8a8_b256: Pipeline,
     silu_mul_fwht_i8_b256: Pipeline,
     kv_write_f32: Pipeline,
@@ -561,252 +697,90 @@ pub const Qwen38KernelLib = struct {
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!Qwen38KernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
+        var lib: Qwen38KernelLib = undefined;
+        lib.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer lib.library.deinit();
 
-        var gdn_conv1d_silu_f32 = try library.createPipeline("qwen38_gdn_conv1d_silu_f32");
-        errdefer gdn_conv1d_silu_f32.deinit();
-
-        var gdn_conv1d_silu_out_f32 = try library.createPipeline("qwen38_gdn_conv1d_silu_out_f32");
-        errdefer gdn_conv1d_silu_out_f32.deinit();
-
-        var gdn_step_f32 = try library.createPipeline("qwen38_gdn_step_f32");
-        errdefer gdn_step_f32.deinit();
-
-        var gdn_step_hd128_f32 = try library.createPipeline("qwen38_gdn_step_hd128_f32");
-        errdefer gdn_step_hd128_f32.deinit();
-
-        var gdn_smallm_hd128_f32 = try library.createPipeline("qwen38_gdn_smallm_hd128_f32");
-        errdefer gdn_smallm_hd128_f32.deinit();
-
-        var gdn_prefill_f32 = try library.createPipeline("qwen38_gdn_prefill_f32");
-        errdefer gdn_prefill_f32.deinit();
-
-        var gdn_prefill_wy_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_f32");
-        errdefer gdn_prefill_wy_f32.deinit();
-
-        var gdn_prefill_wy_pingpong_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_pingpong_f32");
-        errdefer gdn_prefill_wy_pingpong_f32.deinit();
-
-        var gdn_verify_pingpong_hd128_f32 = try library.createPipeline("qwen38_gdn_verify_pingpong_hd128_f32");
-        errdefer gdn_verify_pingpong_hd128_f32.deinit();
-
-        var gdn_prefill_wy_f16out = try library.createPipeline("qwen38_gdn_prefill_wy_f16out");
-        errdefer gdn_prefill_wy_f16out.deinit();
-
-        var gdn_replay_state_f32 = try library.createPipeline("qwen38_gdn_replay_state_f32");
-        errdefer gdn_replay_state_f32.deinit();
-
-        var gdn_replay_wy_hd128_f32 = try library.createPipeline("qwen38_gdn_replay_wy_hd128_f32");
-        errdefer gdn_replay_wy_hd128_f32.deinit();
-
-        var gdn_replay_direct_hd128_f32 = try library.createPipeline("qwen38_gdn_replay_direct_hd128_f32");
-        errdefer gdn_replay_direct_hd128_f32.deinit();
-
-        var rope_partial_f32 = try library.createPipeline("qwen38_rope_partial_f32");
-        errdefer rope_partial_f32.deinit();
-
-        var full_q_prep_f32 = try library.createPipeline("qwen38_full_q_prep_f32");
-        errdefer full_q_prep_f32.deinit();
-
-        var full_kv_prep_i8 = try library.createPipeline("qwen38_full_kv_prep_i8");
-        errdefer full_kv_prep_i8.deinit();
-
-        var rope_partial_mrope_f32 = try library.createPipeline("qwen38_rope_partial_mrope_f32");
-        errdefer rope_partial_mrope_f32.deinit();
-
-        var rope_partial_chunked_prefix_f32 = try library.createPipeline("qwen38_rope_partial_chunked_prefix_f32");
-        errdefer rope_partial_chunked_prefix_f32.deinit();
-
-        var split_q_gate_f32 = try library.createPipeline("qwen38_split_q_gate_f32");
-        errdefer split_q_gate_f32.deinit();
-
-        var apply_sigmoid_gate_f32 = try library.createPipeline("qwen38_apply_sigmoid_gate_f32");
-        errdefer apply_sigmoid_gate_f32.deinit();
-
-        var apply_sigmoid_gate_to_f16 = try library.createPipeline("qwen38_apply_sigmoid_gate_to_f16");
-        errdefer apply_sigmoid_gate_to_f16.deinit();
-
-        var embed_lookup_f16_to_f32 = try library.createPipeline("qwen38_embed_lookup_f16_to_f32");
-        errdefer embed_lookup_f16_to_f32.deinit();
-
-        var concat_2d_f32 = try library.createPipeline("qwen38_concat_2d_f32");
-        errdefer concat_2d_f32.deinit();
-
-        var chunk_accum_add_f32 = try library.createPipeline("qwen38_chunk_accum_add_f32");
-        errdefer chunk_accum_add_f32.deinit();
-
-        var scale_vec_f32 = try library.createPipeline("qwen38_scale_vec_f32");
-        errdefer scale_vec_f32.deinit();
-
-        var matvec_i8_small_m8_f32 = try library.createPipeline("qwen38_matvec_i8_small_m8_f32");
-        errdefer matvec_i8_small_m8_f32.deinit();
-
-        var chunk_means_batch_f32 = try library.createPipeline("qwen38_chunk_means_batch_f32");
-        errdefer chunk_means_batch_f32.deinit();
-
-        var swa_prefill_f32 = try library.createPipeline("qwen38_swa_prefill_f32");
-        errdefer swa_prefill_f32.deinit();
-
-        var causal_sdpa_prefill_hd256_f32 = try library.createPipeline("qwen38_causal_sdpa_prefill_hd256_f32");
-        errdefer causal_sdpa_prefill_hd256_f32.deinit();
-
-        var causal_sdpa_prefill_kvi8_hd256_f32 = try library.createPipeline("qwen38_causal_sdpa_prefill_kvi8_hd256_f32");
-        errdefer causal_sdpa_prefill_kvi8_hd256_f32.deinit();
-
-        var tap_hidden_copy_f32 = try library.createPipeline("qwen38_tap_hidden_copy_f32");
-        errdefer tap_hidden_copy_f32.deinit();
-
-        var copy_f32 = try library.createPipeline("qwen38_copy_f32");
-        errdefer copy_f32.deinit();
-
-        var zero_f32 = try library.createPipeline("qwen38_zero_f32");
-        errdefer zero_f32.deinit();
-
-        var apply_penalties_verify_f32 = try library.createPipeline("qwen38_apply_penalties_verify_f32");
-        errdefer apply_penalties_verify_f32.deinit();
-
-        var topk_splitv_stage1_f32 = try library.createPipeline("qwen38_topk_splitv_stage1_f32");
-        errdefer topk_splitv_stage1_f32.deinit();
-
-        var topk_splitv_stage2_f32 = try library.createPipeline("qwen38_topk_splitv_stage2_f32");
-        errdefer topk_splitv_stage2_f32.deinit();
-
-        var topk_splitv_stats_stage1_f32 = try library.createPipeline("qwen38_topk_splitv_stats_stage1_f32");
-        errdefer topk_splitv_stats_stage1_f32.deinit();
-
-        var topk_splitv_stats_stage2_f32 = try library.createPipeline("qwen38_topk_splitv_stats_stage2_f32");
-        errdefer topk_splitv_stats_stage2_f32.deinit();
-
-        var i8_to_coarse2_g64 = try library.createPipeline("qwen38_i8_to_coarse2_g64");
-        errdefer i8_to_coarse2_g64.deinit();
-
-        var coarse2_lm_head_topk_stage1_f32 = try library.createPipeline("qwen38_coarse2_lm_head_topk_stage1_f32");
-        errdefer coarse2_lm_head_topk_stage1_f32.deinit();
-
-        var coarse2_topk_stage2_f32 = try library.createPipeline("qwen38_coarse2_topk_stage2_f32");
-        errdefer coarse2_topk_stage2_f32.deinit();
-
-        var i8_rescore_candidates_f32 = try library.createPipeline("qwen38_i8_rescore_candidates_f32");
-        errdefer i8_rescore_candidates_f32.deinit();
-
-        var rescore_sort_sample_mtp_f32 = try library.createPipeline("qwen38_rescore_sort_sample_mtp_f32");
-        errdefer rescore_sort_sample_mtp_f32.deinit();
-
-        var pack_i8_to_w8a8_b256 = try library.createPipeline("qwen38_pack_i8_to_w8a8_b256");
-        errdefer pack_i8_to_w8a8_b256.deinit();
-
-        var silu_mul_fwht_i8_b256 = try library.createPipeline("qwen38_silu_mul_fwht_i8_b256");
-        errdefer silu_mul_fwht_i8_b256.deinit();
-
-        var kv_write_f32 = try library.createPipeline("qwen38_kv_write_f32");
-        errdefer kv_write_f32.deinit();
-
-        var kv_write_i8 = try library.createPipeline("qwen38_kv_write_i8");
-        errdefer kv_write_i8.deinit();
-
-        var kv_write_q4 = try library.createPipeline("qwen38_kv_write_q4");
-        errdefer kv_write_q4.deinit();
-
-        var update_block_bounds_f32 = try library.createPipeline("qwen38_update_block_bounds_f32");
-        errdefer update_block_bounds_f32.deinit();
-
-        var update_block_bounds_i8 = try library.createPipeline("qwen38_update_block_bounds_i8");
-        errdefer update_block_bounds_i8.deinit();
-
-        var update_block_bounds_q4 = try library.createPipeline("qwen38_update_block_bounds_q4");
-        errdefer update_block_bounds_q4.deinit();
-
-        var block_sparse_score_decode = try library.createPipeline("qwen38_block_sparse_score_decode");
-        errdefer block_sparse_score_decode.deinit();
-
-        var block_sparse_score_prefill = try library.createPipeline("qwen38_block_sparse_score_prefill");
-        errdefer block_sparse_score_prefill.deinit();
-
-        var block_sparse_radix_topk = try library.createPipeline("qwen38_block_sparse_radix_topk");
-        errdefer block_sparse_radix_topk.deinit();
-
-        var block_sparse_sdpa_decode_f32 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_f32");
-        errdefer block_sparse_sdpa_decode_f32.deinit();
-
-        var block_sparse_sdpa_decode_i8 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_i8");
-        errdefer block_sparse_sdpa_decode_i8.deinit();
-
-        var block_sparse_sdpa_decode_q4 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_q4");
-        errdefer block_sparse_sdpa_decode_q4.deinit();
-
-        var block_sparse_sdpa_prefill_f32 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_f32");
-        errdefer block_sparse_sdpa_prefill_f32.deinit();
-
-        var block_sparse_sdpa_prefill_i8 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_i8");
-        errdefer block_sparse_sdpa_prefill_i8.deinit();
-
-        var block_sparse_sdpa_prefill_q4 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_q4");
-        errdefer block_sparse_sdpa_prefill_q4.deinit();
-
-        return .{
-            .library = library,
-            .gdn_conv1d_silu_f32 = gdn_conv1d_silu_f32,
-            .gdn_conv1d_silu_out_f32 = gdn_conv1d_silu_out_f32,
-            .gdn_step_f32 = gdn_step_f32,
-            .gdn_step_hd128_f32 = gdn_step_hd128_f32,
-            .gdn_smallm_hd128_f32 = gdn_smallm_hd128_f32,
-            .gdn_prefill_f32 = gdn_prefill_f32,
-            .gdn_prefill_wy_f32 = gdn_prefill_wy_f32,
-            .gdn_prefill_wy_pingpong_f32 = gdn_prefill_wy_pingpong_f32,
-            .gdn_verify_pingpong_hd128_f32 = gdn_verify_pingpong_hd128_f32,
-            .gdn_prefill_wy_f16out = gdn_prefill_wy_f16out,
-            .gdn_replay_state_f32 = gdn_replay_state_f32,
-            .gdn_replay_wy_hd128_f32 = gdn_replay_wy_hd128_f32,
-            .gdn_replay_direct_hd128_f32 = gdn_replay_direct_hd128_f32,
-            .rope_partial_f32 = rope_partial_f32,
-            .full_q_prep_f32 = full_q_prep_f32,
-            .full_kv_prep_i8 = full_kv_prep_i8,
-            .rope_partial_mrope_f32 = rope_partial_mrope_f32,
-            .rope_partial_chunked_prefix_f32 = rope_partial_chunked_prefix_f32,
-            .split_q_gate_f32 = split_q_gate_f32,
-            .apply_sigmoid_gate_f32 = apply_sigmoid_gate_f32,
-            .apply_sigmoid_gate_to_f16 = apply_sigmoid_gate_to_f16,
-            .embed_lookup_f16_to_f32 = embed_lookup_f16_to_f32,
-            .concat_2d_f32 = concat_2d_f32,
-            .chunk_accum_add_f32 = chunk_accum_add_f32,
-            .scale_vec_f32 = scale_vec_f32,
-            .matvec_i8_small_m8_f32 = matvec_i8_small_m8_f32,
-            .chunk_means_batch_f32 = chunk_means_batch_f32,
-            .swa_prefill_f32 = swa_prefill_f32,
-            .causal_sdpa_prefill_hd256_f32 = causal_sdpa_prefill_hd256_f32,
-            .causal_sdpa_prefill_kvi8_hd256_f32 = causal_sdpa_prefill_kvi8_hd256_f32,
-            .tap_hidden_copy_f32 = tap_hidden_copy_f32,
-            .copy_f32 = copy_f32,
-            .zero_f32 = zero_f32,
-            .apply_penalties_verify_f32 = apply_penalties_verify_f32,
-            .topk_splitv_stage1_f32 = topk_splitv_stage1_f32,
-            .topk_splitv_stage2_f32 = topk_splitv_stage2_f32,
-            .topk_splitv_stats_stage1_f32 = topk_splitv_stats_stage1_f32,
-            .topk_splitv_stats_stage2_f32 = topk_splitv_stats_stage2_f32,
-            .i8_to_coarse2_g64 = i8_to_coarse2_g64,
-            .coarse2_lm_head_topk_stage1_f32 = coarse2_lm_head_topk_stage1_f32,
-            .coarse2_topk_stage2_f32 = coarse2_topk_stage2_f32,
-            .i8_rescore_candidates_f32 = i8_rescore_candidates_f32,
-            .rescore_sort_sample_mtp_f32 = rescore_sort_sample_mtp_f32,
-            .pack_i8_to_w8a8_b256 = pack_i8_to_w8a8_b256,
-            .silu_mul_fwht_i8_b256 = silu_mul_fwht_i8_b256,
-            .kv_write_f32 = kv_write_f32,
-            .kv_write_i8 = kv_write_i8,
-            .kv_write_q4 = kv_write_q4,
-            .update_block_bounds_f32 = update_block_bounds_f32,
-            .update_block_bounds_i8 = update_block_bounds_i8,
-            .update_block_bounds_q4 = update_block_bounds_q4,
-            .block_sparse_score_decode = block_sparse_score_decode,
-            .block_sparse_score_prefill = block_sparse_score_prefill,
-            .block_sparse_radix_topk = block_sparse_radix_topk,
-            .block_sparse_sdpa_decode_f32 = block_sparse_sdpa_decode_f32,
-            .block_sparse_sdpa_decode_i8 = block_sparse_sdpa_decode_i8,
-            .block_sparse_sdpa_decode_q4 = block_sparse_sdpa_decode_q4,
-            .block_sparse_sdpa_prefill_f32 = block_sparse_sdpa_prefill_f32,
-            .block_sparse_sdpa_prefill_i8 = block_sparse_sdpa_prefill_i8,
-            .block_sparse_sdpa_prefill_q4 = block_sparse_sdpa_prefill_q4,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "qwen38_gdn_conv1d_silu_f32", .dst_req = &lib.gdn_conv1d_silu_f32 },
+            .{ .fn_name = "qwen38_gdn_conv1d_silu_out_f32", .dst_req = &lib.gdn_conv1d_silu_out_f32 },
+            .{ .fn_name = "qwen38_gdn_step_f32", .dst_req = &lib.gdn_step_f32 },
+            .{ .fn_name = "qwen38_gdn_step_hd128_f32", .dst_req = &lib.gdn_step_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_smallm_hd128_f32", .dst_req = &lib.gdn_smallm_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_f32", .dst_req = &lib.gdn_prefill_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_wy_f32", .dst_req = &lib.gdn_prefill_wy_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_wy_pingpong_f32", .dst_req = &lib.gdn_prefill_wy_pingpong_f32 },
+            .{ .fn_name = "qwen38_gdn_verify_pingpong_hd128_f32", .dst_req = &lib.gdn_verify_pingpong_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_wy_f16out", .dst_req = &lib.gdn_prefill_wy_f16out },
+            .{ .fn_name = "qwen38_gdn_replay_state_f32", .dst_req = &lib.gdn_replay_state_f32 },
+            .{ .fn_name = "qwen38_gdn_replay_wy_hd128_f32", .dst_req = &lib.gdn_replay_wy_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_replay_direct_hd128_f32", .dst_req = &lib.gdn_replay_direct_hd128_f32 },
+            .{ .fn_name = "qwen38_rope_partial_f32", .dst_req = &lib.rope_partial_f32 },
+            .{ .fn_name = "qwen38_full_q_prep_f32", .dst_req = &lib.full_q_prep_f32 },
+            .{ .fn_name = "qwen38_full_q_prep_gqa_f16", .dst_req = &lib.full_q_prep_gqa_f16 },
+            .{ .fn_name = "qwen38_full_kv_prep_i8", .dst_req = &lib.full_kv_prep_i8 },
+            .{ .fn_name = "qwen38_rope_partial_mrope_f32", .dst_req = &lib.rope_partial_mrope_f32 },
+            .{ .fn_name = "qwen38_rope_partial_chunked_prefix_f32", .dst_req = &lib.rope_partial_chunked_prefix_f32 },
+            .{ .fn_name = "qwen38_split_q_gate_f32", .dst_req = &lib.split_q_gate_f32 },
+            .{ .fn_name = "qwen38_apply_sigmoid_gate_f32", .dst_req = &lib.apply_sigmoid_gate_f32 },
+            .{ .fn_name = "qwen38_apply_sigmoid_gate_to_f16", .dst_req = &lib.apply_sigmoid_gate_to_f16 },
+            .{ .fn_name = "qwen38_embed_lookup_f16_to_f32", .dst_req = &lib.embed_lookup_f16_to_f32 },
+            .{ .fn_name = "qwen38_concat_2d_f32", .dst_req = &lib.concat_2d_f32 },
+            .{ .fn_name = "qwen38_chunk_accum_add_f32", .dst_req = &lib.chunk_accum_add_f32 },
+            .{ .fn_name = "qwen38_scale_vec_f32", .dst_req = &lib.scale_vec_f32 },
+            .{ .fn_name = "qwen38_matvec_i8_small_m8_f32", .dst_req = &lib.matvec_i8_small_m8_f32 },
+            .{ .fn_name = "qwen38_chunk_means_batch_f32", .dst_req = &lib.chunk_means_batch_f32 },
+            .{ .fn_name = "qwen38_swa_prefill_f32", .dst_req = &lib.swa_prefill_f32 },
+            .{ .fn_name = "qwen38_causal_sdpa_prefill_hd256_f32", .dst_req = &lib.causal_sdpa_prefill_hd256_f32 },
+            .{ .fn_name = "qwen38_causal_sdpa_prefill_kvi8_hd256_f32", .dst_req = &lib.causal_sdpa_prefill_kvi8_hd256_f32 },
+            .{ .fn_name = "qwen38_tap_hidden_copy_f32", .dst_req = &lib.tap_hidden_copy_f32 },
+            .{ .fn_name = "qwen38_copy_f32", .dst_req = &lib.copy_f32 },
+            .{ .fn_name = "qwen38_zero_f32", .dst_req = &lib.zero_f32 },
+            .{ .fn_name = "qwen38_apply_penalties_verify_f32", .dst_req = &lib.apply_penalties_verify_f32 },
+            .{ .fn_name = "qwen38_topk_splitv_stage1_f32", .dst_req = &lib.topk_splitv_stage1_f32 },
+            .{ .fn_name = "qwen38_topk_splitv_stage2_f32", .dst_req = &lib.topk_splitv_stage2_f32 },
+            .{ .fn_name = "qwen38_topk_splitv_stats_stage1_f32", .dst_req = &lib.topk_splitv_stats_stage1_f32 },
+            .{ .fn_name = "qwen38_topk_splitv_stats_stage2_f32", .dst_req = &lib.topk_splitv_stats_stage2_f32 },
+            .{ .fn_name = "qwen38_i8_to_coarse2_g64", .dst_req = &lib.i8_to_coarse2_g64 },
+            .{ .fn_name = "qwen38_coarse2_lm_head_topk_stage1_f32", .dst_req = &lib.coarse2_lm_head_topk_stage1_f32 },
+            .{ .fn_name = "qwen38_coarse2_lm_head_topk_windowed_stage1_f32", .dst_req = &lib.coarse2_lm_head_topk_windowed_stage1_f32 },
+            .{ .fn_name = "qwen38_coarse2_topk_stage2_f32", .dst_req = &lib.coarse2_topk_stage2_f32 },
+            .{ .fn_name = "qwen38_i8_rescore_candidates_f32", .dst_req = &lib.i8_rescore_candidates_f32 },
+            .{ .fn_name = "qwen38_rescore_sort_sample_mtp_f32", .dst_req = &lib.rescore_sort_sample_mtp_f32 },
+            .{ .fn_name = "qwen38_rescore_sort_sample_mtp_gated_f32", .dst_req = &lib.rescore_sort_sample_mtp_gated_f32 },
+            .{ .fn_name = "qwen38_i8_to_q4_g64", .dst_req = &lib.i8_to_q4_g64 },
+            .{ .fn_name = "qwen38_mtp_prep_combine_f16emb_f32", .dst_req = &lib.mtp_prep_combine_f16emb_f32 },
+            .{ .fn_name = "qwen38_mtp_prep_combine_f32emb_f32", .dst_req = &lib.mtp_prep_combine_f32emb_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_f32", .dst_req = &lib.gemv_q4_g64_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_qkv_f32", .dst_req = &lib.gemv_q4_g64_qkv_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_swiglu_f32", .dst_req = &lib.gemv_q4_g64_swiglu_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_batch_f32", .dst_req = &lib.gemv_q4_g64_batch_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_qkv_batch_f32", .dst_req = &lib.gemv_q4_g64_qkv_batch_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_swiglu_batch_f32", .dst_req = &lib.gemv_q4_g64_swiglu_batch_f32 },
+            .{ .fn_name = "qwen38_coarse2_lm_head_topk_windowed_batch_stage1_f32", .dst_req = &lib.coarse2_lm_head_topk_windowed_batch_stage1_f32 },
+            .{ .fn_name = "qwen38_coarse2_lm_head_topk_stage2_batch_f32", .dst_req = &lib.coarse2_lm_head_topk_stage2_batch_f32 },
+            .{ .fn_name = "qwen38_coarse2_rescore_i8_batch_f32", .dst_req = &lib.coarse2_rescore_i8_batch_f32 },
+            .{ .fn_name = "qwen38_rescore_sort_sample_mtp_batch_f32", .dst_req = &lib.rescore_sort_sample_mtp_batch_f32 },
+            .{ .fn_name = "qwen38_pack_i8_to_w8a8_b256", .dst_req = &lib.pack_i8_to_w8a8_b256 },
+            .{ .fn_name = "qwen38_silu_mul_fwht_i8_b256", .dst_req = &lib.silu_mul_fwht_i8_b256 },
+            .{ .fn_name = "qwen38_kv_write_f32", .dst_req = &lib.kv_write_f32 },
+            .{ .fn_name = "qwen38_kv_write_i8", .dst_req = &lib.kv_write_i8 },
+            .{ .fn_name = "qwen38_kv_write_q4", .dst_req = &lib.kv_write_q4 },
+            .{ .fn_name = "qwen38_update_block_bounds_f32", .dst_req = &lib.update_block_bounds_f32 },
+            .{ .fn_name = "qwen38_update_block_bounds_i8", .dst_req = &lib.update_block_bounds_i8 },
+            .{ .fn_name = "qwen38_update_block_bounds_q4", .dst_req = &lib.update_block_bounds_q4 },
+            .{ .fn_name = "qwen38_block_sparse_score_decode", .dst_req = &lib.block_sparse_score_decode },
+            .{ .fn_name = "qwen38_block_sparse_score_prefill", .dst_req = &lib.block_sparse_score_prefill },
+            .{ .fn_name = "qwen38_block_sparse_radix_topk", .dst_req = &lib.block_sparse_radix_topk },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_decode_f32", .dst_req = &lib.block_sparse_sdpa_decode_f32 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_decode_i8", .dst_req = &lib.block_sparse_sdpa_decode_i8 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_decode_q4", .dst_req = &lib.block_sparse_sdpa_decode_q4 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_f32", .dst_req = &lib.block_sparse_sdpa_prefill_f32 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_i8", .dst_req = &lib.block_sparse_sdpa_prefill_i8 },
+            .{ .fn_name = "qwen38_block_sparse_sdpa_prefill_q4", .dst_req = &lib.block_sparse_sdpa_prefill_q4 },
         };
+        try Pipeline.initManyParallel(device, &lib.library, &jobs);
+        return lib;
     }
 
     pub fn deinit(self: *Qwen38KernelLib) void {
@@ -827,9 +801,24 @@ pub const Qwen38KernelLib = struct {
         self.kv_write_f32.deinit();
         self.silu_mul_fwht_i8_b256.deinit();
         self.pack_i8_to_w8a8_b256.deinit();
+        self.rescore_sort_sample_mtp_batch_f32.deinit();
+        self.coarse2_rescore_i8_batch_f32.deinit();
+        self.coarse2_lm_head_topk_stage2_batch_f32.deinit();
+        self.coarse2_lm_head_topk_windowed_batch_stage1_f32.deinit();
+        self.gemv_q4_g64_swiglu_batch_f32.deinit();
+        self.gemv_q4_g64_qkv_batch_f32.deinit();
+        self.gemv_q4_g64_batch_f32.deinit();
+        self.gemv_q4_g64_swiglu_f32.deinit();
+        self.gemv_q4_g64_qkv_f32.deinit();
+        self.gemv_q4_g64_f32.deinit();
+        self.mtp_prep_combine_f32emb_f32.deinit();
+        self.mtp_prep_combine_f16emb_f32.deinit();
+        self.i8_to_q4_g64.deinit();
+        self.rescore_sort_sample_mtp_gated_f32.deinit();
         self.rescore_sort_sample_mtp_f32.deinit();
         self.i8_rescore_candidates_f32.deinit();
         self.coarse2_topk_stage2_f32.deinit();
+        self.coarse2_lm_head_topk_windowed_stage1_f32.deinit();
         self.coarse2_lm_head_topk_stage1_f32.deinit();
         self.i8_to_coarse2_g64.deinit();
         self.topk_splitv_stats_stage2_f32.deinit();
@@ -855,6 +844,7 @@ pub const Qwen38KernelLib = struct {
         self.rope_partial_chunked_prefix_f32.deinit();
         self.rope_partial_mrope_f32.deinit();
         self.full_kv_prep_i8.deinit();
+        self.full_q_prep_gqa_f16.deinit();
         self.full_q_prep_f32.deinit();
         self.rope_partial_f32.deinit();
         self.gdn_replay_direct_hd128_f32.deinit();
@@ -1221,6 +1211,61 @@ pub const Qwen38KernelLib = struct {
             .{ 32, 1, 1 },
             &.{ q_src.binding(0), q_norm_w.binding(1), q_out.binding(2), gate_out.binding(3) },
             &.{BytesBinding.fromValue(FullQPrepParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeFullQPrepGqaF16(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q_src: BufferSlice,
+        q_norm_w: BufferSlice,
+        q_f16_out: BufferSlice,
+        gate_out: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        attn_output_gate: bool,
+        eps: f32,
+        rope_theta: f32,
+        yarn_factor: f32,
+        yarn_orig_max_pos: usize,
+        yarn_beta_fast: f32,
+        yarn_beta_slow: f32,
+    ) MetalError!void {
+        if (seq_len == 0 or n_heads == 0 or n_kv_heads == 0) return;
+        const gqa = n_heads / n_kv_heads;
+        const padded_rows_per_kv = std.mem.alignForward(usize, seq_len * gqa, 64);
+        const log_theta_f64: f64 = @log(@as(f64, rope_theta));
+        const log_theta_hi: f32 = @floatCast(log_theta_f64);
+        const log_theta_lo: f32 = @floatCast(log_theta_f64 - @as(f64, log_theta_hi));
+        const params = FullQPrepGqaF16Params{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .attn_output_gate = if (attn_output_gate) 1 else 0,
+            .padded_rows_per_kv = try checkedU32(padded_rows_per_kv),
+            .eps = eps,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .rope_theta = rope_theta,
+            .yarn_factor = yarn_factor,
+            .yarn_orig_max_pos = try checkedU32(yarn_orig_max_pos),
+            .yarn_beta_fast = yarn_beta_fast,
+            .yarn_beta_slow = yarn_beta_slow,
+            .log_theta_hi = log_theta_hi,
+            .log_theta_lo = log_theta_lo,
+        };
+        try enc.dispatchThreadgroups(
+            &self.full_q_prep_gqa_f16,
+            .{ @intCast(n_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ q_src.binding(0), q_norm_w.binding(1), q_f16_out.binding(2), gate_out.binding(3) },
+            &.{BytesBinding.fromValue(FullQPrepGqaF16Params, &params, 4)},
         );
     }
 
@@ -2187,6 +2232,466 @@ pub const Qwen38KernelLib = struct {
                 out_topk_lens.binding(7),
             },
             &.{BytesBinding.fromValue(MtpSampleStepParams, &s_params, 8)},
+        );
+    }
+
+    pub fn encodeCoarse2FusedRescoreAndSampleMtpGated(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x_in: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        cand_ids: BufferSlice,
+        rescored_vals: BufferSlice,
+        next_tok_buf: BufferSlice,
+        out_tokens: BufferSlice,
+        out_top1_probs: BufferSlice,
+        out_topk_ids: BufferSlice,
+        out_topk_probs: BufferSlice,
+        out_topk_lens: BufferSlice,
+        ctrl_buf: BufferSlice,
+        indirect_args: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+        cand_k: usize,
+        out_top_k: usize,
+        prefix_len: usize,
+        tail_start: usize,
+        step_idx: usize,
+        max_k: usize,
+        slots_per_step: usize,
+        is_stochastic: bool,
+        inv_temp: f32,
+        top_p: f32,
+        min_p: f32,
+        u_rand: f32,
+        min_top1_prob: f32,
+        min_cum_prob: f32,
+    ) MetalError!void {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) return error.InvalidThreadgroupSize;
+        const w_params = Coarse2WindowParams{
+            .vocab_size = try checkedU32(vocab_size),
+            .d = try checkedU32(d),
+            .groups = try checkedU32(d / 64),
+            .top_k = try checkedU32(cand_k),
+            .prefix_len = try checkedU32(prefix_len),
+            .tail_start = try checkedU32(tail_start),
+        };
+        const c_params = Coarse2LmHeadParams{
+            .vocab_size = w_params.vocab_size,
+            .d = w_params.d,
+            .groups = w_params.groups,
+            .top_k = w_params.top_k,
+        };
+        try enc.dispatchThreadgroups(
+            &self.coarse2_lm_head_topk_windowed_stage1_f32,
+            .{ 128, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), coarse_w.binding(1), coarse_sb.binding(2), part_ids.binding(3), part_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2WindowParams, &w_params, 5)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.coarse2_topk_stage2_f32,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_ids.binding(0), part_vals.binding(1), cand_ids.binding(2) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.i8_rescore_candidates_f32,
+            .{ @intCast(cand_k), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), lm_w.binding(1), lm_s.binding(2), cand_ids.binding(3), rescored_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
+        );
+        enc.memoryBarrier();
+        const s_params = MtpSampleGatedParams{
+            .top_k_cand = try checkedU32(cand_k),
+            .top_k_out = try checkedU32(@max(@as(usize, 1), @min(out_top_k, cand_k))),
+            .step_idx = try checkedU32(step_idx),
+            .is_stochastic = if (is_stochastic) 1 else 0,
+            .inv_temp = inv_temp,
+            .top_p = top_p,
+            .min_p = min_p,
+            .u_rand = u_rand,
+            .max_k = try checkedU32(max_k),
+            .slots_per_step = try checkedU32(slots_per_step),
+            .min_top1_prob = min_top1_prob,
+            .min_cum_prob = min_cum_prob,
+        };
+        try enc.dispatchThreadgroups(
+            &self.rescore_sort_sample_mtp_gated_f32,
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            &.{
+                cand_ids.binding(0),
+                rescored_vals.binding(1),
+                next_tok_buf.binding(2),
+                out_tokens.binding(3),
+                out_top1_probs.binding(4),
+                out_topk_ids.binding(5),
+                out_topk_probs.binding(6),
+                out_topk_lens.binding(7),
+                ctrl_buf.binding(8),
+                indirect_args.binding(9),
+            },
+            &.{BytesBinding.fromValue(MtpSampleGatedParams, &s_params, 10)},
+        );
+    }
+
+    pub fn encodeI8ToQ4G64(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        src_w: BufferSlice,
+        src_s: BufferSlice,
+        dst_w: BufferSlice,
+        dst_sb: BufferSlice,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64Params{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.i8_to_q4_g64,
+            .{ @intCast(rows), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ src_w.binding(0), src_s.binding(1), dst_w.binding(2), dst_sb.binding(3) },
+            &.{BytesBinding.fromValue(Q4G64Params, &params, 4)},
+        );
+    }
+
+    pub fn encodeMtpPrepCombine(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        tok_ids: BufferSlice,
+        embed_w: BufferSlice,
+        embed_is_f16: bool,
+        prev_hid: BufferSlice,
+        norm_emb_w: BufferSlice,
+        norm_hid_w: BufferSlice,
+        concat_out: BufferSlice,
+        seq_len: usize,
+        vocab_size: usize,
+        d_model: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MtpPrepCombineParams{
+            .seq_len = try checkedU32(seq_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .d_model = try checkedU32(d_model),
+            .eps = eps,
+        };
+        const pipe = if (embed_is_f16) &self.mtp_prep_combine_f16emb_f32 else &self.mtp_prep_combine_f32emb_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ tok_ids.binding(0), embed_w.binding(1), prev_hid.binding(2), norm_emb_w.binding(3), norm_hid_w.binding(4), concat_out.binding(5) },
+            &.{BytesBinding.fromValue(MtpPrepCombineParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        sb: BufferSlice,
+        residual: ?BufferSlice,
+        out: BufferSlice,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64Params{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+            .add_res = if (residual != null) 1 else 0,
+        };
+        const res_sl = residual orelse out;
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_f32,
+            .{ (@as(u64, @intCast(rows)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), w.binding(1), sb.binding(2), res_sl.binding(3), out.binding(4) },
+            &.{BytesBinding.fromValue(Q4G64Params, &params, 5)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64Qkv(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        wq: BufferSlice,
+        sbq: BufferSlice,
+        wk: BufferSlice,
+        sbk: BufferSlice,
+        wv: BufferSlice,
+        sbv: BufferSlice,
+        out_q: BufferSlice,
+        out_k: BufferSlice,
+        out_v: BufferSlice,
+        n_q: usize,
+        n_kv: usize,
+        k: usize,
+    ) MetalError!void {
+        const total = n_q + 2 * n_kv;
+        if (total == 0 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64QkvParams{
+            .n_q = try checkedU32(n_q),
+            .n_kv = try checkedU32(n_kv),
+            .k = try checkedU32(k),
+            .groups = try checkedU32(k / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_qkv_f32,
+            .{ (@as(u64, @intCast(total)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x.binding(0),
+                wq.binding(1),
+                sbq.binding(2),
+                wk.binding(3),
+                sbk.binding(4),
+                wv.binding(5),
+                sbv.binding(6),
+                out_q.binding(7),
+                out_k.binding(8),
+                out_v.binding(9),
+            },
+            &.{BytesBinding.fromValue(Q4G64QkvParams, &params, 10)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64SwiGlu(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        wg: BufferSlice,
+        sbg: BufferSlice,
+        wu: BufferSlice,
+        sbu: BufferSlice,
+        out: BufferSlice,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64Params{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_swiglu_f32,
+            .{ (@as(u64, @intCast(rows)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), wg.binding(1), sbg.binding(2), wu.binding(3), sbu.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(Q4G64Params, &params, 6)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64Batch(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        sb: BufferSlice,
+        residual: ?BufferSlice,
+        out: BufferSlice,
+        batch_size: usize,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (batch_size == 0 or batch_size > 8 or rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64BatchParams{
+            .batch_size = try checkedU32(batch_size),
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+            .add_res = if (residual != null) 1 else 0,
+        };
+        const res_sl = residual orelse out;
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_batch_f32,
+            .{ (@as(u64, @intCast(rows)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), w.binding(1), sb.binding(2), res_sl.binding(3), out.binding(4) },
+            &.{BytesBinding.fromValue(Q4G64BatchParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64QkvBatch(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        wq: BufferSlice,
+        sbq: BufferSlice,
+        wk: BufferSlice,
+        sbk: BufferSlice,
+        wv: BufferSlice,
+        sbv: BufferSlice,
+        out_q: BufferSlice,
+        out_k: BufferSlice,
+        out_v: BufferSlice,
+        batch_size: usize,
+        n_q: usize,
+        n_kv: usize,
+        k: usize,
+    ) MetalError!void {
+        const total = n_q + 2 * n_kv;
+        if (batch_size == 0 or batch_size > 8 or total == 0 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64QkvBatchParams{
+            .batch_size = try checkedU32(batch_size),
+            .n_q = try checkedU32(n_q),
+            .n_kv = try checkedU32(n_kv),
+            .k = try checkedU32(k),
+            .groups = try checkedU32(k / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_qkv_batch_f32,
+            .{ (@as(u64, @intCast(total)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x.binding(0),
+                wq.binding(1),
+                sbq.binding(2),
+                wk.binding(3),
+                sbk.binding(4),
+                wv.binding(5),
+                sbv.binding(6),
+                out_q.binding(7),
+                out_k.binding(8),
+                out_v.binding(9),
+            },
+            &.{BytesBinding.fromValue(Q4G64QkvBatchParams, &params, 10)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64SwiGluBatch(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        wg: BufferSlice,
+        sbg: BufferSlice,
+        wu: BufferSlice,
+        sbu: BufferSlice,
+        out: BufferSlice,
+        batch_size: usize,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (batch_size == 0 or batch_size > 8 or rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64BatchParams{
+            .batch_size = try checkedU32(batch_size),
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_swiglu_batch_f32,
+            .{ (@as(u64, @intCast(rows)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), wg.binding(1), sbg.binding(2), wu.binding(3), sbu.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(Q4G64BatchParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeCoarse2FusedRescoreAndSampleMtpBatch(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x_in: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        cand_ids: BufferSlice,
+        rescored_vals: BufferSlice,
+        slot_params: BufferSlice,
+        next_tok_buf: BufferSlice,
+        out_tokens: BufferSlice,
+        out_top1_probs: BufferSlice,
+        out_topk_ids: BufferSlice,
+        out_topk_probs: BufferSlice,
+        out_topk_lens: BufferSlice,
+        batch_size: usize,
+        vocab_size: usize,
+        d: usize,
+        cand_k: usize,
+        prefix_len: usize,
+        tail_start: usize,
+        step_idx: usize,
+    ) MetalError!void {
+        if (batch_size == 0 or batch_size > 8 or vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) {
+            return error.InvalidThreadgroupSize;
+        }
+        const wp = Coarse2BatchWindowParams{
+            .batch_size = try checkedU32(batch_size),
+            .vocab_size = try checkedU32(vocab_size),
+            .d = try checkedU32(d),
+            .groups = try checkedU32(d / 64),
+            .top_k = try checkedU32(cand_k),
+            .prefix_len = try checkedU32(prefix_len),
+            .tail_start = try checkedU32(tail_start),
+        };
+        try enc.dispatchThreadgroups(
+            &self.coarse2_lm_head_topk_windowed_batch_stage1_f32,
+            .{ 128, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), coarse_w.binding(1), coarse_sb.binding(2), part_ids.binding(3), part_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2BatchWindowParams, &wp, 5)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.coarse2_lm_head_topk_stage2_batch_f32,
+            .{ 1, @intCast(batch_size), 1 },
+            .{ 256, 1, 1 },
+            &.{ part_ids.binding(0), part_vals.binding(1), cand_ids.binding(2) },
+            &.{BytesBinding.fromValue(Coarse2BatchWindowParams, &wp, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.coarse2_rescore_i8_batch_f32,
+            .{ @intCast(cand_k), @intCast(batch_size), 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), lm_w.binding(1), lm_s.binding(2), cand_ids.binding(3), rescored_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2BatchWindowParams, &wp, 5)},
+        );
+        enc.memoryBarrier();
+        const sp = MtpBatchSampleParams{
+            .batch_size = try checkedU32(batch_size),
+            .top_k_cand = try checkedU32(cand_k),
+            .step_idx = try checkedU32(step_idx),
+        };
+        try enc.dispatchThreadgroups(
+            &self.rescore_sort_sample_mtp_batch_f32,
+            .{ @intCast(batch_size), 1, 1 },
+            .{ 32, 1, 1 },
+            &.{
+                cand_ids.binding(0),
+                rescored_vals.binding(1),
+                slot_params.binding(2),
+                next_tok_buf.binding(3),
+                out_tokens.binding(4),
+                out_top1_probs.binding(5),
+                out_topk_ids.binding(6),
+                out_topk_probs.binding(7),
+                out_topk_lens.binding(8),
+            },
+            &.{BytesBinding.fromValue(MtpBatchSampleParams, &sp, 9)},
         );
     }
 

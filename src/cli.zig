@@ -1253,6 +1253,12 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const raw = try nextValue(args, &i);
                 if (std.mem.eql(u8, raw, "none")) {
                     opts.draft_mode = .none;
+                } else if (std.mem.eql(u8, raw, "suffix")) {
+                    opts.draft_mode = .suffix;
+                } else if (std.mem.eql(u8, raw, "dflash2")) {
+                    opts.draft_mode = .dflash2;
+                } else if (std.mem.eql(u8, raw, "mtp")) {
+                    opts.draft_mode = .mtp;
                 } else if (std.mem.eql(u8, raw, "cascade")) {
                     opts.draft_mode = .cascade;
                 } else {
@@ -1469,7 +1475,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-mtp|--include-mtp] [--gptq] [--gptq-scope trunk|all] [--calib-tokens 512] [--calib-file <path>] [--gptq-damp 0.01]
-        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
+        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|mtp|suffix|none] [--draft-k 7] [--ignore-eos]
         \\  refract convert-muse --source <hf_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-vision]
         \\  refract generate-muse --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 128] [--max-context 32768] [--kv-quant q4|i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|suffix|none] [--draft-k 15] [--ignore-eos]
         \\  refract eval-ppl --model <path.rfrt> --tokenizer <tok.json> --text-file <path> [--max-tokens 512] [--kv-quant i8|f32]
@@ -3329,9 +3335,15 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         serve.q4_backend.DEFAULT_QWEN4_PREFILL_CHUNK;
     const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
     const has_dflash2_dir = opts.dflash2_model_path != null;
-    if (opts.draft_mode_explicit and opts.draft_mode != .cascade and opts.draft_mode != .none) {
+    if (opts.draft_mode_explicit and
+        opts.draft_mode != .cascade and
+        opts.draft_mode != .dflash2 and
+        opts.draft_mode != .mtp and
+        opts.draft_mode != .suffix and
+        opts.draft_mode != .none)
+    {
         try out.print(
-            "Error: Qwen4 only supports --draft-mode cascade (SAM + DFlash-2-Agent) or none; '{s}' is not supported.\n",
+            "Error: Qwen4 supports --draft-mode cascade, dflash2, mtp, suffix, or none; '{s}' is not supported.\n",
             .{opts.draft_mode.name()},
         );
         try out.flush();
@@ -3343,6 +3355,22 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .cascade
     else
         .none;
+    if (effective_draft_mode == .dflash2 and !has_dflash2_dir and !has_dflash2_in_file) {
+        try out.print(
+            "Error: Qwen4 --draft-mode dflash2 requires embedded DFlash-2 in '{s}' or --dflash2-dir <path>.\n",
+            .{opts.model_path},
+        );
+        try out.flush();
+        return error.InvalidArgument;
+    }
+    if (effective_draft_mode == .mtp and !has_mtp_in_file) {
+        try out.print(
+            "Error: Qwen4 --draft-mode mtp requires embedded MTP weights in '{s}'.\n",
+            .{opts.model_path},
+        );
+        try out.flush();
+        return error.InvalidArgument;
+    }
     if (effective_draft_mode == .cascade and !has_dflash2_dir and !has_dflash2_in_file and !has_mtp_in_file) {
         try out.print(
             "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2/MTP in '{s}' or --dflash2-dir <path>.\n",
@@ -3352,25 +3380,95 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         return error.InvalidArgument;
     }
 
-    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, vocab_size, out);
-    defer tok.deinit();
-
-    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
-    defer if (chat_tmpl) |*ct| ct.deinit();
+    if (opts.tokenizer_path == null and vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        try out.flush();
+        return error.TokenizerRequired;
+    }
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
 
-    const default_q4_k: usize = 7;
+    // Overlap tokenizer JSON parsing + Jinja template compilation + VocabByteTable build with
+    // Metal kernel compilation and zero-copy weight loading!
+    const TokLoadState = struct {
+        tok: ?model.Tokenizer = null,
+        chat_tmpl: ?serve.ChatTemplate = null,
+        vocab_table: ?serve.VocabByteTable = null,
+        vocab_mismatch: bool = false,
+        tok_vocab_size: u32 = 0,
+        err: ?anyerror = null,
+
+        fn run(
+            st: *@This(),
+            a: std.mem.Allocator,
+            io_in: Io,
+            tok_path: ?[]const u8,
+            tmpl_path: ?[]const u8,
+            expected_vocab: u32,
+        ) void {
+            var loaded_tok = if (tok_path) |p|
+                model.Tokenizer.bpeFromFile(a, Io.Dir.cwd(), io_in, p) catch |e| {
+                    st.err = e;
+                    return;
+                }
+            else
+                model.Tokenizer.byteTokenizer();
+            if (!tokenizerVocabCompatible(&loaded_tok, expected_vocab)) {
+                st.tok_vocab_size = loaded_tok.vocabSize();
+                loaded_tok.deinit();
+                st.vocab_mismatch = true;
+                return;
+            }
+            var loaded_tmpl = resolveChatTemplate(a, Io.Dir.cwd(), io_in, tmpl_path, tok_path) catch |e| {
+                loaded_tok.deinit();
+                st.err = e;
+                return;
+            };
+            const loaded_vt = serve.VocabByteTable.init(a, &loaded_tok) catch |e| {
+                if (loaded_tmpl) |*ct| ct.deinit();
+                loaded_tok.deinit();
+                st.err = e;
+                return;
+            };
+            st.tok = loaded_tok;
+            st.chat_tmpl = loaded_tmpl;
+            st.vocab_table = loaded_vt;
+        }
+    };
+
     const t_load0 = metal.profiler.hostTimeNs();
-    var engine = serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
+    var tok_state = TokLoadState{};
+    const t_tok = std.Thread.spawn(.{}, TokLoadState.run, .{
+        &tok_state,
+        alloc,
+        io,
+        opts.tokenizer_path,
+        opts.chat_template_path,
+        vocab_size,
+    }) catch null;
+
+    const default_q4_k: usize = 7;
+    const max_q4_k: usize = qwen4.session.MAX_VERIFY_TOKENS - 1;
+    const engine_res = serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
         .max_context_tokens = effective_max_ctx,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .draft_mode = effective_draft_mode,
-        .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, default_q4_k) else default_q4_k,
+        .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, max_q4_k) else default_q4_k,
         .dflash2_dir = opts.dflash2_model_path,
-    }) catch |err| {
+        .async_warmup = true,
+    });
+
+    if (t_tok) |t| t.join() else TokLoadState.run(&tok_state, alloc, io, opts.tokenizer_path, opts.chat_template_path, vocab_size);
+
+    var engine = engine_res catch |err| {
+        if (tok_state.vocab_table) |*vt| vt.deinit();
+        if (tok_state.chat_tmpl) |*ct| ct.deinit();
+        if (tok_state.tok) |*t| t.deinit();
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(
                 "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-PC or legacy format). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-PC checkpoint.\n",
@@ -3381,11 +3479,31 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         return err;
     };
     defer engine.destroy();
+
+    if (tok_state.vocab_mismatch) {
+        try out.print(
+            "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
+            .{ tok_state.tok_vocab_size, opts.tokenizer_path orelse "", vocab_size },
+        );
+        try out.flush();
+        return error.TokenizerVocabMismatch;
+    }
+    if (tok_state.err) |e| return e;
+
+    var tok = tok_state.tok.?;
+    defer tok.deinit();
+    var chat_tmpl = tok_state.chat_tmpl;
+    defer if (chat_tmpl) |*ct| ct.deinit();
+    var prebuilt_vt = tok_state.vocab_table;
+    errdefer if (prebuilt_vt) |*vt| vt.deinit();
+
     const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
 
     const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
 
-    var srv = try serve.RefractServer.initQwen4(alloc, io, &device, engine, &tok, .{
+    const vt_arg = prebuilt_vt;
+    prebuilt_vt = null;
+    var srv = try serve.RefractServer.initQwen4WithVocabTable(alloc, io, &device, engine, &tok, vt_arg, .{
         .host = opts.host,
         .port = opts.port,
         .model_id = model_id,
@@ -4137,7 +4255,15 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
     defer q38_kernels.deinit();
 
-    var weights = qwen4.Qwen4MetalWeights.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path) catch |err| {
+    const mtp_policy: qwen4.Qwen4MetalWeights.MtpLoadPolicy = if (opts.draft_mode_explicit) switch (opts.draft_mode) {
+        .mtp => .always,
+        .cascade => if (opts.dflash2_dir != null) .never else .only_if_no_dflash2,
+        else => .never,
+    } else if (opts.dflash2_dir != null) .never else .only_if_no_dflash2;
+
+    var weights = qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
+        .mtp_policy = mtp_policy,
+    }) catch |err| {
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(
                 "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-PC or legacy format). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-PC checkpoint.\n",
@@ -4148,7 +4274,10 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         return err;
     };
     defer weights.deinit();
-    try weights.ensureMtpCoarseLmHead(&device, &q4_kernels);
+    if (weights.mtp != null) {
+        try weights.ensureMtpCoarseLmHead(&device, &q4_kernels);
+        try weights.compressMtpToQ4(&device, &q4_kernels);
+    }
     if (weights.engram_mmap) |*mm| {
         mm.startBackgroundWarmup();
     }
@@ -4307,9 +4436,15 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         effective_prompt_len = effective_prompt.len + (total_merged_tokens -| cli_images.len);
     }
 
-    if (opts.draft_mode_explicit and opts.draft_mode != .cascade and opts.draft_mode != .none) {
+    if (opts.draft_mode_explicit and
+        opts.draft_mode != .cascade and
+        opts.draft_mode != .dflash2 and
+        opts.draft_mode != .mtp and
+        opts.draft_mode != .suffix and
+        opts.draft_mode != .none)
+    {
         try out.print(
-            "Error: Qwen4 only supports --draft-mode cascade (SAM + DFlash-2-Agent) or none; '{s}' is not supported.\n",
+            "Error: Qwen4 supports --draft-mode cascade, dflash2, mtp, suffix, or none; '{s}' is not supported.\n",
             .{opts.draft_mode.name()},
         );
         try out.flush();
@@ -4318,21 +4453,43 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
 
     const eff_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
         opts.draft_mode
-    else if (opts.dflash2_dir != null or weights.config.has_dflash2)
+    else if (opts.dflash2_dir != null or weights.config.has_dflash2 or weights.mtp != null)
         .cascade
     else
         .none;
 
-    if (eff_draft_mode == .cascade and opts.dflash2_dir == null and !weights.config.has_dflash2) {
+    const want_dflash2 = (eff_draft_mode == .cascade or eff_draft_mode == .dflash2) and
+        (opts.dflash2_dir != null or weights.config.has_dflash2);
+    const want_mtp = (eff_draft_mode == .mtp or (eff_draft_mode == .cascade and !want_dflash2)) and
+        weights.mtp != null;
+    const want_suffix = (eff_draft_mode == .cascade or eff_draft_mode == .suffix);
+
+    if (eff_draft_mode == .dflash2 and !want_dflash2) {
         try out.print(
-            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2 in '{s}' or --dflash2-dir <path>.\n",
+            "Error: Qwen4 --draft-mode dflash2 requires embedded DFlash-2 in '{s}' or --dflash2-dir <path>.\n",
+            .{opts.model_path},
+        );
+        try out.flush();
+        return error.InvalidArgument;
+    }
+    if (eff_draft_mode == .mtp and !want_mtp) {
+        try out.print(
+            "Error: Qwen4 --draft-mode mtp requires embedded MTP weights in '{s}'.\n",
+            .{opts.model_path},
+        );
+        try out.flush();
+        return error.InvalidArgument;
+    }
+    if (eff_draft_mode == .cascade and !want_dflash2 and !want_mtp) {
+        try out.print(
+            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2/MTP in '{s}' or --dflash2-dir <path>.\n",
             .{opts.model_path},
         );
         try out.flush();
         return error.InvalidArgument;
     }
 
-    const cascade_active = (eff_draft_mode == .cascade);
+    const spec_active = want_dflash2 or want_mtp or want_suffix;
 
     var df_photon_kernels: ?metal.PhotonKernelLib = null;
     defer if (df_photon_kernels) |*pk| pk.deinit();
@@ -4345,7 +4502,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var df_sess: ?qwen38.dflash2.DFlash2MetalSession = null;
     defer if (df_sess) |*ds| ds.deinit();
 
-    if (cascade_active) {
+    if (want_dflash2) {
         df_photon_kernels = try metal.PhotonKernelLib.init(&device);
         df_int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
         df_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
@@ -4391,13 +4548,13 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         );
     }
 
-    var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (cascade_active)
+    var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (want_suffix)
         try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = qwen4.session.MAX_VERIFY_TOKENS - 1 })
     else
         null;
     defer if (suffix_drafter) |*sd| sd.deinit();
 
-    const max_verify: usize = if (cascade_active) qwen4.session.MAX_VERIFY_TOKENS else 1;
+    const max_verify: usize = if (spec_active) qwen4.session.MAX_VERIFY_TOKENS else 1;
     const req_max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
         .max_seq = req_max_seq,
@@ -4407,6 +4564,9 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         .use_wy64_prefill = true,
     });
     defer sess.deinit();
+    if (want_mtp) {
+        sess.setMtpEnabled(true);
+    }
 
     const isStop = struct {
         fn check(cfg: *const qwen4.Qwen4Config, t: u32, ignore_eos: bool) bool {
@@ -4434,7 +4594,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
     var tap_count: usize = 0;
     var taps_enabled = false;
-    if (cascade_active) {
+    if (want_dflash2) {
         const tids = df_weights.?.config.targetLayers();
         tap_count = tids.len;
         for (tids, 0..) |tid, ti| tap_u16[ti] = @intCast(tid);
@@ -4446,16 +4606,16 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     const t_pref0 = metal.profiler.hostTimeNs();
     var pre_lg: []const f32 = undefined;
     if (img_spans.items.len > 0) {
-        if (cascade_active) {
+        if (want_dflash2) {
             try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
             taps_enabled = true;
         }
         pre_lg = try sess.prefillMultimodalWithDFlash2(
             effective_prompt,
             img_spans.items,
-            if (cascade_active) &df_sess.? else null,
+            if (want_dflash2) &df_sess.? else null,
         );
-    } else if (cascade_active) {
+    } else if (want_dflash2) {
         const df = &df_sess.?;
         try sess.ensureQsaCapacity(sess.pos + effective_prompt.len);
         errdefer sess.waitInFlightPrefill() catch {};
@@ -4569,7 +4729,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         if (suffix_drafter) |*sd| try sd.appendToken(first_tok);
 
         var cur_tok = first_tok;
-        if (cascade_active) {
+        if (want_dflash2) {
             const df = &df_sess.?;
             var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
             const target_shared = try sess.sharedDFlash2Ref(&lm_head_view);
@@ -4742,6 +4902,171 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 if (suffix_drafter) |*sd| try sd.appendToken(ver.next_token);
                 cur_tok = ver.next_token;
             }
+        } else if (want_mtp or want_suffix) {
+            var df_k_ctrl = serve.q4_backend.DFlash2VerifyKController{};
+            var mtp_vocab_specials: [5]u32 = undefined;
+            var mtp_vocab_special_n: usize = 0;
+            mtp_vocab_specials[mtp_vocab_special_n] = weights.config.eos_token_id;
+            mtp_vocab_special_n += 1;
+            for (weights.config.stop_token_ids[0..weights.config.stop_token_count]) |st| {
+                if (mtp_vocab_special_n < mtp_vocab_specials.len) {
+                    mtp_vocab_specials[mtp_vocab_special_n] = st;
+                    mtp_vocab_special_n += 1;
+                }
+            }
+            var mtp_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(
+                weights.config.vocab_size,
+                mtp_vocab_specials[0..mtp_vocab_special_n],
+            );
+            mtp_vocab_ctrl.observePromptTail(effective_prompt);
+            mtp_vocab_ctrl.observeToken(first_tok);
+            defer sess.setMtpDraftVocabWindow(.full);
+            var pending_mtp_accepted: [qwen4.session.MAX_VERIFY_TOKENS]u32 = undefined;
+            var pending_mtp_accepted_len: usize = 0;
+
+            while (generated.items.len < opts.max_tokens) {
+                const remain = opts.max_tokens - generated.items.len;
+                const avail_ctx = sess.scfg.max_seq - sess.pos - 1;
+                const max_k = @min(@min(remain, avail_ctx), sess.scfg.max_verify_tokens - 1);
+                if (max_k == 0) {
+                    const nt = try sess.decodeStepGreedy(cur_tok);
+                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
+                    try generated.append(alloc, nt);
+                    mtp_vocab_ctrl.observeToken(nt);
+                    if (suffix_drafter) |*sd| try sd.appendToken(nt);
+                    cur_tok = nt;
+                    break;
+                }
+
+                var draft_buf: [qwen4.session.MAX_VERIFY_TOKENS]u32 = undefined;
+                var draft_len: usize = 0;
+                var used_suffix = false;
+                var used_mtp = false;
+                var mtp_step_ingested = false;
+
+                const t_d0 = metal.profiler.hostTimeNs();
+                if (suffix_drafter) |*sd| {
+                    const prop = sd.propose(@min(max_k, qwen4.session.MAX_VERIFY_TOKENS - 1));
+                    if (prop.shouldUse() and prop.len >= 3) {
+                        @memcpy(draft_buf[0..prop.len], prop.slice());
+                        draft_len = prop.len;
+                        used_suffix = true;
+                    }
+                }
+                if (draft_len == 0 and want_mtp) {
+                    const mtp_max_k = @min(max_k, serve.q4_backend.DFlash2VerifyKController.MTP_MAX_K);
+                    const mtp_cap: usize = if (opts.draft_k_explicit)
+                        @min(mtp_max_k, opts.draft_k)
+                    else
+                        df_k_ctrl.mtpDraftDepth(mtp_max_k);
+                    var mtp_probs: [serve.q4_backend.DFlash2VerifyKController.MTP_MAX_K]f32 = undefined;
+                    sess.setMtpDraftVocabWindow(mtp_vocab_ctrl.currentWindow());
+                    const n_mtp = try sess.mtpDraftMultiStepGreedy(
+                        pending_mtp_accepted[0..pending_mtp_accepted_len],
+                        cur_tok,
+                        mtp_cap,
+                        if (opts.draft_k_explicit) 0.0 else 0.18,
+                        if (opts.draft_k_explicit) 0.0 else 0.10,
+                        draft_buf[0..mtp_cap],
+                        mtp_probs[0..mtp_cap],
+                    );
+                    pending_mtp_accepted_len = 0;
+                    mtp_step_ingested = true;
+                    const k_opt = if (opts.draft_k_explicit)
+                        n_mtp
+                    else
+                        df_k_ctrl.resolveMtpVerifyKForContext(mtp_probs[0..n_mtp], n_mtp, sess.pos, false);
+                    if (k_opt > 0) {
+                        draft_len = k_opt;
+                        used_mtp = true;
+                    } else {
+                        df_k_ctrl.recordMtpEarlyExit();
+                    }
+                }
+                if (want_mtp and !mtp_step_ingested) {
+                    var mtp_batch: [qwen4.session.MAX_VERIFY_TOKENS + 1]u32 = undefined;
+                    if (pending_mtp_accepted_len > 0) {
+                        @memcpy(mtp_batch[0..pending_mtp_accepted_len], pending_mtp_accepted[0..pending_mtp_accepted_len]);
+                    }
+                    mtp_batch[pending_mtp_accepted_len] = cur_tok;
+                    try sess.mtpIngestBatch(0, mtp_batch[0 .. pending_mtp_accepted_len + 1], true);
+                    pending_mtp_accepted_len = 0;
+                }
+                spec_draft_ns += metal.profiler.hostTimeNs() -| t_d0;
+
+                if (draft_len == 0) {
+                    const t_v0 = metal.profiler.hostTimeNs();
+                    const nt = try sess.decodeStepGreedy(cur_tok);
+                    spec_verify_ns += metal.profiler.hostTimeNs() -| t_v0;
+                    spec_steps += 1;
+                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
+                    try generated.append(alloc, nt);
+                    mtp_vocab_ctrl.observeToken(nt);
+                    if (suffix_drafter) |*sd| try sd.appendToken(nt);
+                    cur_tok = nt;
+                    continue;
+                }
+
+                var verify_in: [qwen4.session.MAX_VERIFY_TOKENS + 1]u32 = undefined;
+                verify_in[0] = cur_tok;
+                @memcpy(verify_in[1 .. 1 + draft_len], draft_buf[0..draft_len]);
+
+                const t_v0 = metal.profiler.hostTimeNs();
+                try sess.snapshotState();
+                const argmax_toks = try sess.verifyDraftTokensGreedy(verify_in[0 .. 1 + draft_len]);
+                var ver = generation.speculative.VerifyOutcome{
+                    .accepted_count = draft_len,
+                    .next_token = argmax_toks[draft_len],
+                    .all_accepted = true,
+                };
+                for (0..draft_len) |di| {
+                    if (draft_buf[di] != argmax_toks[di]) {
+                        ver = .{
+                            .accepted_count = di,
+                            .next_token = argmax_toks[di],
+                            .all_accepted = false,
+                        };
+                        break;
+                    }
+                }
+                const consumed = 1 + ver.accepted_count;
+                try sess.restoreStateTo(consumed);
+                spec_verify_ns += metal.profiler.hostTimeNs() -| t_v0;
+
+                spec_proposed += draft_len;
+                spec_accepted += ver.accepted_count;
+                spec_steps += 1;
+                if (used_suffix) {
+                    if (suffix_drafter) |*sd| sd.recordOutcome(draft_len, ver.accepted_count);
+                } else if (used_mtp) {
+                    df_k_ctrl.recordMtpVerifiedStep(draft_len, ver.accepted_count, @min(max_k, serve.q4_backend.DFlash2VerifyKController.MTP_MAX_K));
+                }
+                if (want_mtp) {
+                    const acc_keep = if (consumed > 0) consumed - 1 else 0;
+                    if (acc_keep > 0) {
+                        @memcpy(pending_mtp_accepted[0..acc_keep], verify_in[1..consumed]);
+                    }
+                    pending_mtp_accepted_len = acc_keep;
+                }
+
+                var hit_stop = false;
+                for (0..ver.accepted_count) |ai| {
+                    if (isStop(&weights.config, draft_buf[ai], opts.ignore_eos)) {
+                        hit_stop = true;
+                        break;
+                    }
+                    try generated.append(alloc, draft_buf[ai]);
+                    mtp_vocab_ctrl.observeToken(draft_buf[ai]);
+                    if (suffix_drafter) |*sd| try sd.appendToken(draft_buf[ai]);
+                    if (generated.items.len >= opts.max_tokens) break;
+                }
+                if (hit_stop or generated.items.len >= opts.max_tokens) break;
+                if (isStop(&weights.config, ver.next_token, opts.ignore_eos)) break;
+                try generated.append(alloc, ver.next_token);
+                mtp_vocab_ctrl.observeToken(ver.next_token);
+                if (suffix_drafter) |*sd| try sd.appendToken(ver.next_token);
+                cur_tok = ver.next_token;
+            }
         } else {
             while (generated.items.len < opts.max_tokens and sess.pos < sess.scfg.max_seq) {
                 const nt = try sess.decodeStepGreedy(cur_tok);
@@ -4773,7 +5098,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         else
             1.0;
         const driver_gib = formatGiB(device.driverCurrentAllocatedBytes());
-        const draft_label: []const u8 = if (cascade_active) "cascade" else "none";
+        const draft_label: []const u8 = eff_draft_mode.name();
         try out.print(
             "\n[qwen4 stats] load={d:.1} ms | prompt={d} tok ({d:.1} tok/s, {d:.1} ms) | decode={d} tok ({d:.1} tok/s, {d:.1} ms) | draft={s} (accepted={d}/{d}, {d:.1}%, tok/step={d:.2}, steps={d}, draft={d:.1}ms, verify={d:.1}ms) | gpu_vram={d:.2} GiB | kv={s}\n",
             .{

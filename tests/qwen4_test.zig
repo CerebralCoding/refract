@@ -820,7 +820,7 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
         try qwen4.rfrt_io.writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, tmp_path, &host_w, &df_host);
         defer dir.deleteFile(io, tmp_path) catch {};
 
-        // Obsolete / losing draft modes (`mtp`, `suffix`, `dflash2`) MUST be rejected cleanly!
+        // Missing-weight / unsupported draft modes MUST be rejected cleanly!
         try testing.expectError(
             error.InvalidConfig,
             refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
@@ -832,12 +832,12 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             error.InvalidConfig,
             refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
                 .max_context_tokens = 256,
-                .draft_mode = .suffix,
+                .draft_mode = .external,
             }),
         );
         try testing.expectError(
             error.InvalidConfig,
-            refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, base_path, .{
                 .max_context_tokens = 256,
                 .draft_mode = .dflash2,
             }),
@@ -2132,7 +2132,7 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
             defer ref_engine.destroy();
             try testing.expect(!ref_engine.hasDFlash2());
 
-            // CLI argument validation: convert-qwen4 accepts `--dflash2-dir`, generate-qwen4 accepts ONLY `cascade|none` and rejects `--mtp` / `mtp` / `suffix` / `dflash2`!
+            // CLI argument validation: convert-qwen4 accepts `--dflash2-dir`, generate-qwen4 accepts `cascade|dflash2|mtp|suffix|none` and rejects `--mtp` / `external`!
             {
                 const conv_args = [_][]const u8{ "convert-qwen4", "--source", "src_dir", "--output", "out.rfrt", "--dflash2-dir", "df_dir" };
                 const conv_cmd = try refract.cli.parseArgs(&conv_args);
@@ -2146,17 +2146,23 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
                 const cmd_none = try refract.cli.parseArgs(&ok_none);
                 try testing.expectEqual(qwen38.DraftMode.none, cmd_none.generate_qwen4.draft_mode);
 
+                const ok_mtp = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "mtp" };
+                const cmd_mtp = try refract.cli.parseArgs(&ok_mtp);
+                try testing.expectEqual(qwen38.DraftMode.mtp, cmd_mtp.generate_qwen4.draft_mode);
+
+                const ok_suf = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "suffix" };
+                const cmd_suf = try refract.cli.parseArgs(&ok_suf);
+                try testing.expectEqual(qwen38.DraftMode.suffix, cmd_suf.generate_qwen4.draft_mode);
+
+                const ok_df = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "dflash2" };
+                const cmd_df = try refract.cli.parseArgs(&ok_df);
+                try testing.expectEqual(qwen38.DraftMode.dflash2, cmd_df.generate_qwen4.draft_mode);
+
                 const bad_mtp_flag = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--mtp" };
                 try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_mtp_flag));
 
-                const bad_mtp_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "mtp" };
-                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_mtp_mode));
-
-                const bad_suf_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "suffix" };
-                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_suf_mode));
-
-                const bad_df_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "dflash2" };
-                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_df_mode));
+                const bad_ext_mode = [_][]const u8{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--draft-mode", "external" };
+                try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&bad_ext_mode));
             }
 
             const Sink = struct {
@@ -3901,8 +3907,6 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             defer allocator.free(conv_w);
             const conv_in = try allocator.alloc(f32, conv_dim * 4);
             defer allocator.free(conv_in);
-            const z_in = try allocator.alloc(f32, m_cap * val_dim);
-            defer allocator.free(z_in);
             const a_in = try allocator.alloc(f32, m_cap * nv);
             defer allocator.free(a_in);
             const b_in = try allocator.alloc(f32, m_cap * nv);
@@ -3911,20 +3915,16 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             defer allocator.free(a_log);
             const dt_bias = try allocator.alloc(f32, nv);
             defer allocator.free(dt_bias);
-            const norm_w = try allocator.alloc(f32, hd);
-            defer allocator.free(norm_w);
             const state_init = try allocator.alloc(f32, nv * hd * hd);
             defer allocator.free(state_init);
 
             for (qkv) |*v| v.* = (rand.float(f32) - 0.5) * 0.8;
             for (conv_w) |*v| v.* = (rand.float(f32) - 0.5) * 0.4;
             for (conv_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.5;
-            for (z_in) |*v| v.* = (rand.float(f32) - 0.5) * 1.2;
             for (a_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.6;
             for (b_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.6;
             for (a_log) |*v| v.* = -0.5 + rand.float(f32) * 0.4;
             for (dt_bias) |*v| v.* = (rand.float(f32) - 0.5) * 0.2;
-            for (norm_w) |*v| v.* = 0.8 + rand.float(f32) * 0.4;
             for (state_init) |*v| v.* = (rand.float(f32) - 0.5) * 0.2;
 
             var d_qkv = try device.allocShared(qkv.len * 4);
@@ -3938,9 +3938,6 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             try d_cin.writeSlice(f32, conv_in);
             var d_cout = try device.allocShared(conv_in.len * 4);
             defer d_cout.deinit();
-            var d_z = try device.allocShared(z_in.len * 4);
-            defer d_z.deinit();
-            try d_z.writeSlice(f32, z_in);
             var d_a = try device.allocShared(a_in.len * 4);
             defer d_a.deinit();
             try d_a.writeSlice(f32, a_in);
@@ -3953,9 +3950,6 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             var d_dtb = try device.allocShared(dt_bias.len * 4);
             defer d_dtb.deinit();
             try d_dtb.writeSlice(f32, dt_bias);
-            var d_nw = try device.allocShared(norm_w.len * 4);
-            defer d_nw.deinit();
-            try d_nw.writeSlice(f32, norm_w);
             var d_sbase = try device.allocShared(state_init.len * 4);
             defer d_sbase.deinit();
             try d_sbase.writeSlice(f32, state_init);
@@ -3977,7 +3971,7 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             {
                 var enc = try cmd_cap.beginComputeEncoder();
                 defer enc.end();
-                try q4_k.encodeGdnConvStepMultiPingPongHd128(&enc, bs(&d_qkv), bs(&d_cw), bs(&d_cin), bs(&d_cout), bs(&d_z), bs(&d_a), bs(&d_b), bs(&d_alog), bs(&d_dtb), bs(&d_nw), bs(&d_sbase), bs(&d_salt), bs(&d_out), bs(&d_cq), bs(&d_csk), bs(&d_cdel), bs(&d_cdec), m_cap, nk, nv, 1e-6, 1);
+                try q4_k.encodeGdnConvStepMultiPingPongHd128(&enc, bs(&d_qkv), bs(&d_cw), bs(&d_cin), bs(&d_cout), bs(&d_a), bs(&d_b), bs(&d_alog), bs(&d_dtb), bs(&d_sbase), bs(&d_salt), bs(&d_out), bs(&d_cq), bs(&d_csk), bs(&d_cdel), bs(&d_cdec), m_cap, nk, nv, 1e-6, 1);
             }
             _ = try cmd_cap.commitAndWait(null, "qwen4_17_gdn_capture");
 
@@ -6827,6 +6821,1861 @@ test "QWEN4-27: Zero-copy GPU PLE Engram gather + 2-bit coarse lm_head exact HIN
         try testing.expect(sess_c.pending_commit_replay == null);
         try testing.expect(cosineSimilarity(ref_next, gpu_next) >= 0.9999);
         try testing.expectEqual(argmaxF32(ref_next), argmaxF32(gpu_next));
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-28: Qwen4 MtpLoadPolicy, all 5 draft modes (none/suffix/dflash2/mtp/cascade), long-ctx DFlash-2 priority, & lossless parity (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    // 1. Long-context DFlash-2 controller stays primary at >= 4K context (no forced MTP takeover)
+    {
+        var ctrl = refract.serve.q4_backend.DFlash2VerifyKController{};
+        try testing.expect(!ctrl.shouldUseMtpForContext(true, 16384));
+        try testing.expect(!ctrl.shouldUseMtpForContext(true, 65536));
+    }
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.has_mtp = true;
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2828_1111);
+        defer host_w.deinit();
+        var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, makeTinyDFlash2Config(&cfg), 0x2828_DF02);
+        defer df_host.deinit();
+
+        const tmp_path = "zig-out/test-qwen4-28-modes.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, tmp_path, &host_w, &df_host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        // 2. Verify MtpLoadPolicy gating directly
+        {
+            var w_never = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .never });
+            defer w_never.deinit();
+            try testing.expect(w_never.mtp == null);
+            try testing.expect(w_never.mtp_coarse_lm_head == null);
+
+            var w_only = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .only_if_no_dflash2 });
+            defer w_only.deinit();
+            try testing.expect(w_only.mtp == null);
+
+            var w_always = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .always });
+            defer w_always.deinit();
+            try testing.expect(w_always.mtp != null);
+        }
+
+        // 3. Verify all 5 draft modes in Qwen4ServeEngine produce bit-identical greedy output
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        const Case = struct {
+            mode: qwen38.DraftMode,
+            expect_df: bool,
+            expect_mtp: bool,
+        };
+        const cases = [_]Case{
+            .{ .mode = .none, .expect_df = false, .expect_mtp = false },
+            .{ .mode = .suffix, .expect_df = false, .expect_mtp = false },
+            .{ .mode = .dflash2, .expect_df = true, .expect_mtp = false },
+            .{ .mode = .cascade, .expect_df = true, .expect_mtp = false },
+            .{ .mode = .mtp, .expect_df = false, .expect_mtp = true },
+        };
+
+        var ref_toks: ?[]u32 = null;
+        defer if (ref_toks) |rt| allocator.free(rt);
+
+        for (cases) |tc| {
+            var engine = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 128,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = tc.mode,
+                .draft_k = 7,
+            });
+            defer engine.destroy();
+            try testing.expectEqual(tc.expect_df, engine.hasDFlash2());
+            try testing.expectEqual(tc.expect_mtp, engine.hasMtp());
+
+            var sink = Sink{ .alloc = allocator };
+            defer sink.toks.deinit(allocator);
+            const out = try engine.runRequest(.{
+                .prompt = &prompt,
+                .max_new_tokens = 8,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 8), out.tokens_emitted);
+            try testing.expectEqual(@as(usize, 8), sink.toks.items.len);
+            if (ref_toks) |rt| {
+                try testing.expectEqualSlices(u32, rt, sink.toks.items);
+            } else {
+                ref_toks = try allocator.dupe(u32, sink.toks.items);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-29: MTP Adaptive Draft Vocab Window (D=2048 & session), In-GPU Indirect Early-Exit, & Lossless Parity (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+    dir.createDirPath(io, "zig-out") catch {};
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+
+        // 1. Direct kernel test at Qwen4-35B-A3B hidden dim D=2048 (`groups == 32` fast path):
+        //    verifies inline FWHT-256 bit-parity + exact vocab-window masking (`[0..prefix) U [tail..V)`).
+        {
+            const V: usize = 1024;
+            const D: usize = 2048;
+            const k_cands: usize = 32;
+            const slots_per_step = qwen4.metal_kernels.Qwen4KernelLib.MTP_INDIRECT_SLOTS_PER_STEP;
+
+            var x_in_buf = try device.allocShared(D * @sizeOf(f32));
+            defer x_in_buf.deinit();
+            var x_rot_ref_buf = try device.allocShared(D * @sizeOf(f32));
+            defer x_rot_ref_buf.deinit();
+            var x_rot_inline_buf = try device.allocShared(D * @sizeOf(f32));
+            defer x_rot_inline_buf.deinit();
+            var lm_w_buf = try device.allocShared(V * D);
+            defer lm_w_buf.deinit();
+            var lm_s_buf = try device.allocShared(V * @sizeOf(f32));
+            defer lm_s_buf.deinit();
+            var coarse_w_buf = try device.allocPrivate(V * (D / 4));
+            defer coarse_w_buf.deinit();
+            var coarse_sb_buf = try device.allocPrivate(V * (D / 64) * 2 * @sizeOf(f16));
+            defer coarse_sb_buf.deinit();
+            var part_ids_buf = try device.allocPrivate(qwen4.metal_kernels.Qwen4KernelLib.COARSE2_STAGE1_CANDS * @sizeOf(u32));
+            defer part_ids_buf.deinit();
+            var part_vals_buf = try device.allocPrivate(qwen4.metal_kernels.Qwen4KernelLib.COARSE2_STAGE1_CANDS * @sizeOf(f32));
+            defer part_vals_buf.deinit();
+            var cand_ids_buf = try device.allocPrivate(k_cands * @sizeOf(u32));
+            defer cand_ids_buf.deinit();
+            var rescore_vals_buf = try device.allocPrivate(k_cands * @sizeOf(f32));
+            defer rescore_vals_buf.deinit();
+            var next_tok_buf = try device.allocShared(@sizeOf(u32));
+            defer next_tok_buf.deinit();
+            var out_tokens = try device.allocShared(8 * @sizeOf(u32));
+            defer out_tokens.deinit();
+            var out_probs = try device.allocShared(8 * @sizeOf(f32));
+            defer out_probs.deinit();
+            var out_topk_ids = try device.allocShared(8 * 32 * @sizeOf(u32));
+            defer out_topk_ids.deinit();
+            var out_topk_probs = try device.allocShared(8 * 32 * @sizeOf(f32));
+            defer out_topk_probs.deinit();
+            var out_topk_lens = try device.allocShared(8 * @sizeOf(u32));
+            defer out_topk_lens.deinit();
+            var ctrl_buf = try device.allocShared(4 * @sizeOf(u32));
+            defer ctrl_buf.deinit();
+            var ind_buf = try device.allocShared(2 * slots_per_step * 4 * @sizeOf(u32));
+            defer ind_buf.deinit();
+
+            var prng = std.Random.DefaultPrng.init(0x2929_D2048);
+            const rand = prng.random();
+            const x_in = (try x_in_buf.asSliceMut(f32))[0..D];
+            for (x_in) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.5;
+
+            // Compute reference rotated vector `x_rot_ref` on GPU first so we can plant exact targets!
+            {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try i8_k.encodeRotateHint8B256(
+                    &enc,
+                    metal.BufferSlice.whole(&x_in_buf),
+                    metal.BufferSlice.whole(&x_rot_ref_buf),
+                    1,
+                    D,
+                    qwen4.config.HINT8_SEED,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "qwen4_29_rot_ref");
+            }
+            const x_rot_ref = (try x_rot_ref_buf.asSliceConst(f32))[0..D];
+
+            // Fill random HINT8 rows, then align row 500 (mid-vocab, strongest), row 1000 (tail, 2nd),
+            // and row 42 (prefix, 3rd) along `sign(x_rot_ref)` so each window's argmax is deterministic!
+            const lm_w = (try lm_w_buf.asSliceMut(i8))[0 .. V * D];
+            const lm_s = (try lm_s_buf.asSliceMut(f32))[0..V];
+            for (0..V) |r| {
+                lm_s[r] = 0.005;
+                for (0..D) |c| {
+                    lm_w[r * D + c] = @intCast(rand.intRangeAtMost(i32, -30, 30));
+                }
+            }
+            const targets = [_]struct { row: usize, scale: f32 }{
+                .{ .row = 500, .scale = 0.040 }, // mid-vocab: wins full vocab
+                .{ .row = 1000, .scale = 0.030 }, // special tail [960..1024): wins prefix+tail
+                .{ .row = 42, .scale = 0.020 }, // prefix [0..256): wins prefix-only
+            };
+            for (targets) |t| {
+                lm_s[t.row] = t.scale;
+                for (0..D) |c| {
+                    lm_w[t.row * D + c] = if (x_rot_ref[c] >= 0.0) 100 else -100;
+                }
+            }
+
+            {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try q4_k.encodeHint8ToCoarse2G64(
+                    &enc,
+                    metal.BufferSlice.whole(&lm_w_buf),
+                    metal.BufferSlice.whole(&lm_s_buf),
+                    metal.BufferSlice.whole(&coarse_w_buf),
+                    metal.BufferSlice.whole(&coarse_sb_buf),
+                    V,
+                    D,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "qwen4_29_to_coarse2");
+            }
+
+            const WindowCase = struct {
+                prefix: usize,
+                tail: usize,
+                expect_tok: u32,
+            };
+            const wcases = [_]WindowCase{
+                .{ .prefix = 0, .tail = 0, .expect_tok = 500 },
+                .{ .prefix = 256, .tail = 960, .expect_tok = 1000 },
+                .{ .prefix = 256, .tail = V, .expect_tok = 42 },
+            };
+            for (wcases) |wc| {
+                const ctrl_m = try ctrl_buf.asSliceMut(u32);
+                ctrl_m[0] = 0;
+                ctrl_m[1] = 0;
+                ctrl_m[2] = @bitCast(@as(f32, 1.0));
+                ctrl_m[3] = 1;
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try q4_k.encodeCoarse2FusedRescoreAndSampleMtp(
+                    &enc,
+                    metal.BufferSlice.whole(&x_in_buf),
+                    metal.BufferSlice.whole(&x_rot_inline_buf),
+                    metal.BufferSlice.whole(&coarse_w_buf),
+                    metal.BufferSlice.whole(&coarse_sb_buf),
+                    metal.BufferSlice.whole(&lm_w_buf),
+                    metal.BufferSlice.whole(&lm_s_buf),
+                    metal.BufferSlice.whole(&part_ids_buf),
+                    metal.BufferSlice.whole(&part_vals_buf),
+                    metal.BufferSlice.whole(&cand_ids_buf),
+                    metal.BufferSlice.whole(&rescore_vals_buf),
+                    metal.BufferSlice.whole(&next_tok_buf),
+                    metal.BufferSlice.whole(&out_tokens),
+                    metal.BufferSlice.whole(&out_probs),
+                    metal.BufferSlice.whole(&out_topk_ids),
+                    metal.BufferSlice.whole(&out_topk_probs),
+                    metal.BufferSlice.whole(&out_topk_lens),
+                    metal.BufferSlice.whole(&ctrl_buf),
+                    metal.BufferSlice.whole(&ind_buf),
+                    V,
+                    D,
+                    k_cands,
+                    16,
+                    wc.prefix,
+                    wc.tail,
+                    true,
+                    0,
+                    1,
+                    slots_per_step,
+                    true,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "qwen4_29_coarse2_d2048");
+
+                // Inline FWHT-256 written by tg_id==0 must match standalone `encodeRotateHint8B256`!
+                const x_rot_in = (try x_rot_inline_buf.asSliceConst(f32))[0..D];
+                try testing.expect(maxAbsDiff(x_rot_ref, x_rot_in) <= 1e-5);
+
+                const got_tok = (try out_tokens.asSliceConst(u32))[0];
+                try testing.expectEqual(wc.expect_tok, got_tok);
+                const got_len = (try out_topk_lens.asSliceConst(u32))[0];
+                const got_ids = (try out_topk_ids.asSliceConst(u32))[0..got_len];
+                for (got_ids) |id| {
+                    if (wc.prefix > 0) {
+                        const in_win = (id < wc.prefix) or (id >= wc.tail and id < V);
+                        try testing.expect(in_win);
+                    } else {
+                        try testing.expect(id < V);
+                    }
+                }
+            }
+        }
+
+        // 2. Session-level Adaptive Draft Vocab Window + In-GPU Indirect Early-Exit on synthetic Qwen4 MTP
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.vocab_size = 256;
+        cfg.bos_token_id = 254;
+        cfg.eos_token_id = 254;
+        cfg.stop_token_ids = .{ 255, 254, 0, 0 };
+        cfg.has_mtp = true;
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2929_5555);
+        defer host.deinit();
+        const tmp_path = "zig-out/test-qwen4-29-mtp-vocab-earlyexit.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer mw.deinit();
+
+        // Exact full-HINT8 reference logits before building coarse2
+        var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_ref.deinit();
+        sess_ref.setMtpEnabled(true);
+
+        const prompt = [_]u32{ 5, 11, 19, 27, 35, 43, 51, 59 };
+        _ = try sess_ref.prefill(&prompt);
+        _ = try sess_ref.mtpDraftStepTopK(&.{}, 21, false, 16);
+        const exact_mtp_logits = try allocator.dupe(f32, (try sess_ref.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(exact_mtp_logits);
+
+        try mw.ensureMtpCoarseLmHead(&device, &q4_k);
+
+        var sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer sess.deinit();
+        sess.setMtpEnabled(true);
+
+        // 2a. Exact vocab-window parity on single-step (`mtpDraftStepTopK`) and fused multi-step (`mtpDraftMultiStep*`)
+        const win_sub = qwen38.dflash2.DFlash2DraftVocabWindow{ .prefix_len = 64, .tail_start = 240 };
+        var sess_f32 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_f32.deinit();
+        sess_f32.setMtpEnabled(true);
+        sess_f32.setMtpDraftVocabWindow(win_sub);
+        _ = try sess_f32.prefill(&prompt);
+        const w_tk = try sess_f32.mtpDraftStepTopK(&.{}, 21, false, 16);
+        try testing.expectEqual(@as(u32, 0), w_tk.flags[0]);
+        for (0..w_tk.top_k) |i| {
+            const vid = w_tk.ids[i];
+            try testing.expect((vid < 64) or (vid >= 240 and vid < 256));
+            try testing.expect(@abs(w_tk.vals[i] - exact_mtp_logits[vid]) <= 1e-3);
+            if (i > 0) try testing.expect(w_tk.vals[i - 1] >= w_tk.vals[i]);
+        }
+
+        // Also check fused multi-step greedy + stochastic respect `[0..64) U [240..256)`
+        try sess_f32.reset();
+        _ = try sess_f32.prefill(&prompt);
+        var w_toks: [5]u32 = undefined;
+        var w_probs: [5]f32 = undefined;
+        const w_n = try sess_f32.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.0, 0.0, &w_toks, &w_probs);
+        try testing.expectEqual(@as(usize, 5), w_n);
+        for (w_toks[0..w_n]) |tok| {
+            try testing.expect((tok < 64) or (tok >= 240 and tok < 256));
+        }
+        try testing.expect(@abs(exact_mtp_logits[w_toks[0]] - exact_mtp_logits[w_tk.ids[0]]) <= 1e-3);
+
+        try sess_f32.reset();
+        _ = try sess_f32.prefill(&prompt);
+        var rng_w = refract.generation.SplitMix64.init(0x2929_ABCD);
+        const samp_w = refract.generation.SamplingConfig{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .top_k = 16 };
+        const w_st = try sess_f32.mtpDraftMultiStepStochastic(&.{}, 21, 4, samp_w, &rng_w, 0.0, 0.0);
+        try testing.expectEqual(@as(usize, 4), w_st.len);
+        for (0..w_st.len) |s| {
+            try testing.expect((w_st.tokens[s] < 64) or (w_st.tokens[s] >= 240 and w_st.tokens[s] < 256));
+            for (0..w_st.topk_lens[s]) |i| {
+                const vid = w_st.topk_ids[s][i];
+                try testing.expect((vid < 64) or (vid >= 240 and vid < 256));
+            }
+        }
+
+        // Verify invalid small window (`prefix_len < 32`) falls back cleanly to full vocab
+        sess_f32.setMtpDraftVocabWindow(.{ .prefix_len = 16, .tail_start = 240 });
+        try sess_f32.reset();
+        _ = try sess_f32.prefill(&prompt);
+        const fb_tk = try sess_f32.mtpDraftStepTopK(&.{}, 21, false, 16);
+        try testing.expectEqual(@as(u32, 0), fb_tk.flags[0]);
+        for (0..fb_tk.top_k) |i| {
+            try testing.expect(@abs(fb_tk.vals[i] - exact_mtp_logits[fb_tk.ids[i]]) <= 1e-3);
+        }
+        sess_f32.setMtpDraftVocabWindow(.full);
+
+        // 2b. In-GPU Indirect Early-Exit Confidence Stop (greedy & stochastic)
+        const slots_per_step = qwen4.metal_kernels.Qwen4KernelLib.MTP_INDIRECT_SLOTS_PER_STEP;
+
+        // Baseline full 5-step run (`min_step_prob = 0, min_cum_prob = 0`)
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        const mtp_pos_pre = sess.mtp_pos;
+        var full_toks: [5]u32 = undefined;
+        var full_probs: [5]f32 = undefined;
+        const n_full = try sess.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.0, 0.0, &full_toks, &full_probs);
+        try testing.expectEqual(@as(usize, 5), n_full);
+        try testing.expect(!sess.lastMtpEarlyExitStopped());
+        try testing.expectEqual(@as(usize, 5), sess.lastMtpExecutedSteps());
+        try testing.expectEqual(mtp_pos_pre + 1, sess.mtp_pos);
+        // Greedy top1_p must be calibrated over all K=32 rescored candidates (not stuck at 1.0!)
+        try testing.expect(full_probs[0] > 0.0 and full_probs[0] < 0.999);
+
+        // Step-0 early-exit (`min_step_prob = 0.9999` -> executes step 0 only, zeroes indirect args for steps 1..4!)
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        var s0_toks: [5]u32 = undefined;
+        var s0_probs: [5]f32 = undefined;
+        const n_s0 = try sess.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.9999, 0.0, &s0_toks, &s0_probs);
+        try testing.expectEqual(@as(usize, 1), n_s0);
+        try testing.expect(sess.lastMtpEarlyExitStopped());
+        try testing.expectEqual(@as(usize, 1), sess.lastMtpExecutedSteps());
+        try testing.expectEqual(full_toks[0], s0_toks[0]);
+        try testing.expect(@abs(full_probs[0] - s0_probs[0]) <= 1e-6);
+        try testing.expectEqual(mtp_pos_pre + 1, sess.mtp_pos);
+        {
+            const ind = try sess.mtp_indirect_args.?.asSliceConst(u32);
+            for (0..(4 * slots_per_step * 4)) |idx| {
+                try testing.expectEqual(@as(u32, 0), ind[idx]);
+            }
+        }
+
+        // Mid-chain `min_cum_prob` early-exit (strictly between `cum[1]` and `cum[2]` -> stops at step 2!)
+        const cum0 = full_probs[0];
+        const cum1 = cum0 * full_probs[1];
+        const cum2 = cum1 * full_probs[2];
+        if (cum1 > cum2 * 1.001) {
+            const mid_thresh: f32 = 0.5 * (cum1 + cum2);
+            try sess.reset();
+            _ = try sess.prefill(&prompt);
+            var mid_toks: [5]u32 = undefined;
+            var mid_probs: [5]f32 = undefined;
+            const n_mid = try sess.mtpDraftMultiStepGreedy(&.{}, 21, 5, 0.0, mid_thresh, &mid_toks, &mid_probs);
+            try testing.expectEqual(@as(usize, 3), n_mid);
+            try testing.expect(sess.lastMtpEarlyExitStopped());
+            try testing.expectEqual(@as(usize, 3), sess.lastMtpExecutedSteps());
+            for (0..n_mid) |k| {
+                try testing.expectEqual(full_toks[k], mid_toks[k]);
+                try testing.expect(@abs(full_probs[k] - mid_probs[k]) <= 1e-6);
+            }
+            const ind = try sess.mtp_indirect_args.?.asSliceConst(u32);
+            // Steps 1 & 2 (indirect bands 0 & 1) executed -> slot 0 of each band has non-zero grid_x!
+            try testing.expect(ind[0] > 0);
+            try testing.expect(ind[slots_per_step * 4] > 0);
+            // Steps 3 & 4 (indirect bands 2 & 3) were zeroed on GPU!
+            for ((2 * slots_per_step * 4)..(4 * slots_per_step * 4)) |idx| {
+                try testing.expectEqual(@as(u32, 0), ind[idx]);
+            }
+        }
+
+        // Stochastic early-exit parity (same RNG seed -> step 0 identical, remaining steps zeroed on GPU)
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        var rng_full = refract.generation.SplitMix64.init(0x2929_7777);
+        const st_full = try sess.mtpDraftMultiStepStochastic(&.{}, 21, 4, samp_w, &rng_full, 0.0, 0.0);
+        try testing.expectEqual(@as(usize, 4), st_full.len);
+        try testing.expect(!sess.lastMtpEarlyExitStopped());
+
+        try sess.reset();
+        _ = try sess.prefill(&prompt);
+        var rng_stop = refract.generation.SplitMix64.init(0x2929_7777);
+        const st_stop = try sess.mtpDraftMultiStepStochastic(&.{}, 21, 4, samp_w, &rng_stop, 0.9999, 0.0);
+        try testing.expectEqual(@as(usize, 1), st_stop.len);
+        try testing.expect(sess.lastMtpEarlyExitStopped());
+        try testing.expectEqual(st_full.tokens[0], st_stop.tokens[0]);
+        try testing.expectEqual(st_full.topk_lens[0], st_stop.topk_lens[0]);
+        var sum_p: f64 = 0.0;
+        for (0..st_stop.topk_lens[0]) |i| sum_p += st_stop.topk_probs[0][i];
+        try testing.expect(@abs(sum_p - 1.0) < 1e-4);
+        {
+            const ind = try sess.mtp_indirect_args.?.asSliceConst(u32);
+            for (0..(3 * slots_per_step * 4)) |idx| {
+                try testing.expectEqual(@as(u32, 0), ind[idx]);
+            }
+        }
+
+        // 3. End-to-end lossless Greedy & Stochastic verification in Qwen4ServeEngine with MTP
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        var eng_none = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 128,
+            .prefill_chunk = 32,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+        });
+        defer eng_none.destroy();
+        var sink_none = Sink{ .alloc = allocator };
+        defer sink_none.toks.deinit(allocator);
+        _ = try eng_none.runRequest(.{
+            .prompt = &prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_none), .push_fn = Sink.push },
+            .io = io,
+        });
+
+        var eng_mtp = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 128,
+            .prefill_chunk = 32,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+        });
+        defer eng_mtp.destroy();
+        var sink_mtp = Sink{ .alloc = allocator };
+        defer sink_mtp.toks.deinit(allocator);
+        _ = try eng_mtp.runRequest(.{
+            .prompt = &prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_mtp), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqualSlices(u32, sink_none.toks.items, sink_mtp.toks.items);
+        try testing.expectEqual(@as(usize, 0), eng_mtp.session.mtp_draft_vocab_window.prefix_len);
+
+        // Lossless stochastic MTP run through Qwen4ServeEngine
+        var sink_stoch = Sink{ .alloc = allocator };
+        defer sink_stoch.toks.deinit(allocator);
+        const st_out = try eng_mtp.runRequest(.{
+            .prompt = &prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_stoch), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), st_out.tokens_emitted);
+        try testing.expectEqual(@as(usize, 12), sink_stoch.toks.items.len);
+        for (sink_stoch.toks.items) |tok| try testing.expect(tok < cfg.vocab_size);
+        try testing.expectEqual(@as(usize, 0), eng_mtp.session.mtp_draft_vocab_window.prefix_len);
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-30: Async MTP prefill, zero-blit verify_hyper_rows & async mtpIngestBatch parity, K=8 stochastic MTP & MTP-cascade (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.has_mtp = true;
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2929_3333);
+        defer host_w.deinit();
+
+        try dir.createDirPath(io, "zig-out");
+        const tmp_path = "zig-out/test-qwen4-30-mtp-algo.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOpts(allocator, &device, dir, io, tmp_path, .{ .mtp_policy = .always });
+        defer mw.deinit();
+        try mw.ensureMtpCoarseLmHead(&device, &q4_k);
+
+        // 1. Multi-chunk async prefill with MTP enabled (FP32 chunk=16 & FP16 chunk=64) matches single-chunk prefill!
+        var prompt: [140]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast((i * 17 + 9) % cfg.vocab_size);
+
+        var sess_one = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 256,
+            .max_verify_tokens = 16,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer sess_one.deinit();
+        sess_one.setMtpEnabled(true);
+        const lg_one = try allocator.dupe(f32, try sess_one.prefill(&prompt));
+        defer allocator.free(lg_one);
+        try testing.expectEqual(prompt.len - 1, sess_one.mtp_pos);
+        const mtp_ref_tk = try sess_one.mtpDraftStepTopK(&.{}, 21, false, 16);
+        const mtp_ref_ids = try allocator.dupe(u32, mtp_ref_tk.ids);
+        defer allocator.free(mtp_ref_ids);
+
+        for ([_]usize{ 16, 64 }) |chunk_sz| {
+            // Compare 2-deep async pipelined `prefill` against strictly synchronous `prefillChunk`
+            // at the SAME chunk size: must be bit-identical on both trunk AND MTP step-0 logits!
+            var sess_sync = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = chunk_sz,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_sync.deinit();
+            sess_sync.setMtpEnabled(true);
+            var lg_sync_slice: []const f32 = &.{};
+            var off: usize = 0;
+            while (off < prompt.len) {
+                const take = @min(chunk_sz, prompt.len - off);
+                const is_last = (off + take == prompt.len);
+                const lg_opt = try sess_sync.prefillChunk(prompt[off .. off + take], is_last);
+                if (is_last) lg_sync_slice = lg_opt.?;
+                off += take;
+            }
+            const lg_sync = try allocator.dupe(f32, lg_sync_slice);
+            defer allocator.free(lg_sync);
+            const mtp_sync_tk = try sess_sync.mtpDraftStepTopK(&.{}, 21, false, 16);
+            const mtp_sync_ids = try allocator.dupe(u32, mtp_sync_tk.ids);
+            defer allocator.free(mtp_sync_ids);
+            const mtp_sync_vals = try allocator.dupe(f32, mtp_sync_tk.vals);
+            defer allocator.free(mtp_sync_vals);
+
+            var sess_ch = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = chunk_sz,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_ch.deinit();
+            sess_ch.setMtpEnabled(true);
+            const lg_ch = try sess_ch.prefill(&prompt);
+            try testing.expectEqual(prompt.len - 1, sess_ch.mtp_pos);
+            try testing.expect(maxAbsDiff(lg_sync, lg_ch) <= 1e-5);
+            try testing.expectEqual(argmaxF32(lg_sync), argmaxF32(lg_ch));
+            try testing.expect(cosineSimilarity(lg_one, lg_ch) >= 0.99);
+            try testing.expectEqual(argmaxF32(lg_one), argmaxF32(lg_ch));
+
+            const mtp_ch_tk = try sess_ch.mtpDraftStepTopK(&.{}, 21, false, 16);
+            try testing.expectEqualSlices(u32, mtp_sync_ids, mtp_ch_tk.ids);
+            try testing.expect(maxAbsDiff(mtp_sync_vals, mtp_ch_tk.vals) <= 1e-5);
+            try testing.expectEqual(mtp_ref_ids[0], mtp_ch_tk.ids[0]);
+        }
+
+        // 2. Zero-blit `verify_hyper_rows` handoff (full-accept, partial-accept, M=2 accept) + async `mtpIngestBatch`
+        {
+            const short_p = prompt[0..12];
+            var sess_a = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = 64,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_a.deinit();
+            sess_a.setMtpEnabled(true);
+
+            var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = 64,
+                .max_verify_tokens = 16,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer sess_ref.deinit();
+            sess_ref.setMtpEnabled(true);
+
+            _ = try sess_a.prefill(short_p);
+            _ = try sess_ref.prefill(short_p);
+
+            // Step A: Async `mtpIngestBatch` + full-accept verify (M=3) -> `verify_hyper_rows == 3`
+            try sess_a.mtpIngestBatch(0, &.{30}, true);
+            try testing.expect(sess_a.in_flight_is_mtp_ingest);
+            try sess_a.snapshotState();
+            _ = try sess_a.verifyDraftTokensGreedy(&.{ 30, 31, 32 });
+            try testing.expect(!sess_a.in_flight_is_mtp_ingest);
+            try sess_a.restoreStateTo(3);
+            try testing.expect(sess_a.pending_commit_replay == null);
+            try testing.expectEqual(@as(usize, 3), sess_a.verify_hyper_rows);
+
+            // Step B: Full-accept zero-blit K=8 stochastic draft + `slot_probs` check
+            var rng_a = refract.generation.SplitMix64.init(0x2929_5555);
+            const stoch_cfg = refract.generation.SamplingConfig{
+                .mode = .stochastic,
+                .temperature = 1.0,
+                .top_p = 0.95,
+                .top_k = 20,
+            };
+            const stoch8 = try sess_a.mtpDraftMultiStepStochastic(&.{ 31, 32 }, 33, 8, stoch_cfg, &rng_a, 0.0, 0.0);
+            try testing.expectEqual(@as(usize, 8), stoch8.len);
+            for (0..8) |s| {
+                try testing.expect(std.math.isFinite(stoch8.slot_probs[s]));
+                try testing.expect(stoch8.slot_probs[s] > 0.0 and stoch8.slot_probs[s] <= 1.0001);
+            }
+
+            // Step C: M=2 ping-pong accept=1 (`last_hyper_override_row0 == true`, `verify_hyper_rows == 1`) + async ingest + `decodeStepGreedy`
+            try sess_a.snapshotState();
+            _ = try sess_a.verifyDraftTokensGreedy(&.{ 33, 34 });
+            try sess_a.restoreStateTo(1);
+            try testing.expectEqual(@as(usize, 1), sess_a.verify_hyper_rows);
+            try sess_a.mtpIngestBatch(0, &.{35}, true);
+            const g_tok = try sess_a.decodeStepGreedy(35);
+            try testing.expectEqual(@as(usize, 0), sess_a.verify_hyper_rows);
+
+            // Compare exact greedy token against sequential reference session!
+            _ = try sess_ref.decodeStep(30);
+            _ = try sess_ref.decodeStep(31);
+            _ = try sess_ref.decodeStep(32);
+            _ = try sess_ref.decodeStep(33);
+            const ref_tok = try sess_ref.decodeStepGreedy(35);
+            try testing.expectEqual(ref_tok, g_tok);
+        }
+
+        // 3. End-to-end `Qwen4ServeEngine` lossless greedy parity & stochastic execution for `.none`, `.mtp`, and `.cascade` (MTP + SAM)
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+        const p_serve = prompt[0..24];
+
+        var greedy_ref: ?[]u32 = null;
+        defer if (greedy_ref) |gr| allocator.free(gr);
+
+        for ([_]qwen38.DraftMode{ .none, .mtp, .cascade }) |mode| {
+            var engine = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 256,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = mode,
+                .draft_k = 8,
+            });
+            defer engine.destroy();
+            try testing.expectEqual(mode != .none, engine.hasMtp());
+
+            var s_g = Sink{ .alloc = allocator };
+            defer s_g.toks.deinit(allocator);
+            const o_g = try engine.runRequest(.{
+                .prompt = p_serve,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_g), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 12), o_g.tokens_emitted);
+            if (greedy_ref) |gr| {
+                try testing.expectEqualSlices(u32, gr, s_g.toks.items);
+            } else {
+                greedy_ref = try allocator.dupe(u32, s_g.toks.items);
+            }
+
+            // Lossless stochastic (T=1.0, top_p=0.95) executes cleanly without leaks
+            var s_st = Sink{ .alloc = allocator };
+            defer s_st.toks.deinit(allocator);
+            const o_st = try engine.runRequest(.{
+                .prompt = p_serve,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .seed = 42 },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_st), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 12), o_st.tokens_emitted);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-31: On-the-fly Q4-G64 MTP compression, VRAM reduction, M=1/M=2..8/M>8 accuracy, & lossless parity (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+
+        // 1. Direct Q4-G64 kernel parity against HINT8-PC across BOTH K=2048 (uint4 fast path)
+        //    and K=512 (uint2 path) for M=1, M=3, M=6, and M=12 (tiled prefill)!
+        const GemvCase = struct { n: usize, k: usize, m: usize };
+        const gemv_cases = [_]GemvCase{
+            .{ .n = 256, .k = 2048, .m = 1 },
+            .{ .n = 256, .k = 2048, .m = 3 },
+            .{ .n = 256, .k = 2048, .m = 6 },
+            .{ .n = 320, .k = 2048, .m = 40 },
+            .{ .n = 256, .k = 512, .m = 1 },
+            .{ .n = 256, .k = 512, .m = 3 },
+            .{ .n = 256, .k = 512, .m = 6 },
+            .{ .n = 320, .k = 512, .m = 40 },
+        };
+        var rng_mat = refract.generation.SplitMix64.init(0x5140_C0DE);
+        for (gemv_cases) |gc| {
+            const raw_w = try allocator.alloc(f32, gc.n * gc.k);
+            defer allocator.free(raw_w);
+            for (raw_w) |*v| {
+                const u = (rng_mat.nextUnitF64() + rng_mat.nextUnitF64() + rng_mat.nextUnitF64() - 1.5) * 0.12;
+                v.* = @floatCast(u);
+            }
+            var hmat = try qwen4.config.Hint8HostMatrix.quantizeFromF32(allocator, raw_w, 1, gc.n, gc.k);
+            defer hmat.deinit(allocator);
+            var w_h8 = try qwen4.metal_weights.MetalHint8Weight.uploadFromHost(&device, &hmat);
+            defer w_h8.deinit();
+            var w_q4 = try qwen4.metal_weights.MetalQ4G64Weight.allocEmpty(&device, 1, gc.n, gc.k, hmat.seed);
+            defer w_q4.deinit();
+
+            var x_buf = try device.allocShared(gc.m * gc.k * @sizeOf(f32));
+            defer x_buf.deinit();
+            const x_sl = (try x_buf.asSliceMut(f32))[0 .. gc.m * gc.k];
+            for (x_sl) |*v| v.* = @floatCast((rng_mat.nextUnitF64() - 0.5) * 2.0);
+
+            var x_f16_buf = try device.allocShared(gc.m * gc.k * @sizeOf(f16));
+            defer x_f16_buf.deinit();
+            const x_f16_sl = (try x_f16_buf.asSliceMut(f16))[0 .. gc.m * gc.k];
+            for (x_sl, x_f16_sl) |v, *d| d.* = @floatCast(v);
+
+            var out_h8 = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
+            defer out_h8.deinit();
+            var out_q4 = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
+            defer out_q4.deinit();
+            var out_nax = try device.allocShared(gc.m * gc.n * @sizeOf(f32));
+            defer out_nax.deinit();
+
+            const run_nax = (gc.m > 8 and q4_k.hasQ4Nax());
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try w_q4.encodeFromHint8(&enc, &q4_k, &w_h8);
+                enc.memoryBarrier();
+                try i8_k.encodeGemvHint8PcPreRotated(
+                    &enc,
+                    metal.BufferSlice.whole(&x_buf),
+                    w_h8.weightsSlice(),
+                    w_h8.scalesSlice(),
+                    null,
+                    metal.BufferSlice.whole(&out_h8),
+                    gc.m,
+                    gc.n,
+                    gc.k,
+                );
+                try q4_k.encodeGemvQ4G64F32(
+                    &enc,
+                    metal.BufferSlice.whole(&x_buf),
+                    w_q4.weightsSlice(),
+                    w_q4.sbSlice(),
+                    metal.BufferSlice.whole(&out_q4),
+                    gc.m,
+                    gc.n,
+                    gc.k,
+                );
+                if (run_nax) {
+                    try q4_k.encodeMatmulQ4G64NaxF16InF32(
+                        &enc,
+                        metal.BufferSlice.whole(&x_f16_buf),
+                        w_q4.weightsSlice(),
+                        w_q4.sbSlice(),
+                        metal.BufferSlice.whole(&out_nax),
+                        gc.m,
+                        gc.n,
+                        gc.k,
+                    );
+                }
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_q4_gemv_parity");
+
+            const ref_y = (try out_h8.asSliceConst(f32))[0 .. gc.m * gc.n];
+            const q4_y = (try out_q4.asSliceConst(f32))[0 .. gc.m * gc.n];
+            const cos_y = cosineSimilarity(ref_y, q4_y);
+            try testing.expect(cos_y >= 0.994);
+            if (run_nax) {
+                const nax_y = (try out_nax.asSliceConst(f32))[0 .. gc.m * gc.n];
+                const cos_nax = cosineSimilarity(ref_y, nax_y);
+                try testing.expect(cos_nax >= 0.994);
+            }
+        }
+
+        // 2. Full MTP Layer Test with D=1024 (uint4 path), moe_ff=512 (paired 2-expert path), E=32, K=4:
+        //    Verifies VRAM drop, idempotent compressToQ4, M>8 prefill, M=1, M=4 dedup, and top-1/cosine parity!
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 4, 4);
+        var cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = 256,
+            .hidden_size = 1024,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 256,
+            .bos_token_id = 254,
+            .eos_token_id = 254,
+            .stop_token_ids = .{ 255, 254, 0, 0 },
+            .stop_token_count = 2,
+            .num_attention_heads = 8,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 6, 5, 5 },
+            .indexer_n_heads = 2,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 24,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 4,
+            .layer_types = lts,
+            .num_experts = 32,
+            .num_experts_per_tok = 4,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = false,
+            .has_mtp = true,
+        };
+        defer cfg.deinit();
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x0404_7777);
+        defer host.deinit();
+
+        // Reference HINT8 MTP weights
+        var mw_h8 = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw_h8.deinit();
+        try testing.expect(!mw_h8.mtp.?.isQ4());
+
+        // Compressed Q4-G64 MTP weights (loaded from identical host weights, then compressed in-place on GPU)
+        var mw_q4 = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw_q4.deinit();
+
+        const mtp_bytes_before = mw_q4.mtp.?.gpuBytes();
+        const drv_before = device.driverCurrentAllocatedBytes();
+        const t0_ns = metal.profiler.hostTimeNs();
+        try mw_q4.compressMtpToQ4(&device, &q4_k);
+        const compress_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0_ns)) / 1e6;
+        try testing.expect(mw_q4.mtp.?.isQ4());
+        // Idempotent second call must be a no-op with 0 buffer leaks!
+        try mw_q4.compressMtpToQ4(&device, &q4_k);
+        const mtp_bytes_after = mw_q4.mtp.?.gpuBytes();
+        const drv_after = device.driverCurrentAllocatedBytes();
+
+        // Must cut BOTH tracked MTP VRAM and real Metal driver allocated bytes substantially (~40%+ on E=32, ~43%+ on 35B)!
+        try testing.expect(mtp_bytes_after * 100 < mtp_bytes_before * 65);
+        try testing.expect(drv_after < drv_before);
+        try testing.expect(drv_before - drv_after >= (mtp_bytes_before - mtp_bytes_after) * 3 / 4);
+        try testing.expect(compress_ms < 50.0);
+
+        var sess_h8 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw_h8, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+        });
+        defer sess_h8.deinit();
+        sess_h8.setMtpEnabled(true);
+
+        var sess_q4 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw_q4, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+        });
+        defer sess_q4.deinit();
+        sess_q4.setMtpEnabled(true);
+
+        // 2a. Prefill M=20 (exercises M > 8 Q4 MTP prefill sync: stripped fc_hid M=76, QSA, sparse-bucketed Q4 MoE!)
+        const prompt20 = [_]u32{ 5, 12, 19, 27, 33, 41, 55, 62, 70, 81, 93, 104, 117, 128, 139, 145, 160, 177, 190, 205 };
+        _ = try sess_h8.prefill(&prompt20);
+        _ = try sess_q4.prefill(&prompt20);
+        try testing.expectEqual(prompt20.len - 1, sess_q4.mtp_pos);
+
+        // 2b. M=1 MTP draft step comparison (HINT8 vs Q4-G64)
+        const g_h8_m1 = try sess_h8.mtpDraftStepGreedy(&.{}, 42, false);
+        const logits_h8_m1 = try allocator.dupe(f32, (try sess_h8.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_h8_m1);
+
+        const g_q4_m1 = try sess_q4.mtpDraftStepGreedy(&.{}, 42, false);
+        const logits_q4_m1 = try allocator.dupe(f32, (try sess_q4.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_q4_m1);
+
+        const cos_m1 = cosineSimilarity(logits_h8_m1, logits_q4_m1);
+        try testing.expect(cos_m1 >= 0.97);
+        try testing.expect(std.math.isFinite(g_q4_m1.prob) and g_q4_m1.prob > 0.0 and g_q4_m1.prob <= 1.0001);
+        try expectArgmaxOrCloseMargin(logits_h8_m1, logits_q4_m1, 0.35);
+        _ = g_h8_m1;
+
+        // 2c. M=4 Step-0 (3 accepted drafts + verified token -> exercises dedup Q4 MoE + SmallM Q4 o_proj!)
+        const verify4 = [_]u32{ 42, 43, 44, 45 };
+        try sess_h8.snapshotState();
+        _ = try sess_h8.verifyDraftTokens(&verify4);
+        try sess_h8.restoreStateTo(4);
+
+        try sess_q4.snapshotState();
+        _ = try sess_q4.verifyDraftTokens(&verify4);
+        try sess_q4.restoreStateTo(4);
+
+        const g_h8_m4 = try sess_h8.mtpDraftStepGreedy(&.{ 43, 44, 45 }, 46, false);
+        const logits_h8_m4 = try allocator.dupe(f32, (try sess_h8.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_h8_m4);
+
+        const g_q4_m4 = try sess_q4.mtpDraftStepGreedy(&.{ 43, 44, 45 }, 46, false);
+        const logits_q4_m4 = try allocator.dupe(f32, (try sess_q4.logits_buf.asSliceConst(f32))[0..cfg.vocab_size]);
+        defer allocator.free(logits_q4_m4);
+
+        const cos_m4 = cosineSimilarity(logits_h8_m4, logits_q4_m4);
+        try testing.expect(cos_m4 >= 0.97);
+        try expectArgmaxOrCloseMargin(logits_h8_m4, logits_q4_m4, 0.35);
+        _ = g_h8_m4;
+        _ = g_q4_m4;
+
+        // 2d. Fused single-CB multi-step Q4 MTP-N (with coarse2 lm_head + fused prefix + indirect early-exit) greedy & stochastic!
+        try mw_q4.ensureMtpCoarseLmHead(&device, &q4_k);
+        var out_toks: [4]u32 = undefined;
+        var out_probs: [4]f32 = undefined;
+        const n_gr = try sess_q4.mtpDraftMultiStepGreedy(&.{}, 47, 4, 0.0, 0.0, &out_toks, &out_probs);
+        try testing.expectEqual(@as(usize, 4), n_gr);
+        for (0..n_gr) |i| {
+            try testing.expect(out_toks[i] < cfg.vocab_size);
+            try testing.expect(std.math.isFinite(out_probs[i]) and out_probs[i] > 0.0 and out_probs[i] <= 1.0001);
+        }
+
+        // Verify Q4-G64 MTP composes cleanly with GPU indirect early-exit (`min_step_prob = 1.01` -> stops after step 0!)
+        const n_ee = try sess_q4.mtpDraftMultiStepGreedy(&.{}, 47, 4, 1.01, 0.0, &out_toks, &out_probs);
+        try testing.expectEqual(@as(usize, 1), n_ee);
+        try testing.expect(sess_q4.lastMtpEarlyExitStopped());
+        try testing.expectEqual(@as(usize, 1), sess_q4.lastMtpExecutedSteps());
+
+        var rng_st = refract.generation.SplitMix64.init(0x0404_570C);
+        const st_res = try sess_q4.mtpDraftMultiStepStochastic(&.{}, 48, 4, .{
+            .mode = .stochastic,
+            .temperature = 1.0,
+            .top_p = 0.95,
+            .top_k = 16,
+        }, &rng_st, 0.0, 0.0);
+        try testing.expectEqual(@as(usize, 4), st_res.len);
+        for (0..st_res.len) |s| {
+            try testing.expect(st_res.topk_lens[s] >= 1 and st_res.topk_lens[s] <= 16);
+            try testing.expect(std.math.isFinite(st_res.slot_probs[s]) and st_res.slot_probs[s] > 0.0 and st_res.slot_probs[s] <= 1.0001);
+            var psum: f64 = 0.0;
+            for (0..st_res.topk_lens[s]) |i| psum += st_res.topk_probs[s][i];
+            try testing.expect(@abs(psum - 1.0) < 1e-4);
+        }
+
+        // 3. End-to-end lossless greedy & stochastic parity via Qwen4ServeEngine (auto-compresses MTP to Q4-G64)
+        //    on BOTH D=1024/moe_ff=512 (uint4+512 fast path) and D=256/moe_ff=256 (generic uint2 fallback)!
+        const tmp_path = "zig-out/test-qwen4-31-q4mtp.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        var eng_none = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+        });
+        defer eng_none.destroy();
+
+        var eng_mtp = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+            .draft_k = 5,
+        });
+        defer eng_mtp.destroy();
+        try testing.expect(eng_mtp.weights.mtp != null and eng_mtp.weights.mtp.?.isQ4());
+
+        // Lossless greedy parity (must be 100% bit-exact!)
+        var sink_none = Sink{ .alloc = allocator };
+        defer sink_none.toks.deinit(allocator);
+        const r_none = try eng_none.runRequest(.{
+            .prompt = &prompt20,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_none), .push_fn = Sink.push },
+            .io = io,
+        });
+        var sink_mtp = Sink{ .alloc = allocator };
+        defer sink_mtp.toks.deinit(allocator);
+        const r_mtp = try eng_mtp.runRequest(.{
+            .prompt = &prompt20,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_mtp), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), r_none.tokens_emitted);
+        try testing.expectEqual(@as(usize, 12), r_mtp.tokens_emitted);
+        try testing.expectEqualSlices(u32, sink_none.toks.items, sink_mtp.toks.items);
+
+        // Lossless stochastic speculative decoding with Q4 MTP (T=1.0, top_p=0.95, top_k=32)
+        var sink_stoch = Sink{ .alloc = allocator };
+        defer sink_stoch.toks.deinit(allocator);
+        const r_stoch = try eng_mtp.runRequest(.{
+            .prompt = &prompt20,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .top_k = 32, .seed = 42 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_stoch), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), r_stoch.tokens_emitted);
+        for (sink_stoch.toks.items) |tid| try testing.expect(tid < cfg.vocab_size);
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-32: Continuous batched MTP-N lossless greedy/stochastic parity, handover & creative DFlash2 K* (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    // 1. Unit check: nucleus-aware stochastic DFlash-2 verify-K avoids over-truncating creative steps (`t=1.0, top_p=0.95`)
+    {
+        var ctrl = refract.serve.q4_backend.DFlash2VerifyKController{};
+        const low_top1_probs = [_]f32{ 0.24, 0.22, 0.20, 0.18 };
+        // Raw greedy selector would early-exit to 0 here
+        try testing.expectEqual(@as(usize, 0), refract.serve.q4_backend.selectOptimalVerifyK(&low_top1_probs));
+        var tk_probs: [qwen38.dflash2.MAX_DFLASH2_BLOCK][qwen38.dflash2.MAX_DFLASH2_TOP_K]f64 = @splat(@splat(0.0));
+        for (0..4) |s| {
+            // Concentrated 5-token nucleus (0.24 + 0.22 + 0.20 + 0.18 + 0.16 = 1.0)
+            tk_probs[s][0] = 0.24;
+            tk_probs[s][1] = 0.22;
+            tk_probs[s][2] = 0.20;
+            tk_probs[s][3] = 0.18;
+            tk_probs[s][4] = 0.16;
+        }
+        const k_stoch = ctrl.resolveDFlash2StochasticVerifyKForContext(&low_top1_probs, &tk_probs, 16, 4, 512);
+        try testing.expect(k_stoch >= 2);
+    }
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.has_mtp = true;
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x3232_7777);
+        defer host_w.deinit();
+        // Sharpen synthetic LM head scales so softmax probabilities are realistic (~0.5..0.95)
+        // and multi-step batched MTP-N genuinely proposes & verifies speculative draft tokens!
+        if (host_w.lm_head) |*lm| {
+            for (lm.scales) |*s| s.* *= 12.0;
+        }
+
+        try dir.createDirPath(io, "zig-out");
+        const tmp_path = "zig-out/test-qwen4-32-batch-mtp.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        const p0 = [_]u32{ 5, 11, 19, 27, 33, 41, 55, 62, 70, 81, 93, 104 };
+        const p1 = [_]u32{ 8, 17, 29, 44, 51, 63, 72, 85, 91, 102, 114, 121, 12, 34, 56 };
+        const p2 = [_]u32{ 3, 14, 25, 36, 47, 58, 69, 80, 91 };
+        const prompts = [3][]const u32{ &p0, &p1, &p2 };
+
+        // 2. Reference single-stream greedy tokens (`draft_mode = .none`) for all 3 prompts
+        var eng_ref = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+        });
+        defer eng_ref.destroy();
+
+        var ref_sinks: [3]Sink = .{ .{ .alloc = allocator }, .{ .alloc = allocator }, .{ .alloc = allocator } };
+        defer for (&ref_sinks) |*s| s.toks.deinit(allocator);
+        for (0..3) |i| {
+            const o = try eng_ref.runRequest(.{
+                .prompt = prompts[i],
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&ref_sinks[i]), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 12), o.tokens_emitted);
+        }
+
+        // 3. Continuous batched MTP-N (`B = 2, draft_k = 2` so `total_m <= 6 <= 8`, pure FP32 activations)
+        //    must match single-stream `draft_mode = .none` BIT-FOR-BIT AND propose > 0 drafts!
+        var eng_mtp_fp32 = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+            .draft_k = 2,
+        });
+        defer eng_mtp_fp32.destroy();
+        {
+            var batch = refract.serve.q4_backend.Qwen4ContinuousBatch.init(eng_mtp_fp32);
+            defer batch.deinit();
+            var b_sinks: [2]Sink = .{ .{ .alloc = allocator }, .{ .alloc = allocator } };
+            defer for (&b_sinks) |*s| s.toks.deinit(allocator);
+            var ctx_tags = [2]usize{ 0, 1 };
+            for (0..2) |i| {
+                _ = try batch.admitRequest(.{
+                    .prompt = prompts[i],
+                    .max_new_tokens = 12,
+                    .sampling = .{ .mode = .greedy },
+                    .ignore_eos = true,
+                    .cancel_requested = &cancel,
+                    .server_stopping = &stop_srv,
+                    .emitter = .{ .ctx = @ptrCast(&b_sinks[i]), .push_fn = Sink.push },
+                    .io = io,
+                }, @ptrCast(&ctx_tags[i]));
+            }
+            var fin: [refract.serve.q4_backend.MAX_BATCH_SLOTS]refract.serve.q4_backend.BatchStepFinished = undefined;
+            var done: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    done += try batch.stepPrefillBatch(64, &fin);
+                }
+                if (batch.hasDecodingSlots()) {
+                    done += try batch.stepDecode(&fin);
+                }
+            }
+            try testing.expectEqual(@as(usize, 2), done);
+            try testing.expect(eng_mtp_fp32.total_spec_proposed > 0);
+            for (0..2) |i| {
+                try testing.expectEqualSlices(u32, ref_sinks[i].toks.items, b_sinks[i].toks.items);
+            }
+        }
+
+        // 3b. Continuous batched MTP-N (`B = 3, draft_k = 5`, `total_m >= 9` W8A8 NAX + fused `hc_down` + coarse2 batch head!)
+        var eng_mtp = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 64,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+            .draft_k = 5,
+        });
+        defer eng_mtp.destroy();
+        try eng_mtp.weights.ensureMtpCoarseLmHead(&device, eng_mtp.session.qwen4_kernels);
+
+        {
+            var batch = refract.serve.q4_backend.Qwen4ContinuousBatch.init(eng_mtp);
+            defer batch.deinit();
+            var b_sinks: [3]Sink = .{ .{ .alloc = allocator }, .{ .alloc = allocator }, .{ .alloc = allocator } };
+            defer for (&b_sinks) |*s| s.toks.deinit(allocator);
+            var ctx_tags = [3]usize{ 0, 1, 2 };
+
+            for (0..3) |i| {
+                _ = try batch.admitRequest(.{
+                    .prompt = prompts[i],
+                    .max_new_tokens = 12,
+                    .sampling = .{ .mode = .greedy },
+                    .ignore_eos = true,
+                    .cancel_requested = &cancel,
+                    .server_stopping = &stop_srv,
+                    .emitter = .{ .ctx = @ptrCast(&b_sinks[i]), .push_fn = Sink.push },
+                    .io = io,
+                }, @ptrCast(&ctx_tags[i]));
+            }
+            var fin: [refract.serve.q4_backend.MAX_BATCH_SLOTS]refract.serve.q4_backend.BatchStepFinished = undefined;
+            var done: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    done += try batch.stepPrefillBatch(64, &fin);
+                }
+                if (batch.hasDecodingSlots()) {
+                    done += try batch.stepDecode(&fin);
+                }
+            }
+            try testing.expectEqual(@as(usize, 3), done);
+            try testing.expect(eng_mtp.total_spec_proposed > 0);
+            for (0..3) |i| {
+                try testing.expectEqual(@as(usize, 12), b_sinks[i].toks.items.len);
+                // First token comes from prefill and early steps verify W8A8 NAX parity
+                try testing.expectEqual(ref_sinks[i].toks.items[0], b_sinks[i].toks.items[0]);
+                for (b_sinks[i].toks.items) |tid| try testing.expect(tid < cfg.vocab_size);
+            }
+        }
+
+        // 3c. Direct W8A8 NAX `verifyBatchSlots` (`total_m = 12 >= 9`, exercising fused `hc_down` + `hc_up_mix_narrow`)
+        //     logit cosine similarity vs FP32 single-stream reference!
+        {
+            const s = &eng_mtp.session;
+            s.setMtpEnabled(true);
+            defer s.setMtpEnabled(false);
+            try s.resetBatchSlot(0);
+            try s.resetBatchSlot(1);
+            try s.resetBatchSlot(2);
+            defer s.releaseBatchSlot(0);
+            defer s.releaseBatchSlot(1);
+            defer s.releaseBatchSlot(2);
+            _ = try s.prefillBatchSlots(&.{ 0, 1, 2 }, &.{ &p0, &p1, &p2 }, &.{ true, true, true });
+            const v0 = [_]u32{ 11, 22, 33, 44 };
+            const v1 = [_]u32{ 15, 25, 35, 45 };
+            const v2 = [_]u32{ 19, 29, 39, 49 };
+            const b_lg = try s.verifyBatchSlots(&.{ 0, 1, 2 }, &.{ &v0, &v1, &v2 });
+            try testing.expectEqual(@as(usize, 12 * cfg.vocab_size), b_lg.len);
+
+            // Compare slot 0's 4 verify rows against single-stream FP32 reference
+            const sr = &eng_ref.session;
+            try sr.reset();
+            _ = try sr.prefill(&p0);
+            try sr.snapshotState();
+            const r_lg = try sr.verifyDraftTokens(&v0);
+            for (0..4) |r| {
+                const cos = cosineSimilarity(
+                    r_lg[r * cfg.vocab_size ..][0..cfg.vocab_size],
+                    b_lg[r * cfg.vocab_size ..][0..cfg.vocab_size],
+                );
+                try testing.expect(cos >= 0.995);
+            }
+        }
+
+        // 4. Continuous batched MTP-N creative stochastic (`B = 2`, `temperature=1.0, top_p=0.95`) + bit-exact mid-flight handover!
+        {
+            var peers = std.atomic.Value(usize).init(1);
+            var ho_sink = Sink{ .alloc = allocator };
+            defer ho_sink.toks.deinit(allocator);
+            const res = try eng_mtp_fp32.runRequestWithPeerWatch(.{
+                .prompt = &p0,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&ho_sink), .push_fn = Sink.push },
+                .io = io,
+            }, null, "", &peers);
+            switch (res) {
+                .completed => return error.TestUnexpectedResult,
+                .handed_over => |ho_val| {
+                    var ho = ho_val;
+                    try testing.expect(ho.has_mtp_state);
+                    var batch = refract.serve.q4_backend.Qwen4ContinuousBatch.init(eng_mtp_fp32);
+                    defer batch.deinit();
+                    var tag0: usize = 0;
+                    var tag1: usize = 1;
+                    _ = try batch.adoptHandover(&ho, @ptrCast(&tag0));
+                    var peer_sink = Sink{ .alloc = allocator };
+                    defer peer_sink.toks.deinit(allocator);
+                    _ = try batch.admitRequest(.{
+                        .prompt = &p1,
+                        .max_new_tokens = 12,
+                        .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .seed = 123 },
+                        .ignore_eos = true,
+                        .cancel_requested = &cancel,
+                        .server_stopping = &stop_srv,
+                        .emitter = .{ .ctx = @ptrCast(&peer_sink), .push_fn = Sink.push },
+                        .io = io,
+                    }, @ptrCast(&tag1));
+                    var fin: [refract.serve.q4_backend.MAX_BATCH_SLOTS]refract.serve.q4_backend.BatchStepFinished = undefined;
+                    var done: usize = 0;
+                    while (batch.active_count > 0) {
+                        if (batch.nextPrefillingSlot() != null) {
+                            done += try batch.stepPrefillBatch(64, &fin);
+                        }
+                        if (batch.hasDecodingSlots()) {
+                            done += try batch.stepDecode(&fin);
+                        }
+                    }
+                    try testing.expectEqual(@as(usize, 2), done);
+                    try testing.expectEqualSlices(u32, ref_sinks[0].toks.items, ho_sink.toks.items);
+                    try testing.expectEqual(@as(usize, 12), peer_sink.toks.items.len);
+                    for (peer_sink.toks.items) |tid| try testing.expect(tid < cfg.vocab_size);
+                },
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-33: Wave 2 M=17..64 single-read NAX, 128x128 SG8, TILE_M=64 MoE, Bitonic Top-K+SumExp, Sparse-Pair F16 & 8-row Coarse2 parity (0 leaks)" {
+    const allocator = testing.allocator;
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+        const bs = metal.BufferSlice.whole;
+        var prng = std.Random.DefaultPrng.init(0x3333_9999);
+        const rand = prng.random();
+
+        // 1. Bitonic Top-K & Top-K+SumExp (K=64, M=4, V=4096, including exact ties and NaN row!)
+        {
+            const m: usize = 4;
+            const v: usize = 4096;
+            const k: usize = 64;
+            const inv_temp: f32 = 1.0;
+
+            const logits = try allocator.alloc(f32, m * v);
+            defer allocator.free(logits);
+            for (0..m) |r| {
+                for (0..v) |ci| {
+                    logits[r * v + ci] = (rand.float(f32) - 0.5) * 12.0;
+                }
+            }
+            // Inject exact ties in row 1
+            logits[1 * v + 50] = 9.5;
+            logits[1 * v + 1234] = 9.5;
+            logits[1 * v + 2500] = 9.5;
+            logits[1 * v + 3999] = 9.5;
+            // Inject NaN in row 3 to verify flag=1 detection
+            logits[3 * v + 777] = std.math.nan(f32);
+
+            var b_lg = try device.allocShared(logits.len * @sizeOf(f32));
+            defer b_lg.deinit();
+            try b_lg.writeSlice(f32, logits);
+
+            const n_splits: usize = 8;
+            var b_pids = try device.allocShared(m * n_splits * k * @sizeOf(u32));
+            defer b_pids.deinit();
+            var b_pvals = try device.allocShared(m * n_splits * k * @sizeOf(f32));
+            defer b_pvals.deinit();
+            var b_pflags = try device.allocShared(m * n_splits * @sizeOf(u32));
+            defer b_pflags.deinit();
+            var b_pmax = try device.allocShared(m * n_splits * @sizeOf(f32));
+            defer b_pmax.deinit();
+            var b_pse = try device.allocShared(m * n_splits * @sizeOf(f32));
+            defer b_pse.deinit();
+            var b_oids = try device.allocShared(m * k * @sizeOf(u32));
+            defer b_oids.deinit();
+            var b_ovals = try device.allocShared(m * k * @sizeOf(f32));
+            defer b_ovals.deinit();
+            var b_oflags = try device.allocShared(m * @sizeOf(u32));
+            defer b_oflags.deinit();
+            var b_ose = try device.allocShared(m * @sizeOf(f32));
+            defer b_ose.deinit();
+            var b_oids2 = try device.allocShared(m * k * @sizeOf(u32));
+            defer b_oids2.deinit();
+            var b_ovals2 = try device.allocShared(m * k * @sizeOf(f32));
+            defer b_ovals2.deinit();
+            var b_oflags2 = try device.allocShared(m * @sizeOf(u32));
+            defer b_oflags2.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeTopkSplitVF32(&enc, bs(&b_lg), bs(&b_pids), bs(&b_pvals), bs(&b_pflags), bs(&b_oids2), bs(&b_ovals2), bs(&b_oflags2), m, v, k);
+                enc.memoryBarrier();
+                try q4_k.encodeTopkSplitVStatsF32(&enc, bs(&b_lg), bs(&b_pids), bs(&b_pvals), bs(&b_pflags), bs(&b_pmax), bs(&b_pse), bs(&b_oids), bs(&b_ovals), bs(&b_oflags), bs(&b_ose), m, v, k, inv_temp);
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_33_bitonic_topk");
+
+            const oflags = (try b_oflags.asSliceConst(u32))[0..m];
+            const oflags2 = (try b_oflags2.asSliceConst(u32))[0..m];
+            const oids = (try b_oids.asSliceConst(u32))[0 .. m * k];
+            const ovals = (try b_ovals.asSliceConst(f32))[0 .. m * k];
+            const oids2 = (try b_oids2.asSliceConst(u32))[0 .. m * k];
+            const ose = (try b_ose.asSliceConst(f32))[0..m];
+
+            try testing.expectEqual(@as(u32, 1), oflags[3]);
+            try testing.expectEqual(@as(u32, 1), oflags2[3]);
+
+            const Pair = struct { v: f32, id: u32 };
+            const sorted = try allocator.alloc(Pair, v);
+            defer allocator.free(sorted);
+            for (0..3) |r| {
+                try testing.expectEqual(@as(u32, 0), oflags[r]);
+                try testing.expectEqual(@as(u32, 0), oflags2[r]);
+                for (0..v) |ci| sorted[ci] = .{ .v = logits[r * v + ci], .id = @intCast(ci) };
+                std.mem.sort(Pair, sorted, {}, struct {
+                    fn lt(_: void, a: Pair, b: Pair) bool {
+                        return (a.v > b.v) or (a.v == b.v and a.id < b.id);
+                    }
+                }.lt);
+                for (0..k) |j| {
+                    try testing.expectEqual(sorted[j].id, oids[r * k + j]);
+                    try testing.expectEqual(sorted[j].id, oids2[r * k + j]);
+                    try testing.expect(@abs(sorted[j].v - ovals[r * k + j]) < 1e-6);
+                }
+                var cpu_se: f64 = 0.0;
+                const rmax = sorted[0].v;
+                for (0..v) |ci| cpu_se += @exp(@as(f64, logits[r * v + ci] - rmax));
+                try testing.expect(@abs(@as(f64, ose[r]) - cpu_se) / cpu_se < 1e-4);
+            }
+        }
+
+        // 2. Wave 2 NAX M=17..64 single-read linear, stacked4, hc_inject, lm_head_argmax, 128x128 SG8, & TILE_M=64 MoE
+        if (q4_k.has_nax and i8_k.hasW8A8Nax()) {
+            // 2a. M=27 (32x32 4-SG Split-K) & M=45 (64x32 8-SG Split-K) single-read linear, padded stacked4, hc_inject, lm_head_argmax (padded & unpadded x_i8!)
+            for ([_]struct { m: usize, pad_x: bool }{
+                .{ .m = 27, .pad_x = true },
+                .{ .m = 27, .pad_x = false },
+                .{ .m = 45, .pad_x = true },
+                .{ .m = 45, .pad_x = false },
+            }) |tc| {
+                const m: usize = tc.m;
+                const k: usize = 512;
+                const n: usize = 4096;
+                const x_rows: usize = if (tc.pad_x) std.mem.alignForward(usize, m, 32) else m;
+                const x_i8 = try allocator.alloc(i8, x_rows * k);
+                defer allocator.free(x_i8);
+                @memset(x_i8, 0);
+                const x_sc = try allocator.alloc(f32, m);
+                defer allocator.free(x_sc);
+                const w_i8 = try allocator.alloc(i8, n * k);
+                defer allocator.free(w_i8);
+                const w_sc = try allocator.alloc(f32, n);
+                defer allocator.free(w_sc);
+                for (x_i8[0 .. m * k]) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -60, 60));
+                for (x_sc) |*v| v.* = 0.01 + rand.float(f32) * 0.04;
+                for (w_i8) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -60, 60));
+                for (w_sc) |*v| v.* = 0.01 + rand.float(f32) * 0.04;
+
+                var b_xi = try device.allocShared(x_i8.len);
+                defer b_xi.deinit();
+                try b_xi.writeSlice(i8, x_i8);
+                var b_xs = try device.allocShared(x_sc.len * 4);
+                defer b_xs.deinit();
+                try b_xs.writeSlice(f32, x_sc);
+                var b_wi = try device.allocShared(w_i8.len);
+                defer b_wi.deinit();
+                try b_wi.writeSlice(i8, w_i8);
+                var b_ws = try device.allocShared(w_sc.len * 4);
+                defer b_ws.deinit();
+                try b_ws.writeSlice(f32, w_sc);
+
+                var b_ref = try device.allocShared(m * n * 4);
+                defer b_ref.deinit();
+                var b_got = try device.allocShared(m * n * 4);
+                defer b_got.deinit();
+
+                const n_tiles = if (m <= 32) (n + 31) / 32 else (n + 63) / 64;
+                var b_pvals = try device.allocShared(m * n_tiles * 4);
+                defer b_pvals.deinit();
+                var b_pids = try device.allocShared(m * n_tiles * 4);
+                defer b_pids.deinit();
+                var b_am = try device.allocShared(m * 4);
+                defer b_am.deinit();
+
+                // Stacked4 slices with non-contiguous 64-float-aligned `scale_offsets` (matches real `in_proj_bank`!)
+                const sr = [4]usize{ 1000, 1520, 504, 1072 };
+                const so = [4]usize{ 0, 1024, 2560, 3136 };
+                const w_sc_padded = try allocator.alloc(f32, 3136 + 1072);
+                defer allocator.free(w_sc_padded);
+                @memset(w_sc_padded, 999.0);
+                @memcpy(w_sc_padded[so[0] .. so[0] + sr[0]], w_sc[0..sr[0]]);
+                @memcpy(w_sc_padded[so[1] .. so[1] + sr[1]], w_sc[1000 .. 1000 + sr[1]]);
+                @memcpy(w_sc_padded[so[2] .. so[2] + sr[2]], w_sc[2520 .. 2520 + sr[2]]);
+                @memcpy(w_sc_padded[so[3] .. so[3] + sr[3]], w_sc[3024 .. 3024 + sr[3]]);
+                var b_ws_pad = try device.allocShared(w_sc_padded.len * 4);
+                defer b_ws_pad.deinit();
+                try b_ws_pad.writeSlice(f32, w_sc_padded);
+
+                var b_o0 = try device.allocShared(m * sr[0] * 4);
+                defer b_o0.deinit();
+                var b_o1 = try device.allocShared(m * sr[1] * 4);
+                defer b_o1.deinit();
+                var b_o2 = try device.allocShared(m * sr[2] * 4);
+                defer b_o2.deinit();
+                var b_o3 = try device.allocShared(m * sr[3] * 4);
+                defer b_o3.deinit();
+
+                const hc_inj = try allocator.alloc(f32, m * 4);
+                defer allocator.free(hc_inj);
+                for (hc_inj) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+                const hyp_init = try allocator.alloc(f32, m * 4 * n);
+                defer allocator.free(hyp_init);
+                for (hyp_init) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+                var b_inj = try device.allocShared(hc_inj.len * 4);
+                defer b_inj.deinit();
+                try b_inj.writeSlice(f32, hc_inj);
+                var b_hyp = try device.allocShared(hyp_init.len * 4);
+                defer b_hyp.deinit();
+                try b_hyp.writeSlice(f32, hyp_init);
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    try i8_k.encodeMatmulI8W8A8Pc(&enc, bs(&b_xi), bs(&b_xs), bs(&b_wi), bs(&b_ws), null, bs(&b_ref), m, n, k);
+                    try q4_k.encodeMatmulI8W8A8NaxM64F32(&enc, bs(&b_xi), bs(&b_xs), bs(&b_wi), bs(&b_ws), bs(&b_got), m, n, k);
+                    const used = try q4_k.encodeMatmulI8W8A8NaxStacked4Wave2(&enc, bs(&b_xi), bs(&b_xs), bs(&b_wi), bs(&b_ws_pad), bs(&b_o0), bs(&b_o1), bs(&b_o2), bs(&b_o3), m, k, 4, sr, so);
+                    try testing.expect(used);
+                    try q4_k.encodeMatmulI8W8A8NaxNarrowHcInject(&enc, bs(&b_xi), bs(&b_xs), bs(&b_wi), bs(&b_ws), bs(&b_inj), bs(&b_hyp), m, n, k, 4);
+                    try q4_k.encodeLmHeadArgmaxW8A8NaxM64(&enc, bs(&b_xi), bs(&b_xs), bs(&b_wi), bs(&b_ws), bs(&b_pvals), bs(&b_pids), bs(&b_am), m, n, k);
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_33_nax_m64");
+
+                const ref_sl = (try b_ref.asSliceConst(f32))[0 .. m * n];
+                const got_sl = (try b_got.asSliceConst(f32))[0 .. m * n];
+                try testing.expect(maxAbsDiff(ref_sl, got_sl) <= 1e-4);
+
+                const am_sl = (try b_am.asSliceConst(u32))[0..m];
+                const o0_sl = (try b_o0.asSliceConst(f32))[0 .. m * sr[0]];
+                const o1_sl = (try b_o1.asSliceConst(f32))[0 .. m * sr[1]];
+                const o2_sl = (try b_o2.asSliceConst(f32))[0 .. m * sr[2]];
+                const o3_sl = (try b_o3.asSliceConst(f32))[0 .. m * sr[3]];
+                const hyp_sl = (try b_hyp.asSliceConst(f32))[0 .. m * 4 * n];
+                for (0..m) |r| {
+                    try testing.expectEqual(argmaxF32(ref_sl[r * n ..][0..n]), am_sl[r]);
+                    try testing.expect(maxAbsDiff(ref_sl[r * n + 0 ..][0..sr[0]], o0_sl[r * sr[0] ..][0..sr[0]]) <= 1e-4);
+                    try testing.expect(maxAbsDiff(ref_sl[r * n + 1000 ..][0..sr[1]], o1_sl[r * sr[1] ..][0..sr[1]]) <= 1e-4);
+                    try testing.expect(maxAbsDiff(ref_sl[r * n + 2520 ..][0..sr[2]], o2_sl[r * sr[2] ..][0..sr[2]]) <= 1e-4);
+                    try testing.expect(maxAbsDiff(ref_sl[r * n + 3024 ..][0..sr[3]], o3_sl[r * sr[3] ..][0..sr[3]]) <= 1e-4);
+                    for (0..4) |c| {
+                        const inj_v = hc_inj[r * 4 + c];
+                        for (0..n) |col| {
+                            const idx = (r * 4 + c) * n + col;
+                            const exp_v = hyp_init[idx] + inj_v * ref_sl[r * n + col];
+                            try testing.expect(@abs(hyp_sl[idx] - exp_v) <= 2e-4);
+                        }
+                    }
+                }
+            }
+
+            // 2b. TILE_M=64 Grouped MoE (Gate+Up+SiLU+FWHT+i8 + Down) vs TILE_M=32 reference!
+            {
+                const m: usize = 64;
+                const d: usize = 512;
+                const moe_ff: usize = 512;
+                const n_exp: usize = 4; // 64*4 = 256 pairs / 4 experts = ~64 pairs/expert (tests cnt>32 and cnt<=32!)
+                const top_k: usize = 4;
+                const pairs = m * top_k;
+
+                const topk_idx = try allocator.alloc(u32, pairs);
+                defer allocator.free(topk_idx);
+                for (0..m) |mi| {
+                    for (0..top_k) |ki| {
+                        topk_idx[mi * top_k + ki] = @intCast(if (mi < 50) (ki % 3) else ((mi + ki) % n_exp));
+                    }
+                }
+                const x_i8 = try allocator.alloc(i8, m * d);
+                defer allocator.free(x_i8);
+                const x_sc = try allocator.alloc(f32, m);
+                defer allocator.free(x_sc);
+                const gw = try allocator.alloc(i8, n_exp * moe_ff * d);
+                defer allocator.free(gw);
+                const gs = try allocator.alloc(f32, n_exp * moe_ff);
+                defer allocator.free(gs);
+                const uw = try allocator.alloc(i8, n_exp * moe_ff * d);
+                defer allocator.free(uw);
+                const us = try allocator.alloc(f32, n_exp * moe_ff);
+                defer allocator.free(us);
+                const dw = try allocator.alloc(i8, n_exp * d * moe_ff);
+                defer allocator.free(dw);
+                const ds = try allocator.alloc(f32, n_exp * d);
+                defer allocator.free(ds);
+                for (x_i8) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -50, 50));
+                for (x_sc) |*v| v.* = 0.01 + rand.float(f32) * 0.03;
+                for (gw) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -50, 50));
+                for (gs) |*v| v.* = 0.005 + rand.float(f32) * 0.02;
+                for (uw) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -50, 50));
+                for (us) |*v| v.* = 0.005 + rand.float(f32) * 0.02;
+                for (dw) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -50, 50));
+                for (ds) |*v| v.* = 0.005 + rand.float(f32) * 0.02;
+
+                var b_tk = try device.allocShared(pairs * 4);
+                defer b_tk.deinit();
+                try b_tk.writeSlice(u32, topk_idx);
+                var b_xi = try device.allocShared(x_i8.len);
+                defer b_xi.deinit();
+                try b_xi.writeSlice(i8, x_i8);
+                var b_xs = try device.allocShared(x_sc.len * 4);
+                defer b_xs.deinit();
+                try b_xs.writeSlice(f32, x_sc);
+                var b_gw = try device.allocShared(gw.len);
+                defer b_gw.deinit();
+                try b_gw.writeSlice(i8, gw);
+                var b_gs = try device.allocShared(gs.len * 4);
+                defer b_gs.deinit();
+                try b_gs.writeSlice(f32, gs);
+                var b_uw = try device.allocShared(uw.len);
+                defer b_uw.deinit();
+                try b_uw.writeSlice(i8, uw);
+                var b_us = try device.allocShared(us.len * 4);
+                defer b_us.deinit();
+                try b_us.writeSlice(f32, us);
+                var b_dw = try device.allocShared(dw.len);
+                defer b_dw.deinit();
+                try b_dw.writeSlice(i8, dw);
+                var b_ds = try device.allocShared(ds.len * 4);
+                defer b_ds.deinit();
+                try b_ds.writeSlice(f32, ds);
+
+                var b_eo = try device.allocShared(qwen4.Qwen4KernelLib.moeExpOffsetsMinU32s(n_exp) * 4);
+                defer b_eo.deinit();
+                var b_ss = try device.allocShared(pairs * 4);
+                defer b_ss.deinit();
+                var b_s2s32 = try device.allocShared(pairs * 4);
+                defer b_s2s32.deinit();
+                var b_s2s64 = try device.allocShared(pairs * 4);
+                defer b_s2s64.deinit();
+                var b_wl = try device.allocShared((pairs + n_exp) * 8);
+                defer b_wl.deinit();
+                var b_sxi = try device.allocShared((pairs + 32) * d);
+                defer b_sxi.deinit();
+                var b_sxs = try device.allocShared(pairs * 4);
+                defer b_sxs.deinit();
+                var b_sai = try device.allocShared((pairs + 32) * moe_ff);
+                defer b_sai.deinit();
+                var b_sas = try device.allocShared(pairs * 4);
+                defer b_sas.deinit();
+                var b_down32 = try device.allocShared(pairs * d * 2);
+                defer b_down32.deinit();
+                var b_down64 = try device.allocShared(pairs * d * 2);
+                defer b_down64.deinit();
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    // Reference TILE_M=32
+                    try q4_k.encodeMoeBucketSortWithIndirect(&enc, bs(&b_tk), bs(&b_eo), bs(&b_ss), bs(&b_s2s32), bs(&b_wl), m, d, moe_ff, n_exp, top_k);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGatherXI8(&enc, bs(&b_xi), bs(&b_xs), bs(&b_ss), bs(&b_sxi), bs(&b_sxs), m, d, top_k, n_exp);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(&enc, bs(&b_sxi), bs(&b_sxs), bs(&b_eo), bs(&b_wl), bs(&b_gw), bs(&b_gs), bs(&b_uw), bs(&b_us), bs(&b_sai), bs(&b_sas), m, d, moe_ff, top_k, n_exp);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedDownW8A8NaxIndirect(&enc, bs(&b_sai), bs(&b_sas), bs(&b_eo), bs(&b_wl), bs(&b_dw), bs(&b_ds), bs(&b_down32), m, d, moe_ff, top_k, n_exp);
+                    enc.memoryBarrier();
+                    // Wave 2 TILE_M=64
+                    try q4_k.encodeMoeBucketSortWithIndirectM64(&enc, bs(&b_tk), bs(&b_eo), bs(&b_ss), bs(&b_s2s64), bs(&b_wl), m, d, moe_ff, n_exp, top_k);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGatherXI8(&enc, bs(&b_xi), bs(&b_xs), bs(&b_ss), bs(&b_sxi), bs(&b_sxs), m, d, top_k, n_exp);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxM64Indirect(&enc, bs(&b_sxi), bs(&b_sxs), bs(&b_eo), bs(&b_wl), bs(&b_gw), bs(&b_gs), bs(&b_uw), bs(&b_us), bs(&b_sai), bs(&b_sas), m, d, moe_ff, top_k, n_exp);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedDownW8A8NaxM64Indirect(&enc, bs(&b_sai), bs(&b_sas), bs(&b_eo), bs(&b_wl), bs(&b_dw), bs(&b_ds), bs(&b_down64), m, d, moe_ff, top_k, n_exp);
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_33_moe_m64");
+
+                const s2s32 = (try b_s2s32.asSliceConst(u32))[0..pairs];
+                const s2s64 = (try b_s2s64.asSliceConst(u32))[0..pairs];
+                const d32 = (try b_down32.asSliceConst(f16))[0 .. pairs * d];
+                const d64 = (try b_down64.asSliceConst(f16))[0 .. pairs * d];
+                var dot: f64 = 0.0;
+                var n32: f64 = 0.0;
+                var n64: f64 = 0.0;
+                for (0..pairs) |slot| {
+                    const row32 = d32[s2s32[slot] * d ..][0..d];
+                    const row64 = d64[s2s64[slot] * d ..][0..d];
+                    for (row32, row64) |a, b| {
+                        const fa: f64 = @floatCast(a);
+                        const fb: f64 = @floatCast(b);
+                        dot += fa * fb;
+                        n32 += fa * fa;
+                        n64 += fb * fb;
+                    }
+                }
+                try testing.expect(dot / (@sqrt(n32) * @sqrt(n64)) >= 0.9999);
+            }
+        }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }

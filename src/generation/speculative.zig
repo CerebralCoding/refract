@@ -800,6 +800,103 @@ pub fn tryBuildSparseSupportFromTopKWithSumExp(
     return true;
 }
 
+fn sparseGreaterThanDesc(_: void, a: SparseProb, b: SparseProb) bool {
+    if (a.p != b.p) return a.p > b.p;
+    return a.idx < b.idx;
+}
+
+/// Fast 1-pass SIMD `top_p` spill extractor reusing GPU-computed `max_logit` (`topk_vals[0]`),
+/// finiteness flag (`(flag & 1) == 0`), and exact full-vocab `full_sum_exp`.
+/// Eliminates Pass 1 finiteness/argmax scan and all tail `@exp()` evaluations when `top_p < 1.0`
+/// spills past `TOPK_SPLITV_MAX_K` (64). Returns `false` if even a 10-nat band does not cover
+/// `top_p * full_sum_exp` (caller falls back to full `extractFilteredSupport`).
+pub fn tryExtractTopPFromKnownSumExp(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    max_logit: f32,
+    flag: u32,
+    full_sum_exp_f32: f32,
+    cfg: SamplingConfig,
+    out_cands: *std.ArrayList(SparseProb),
+) SpeculativeError!bool {
+    if ((flag & 1) != 0) return error.NonFiniteLogits;
+    if (cfg.top_k != null or cfg.min_p > 0.0 or cfg.top_p >= 1.0) return false;
+    if (!std.math.isFinite(max_logit)) return false;
+    const full_sum_exp: f64 = @floatCast(full_sum_exp_f32);
+    if (!std.math.isFinite(full_sum_exp) or full_sum_exp <= 0.0) return false;
+
+    const max_f64: f64 = @floatCast(max_logit);
+    const temp_f64: f64 = @floatCast(cfg.temperature);
+    const inv_temp: f64 = 1.0 / temp_f64;
+    const top_p_f64: f64 = @floatCast(cfg.top_p);
+    const band_widths = [_]f64{ 6.0, 10.0 };
+
+    for (band_widths) |band_w| {
+        out_cands.clearRetainingCapacity();
+        const raw_cut = max_f64 - band_w * temp_f64;
+        const cut_f32: f32 = if (raw_cut <= -@as(f64, std.math.floatMax(f32)))
+            -std.math.floatMax(f32)
+        else
+            @as(f32, @floatCast(raw_cut)) - 1e-4;
+
+        const Vec = @Vector(8, f32);
+        var i: usize = 0;
+        const n = logits.len;
+        while (i + 8 <= n) : (i += 8) {
+            const vec: Vec = logits[i..][0..8].*;
+            if (@reduce(.Max, vec) >= cut_f32) {
+                inline for (0..8) |lane| {
+                    const v = vec[lane];
+                    if (v >= cut_f32) {
+                        try out_cands.append(allocator, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                    }
+                }
+            }
+        }
+        while (i < n) : (i += 1) {
+            const v = logits[i];
+            if (v >= cut_f32) {
+                try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+            }
+        }
+
+        if (out_cands.items.len == 0) continue;
+        std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThanDesc);
+
+        var cand_sum: f64 = 0.0;
+        for (out_cands.items) |*c| {
+            const e = @exp((c.p - max_f64) * inv_temp);
+            c.p = e;
+            cand_sum += e;
+        }
+        const eff_total = @max(cand_sum, full_sum_exp);
+        const tp = top_p_f64 * eff_total;
+        if (cand_sum >= tp * 1.001) {
+            var cum: f64 = 0.0;
+            var p_keep: usize = out_cands.items.len;
+            for (out_cands.items, 0..) |c, idx| {
+                cum += c.p;
+                if (cum >= tp) {
+                    p_keep = idx + 1;
+                    break;
+                }
+            }
+            out_cands.items.len = @max(@as(usize, 1), @min(p_keep, out_cands.items.len));
+            var sum: f64 = 0.0;
+            for (out_cands.items) |c| sum += c.p;
+            if (sum > 0.0) {
+                const inv = 1.0 / sum;
+                for (out_cands.items) |*c| c.p *= inv;
+            } else {
+                for (out_cands.items) |*c| c.p = 0.0;
+                out_cands.items[0].p = 1.0;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 /// GPU-accelerated exact lossless Leviathan rejection sampling using GPU Top-K + full-vocab `sum_exp`
 /// (supports `top_k == null` with `top_p < 1.0` or `min_p > 0.0`, falling back per-row to `target_logits`
 /// only when filtered support spills past `top_k`).
@@ -852,7 +949,18 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
         );
         if (!ok) {
             const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
-            try extractFilteredSupport(allocator, t_row, sampling_cfg, &active);
+            const fast_ok = try tryExtractTopPFromKnownSumExp(
+                allocator,
+                t_row,
+                topk_vals[i * top_k],
+                topk_flags[i],
+                topk_sum_exp[i],
+                sampling_cfg,
+                &active,
+            );
+            if (!fast_ok) {
+                try extractFilteredSupport(allocator, t_row, sampling_cfg, &active);
+            }
         }
 
         const pd = draftProbAt(sparse_dists, i, x, x);
@@ -885,7 +993,18 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
     );
     if (!bok) {
         const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
-        try extractFilteredSupport(allocator, bonus_row, sampling_cfg, &active);
+        const fast_bok = try tryExtractTopPFromKnownSumExp(
+            allocator,
+            bonus_row,
+            topk_vals[k * top_k],
+            topk_flags[k],
+            topk_sum_exp[k],
+            sampling_cfg,
+            &active,
+        );
+        if (!fast_bok) {
+            try extractFilteredSupport(allocator, bonus_row, sampling_cfg, &active);
+        }
     }
     const bonus_tok = sampleFromSparse(active.items, rng.nextUnitF64());
     return .{

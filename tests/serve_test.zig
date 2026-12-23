@@ -2571,3 +2571,100 @@ test "SERVE-MUSE-1: MuseServeEngine prefix cache (exact, sibling, multi-turn liv
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "SERVE-12: Qwen4 MTP-N K=2..8 dynamic depth, ex-ante verify-K (greedy & stochastic TV-aware), & bounded early-exit probe" {
+    const q4b = serve.q4_backend;
+
+    // 1. Ex-ante cost-aware MTP verify width (`selectOptimalMtpVerifyK` / `selectOptimalMtpVerifyKForContext`)
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalMtpVerifyK(&.{}));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalMtpVerifyK(&.{ 0.15, 0.15, 0.15 }));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalMtpVerifyK(&.{ std.math.nan(f32), 0.99 }));
+    try testing.expectEqual(@as(usize, 1), q4b.selectOptimalMtpVerifyK(&.{ 0.35, 0.20, 0.15 }));
+    try testing.expectEqual(@as(usize, 2), q4b.selectOptimalMtpVerifyK(&.{ 0.90, 0.85, 0.12, 0.10 }));
+    // Hot bursts ramp cleanly all the way to K=7..8
+    try testing.expect(q4b.selectOptimalMtpVerifyK(&.{ 0.96, 0.95, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84 }) >= 7);
+    // Long context (>= 16K) amortizes QSA overhead and never shrinks K* relative to short context
+    const med = [_]f32{ 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62 };
+    try testing.expect(q4b.selectOptimalMtpVerifyKForContext(&med, 32768) >= q4b.selectOptimalMtpVerifyKForContext(&med, 0));
+
+    // 2. Dynamic `mtpDraftDepth` ramping across K=2..8 (fast +2 saturation boost, quick novel pullback)
+    var ctrl = q4b.DFlash2VerifyKController{};
+    try testing.expectEqual(@as(usize, 5), ctrl.mtpDraftDepth(8));
+    ctrl.recordMtpVerifiedStep(5, 5, 8);
+    try testing.expectEqual(@as(usize, 7), ctrl.mtpDraftDepth(8));
+    ctrl.recordMtpVerifiedStep(7, 7, 8);
+    try testing.expectEqual(@as(usize, 8), ctrl.mtpDraftDepth(8));
+    try testing.expectEqual(@as(usize, 4), ctrl.mtpDraftDepth(4));
+    try testing.expectEqual(@as(usize, 0), ctrl.mtpDraftDepth(0));
+    // Sustained 0-accept / early-exit pulls depth down smoothly to floor K=2
+    for (0..8) |_| ctrl.recordMtpEarlyExit();
+    try testing.expectEqual(@as(usize, 2), ctrl.mtpDraftDepth(8));
+
+    // 3. Greedy vs stochastic `resolveMtpVerifyKForContext` + bounded early-exit probe
+    var g_ctrl = q4b.DFlash2VerifyKController{};
+    const cold_p = [_]f32{ 0.12, 0.10, 0.08 };
+    for (0..q4b.DFlash2VerifyKController.EARLY_EXIT_PROBE_INTERVAL) |_| {
+        try testing.expectEqual(@as(usize, 0), g_ctrl.resolveMtpVerifyKForContext(&cold_p, 3, 0, false));
+    }
+    // Periodic K=1 probe prevents stalling in miscalibrated regimes
+    try testing.expectEqual(@as(usize, 1), g_ctrl.resolveMtpVerifyKForContext(&cold_p, 3, 0, false));
+
+    // Stochastic mode with moderate top1_p (0.30) and healthy empirical EMA keeps K >= 2 instead of false greedy truncation
+    var s_ctrl = q4b.DFlash2VerifyKController{};
+    const stoch_p = [_]f32{ 0.30, 0.28, 0.25, 0.22, 0.20 };
+    try testing.expect(s_ctrl.resolveMtpVerifyKForContext(&stoch_p, 5, 0, true) >= 2);
+
+    // 4. Nucleus-aware stochastic verify-K keeps tight nuclei (n_eff <= 6) wide and trims saturated wide nuclei (n_eff = 32)
+    var ns_ctrl = q4b.DFlash2VerifyKController{};
+    const tight_lens = [_]usize{ 2, 3, 2, 4, 3, 2 };
+    const tight_probs = [_]f32{ 0.45, 0.40, 0.42, 0.38, 0.40, 0.44 };
+    const wide_lens = [_]usize{ 32, 32, 32, 32, 32, 32 };
+    const wide_probs = [_]f32{ 0.10, 0.08, 0.07, 0.06, 0.06, 0.05 };
+    const k_tight = ns_ctrl.resolveMtpStochasticVerifyKForContext(&tight_probs, &tight_lens, 6, 0);
+    const k_wide = ns_ctrl.resolveMtpStochasticVerifyKForContext(&wide_probs, &wide_lens, 6, 0);
+    try testing.expect(k_tight >= 4);
+    try testing.expect(k_wide >= 1 and k_wide < k_tight);
+
+    // 5. Fast 1-pass `tryExtractTopPFromKnownSumExp` exact parity with `extractFilteredSupport` on >64-token spill row!
+    {
+        const allocator = testing.allocator;
+        const vocab: usize = 4096;
+        const logits = try allocator.alloc(f32, vocab);
+        defer allocator.free(logits);
+        // 120 tokens in the top band (~equal logits -> spills well past Top-64 at T=1.0, top_p=0.95)
+        for (0..vocab) |i| {
+            logits[i] = if (i < 120)
+                10.0 - @as(f32, @floatFromInt(i)) * 0.015
+            else
+                -5.0 - @as(f32, @floatFromInt(i % 64)) * 0.05;
+        }
+        const cfg = generation.SamplingConfig{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95 };
+        var max_v: f32 = -std.math.inf(f32);
+        for (logits) |v| max_v = @max(max_v, v);
+        var sum_e: f64 = 0.0;
+        for (logits) |v| sum_e += @exp(@as(f64, @floatCast(v - max_v)));
+
+        var ref_cands: std.ArrayList(generation.speculative.SparseProb) = .empty;
+        defer ref_cands.deinit(allocator);
+        try generation.speculative.extractFilteredSupport(allocator, logits, cfg, &ref_cands);
+        try testing.expect(ref_cands.items.len > 64);
+
+        var fast_cands: std.ArrayList(generation.speculative.SparseProb) = .empty;
+        defer fast_cands.deinit(allocator);
+        const ok = try generation.speculative.tryExtractTopPFromKnownSumExp(
+            allocator,
+            logits,
+            max_v,
+            0,
+            @floatCast(sum_e),
+            cfg,
+            &fast_cands,
+        );
+        try testing.expect(ok);
+        try testing.expectEqual(ref_cands.items.len, fast_cands.items.len);
+        for (ref_cands.items, fast_cands.items) |rc, fc| {
+            try testing.expectEqual(rc.idx, fc.idx);
+            try testing.expect(@abs(rc.p - fc.p) <= 1e-6);
+        }
+    }
+}

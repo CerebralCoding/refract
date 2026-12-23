@@ -513,6 +513,12 @@ fn decodeUtf8At(bytes: []const u8, pos: usize) Utf8Char {
 fn trimLeftPythonSpace(s: []const u8) usize {
     var pos: usize = 0;
     while (pos < s.len) {
+        const b = s[pos];
+        if (b < 0x80) {
+            if (!isPythonSpace(b)) break;
+            pos += 1;
+            continue;
+        }
         const ch = decodeUtf8At(s, pos);
         if (ch.len == 0 or !ch.valid or !isPythonSpace(ch.cp)) break;
         pos += ch.len;
@@ -521,18 +527,28 @@ fn trimLeftPythonSpace(s: []const u8) usize {
 }
 
 fn trimRightPythonSpace(s: []const u8) usize {
-    // Forward scan tracking end of last non-space character (safe for arbitrary UTF-8).
-    var pos: usize = 0;
-    var last_non_ws_end: usize = 0;
-    while (pos < s.len) {
-        const ch = decodeUtf8At(s, pos);
-        if (ch.len == 0) break;
-        if (!ch.valid or !isPythonSpace(ch.cp)) {
-            last_non_ws_end = pos + ch.len;
+    // Backward UTF-8 scan with O(1) ASCII fast path (avoids scanning entire 64KB prompts from byte 0).
+    var end: usize = s.len;
+    while (end > 0) {
+        const last = s[end - 1];
+        if (last < 0x80) {
+            if (!isPythonSpace(last)) break;
+            end -= 1;
+            continue;
         }
-        pos += ch.len;
+        var start = end - 1;
+        var cont: usize = 0;
+        while (start > 0 and (s[start] & 0xC0) == 0x80 and cont < 3) : (cont += 1) {
+            start -= 1;
+        }
+        const ch = decodeUtf8At(s, start);
+        if (ch.valid and start + ch.len == end and isPythonSpace(ch.cp)) {
+            end = start;
+            continue;
+        }
+        break;
     }
-    return last_non_ws_end;
+    return end;
 }
 
 fn countCodepoints(s: []const u8) usize {
@@ -565,23 +581,19 @@ fn kmpFind(
     if (needle.len > haystack.len - start_pos) return null;
 
     if (needle.len == 1) {
-        const target = needle[0];
-        var i: usize = start_pos;
-        var scan_budget: usize = 0;
-        while (i < haystack.len) : (i += 1) {
-            scan_budget += 1;
-            if (scan_budget == 64) {
-                scan_budget = 0;
-                steps.* += 1;
-                if (steps.* > max_steps) return error.StepLimitExceeded;
-            }
-            if (haystack[i] == target) return i;
-        }
-        return null;
+        const found = std.mem.indexOfScalarPos(u8, haystack, start_pos, needle[0]);
+        const scanned = (found orelse haystack.len) - start_pos;
+        steps.* += scanned / 64;
+        if (steps.* > max_steps) return error.StepLimitExceeded;
+        return found;
     }
 
-    // Build KMP prefix table in O(M).
-    const lps = try arena.alloc(usize, needle.len);
+    // Build KMP prefix table in O(M) (stack-allocated for short needles <= 64 bytes).
+    var stack_lps: [64]usize = undefined;
+    const lps: []usize = if (needle.len <= stack_lps.len)
+        stack_lps[0..needle.len]
+    else
+        try arena.alloc(usize, needle.len);
     lps[0] = 0;
     var len: usize = 0;
     var j: usize = 1;
@@ -605,11 +617,28 @@ fn kmpFind(
         }
     }
 
-    // Scan haystack in O(N).
+    // Scan haystack in strictly O(N) worst-case, using SIMD `indexOfScalarPos` to leap
+    // straight to `needle[0]` whenever `ni == 0`.
+    const first = needle[0];
     var hi: usize = start_pos;
     var ni: usize = 0;
     var scan_ctr: usize = 0;
     while (hi < haystack.len) {
+        if (ni == 0) {
+            const next_hit = std.mem.indexOfScalarPos(u8, haystack, hi, first) orelse {
+                steps.* += (haystack.len - hi) / 64;
+                if (steps.* > max_steps) return error.StepLimitExceeded;
+                return null;
+            };
+            const skipped = next_hit - hi;
+            if (skipped >= 64) {
+                steps.* += skipped / 64;
+                if (steps.* > max_steps) return error.StepLimitExceeded;
+            }
+            hi = next_hit + 1;
+            ni = 1;
+            continue;
+        }
         scan_ctr += 1;
         if (scan_ctr == 64) {
             scan_ctr = 0;
@@ -620,10 +649,8 @@ fn kmpFind(
             hi += 1;
             ni += 1;
             if (ni == needle.len) return hi - ni;
-        } else if (ni != 0) {
-            ni = lps[ni - 1];
         } else {
-            hi += 1;
+            ni = lps[ni - 1];
         }
     }
     return null;
@@ -685,8 +712,9 @@ const OutputWriter = struct {
     bytes: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(PromptSpan) = .empty,
     max_bytes: usize,
+    single_js: ?JString = null,
 
-    fn appendSlice(self: *OutputWriter, data: []const u8, origin: Origin) Error!void {
+    fn appendSliceRaw(self: *OutputWriter, data: []const u8, origin: Origin) Error!void {
         @setRuntimeSafety(true);
         if (data.len == 0) return;
         const new_len = std.math.add(usize, self.bytes.items.len, data.len) catch return error.OutputLimitExceeded;
@@ -703,28 +731,73 @@ const OutputWriter = struct {
         try self.spans.append(self.alloc, .{ .start = start, .len = data.len, .origin = origin });
     }
 
-    fn appendJString(self: *OutputWriter, js: JString) Error!void {
+    fn appendJStringRaw(self: *OutputWriter, js: JString) Error!void {
         @setRuntimeSafety(true);
         if (js.bytes.len == 0) return;
         if (js.runs.len == 0) {
-            try self.appendSlice(js.bytes, js.uniform_origin);
+            try self.appendSliceRaw(js.bytes, js.uniform_origin);
             return;
         }
         var off: usize = 0;
         for (js.runs) |r| {
             const end = @min(off + r.len, js.bytes.len);
             if (end > off) {
-                try self.appendSlice(js.bytes[off..end], r.origin);
+                try self.appendSliceRaw(js.bytes[off..end], r.origin);
             }
             off = end;
         }
         if (off < js.bytes.len) {
-            try self.appendSlice(js.bytes[off..], js.uniform_origin);
+            try self.appendSliceRaw(js.bytes[off..], js.uniform_origin);
         }
+    }
+
+    fn flushSingle(self: *OutputWriter, extra_bytes: usize) Error!void {
+        if (self.single_js) |prev| {
+            self.single_js = null;
+            const total = std.math.add(usize, prev.bytes.len, extra_bytes) catch return error.OutputLimitExceeded;
+            if (total > self.max_bytes) return error.OutputLimitExceeded;
+            try self.bytes.ensureTotalCapacity(self.alloc, total);
+            try self.appendJStringRaw(prev);
+        }
+    }
+
+    fn appendSlice(self: *OutputWriter, data: []const u8, origin: Origin) Error!void {
+        @setRuntimeSafety(true);
+        if (data.len == 0) return;
+        if (self.bytes.items.len == 0 and self.single_js == null) {
+            if (data.len > self.max_bytes) return error.OutputLimitExceeded;
+            self.single_js = .{ .bytes = data, .uniform_origin = origin, .runs = &.{} };
+            return;
+        }
+        try self.flushSingle(data.len);
+        try self.appendSliceRaw(data, origin);
+    }
+
+    fn appendJString(self: *OutputWriter, js: JString) Error!void {
+        @setRuntimeSafety(true);
+        if (js.bytes.len == 0) return;
+        if (self.bytes.items.len == 0 and self.single_js == null) {
+            if (js.bytes.len > self.max_bytes) return error.OutputLimitExceeded;
+            self.single_js = js;
+            return;
+        }
+        try self.flushSingle(js.bytes.len);
+        try self.appendJStringRaw(js);
+    }
+
+    fn materialize(self: *OutputWriter) Error!void {
+        try self.flushSingle(0);
     }
 
     fn toJString(self: *OutputWriter) Error!JString {
         @setRuntimeSafety(true);
+        if (self.single_js) |js| {
+            return .{
+                .bytes = js.bytes,
+                .uniform_origin = js.uniform_origin,
+                .runs = js.runs,
+            };
+        }
         const raw = self.bytes.items;
         if (raw.len == 0) return JString.fromLiteral("");
         if (self.spans.items.len == 1) {
@@ -785,8 +858,9 @@ fn concatJStrings(arena: std.mem.Allocator, a: JString, b: JString, max_len: usi
     const total = std.math.add(usize, a.bytes.len, b.bytes.len) catch return error.OutputLimitExceeded;
     if (total > max_len) return error.OutputLimitExceeded;
     var w = OutputWriter{ .alloc = arena, .max_bytes = max_len };
-    try w.appendJString(a);
-    try w.appendJString(b);
+    try w.bytes.ensureTotalCapacityPrecise(arena, total);
+    try w.appendJStringRaw(a);
+    try w.appendJStringRaw(b);
     return w.toJString();
 }
 
@@ -2768,6 +2842,22 @@ pub const Template = struct {
         };
         if (flow != .normal) return error.SyntaxError;
 
+        if (out.single_js) |js| {
+            const owned_text = try allocator.dupe(u8, js.bytes);
+            errdefer allocator.free(owned_text);
+            if (js.bytes.len == 0) {
+                return .{ .text = owned_text, .spans = &.{} };
+            }
+            if (js.runs.len == 0) {
+                const owned_spans = try allocator.alloc(PromptSpan, 1);
+                owned_spans[0] = .{ .start = 0, .len = js.bytes.len, .origin = js.uniform_origin };
+                return .{ .text = owned_text, .spans = owned_spans };
+            }
+            try out.materialize();
+            const owned_spans = try allocator.dupe(PromptSpan, out.spans.items);
+            return .{ .text = owned_text, .spans = owned_spans };
+        }
+
         const owned_text = try allocator.dupe(u8, out.bytes.items);
         errdefer allocator.free(owned_text);
         const owned_spans = try allocator.dupe(PromptSpan, out.spans.items);
@@ -4720,6 +4810,123 @@ const Evaluator = struct {
         @setRuntimeSafety(true);
         const hex = "0123456789abcdef";
         try w.appendSlice("\"", .template);
+
+        // Fast SIMD bulk-copy path for uniform-origin strings (99.9% of tool schemas & JSON strings).
+        if (s.runs.len == 0) {
+            const orig = s.uniform_origin;
+            const V16 = @Vector(16, u8);
+            const v_space: V16 = @splat(0x20);
+            const v_del: V16 = @splat(0x7F);
+            const v_quote: V16 = @splat('"');
+            const v_bslash: V16 = @splat('\\');
+
+            var pos: usize = 0;
+            var run_start: usize = 0;
+            var step_acc: usize = 0;
+            while (pos < s.bytes.len) {
+                while (pos + 16 <= s.bytes.len) {
+                    const chunk: V16 = s.bytes[pos..][0..16].*;
+                    const slow = (chunk < v_space) | (chunk >= v_del) | (chunk == v_quote) | (chunk == v_bslash);
+                    const mask: u16 = @bitCast(slow);
+                    if (mask == 0) {
+                        pos += 16;
+                        step_acc += 16;
+                        if (step_acc >= 64) {
+                            step_acc = 0;
+                            try self.step();
+                        }
+                        continue;
+                    }
+                    pos += @ctz(mask);
+                    break;
+                }
+                if (pos >= s.bytes.len) break;
+                const b0 = s.bytes[pos];
+                if (b0 >= 0x20 and b0 < 0x7F and b0 != '"' and b0 != '\\') {
+                    pos += 1;
+                    step_acc += 1;
+                    if (step_acc >= 64) {
+                        step_acc = 0;
+                        try self.step();
+                    }
+                    continue;
+                }
+                if (pos > run_start) {
+                    try w.appendSlice(s.bytes[run_start..pos], orig);
+                }
+                const ch = decodeUtf8At(s.bytes, pos);
+                if (ch.len == 0) {
+                    run_start = pos;
+                    break;
+                }
+                if (!ch.valid) {
+                    var esc = [6]u8{ '\\', 'u', '0', '0', hex[(b0 >> 4) & 0xF], hex[b0 & 0xF] };
+                    try w.appendSlice(&esc, orig);
+                    pos += 1;
+                    run_start = pos;
+                    continue;
+                }
+                const cp = ch.cp;
+                switch (cp) {
+                    '"' => try w.appendSlice("\\\"", orig),
+                    '\\' => try w.appendSlice("\\\\", orig),
+                    0x08 => try w.appendSlice("\\b", orig),
+                    0x0C => try w.appendSlice("\\f", orig),
+                    '\n' => try w.appendSlice("\\n", orig),
+                    '\r' => try w.appendSlice("\\r", orig),
+                    '\t' => try w.appendSlice("\\t", orig),
+                    0x00...0x07, 0x0B, 0x0E...0x1F => {
+                        const b: u8 = @intCast(cp);
+                        var esc = [6]u8{ '\\', 'u', '0', '0', hex[(b >> 4) & 0xF], hex[b & 0xF] };
+                        try w.appendSlice(&esc, orig);
+                    },
+                    else => {
+                        if (ensure_ascii and cp >= 0x7F) {
+                            if (cp <= 0xFFFF) {
+                                var esc = [6]u8{
+                                    '\\',
+                                    'u',
+                                    hex[(cp >> 12) & 0xF],
+                                    hex[(cp >> 8) & 0xF],
+                                    hex[(cp >> 4) & 0xF],
+                                    hex[cp & 0xF],
+                                };
+                                try w.appendSlice(&esc, orig);
+                            } else {
+                                const u = cp - 0x10000;
+                                const hi: u16 = @intCast(0xD800 + (u >> 10));
+                                const lo: u16 = @intCast(0xDC00 + (u & 0x3FF));
+                                var esc = [12]u8{
+                                    '\\',
+                                    'u',
+                                    hex[(hi >> 12) & 0xF],
+                                    hex[(hi >> 8) & 0xF],
+                                    hex[(hi >> 4) & 0xF],
+                                    hex[hi & 0xF],
+                                    '\\',
+                                    'u',
+                                    hex[(lo >> 12) & 0xF],
+                                    hex[(lo >> 8) & 0xF],
+                                    hex[(lo >> 4) & 0xF],
+                                    hex[lo & 0xF],
+                                };
+                                try w.appendSlice(&esc, orig);
+                            }
+                        } else {
+                            try w.appendSlice(s.bytes[pos .. pos + ch.len], orig);
+                        }
+                    },
+                }
+                pos += ch.len;
+                run_start = pos;
+            }
+            if (s.bytes.len > run_start) {
+                try w.appendSlice(s.bytes[run_start..s.bytes.len], orig);
+            }
+            try w.appendSlice("\"", .template);
+            return;
+        }
+
         var cursor = OriginCursor.init(s);
         var pos: usize = 0;
         while (pos < s.bytes.len) {
@@ -4964,15 +5171,26 @@ const Evaluator = struct {
                 }
             }
             if (right) {
-                var pos = start;
-                var last_keep = start;
-                while (pos < end) {
-                    const ch = decodeUtf8At(s.bytes, pos);
-                    if (ch.len == 0) break;
-                    if (!containsCodepoint(chars, ch.cp)) last_keep = pos + ch.len;
-                    pos += ch.len;
+                while (end > start) {
+                    const last = s.bytes[end - 1];
+                    if (last < 0x80) {
+                        if (!containsCodepoint(chars, last)) break;
+                        end -= 1;
+                        continue;
+                    }
+                    var cs = end - 1;
+                    var cont: usize = 0;
+                    while (cs > start and (s.bytes[cs] & 0xC0) == 0x80 and cont < 3) : (cont += 1) {
+                        cs -= 1;
+                    }
+                    const ch = decodeUtf8At(s.bytes, cs);
+                    if (ch.valid and cs + ch.len == end and containsCodepoint(chars, ch.cp)) {
+                        end = cs;
+                        continue;
+                    }
+                    if (!containsCodepoint(chars, last)) break;
+                    end -= 1;
                 }
-                end = last_keep;
             }
         } else {
             if (left) start = trimLeftPythonSpace(s.bytes);
@@ -4983,10 +5201,11 @@ const Evaluator = struct {
 
     fn replaceJString(self: *Evaluator, s: JString, old_s: JString, new_s: JString, count_opt: ?i64) Error!JString {
         @setRuntimeSafety(true);
-        var w = OutputWriter{ .alloc = self.arena, .max_bytes = self.opts.limits.max_string_bytes };
         const max_repl: ?usize = if (count_opt) |c| (if (c < 0) null else @as(usize, @intCast(c))) else null;
+        if (max_repl != null and max_repl.? == 0) return s;
 
         if (old_s.bytes.len == 0) {
+            var w = OutputWriter{ .alloc = self.arena, .max_bytes = self.opts.limits.max_string_bytes };
             // Python `"".replace("", new)` inserts `new` between every codepoint.
             var pos: usize = 0;
             var repls: usize = 0;
@@ -5004,18 +5223,26 @@ const Evaluator = struct {
             return w.toJString();
         }
 
+        // Fast zero-copy path: if `old_s` does not occur at all (the 99.9% case for
+        // chat-template escaping filters on 10K-16K prompts), return `s` directly!
+        const first_hit = try kmpFind(self.arena, s.bytes, old_s.bytes, 0, &self.steps, self.opts.limits.max_render_steps);
+        const first_idx = first_hit orelse return s;
+
+        var w = OutputWriter{ .alloc = self.arena, .max_bytes = self.opts.limits.max_string_bytes };
+        try w.bytes.ensureTotalCapacity(self.arena, @min(s.bytes.len, self.opts.limits.max_string_bytes));
         var pos: usize = 0;
         var repls: usize = 0;
-        while (pos <= s.bytes.len) {
-            if (max_repl != null and repls >= max_repl.?) break;
-            const found = try kmpFind(self.arena, s.bytes, old_s.bytes, pos, &self.steps, self.opts.limits.max_render_steps);
-            const idx = found orelse break;
+        var next_idx: ?usize = first_idx;
+        while (next_idx) |idx| {
             if (idx > pos) {
                 try w.appendJString(try sliceJStringBytes(self.arena, s, pos, idx));
             }
             try w.appendJString(new_s);
             pos = idx + old_s.bytes.len;
             repls += 1;
+            if (max_repl != null and repls >= max_repl.?) break;
+            if (pos > s.bytes.len) break;
+            next_idx = try kmpFind(self.arena, s.bytes, old_s.bytes, pos, &self.steps, self.opts.limits.max_render_steps);
         }
         if (pos < s.bytes.len) {
             try w.appendJString(try sliceJStringBytes(self.arena, s, pos, s.bytes.len));

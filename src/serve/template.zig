@@ -71,6 +71,11 @@ pub const ToolDefinition = struct {
     description: []const u8 = "",
     parameters_json: []const u8 = "{}",
     raw_json: ?[]const u8 = null,
+    /// Optional borrowed parsed JSON value for the full tool entry (eliminates redundant
+    /// JSON serialize -> re-parse round-trips on the HTTP chat request hot path).
+    raw_value: ?std.json.Value = null,
+    /// Optional borrowed parsed JSON value for `function.parameters`.
+    parameters_value: ?std.json.Value = null,
 };
 
 pub const ToolChoice = union(enum) {
@@ -153,6 +158,15 @@ pub const ChatTemplate = struct {
     compiled: jinja.Template,
     bos_token: ?[]u8 = null,
     eos_token: ?[]u8 = null,
+    cached_xml_tool_calls: bool = false,
+    cached_multimodal_content: bool = false,
+    cached_effort_off: bool = false,
+    cached_effort_none: bool = false,
+    cached_effort_minimal: bool = false,
+    cached_effort_low: bool = false,
+    cached_effort_medium: bool = false,
+    cached_effort_high: bool = false,
+    cached_effort_xhigh: bool = false,
 
     pub fn compileSource(
         allocator: std.mem.Allocator,
@@ -169,11 +183,24 @@ pub const ChatTemplate = struct {
         const owned_eos = if (eos_token) |e| try allocator.dupe(u8, e) else null;
         errdefer if (owned_eos) |e| allocator.free(e);
 
+        const stmts = compiled.stmts;
         return .{
             .allocator = allocator,
             .compiled = compiled,
             .bos_token = owned_bos,
             .eos_token = owned_eos,
+            .cached_xml_tool_calls = astStmtsContainLiteral(stmts, "<function=") or
+                astStmtsContainLiteral(stmts, "<atem:function_calls>"),
+            .cached_multimodal_content = astStmtsContainLiteral(stmts, "<|image_pad|>") or
+                astStmtsContainLiteral(stmts, "<|patch|>") or
+                astStmtsContainLiteral(stmts, "image_url"),
+            .cached_effort_off = astStmtsContainExactStrLit(stmts, "off"),
+            .cached_effort_none = astStmtsContainExactStrLit(stmts, "none"),
+            .cached_effort_minimal = astStmtsContainExactStrLit(stmts, "minimal"),
+            .cached_effort_low = astStmtsContainExactStrLit(stmts, "low"),
+            .cached_effort_medium = astStmtsContainExactStrLit(stmts, "medium"),
+            .cached_effort_high = astStmtsContainExactStrLit(stmts, "high"),
+            .cached_effort_xhigh = astStmtsContainExactStrLit(stmts, "xhigh"),
         };
     }
 
@@ -191,18 +218,16 @@ pub const ChatTemplate = struct {
 
     /// Walks the compiled Jinja AST (never raw source, so comments cannot trigger false positives)
     /// to detect XML tool-call templates such as Qwen3.8/Qwen4 (`<function=`) and Muse Glimmer 1.5
-    /// (`<atem:function_calls>`).
+    /// (`<atem:function_calls>`). Precomputed once at compile time.
     pub fn usesXmlToolCalls(self: *const ChatTemplate) bool {
-        return astStmtsContainLiteral(self.compiled.stmts, "<function=") or
-            astStmtsContainLiteral(self.compiled.stmts, "<atem:function_calls>");
+        return self.cached_xml_tool_calls;
     }
 
     /// Walks the compiled Jinja AST to detect multimodal chat templates (such as Qwen3.8-27B /
     /// Qwen3.5 / Muse Glimmer 1.5) that accept OpenAI list-typed `message.content` parts.
+    /// Precomputed once at compile time.
     pub fn supportsMultimodalContent(self: *const ChatTemplate) bool {
-        return astStmtsContainLiteral(self.compiled.stmts, "<|image_pad|>") or
-            astStmtsContainLiteral(self.compiled.stmts, "<|patch|>") or
-            astStmtsContainLiteral(self.compiled.stmts, "image_url");
+        return self.cached_multimodal_content;
     }
 
     /// Normalizes OpenAI `reasoning_effort` aliases (`none`/`minimal`/`medium`/`high`/`xhigh`)
@@ -210,30 +235,30 @@ pub const ChatTemplate = struct {
     /// while Qwen4 accepts `off`/`low`/`high`).
     pub fn normalizeReasoningEffort(self: *const ChatTemplate, raw: []const u8) []const u8 {
         if (std.ascii.eqlIgnoreCase(raw, "none") or std.ascii.eqlIgnoreCase(raw, "off")) {
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "off")) return "off";
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "none")) return "none";
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "low")) return "low";
+            if (self.cached_effort_off) return "off";
+            if (self.cached_effort_none) return "none";
+            if (self.cached_effort_low) return "low";
             return raw;
         }
         if (std.ascii.eqlIgnoreCase(raw, "minimal")) {
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "minimal")) return "minimal";
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "low")) return "low";
+            if (self.cached_effort_minimal) return "minimal";
+            if (self.cached_effort_low) return "low";
             return raw;
         }
         if (std.ascii.eqlIgnoreCase(raw, "medium")) {
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "medium")) return "medium";
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "high")) return "high";
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "xhigh")) return "xhigh";
+            if (self.cached_effort_medium) return "medium";
+            if (self.cached_effort_high) return "high";
+            if (self.cached_effort_xhigh) return "xhigh";
             return raw;
         }
         if (std.ascii.eqlIgnoreCase(raw, "high")) {
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "high")) return "high";
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "xhigh")) return "xhigh";
+            if (self.cached_effort_high) return "high";
+            if (self.cached_effort_xhigh) return "xhigh";
             return raw;
         }
         if (std.ascii.eqlIgnoreCase(raw, "xhigh")) {
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "xhigh")) return "xhigh";
-            if (astStmtsContainExactStrLit(self.compiled.stmts, "high")) return "high";
+            if (self.cached_effort_xhigh) return "xhigh";
+            if (self.cached_effort_high) return "high";
             return raw;
         }
         return raw;
@@ -787,6 +812,8 @@ fn renderTemplateOnce(
                 }
             }
             try md.putStr(ca, "content", .{ .list = part_list });
+        } else if (msg.parts.len == 0) {
+            try md.putStr(ca, "content", .{ .string = jinja.JString.fromOrigin(msg.content, msg_origin) });
         } else {
             var content_buf: std.ArrayList(u8) = .empty;
             try appendMessageText(ca, &content_buf, msg);
@@ -846,6 +873,10 @@ fn renderTemplateOnce(
         const tool_list = try ca.create(jinja.JList);
         tool_list.* = .{};
         for (tools) |tool| {
+            if (tool.raw_value) |rv| {
+                try tool_list.items.append(ca, try jinja.valueFromJson(ca, rv, .input));
+                continue;
+            }
             if (tool.raw_json) |raw| {
                 const trimmed_raw = std.mem.trim(u8, raw, " \t\r\n");
                 if (trimmed_raw.len > 0) {

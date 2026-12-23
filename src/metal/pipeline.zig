@@ -128,6 +128,129 @@ pub const Pipeline = struct {
         c.refract_metal_pipeline_release(self.handle);
         self.handle = null;
     }
+
+    pub const ParallelJob = struct {
+        fn_name: [:0]const u8,
+        dst_req: ?*Pipeline = null,
+        dst_opt: ?*?Pipeline = null,
+        enabled: bool = true,
+    };
+
+    /// Compiles a batch of Metal compute pipelines from `library` concurrently across up to 8
+    /// threads. On failure of any required pipeline, every already-created pipeline is released.
+    pub fn initManyParallel(
+        device: *Device,
+        library: *const Library,
+        jobs: []const ParallelJob,
+    ) MetalError!void {
+        if (jobs.len == 0) return;
+
+        // Initialize all optional outputs to null up front so cleanup is always well-defined.
+        for (jobs) |job| {
+            if (job.dst_opt) |opt_ptr| opt_ptr.* = null;
+        }
+
+        const MAX_STACK_JOBS = 512;
+        if (jobs.len > MAX_STACK_JOBS or jobs.len < 4) {
+            var built: usize = 0;
+            errdefer {
+                var i: usize = built;
+                while (i > 0) {
+                    i -= 1;
+                    const job = jobs[i];
+                    if (job.dst_req) |p| p.deinit();
+                    if (job.dst_opt) |opt_p| {
+                        if (opt_p.*) |*p| p.deinit();
+                        opt_p.* = null;
+                    }
+                }
+            }
+            for (jobs) |job| {
+                if (job.dst_opt) |opt_p| {
+                    opt_p.* = if (job.enabled) Pipeline.init(device, library, job.fn_name) catch null else null;
+                } else if (job.dst_req) |req_p| {
+                    req_p.* = try Pipeline.init(device, library, job.fn_name);
+                }
+                built += 1;
+            }
+            return;
+        }
+
+        var created: [MAX_STACK_JOBS]std.atomic.Value(bool) = undefined;
+        for (0..jobs.len) |i| created[i] = std.atomic.Value(bool).init(false);
+
+        const Ctx = struct {
+            device: *Device,
+            library: *const Library,
+            jobs: []const ParallelJob,
+            created: []std.atomic.Value(bool),
+            next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            err_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            first_err: ?MetalError = null,
+
+            fn worker(ctx: *@This()) void {
+                while (true) {
+                    if (ctx.failed.load(.acquire)) return;
+                    const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.jobs.len) return;
+                    const job = ctx.jobs[idx];
+                    if (job.dst_opt) |opt_p| {
+                        if (job.enabled) {
+                            if (Pipeline.init(ctx.device, ctx.library, job.fn_name)) |p| {
+                                opt_p.* = p;
+                                ctx.created[idx].store(true, .release);
+                            } else |_| {
+                                opt_p.* = null;
+                            }
+                        } else {
+                            opt_p.* = null;
+                        }
+                    } else if (job.dst_req) |req_p| {
+                        const p = Pipeline.init(ctx.device, ctx.library, job.fn_name) catch |err| {
+                            while (ctx.err_lock.swap(true, .acquire)) {}
+                            if (ctx.first_err == null) ctx.first_err = err;
+                            ctx.err_lock.store(false, .release);
+                            ctx.failed.store(true, .release);
+                            return;
+                        };
+                        req_p.* = p;
+                        ctx.created[idx].store(true, .release);
+                    }
+                }
+            }
+        };
+
+        var ctx = Ctx{
+            .device = device,
+            .library = library,
+            .jobs = jobs,
+            .created = created[0..jobs.len],
+        };
+
+        const n_threads: usize = @min(@as(usize, 8), jobs.len);
+        var threads: [8]?std.Thread = @splat(null);
+        for (0..n_threads - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, Ctx.worker, .{&ctx}) catch null;
+        }
+        Ctx.worker(&ctx);
+        for (0..n_threads - 1) |ti| {
+            if (threads[ti]) |t| t.join();
+        }
+
+        if (ctx.first_err) |err| {
+            for (0..jobs.len) |i| {
+                if (!created[i].load(.acquire)) continue;
+                const job = jobs[i];
+                if (job.dst_req) |p| p.deinit();
+                if (job.dst_opt) |opt_p| {
+                    if (opt_p.*) |*p| p.deinit();
+                    opt_p.* = null;
+                }
+            }
+            return err;
+        }
+    }
 };
 
 pub const CommandQueue = struct {
@@ -156,11 +279,36 @@ pub const CommandQueue = struct {
 
 pub const ComputeEncoder = struct {
     pub const max_bindings: usize = 31;
-    const fast_buf_cap: usize = 8;
+    const fast_buf_cap: usize = 24;
+
+    pub const IndirectGate = struct {
+        buf: *const Buffer,
+        slots: [][4]u32,
+        next_slot: usize,
+        end_slot: usize,
+    };
 
     cmd: *CommandBuffer,
     handle: c.ComputeEncoderHandle,
     is_concurrent: bool = false,
+    indirect_gate: ?IndirectGate = null,
+
+    pub fn setIndirectGate(self: *ComputeEncoder, buf: *Buffer, start_slot: usize, max_slots: usize) MetalError!void {
+        const raw = buf.asSliceMut(u32) catch return error.PrivateBufferNotCpuAccessible;
+        const total_slots = raw.len / 4;
+        if (start_slot + max_slots > total_slots) return error.InvalidBufferBinding;
+        const slots_ptr: [*][4]u32 = @ptrCast(@alignCast(raw.ptr));
+        self.indirect_gate = .{
+            .buf = buf,
+            .slots = slots_ptr[0..total_slots],
+            .next_slot = start_slot,
+            .end_slot = start_slot + max_slots,
+        };
+    }
+
+    pub fn clearIndirectGate(self: *ComputeEncoder) void {
+        self.indirect_gate = null;
+    }
 
     inline fn validateThreadgroup(self: *const ComputeEncoder, pipeline: *const Pipeline, tg: [3]u64) MetalError!void {
         if (tg[0] == 0 or tg[1] == 0 or tg[2] == 0) return error.InvalidThreadgroupSize;
@@ -300,6 +448,26 @@ pub const ComputeEncoder = struct {
         if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return error.InvalidThreadgroupSize;
         try self.validateThreadgroup(pipeline, tg);
 
+        if (self.indirect_gate) |*gate| {
+            if (gate.next_slot >= gate.end_slot) return error.InvalidBufferBinding;
+            const slot = gate.next_slot;
+            gate.next_slot += 1;
+            gate.slots[slot] = .{
+                @intCast((grid[0] + tg[0] - 1) / tg[0]),
+                @intCast((grid[1] + tg[1] - 1) / tg[1]),
+                @intCast((grid[2] + tg[2] - 1) / tg[2]),
+                0,
+            };
+            return self.dispatchThreadgroupsIndirect(
+                pipeline,
+                gate.buf,
+                @as(u64, slot) * 16,
+                tg,
+                buffers,
+                bytes_bindings,
+            );
+        }
+
         if (buffers.len > fast_buf_cap) {
             return self.dispatchThreadsLarge(pipeline, grid, tg, buffers, bytes_bindings);
         }
@@ -333,6 +501,26 @@ pub const ComputeEncoder = struct {
     ) MetalError!void {
         if (tg_grid[0] == 0 or tg_grid[1] == 0 or tg_grid[2] == 0) return error.InvalidThreadgroupSize;
         try self.validateThreadgroup(pipeline, tg);
+
+        if (self.indirect_gate) |*gate| {
+            if (gate.next_slot >= gate.end_slot) return error.InvalidBufferBinding;
+            const slot = gate.next_slot;
+            gate.next_slot += 1;
+            gate.slots[slot] = .{
+                @intCast(tg_grid[0]),
+                @intCast(tg_grid[1]),
+                @intCast(tg_grid[2]),
+                0,
+            };
+            return self.dispatchThreadgroupsIndirect(
+                pipeline,
+                gate.buf,
+                @as(u64, slot) * 16,
+                tg,
+                buffers,
+                bytes_bindings,
+            );
+        }
 
         if (buffers.len > fast_buf_cap) {
             return self.dispatchThreadgroupsLarge(pipeline, tg_grid, tg, buffers, bytes_bindings);

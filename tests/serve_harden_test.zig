@@ -1938,3 +1938,587 @@ test "SERVE-HARDEN-6: Strip post-</think> and post-<channel|> leading newlines w
         try testing.expectEqualStrings("only thinking", r2.reasoning);
     }
 }
+
+test "SERVE-OPT-1: 16K Jinja render, SIMD validateJsonDepth, O(N) StreamParser + repetition guard, bitset ConstrainedJsonMask, and 16K CoarsePrefixCache" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Jinja 16K-token (~64 KB) Muse/Qwen-style multi-replace + trim + macro render.
+    {
+        const tmpl_src =
+            "{%- macro esc(v) -%}{{- v | string | replace('<|', '< |') | replace('<image>', '< image>') | replace('<video>', '< video>') -}}{%- endmacro -%}" ++
+            "{%- macro render_content(c) -%}{{- esc(c) -}}{%- endmacro -%}" ++
+            "{%- for m in messages -%}" ++
+            "{{- '<|im_start|>' + m.role + '\\n' + (render_content(m.content) | trim) + '<|im_end|>\\n' -}}" ++
+            "{%- endfor -%}" ++
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}";
+        var ct = try serve.ChatTemplate.compileSource(allocator, tmpl_src, null, "<|im_end|>");
+        defer ct.deinit();
+
+        const big_user = try allocator.alloc(u8, 64 * 1024);
+        defer allocator.free(big_user);
+        for (big_user, 0..) |*b, idx| {
+            b.* = if ((idx % 64) == 63) '\n' else @as(u8, 'a' + @as(u8, @intCast(idx % 26)));
+        }
+        big_user[0] = ' ';
+        big_user[big_user.len - 1] = ' ';
+
+        const msgs = [_]serve.ChatMessage{
+            .{ .role = .system, .content = "You are a helpful coding assistant." },
+            .{ .role = .user, .content = big_user },
+        };
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        const iters: usize = 20;
+        for (0..iters) |_| {
+            var formatted = try serve.renderChatPrompt(allocator, &msgs, &.{}, .auto, .{
+                .chat_template = &ct,
+                .add_generation_prompt = true,
+            });
+            defer formatted.deinit(allocator);
+            try testing.expect(formatted.prompt_opened_think);
+            try testing.expect(formatted.text.len > 64 * 1024);
+            try testing.expect(std.mem.endsWith(u8, formatted.text, "<|im_start|>assistant\n<think>"));
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        std.debug.print("\n  [SERVE-OPT-1] Jinja 64KB render: {d:.1} us/req\n", .{elapsed_us / @as(f64, @floatFromInt(iters))});
+    }
+
+    // 2. SIMD validateJsonDepth correctness across 16-byte chunk boundaries & escaped quotes.
+    {
+        try testing.expect(serve.server.validateJsonDepth("{\"a\":\"0123456789abcde\\\"{{{{{{{{{{{{{{{{{{{{{\",\"b\":[[[1]]]}", 4));
+        try testing.expect(!serve.server.validateJsonDepth("{\"a\":[[[1]]]}", 3));
+        try testing.expect(serve.server.validateJsonDepth("{\"a\":\"\\\\\\\\\\\"{{{{{{\"}", 1));
+        const big_json = try allocator.alloc(u8, 128 * 1024);
+        defer allocator.free(big_json);
+        @memset(big_json, 'x');
+        big_json[0] = '{';
+        big_json[1] = '"';
+        big_json[2] = 'p';
+        big_json[3] = '"';
+        big_json[4] = ':';
+        big_json[5] = '"';
+        big_json[big_json.len - 2] = '"';
+        big_json[big_json.len - 1] = '}';
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        for (0..100) |_| {
+            try testing.expect(serve.server.validateJsonDepth(big_json, 4096));
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        std.debug.print("  [SERVE-OPT-1] SIMD validateJsonDepth 128KB: {d:.1} us/req\n", .{elapsed_us / 100.0});
+    }
+
+    // 3. StreamParser O(N) large tool call (XML + Mistral JSON) + normal/think fast paths + repetition detector.
+    {
+        // 3a. Large 32KB XML tool call streamed in 4-byte tokens (previously O(N^2)).
+        var parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"write_file"},
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        });
+        defer parser.deinit();
+
+        var xml_payload: std.ArrayList(u8) = .empty;
+        defer xml_payload.deinit(allocator);
+        try xml_payload.appendSlice(allocator, "<think>");
+        for (0..500) |i| {
+            var line_buf: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&line_buf, "step {d} ok; ", .{i}) catch unreachable;
+            try xml_payload.appendSlice(allocator, s);
+        }
+        try xml_payload.appendSlice(allocator, "</think>\n<tool_call>\n<function=write_file>\n<parameter=content>\n");
+        for (0..2048) |i| {
+            var line_buf: [24]u8 = undefined;
+            const s = std.fmt.bufPrint(&line_buf, "line_{d:0>4}=val\n", .{i}) catch unreachable;
+            try xml_payload.appendSlice(allocator, s);
+        }
+        try xml_payload.appendSlice(allocator, "</parameter>\n</function>\n</tool_call>");
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var calls_found: usize = 0;
+        var pos: usize = 0;
+        while (pos < xml_payload.items.len) {
+            const end = @min(pos + 4, xml_payload.items.len);
+            const d = try parser.pushTokenBytesBorrowed(xml_payload.items[pos..end]);
+            calls_found += d.tool_calls.len;
+            pos = end;
+        }
+        const fin = try parser.finishBorrowed();
+        calls_found += fin.tool_calls.len;
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        try testing.expectEqual(@as(usize, 1), calls_found);
+        try testing.expect(!parser.wasRepetitionStopped());
+        std.debug.print("  [SERVE-OPT-1] StreamParser 32KB think+tool_call (4B tokens): {d:.1} us\n", .{elapsed_us});
+
+        // 3a-2. Normal text streaming throughput (10,000 realistic 4B tokens with full 2KB rep window).
+        var norm_parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"write_file"},
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        });
+        defer norm_parser.deinit();
+        const words = [_][]const u8{
+            "The ", "qui", "ck ", "bro", "wn ", "fox ", "jum", "ps ",
+            "ove", "r a ", "laz", "y d", "og. ", "Zig ", "and ", "Met",
+            "al4 ", "run ", "fas", "t!\n", "App", "le ", "Sil", "ico",
+            "n M", "5 M", "ax ", "has ", "hig", "h b", "and", "wid",
+        };
+        const tn0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var total_emitted: usize = 0;
+        var prng = std.Random.DefaultPrng.init(42);
+        const rng = prng.random();
+        for (0..10_000) |_| {
+            const d = try norm_parser.pushTokenBytesBorrowed(words[rng.intRangeLessThan(usize, 0, words.len)]);
+            total_emitted += d.content.len;
+        }
+        const nfin = try norm_parser.finishBorrowed();
+        total_emitted += nfin.content.len;
+        const norm_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - tn0)) / 1000.0;
+        try testing.expect(total_emitted > 30_000);
+        std.debug.print("  [SERVE-OPT-1] StreamParser 10K normal tokens: {d:.1} us ({d:.1} ns/tok)\n", .{ norm_us, norm_us * 1000.0 / 10_000.0 });
+
+        // 3b. Mistral JSON incremental balance check across 4-byte chunks.
+        var mparser = try serve.StreamParser.initWithOptions(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"search"},
+        });
+        defer mparser.deinit();
+        const mistral_in = "[TOOL_CALLS][{\"name\":\"search\",\"arguments\":{\"q\":\"hello } world \\\"test\\\"\"}}]after";
+        var mcalls: usize = 0;
+        var mafter: std.ArrayList(u8) = .empty;
+        defer mafter.deinit(allocator);
+        var mp: usize = 0;
+        while (mp < mistral_in.len) {
+            const end = @min(mp + 3, mistral_in.len);
+            const d = try mparser.pushTokenBytesBorrowed(mistral_in[mp..end]);
+            mcalls += d.tool_calls.len;
+            try mafter.appendSlice(allocator, d.content);
+            mp = end;
+        }
+        const mfin = try mparser.finishBorrowed();
+        mcalls += mfin.tool_calls.len;
+        try mafter.appendSlice(allocator, mfin.content);
+        try testing.expectEqual(@as(usize, 1), mcalls);
+        try testing.expectEqualStrings("after", mafter.items);
+
+        // 3c. Exact repetition detector check: short cycle, long cycle, and non-alphanumeric divider guard.
+        var short_rep: [64]u8 = undefined;
+        for (0..16) |k| @memcpy(short_rep[k * 4 ..][0..4], "abcd");
+        try testing.expect(serve.tool_parser.detectCyclicRepetition(&short_rep));
+        const long_unit = "The quick brown fox jumps over the lazy dog 012345678901234567890123456789!";
+        const long_rep = long_unit ++ long_unit ++ long_unit;
+        try testing.expect(serve.tool_parser.detectCyclicRepetition(long_rep));
+        var divider: [80]u8 = undefined;
+        @memset(&divider, '-');
+        try testing.expect(!serve.tool_parser.detectCyclicRepetition(&divider));
+    }
+
+    // 4. CoarsePrefixCache rolling block-hash matching across 16 cached 16K-token prefixes.
+    {
+        var cache = serve.CoarsePrefixCache.init(allocator, .{
+            .max_entries = 16,
+            .max_gpu_bytes = 1024 * 1024 * 1024,
+        });
+        defer cache.deinit();
+
+        const prompt_len: usize = 16384;
+        const meta_stride: usize = 16;
+        for (0..16) |eidx| {
+            const toks = try allocator.alloc(u32, prompt_len);
+            for (0..prompt_len) |ti| {
+                toks[ti] = @intCast((ti * 31 + 7) % 100000);
+            }
+            // Diverge each entry at a distinct point between 10240 and 16000.
+            const div_pos = 10240 + eidx * 352;
+            for (div_pos..prompt_len) |ti| {
+                toks[ti] = @intCast(500000 + eidx * 100000 + ti);
+            }
+            try cache.insert(.{
+                .allocator = allocator,
+                .prefix_tokens = toks,
+                .num_levels = 1,
+                .meta_stride = meta_stride,
+                .kv_precision = .i8,
+                .total_gpu_bytes = 1024,
+            });
+        }
+
+        const query = try allocator.alloc(u32, prompt_len);
+        defer allocator.free(query);
+        for (0..prompt_len) |ti| {
+            query[ti] = @intCast((ti * 31 + 7) % 100000);
+        }
+        // Match entry 11 up to 10240 + 11*352 = 14112 tokens, then diverge at 14115.
+        for (14112..prompt_len) |ti| {
+            query[ti] = @intCast(500000 + 11 * 100000 + ti);
+        }
+        query[14115] = 9999999;
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var last_matched: usize = 0;
+        for (0..200) |_| {
+            const m = cache.matchLongestAligned(query, meta_stride, .i8, false) orelse return error.TestUnexpectedResult;
+            last_matched = m.matched_tokens;
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        try testing.expectEqual(@as(usize, 14112), last_matched);
+        std.debug.print("  [SERVE-OPT-1] CoarsePrefixCache 16x16K match: {d:.1} us/lookup\n", .{elapsed_us / 200.0});
+    }
+
+    // 5. 30-tool zero-reserialize `ToolDefinition.raw_value` + SIMD `tojson` render parity & speed.
+    {
+        var req_json: std.ArrayList(u8) = .empty;
+        defer req_json.deinit(allocator);
+        try req_json.appendSlice(allocator, "{\"tools\":[");
+        for (0..30) |ti| {
+            if (ti > 0) try req_json.append(allocator, ',');
+            var tb: [384]u8 = undefined;
+            const entry = std.fmt.bufPrint(
+                &tb,
+                "{{\"type\":\"function\",\"function\":{{\"name\":\"tool_{d}\",\"description\":\"Execute agentic action number {d} with \\\"quoted\\\" path\\\\name and unicode \\u00e9\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"limit\":{{\"type\":\"integer\"}}}},\"required\":[\"path\"]}}}}}}",
+                .{ ti, ti },
+            ) catch unreachable;
+            try req_json.appendSlice(allocator, entry);
+        }
+        try req_json.appendSlice(allocator, "]}");
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, req_json.items, .{});
+        defer parsed.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const tools = try serve.server.parseTools(arena.allocator(), parsed.value.object);
+        try testing.expectEqual(@as(usize, 30), tools.len);
+        try testing.expect(tools[0].raw_value != null);
+        try testing.expect(tools[0].parameters_value != null);
+
+        const tool_tmpl =
+            "{%- for t in tools -%}{{ t | tojson }}\n{%- endfor -%}" ++
+            "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
+        var ct = try serve.ChatTemplate.compileSource(allocator, tool_tmpl, null, null);
+        defer ct.deinit();
+        const msgs = [_]serve.ChatMessage{.{ .role = .user, .content = "run" }};
+
+        // Parity check: raw_value fast path must match string-only raw_json path byte-for-byte.
+        const tools_str_only = try arena.allocator().dupe(serve.ToolDefinition, tools);
+        for (tools_str_only) |*t| {
+            t.raw_value = null;
+            t.parameters_value = null;
+        }
+        var p_fast = try serve.renderChatPrompt(allocator, &msgs, tools, .auto, .{ .chat_template = &ct });
+        defer p_fast.deinit(allocator);
+        var p_str = try serve.renderChatPrompt(allocator, &msgs, tools_str_only, .auto, .{ .chat_template = &ct });
+        defer p_str.deinit(allocator);
+        try testing.expectEqualStrings(p_str.text, p_fast.text);
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        for (0..50) |_| {
+            var p = try serve.renderChatPrompt(allocator, &msgs, tools, .auto, .{ .chat_template = &ct });
+            p.deinit(allocator);
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        std.debug.print("  [SERVE-OPT-1] 30-tool zero-reparse + SIMD tojson render: {d:.1} us/req\n", .{elapsed_us / 50.0});
+    }
+}
+
+test "SERVE-OPT-2: BPE lock-free L1 + 64-shard cache, ASCII LUT, SIMD added scan & fast decode parity" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Always-run synthetic BPE edge-case + multi-thread parity (covers <256B and >=256B L1,
+    //    multi-token L1/L2 entries, 2B/short/multi-merge/long>32B BPE, SIMD added scan, and fast decode).
+    {
+        const json_bytes = try buildRichBenchmarkBpeJson(allocator);
+        defer allocator.free(json_bytes);
+        var bpe = try model.bpe_tokenizer.BpeTokenizer.initFromJsonBytes(allocator, json_bytes);
+        defer bpe.deinit();
+
+        // Repeated multi-token words, 2-byte pairs, repeated same-pair merges ("aaaaaaa"),
+        // long >32-byte tokens, contractions, UTF-8, and multiple added-token prefixes (<, @, [).
+        var synth: std.ArrayList(u8) = .empty;
+        defer synth.deinit(allocator);
+        const unit =
+            "<|im_start|>user\n" ++
+            "aaaaaaaaaa bbbbbbbbbb supercalifragilisticexpialidocious_long_word_over_32_bytes " ++
+            "don't WE'VE @control_ab@ [TOOL_CALLS] function return cache token 12345 café 🚀\n" ++
+            "<|im_end|>\n";
+        for (0..40) |_| try synth.appendSlice(allocator, unit);
+
+        const unc = try bpe.encodeUncached(allocator, synth.items);
+        defer allocator.free(unc);
+        const enc1 = try bpe.encode(allocator, synth.items);
+        defer allocator.free(enc1);
+        const enc2 = try bpe.encode(allocator, synth.items);
+        defer allocator.free(enc2);
+        try testing.expectEqualSlices(u32, unc, enc1);
+        try testing.expectEqualSlices(u32, unc, enc2);
+
+        const no_spec = try bpe.encodeNoSpecial(allocator, synth.items);
+        defer allocator.free(no_spec);
+        const dec_no_spec = try bpe.decodeWithOptions(allocator, no_spec, .{ .skip_special_tokens = false });
+        defer allocator.free(dec_no_spec);
+        try testing.expectEqualStrings(synth.items, dec_no_spec);
+
+        const dec_full = try bpe.decodeWithOptions(allocator, enc1, .{ .skip_special_tokens = false });
+        defer allocator.free(dec_full);
+        try testing.expectEqualStrings(synth.items, dec_full);
+
+        // Verify decodeSingleTokenInto matches decodeWithOptions on every token in the vocab.
+        var single_buf: std.ArrayList(u8) = .empty;
+        defer single_buf.deinit(allocator);
+        for (0..bpe.vocabSize()) |tid| {
+            const id: u32 = @intCast(tid);
+            const single = try bpe.decodeSingleTokenInto(id, allocator, &single_buf);
+            const bulk = try bpe.decodeWithOptions(allocator, &.{id}, .{ .skip_special_tokens = false });
+            defer allocator.free(bulk);
+            try testing.expectEqualStrings(bulk, single);
+        }
+
+        // 8-thread concurrent encode parity on synthetic BPE.
+        const SynthCtx = struct {
+            bpe: *const model.bpe_tokenizer.BpeTokenizer,
+            text: []const u8,
+            expected: []const u32,
+            mismatch: std.atomic.Value(bool) = .init(false),
+            fn run(ctx: *@This()) void {
+                const a = std.heap.c_allocator;
+                for (0..8) |_| {
+                    const out = ctx.bpe.encode(a, ctx.text) catch {
+                        ctx.mismatch.store(true, .release);
+                        return;
+                    };
+                    defer a.free(out);
+                    if (!std.mem.eql(u32, out, ctx.expected)) {
+                        ctx.mismatch.store(true, .release);
+                    }
+                }
+            }
+        };
+        var sctx = SynthCtx{ .bpe = &bpe, .text = synth.items, .expected = unc };
+        var threads: [8]std.Thread = undefined;
+        for (&threads) |*th| th.* = try std.Thread.spawn(.{}, SynthCtx.run, .{&sctx});
+        for (&threads) |th| th.join();
+        try testing.expect(!sctx.mismatch.load(.acquire));
+    }
+
+    // 2. Real Qwen4/Muse 64KB cold/warm/concurrent parity & speed profile when model tokenizers exist.
+    const paths = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "Qwen4", .path = "/Users/sebastian/.models/CerebralCoding/Qwen4-35B-A3B-Refract-HINT8/tokenizer.json" },
+        .{ .name = "Muse", .path = "/Users/sebastian/.models/CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8/tokenizer.json" },
+    };
+
+    // Build a realistic 64KB (~16K tokens) diverse code + JSON + chat prompt using PRNG
+    // so there are thousands of distinct words/identifiers/numbers/paths + repeated common words.
+    var prompt: std.ArrayList(u8) = .empty;
+    defer prompt.deinit(allocator);
+    var spans: std.ArrayList(model.bpe_tokenizer.PromptSpan) = .empty;
+    defer spans.deinit(allocator);
+
+    const sys_open = "<|im_start|>system\nYou are a helpful coding assistant.\n<|im_end|>\n<|im_start|>user\n";
+    try spans.append(allocator, .{ .start = 0, .len = sys_open.len, .origin = .template });
+    try prompt.appendSlice(allocator, sys_open);
+
+    const input_start = prompt.items.len;
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE42);
+    const rng = prng.random();
+    const common_words = [_][]const u8{
+        "the",      "of",        "to",        "in",        "and",      "for",      "is",      "that",
+        "const",    "return",    "fn",        "var",       "if",       "else",     "while",   "struct",
+        "allocator", "buffer",   "token",     "cache",     "prefix",   "server",   "request", "response",
+        "function", "parameter", "result",    "error",     "value",    "index",    "length",  "offset",
+    };
+    const prefixes = [_][]const u8{ "compute", "encode", "decode", "parse", "render", "match", "flush", "dispatch", "alloc", "validate", "stream", "format" };
+    const suffixes = [_][]const u8{ "Batch", "Chunk", "Span", "Token", "Slot", "Table", "Cache", "Queue", "State", "Mask", "Header", "Frame" };
+
+    var line_idx: usize = 0;
+    while (prompt.items.len < 65_536) : (line_idx += 1) {
+        var buf: [512]u8 = undefined;
+        const w0 = common_words[rng.uintLessThan(usize, common_words.len)];
+        const w1 = common_words[rng.uintLessThan(usize, common_words.len)];
+        const w2 = common_words[rng.uintLessThan(usize, common_words.len)];
+        const pfx = prefixes[line_idx % prefixes.len];
+        const sfx = suffixes[(line_idx / prefixes.len) % suffixes.len];
+        const line = std.fmt.bufPrint(
+            &buf,
+            "pub fn {s}{s}_{d}(self: *Engine, {s}: []const u8, {s}_id: u64) !usize {{ // path=/opt/src/{s}_{d}.zig {s} {s} {d}\n    const json = \"{{\\\"id\\\":{d},\\\"name\\\":\\\"{s}_{d}\\\",\\\"score\\\":{d}.{d}}}\";\n    return {s}.len + {d};\n}}\n",
+            .{
+                pfx, sfx, line_idx, w0, w1, w2, line_idx, w0, w1, line_idx * 17 + 3,
+                line_idx, pfx, line_idx % 997, line_idx % 100, (line_idx * 37) % 1000, w2, line_idx,
+            },
+        ) catch unreachable;
+        try prompt.appendSlice(allocator, line);
+    }
+    // Append tricky edge cases: >32-byte single pre-tokens (long identifier, hex, repeated punct),
+    // contractions, combining marks, and multilingual UTF-8 to verify bit-exact parity across all paths.
+    try prompt.appendSlice(
+        allocator,
+        "supercalifragilisticexpialidocious_long_identifier_exceeding_thirty_two_bytes_0123456789abcdef\n" ++
+            "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! don't WE'VE you're cafe\u{0301} 日本語テスト 🚀✨\n",
+    );
+    try spans.append(allocator, .{ .start = input_start, .len = prompt.items.len - input_start, .origin = .input });
+    const close_tag = "<|im_end|>\n<|im_start|>assistant\n";
+    try spans.append(allocator, .{ .start = prompt.items.len, .len = close_tag.len, .origin = .template });
+    try prompt.appendSlice(allocator, close_tag);
+
+    for (paths) |item| {
+        const t_load0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var tok = model.BpeTokenizer.openFile(allocator, std.Io.Dir.cwd(), io, item.path) catch |err| switch (err) {
+            error.FileNotFound, error.AccessDenied => {
+                std.debug.print("\n  [TOK-BENCH] {s}: skipped ({s})\n", .{ item.name, @errorName(err) });
+                continue;
+            },
+            else => return err,
+        };
+        defer tok.deinit();
+        const load_ms = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_load0)) / 1_000_000.0;
+
+        // Cold encodeWithSpans
+        const t_cold0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        const ids_cold = try tok.encodeWithSpans(allocator, prompt.items, spans.items, .{});
+        defer allocator.free(ids_cold);
+        const cold_ms = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_cold0)) / 1_000_000.0;
+
+        // Warm encodeWithSpans (5 runs)
+        const t_warm0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        for (0..5) |run_i| {
+            const ids = try tok.encodeWithSpans(allocator, prompt.items, spans.items, .{});
+            defer allocator.free(ids);
+            if (run_i == 0) try testing.expectEqualSlices(u32, ids_cold, ids);
+        }
+        const warm_ms = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_warm0)) / 5_000_000.0;
+
+        // Warm encode (with added_tokens scan across all 64KB)
+        const t_enc0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        for (0..5) |run_i| {
+            const ids = try tok.encode(allocator, prompt.items);
+            defer allocator.free(ids);
+            if (run_i == 0) try testing.expectEqualSlices(u32, ids_cold, ids);
+        }
+        const enc_ms = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_enc0)) / 5_000_000.0;
+
+        // Uncached encode (bit-exact oracle)
+        const t_unc0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        const ids_unc = try tok.encodeUncached(allocator, prompt.items);
+        defer allocator.free(ids_unc);
+        const unc_ms = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_unc0)) / 1_000_000.0;
+        try testing.expectEqualSlices(u32, ids_unc, ids_cold);
+
+        // Decode 16K+ tokens (bit-exact round-trip check)
+        const t_dec0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        for (0..5) |run_i| {
+            const dec = try tok.decodeWithOptions(allocator, ids_cold, .{ .skip_special_tokens = false });
+            defer allocator.free(dec);
+            if (run_i == 0) try testing.expectEqualStrings(prompt.items, dec);
+        }
+        const dec_ms = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_dec0)) / 5_000_000.0;
+
+        // 8-thread concurrent warm encodeWithSpans (verifies lock-free L1 scaling & thread safety)
+        const WorkerCtx = struct {
+            tok: *const model.BpeTokenizer,
+            text: []const u8,
+            spans: []const model.bpe_tokenizer.PromptSpan,
+            expected: []const u32,
+            alloc: std.mem.Allocator,
+            mismatch: std.atomic.Value(bool) = .init(false),
+            fn run(ctx: *@This()) void {
+                for (0..4) |_| {
+                    const out = ctx.tok.encodeWithSpans(ctx.alloc, ctx.text, ctx.spans, .{}) catch {
+                        ctx.mismatch.store(true, .release);
+                        return;
+                    };
+                    defer ctx.alloc.free(out);
+                    if (!std.mem.eql(u32, out, ctx.expected)) {
+                        ctx.mismatch.store(true, .release);
+                    }
+                }
+            }
+        };
+        var wctx = WorkerCtx{
+            .tok = &tok,
+            .text = prompt.items,
+            .spans = spans.items,
+            .expected = ids_unc,
+            .alloc = std.heap.c_allocator,
+        };
+        const t_conc0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var threads: [8]std.Thread = undefined;
+        for (&threads) |*th| th.* = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+        for (&threads) |th| th.join();
+        const conc_total_ms = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_conc0)) / 1_000_000.0;
+        try testing.expect(!wctx.mismatch.load(.acquire));
+
+        std.debug.print(
+            "\n  [TOK-BENCH] {s} (vocab={d}, merges={d}, added={d}, cl100k={}, tokens={d}):\n" ++
+                "    load={d:.1}ms | cold_spans={d:.2}ms | warm_spans={d:.2}ms | warm_encode={d:.2}ms | uncached={d:.2}ms | decode={d:.2}ms | 8x4_conc={d:.2}ms ({d:.2}ms/req wall)\n",
+            .{
+                item.name, tok.vocabSize(), tok.mergeCount(), tok.added_tokens.len, tok.pre_tokenizer.cl100k_regex, ids_cold.len,
+                load_ms, cold_ms, warm_ms, enc_ms, unc_ms, dec_ms, conc_total_ms, conc_total_ms / 4.0,
+            },
+        );
+    }
+}
+
+test "SERVE-BRIDGE-1: Metal 4 bridge driver VRAM reclamation after buffer release and non-timing commit" {
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+
+    const live_before = device.accounting.live_buffer_count;
+    const alloc_bytes: usize = 32 * 1024 * 1024;
+
+    // Case A: pure shared + private buffer alloc/free without any command buffer
+    {
+        const drv0 = device.driverCurrentAllocatedBytes();
+        var buf_shared = try device.allocShared(alloc_bytes);
+        var buf_priv = try device.allocPrivate(alloc_bytes);
+        const drv_mid = device.driverCurrentAllocatedBytes();
+        buf_shared.deinit();
+        buf_priv.deinit();
+        const drv1 = device.driverCurrentAllocatedBytes();
+        try testing.expect(drv_mid >= drv0 + alloc_bytes);
+        try testing.expect(drv1 < drv_mid);
+        try testing.expect(drv_mid - drv1 >= alloc_bytes * 3 / 2);
+    }
+
+    // Case B: alloc -> non-timing commitAndWait -> free (mirrors compressMtpToQ4)
+    {
+        var buf_old = try device.allocShared(alloc_bytes);
+        const drv_before = device.driverCurrentAllocatedBytes();
+        var buf_new = try device.allocShared(alloc_bytes / 4);
+        defer buf_new.deinit();
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "serve_bridge_reclaim");
+        }
+        buf_old.deinit();
+        const drv_after = device.driverCurrentAllocatedBytes();
+        try testing.expect(drv_after < drv_before);
+        try testing.expect(drv_before - drv_after >= (alloc_bytes * 3 / 4) * 3 / 4);
+    }
+
+    // Case C: alloc -> blit copy + repeated non-timing commitAndWait -> free src (no VRAM growth)
+    {
+        var buf_old = try device.allocShared(alloc_bytes);
+        const drv_before = device.driverCurrentAllocatedBytes();
+        var buf_new = try device.allocShared(alloc_bytes / 4);
+        defer buf_new.deinit();
+        for (0..32) |_| {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            try cmd.encodeBlitCopy(&buf_old, 0, &buf_new, 0, 4096);
+            _ = try cmd.commitAndWait(null, "serve_bridge_blit_reclaim");
+        }
+        buf_old.deinit();
+        const drv_after = device.driverCurrentAllocatedBytes();
+        try testing.expect(drv_after < drv_before);
+        try testing.expect(drv_before - drv_after >= (alloc_bytes * 3 / 4) * 3 / 4);
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

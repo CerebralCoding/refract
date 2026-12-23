@@ -19,6 +19,11 @@ const Qwen4EngramMmap = rfrt_io.Qwen4EngramMmap;
 const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
 const HINT8_SEED = config_mod.HINT8_SEED;
 
+pub const BufferOwnership = enum {
+    separate,
+    shared_weight_buf,
+};
+
 /// Device-resident Affine-U8 Group-64 lookup table (used ONLY for `embed_tokens` row lookups).
 pub const MetalAffineG64Weight = struct {
     rows: usize,
@@ -26,15 +31,42 @@ pub const MetalAffineG64Weight = struct {
     weight: Buffer, // [rows, cols] u8
     scales: Buffer, // [rows, cols/64] bf16
     biases: Buffer, // [rows, cols/64] bf16
+    weight_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    biases_offset: u64 = 0,
+    weight_bytes: u64 = 0,
+    scales_bytes: u64 = 0,
+    biases_bytes: u64 = 0,
+    ownership: BufferOwnership = .separate,
 
     pub fn deinit(self: *MetalAffineG64Weight) void {
-        self.biases.deinit();
-        self.scales.deinit();
-        self.weight.deinit();
+        switch (self.ownership) {
+            .separate => {
+                self.biases.deinit();
+                self.scales.deinit();
+                self.weight.deinit();
+            },
+            .shared_weight_buf => self.weight.deinit(),
+        }
     }
 
     pub fn gpuBytes(self: *const MetalAffineG64Weight) u64 {
-        return self.weight.logical_bytes + self.scales.logical_bytes + self.biases.logical_bytes;
+        return switch (self.ownership) {
+            .separate => self.weight.logical_bytes + self.scales.logical_bytes + self.biases.logical_bytes,
+            .shared_weight_buf => self.weight_bytes + self.scales_bytes + self.biases_bytes,
+        };
+    }
+
+    pub fn weightsSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.weight, self.weight_offset);
+    }
+
+    pub fn scalesSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.scales, self.scales_offset);
+    }
+
+    pub fn biasesSlice(self: *const MetalAffineG64Weight) BufferSlice {
+        return BufferSlice.at(&self.biases, self.biases_offset);
     }
 
     pub fn uploadFromHost(device: *Device, mat: *const AffineG64HostMatrix) MetalError!MetalAffineG64Weight {
@@ -159,6 +191,11 @@ pub const MetalHint8Weight = struct {
     cols: usize,
     weight: Buffer,
     scales: Buffer,
+    weight_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    weight_bytes: u64 = 0,
+    scales_bytes: u64 = 0,
+    ownership: BufferOwnership = .separate,
     seed: u32 = HINT8_SEED,
 
     pub fn totalRows(self: *const MetalHint8Weight) usize {
@@ -170,20 +207,28 @@ pub const MetalHint8Weight = struct {
     }
 
     pub fn deinit(self: *MetalHint8Weight) void {
-        self.scales.deinit();
-        self.weight.deinit();
+        switch (self.ownership) {
+            .separate => {
+                self.scales.deinit();
+                self.weight.deinit();
+            },
+            .shared_weight_buf => self.weight.deinit(),
+        }
     }
 
     pub fn gpuBytes(self: *const MetalHint8Weight) u64 {
-        return self.weight.logical_bytes + self.scales.logical_bytes;
+        return switch (self.ownership) {
+            .separate => self.weight.logical_bytes + self.scales.logical_bytes,
+            .shared_weight_buf => self.weight_bytes + self.scales_bytes,
+        };
     }
 
     pub fn weightsSlice(self: *const MetalHint8Weight) BufferSlice {
-        return BufferSlice.whole(&self.weight);
+        return BufferSlice.at(&self.weight, self.weight_offset);
     }
 
     pub fn scalesSlice(self: *const MetalHint8Weight) BufferSlice {
-        return BufferSlice.whole(&self.scales);
+        return BufferSlice.at(&self.scales, self.scales_offset);
     }
 
     /// Returns a non-owning `qwen38.MetalLinearWeight` view for sharing this HINT8 weight
@@ -199,8 +244,8 @@ pub const MetalHint8Weight = struct {
                 .scheme = .per_row,
                 .group_size = self.cols,
                 .num_groups_per_row = 1,
-                .weights_offset = 0,
-                .scales_offset = 0,
+                .weights_offset = self.weight_offset,
+                .scales_offset = self.scales_offset,
                 .owns_buffers = false,
                 .is_hint8 = true,
                 .hint8_seed = self.seed,
@@ -401,19 +446,453 @@ pub const MetalLayerWeights = struct {
     }
 };
 
-pub const MetalMtpWeights = struct {
-    pre_fc_norm_embedding: Buffer, // [D] bf16
-    pre_fc_norm_hidden: Buffer, // [hc_dim] bf16
+/// Device-resident 4-bit Affine Group-64 (`Q4-G64`) weight matrix in the rotated HINT8-PC domain:
+/// - `weight`: `[num_experts * rows_per_expert, cols / 2]` `u8` (2 nibbles/byte: lo = even, hi = odd)
+/// - `sb`: `[num_experts * rows_per_expert, cols / 64]` `half2` (4 bytes: scale, bias)
+pub const MetalQ4G64Weight = struct {
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    weight: Buffer,
+    sb: Buffer,
+    seed: u32 = HINT8_SEED,
+
+    pub fn totalRows(self: *const MetalQ4G64Weight) usize {
+        return self.num_experts * self.rows_per_expert;
+    }
+
+    pub fn deinit(self: *MetalQ4G64Weight) void {
+        self.sb.deinit();
+        self.weight.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalQ4G64Weight) u64 {
+        return self.weight.logical_bytes + self.sb.logical_bytes;
+    }
+
+    pub fn weightsSlice(self: *const MetalQ4G64Weight) BufferSlice {
+        return BufferSlice.whole(&self.weight);
+    }
+
+    pub fn sbSlice(self: *const MetalQ4G64Weight) BufferSlice {
+        return BufferSlice.whole(&self.sb);
+    }
+
+    pub fn allocEmpty(
+        device: *Device,
+        num_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        seed: u32,
+    ) MetalError!MetalQ4G64Weight {
+        if (num_experts == 0 or rows_per_expert == 0 or cols == 0 or (cols % 64) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const total_rows = num_experts * rows_per_expert;
+        var w = try device.allocPrivate(total_rows * (cols / 2));
+        errdefer w.deinit();
+        const sb = try device.allocPrivate(total_rows * (cols / 64) * 4);
+        return .{
+            .num_experts = num_experts,
+            .rows_per_expert = rows_per_expert,
+            .cols = cols,
+            .weight = w,
+            .sb = sb,
+            .seed = seed,
+        };
+    }
+
+    pub fn encodeFromHint8(
+        self: *const MetalQ4G64Weight,
+        enc: *metal.ComputeEncoder,
+        kernels: *const @import("metal_kernels.zig").Qwen4KernelLib,
+        src: *const MetalHint8Weight,
+    ) MetalError!void {
+        try kernels.encodeHint8ToQ4G64(
+            enc,
+            src.weightsSlice(),
+            src.scalesSlice(),
+            self.weightsSlice(),
+            self.sbSlice(),
+            self.totalRows(),
+            self.cols,
+        );
+    }
+};
+
+/// Contiguous stacked 4-bit Affine Group-64 (`Q4-G64`) weight bank holding 1..4 projections sharing `K`.
+pub const StackedQ4G64Bank = struct {
+    weights: Buffer,
+    sb: Buffer,
+    num_slices: usize,
+    cols: usize,
+    groups: usize,
+    seed: u32 = HINT8_SEED,
+    slice_rows: [4]usize = .{ 0, 0, 0, 0 },
+    weight_offsets: [4]u64 = .{ 0, 0, 0, 0 },
+    sb_offsets: [4]u64 = .{ 0, 0, 0, 0 },
+    sb_elem_offsets: [4]usize = .{ 0, 0, 0, 0 },
+
+    pub fn deinit(self: *StackedQ4G64Bank) void {
+        self.sb.deinit();
+        self.weights.deinit();
+    }
+
+    pub fn gpuBytes(self: *const StackedQ4G64Bank) u64 {
+        return self.weights.logical_bytes + self.sb.logical_bytes;
+    }
+
+    pub fn weightsSlice(self: *const StackedQ4G64Bank) BufferSlice {
+        return BufferSlice.whole(&self.weights);
+    }
+
+    pub fn sbSlice(self: *const StackedQ4G64Bank) BufferSlice {
+        return BufferSlice.whole(&self.sb);
+    }
+
+    pub fn sliceWeightSlice(self: *const StackedQ4G64Bank, idx: usize) BufferSlice {
+        return BufferSlice.at(&self.weights, self.weight_offsets[idx]);
+    }
+
+    pub fn sliceSbSlice(self: *const StackedQ4G64Bank, idx: usize) BufferSlice {
+        return BufferSlice.at(&self.sb, self.sb_offsets[idx]);
+    }
+
+    pub fn allocEmptyLike(device: *Device, src: *const StackedHint8Bank) MetalError!StackedQ4G64Bank {
+        if (src.num_slices == 0 or src.num_slices > 4 or src.cols == 0 or (src.cols % 64) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const cols = src.cols;
+        const groups = cols / 64;
+        var weight_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+        var sb_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+        var sb_elem_offsets: [4]usize = .{ 0, 0, 0, 0 };
+
+        var total_w_bytes: usize = 0;
+        var total_sb_bytes: usize = 0;
+        for (0..src.num_slices) |i| {
+            const r = src.slice_rows[i];
+            weight_offsets[i] = @intCast(total_w_bytes);
+            total_w_bytes += r * (cols / 2);
+
+            const sb_off = alignUp(total_sb_bytes, SLICE_ALIGN_BYTES);
+            sb_offsets[i] = @intCast(sb_off);
+            sb_elem_offsets[i] = sb_off / 4; // half2 is 4 bytes
+            total_sb_bytes = sb_off + r * groups * 4;
+        }
+
+        var w_buf = try device.allocPrivate(total_w_bytes);
+        errdefer w_buf.deinit();
+        const sb_buf = try device.allocPrivate(total_sb_bytes);
+
+        return .{
+            .weights = w_buf,
+            .sb = sb_buf,
+            .num_slices = src.num_slices,
+            .cols = cols,
+            .groups = groups,
+            .seed = src.seed,
+            .slice_rows = src.slice_rows,
+            .weight_offsets = weight_offsets,
+            .sb_offsets = sb_offsets,
+            .sb_elem_offsets = sb_elem_offsets,
+        };
+    }
+
+    pub fn encodeFromHint8Bank(
+        self: *const StackedQ4G64Bank,
+        enc: *metal.ComputeEncoder,
+        kernels: *const @import("metal_kernels.zig").Qwen4KernelLib,
+        src: *const StackedHint8Bank,
+    ) MetalError!void {
+        for (0..self.num_slices) |i| {
+            try kernels.encodeHint8ToQ4G64(
+                enc,
+                src.sliceWeightSlice(i),
+                src.sliceScaleSlice(i),
+                self.sliceWeightSlice(i),
+                self.sliceSbSlice(i),
+                self.slice_rows[i],
+                self.cols,
+            );
+        }
+    }
+};
+
+pub const MetalHcQ4Weights = struct {
+    hc_norm: Buffer, // [hc_dim] bf16
+    down: MetalQ4G64Weight, // [logical_down_rows, hc_dim]
+    logical_down_rows: usize,
+    up: MetalQ4G64Weight, // [hc_dim, hc_lowrank]
+    use_combine: bool,
+
+    pub fn deinit(self: *MetalHcQ4Weights) void {
+        self.up.deinit();
+        self.down.deinit();
+        self.hc_norm.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalHcQ4Weights) u64 {
+        return self.hc_norm.logical_bytes + self.down.gpuBytes() + self.up.gpuBytes();
+    }
+};
+
+pub const MetalMtpHint8Body = struct {
     fc_embedding: MetalHint8Weight, // [D, D]
     fc_hidden: MetalHint8Weight, // [D, D]
     layer: MetalLayerWeights, // full_attention + MoE
     hc_mixer: MetalHcWeights, // use_combine=false
 
-    pub fn deinit(self: *MetalMtpWeights) void {
+    pub fn deinit(self: *MetalMtpHint8Body) void {
         self.hc_mixer.deinit();
         self.layer.deinit();
         self.fc_hidden.deinit();
         self.fc_embedding.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalMtpHint8Body) u64 {
+        return self.fc_embedding.gpuBytes() + self.fc_hidden.gpuBytes() + self.layer.gpuBytes() + self.hc_mixer.gpuBytes();
+    }
+};
+
+pub const MetalMtpQ4Body = struct {
+    fc_embedding: MetalQ4G64Weight, // [D, D]
+    fc_hidden: MetalQ4G64Weight, // [D, D]
+    attn_hc: MetalHcQ4Weights,
+    qkv_idx_bank: StackedQ4G64Bank, // [q_proj; k_proj; v_proj; idx_qk]
+    o_proj: MetalQ4G64Weight, // [D, qDim]
+    q_norm: Buffer, // [hd] bf16
+    k_norm: Buffer, // [hd] bf16
+    indexer_q_norm: Buffer, // [idx_hd] bf16
+    indexer_k_norm: Buffer, // [idx_hd] bf16
+    mlp_hc: MetalHcQ4Weights,
+    router_gate: Buffer, // [num_experts, D] bf16
+    experts_gate: MetalQ4G64Weight, // [E, moe_ff, D]
+    experts_up: MetalQ4G64Weight, // [E, moe_ff, D]
+    experts_down: MetalQ4G64Weight, // [E, D, moe_ff]
+    shared_gate_up_bank: StackedQ4G64Bank, // [shared_gate; shared_up]
+    shared_down: MetalQ4G64Weight, // [D, shared_ff]
+    shared_expert_gate: Buffer, // [D] bf16
+    hc_mixer: MetalHcQ4Weights, // use_combine=false
+
+    pub fn deinit(self: *MetalMtpQ4Body) void {
+        self.hc_mixer.deinit();
+        self.shared_expert_gate.deinit();
+        self.shared_down.deinit();
+        self.shared_gate_up_bank.deinit();
+        self.experts_down.deinit();
+        self.experts_up.deinit();
+        self.experts_gate.deinit();
+        self.router_gate.deinit();
+        self.mlp_hc.deinit();
+        self.indexer_k_norm.deinit();
+        self.indexer_q_norm.deinit();
+        self.k_norm.deinit();
+        self.q_norm.deinit();
+        self.o_proj.deinit();
+        self.qkv_idx_bank.deinit();
+        self.attn_hc.deinit();
+        self.fc_hidden.deinit();
+        self.fc_embedding.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalMtpQ4Body) u64 {
+        return self.fc_embedding.gpuBytes() +
+            self.fc_hidden.gpuBytes() +
+            self.attn_hc.gpuBytes() +
+            self.qkv_idx_bank.gpuBytes() +
+            self.o_proj.gpuBytes() +
+            self.q_norm.logical_bytes +
+            self.k_norm.logical_bytes +
+            self.indexer_q_norm.logical_bytes +
+            self.indexer_k_norm.logical_bytes +
+            self.mlp_hc.gpuBytes() +
+            self.router_gate.logical_bytes +
+            self.experts_gate.gpuBytes() +
+            self.experts_up.gpuBytes() +
+            self.experts_down.gpuBytes() +
+            self.shared_gate_up_bank.gpuBytes() +
+            self.shared_down.gpuBytes() +
+            self.shared_expert_gate.logical_bytes +
+            self.hc_mixer.gpuBytes();
+    }
+};
+
+pub const MetalMtpBody = union(enum) {
+    hint8: MetalMtpHint8Body,
+    q4_g64: MetalMtpQ4Body,
+
+    pub fn deinit(self: *MetalMtpBody) void {
+        switch (self.*) {
+            .hint8 => |*h| h.deinit(),
+            .q4_g64 => |*q| q.deinit(),
+        }
+    }
+
+    pub fn gpuBytes(self: *const MetalMtpBody) u64 {
+        return switch (self.*) {
+            .hint8 => |*h| h.gpuBytes(),
+            .q4_g64 => |*q| q.gpuBytes(),
+        };
+    }
+};
+
+pub const MetalMtpWeights = struct {
+    pre_fc_norm_embedding: Buffer, // [D] bf16
+    pre_fc_norm_hidden: Buffer, // [hc_dim] bf16
+    body: MetalMtpBody,
+
+    pub fn isQ4(self: *const MetalMtpWeights) bool {
+        return self.body == .q4_g64;
+    }
+
+    /// On-the-fly GPU conversion of all MTP linear, HC, & MoE expert HINT8-PC weights to Affine Q4-G64
+    /// in a single concurrent CommandBuffer, immediately freeing all 8-bit MTP linear/HC/MoE buffers.
+    pub fn compressToQ4(
+        self: *MetalMtpWeights,
+        device: *Device,
+        kernels: *const @import("metal_kernels.zig").Qwen4KernelLib,
+    ) MetalError!void {
+        if (self.body == .q4_g64) return;
+        const h8 = &self.body.hint8;
+        if (h8.layer.attn != .full_attention) return error.InvalidThreadgroupSize;
+        const qsa = &h8.layer.attn.full_attention;
+        const moe = &h8.layer.moe;
+        const attn_hc = &h8.layer.attn_hc;
+        const mlp_hc = &h8.layer.mlp_hc;
+        const mix_hc = &h8.hc_mixer;
+
+        var q_fc_emb = try MetalQ4G64Weight.allocEmpty(device, 1, h8.fc_embedding.rows_per_expert, h8.fc_embedding.cols, h8.fc_embedding.seed);
+        errdefer q_fc_emb.deinit();
+        var q_fc_hid = try MetalQ4G64Weight.allocEmpty(device, 1, h8.fc_hidden.rows_per_expert, h8.fc_hidden.cols, h8.fc_hidden.seed);
+        errdefer q_fc_hid.deinit();
+        var q_attn_down = try MetalQ4G64Weight.allocEmpty(device, 1, attn_hc.logical_down_rows, attn_hc.down.cols, attn_hc.down.seed);
+        errdefer q_attn_down.deinit();
+        var q_attn_up = try MetalQ4G64Weight.allocEmpty(device, 1, attn_hc.up.rows_per_expert, attn_hc.up.cols, attn_hc.up.seed);
+        errdefer q_attn_up.deinit();
+        var q_qkv = try StackedQ4G64Bank.allocEmptyLike(device, &qsa.qkv_idx_bank);
+        errdefer q_qkv.deinit();
+        var q_o = try MetalQ4G64Weight.allocEmpty(device, 1, qsa.o_proj.rows_per_expert, qsa.o_proj.cols, qsa.o_proj.seed);
+        errdefer q_o.deinit();
+        var q_mlp_down = try MetalQ4G64Weight.allocEmpty(device, 1, mlp_hc.logical_down_rows, mlp_hc.down.cols, mlp_hc.down.seed);
+        errdefer q_mlp_down.deinit();
+        var q_mlp_up = try MetalQ4G64Weight.allocEmpty(device, 1, mlp_hc.up.rows_per_expert, mlp_hc.up.cols, mlp_hc.up.seed);
+        errdefer q_mlp_up.deinit();
+        var q_eg = try MetalQ4G64Weight.allocEmpty(device, moe.experts_gate.num_experts, moe.experts_gate.rows_per_expert, moe.experts_gate.cols, moe.experts_gate.seed);
+        errdefer q_eg.deinit();
+        var q_eu = try MetalQ4G64Weight.allocEmpty(device, moe.experts_up.num_experts, moe.experts_up.rows_per_expert, moe.experts_up.cols, moe.experts_up.seed);
+        errdefer q_eu.deinit();
+        var q_ed = try MetalQ4G64Weight.allocEmpty(device, moe.experts_down.num_experts, moe.experts_down.rows_per_expert, moe.experts_down.cols, moe.experts_down.seed);
+        errdefer q_ed.deinit();
+        var q_sh_gu = try StackedQ4G64Bank.allocEmptyLike(device, &moe.shared_gate_up_bank);
+        errdefer q_sh_gu.deinit();
+        var q_sh_dn = try MetalQ4G64Weight.allocEmpty(device, 1, moe.shared_down.rows_per_expert, moe.shared_down.cols, moe.shared_down.seed);
+        errdefer q_sh_dn.deinit();
+        var q_mix_down = try MetalQ4G64Weight.allocEmpty(device, 1, mix_hc.logical_down_rows, mix_hc.down.cols, mix_hc.down.seed);
+        errdefer q_mix_down.deinit();
+        var q_mix_up = try MetalQ4G64Weight.allocEmpty(device, 1, mix_hc.up.rows_per_expert, mix_hc.up.cols, mix_hc.up.seed);
+        errdefer q_mix_up.deinit();
+
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try q_fc_emb.encodeFromHint8(&enc, kernels, &h8.fc_embedding);
+                try q_fc_hid.encodeFromHint8(&enc, kernels, &h8.fc_hidden);
+                try q_attn_down.encodeFromHint8(&enc, kernels, &attn_hc.down);
+                try q_attn_up.encodeFromHint8(&enc, kernels, &attn_hc.up);
+                try q_qkv.encodeFromHint8Bank(&enc, kernels, &qsa.qkv_idx_bank);
+                try q_o.encodeFromHint8(&enc, kernels, &qsa.o_proj);
+                try q_mlp_down.encodeFromHint8(&enc, kernels, &mlp_hc.down);
+                try q_mlp_up.encodeFromHint8(&enc, kernels, &mlp_hc.up);
+                try q_eg.encodeFromHint8(&enc, kernels, &moe.experts_gate);
+                try q_eu.encodeFromHint8(&enc, kernels, &moe.experts_up);
+                try q_ed.encodeFromHint8(&enc, kernels, &moe.experts_down);
+                try q_sh_gu.encodeFromHint8Bank(&enc, kernels, &moe.shared_gate_up_bank);
+                try q_sh_dn.encodeFromHint8(&enc, kernels, &moe.shared_down);
+                try q_mix_down.encodeFromHint8(&enc, kernels, &mix_hc.down);
+                try q_mix_up.encodeFromHint8(&enc, kernels, &mix_hc.up);
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_compress_mtp_q4_g64");
+        }
+
+        const kept_attn_norm = attn_hc.hc_norm;
+        const kept_attn_lrows = attn_hc.logical_down_rows;
+        const kept_attn_comb = attn_hc.use_combine;
+        const kept_q_norm = qsa.q_norm;
+        const kept_k_norm = qsa.k_norm;
+        const kept_idx_qn = qsa.indexer_q_norm;
+        const kept_idx_kn = qsa.indexer_k_norm;
+        const kept_mlp_norm = mlp_hc.hc_norm;
+        const kept_mlp_lrows = mlp_hc.logical_down_rows;
+        const kept_mlp_comb = mlp_hc.use_combine;
+        const kept_router_gate = moe.router_gate;
+        const kept_sh_egate = moe.shared_expert_gate;
+        const kept_mix_norm = mix_hc.hc_norm;
+        const kept_mix_lrows = mix_hc.logical_down_rows;
+        const kept_mix_comb = mix_hc.use_combine;
+
+        mix_hc.up.deinit();
+        mix_hc.down.deinit();
+        moe.shared_down.deinit();
+        moe.shared_gate_up_bank.deinit();
+        moe.experts_down.deinit();
+        moe.experts_up.deinit();
+        moe.experts_gate.deinit();
+        mlp_hc.up.deinit();
+        mlp_hc.down.deinit();
+        qsa.o_proj.deinit();
+        qsa.qkv_idx_bank.deinit();
+        attn_hc.up.deinit();
+        attn_hc.down.deinit();
+        h8.fc_hidden.deinit();
+        h8.fc_embedding.deinit();
+
+        self.body = .{ .q4_g64 = .{
+            .fc_embedding = q_fc_emb,
+            .fc_hidden = q_fc_hid,
+            .attn_hc = .{
+                .hc_norm = kept_attn_norm,
+                .down = q_attn_down,
+                .logical_down_rows = kept_attn_lrows,
+                .up = q_attn_up,
+                .use_combine = kept_attn_comb,
+            },
+            .qkv_idx_bank = q_qkv,
+            .o_proj = q_o,
+            .q_norm = kept_q_norm,
+            .k_norm = kept_k_norm,
+            .indexer_q_norm = kept_idx_qn,
+            .indexer_k_norm = kept_idx_kn,
+            .mlp_hc = .{
+                .hc_norm = kept_mlp_norm,
+                .down = q_mlp_down,
+                .logical_down_rows = kept_mlp_lrows,
+                .up = q_mlp_up,
+                .use_combine = kept_mlp_comb,
+            },
+            .router_gate = kept_router_gate,
+            .experts_gate = q_eg,
+            .experts_up = q_eu,
+            .experts_down = q_ed,
+            .shared_gate_up_bank = q_sh_gu,
+            .shared_down = q_sh_dn,
+            .shared_expert_gate = kept_sh_egate,
+            .hc_mixer = .{
+                .hc_norm = kept_mix_norm,
+                .down = q_mix_down,
+                .logical_down_rows = kept_mix_lrows,
+                .up = q_mix_up,
+                .use_combine = kept_mix_comb,
+            },
+        } };
+    }
+
+    pub fn deinit(self: *MetalMtpWeights) void {
+        self.body.deinit();
         self.pre_fc_norm_hidden.deinit();
         self.pre_fc_norm_embedding.deinit();
     }
@@ -421,10 +900,7 @@ pub const MetalMtpWeights = struct {
     pub fn gpuBytes(self: *const MetalMtpWeights) u64 {
         return self.pre_fc_norm_embedding.logical_bytes +
             self.pre_fc_norm_hidden.logical_bytes +
-            self.fc_embedding.gpuBytes() +
-            self.fc_hidden.gpuBytes() +
-            self.layer.gpuBytes() +
-            self.hc_mixer.gpuBytes();
+            self.body.gpuBytes();
     }
 };
 
@@ -494,6 +970,11 @@ pub const Qwen4MetalWeights = struct {
     mtp_coarse_lm_head: ?MetalCoarse2LmHead = null,
     vision: ?qwen38.vision.Qwen38VisionMetalWeights = null,
 
+    // Zero-copy mmap backing for Zone 0 read-only GPU weights (`embed_tokens`, MoE experts, dense projections, `lm_head`).
+    // Individual weight tensors hold page-aligned `allocSharedNoCopy` sub-buffers pointing into `zone0_mmap`.
+    zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null,
+    zone0_warm_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
     // Engram lookup source: either zero-copy GPU buffer + mmap of `.rfrt` Zone 1 OR host pointer for synthetic tests.
     engram_gpu_buf: ?Buffer = null,
     engram_mmap: ?Qwen4EngramMmap = null,
@@ -502,7 +983,8 @@ pub const Qwen4MetalWeights = struct {
     engram_hash_spec: ?config_mod.EngramHashSpec = null,
 
     pub fn deinit(self: *Qwen4MetalWeights) void {
-        // Release no-copy GPU buffer BEFORE `munmap` in `engram_mmap.deinit()`!
+        self.zone0_warm_stop.store(true, .release);
+        // Release no-copy GPU buffers BEFORE `munmap` in `engram_mmap.deinit()` / `zone0_mmap`!
         if (self.engram_gpu_buf) |*b| b.deinit();
         if (self.engram_mmap) |*m| m.deinit();
         if (self.engram_rfrt) |*f| f.deinit();
@@ -515,6 +997,10 @@ pub const Qwen4MetalWeights = struct {
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
         self.embed_tokens.deinit();
+        if (self.zone0_mmap) |zm| {
+            std.posix.munmap(zm);
+            self.zone0_mmap = null;
+        }
         self.config.deinit();
     }
 
@@ -532,6 +1018,16 @@ pub const Qwen4MetalWeights = struct {
         const lm = &(self.lm_head orelse return);
         if ((lm.cols % 64) != 0) return;
         self.mtp_coarse_lm_head = try MetalCoarse2LmHead.buildFromHint8(device, kernels, lm);
+    }
+
+    pub fn compressMtpToQ4(
+        self: *Qwen4MetalWeights,
+        device: *Device,
+        kernels: *const @import("metal_kernels.zig").Qwen4KernelLib,
+    ) !void {
+        if (self.mtp) |*m| {
+            try m.compressToQ4(device, kernels);
+        }
     }
 
     pub fn gpuBytes(self: *const Qwen4MetalWeights) u64 {
@@ -653,10 +1149,12 @@ pub const Qwen4MetalWeights = struct {
             mtp = .{
                 .pre_fc_norm_embedding = pne,
                 .pre_fc_norm_hidden = pnh,
-                .fc_embedding = fe,
-                .fc_hidden = fh,
-                .layer = ml,
-                .hc_mixer = mm,
+                .body = .{ .hint8 = .{
+                    .fc_embedding = fe,
+                    .fc_hidden = fh,
+                    .layer = ml,
+                    .hc_mixer = mm,
+                } },
             };
         }
 
@@ -681,6 +1179,16 @@ pub const Qwen4MetalWeights = struct {
         };
     }
 
+    pub const MtpLoadPolicy = enum {
+        always,
+        only_if_no_dflash2,
+        never,
+    };
+
+    pub const LoadOptions = struct {
+        mtp_policy: MtpLoadPolicy = .always,
+    };
+
     /// Loads a `qwen4-moe` HINT8-B256 `.rfrt` checkpoint directly into Metal unified memory using
     /// 8 parallel `pread` workers for Zone 0 (GPU weights + optional 27-layer Vision tower)
     /// and zero-copy `mmap` for Zone 1 (CPU Engram tables).
@@ -691,11 +1199,60 @@ pub const Qwen4MetalWeights = struct {
         io: Io,
         rfrt_path: []const u8,
     ) !Qwen4MetalWeights {
+        return loadFromRfrtWithOpts(allocator, device, dir, io, rfrt_path, .{});
+    }
+
+    pub fn loadFromRfrtWithOpts(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        dir: Io.Dir,
+        io: Io,
+        rfrt_path: []const u8,
+        opts: LoadOptions,
+    ) !Qwen4MetalWeights {
         var rfrt = try Q4RfrtFile.open(allocator, dir, io, rfrt_path);
         errdefer rfrt.deinit();
 
         var cfg = try rfrt.header.config.clone(allocator);
         errdefer cfg.deinit();
+
+        // Zero-copy mmap Zone 0 (read-only GPU weights). Individual read-only tensors bind tight,
+        // page-aligned `allocSharedNoCopy` sub-buffers into this mapping so Metal only wires the
+        // pages actually referenced by each command buffer (avoiding a 34+ GiB synchronous wire-up
+        // during startup MTP coarse-LM-head prep).
+        var zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null;
+        errdefer if (zone0_mmap) |zm| std.posix.munmap(zm);
+        var zone0_base: u64 = 0;
+
+        {
+            var z0_min: u64 = std.math.maxInt(u64);
+            var z0_max: u64 = 0;
+            for (rfrt.entries) |*e| {
+                if (e.residency != .gpu or e.byte_len == 0) continue;
+                z0_min = @min(z0_min, e.data_offset);
+                z0_max = @max(z0_max, e.data_offset + e.byte_len);
+            }
+            if (z0_min < z0_max) {
+                const page_size: u64 = std.heap.pageSize();
+                const aligned_base: u64 = z0_min & ~(page_size - 1);
+                const raw_span: u64 = z0_max - aligned_base;
+                const map_len_u64: u64 = std.mem.alignForward(u64, raw_span, page_size);
+                if (map_len_u64 > 0) {
+                    const map_len: usize = @intCast(map_len_u64);
+                    if (std.posix.mmap(
+                        null,
+                        map_len,
+                        .{ .READ = true, .WRITE = true },
+                        .{ .TYPE = .PRIVATE },
+                        rfrt.file.handle,
+                        @intCast(aligned_base),
+                    )) |raw_map| {
+                        zone0_mmap = raw_map;
+                        zone0_base = aligned_base;
+                    } else |_| {}
+                }
+            }
+        }
 
         const ReadJob = struct {
             file_offset: u64,
@@ -712,6 +1269,33 @@ pub const Qwen4MetalWeights = struct {
             dev: *Device,
             file: *const Q4RfrtFile,
             jobs: *std.ArrayList(ReadJob),
+            zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null,
+            zone0_base: u64 = 0,
+
+            const SubBuf = struct {
+                buf: Buffer,
+                base_file_offset: u64,
+            };
+
+            fn allocZone0SubBuf(self: *const @This(), min_off: u64, max_end: u64) ?SubBuf {
+                const zm = self.zone0_mmap orelse return null;
+                if (min_off < self.zone0_base or max_end <= min_off) return null;
+                const rel_start = min_off - self.zone0_base;
+                const rel_end = max_end - self.zone0_base;
+                if (rel_end > zm.len) return null;
+                const page_size: u64 = std.heap.pageSize();
+                const aligned_rel_start = rel_start & ~(page_size - 1);
+                const aligned_rel_end = std.mem.alignForward(u64, rel_end, page_size);
+                if (aligned_rel_end > zm.len) return null;
+                const sub_len = aligned_rel_end - aligned_rel_start;
+                if (sub_len == 0 or sub_len > self.dev.info.max_buffer_length) return null;
+                const sub_ptr = zm.ptr + @as(usize, @intCast(aligned_rel_start));
+                const buf = self.dev.allocSharedNoCopy(@constCast(sub_ptr), @intCast(sub_len)) catch return null;
+                return .{
+                    .buf = buf,
+                    .base_file_offset = self.zone0_base + aligned_rel_start,
+                };
+            }
 
             fn queueBuf(self: *@This(), name: []const u8, expected_dtype: rfrt_io.Q4DType) !Buffer {
                 const e = try self.file.require(name);
@@ -759,6 +1343,40 @@ pub const Qwen4MetalWeights = struct {
 
             fn queueAffine(self: *@This(), prefix: []const u8, rows: usize, cols: usize) !MetalAffineG64Weight {
                 var nb: [128]u8 = undefined;
+                const we = try self.file.require(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable);
+                if (we.dtype != .u8) return error.TensorDTypeMismatch;
+                const se = try self.file.require(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable);
+                if (se.dtype != .bf16) return error.TensorDTypeMismatch;
+                const be = try self.file.require(std.fmt.bufPrint(&nb, "{s}.biases", .{prefix}) catch unreachable);
+                if (be.dtype != .bf16) return error.TensorDTypeMismatch;
+
+                if (we.residency == .gpu and se.residency == .gpu and be.residency == .gpu) {
+                    const min_off = @min(we.data_offset, @min(se.data_offset, be.data_offset));
+                    const max_end = @max(
+                        we.data_offset + we.byte_len,
+                        @max(se.data_offset + se.byte_len, be.data_offset + be.byte_len),
+                    );
+                    const sum_bytes = we.byte_len + se.byte_len + be.byte_len;
+                    if (max_end - min_off <= sum_bytes + 64 * 1024) {
+                        if (self.allocZone0SubBuf(min_off, max_end)) |sub| {
+                            return .{
+                                .rows = rows,
+                                .cols = cols,
+                                .weight = sub.buf,
+                                .scales = sub.buf,
+                                .biases = sub.buf,
+                                .weight_offset = we.data_offset - sub.base_file_offset,
+                                .scales_offset = se.data_offset - sub.base_file_offset,
+                                .biases_offset = be.data_offset - sub.base_file_offset,
+                                .weight_bytes = we.byte_len,
+                                .scales_bytes = se.byte_len,
+                                .biases_bytes = be.byte_len,
+                                .ownership = .shared_weight_buf,
+                            };
+                        }
+                    }
+                }
+
                 var w = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable, .u8);
                 errdefer w.deinit();
                 var s = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable, .bf16);
@@ -769,6 +1387,33 @@ pub const Qwen4MetalWeights = struct {
 
             fn queueHint8(self: *@This(), prefix: []const u8, num_experts: usize, rows_per_expert: usize, cols: usize) !MetalHint8Weight {
                 var nb: [128]u8 = undefined;
+                const we = try self.file.require(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable);
+                if (we.dtype != .i8) return error.TensorDTypeMismatch;
+                const se = try self.file.require(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable);
+                if (se.dtype != .f32) return error.TensorDTypeMismatch;
+
+                if (we.residency == .gpu and se.residency == .gpu) {
+                    const min_off = @min(we.data_offset, se.data_offset);
+                    const max_end = @max(we.data_offset + we.byte_len, se.data_offset + se.byte_len);
+                    const sum_bytes = we.byte_len + se.byte_len;
+                    if (max_end - min_off <= sum_bytes + 64 * 1024) {
+                        if (self.allocZone0SubBuf(min_off, max_end)) |sub| {
+                            return .{
+                                .num_experts = num_experts,
+                                .rows_per_expert = rows_per_expert,
+                                .cols = cols,
+                                .weight = sub.buf,
+                                .scales = sub.buf,
+                                .weight_offset = we.data_offset - sub.base_file_offset,
+                                .scales_offset = se.data_offset - sub.base_file_offset,
+                                .weight_bytes = we.byte_len,
+                                .scales_bytes = se.byte_len,
+                                .ownership = .shared_weight_buf,
+                            };
+                        }
+                    }
+                }
+
                 var w = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable, .i8);
                 errdefer w.deinit();
                 const s = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable, .f32);
@@ -1012,7 +1657,14 @@ pub const Qwen4MetalWeights = struct {
             }
         };
 
-        var loader = Loader{ .alloc = allocator, .dev = device, .file = &rfrt, .jobs = &jobs };
+        var loader = Loader{
+            .alloc = allocator,
+            .dev = device,
+            .file = &rfrt,
+            .jobs = &jobs,
+            .zone0_mmap = zone0_mmap,
+            .zone0_base = zone0_base,
+        };
 
         var embed = try loader.queueAffine("embed_tokens", cfg.vocab_size, cfg.hidden_size);
         errdefer embed.deinit();
@@ -1066,7 +1718,12 @@ pub const Qwen4MetalWeights = struct {
 
         var mtp: ?MetalMtpWeights = null;
         errdefer if (mtp) |*m| m.deinit();
-        if (cfg.has_mtp and rfrt.find("mtp.pre_fc_norm_emb") != null) {
+        const want_mtp = switch (opts.mtp_policy) {
+            .always => true,
+            .only_if_no_dflash2 => !cfg.has_dflash2,
+            .never => false,
+        };
+        if (want_mtp and cfg.has_mtp and rfrt.find("mtp.pre_fc_norm_emb") != null) {
             var pne = try loader.queueBuf("mtp.pre_fc_norm_emb", .bf16);
             errdefer pne.deinit();
             var pnh = try loader.queueBuf("mtp.pre_fc_norm_hid", .bf16);
@@ -1081,10 +1738,12 @@ pub const Qwen4MetalWeights = struct {
             mtp = .{
                 .pre_fc_norm_embedding = pne,
                 .pre_fc_norm_hidden = pnh,
-                .fc_embedding = fe,
-                .fc_hidden = fh,
-                .layer = ml,
-                .hc_mixer = mm,
+                .body = .{ .hint8 = .{
+                    .fc_embedding = fe,
+                    .fc_hidden = fh,
+                    .layer = ml,
+                    .hc_mixer = mm,
+                } },
             };
         }
 
@@ -1122,7 +1781,8 @@ pub const Qwen4MetalWeights = struct {
             vis = vw;
         }
 
-        // Execute all GPU weight pread jobs across 8 parallel threads!
+        // Execute remaining copy/conversion jobs (stacked/padded/vision/norm buffers) across 8 parallel threads!
+        // When Zone 0 is mmap'd, copies come straight from `zone0_mmap` with zero `pread` syscalls.
         var next_job = std.atomic.Value(usize).init(0);
         var failed = std.atomic.Value(bool).init(false);
         const WorkerCtx = struct {
@@ -1130,6 +1790,8 @@ pub const Qwen4MetalWeights = struct {
             jobs: []const ReadJob,
             next_job: *std.atomic.Value(usize),
             failed: *std.atomic.Value(bool),
+            zone0_map: ?[]const u8 = null,
+            zone0_base: u64 = 0,
 
             fn run(ctx: *@This()) void {
                 while (true) {
@@ -1137,19 +1799,36 @@ pub const Qwen4MetalWeights = struct {
                     if (idx >= ctx.jobs.len) break;
                     if (ctx.failed.load(.monotonic)) break;
                     const job = ctx.jobs[idx];
+                    const mapped_src: ?[]const u8 = if (ctx.zone0_map) |zm| blk: {
+                        if (job.file_offset >= ctx.zone0_base) {
+                            const rel: usize = @intCast(job.file_offset - ctx.zone0_base);
+                            if (rel + job.byte_len <= zm.len) break :blk zm[rel .. rel + job.byte_len];
+                        }
+                        break :blk null;
+                    } else null;
+
                     if (job.convert_bf16_to_f32) {
                         const f32_ptr = job.dst_f32_ptr.?;
                         const numel = job.byte_len / 2;
-                        const dst_bytes: [*]u8 = @ptrCast(f32_ptr);
-                        const tmp_slice = dst_bytes[job.byte_len .. job.byte_len * 2];
-                        preadAll(ctx.fd, job.file_offset, tmp_slice) catch {
-                            ctx.failed.store(true, .monotonic);
-                            return;
-                        };
-                        const src_u16: [*]const u16 = @ptrCast(@alignCast(tmp_slice.ptr));
-                        for (0..numel) |i| {
-                            f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
+                        if (mapped_src) |ms| {
+                            const src_u16: [*]const u16 = @ptrCast(@alignCast(ms.ptr));
+                            for (0..numel) |i| {
+                                f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
+                            }
+                        } else {
+                            const dst_bytes: [*]u8 = @ptrCast(f32_ptr);
+                            const tmp_slice = dst_bytes[job.byte_len .. job.byte_len * 2];
+                            preadAll(ctx.fd, job.file_offset, tmp_slice) catch {
+                                ctx.failed.store(true, .monotonic);
+                                return;
+                            };
+                            const src_u16: [*]const u16 = @ptrCast(@alignCast(tmp_slice.ptr));
+                            for (0..numel) |i| {
+                                f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
+                            }
                         }
+                    } else if (mapped_src) |ms| {
+                        @memcpy(job.dst_ptr[0..job.byte_len], ms);
                     } else {
                         preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {
                             ctx.failed.store(true, .monotonic);
@@ -1165,17 +1844,21 @@ pub const Qwen4MetalWeights = struct {
             .jobs = jobs.items,
             .next_job = &next_job,
             .failed = &failed,
+            .zone0_map = if (zone0_mmap) |zm| zm else null,
+            .zone0_base = zone0_base,
         };
-        const n_threads: usize = @min(@as(usize, 8), @max(@as(usize, 1), jobs.items.len));
-        var threads: [8]?std.Thread = @splat(null);
-        for (0..n_threads - 1) |ti| {
-            threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx}) catch null;
+        if (jobs.items.len > 0) {
+            const n_threads: usize = @min(@as(usize, 8), jobs.items.len);
+            var threads: [8]?std.Thread = @splat(null);
+            for (0..n_threads - 1) |ti| {
+                threads[ti] = std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx}) catch null;
+            }
+            WorkerCtx.run(&wctx);
+            for (0..n_threads - 1) |ti| {
+                if (threads[ti]) |t| t.join();
+            }
+            if (failed.load(.monotonic)) return error.TruncatedFile;
         }
-        WorkerCtx.run(&wctx);
-        for (0..n_threads - 1) |ti| {
-            if (threads[ti]) |t| t.join();
-        }
-        if (failed.load(.monotonic)) return error.TruncatedFile;
 
         // Zone 1 (Engram tables): CPU mmap + automatic zero-copy GPU buffer when UMA working set has >= 24 GiB headroom!
         var engram_mmap: ?Qwen4EngramMmap = null;
@@ -1210,6 +1893,7 @@ pub const Qwen4MetalWeights = struct {
             .lm_head = lm_head,
             .mtp = mtp,
             .vision = vis,
+            .zone0_mmap = zone0_mmap,
             .engram_gpu_buf = engram_gpu_buf,
             .engram_mmap = engram_mmap,
             .engram_rfrt = if (cfg.has_ple) rfrt else blk: {
