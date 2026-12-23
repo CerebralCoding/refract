@@ -1422,3 +1422,623 @@ test "muse: GPU Split-V Top-K, Top-K+sum_exp, and verify penalties exact parity 
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "muse: Split-K 64x64 NAX SDPA (f32/i8/q4, SWA + Global, M=3/5/16) parity vs direct NAX" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var muse_k = try muse.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+        if (!muse_k.hasSdpaNaxHd128SplitK64x64()) return;
+
+        const n_heads: usize = 32;
+        const n_kv: usize = 2;
+        const hd: usize = 128;
+        const q_dim: usize = n_heads * hd;
+        const kv_dim: usize = n_kv * hd;
+        const kv_cap: usize = 512;
+        const max_m: usize = 16;
+        const max_splits: usize = 16;
+
+        var prng = std.Random.DefaultPrng.init(0x6464_5D9A);
+        const rand = prng.random();
+
+        const k_hist = try alloc.alloc(f32, 400 * kv_dim);
+        defer alloc.free(k_hist);
+        const v_hist = try alloc.alloc(f32, 400 * kv_dim);
+        defer alloc.free(v_hist);
+        for (k_hist) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 1.3;
+        for (v_hist) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 1.1;
+
+        var rope_buf = try device.allocShared((hd / 2) * @sizeOf(f32));
+        defer rope_buf.deinit();
+        {
+            const dst = try rope_buf.asSliceMut(f32);
+            for (0..hd / 2) |i| {
+                dst[i] = @floatCast(1.0 / std.math.pow(f64, 500_000.0, @as(f64, @floatFromInt(2 * i)) / 128.0));
+            }
+        }
+
+        var q_buf = try device.allocShared(400 * q_dim * @sizeOf(f32));
+        defer q_buf.deinit();
+        var q16_buf = try device.allocShared(max_m * q_dim * @sizeOf(f16));
+        defer q16_buf.deinit();
+        var k_buf = try device.allocShared(400 * kv_dim * @sizeOf(f32));
+        defer k_buf.deinit();
+        var v_buf = try device.allocShared(400 * kv_dim * @sizeOf(f32));
+        defer v_buf.deinit();
+        var out_ref = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+        defer out_ref.deinit();
+        var out_sk = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+        defer out_sk.deinit();
+        var part_out = try device.allocPrivate(max_m * max_splits * n_heads * hd * @sizeOf(f32));
+        defer part_out.deinit();
+        var part_m = try device.allocPrivate(max_m * max_splits * n_heads * @sizeOf(f32));
+        defer part_m.deinit();
+        var part_l = try device.allocPrivate(max_m * max_splits * n_heads * @sizeOf(f32));
+        defer part_l.deinit();
+        var dummy_sc = try device.allocPrivate(64);
+        defer dummy_sc.deinit();
+
+        inline for (.{ muse.MuseKvPrecision.f32, muse.MuseKvPrecision.i8, muse.MuseKvPrecision.q4 }) |kv_fmt| {
+            const row_b: usize = switch (kv_fmt) {
+                .f32 => hd * @sizeOf(f32),
+                .i8 => hd,
+                .q4 => hd / 2,
+            };
+            const sc_b: usize = switch (kv_fmt) {
+                .f32 => 0,
+                .i8 => 2 * @sizeOf(f16),
+                .q4 => 4 * 2 * @sizeOf(f16),
+            };
+            var kc = try device.allocPrivate(n_kv * kv_cap * row_b);
+            defer kc.deinit();
+            var vc = try device.allocPrivate(n_kv * kv_cap * row_b);
+            defer vc.deinit();
+            var ks: ?metal.Buffer = if (sc_b > 0) try device.allocPrivate(n_kv * kv_cap * sc_b) else null;
+            defer if (ks) |*b| b.deinit();
+            var vs: ?metal.Buffer = if (sc_b > 0) try device.allocPrivate(n_kv * kv_cap * sc_b) else null;
+            defer if (vs) |*b| b.deinit();
+            const ks_sl = if (ks) |*b| metal.BufferSlice.whole(b) else metal.BufferSlice.whole(&dummy_sc);
+            const vs_sl = if (vs) |*b| metal.BufferSlice.whole(b) else metal.BufferSlice.whole(&dummy_sc);
+
+            // Test both Global (sliding_window=0, start_pos=320) and SWA-256 (sliding_window=256, start_pos=320)
+            inline for (.{ @as(usize, 0), @as(usize, 256) }) |swa| {
+                const start_pos: usize = 320;
+                const theta: f32 = if (swa > 0) 500_000.0 else 0.0;
+                // Populate KV cache [0..start_pos)
+                {
+                    const q_dst = try q_buf.asSliceMut(f32);
+                    @memset(q_dst[0 .. start_pos * q_dim], 0.1);
+                    @memcpy((try k_buf.asSliceMut(f32))[0 .. start_pos * kv_dim], k_hist[0 .. start_pos * kv_dim]);
+                    @memcpy((try v_buf.asSliceMut(f32))[0 .. start_pos * kv_dim], v_hist[0 .. start_pos * kv_dim]);
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    try muse_k.encodeQkNormRopeKvWrite(
+                        &enc,
+                        metal.BufferSlice.whole(&q_buf),
+                        metal.BufferSlice.whole(&k_buf),
+                        metal.BufferSlice.whole(&v_buf),
+                        metal.BufferSlice.whole(&kc),
+                        metal.BufferSlice.whole(&vc),
+                        ks_sl,
+                        vs_sl,
+                        metal.BufferSlice.whole(&rope_buf),
+                        start_pos,
+                        0,
+                        n_heads,
+                        n_kv,
+                        hd,
+                        kv_cap,
+                        swa > 0,
+                        kv_fmt,
+                        1e-6,
+                        1.0,
+                        theta,
+                    );
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "muse_test_sk64_fill");
+                }
+
+                inline for (.{ @as(usize, 3), @as(usize, 5), @as(usize, 16) }) |m| {
+                    const q_raw = try alloc.alloc(f32, m * q_dim);
+                    defer alloc.free(q_raw);
+                    for (q_raw) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 1.2;
+
+                    // 1) Reference: encodeQkNormRopeKvWrite + encodeSdpaNaxHd128
+                    @memcpy((try q_buf.asSliceMut(f32))[0 .. m * q_dim], q_raw);
+                    @memcpy((try k_buf.asSliceMut(f32))[0 .. m * kv_dim], k_hist[start_pos * kv_dim .. (start_pos + m) * kv_dim]);
+                    @memcpy((try v_buf.asSliceMut(f32))[0 .. m * kv_dim], v_hist[start_pos * kv_dim .. (start_pos + m) * kv_dim]);
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try muse_k.encodeQkNormRopeKvWrite(
+                            &enc,
+                            metal.BufferSlice.whole(&q_buf),
+                            metal.BufferSlice.whole(&k_buf),
+                            metal.BufferSlice.whole(&v_buf),
+                            metal.BufferSlice.whole(&kc),
+                            metal.BufferSlice.whole(&vc),
+                            ks_sl,
+                            vs_sl,
+                            metal.BufferSlice.whole(&rope_buf),
+                            m,
+                            start_pos,
+                            n_heads,
+                            n_kv,
+                            hd,
+                            kv_cap,
+                            swa > 0,
+                            kv_fmt,
+                            1e-6,
+                            1.0,
+                            theta,
+                        );
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaNaxHd128(
+                            &enc,
+                            metal.BufferSlice.whole(&q_buf),
+                            metal.BufferSlice.whole(&kc),
+                            metal.BufferSlice.whole(&vc),
+                            ks_sl,
+                            vs_sl,
+                            metal.BufferSlice.whole(&out_ref),
+                            m,
+                            start_pos,
+                            n_heads,
+                            n_kv,
+                            kv_cap,
+                            swa,
+                            kv_fmt,
+                        );
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_test_sk64_ref");
+                    }
+
+                    // 2) Test: encodeQkNormRopeKvWriteQ16 + encodeSdpaNaxHd128SplitK64x64 + encodeSdpaReduce
+                    inline for (.{ @as(usize, 1), @as(usize, 4), @as(usize, 16) }) |splits| {
+                        @memcpy((try q_buf.asSliceMut(f32))[0 .. m * q_dim], q_raw);
+                        @memcpy((try k_buf.asSliceMut(f32))[0 .. m * kv_dim], k_hist[start_pos * kv_dim .. (start_pos + m) * kv_dim]);
+                        @memcpy((try v_buf.asSliceMut(f32))[0 .. m * kv_dim], v_hist[start_pos * kv_dim .. (start_pos + m) * kv_dim]);
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try muse_k.encodeQkNormRopeKvWriteQ16(
+                            &enc,
+                            metal.BufferSlice.whole(&q_buf),
+                            metal.BufferSlice.whole(&k_buf),
+                            metal.BufferSlice.whole(&v_buf),
+                            metal.BufferSlice.whole(&q16_buf),
+                            metal.BufferSlice.whole(&kc),
+                            metal.BufferSlice.whole(&vc),
+                            ks_sl,
+                            vs_sl,
+                            metal.BufferSlice.whole(&rope_buf),
+                            m,
+                            start_pos,
+                            n_heads,
+                            n_kv,
+                            kv_cap,
+                            swa > 0,
+                            kv_fmt,
+                            1e-6,
+                            1.0,
+                            theta,
+                        );
+                        enc.memoryBarrier();
+                        if (splits == 1) {
+                            try muse_k.encodeSdpaNaxHd128Prefill64x64(
+                                &enc,
+                                metal.BufferSlice.whole(&q16_buf),
+                                metal.BufferSlice.whole(&kc),
+                                metal.BufferSlice.whole(&vc),
+                                ks_sl,
+                                vs_sl,
+                                metal.BufferSlice.whole(&out_sk),
+                                m,
+                                start_pos,
+                                n_heads,
+                                n_kv,
+                                kv_cap,
+                                swa,
+                                kv_fmt,
+                            );
+                        } else {
+                            try muse_k.encodeSdpaNaxHd128SplitK64x64(
+                                &enc,
+                                metal.BufferSlice.whole(&q16_buf),
+                                metal.BufferSlice.whole(&kc),
+                                metal.BufferSlice.whole(&vc),
+                                ks_sl,
+                                vs_sl,
+                                metal.BufferSlice.whole(&part_out),
+                                metal.BufferSlice.whole(&part_m),
+                                metal.BufferSlice.whole(&part_l),
+                                m,
+                                start_pos,
+                                n_heads,
+                                n_kv,
+                                kv_cap,
+                                swa,
+                                kv_fmt,
+                                splits,
+                            );
+                            enc.memoryBarrier();
+                            try muse_k.encodeSdpaReduce(
+                                &enc,
+                                metal.BufferSlice.whole(&part_out),
+                                metal.BufferSlice.whole(&part_m),
+                                metal.BufferSlice.whole(&part_l),
+                                metal.BufferSlice.whole(&out_sk),
+                                m,
+                                n_heads,
+                                hd,
+                                splits,
+                            );
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_test_sk64_run");
+
+                        const ref_sl = (try out_ref.asSliceConst(f32))[0 .. m * q_dim];
+                        const got_sl = (try out_sk.asSliceConst(f32))[0 .. m * q_dim];
+                        try testing.expect(cosineSimilarity(ref_sl, got_sl) > 0.9999);
+                        try testing.expect(maxAbsDiff(ref_sl, got_sl) < 5e-3);
+                    }
+                }
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "muse: 128x128 SG8 prefill GEMM (+ stacked4), contiguous K/8 narrow GEMM, and fused LM-head argmax parity" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var muse_k = try muse.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+        if (!muse_k.hasW8A8Prefill128x128Sg8() or !muse_k.hasLmHeadArgmaxSplitK()) return;
+
+        var prng = std.Random.DefaultPrng.init(0x128_5680);
+        const rand = prng.random();
+
+        // 1. Test 128x128 SG8 prefill GEMM (M=133 non-aligned, N=260 non-aligned, K=1024) + narrow GEMM (M=16, 31)
+        const max_m: usize = 133;
+        const n: usize = 260;
+        const k: usize = 1024;
+        var x_buf = try device.allocShared(max_m * k);
+        defer x_buf.deinit();
+        var xs_buf = try device.allocShared(max_m * @sizeOf(f32));
+        defer xs_buf.deinit();
+        var w_buf = try device.allocShared(n * k);
+        defer w_buf.deinit();
+        var ws_buf = try device.allocShared(n * @sizeOf(f32));
+        defer ws_buf.deinit();
+        var out_buf = try device.allocShared(max_m * n * @sizeOf(f32));
+        defer out_buf.deinit();
+
+        const x_h = try x_buf.asSliceMut(i8);
+        const xs_h = try xs_buf.asSliceMut(f32);
+        const w_h = try w_buf.asSliceMut(i8);
+        const ws_h = try ws_buf.asSliceMut(f32);
+        for (x_h) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+        for (xs_h) |*v| v.* = 0.01 + rand.float(f32) * 0.05;
+        for (w_h) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+        for (ws_h) |*v| v.* = 0.01 + rand.float(f32) * 0.05;
+
+        const cpu_out = try alloc.alloc(f32, max_m * n);
+        defer alloc.free(cpu_out);
+        for (0..max_m) |mi| {
+            for (0..n) |ni| {
+                var acc: i32 = 0;
+                for (0..k) |ki| {
+                    acc += @as(i32, x_h[mi * k + ki]) * @as(i32, w_h[ni * k + ki]);
+                }
+                cpu_out[mi * n + ni] = @as(f32, @floatFromInt(acc)) * (xs_h[mi] * ws_h[ni]);
+            }
+        }
+
+        // 1a. 128x128 SG8 prefill GEMM
+        {
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(
+                &enc,
+                metal.BufferSlice.whole(&x_buf),
+                metal.BufferSlice.whole(&xs_buf),
+                metal.BufferSlice.whole(&w_buf),
+                metal.BufferSlice.whole(&ws_buf),
+                null,
+                metal.BufferSlice.whole(&out_buf),
+                max_m,
+                n,
+                k,
+            );
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_test_128x128");
+            try testing.expect(maxAbsDiff(cpu_out, try out_buf.asSliceConst(f32)) < 1e-3);
+        }
+
+        // 1b. Contiguous K/8 narrow GEMM (M=16 and M=31)
+        inline for (.{ @as(usize, 16), @as(usize, 31) }) |nm| {
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try muse_k.encodeMatmulI8W8A8PcNarrowFast(
+                &enc,
+                metal.BufferSlice.whole(&x_buf),
+                metal.BufferSlice.whole(&xs_buf),
+                metal.BufferSlice.whole(&w_buf),
+                metal.BufferSlice.whole(&ws_buf),
+                null,
+                metal.BufferSlice.whole(&out_buf),
+                nm,
+                n,
+                k,
+            );
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_test_narrow_k8");
+            try testing.expect(maxAbsDiff(cpu_out[0 .. nm * n], (try out_buf.asSliceConst(f32))[0 .. nm * n]) < 1e-3);
+        }
+
+        // 1c. Stacked-4 128x128 SG8 prefill GEMM (2 slices: 128 + 132 = 260)
+        {
+            const n0: usize = 128;
+            const n1: usize = 132;
+            var o0 = try device.allocShared(max_m * n0 * @sizeOf(f32));
+            defer o0.deinit();
+            var o1 = try device.allocShared(max_m * n1 * @sizeOf(f32));
+            defer o1.deinit();
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(
+                &enc,
+                metal.BufferSlice.whole(&x_buf),
+                metal.BufferSlice.whole(&xs_buf),
+                metal.BufferSlice.whole(&w_buf),
+                metal.BufferSlice.whole(&ws_buf),
+                metal.BufferSlice.whole(&o0),
+                metal.BufferSlice.whole(&o1),
+                null,
+                null,
+                max_m,
+                k,
+                2,
+                .{ n0, n1, 0, 0 },
+                .{ 0, n0, 0, 0 },
+                false,
+            );
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_test_128x128_st4");
+            const g0 = try o0.asSliceConst(f32);
+            const g1 = try o1.asSliceConst(f32);
+            for (0..max_m) |mi| {
+                try testing.expect(maxAbsDiff(cpu_out[mi * n .. mi * n + n0], g0[mi * n0 .. (mi + 1) * n0]) < 1e-3);
+                try testing.expect(maxAbsDiff(cpu_out[mi * n + n0 .. (mi + 1) * n], g1[mi * n1 .. (mi + 1) * n1]) < 1e-3);
+            }
+        }
+
+        // 2. Fused zero-DRAM Split-K LM head + argmax (16x32 SG8) including exact cross-tile ties
+        {
+            const lm_m: usize = 16;
+            const lm_n: usize = 5003; // non-multiple of 32
+            const lm_k: usize = 512;
+            const n_tiles = (lm_n + 31) / 32;
+            var lx = try device.allocShared(lm_m * lm_k);
+            defer lx.deinit();
+            var lxs = try device.allocShared(lm_m * @sizeOf(f32));
+            defer lxs.deinit();
+            var lw = try device.allocShared(lm_n * lm_k);
+            defer lw.deinit();
+            var lws = try device.allocShared(lm_n * @sizeOf(f32));
+            defer lws.deinit();
+            var pv = try device.allocPrivate(lm_m * n_tiles * @sizeOf(f32));
+            defer pv.deinit();
+            var pi = try device.allocPrivate(lm_m * n_tiles * @sizeOf(u32));
+            defer pi.deinit();
+            var out_tok = try device.allocShared(lm_m * @sizeOf(u32));
+            defer out_tok.deinit();
+
+            const lx_h = try lx.asSliceMut(i8);
+            const lxs_h = try lxs.asSliceMut(f32);
+            const lw_h = try lw.asSliceMut(i8);
+            const lws_h = try lws.asSliceMut(f32);
+            for (lx_h) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -64, 64)));
+            for (lxs_h) |*v| v.* = 0.02 + rand.float(f32) * 0.03;
+            for (lw_h) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -64, 64)));
+            for (lws_h) |*v| v.* = 0.02 + rand.float(f32) * 0.03;
+
+            // Inject exact cross-tile tie on row 0 between col 17 and col 4999 (identical weights + scale)
+            for (0..lm_k) |ki| {
+                const v: i8 = if (lx_h[ki] >= 0) 127 else -127;
+                lw_h[17 * lm_k + ki] = v;
+                lw_h[4999 * lm_k + ki] = v;
+            }
+            lws_h[17] = 1.0;
+            lws_h[4999] = 1.0;
+
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try muse_k.encodeLmHeadArgmaxSplitK(
+                &enc,
+                metal.BufferSlice.whole(&lx),
+                metal.BufferSlice.whole(&lxs),
+                metal.BufferSlice.whole(&lw),
+                metal.BufferSlice.whole(&lws),
+                metal.BufferSlice.whole(&pv),
+                metal.BufferSlice.whole(&pi),
+                metal.BufferSlice.whole(&out_tok),
+                lm_m,
+                lm_n,
+                lm_k,
+            );
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_test_lm_argmax");
+
+            const got = try out_tok.asSliceConst(u32);
+            try testing.expectEqual(@as(u32, 17), got[0]);
+            for (0..lm_m) |mi| {
+                var best_i: usize = 0;
+                var best_v: f32 = -std.math.inf(f32);
+                for (0..lm_n) |ni| {
+                    var acc: i32 = 0;
+                    for (0..lm_k) |ki| acc += @as(i32, lx_h[mi * lm_k + ki]) * @as(i32, lw_h[ni * lm_k + ki]);
+                    const val = @as(f32, @floatFromInt(acc)) * (lxs_h[mi] * lws_h[ni]);
+                    if (val > best_v) {
+                        best_v = val;
+                        best_i = ni;
+                    }
+                }
+                try testing.expectEqual(@as(u32, @intCast(best_i)), got[mi]);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "muse: Bitonic Top-K+sum_exp fused softcap & raw-logit inverse-tanh top_p spill parity vs CPU" {
+    const alloc = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var muse_k = try muse.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+
+        const vocab: usize = 20_003;
+        const rows: usize = 3;
+        const top_k: usize = 64;
+        const splits = muse.metal_kernels.TOPK_SPLITV_SPLITS;
+        const mult: f32 = 0.19611613;
+        const softcap: f32 = 30.0;
+        const samp_cfg = refract.generation.SamplingConfig{
+            .mode = .stochastic,
+            .temperature = 1.0,
+            .top_p = 0.95,
+            .top_k = null,
+            .min_p = 0.0,
+        };
+
+        var raw_buf = try device.allocShared(rows * vocab * @sizeOf(f32));
+        defer raw_buf.deinit();
+        const raw_h = try raw_buf.asSliceMut(f32);
+        var prng = std.Random.DefaultPrng.init(0x50F7_CA90);
+        const rand = prng.random();
+        for (0..vocab) |i| {
+            // Row 0: peaked distribution (fits inside Top-64)
+            raw_h[0 * vocab + i] = (rand.float(f32) * 2.0 - 1.0) * 12.0;
+            // Row 1: flat high-entropy distribution (spills past Top-64 -> exercises inverse-tanh SIMD spill!)
+            raw_h[1 * vocab + i] = (rand.float(f32) * 2.0 - 1.0) * 1.5;
+            // Row 2: moderate distribution with ~200 tokens in top-p=0.95
+            raw_h[2 * vocab + i] = (rand.float(f32) * 2.0 - 1.0) * 10.0;
+        }
+        raw_h[0 * vocab + 42] = 95.0;
+        raw_h[0 * vocab + 19_500] = 88.0;
+        for (0..220) |j| {
+            raw_h[2 * vocab + j * 83] = 28.0 - @as(f32, @floatFromInt(j)) * 0.02;
+        }
+
+        const post_cpu = try alloc.alloc(f32, rows * vocab);
+        defer alloc.free(post_cpu);
+        for (raw_h, 0..) |rv, idx| {
+            post_cpu[idx] = muse.session.applyMuseLogitPostF32(rv, mult, softcap);
+        }
+
+        var part_ids = try device.allocPrivate(rows * splits * top_k * @sizeOf(u32));
+        defer part_ids.deinit();
+        var part_vals = try device.allocPrivate(rows * splits * top_k * @sizeOf(f32));
+        defer part_vals.deinit();
+        var part_flags = try device.allocPrivate(rows * splits * @sizeOf(u32));
+        defer part_flags.deinit();
+        var part_max = try device.allocPrivate(rows * splits * @sizeOf(f32));
+        defer part_max.deinit();
+        var part_sum_exp = try device.allocPrivate(rows * splits * @sizeOf(f32));
+        defer part_sum_exp.deinit();
+        var out_ids = try device.allocShared(rows * top_k * @sizeOf(u32));
+        defer out_ids.deinit();
+        var out_vals = try device.allocShared(rows * top_k * @sizeOf(f32));
+        defer out_vals.deinit();
+        var out_flags = try device.allocShared(rows * @sizeOf(u32));
+        defer out_flags.deinit();
+        var out_sum_exp = try device.allocShared(rows * @sizeOf(f32));
+        defer out_sum_exp.deinit();
+
+        var cb = try device.beginCommandBuffer();
+        defer cb.deinit();
+        var enc = try cb.beginComputeEncoder();
+        try muse_k.encodeTopkSplitVStatsF32WithPost(
+            &enc,
+            metal.BufferSlice.whole(&raw_buf),
+            metal.BufferSlice.whole(&part_ids),
+            metal.BufferSlice.whole(&part_vals),
+            metal.BufferSlice.whole(&part_flags),
+            metal.BufferSlice.whole(&part_max),
+            metal.BufferSlice.whole(&part_sum_exp),
+            metal.BufferSlice.whole(&out_ids),
+            metal.BufferSlice.whole(&out_vals),
+            metal.BufferSlice.whole(&out_flags),
+            metal.BufferSlice.whole(&out_sum_exp),
+            rows,
+            vocab,
+            top_k,
+            1.0,
+            mult,
+            softcap,
+        );
+        enc.end();
+        _ = try cb.commitAndWait(null, "muse_test_fused_topk_stats");
+
+        const g_ids = try out_ids.asSliceConst(u32);
+        const g_vals = try out_vals.asSliceConst(f32);
+        const g_flags = try out_flags.asSliceConst(u32);
+        const g_se = try out_sum_exp.asSliceConst(f32);
+
+        var gpu_cands: std.ArrayList(refract.generation.speculative.SparseProb) = .empty;
+        defer gpu_cands.deinit(alloc);
+        var cpu_cands: std.ArrayList(refract.generation.speculative.SparseProb) = .empty;
+        defer cpu_cands.deinit(alloc);
+
+        for (0..rows) |r| {
+            try testing.expectEqual(@as(u32, 0), g_flags[r]);
+            try serve.muse_backend.extractMuseSupportFromTopKWithSumExp(
+                alloc,
+                g_ids[r * top_k .. (r + 1) * top_k],
+                g_vals[r * top_k .. (r + 1) * top_k],
+                g_flags[r],
+                g_se[r],
+                raw_h[r * vocab .. (r + 1) * vocab],
+                true,
+                mult,
+                softcap,
+                samp_cfg,
+                &gpu_cands,
+            );
+            try refract.generation.speculative.extractFilteredSupport(
+                alloc,
+                post_cpu[r * vocab .. (r + 1) * vocab],
+                samp_cfg,
+                &cpu_cands,
+            );
+            // Verify probability distribution total variation distance < 1e-4 across peaked, moderate, and flat rows!
+            var l1_diff: f64 = 0.0;
+            for (cpu_cands.items) |cc| {
+                const gp = refract.generation.speculative.lookupSparseProb(gpu_cands.items, cc.idx);
+                l1_diff += @abs(cc.p - gp);
+            }
+            try testing.expect(l1_diff < 1e-4);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

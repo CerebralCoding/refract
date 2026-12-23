@@ -32,7 +32,7 @@ pub const MAX_GPU_PENALTY_BASE: usize = 32_768;
 pub const MAX_GPU_PENALTY_DRAFT: usize = 512;
 pub const SNAP_SWA_ROLLBACK_SLACK: usize = 256;
 
-inline fn applyMuseLogitPostF32(raw: f32, output_multiplier: f32, softcap: f32) f32 {
+pub inline fn applyMuseLogitPostF32(raw: f32, output_multiplier: f32, softcap: f32) f32 {
     var v: f64 = @as(f64, raw) * @as(f64, output_multiplier);
     if (softcap > 0.0) {
         const sc: f64 = @floatCast(softcap);
@@ -68,6 +68,7 @@ pub const VerifyTopKStatsResult = struct {
     sum_exp: []const f32,
     logits: []const f32,
     top_k: usize,
+    raw_logits_unscaled: bool = false,
 };
 
 const VerifyTopKBuffers = struct {
@@ -140,6 +141,7 @@ const VerifyTopKBuffers = struct {
 const PostVerifyOp = union(enum) {
     logits,
     argmax,
+    argmax_keep_logits,
     argmax_pen: struct {
         apply_penalties: bool,
         num_base_pen: usize,
@@ -597,9 +599,10 @@ pub const MuseMetalSession = struct {
         errdefer logits_buf.deinit();
         var argmax_out_buf = try device.allocShared(max_batch_verify_rows * @sizeOf(u32));
         errdefer argmax_out_buf.deinit();
-        var argmax_part_v_buf = try device.allocPrivate(max_batch_verify_rows * ARGMAX_SPLITV_SPLITS * @sizeOf(f32));
+        const argmax_part_cols = @max(ARGMAX_SPLITV_SPLITS, (mc.vocab_size + 31) / 32);
+        var argmax_part_v_buf = try device.allocPrivate(max_batch_verify_rows * argmax_part_cols * @sizeOf(f32));
         errdefer argmax_part_v_buf.deinit();
-        var argmax_part_i_buf = try device.allocPrivate(max_batch_verify_rows * ARGMAX_SPLITV_SPLITS * @sizeOf(u32));
+        var argmax_part_i_buf = try device.allocPrivate(max_batch_verify_rows * argmax_part_cols * @sizeOf(u32));
         errdefer argmax_part_i_buf.deinit();
         const dummy_scale_buf = try device.allocPrivate(64);
 
@@ -1095,6 +1098,9 @@ pub const MuseMetalSession = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
+        if (m >= 128 and (k % 512) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
+            return self.muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
+        }
         if (m < 48 and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowFast(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
         }
@@ -1118,6 +1124,25 @@ pub const MuseMetalSession = struct {
         slice_rows: [4]usize,
         scale_elem_offsets: [4]usize,
     ) MetalError!void {
+        if (m >= 128 and (k % 512) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
+            return self.muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(
+                enc,
+                x_i8,
+                x_scales,
+                w_stacked,
+                s_stacked,
+                out0,
+                out1,
+                out2,
+                out3,
+                m,
+                k,
+                num_slices,
+                slice_rows,
+                scale_elem_offsets,
+                false,
+            );
+        }
         if (m < 48 and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(
                 enc,
@@ -1162,6 +1187,7 @@ pub const MuseMetalSession = struct {
         total_budget_rows: usize,
         eff_kv_len: usize,
         target_tgs: usize,
+        use_64x64: bool,
     ) usize {
         const min_kv_for_split: usize = if (m_q == 1) 64 else 256;
         if (total_budget_rows == 0 or total_budget_rows > self.sdpa_splitk_rows or eff_kv_len < min_kv_for_split) return 1;
@@ -1170,6 +1196,12 @@ pub const MuseMetalSession = struct {
 
         const mc = &self.weights.config;
         const gqa = mc.num_attention_heads / mc.num_key_value_heads;
+        if (use_64x64) {
+            const base_tgs = (mc.num_attention_heads / 16) * ((m_q + 3) / 4);
+            const desired_splits = @max(@as(usize, 1), (target_tgs + base_tgs - 1) / base_tgs);
+            const max_useful_splits: usize = @max(@as(usize, 1), eff_kv_len / 64);
+            return @min(max_splits_budget, @min(desired_splits, max_useful_splits));
+        }
         const can_m1 = (m_q == 1 and (mc.num_attention_heads % 16) == 0 and (gqa % 16) == 0);
         const heads_per_tg: usize = if (can_m1)
             16
@@ -1291,8 +1323,9 @@ pub const MuseMetalSession = struct {
         const can_nax_sdpa = (mc.head_dim == 128 and self.muse_k.hasSdpaNaxHd128() and (mc.num_attention_heads % mc.num_key_value_heads == 0));
         const can_prefill64 = (can_nax_sdpa and self.muse_k.hasSdpaNaxHd128Prefill64());
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
+        const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = (m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
+        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
 
@@ -1359,8 +1392,9 @@ pub const MuseMetalSession = struct {
             const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const eff_kv_len = if (is_sliding) @min(cur_pos + m, mc.sliding_window) else (cur_pos + m);
-            const nax_num_splits: usize = if (can_nax_sdpa) self.chooseNaxSdpaSplits(m, m, eff_kv_len, 160) else 1;
-            const use_prefill64x64 = (can_prefill64x64 and m >= 64 and nax_num_splits == 1);
+            const use_sdpa64x64 = (can_splitk64x64 and m >= 3);
+            const nax_num_splits: usize = if (can_nax_sdpa) self.chooseNaxSdpaSplits(m, m, eff_kv_len, 160, use_sdpa64x64) else 1;
+            const use_prefill64x64 = (use_sdpa64x64 or (can_prefill64x64 and m >= 64 and nax_num_splits == 1));
             if (use_prefill64x64) {
                 try self.muse_k.encodeQkNormRopeKvWriteQ16(
                     &enc,
@@ -1415,25 +1449,47 @@ pub const MuseMetalSession = struct {
             if (can_nax_sdpa) {
                 const num_splits = nax_num_splits;
                 if (num_splits > 1) {
-                    try self.muse_k.encodeSdpaNaxHd128SplitK(
-                        &enc,
-                        BufferSlice.whole(&self.q_buf),
-                        BufferSlice.whole(&lk.k_cache),
-                        BufferSlice.whole(&lk.v_cache),
-                        ks_slice,
-                        vs_slice,
-                        BufferSlice.whole(&self.sdpa_partial_out),
-                        BufferSlice.whole(&self.sdpa_partial_m),
-                        BufferSlice.whole(&self.sdpa_partial_l),
-                        m,
-                        cur_pos,
-                        mc.num_attention_heads,
-                        mc.num_key_value_heads,
-                        lk.cap,
-                        if (is_sliding) mc.sliding_window else 0,
-                        self.kv_format,
-                        num_splits,
-                    );
+                    if (use_sdpa64x64) {
+                        try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
+                            &enc,
+                            BufferSlice.whole(&self.q_half_gqa_buf),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.whole(&self.sdpa_partial_out),
+                            BufferSlice.whole(&self.sdpa_partial_m),
+                            BufferSlice.whole(&self.sdpa_partial_l),
+                            m,
+                            cur_pos,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                            num_splits,
+                        );
+                    } else {
+                        try self.muse_k.encodeSdpaNaxHd128SplitK(
+                            &enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.whole(&self.sdpa_partial_out),
+                            BufferSlice.whole(&self.sdpa_partial_m),
+                            BufferSlice.whole(&self.sdpa_partial_l),
+                            m,
+                            cur_pos,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                            num_splits,
+                        );
+                    }
                     enc.memoryBarrier();
                     if (can_fuse_rgf) {
                         if (use_i8) {
@@ -1670,78 +1726,57 @@ pub const MuseMetalSession = struct {
                 }
                 enc.memoryBarrier();
             }
-            if (logits_use_nax) {
-                try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+            const use_fused_lm_argmax = (post_op == .argmax and
+                logits_use_nax and
+                compute_logits_rows <= 16 and
+                mc.output_multiplier > 0.0 and
+                self.muse_k.hasLmHeadArgmaxSplitK() and
+                (d % 64) == 0);
+            if (use_fused_lm_argmax) {
+                try self.muse_k.encodeLmHeadArgmaxSplitK(
+                    &enc,
+                    BufferSlice.whole(&self.x_i8_buf),
+                    BufferSlice.whole(&self.x_sc_buf),
+                    self.weights.lm_head.weightsSlice(),
+                    self.weights.lm_head.scalesSlice(),
+                    BufferSlice.whole(&self.argmax_part_v_buf),
+                    BufferSlice.whole(&self.argmax_part_i_buf),
+                    BufferSlice.whole(&self.argmax_out_buf),
+                    compute_logits_rows,
+                    mc.vocab_size,
+                    d,
+                );
             } else {
-                try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
-            }
-            enc.memoryBarrier();
-            switch (post_op) {
-                .argmax => {
-                    if (mc.output_multiplier <= 0.0) {
-                        try self.muse_k.encodeLogitScaleSoftcap(
+                if (logits_use_nax) {
+                    try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                } else {
+                    try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                }
+                enc.memoryBarrier();
+                switch (post_op) {
+                    .argmax, .argmax_keep_logits => {
+                        if (mc.output_multiplier <= 0.0) {
+                            try self.muse_k.encodeLogitScaleSoftcap(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                compute_logits_rows * mc.vocab_size,
+                                mc.output_multiplier,
+                                mc.final_logit_softcapping,
+                            );
+                            enc.memoryBarrier();
+                        }
+                        try self.muse_k.encodeArgmaxRowsSplitVF32(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
-                            compute_logits_rows * mc.vocab_size,
-                            mc.output_multiplier,
-                            mc.final_logit_softcapping,
-                        );
-                        enc.memoryBarrier();
-                    }
-                    try self.muse_k.encodeArgmaxRowsSplitVF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&self.argmax_part_v_buf),
-                        BufferSlice.whole(&self.argmax_part_i_buf),
-                        BufferSlice.whole(&self.argmax_out_buf),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        ARGMAX_SPLITV_SPLITS,
-                    );
-                },
-                .argmax_pen => |ap| {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
-                    if (ap.apply_penalties) {
-                        enc.memoryBarrier();
-                        const tb = &self.verify_topk_bufs.?;
-                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
-                            &enc,
-                            BufferSlice.whole(&self.logits_buf),
-                            BufferSlice.whole(&tb.pen_base),
-                            BufferSlice.whole(&tb.pen_draft),
+                            BufferSlice.whole(&self.argmax_part_v_buf),
+                            BufferSlice.whole(&self.argmax_part_i_buf),
+                            BufferSlice.whole(&self.argmax_out_buf),
                             compute_logits_rows,
                             mc.vocab_size,
-                            ap.num_base_pen,
-                            ap.num_draft_pen,
-                            ap.rep_penalty,
-                            ap.pres_penalty,
-                            ap.freq_penalty,
+                            ARGMAX_SPLITV_SPLITS,
                         );
-                    }
-                    enc.memoryBarrier();
-                    try self.muse_k.encodeArgmaxRowsSplitVF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&self.argmax_part_v_buf),
-                        BufferSlice.whole(&self.argmax_part_i_buf),
-                        BufferSlice.whole(&self.argmax_out_buf),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        ARGMAX_SPLITV_SPLITS,
-                    );
-                },
-                .topk => |tk| {
-                    const tb = &self.verify_topk_bufs.?;
-                    // When no penalties are applied and `output_multiplier > 0`, `softcap * tanh(scale * z / softcap)`
-                    // is strictly monotonic, so Top-K indices are identical on raw logits; skip the full-vocab
-                    // GPU scale+softcap pass (`M * 202K` floats) and post-process only the `M * K` Top-K values on CPU!
-                    if (tk.apply_penalties or mc.output_multiplier <= 0.0) {
+                    },
+                    .argmax_pen => |ap| {
                         try self.muse_k.encodeLogitScaleSoftcap(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
@@ -1749,8 +1784,9 @@ pub const MuseMetalSession = struct {
                             mc.output_multiplier,
                             mc.final_logit_softcapping,
                         );
-                        if (tk.apply_penalties) {
+                        if (ap.apply_penalties) {
                             enc.memoryBarrier();
+                            const tb = &self.verify_topk_bufs.?;
                             try self.muse_k.encodeApplyPenaltiesVerifyF32(
                                 &enc,
                                 BufferSlice.whole(&self.logits_buf),
@@ -1758,82 +1794,129 @@ pub const MuseMetalSession = struct {
                                 BufferSlice.whole(&tb.pen_draft),
                                 compute_logits_rows,
                                 mc.vocab_size,
-                                tk.num_base_pen,
-                                tk.num_draft_pen,
-                                tk.rep_penalty,
-                                tk.pres_penalty,
-                                tk.freq_penalty,
+                                ap.num_base_pen,
+                                ap.num_draft_pen,
+                                ap.rep_penalty,
+                                ap.pres_penalty,
+                                ap.freq_penalty,
                             );
                         }
                         enc.memoryBarrier();
-                    }
-                    try self.muse_k.encodeTopkSplitVF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&tb.part_ids),
-                        BufferSlice.whole(&tb.part_vals),
-                        BufferSlice.whole(&tb.part_flags),
-                        BufferSlice.whole(&tb.out_ids),
-                        BufferSlice.whole(&tb.out_vals),
-                        BufferSlice.whole(&tb.out_flags),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        tk.top_k,
-                    );
-                },
-                .topk_stats => |tks| {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
-                    const tb = &self.verify_topk_bufs.?;
-                    if (tks.apply_penalties) {
-                        enc.memoryBarrier();
-                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                        try self.muse_k.encodeArgmaxRowsSplitVF32(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
-                            BufferSlice.whole(&tb.pen_base),
-                            BufferSlice.whole(&tb.pen_draft),
+                            BufferSlice.whole(&self.argmax_part_v_buf),
+                            BufferSlice.whole(&self.argmax_part_i_buf),
+                            BufferSlice.whole(&self.argmax_out_buf),
                             compute_logits_rows,
                             mc.vocab_size,
-                            tks.num_base_pen,
-                            tks.num_draft_pen,
-                            tks.rep_penalty,
-                            tks.pres_penalty,
-                            tks.freq_penalty,
+                            ARGMAX_SPLITV_SPLITS,
                         );
-                    }
-                    enc.memoryBarrier();
-                    try self.muse_k.encodeTopkSplitVStatsF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&tb.part_ids),
-                        BufferSlice.whole(&tb.part_vals),
-                        BufferSlice.whole(&tb.part_flags),
-                        BufferSlice.whole(&tb.part_max),
-                        BufferSlice.whole(&tb.part_sum_exp),
-                        BufferSlice.whole(&tb.out_ids),
-                        BufferSlice.whole(&tb.out_vals),
-                        BufferSlice.whole(&tb.out_flags),
-                        BufferSlice.whole(&tb.out_sum_exp),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        tks.top_k,
-                        tks.inv_temp,
-                    );
-                },
-                .logits => {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
-                },
+                    },
+                    .topk => |tk| {
+                        const tb = &self.verify_topk_bufs.?;
+                        // When no penalties are applied and `output_multiplier > 0`, `softcap * tanh(scale * z / softcap)`
+                        // is strictly monotonic, so Top-K indices are identical on raw logits; skip the full-vocab
+                        // GPU scale+softcap pass (`M * 202K` floats) and post-process only the `M * K` Top-K values on CPU!
+                        if (tk.apply_penalties or mc.output_multiplier <= 0.0) {
+                            try self.muse_k.encodeLogitScaleSoftcap(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                compute_logits_rows * mc.vocab_size,
+                                mc.output_multiplier,
+                                mc.final_logit_softcapping,
+                            );
+                            if (tk.apply_penalties) {
+                                enc.memoryBarrier();
+                                try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.logits_buf),
+                                    BufferSlice.whole(&tb.pen_base),
+                                    BufferSlice.whole(&tb.pen_draft),
+                                    compute_logits_rows,
+                                    mc.vocab_size,
+                                    tk.num_base_pen,
+                                    tk.num_draft_pen,
+                                    tk.rep_penalty,
+                                    tk.pres_penalty,
+                                    tk.freq_penalty,
+                                );
+                            }
+                            enc.memoryBarrier();
+                        }
+                        try self.muse_k.encodeTopkSplitVF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.part_ids),
+                            BufferSlice.whole(&tb.part_vals),
+                            BufferSlice.whole(&tb.part_flags),
+                            BufferSlice.whole(&tb.out_ids),
+                            BufferSlice.whole(&tb.out_vals),
+                            BufferSlice.whole(&tb.out_flags),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tk.top_k,
+                        );
+                    },
+                    .topk_stats => |tks| {
+                        const tb = &self.verify_topk_bufs.?;
+                        const fuse_post = (!tks.apply_penalties and mc.output_multiplier > 0.0);
+                        if (!fuse_post) {
+                            try self.muse_k.encodeLogitScaleSoftcap(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                compute_logits_rows * mc.vocab_size,
+                                mc.output_multiplier,
+                                mc.final_logit_softcapping,
+                            );
+                            if (tks.apply_penalties) {
+                                enc.memoryBarrier();
+                                try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.logits_buf),
+                                    BufferSlice.whole(&tb.pen_base),
+                                    BufferSlice.whole(&tb.pen_draft),
+                                    compute_logits_rows,
+                                    mc.vocab_size,
+                                    tks.num_base_pen,
+                                    tks.num_draft_pen,
+                                    tks.rep_penalty,
+                                    tks.pres_penalty,
+                                    tks.freq_penalty,
+                                );
+                            }
+                            enc.memoryBarrier();
+                        }
+                        try self.muse_k.encodeTopkSplitVStatsF32WithPost(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.part_ids),
+                            BufferSlice.whole(&tb.part_vals),
+                            BufferSlice.whole(&tb.part_flags),
+                            BufferSlice.whole(&tb.part_max),
+                            BufferSlice.whole(&tb.part_sum_exp),
+                            BufferSlice.whole(&tb.out_ids),
+                            BufferSlice.whole(&tb.out_vals),
+                            BufferSlice.whole(&tb.out_flags),
+                            BufferSlice.whole(&tb.out_sum_exp),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tks.top_k,
+                            tks.inv_temp,
+                            if (fuse_post) mc.output_multiplier else 1.0,
+                            if (fuse_post) mc.final_logit_softcapping else 0.0,
+                        );
+                    },
+                    .logits => {
+                        try self.muse_k.encodeLogitScaleSoftcap(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            compute_logits_rows * mc.vocab_size,
+                            mc.output_multiplier,
+                            mc.final_logit_softcapping,
+                        );
+                    },
+                }
             }
         }
 
@@ -1932,8 +2015,9 @@ pub const MuseMetalSession = struct {
         const can_nax_sdpa = (mc.head_dim == 128 and self.muse_k.hasSdpaNaxHd128() and (mc.num_attention_heads % mc.num_key_value_heads == 0));
         const can_prefill64 = (can_nax_sdpa and self.muse_k.hasSdpaNaxHd128Prefill64());
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
+        const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = (total_m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
+        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
         const dummy_sc = BufferSlice.whole(&self.dummy_scale_buf);
@@ -1991,7 +2075,7 @@ pub const MuseMetalSession = struct {
                     if (lens[bi] < min_len) min_len = lens[bi];
                 }
                 const target_per_slot = @max(@as(usize, 16), (160 + b_len - 1) / b_len);
-                batch_splits = self.chooseNaxSdpaSplits(min_len, total_m, max_eff_kv, target_per_slot);
+                batch_splits = self.chooseNaxSdpaSplits(min_len, total_m, max_eff_kv, target_per_slot, can_splitk64x64 and min_len >= 3);
             }
 
             // 2b. Per-slot QK-RMSNorm + RoPE + KV write (disjoint buffers -> execute concurrently!)
@@ -2001,7 +2085,8 @@ pub const MuseMetalSession = struct {
                 const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                 const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
                 const kv_off: u64 = @intCast(row_off[bi] * kv_dim * @sizeOf(f32));
-                if (can_prefill64x64 and batch_splits == 1 and lens[bi] >= 64) {
+                const slot_use_64x64 = (can_splitk64x64 and lens[bi] >= 3) or (can_prefill64x64 and batch_splits == 1 and lens[bi] >= 64);
+                if (slot_use_64x64) {
                     const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                     try self.muse_k.encodeQkNormRopeKvWriteQ16(
                         &enc,
@@ -2062,26 +2147,49 @@ pub const MuseMetalSession = struct {
                         const lk = &self.batch_slots[si].?.kv[li];
                         const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                         const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                        const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                        try self.muse_k.encodeSdpaNaxHd128SplitK(
-                            &enc,
-                            BufferSlice.at(&self.q_buf, q_off),
-                            BufferSlice.whole(&lk.k_cache),
-                            BufferSlice.whole(&lk.v_cache),
-                            ks_slice,
-                            vs_slice,
-                            BufferSlice.at(&self.sdpa_partial_out, @as(u64, @intCast(row_off[bi])) * po_row_bytes),
-                            BufferSlice.at(&self.sdpa_partial_m, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
-                            BufferSlice.at(&self.sdpa_partial_l, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
-                            lens[bi],
-                            slot_pos[bi],
-                            mc.num_attention_heads,
-                            mc.num_key_value_heads,
-                            lk.cap,
-                            if (is_sliding) mc.sliding_window else 0,
-                            self.kv_format,
-                            batch_splits,
-                        );
+                        if (can_splitk64x64 and lens[bi] >= 3) {
+                            const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
+                            try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
+                                &enc,
+                                BufferSlice.at(&self.q_half_gqa_buf, q16_off),
+                                BufferSlice.whole(&lk.k_cache),
+                                BufferSlice.whole(&lk.v_cache),
+                                ks_slice,
+                                vs_slice,
+                                BufferSlice.at(&self.sdpa_partial_out, @as(u64, @intCast(row_off[bi])) * po_row_bytes),
+                                BufferSlice.at(&self.sdpa_partial_m, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                                BufferSlice.at(&self.sdpa_partial_l, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                                lens[bi],
+                                slot_pos[bi],
+                                mc.num_attention_heads,
+                                mc.num_key_value_heads,
+                                lk.cap,
+                                if (is_sliding) mc.sliding_window else 0,
+                                self.kv_format,
+                                batch_splits,
+                            );
+                        } else {
+                            const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                            try self.muse_k.encodeSdpaNaxHd128SplitK(
+                                &enc,
+                                BufferSlice.at(&self.q_buf, q_off),
+                                BufferSlice.whole(&lk.k_cache),
+                                BufferSlice.whole(&lk.v_cache),
+                                ks_slice,
+                                vs_slice,
+                                BufferSlice.at(&self.sdpa_partial_out, @as(u64, @intCast(row_off[bi])) * po_row_bytes),
+                                BufferSlice.at(&self.sdpa_partial_m, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                                BufferSlice.at(&self.sdpa_partial_l, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                                lens[bi],
+                                slot_pos[bi],
+                                mc.num_attention_heads,
+                                mc.num_key_value_heads,
+                                lk.cap,
+                                if (is_sliding) mc.sliding_window else 0,
+                                self.kv_format,
+                                batch_splits,
+                            );
+                        }
                     }
                     enc.memoryBarrier();
                     if (can_fuse_rgf) {
@@ -2135,7 +2243,7 @@ pub const MuseMetalSession = struct {
                         const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                         const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                         const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                        if (lens[bi] >= 64 and can_prefill64x64) {
+                        if ((can_splitk64x64 and lens[bi] >= 3) or (lens[bi] >= 64 and can_prefill64x64)) {
                             const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                             try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
                                 &enc,
@@ -2340,78 +2448,57 @@ pub const MuseMetalSession = struct {
                 }
                 enc.memoryBarrier();
             }
-            if (logits_use_nax) {
-                try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+            const use_fused_lm_argmax = (post_op == .argmax and
+                logits_use_nax and
+                compute_logits_rows <= 16 and
+                mc.output_multiplier > 0.0 and
+                self.muse_k.hasLmHeadArgmaxSplitK() and
+                (d % 64) == 0);
+            if (use_fused_lm_argmax) {
+                try self.muse_k.encodeLmHeadArgmaxSplitK(
+                    &enc,
+                    BufferSlice.whole(&self.x_i8_buf),
+                    BufferSlice.whole(&self.x_sc_buf),
+                    self.weights.lm_head.weightsSlice(),
+                    self.weights.lm_head.scalesSlice(),
+                    BufferSlice.whole(&self.argmax_part_v_buf),
+                    BufferSlice.whole(&self.argmax_part_i_buf),
+                    BufferSlice.whole(&self.argmax_out_buf),
+                    compute_logits_rows,
+                    mc.vocab_size,
+                    d,
+                );
             } else {
-                try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
-            }
-            enc.memoryBarrier();
-            switch (post_op) {
-                .argmax => {
-                    if (mc.output_multiplier <= 0.0) {
-                        try self.muse_k.encodeLogitScaleSoftcap(
+                if (logits_use_nax) {
+                    try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                } else {
+                    try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                }
+                enc.memoryBarrier();
+                switch (post_op) {
+                    .argmax, .argmax_keep_logits => {
+                        if (mc.output_multiplier <= 0.0) {
+                            try self.muse_k.encodeLogitScaleSoftcap(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                compute_logits_rows * mc.vocab_size,
+                                mc.output_multiplier,
+                                mc.final_logit_softcapping,
+                            );
+                            enc.memoryBarrier();
+                        }
+                        try self.muse_k.encodeArgmaxRowsSplitVF32(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
-                            compute_logits_rows * mc.vocab_size,
-                            mc.output_multiplier,
-                            mc.final_logit_softcapping,
-                        );
-                        enc.memoryBarrier();
-                    }
-                    try self.muse_k.encodeArgmaxRowsSplitVF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&self.argmax_part_v_buf),
-                        BufferSlice.whole(&self.argmax_part_i_buf),
-                        BufferSlice.whole(&self.argmax_out_buf),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        ARGMAX_SPLITV_SPLITS,
-                    );
-                },
-                .argmax_pen => |ap| {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
-                    if (ap.apply_penalties) {
-                        enc.memoryBarrier();
-                        const tb = &self.verify_topk_bufs.?;
-                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
-                            &enc,
-                            BufferSlice.whole(&self.logits_buf),
-                            BufferSlice.whole(&tb.pen_base),
-                            BufferSlice.whole(&tb.pen_draft),
+                            BufferSlice.whole(&self.argmax_part_v_buf),
+                            BufferSlice.whole(&self.argmax_part_i_buf),
+                            BufferSlice.whole(&self.argmax_out_buf),
                             compute_logits_rows,
                             mc.vocab_size,
-                            ap.num_base_pen,
-                            ap.num_draft_pen,
-                            ap.rep_penalty,
-                            ap.pres_penalty,
-                            ap.freq_penalty,
+                            ARGMAX_SPLITV_SPLITS,
                         );
-                    }
-                    enc.memoryBarrier();
-                    try self.muse_k.encodeArgmaxRowsSplitVF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&self.argmax_part_v_buf),
-                        BufferSlice.whole(&self.argmax_part_i_buf),
-                        BufferSlice.whole(&self.argmax_out_buf),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        ARGMAX_SPLITV_SPLITS,
-                    );
-                },
-                .topk => |tk| {
-                    const tb = &self.verify_topk_bufs.?;
-                    // When no penalties are applied and `output_multiplier > 0`, `softcap * tanh(scale * z / softcap)`
-                    // is strictly monotonic, so Top-K indices are identical on raw logits; skip the full-vocab
-                    // GPU scale+softcap pass (`M * 202K` floats) and post-process only the `M * K` Top-K values on CPU!
-                    if (tk.apply_penalties or mc.output_multiplier <= 0.0) {
+                    },
+                    .argmax_pen => |ap| {
                         try self.muse_k.encodeLogitScaleSoftcap(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
@@ -2419,8 +2506,9 @@ pub const MuseMetalSession = struct {
                             mc.output_multiplier,
                             mc.final_logit_softcapping,
                         );
-                        if (tk.apply_penalties) {
+                        if (ap.apply_penalties) {
                             enc.memoryBarrier();
+                            const tb = &self.verify_topk_bufs.?;
                             try self.muse_k.encodeApplyPenaltiesVerifyF32(
                                 &enc,
                                 BufferSlice.whole(&self.logits_buf),
@@ -2428,82 +2516,129 @@ pub const MuseMetalSession = struct {
                                 BufferSlice.whole(&tb.pen_draft),
                                 compute_logits_rows,
                                 mc.vocab_size,
-                                tk.num_base_pen,
-                                tk.num_draft_pen,
-                                tk.rep_penalty,
-                                tk.pres_penalty,
-                                tk.freq_penalty,
+                                ap.num_base_pen,
+                                ap.num_draft_pen,
+                                ap.rep_penalty,
+                                ap.pres_penalty,
+                                ap.freq_penalty,
                             );
                         }
                         enc.memoryBarrier();
-                    }
-                    try self.muse_k.encodeTopkSplitVF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&tb.part_ids),
-                        BufferSlice.whole(&tb.part_vals),
-                        BufferSlice.whole(&tb.part_flags),
-                        BufferSlice.whole(&tb.out_ids),
-                        BufferSlice.whole(&tb.out_vals),
-                        BufferSlice.whole(&tb.out_flags),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        tk.top_k,
-                    );
-                },
-                .topk_stats => |tks| {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
-                    const tb = &self.verify_topk_bufs.?;
-                    if (tks.apply_penalties) {
-                        enc.memoryBarrier();
-                        try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                        try self.muse_k.encodeArgmaxRowsSplitVF32(
                             &enc,
                             BufferSlice.whole(&self.logits_buf),
-                            BufferSlice.whole(&tb.pen_base),
-                            BufferSlice.whole(&tb.pen_draft),
+                            BufferSlice.whole(&self.argmax_part_v_buf),
+                            BufferSlice.whole(&self.argmax_part_i_buf),
+                            BufferSlice.whole(&self.argmax_out_buf),
                             compute_logits_rows,
                             mc.vocab_size,
-                            tks.num_base_pen,
-                            tks.num_draft_pen,
-                            tks.rep_penalty,
-                            tks.pres_penalty,
-                            tks.freq_penalty,
+                            ARGMAX_SPLITV_SPLITS,
                         );
-                    }
-                    enc.memoryBarrier();
-                    try self.muse_k.encodeTopkSplitVStatsF32(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        BufferSlice.whole(&tb.part_ids),
-                        BufferSlice.whole(&tb.part_vals),
-                        BufferSlice.whole(&tb.part_flags),
-                        BufferSlice.whole(&tb.part_max),
-                        BufferSlice.whole(&tb.part_sum_exp),
-                        BufferSlice.whole(&tb.out_ids),
-                        BufferSlice.whole(&tb.out_vals),
-                        BufferSlice.whole(&tb.out_flags),
-                        BufferSlice.whole(&tb.out_sum_exp),
-                        compute_logits_rows,
-                        mc.vocab_size,
-                        tks.top_k,
-                        tks.inv_temp,
-                    );
-                },
-                .logits => {
-                    try self.muse_k.encodeLogitScaleSoftcap(
-                        &enc,
-                        BufferSlice.whole(&self.logits_buf),
-                        compute_logits_rows * mc.vocab_size,
-                        mc.output_multiplier,
-                        mc.final_logit_softcapping,
-                    );
-                },
+                    },
+                    .topk => |tk| {
+                        const tb = &self.verify_topk_bufs.?;
+                        // When no penalties are applied and `output_multiplier > 0`, `softcap * tanh(scale * z / softcap)`
+                        // is strictly monotonic, so Top-K indices are identical on raw logits; skip the full-vocab
+                        // GPU scale+softcap pass (`M * 202K` floats) and post-process only the `M * K` Top-K values on CPU!
+                        if (tk.apply_penalties or mc.output_multiplier <= 0.0) {
+                            try self.muse_k.encodeLogitScaleSoftcap(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                compute_logits_rows * mc.vocab_size,
+                                mc.output_multiplier,
+                                mc.final_logit_softcapping,
+                            );
+                            if (tk.apply_penalties) {
+                                enc.memoryBarrier();
+                                try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.logits_buf),
+                                    BufferSlice.whole(&tb.pen_base),
+                                    BufferSlice.whole(&tb.pen_draft),
+                                    compute_logits_rows,
+                                    mc.vocab_size,
+                                    tk.num_base_pen,
+                                    tk.num_draft_pen,
+                                    tk.rep_penalty,
+                                    tk.pres_penalty,
+                                    tk.freq_penalty,
+                                );
+                            }
+                            enc.memoryBarrier();
+                        }
+                        try self.muse_k.encodeTopkSplitVF32(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.part_ids),
+                            BufferSlice.whole(&tb.part_vals),
+                            BufferSlice.whole(&tb.part_flags),
+                            BufferSlice.whole(&tb.out_ids),
+                            BufferSlice.whole(&tb.out_vals),
+                            BufferSlice.whole(&tb.out_flags),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tk.top_k,
+                        );
+                    },
+                    .topk_stats => |tks| {
+                        const tb = &self.verify_topk_bufs.?;
+                        const fuse_post = (!tks.apply_penalties and mc.output_multiplier > 0.0);
+                        if (!fuse_post) {
+                            try self.muse_k.encodeLogitScaleSoftcap(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                compute_logits_rows * mc.vocab_size,
+                                mc.output_multiplier,
+                                mc.final_logit_softcapping,
+                            );
+                            if (tks.apply_penalties) {
+                                enc.memoryBarrier();
+                                try self.muse_k.encodeApplyPenaltiesVerifyF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.logits_buf),
+                                    BufferSlice.whole(&tb.pen_base),
+                                    BufferSlice.whole(&tb.pen_draft),
+                                    compute_logits_rows,
+                                    mc.vocab_size,
+                                    tks.num_base_pen,
+                                    tks.num_draft_pen,
+                                    tks.rep_penalty,
+                                    tks.pres_penalty,
+                                    tks.freq_penalty,
+                                );
+                            }
+                            enc.memoryBarrier();
+                        }
+                        try self.muse_k.encodeTopkSplitVStatsF32WithPost(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            BufferSlice.whole(&tb.part_ids),
+                            BufferSlice.whole(&tb.part_vals),
+                            BufferSlice.whole(&tb.part_flags),
+                            BufferSlice.whole(&tb.part_max),
+                            BufferSlice.whole(&tb.part_sum_exp),
+                            BufferSlice.whole(&tb.out_ids),
+                            BufferSlice.whole(&tb.out_vals),
+                            BufferSlice.whole(&tb.out_flags),
+                            BufferSlice.whole(&tb.out_sum_exp),
+                            compute_logits_rows,
+                            mc.vocab_size,
+                            tks.top_k,
+                            tks.inv_temp,
+                            if (fuse_post) mc.output_multiplier else 1.0,
+                            if (fuse_post) mc.final_logit_softcapping else 0.0,
+                        );
+                    },
+                    .logits => {
+                        try self.muse_k.encodeLogitScaleSoftcap(
+                            &enc,
+                            BufferSlice.whole(&self.logits_buf),
+                            compute_logits_rows * mc.vocab_size,
+                            mc.output_multiplier,
+                            mc.final_logit_softcapping,
+                        );
+                    },
+                }
             }
         }
 
@@ -2735,6 +2870,7 @@ pub const MuseMetalSession = struct {
             .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..n_rows],
             .logits = (try self.logits_buf.asSliceConst(f32))[0 .. n_rows * self.weights.config.vocab_size],
             .top_k = top_k,
+            .raw_logits_unscaled = (self.weights.config.output_multiplier > 0.0),
         };
     }
 
@@ -2937,6 +3073,7 @@ pub const MuseMetalSession = struct {
             .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..1],
             .logits = (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size],
             .top_k = top_k,
+            .raw_logits_unscaled = (!ps.apply_penalties and self.weights.config.output_multiplier > 0.0),
         };
     }
 
@@ -2953,6 +3090,22 @@ pub const MuseMetalSession = struct {
         if (tokens.len == 0 or tokens.len > self.max_batch_verify_rows) return error.InvalidConfig;
         try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, .argmax, self.num_tap_layers > 0, null, null, 0);
         return (try self.argmax_out_buf.asSliceConst(u32))[0..tokens.len];
+    }
+
+    /// Parallel greedy speculative verification that also retains raw unscaled `logits_buf` on GPU
+    /// (used on cold Step 1 to capture Muse channel-header continuation logits for <5 ms warm TTFT!).
+    pub fn verifyTokensGreedyKeepLogits(self: *MuseMetalSession, tokens: []const u32) !struct {
+        argmax: []const u32,
+        raw_logits: []const f32,
+        raw_logits_unscaled: bool,
+    } {
+        if (tokens.len == 0 or tokens.len > self.max_batch_verify_rows) return error.InvalidConfig;
+        try self.runChunkForKv(self.kv, &self.pos, tokens, tokens.len, .argmax_keep_logits, self.num_tap_layers > 0, null, null, 0);
+        return .{
+            .argmax = (try self.argmax_out_buf.asSliceConst(u32))[0..tokens.len],
+            .raw_logits = (try self.logits_buf.asSliceConst(f32))[0 .. tokens.len * self.weights.config.vocab_size],
+            .raw_logits_unscaled = (self.weights.config.output_multiplier > 0.0),
+        };
     }
 
     /// Parallel greedy speculative verification with exact GPU HF/OpenAI penalties + GPU Split-V argmax.
@@ -3059,6 +3212,7 @@ pub const MuseMetalSession = struct {
             .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..m],
             .logits = (try self.logits_buf.asSliceConst(f32))[0 .. m * self.weights.config.vocab_size],
             .top_k = top_k,
+            .raw_logits_unscaled = (!ps.apply_penalties and self.weights.config.output_multiplier > 0.0),
         };
     }
 };
