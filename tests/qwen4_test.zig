@@ -8453,7 +8453,7 @@ test "QWEN4-33: Wave 2 M=17..64 single-read NAX, 128x128 SG8, TILE_M=64 MoE, Bit
                 var b_got = try device.allocShared(m * n * 4);
                 defer b_got.deinit();
 
-                const n_tiles = (n + 31) / 32;
+                const n_tiles = if (m <= 32) (n + 31) / 32 else (n + 63) / 64;
                 var b_pvals = try device.allocShared(m * n_tiles * 4);
                 defer b_pvals.deinit();
                 var b_pids = try device.allocShared(m * n_tiles * 4);
