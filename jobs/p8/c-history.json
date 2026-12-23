@@ -1,0 +1,1 @@
+{"mode":"fit","role":"calibration_fit","output":"zig-out/phase8/c-history.jsonl","fit_inputs":["zig-out/phase8/telemetry.bin","zig-out/phase8/catalog.bin"],"validation":"zig-out/phase8/timetable.bin","sidecar":"zig-out/phase8/c-history.bin","options":{"kind":"ridge","rank":32,"history_only":true}}

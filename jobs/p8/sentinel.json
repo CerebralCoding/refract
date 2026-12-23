@@ -1,0 +1,3 @@
+{"mode":"eval","source":"zig_ast","n":16384,"output":"zig-out/phase8/sentinel.jsonl","cells":[
+{"id":"native","arm":"n8"},{"id":"a4","arm":"a","c":4,"jump":true,"mass":true}
+]}

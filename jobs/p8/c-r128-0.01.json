@@ -1,0 +1,1 @@
+{"mode":"fit","role":"calibration_fit","output":"zig-out/phase8/c-r128-0.01.jsonl","fit_inputs":["zig-out/phase8/telemetry.bin","zig-out/phase8/catalog.bin"],"validation":"zig-out/phase8/timetable.bin","sidecar":"zig-out/phase8/c-r128-0.01.bin","options":{"kind":"ridge","rank":128,"eta":0.01}}

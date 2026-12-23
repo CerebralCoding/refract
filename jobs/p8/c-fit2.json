@@ -1,1 +1,1 @@
-{"mode":"trace","source":"catalog","role":"calibration_fit","n":4096,"output":"zig-out/phase8/c-fit2.jsonl","trace":"zig-out/phase8/catalog.bin","cells":[{"id":"catalog","arm":"a","c":4,"mass":true,"jump":true}]}
+{"mode":"trace","source":"catalog","seed":8102,"role":"calibration_fit","n":4096,"output":"zig-out/phase8/c-fit2.jsonl","trace":"zig-out/phase8/catalog.bin","cells":[{"id":"catalog","arm":"a","c":4,"mass":true,"jump":true}]}

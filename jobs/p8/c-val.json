@@ -1,1 +1,1 @@
-{"mode":"trace","source":"timetable","role":"calibration_val","n":8192,"output":"zig-out/phase8/c-val.jsonl","trace":"zig-out/phase8/timetable.bin","cells":[{"id":"timetable","arm":"a","c":4,"mass":true,"jump":true}]}
+{"mode":"trace","source":"timetable","seed":8201,"role":"calibration_val","n":8192,"output":"zig-out/phase8/c-val.jsonl","trace":"zig-out/phase8/timetable.bin","cells":[{"id":"timetable","arm":"a","c":4,"mass":true,"jump":true}]}
