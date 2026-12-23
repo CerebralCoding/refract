@@ -1,0 +1,4 @@
+{"mode":"eval","source":"zig_ast","n":4096,"limit":64,"output":"zig-out/phase8/c-wide-dev.jsonl","cells":[
+{"id":"n8","arm":"n8"},{"id":"a4","arm":"a","c":4,"jump":true,"mass":true},
+{"id":"wide","arm":"c","c":4,"jump":true,"mass":true,"sidecar":"zig-out/phase8/c-r128-1.bin"}
+]}

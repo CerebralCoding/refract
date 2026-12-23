@@ -1,0 +1,4 @@
+{"mode":"eval","role":"calibration_val","source":"timetable","seed":8201,"n":8192,"output":"zig-out/phase8/c-wide-val.jsonl","cells":[
+{"id":"n8","arm":"n8"},{"id":"a4","arm":"a","c":4,"jump":true,"mass":true},
+{"id":"wide","arm":"c","c":4,"jump":true,"mass":true,"sidecar":"zig-out/phase8/c-r128-1.bin"}
+]}

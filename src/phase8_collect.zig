@@ -229,8 +229,10 @@ const Collector = struct {
                     first = input;
                     base = m;
                 }
-                std.debug.print("{s} n={d} score={d} NLL={d:.6} correct={d} prefill={d:.4}s", .{ id, job.n, m.n, m.sum / toF(m.n), m.correct, toF(m.prefill) * 1e-9 });
+                const mean = m.sum / toF(m.n);
+                std.debug.print("{s} n={d} score={d} NLL={d:.6} PPL={d:.6} correct={d} prefill={d:.4}s", .{ id, job.n, m.n, mean, @exp(mean), m.correct, toF(m.prefill) * 1e-9 });
                 if (m.decode > 0 and steps > 1) std.debug.print(" forced={d:.3}tok/s", .{toF(steps - 1) * 1e9 / toF(m.decode)});
+                if (!input.config.oracle()) std.debug.print(" prefill+steps={d:.5}s", .{(toF(m.prefill) + toF(m.decode)) * 1e-9});
                 if (input.result.evictions) |evictions| std.debug.print(" evictions={d}", .{evictions});
                 if (input.result.score) |s| {
                     if (s.answer_exact) |ok| std.debug.print(" answer={}", .{ok});
@@ -241,7 +243,16 @@ const Collector = struct {
                     const b = base.?;
                     std.debug.print(" dPPL_N8={d:.4}%", .{rel((m.sum - b.sum) / toF(m.n))});
                     if (m.prefill > 0 and m.decode > 0) std.debug.print(" prefill_ratio={d:.3} decode_ratio={d:.3}", .{ toF(b.prefill) / toF(m.prefill), toF(b.decode) / toF(m.decode) });
-                    if (complete and job.role == .dev and !input.config.oracle()) {
+                    if (steps > 1 and !input.config.oracle()) {
+                        const saving = toF(b.prefill) - toF(m.prefill);
+                        const cost = (toF(m.decode) - toF(b.decode)) / toF(steps - 1);
+                        if (saving * cost > 0) {
+                            std.debug.print(" linear_crossing_steps={d:.1}", .{saving / cost});
+                        } else {
+                            std.debug.print(" no_positive_crossing", .{});
+                        }
+                    }
+                    if (complete and job.role == .dev and job.source != .p6_debug and !input.config.oracle()) {
                         var candidate = input.config;
                         var comparator = first.?.config;
                         candidate.id = "";
@@ -287,10 +298,12 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
     const partial = args.len > 1 and eql(args[1], "--partial");
-    const start: usize = if (partial) 2 else 1;
+    const check = args.len > 1 and eql(args[1], "--check");
+    const start: usize = if (partial or check) 2 else 1;
     if (args.len <= start) return error.ExpectedJobs;
     const cwd = Io.Dir.cwd();
     for ([_]str{ ledger, local, verify_job }) |path| {
+        if (check) break;
         cwd.access(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
@@ -313,9 +326,11 @@ pub fn main(init: std.process.Init) !void {
     try pins.check(.verify);
     const json = try std.json.Stringify.valueAlloc(a, .{ .mode = pins.mode, .output = pins.output, .rows = pins.rows, .head = pins.head, .digest = pins.digest }, .{});
     try summarize(a, c.paired.items);
-    try writeExclusive(io, ledger, c.bytes.items);
-    try writeExclusive(io, local, c.bytes.items);
-    try writeExclusive(io, verify_job, try std.mem.concat(a, u8, &.{ json, "\n" }));
+    if (!check) {
+        try writeExclusive(io, ledger, c.bytes.items);
+        try writeExclusive(io, local, c.bytes.items);
+        try writeExclusive(io, verify_job, try std.mem.concat(a, u8, &.{ json, "\n" }));
+    }
     std.debug.print("P8 ledger_sha256={s} head={s} rows={d} results={d}/{d} incomplete_jobs={d}\n", .{ digest, c.chain.head, c.chain.index, c.observed, c.expected, c.incomplete });
 }
 
