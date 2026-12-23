@@ -5600,7 +5600,8 @@ struct MuseFusedPostPreNormParams {
 };
 
 // Low-register vectorized fused Post-Norm + Residual Add + Next Pre-Norm + FWHT-256 (FP32 rotated).
-// Supports 2 blocks/SG (13 SGs = 416 threads for D=6656); reuses `h0/h1` registers in-place (~28 live regs/thread).
+// Supports 2 blocks/SG (13 SGs = 416 threads for D=6656); overlaps branch+residual DRAM reads before
+// barrier 1 and uses separate TG reduction arrays so multi-SG reductions are 100% race-free.
 kernel void muse_post_norm_res_pre_norm_rot_f32(
     device float* residual [[buffer(0)]],
     device const float* branch [[buffer(1)]],
@@ -5616,7 +5617,7 @@ kernel void muse_post_norm_res_pre_norm_rot_f32(
     if (row >= p.seq_len) return;
     const ulong row_base = ulong(row) * ulong(p.hidden_size);
 
-    float4 x0[2], x1[2];
+    float4 x0[2], x1[2], r0[2], r1[2];
     float local_sq_b = 0.0f;
     uint cnt = 0u;
     for (uint b = sg_id; b < p.num_blocks && cnt < 2u; b += num_sgs, ++cnt) {
@@ -5624,47 +5625,48 @@ kernel void muse_post_norm_res_pre_norm_rot_f32(
         const ulong off = row_base + ulong(c0);
         x0[cnt] = *reinterpret_cast<device const float4*>(branch + off);
         x1[cnt] = *reinterpret_cast<device const float4*>(branch + off + 4ul);
+        r0[cnt] = *reinterpret_cast<device const float4*>(residual + off);
+        r1[cnt] = *reinterpret_cast<device const float4*>(residual + off + 4ul);
         local_sq_b += dot(x0[cnt], x0[cnt]) + dot(x1[cnt], x1[cnt]);
     }
 
-    threadgroup float smem[32];
+    threadgroup float smem_post[32];
+    threadgroup float smem_pre[32];
     const float sg_sq_b = simd_sum(local_sq_b);
-    if (lane == 0u) smem[sg_id] = sg_sq_b;
+    if (lane == 0u) smem_post[sg_id] = sg_sq_b;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_id == 0u) {
-        const float v = (lane < num_sgs) ? smem[lane] : 0.0f;
+        const float v = (lane < num_sgs) ? smem_post[lane] : 0.0f;
         const float tot = simd_sum(v);
-        if (lane == 0u) smem[0] = rsqrt(tot / float(p.hidden_size) + p.post_eps);
+        if (lane == 0u) smem_post[0] = rsqrt(tot / float(p.hidden_size) + p.post_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms_post = smem[0];
+    const float inv_rms_post = smem_post[0];
 
     float local_sq_h = 0.0f;
     cnt = 0u;
     for (uint b = sg_id; b < p.num_blocks && cnt < 2u; b += num_sgs, ++cnt) {
         const uint c0 = b * 256u + lane * 8u;
         const ulong off = row_base + ulong(c0);
-        const float4 r0 = *reinterpret_cast<device const float4*>(residual + off);
-        const float4 r1 = *reinterpret_cast<device const float4*>(residual + off + 4ul);
         const float4 pw0 = *reinterpret_cast<device const float4*>(post_norm_w + ulong(c0));
         const float4 pw1 = *reinterpret_cast<device const float4*>(post_norm_w + ulong(c0) + 4ul);
-        x0[cnt] = fma(x0[cnt] * inv_rms_post, pw0, r0);
-        x1[cnt] = fma(x1[cnt] * inv_rms_post, pw1, r1);
+        x0[cnt] = fma(x0[cnt] * inv_rms_post, pw0, r0[cnt]);
+        x1[cnt] = fma(x1[cnt] * inv_rms_post, pw1, r1[cnt]);
         *reinterpret_cast<device float4*>(residual + off) = x0[cnt];
         *reinterpret_cast<device float4*>(residual + off + 4ul) = x1[cnt];
         local_sq_h += dot(x0[cnt], x0[cnt]) + dot(x1[cnt], x1[cnt]);
     }
 
     const float sg_sq_h = simd_sum(local_sq_h);
-    if (lane == 0u) smem[sg_id] = sg_sq_h;
+    if (lane == 0u) smem_pre[sg_id] = sg_sq_h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_id == 0u) {
-        const float v = (lane < num_sgs) ? smem[lane] : 0.0f;
+        const float v = (lane < num_sgs) ? smem_pre[lane] : 0.0f;
         const float tot = simd_sum(v);
-        if (lane == 0u) smem[0] = rsqrt(tot / float(p.hidden_size) + p.pre_eps);
+        if (lane == 0u) smem_pre[0] = rsqrt(tot / float(p.hidden_size) + p.pre_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms_pre = smem[0];
+    const float inv_rms_pre = smem_pre[0];
 
     cnt = 0u;
     for (uint b = sg_id; b < p.num_blocks && cnt < 2u; b += num_sgs, ++cnt) {
@@ -5691,7 +5693,8 @@ kernel void muse_post_norm_res_pre_norm_rot_f32(
 }
 
 // Low-register vectorized fused Post-Norm + Residual Add + Next Pre-Norm + FWHT-256 + Per-Row I8 Quantize.
-// Reuses `x0/x1` across all 3 stages (~28 live FP32 regs/thread vs ~104 before -> 2x occupancy across 103 dispatches!).
+// Overlaps branch+residual DRAM reads before barrier 1, reuses `x0/x1` across stages, and uses 3 separate
+// TG reduction arrays so multi-SG reductions (13 SGs at D=6656) are 100% race-free.
 kernel void muse_post_norm_res_pre_norm_i8_pc(
     device float* residual [[buffer(0)]],
     device const float* branch [[buffer(1)]],
@@ -5708,7 +5711,7 @@ kernel void muse_post_norm_res_pre_norm_i8_pc(
     if (row >= p.seq_len) return;
     const ulong row_base = ulong(row) * ulong(p.hidden_size);
 
-    float4 x0[2], x1[2];
+    float4 x0[2], x1[2], r0[2], r1[2];
     float local_sq_b = 0.0f;
     uint cnt = 0u;
     for (uint b = sg_id; b < p.num_blocks && cnt < 2u; b += num_sgs, ++cnt) {
@@ -5716,47 +5719,49 @@ kernel void muse_post_norm_res_pre_norm_i8_pc(
         const ulong off = row_base + ulong(c0);
         x0[cnt] = *reinterpret_cast<device const float4*>(branch + off);
         x1[cnt] = *reinterpret_cast<device const float4*>(branch + off + 4ul);
+        r0[cnt] = *reinterpret_cast<device const float4*>(residual + off);
+        r1[cnt] = *reinterpret_cast<device const float4*>(residual + off + 4ul);
         local_sq_b += dot(x0[cnt], x0[cnt]) + dot(x1[cnt], x1[cnt]);
     }
 
-    threadgroup float smem[32];
+    threadgroup float smem_post[32];
+    threadgroup float smem_pre[32];
+    threadgroup float smem_amax[32];
     const float sg_sq_b = simd_sum(local_sq_b);
-    if (lane == 0u) smem[sg_id] = sg_sq_b;
+    if (lane == 0u) smem_post[sg_id] = sg_sq_b;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_id == 0u) {
-        const float v = (lane < num_sgs) ? smem[lane] : 0.0f;
+        const float v = (lane < num_sgs) ? smem_post[lane] : 0.0f;
         const float tot = simd_sum(v);
-        if (lane == 0u) smem[0] = rsqrt(tot / float(p.hidden_size) + p.post_eps);
+        if (lane == 0u) smem_post[0] = rsqrt(tot / float(p.hidden_size) + p.post_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms_post = smem[0];
+    const float inv_rms_post = smem_post[0];
 
     float local_sq_h = 0.0f;
     cnt = 0u;
     for (uint b = sg_id; b < p.num_blocks && cnt < 2u; b += num_sgs, ++cnt) {
         const uint c0 = b * 256u + lane * 8u;
         const ulong off = row_base + ulong(c0);
-        const float4 r0 = *reinterpret_cast<device const float4*>(residual + off);
-        const float4 r1 = *reinterpret_cast<device const float4*>(residual + off + 4ul);
         const float4 pw0 = *reinterpret_cast<device const float4*>(post_norm_w + ulong(c0));
         const float4 pw1 = *reinterpret_cast<device const float4*>(post_norm_w + ulong(c0) + 4ul);
-        x0[cnt] = fma(x0[cnt] * inv_rms_post, pw0, r0);
-        x1[cnt] = fma(x1[cnt] * inv_rms_post, pw1, r1);
+        x0[cnt] = fma(x0[cnt] * inv_rms_post, pw0, r0[cnt]);
+        x1[cnt] = fma(x1[cnt] * inv_rms_post, pw1, r1[cnt]);
         *reinterpret_cast<device float4*>(residual + off) = x0[cnt];
         *reinterpret_cast<device float4*>(residual + off + 4ul) = x1[cnt];
         local_sq_h += dot(x0[cnt], x0[cnt]) + dot(x1[cnt], x1[cnt]);
     }
 
     const float sg_sq_h = simd_sum(local_sq_h);
-    if (lane == 0u) smem[sg_id] = sg_sq_h;
+    if (lane == 0u) smem_pre[sg_id] = sg_sq_h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_id == 0u) {
-        const float v = (lane < num_sgs) ? smem[lane] : 0.0f;
+        const float v = (lane < num_sgs) ? smem_pre[lane] : 0.0f;
         const float tot = simd_sum(v);
-        if (lane == 0u) smem[0] = rsqrt(tot / float(p.hidden_size) + p.pre_eps);
+        if (lane == 0u) smem_pre[0] = rsqrt(tot / float(p.hidden_size) + p.pre_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms_pre = smem[0];
+    const float inv_rms_pre = smem_pre[0];
 
     float local_amax = 0.0f;
     cnt = 0u;
@@ -5786,18 +5791,18 @@ kernel void muse_post_norm_res_pre_norm_i8_pc(
     }
 
     const float sg_amax = simd_max(local_amax);
-    if (lane == 0u) smem[sg_id] = sg_amax;
+    if (lane == 0u) smem_amax[sg_id] = sg_amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_id == 0u) {
-        const float a = (lane < num_sgs) ? smem[lane] : 0.0f;
+        const float a = (lane < num_sgs) ? smem_amax[lane] : 0.0f;
         const float row_amax = simd_max(a);
         if (lane == 0u) {
             out_scales[row] = row_amax / 127.0f;
-            smem[0] = refract_safe_inv_scale_i8(row_amax);
+            smem_amax[0] = refract_safe_inv_scale_i8(row_amax);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_sc = smem[0];
+    const float inv_sc = smem_amax[0];
 
     cnt = 0u;
     for (uint b = sg_id; b < p.num_blocks && cnt < 2u; b += num_sgs, ++cnt) {

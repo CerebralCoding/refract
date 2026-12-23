@@ -1308,8 +1308,7 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = (m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
-        const can_fused_mlp_prefill = (use_nax and m > 64 and (ff % HINT8_BLOCK_SIZE) == 0 and self.muse_k.hasFusedMlpGateUpSiluFwht64x256());
+        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
 
@@ -1641,32 +1640,12 @@ pub const MuseMetalSession = struct {
             }
 
             if (use_nax) {
-                if (can_fused_mlp_prefill) {
-                    try self.muse_k.encodeFusedMlpGateUpSiluFwhtI8Pc(
-                        &enc,
-                        BufferSlice.whole(&self.x_i8_buf),
-                        BufferSlice.whole(&self.x_sc_buf),
-                        lw.mlp_gate_up_bank.weightsSlice(),
-                        lw.mlp_gate_up_bank.scalesSlice(),
-                        BufferSlice.whole(&self.x_rot_buf),
-                        BufferSlice.whole(&self.part_amax_buf),
-                        BufferSlice.whole(&self.x_i8_buf),
-                        BufferSlice.whole(&self.x_sc_buf),
-                        m,
-                        ff,
-                        d,
-                        lw.mlp_gate_up_bank.scale_elem_offsets[0],
-                        lw.mlp_gate_up_bank.scale_elem_offsets[1],
-                        HINT8_SEED,
-                    );
+                try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
+                enc.memoryBarrier();
+                if (can_single_silu) {
+                    try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
                 } else {
-                    try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
-                    enc.memoryBarrier();
-                    if (can_single_silu) {
-                        try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
-                    } else {
-                        try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_rot_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
-                    }
+                    try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
                 }
                 enc.memoryBarrier();
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), m, d, ff);
@@ -2022,8 +2001,7 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = (total_m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
-        const can_fused_mlp_prefill = (use_nax and total_m > 64 and (ff % HINT8_BLOCK_SIZE) == 0 and self.muse_k.hasFusedMlpGateUpSiluFwht64x256());
+        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
         const dummy_sc = BufferSlice.whole(&self.dummy_scale_buf);
@@ -2377,32 +2355,12 @@ pub const MuseMetalSession = struct {
             }
 
             if (use_nax) {
-                if (can_fused_mlp_prefill) {
-                    try self.muse_k.encodeFusedMlpGateUpSiluFwhtI8Pc(
-                        &enc,
-                        BufferSlice.whole(&self.x_i8_buf),
-                        BufferSlice.whole(&self.x_sc_buf),
-                        lw.mlp_gate_up_bank.weightsSlice(),
-                        lw.mlp_gate_up_bank.scalesSlice(),
-                        BufferSlice.whole(&self.x_rot_buf),
-                        BufferSlice.whole(&self.part_amax_buf),
-                        BufferSlice.whole(&self.x_i8_buf),
-                        BufferSlice.whole(&self.x_sc_buf),
-                        total_m,
-                        ff,
-                        d,
-                        lw.mlp_gate_up_bank.scale_elem_offsets[0],
-                        lw.mlp_gate_up_bank.scale_elem_offsets[1],
-                        HINT8_SEED,
-                    );
+                try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, total_m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
+                enc.memoryBarrier();
+                if (can_single_silu) {
+                    try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
                 } else {
-                    try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, total_m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
-                    enc.memoryBarrier();
-                    if (can_single_silu) {
-                        try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
-                    } else {
-                        try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_rot_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
-                    }
+                    try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
                 }
                 enc.memoryBarrier();
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), total_m, d, ff);
