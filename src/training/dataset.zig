@@ -268,8 +268,16 @@ pub const TokenShardDataset = struct {
         const limit: usize = if (max_windows > 0) @min(@as(usize, @intCast(total)), max_windows) else @intCast(total);
         const out = try allocator.alloc([]const u32, limit);
         errdefer allocator.free(out);
-        for (0..limit) |wi| {
-            out[wi] = try self.windowSlice(@intCast(wi), seq_len, stride);
+        if (self.shards.len > 1 and limit < total) {
+            // Evenly stratify across multi-shard corpora so capped subsets preserve domain mix.
+            for (0..limit) |i| {
+                const wi: u64 = (@as(u64, @intCast(i)) * total) / @as(u64, @intCast(limit));
+                out[i] = try self.windowSlice(wi, seq_len, stride);
+            }
+        } else {
+            for (0..limit) |wi| {
+                out[wi] = try self.windowSlice(@intCast(wi), seq_len, stride);
+            }
         }
         return out;
     }
