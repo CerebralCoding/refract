@@ -1098,9 +1098,6 @@ pub const MuseMetalSession = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
-        if (m >= 128 and (k % 512) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
-            return self.muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
-        }
         if (m < 48 and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowFast(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
         }
@@ -1124,25 +1121,6 @@ pub const MuseMetalSession = struct {
         slice_rows: [4]usize,
         scale_elem_offsets: [4]usize,
     ) MetalError!void {
-        if (m >= 128 and (k % 512) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
-            return self.muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(
-                enc,
-                x_i8,
-                x_scales,
-                w_stacked,
-                s_stacked,
-                out0,
-                out1,
-                out2,
-                out3,
-                m,
-                k,
-                num_slices,
-                slice_rows,
-                scale_elem_offsets,
-                false,
-            );
-        }
         if (m < 48 and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(
                 enc,
@@ -1325,7 +1303,7 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
+        const can_single_silu = (m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
 
@@ -1392,7 +1370,7 @@ pub const MuseMetalSession = struct {
             const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const eff_kv_len = if (is_sliding) @min(cur_pos + m, mc.sliding_window) else (cur_pos + m);
-            const use_sdpa64x64 = (can_splitk64x64 and m >= 3);
+            const use_sdpa64x64 = (can_splitk64x64 and m >= 3 and eff_kv_len >= 512);
             const nax_num_splits: usize = if (can_nax_sdpa) self.chooseNaxSdpaSplits(m, m, eff_kv_len, 160, use_sdpa64x64) else 1;
             const use_prefill64x64 = (use_sdpa64x64 or (can_prefill64x64 and m >= 64 and nax_num_splits == 1));
             if (use_prefill64x64) {
@@ -2017,7 +1995,7 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
+        const can_single_silu = (total_m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
         const dummy_sc = BufferSlice.whole(&self.dummy_scale_buf);
@@ -2075,7 +2053,7 @@ pub const MuseMetalSession = struct {
                     if (lens[bi] < min_len) min_len = lens[bi];
                 }
                 const target_per_slot = @max(@as(usize, 16), (160 + b_len - 1) / b_len);
-                batch_splits = self.chooseNaxSdpaSplits(min_len, total_m, max_eff_kv, target_per_slot, can_splitk64x64 and min_len >= 3);
+                batch_splits = self.chooseNaxSdpaSplits(min_len, total_m, max_eff_kv, target_per_slot, can_splitk64x64 and min_len >= 3 and max_eff_kv >= 512);
             }
 
             // 2b. Per-slot QK-RMSNorm + RoPE + KV write (disjoint buffers -> execute concurrently!)
@@ -2085,7 +2063,8 @@ pub const MuseMetalSession = struct {
                 const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                 const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
                 const kv_off: u64 = @intCast(row_off[bi] * kv_dim * @sizeOf(f32));
-                const slot_use_64x64 = (can_splitk64x64 and lens[bi] >= 3) or (can_prefill64x64 and batch_splits == 1 and lens[bi] >= 64);
+                const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
+                const slot_use_64x64 = (can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512) or (can_prefill64x64 and batch_splits == 1 and lens[bi] >= 64);
                 if (slot_use_64x64) {
                     const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                     try self.muse_k.encodeQkNormRopeKvWriteQ16(
@@ -2147,7 +2126,8 @@ pub const MuseMetalSession = struct {
                         const lk = &self.batch_slots[si].?.kv[li];
                         const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                         const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                        if (can_splitk64x64 and lens[bi] >= 3) {
+                        const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
+                        if (can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512) {
                             const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                             try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
                                 &enc,
@@ -2243,7 +2223,8 @@ pub const MuseMetalSession = struct {
                         const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                         const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                         const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                        if ((can_splitk64x64 and lens[bi] >= 3) or (lens[bi] >= 64 and can_prefill64x64)) {
+                        const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
+                        if ((can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512) or (lens[bi] >= 64 and can_prefill64x64)) {
                             const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                             try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
                                 &enc,

@@ -265,6 +265,7 @@ pub const MuseDFlash2VerifyKController = struct {
 
     cur_k: usize = 15,
     ema_df_accepted: f32 = 5.0,
+    ema_df_step_acc: f32 = 0.72,
     consecutive_zeros: usize = 0,
     early_exit_streak: usize = 0,
     novel_miss_streak: usize = 0,
@@ -320,9 +321,63 @@ pub const MuseDFlash2VerifyKController = struct {
         return 0;
     }
 
+    /// Nucleus-concentration-calibrated stochastic verify-K selector for Muse DFlash-2.
+    /// In stochastic rejection sampling (`min(1, p_t(x)/p_d(x))`), raw top-1 sharpness drops at
+    /// `T = 1.0, top_p = 0.95` even when draft and target share a compact high-overlap nucleus;
+    /// calibrate per-slot expected acceptance from active nucleus size `n_eff` and empirical step
+    /// acceptance `ema_df_step_acc` so creative decode never falsely early-exits to `M = 1`.
+    pub fn resolveStochasticVerifyKForContext(
+        self: *MuseDFlash2VerifyKController,
+        df_res: *const qwen38.dflash2.DFlash2DraftResult,
+        max_k: usize,
+        ctx_len: usize,
+        eff_dl: usize,
+    ) usize {
+        const avail = @min(df_res.len, @min(max_k, MUSE_VERIFY_STEP_TIME_MS.len - 1));
+        if (avail == 0) return 0;
+        if (df_res.top_k == 0) {
+            return self.resolveVerifyKForContext(df_res.slot_probs[0..avail], avail, ctx_len, eff_dl);
+        }
+        var eff_probs: [MUSE_VERIFY_STEP_TIME_MS.len - 1]f32 = undefined;
+        const emp = std.math.clamp(self.ema_df_step_acc, 0.25, 0.92);
+        var chain_decay: f32 = 1.0;
+        for (0..avail) |i| {
+            const raw_p = df_res.slot_probs[i];
+            const raw = if (std.math.isFinite(raw_p)) std.math.clamp(raw_p, 0.0, 1.0) else 0.0;
+            var n_eff: usize = 0;
+            for (0..df_res.top_k) |k| {
+                if (df_res.topk_probs[i][k] > 1e-6) n_eff += 1;
+            }
+            const conc_acc: f32 = if (n_eff <= 2)
+                @max(raw, 0.85)
+            else if (n_eff <= 6)
+                @max(raw, 0.75)
+            else if (n_eff <= 12)
+                @max(raw, 0.65)
+            else if (n_eff <= 20)
+                @max(raw, 0.50)
+            else
+                @max(raw, 0.30);
+            eff_probs[i] = std.math.clamp((0.60 * conc_acc + 0.40 * emp) * chain_decay, 0.0, 0.98);
+            chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 16) @as(f32, 0.88) else @as(f32, 0.78);
+        }
+        const k_star = @min(avail, selectOptimalMuseVerifyKForContext(eff_probs[0..avail], ctx_len, eff_dl));
+        if (k_star > 0) {
+            self.early_exit_streak = 0;
+            return avail;
+        }
+        if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
+            self.early_exit_streak = 0;
+            return 1;
+        }
+        self.early_exit_streak += 1;
+        return 0;
+    }
+
     pub fn recordEarlyExit(self: *MuseDFlash2VerifyKController, max_k: usize) void {
         if (max_k == 0) return;
         self.ema_df_accepted = 0.70 * self.ema_df_accepted;
+        self.ema_df_step_acc = 0.85 * self.ema_df_step_acc;
         self.consecutive_zeros += 1;
         self.novel_miss_streak += 1;
         if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.70) {
@@ -347,6 +402,8 @@ pub const MuseDFlash2VerifyKController = struct {
             return;
         }
         self.ema_df_accepted = 0.70 * self.ema_df_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
+        const step_acc = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(@min(draft_len, accepted + 1)));
+        self.ema_df_step_acc = 0.75 * self.ema_df_step_acc + 0.25 * step_acc;
         if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2) or accepted >= 3) {
             self.consecutive_zeros = 0;
             self.novel_miss_streak = 0;
@@ -2745,7 +2802,10 @@ pub const MuseServeEngine = struct {
                             } else try ds.draftStepWithLimit(cur_tok, shared_ref, samp_opt, rng_opt, eff_dl);
 
                             const avail_df = @min(step_df_res.len, eff_dl);
-                            const k = df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, self.session.pos, eff_dl);
+                            const k = if (!greedy and step_df_res.top_k > 0)
+                                df_k_ctrl.resolveStochasticVerifyKForContext(&step_df_res, avail_df, self.session.pos, eff_dl)
+                            else
+                                df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, self.session.pos, eff_dl);
                             if (k > 0) {
                                 @memcpy(verify_buf[1 .. 1 + k], step_df_res.slice()[0..k]);
                                 draft_len = k;
@@ -4200,6 +4260,13 @@ pub const MuseContinuousBatch = struct {
                 if (avail > 0) {
                     const k_take: usize = if (b_len >= 2)
                         avail
+                    else if (sl.req.sampling.mode != .greedy and df_out[di].top_k > 0)
+                        sl.df_k_ctrl.resolveStochasticVerifyKForContext(
+                            &df_out[di],
+                            avail,
+                            saved_pos[bi],
+                            slot_df_eff_dl[bi],
+                        )
                     else
                         sl.df_k_ctrl.resolveVerifyKForContext(
                             df_out[di].slot_probs[0..avail],
@@ -4593,4 +4660,12 @@ test "MuseDFlash2VerifyKController and Muse special-token adaptive vocab window"
     try std.testing.expectEqual(@as(usize, 0), kctrl.resolveVerifyKForContext(&low_probs, 4, 512, 4));
     const med_probs = [_]f32{ 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12 };
     try std.testing.expectEqual(@as(usize, 15), kctrl.resolveVerifyKForContext(&med_probs, 15, 512, 15));
+
+    // 4. Nucleus-concentration-calibrated stochastic verify-K avoids false K=0 early-exit at T=1.0
+    var stoch_res = qwen38.dflash2.DFlash2DraftResult{ .len = 15, .top_k = 16 };
+    for (0..15) |j| {
+        stoch_res.slot_probs[j] = 0.04; // low unscaled top-1 would falsely early-exit under greedy formula
+        for (0..5) |k| stoch_res.topk_probs[j][k] = 0.20; // compact 5-token nucleus -> high overlap
+    }
+    try std.testing.expectEqual(@as(usize, 15), kctrl.resolveStochasticVerifyKForContext(&stoch_res, 15, 4096, 15));
 }

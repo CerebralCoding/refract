@@ -3330,46 +3330,11 @@ static inline void muse_nax_pc_narrow_bk64_impl(
     const bool x_padded_flag = (params.flags & 2u) != 0u;
     const int M_eff = x_padded_flag ? ((M + TILE_M - 1) & ~(TILE_M - 1)) : M;
     const uint num_k64 = params.k >> 6;
-    const bool use_contig_k = (NUM_SGS == 8u) && ((params.k & 511u) == 0u) && (params.k >= 512u);
 
     const uint k0_safe_blk = (simd_id < num_k64) ? simd_id : 0u;
     threadgroup int32_t* sg_dst = tg_partials + (HALF_SRAM ? (simd_id & 3u) : simd_id) * TILE_ELEMS;
 
-    if (use_contig_k && block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
-        const int k_slice = K >> 3;
-        const size_t k0_off = (size_t)simd_id * (size_t)k_slice;
-        constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
-            TILE_M, TILE_N, static_cast<int>(dynamic_extent), false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-        mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
-        auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-            const_cast<device int8_t*>(x_i8 + k0_off), dextents<int32_t, 2>(k_slice, M_eff), array<int32_t, 2>{1, K});
-        auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-            const_cast<device int8_t*>(w_i8 + k0_off), dextents<int32_t, 2>(k_slice, N), array<int32_t, 2>{1, K});
-        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
-        auto sB = tB.template slice<dynamic_extent, TILE_N>(0, block_n);
-        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
-        op_full.run(sA, sB, cT);
-        if (!HALF_SRAM || simd_id < 4u) {
-            auto tPart = tensor<threadgroup int32_t, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
-                sg_dst, extents<int32_t, TILE_N, TILE_M>());
-            cT.store(tPart);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (HALF_SRAM) {
-            if (simd_id >= 4u) {
-                const uint16_t cap = cT.get_capacity();
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < cap; ++i) {
-                    if (cT.is_valid_element(i)) {
-                        auto idx = cT.get_multidimensional_index(i);
-                        sg_dst[static_cast<uint>(idx[1]) * U_TN + static_cast<uint>(idx[0])] += cT[i];
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else if (block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
+    if (block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
         constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
             TILE_M, TILE_N, BLOCK_K, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -3548,46 +3513,11 @@ static inline void muse_nax_pc_narrow_stacked4_bk64_impl(
     const bool x_padded_flag = (params.out_mode & 2u) != 0u;
     const int M_eff = x_padded_flag ? ((M + TILE_M - 1) & ~(TILE_M - 1)) : M;
     const uint num_k64 = params.k >> 6;
-    const bool use_contig_k = (NUM_SGS == 8u) && ((params.k & 511u) == 0u) && (params.k >= 512u);
 
     const uint k0_safe_blk = (simd_id < num_k64) ? simd_id : 0u;
     threadgroup int32_t* sg_dst = tg_partials + (HALF_SRAM ? (simd_id & 3u) : simd_id) * TILE_ELEMS;
 
-    if (use_contig_k && block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
-        const int k_slice = K >> 3;
-        const size_t k0_off = (size_t)simd_id * (size_t)k_slice;
-        constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
-            TILE_M, TILE_N, static_cast<int>(dynamic_extent), false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-        mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
-        auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-            const_cast<device int8_t*>(x_i8 + k0_off), dextents<int32_t, 2>(k_slice, M_eff), array<int32_t, 2>{1, K});
-        auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-            const_cast<device int8_t*>(w_stacked + k0_off), dextents<int32_t, 2>(k_slice, N), array<int32_t, 2>{1, K});
-        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
-        auto sB = tB.template slice<dynamic_extent, TILE_N>(0, block_n);
-        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
-        op_full.run(sA, sB, cT);
-        if (!HALF_SRAM || simd_id < 4u) {
-            auto tPart = tensor<threadgroup int32_t, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
-                sg_dst, extents<int32_t, TILE_N, TILE_M>());
-            cT.store(tPart);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (HALF_SRAM) {
-            if (simd_id >= 4u) {
-                const uint16_t cap = cT.get_capacity();
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < cap; ++i) {
-                    if (cT.is_valid_element(i)) {
-                        auto idx = cT.get_multidimensional_index(i);
-                        sg_dst[static_cast<uint>(idx[1]) * U_TN + static_cast<uint>(idx[0])] += cT[i];
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else if (block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
+    if (block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
         constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
             TILE_M, TILE_N, BLOCK_K, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -4203,30 +4133,11 @@ kernel void muse_lm_head_argmax_splitk_16x32_sg8_f32(
     const bool x_padded_flag = (params.flags & 2u) != 0u;
     const int M_eff = x_padded_flag ? ((M + TILE_M - 1) & ~(TILE_M - 1)) : M;
     const uint num_k64 = params.k >> 6;
-    const bool use_contig_k = ((params.k & 511u) == 0u) && (params.k >= 512u);
 
     threadgroup int32_t tg_partials[NUM_SGS * TILE_ELEMS];
     threadgroup int32_t* sg_dst = tg_partials + simd_id * TILE_ELEMS;
 
-    if (use_contig_k && block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
-        const int k_slice = K >> 3;
-        const size_t k0_off = (size_t)simd_id * (size_t)k_slice;
-        constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
-            TILE_M, TILE_N, static_cast<int>(dynamic_extent), false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-        mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
-        auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-            const_cast<device int8_t*>(x_i8 + k0_off), dextents<int32_t, 2>(k_slice, M_eff), array<int32_t, 2>{1, K});
-        auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
-            const_cast<device int8_t*>(w_i8 + k0_off), dextents<int32_t, 2>(k_slice, N), array<int32_t, 2>{1, K});
-        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
-        auto sB = tB.template slice<dynamic_extent, TILE_N>(0, block_n);
-        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
-        op_full.run(sA, sB, cT);
-        auto tPart = tensor<threadgroup int32_t, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
-            sg_dst, extents<int32_t, TILE_N, TILE_M>());
-        cT.store(tPart);
-    } else if (block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
+    if (block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
         constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
             TILE_M, TILE_N, BLOCK_K, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
