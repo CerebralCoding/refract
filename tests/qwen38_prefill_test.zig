@@ -2384,3 +2384,375 @@ test "VERIFY-M8-FAST: M=2..8 pre-rotated HINT8 small-M parity vs M=1 and 27B M5 
 
     try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
 }
+
+// ============================================================================
+// QWEN38-WAVE1: 64-Row GQA-Packed NAX SDPA, Fused W8A8-PC SwiGLU, Fused
+//               LM-Head Argmax, Q4-G64 MTP Body, Windowed Coarse-2 + Indirect
+//               Early-Exit, & MTP Prompt KV Prefill + Prefix Checkpoint Parity
+// ============================================================================
+
+test "QWEN38-WAVE1: GQA64 NAX SDPA, W8A8-PC SwiGLU, Fused LM-Head Argmax, Q4-G64 MTP, & MTP Prompt Prefill Parity" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var fast_kernels = try qwen38.Qwen38FastKernelLib.init(&device);
+    defer fast_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    const base_buffers = device.accounting.live_buffer_count;
+    var prng = std.Random.DefaultPrng.init(0x5741_5645_0001);
+    const rand = prng.random();
+
+    // 1. 64-row GQA-packed Metal 4 NAX SDPA (gqa=6, hd=256) prefill & split-K verify parity
+    if (fast_kernels.hasDenseSdpaGqa64NaxI8()) {
+        const n_heads: usize = 24;
+        const n_kv: usize = 4;
+        const gqa: usize = n_heads / n_kv;
+        const hd: usize = 256;
+        const rdim: usize = 64;
+        const max_seq: usize = 512;
+        const kv_len: usize = 320;
+        const q_len_pref: usize = 64;
+        const q_len_ver: usize = 16;
+
+        const q_raw_h = try allocator.alloc(f32, q_len_pref * n_heads * 2 * hd);
+        defer allocator.free(q_raw_h);
+        for (q_raw_h) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.5;
+        const qn_h = try allocator.alloc(f32, hd);
+        defer allocator.free(qn_h);
+        for (qn_h) |*v| v.* = 0.8 + rand.float(f32) * 0.4;
+
+        const k_i8_h = try allocator.alloc(i8, n_kv * max_seq * hd);
+        defer allocator.free(k_i8_h);
+        const v_i8_h = try allocator.alloc(i8, n_kv * max_seq * hd);
+        defer allocator.free(v_i8_h);
+        for (k_i8_h) |*x| x.* = @intCast(rand.intRangeAtMost(i32, -100, 100));
+        for (v_i8_h) |*x| x.* = @intCast(rand.intRangeAtMost(i32, -100, 100));
+        const ks_h = try allocator.alloc(f32, n_kv * max_seq);
+        defer allocator.free(ks_h);
+        const vs_h = try allocator.alloc(f32, n_kv * max_seq);
+        defer allocator.free(vs_h);
+        for (ks_h) |*x| x.* = 0.005 + rand.float(f32) * 0.01;
+        for (vs_h) |*x| x.* = 0.005 + rand.float(f32) * 0.01;
+
+        var q_raw_b = try device.allocShared(q_raw_h.len * @sizeOf(f32));
+        defer q_raw_b.deinit();
+        try q_raw_b.writeSlice(f32, q_raw_h);
+        var qn_b = try device.allocShared(qn_h.len * @sizeOf(f32));
+        defer qn_b.deinit();
+        try qn_b.writeSlice(f32, qn_h);
+        var k_b = try device.allocShared(k_i8_h.len * @sizeOf(i8));
+        defer k_b.deinit();
+        try k_b.writeSlice(i8, k_i8_h);
+        var v_b = try device.allocShared(v_i8_h.len * @sizeOf(i8));
+        defer v_b.deinit();
+        try v_b.writeSlice(i8, v_i8_h);
+        var ks_b = try device.allocShared(ks_h.len * @sizeOf(f32));
+        defer ks_b.deinit();
+        try ks_b.writeSlice(f32, ks_h);
+        var vs_b = try device.allocShared(vs_h.len * @sizeOf(f32));
+        defer vs_b.deinit();
+        try vs_b.writeSlice(f32, vs_h);
+
+        var q_f32_b = try device.allocPrivate(q_len_pref * n_heads * hd * @sizeOf(f32));
+        defer q_f32_b.deinit();
+        const padded_pref = n_kv * std.mem.alignForward(usize, q_len_pref * gqa, 64) * hd;
+        var q_f16_b = try device.allocPrivate(padded_pref * @sizeOf(u16));
+        defer q_f16_b.deinit();
+        var gate_ref_b = try device.allocShared(q_len_pref * n_heads * hd * @sizeOf(f32));
+        defer gate_ref_b.deinit();
+        var gate_gqa_b = try device.allocShared(q_len_pref * n_heads * hd * @sizeOf(f32));
+        defer gate_gqa_b.deinit();
+        var out_ref_b = try device.allocShared(q_len_pref * n_heads * hd * @sizeOf(f32));
+        defer out_ref_b.deinit();
+        var out_gqa_b = try device.allocShared(q_len_pref * n_heads * hd * @sizeOf(f32));
+        defer out_gqa_b.deinit();
+        var part_out_b = try device.allocPrivate(q_len_ver * 8 * n_heads * hd * @sizeOf(f32));
+        defer part_out_b.deinit();
+        var part_ml_b = try device.allocPrivate(q_len_ver * 8 * n_heads * 2 * @sizeOf(f32));
+        defer part_ml_b.deinit();
+
+        // 1a. Prefill q_len=64, kv_len=320
+        {
+            const q_pos_off = kv_len - q_len_pref;
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try qwen38_kernels.encodeFullQPrep(&enc, metal.BufferSlice.whole(&q_raw_b), metal.BufferSlice.whole(&qn_b), metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&gate_ref_b), q_len_pref, n_heads, hd, rdim, q_pos_off, true, 1e-6, 10_000_000.0, 1.0, 262144, 32.0, 1.0);
+            try qwen38_kernels.encodeFullQPrepGqaF16(&enc, metal.BufferSlice.whole(&q_raw_b), metal.BufferSlice.whole(&qn_b), metal.BufferSlice.whole(&q_f16_b), metal.BufferSlice.whole(&gate_gqa_b), q_len_pref, n_heads, n_kv, hd, rdim, q_pos_off, true, 1e-6, 10_000_000.0, 1.0, 262144, 32.0, 1.0);
+            enc.memoryBarrier();
+            try fast_kernels.encodeDenseSdpaPrefillFastI8(&enc, metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&k_b), metal.BufferSlice.whole(&v_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&out_ref_b), q_len_pref, kv_len, n_heads, n_kv, hd, q_pos_off, 32, max_seq);
+            try fast_kernels.encodeDenseSdpaPrefillGqa64NaxI8(&enc, metal.BufferSlice.whole(&q_f16_b), metal.BufferSlice.whole(&k_b), metal.BufferSlice.whole(&v_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&out_gqa_b), q_len_pref, kv_len, n_heads, n_kv, hd, q_pos_off, 32, max_seq);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "wave1_gqa64_prefill_parity");
+
+            try testing.expect(maxAbsDiff(try gate_ref_b.asSliceConst(f32), try gate_gqa_b.asSliceConst(f32)) == 0.0);
+            try testing.expect(maxAbsDiff(try out_ref_b.asSliceConst(f32), try out_gqa_b.asSliceConst(f32)) <= 2e-2);
+        }
+
+        // 1b. Split-K Verify q_len=16, kv_len=320, splits=8
+        {
+            const q_pos_off = kv_len - q_len_ver;
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try qwen38_kernels.encodeFullQPrep(&enc, metal.BufferSlice.whole(&q_raw_b), metal.BufferSlice.whole(&qn_b), metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&gate_ref_b), q_len_ver, n_heads, hd, rdim, q_pos_off, true, 1e-6, 10_000_000.0, 1.0, 262144, 32.0, 1.0);
+            try qwen38_kernels.encodeFullQPrepGqaF16(&enc, metal.BufferSlice.whole(&q_raw_b), metal.BufferSlice.whole(&qn_b), metal.BufferSlice.whole(&q_f16_b), metal.BufferSlice.whole(&gate_gqa_b), q_len_ver, n_heads, n_kv, hd, rdim, q_pos_off, true, 1e-6, 10_000_000.0, 1.0, 262144, 32.0, 1.0);
+            enc.memoryBarrier();
+            try fast_kernels.encodeDenseSdpaPrefillFastSplitKI8(&enc, metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&k_b), metal.BufferSlice.whole(&v_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&part_out_b), metal.BufferSlice.whole(&part_ml_b), metal.BufferSlice.whole(&out_ref_b), q_len_ver, kv_len, n_heads, n_kv, hd, q_pos_off, 32, max_seq, 8);
+            enc.memoryBarrier();
+            try fast_kernels.encodeDenseSdpaVerifyGqa64SplitKNaxI8(&enc, metal.BufferSlice.whole(&q_f16_b), metal.BufferSlice.whole(&k_b), metal.BufferSlice.whole(&v_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&part_out_b), metal.BufferSlice.whole(&part_ml_b), metal.BufferSlice.whole(&out_gqa_b), q_len_ver, kv_len, n_heads, n_kv, hd, q_pos_off, 32, max_seq, 8);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "wave1_gqa64_verify_parity");
+
+            const n_el = q_len_ver * n_heads * hd;
+            const r_sl = (try out_ref_b.asSliceConst(f32))[0..n_el];
+            const g_sl = (try out_gqa_b.asSliceConst(f32))[0..n_el];
+            try testing.expect(maxAbsDiff(r_sl, g_sl) <= 2e-2);
+        }
+    }
+
+    // 2. Fused W8A8-PC NAX SwiGLU (Layouts M=64 & Narrow SG4 M=16) exact parity
+    if (int8_kernels.hasW8A8Nax() and fast_kernels.hasW8A8PcSwiGluNax()) {
+        const n_dim: usize = 512;
+        const k_dim: usize = 512;
+        for ([_]usize{ 16, 64 }) |m_dim| {
+            var x_b = try device.allocShared(m_dim * k_dim * @sizeOf(i8));
+            defer x_b.deinit();
+            var xs_b = try device.allocShared(m_dim * @sizeOf(f32));
+            defer xs_b.deinit();
+            var wg_b = try device.allocShared(n_dim * k_dim * @sizeOf(i8));
+            defer wg_b.deinit();
+            var sg_b = try device.allocShared(n_dim * @sizeOf(f32));
+            defer sg_b.deinit();
+            var wu_b = try device.allocShared(n_dim * k_dim * @sizeOf(i8));
+            defer wu_b.deinit();
+            var su_b = try device.allocShared(n_dim * @sizeOf(f32));
+            defer su_b.deinit();
+            var gate_out_b = try device.allocShared(m_dim * n_dim * @sizeOf(f32));
+            defer gate_out_b.deinit();
+            var up_out_b = try device.allocShared(m_dim * n_dim * @sizeOf(f32));
+            defer up_out_b.deinit();
+            var fused_out_b = try device.allocShared(m_dim * n_dim * @sizeOf(f32));
+            defer fused_out_b.deinit();
+
+            for (try x_b.asSliceMut(i8)) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -80, 80));
+            for (try xs_b.asSliceMut(f32)) |*v| v.* = 0.004 + rand.float(f32) * 0.008;
+            for (try wg_b.asSliceMut(i8)) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -80, 80));
+            for (try sg_b.asSliceMut(f32)) |*v| v.* = 0.004 + rand.float(f32) * 0.008;
+            for (try wu_b.asSliceMut(i8)) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -80, 80));
+            for (try su_b.asSliceMut(f32)) |*v| v.* = 0.004 + rand.float(f32) * 0.008;
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try int8_kernels.encodeMatmulI8W8A8Pc(&enc, metal.BufferSlice.whole(&x_b), metal.BufferSlice.whole(&xs_b), metal.BufferSlice.whole(&wg_b), metal.BufferSlice.whole(&sg_b), null, metal.BufferSlice.whole(&gate_out_b), m_dim, n_dim, k_dim);
+            try int8_kernels.encodeMatmulI8W8A8Pc(&enc, metal.BufferSlice.whole(&x_b), metal.BufferSlice.whole(&xs_b), metal.BufferSlice.whole(&wu_b), metal.BufferSlice.whole(&su_b), null, metal.BufferSlice.whole(&up_out_b), m_dim, n_dim, k_dim);
+            try fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, metal.BufferSlice.whole(&x_b), metal.BufferSlice.whole(&xs_b), metal.BufferSlice.whole(&wg_b), metal.BufferSlice.whole(&sg_b), metal.BufferSlice.whole(&wu_b), metal.BufferSlice.whole(&su_b), metal.BufferSlice.whole(&fused_out_b), m_dim, n_dim, k_dim);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "wave1_w8a8_swiglu_parity");
+
+            const g_sl = try gate_out_b.asSliceConst(f32);
+            const u_sl = try up_out_b.asSliceConst(f32);
+            const f_sl = try fused_out_b.asSliceConst(f32);
+            var max_d: f32 = 0.0;
+            for (g_sl, u_sl, f_sl) |gv, uv, fv| {
+                const ref = (gv / (1.0 + @exp(-gv))) * uv;
+                const d = @abs(ref - fv);
+                if (d > max_d) max_d = d;
+            }
+            try testing.expect(max_d <= 1e-4);
+        }
+    }
+
+    // 3. Fused Split-K Per-Row INT8 LM Head + Argmax (Small-M M=1,4 & NAX F16 M=8) exact token match
+    {
+        const vocab: usize = 2048;
+        const k_dim: usize = 512;
+        const max_m: usize = 8;
+        var x_f32_b = try device.allocShared(max_m * k_dim * @sizeOf(f32));
+        defer x_f32_b.deinit();
+        var x_f16_b = try device.allocPrivate(max_m * k_dim * @sizeOf(u16));
+        defer x_f16_b.deinit();
+        var w_b = try device.allocShared(vocab * k_dim * @sizeOf(i8));
+        defer w_b.deinit();
+        var s_b = try device.allocShared(vocab * @sizeOf(f32));
+        defer s_b.deinit();
+        var logits_b = try device.allocShared(max_m * vocab * @sizeOf(f32));
+        defer logits_b.deinit();
+        const argmax_blks = @max(metal.photon_kernels.ARGMAX_MAX_BLOCKS, qwen38.gdn_fast_dispatch.LM_HEAD_ARGMAX_MAX_BLOCKS);
+        var pvals_b = try device.allocPrivate(max_m * argmax_blks * @sizeOf(f32));
+        defer pvals_b.deinit();
+        var pidxs_b = try device.allocPrivate(max_m * argmax_blks * @sizeOf(u32));
+        defer pidxs_b.deinit();
+        var out_ref_b = try device.allocShared(max_m * @sizeOf(u32));
+        defer out_ref_b.deinit();
+        var out_fused_b = try device.allocShared(max_m * @sizeOf(u32));
+        defer out_fused_b.deinit();
+
+        for (try x_f32_b.asSliceMut(f32)) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.6;
+        for (try w_b.asSliceMut(i8)) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -90, 90));
+        for (try s_b.asSliceMut(f32)) |*v| v.* = 0.005 + rand.float(f32) * 0.01;
+
+        for ([_]usize{ 1, 4, 8 }) |m_dim| {
+            if (m_dim >= 5 and !fast_kernels.hasLmHeadArgmaxNaxF16()) continue;
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            if (m_dim >= 5) {
+                try int8_kernels.encodeCastF32ToF16(&enc, metal.BufferSlice.whole(&x_f32_b), metal.BufferSlice.whole(&x_f16_b), m_dim * k_dim);
+                enc.memoryBarrier();
+                try int8_kernels.encodeMatmulNaxPerRowF16(&enc, metal.BufferSlice.whole(&x_f16_b), metal.BufferSlice.whole(&w_b), metal.BufferSlice.whole(&s_b), null, metal.BufferSlice.whole(&logits_b), m_dim, vocab, k_dim);
+                enc.memoryBarrier();
+                try photon_kernels.encodeArgmaxBatched(&enc, metal.BufferSlice.whole(&logits_b), metal.BufferSlice.whole(&pvals_b), metal.BufferSlice.whole(&pidxs_b), metal.BufferSlice.whole(&out_ref_b), m_dim, vocab);
+                enc.memoryBarrier();
+                try fast_kernels.encodeLmHeadArgmaxNaxF16(&enc, metal.BufferSlice.whole(&x_f16_b), metal.BufferSlice.whole(&w_b), metal.BufferSlice.whole(&s_b), metal.BufferSlice.whole(&pvals_b), metal.BufferSlice.whole(&pidxs_b), metal.BufferSlice.whole(&out_fused_b), m_dim, vocab, k_dim);
+            } else {
+                try int8_kernels.encodeLinearPerRow(&enc, metal.BufferSlice.whole(&x_f32_b), metal.BufferSlice.whole(&w_b), metal.BufferSlice.whole(&s_b), null, metal.BufferSlice.whole(&logits_b), m_dim, vocab, k_dim);
+                enc.memoryBarrier();
+                try photon_kernels.encodeArgmaxBatched(&enc, metal.BufferSlice.whole(&logits_b), metal.BufferSlice.whole(&pvals_b), metal.BufferSlice.whole(&pidxs_b), metal.BufferSlice.whole(&out_ref_b), m_dim, vocab);
+                enc.memoryBarrier();
+                try fast_kernels.encodeLmHeadArgmaxSmallMF32(&enc, metal.BufferSlice.whole(&x_f32_b), metal.BufferSlice.whole(&w_b), metal.BufferSlice.whole(&s_b), metal.BufferSlice.whole(&pvals_b), metal.BufferSlice.whole(&pidxs_b), metal.BufferSlice.whole(&out_fused_b), m_dim, vocab, k_dim);
+            }
+            enc.end();
+            _ = try cmd.commitAndWait(null, "wave1_lm_head_argmax_parity");
+
+            const ref_toks = (try out_ref_b.asSliceConst(u32))[0..m_dim];
+            const fused_toks = (try out_fused_b.asSliceConst(u32))[0..m_dim];
+            try testing.expectEqualSlices(u32, ref_toks, fused_toks);
+        }
+    }
+
+    // 4. Q4-G64 MTP body + MTP Prompt KV Prefill + Prefix Checkpoints + Windowed Coarse-2 Indirect Early-Exit
+    {
+        const layers = try allocator.alloc(qwen38.LayerType, 2);
+        layers[0] = .linear_attention;
+        layers[1] = .full_attention;
+        const cfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 256,
+            .intermediate_size = 256,
+            .num_hidden_layers = 2,
+            .rms_norm_eps = 1e-6,
+            .max_position_embeddings = 512,
+            .num_attention_heads = 6,
+            .num_key_value_heads = 1,
+            .head_dim = 256,
+            .attn_output_gate = true,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .linear_num_key_heads = 1,
+            .linear_num_value_heads = 2,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 2,
+            .mtp_num_hidden_layers = 1,
+            .tie_word_embeddings = false,
+            .layer_types = layers,
+        };
+        var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0x5741_5645_0002);
+        defer host.deinit();
+        var mtp_host = try qwen38.MtpHostWeights.initSynthetic(allocator, &host.config, 0x5741_5645_0003);
+        defer mtp_host.deinit();
+
+        var mw_i8 = try qwen38.Qwen38MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+        defer mw_i8.deinit();
+        var mtp_mw = try qwen38.MtpMetalWeights.uploadFromHost(allocator, &device, &host.config, &mtp_host, .i8, .private);
+        defer mtp_mw.deinit();
+
+        var mtp_ref = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw_i8, &mtp_mw, 128, .i8);
+        defer mtp_ref.deinit();
+        try mtp_ref.attachFastKernels(&fast_kernels);
+        mtp_ref.use_q4_body = false;
+
+        var mtp_pref = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw_i8, &mtp_mw, 128, .i8);
+        defer mtp_pref.deinit();
+        try mtp_pref.attachFastKernels(&fast_kernels);
+        mtp_pref.use_q4_body = false;
+
+        const n_pf: usize = 12;
+        const pf_toks = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47 };
+        const d = host.config.hidden_size;
+        var h_buf = try device.allocShared((n_pf + 1) * d * @sizeOf(f32));
+        defer h_buf.deinit();
+        for (try h_buf.asSliceMut(f32)) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.4;
+
+        // Step-by-step reference KV population vs batched `prefillChunkGpu`
+        for (0..n_pf) |t| {
+            const hs = metal.BufferSlice.at(&h_buf, @intCast(t * d * @sizeOf(f32)));
+            try mtp_ref.stepKvOnlyFromGpuHidden(pf_toks[t], hs, t);
+        }
+        try mtp_pref.prefillChunkGpu(&pf_toks, metal.BufferSlice.whole(&h_buf), 0);
+        try testing.expectEqual(n_pf, mtp_pref.pos);
+
+        // Save prefix checkpoint at pos = n_pf, run next step, restore checkpoint, and re-run!
+        try testing.expect(try mtp_pref.savePrefixCheckpointAt(0));
+        try testing.expectEqual(@as(?usize, n_pf), mtp_pref.prefixCheckpointPosAt(0));
+
+        const next_h = metal.BufferSlice.at(&h_buf, @intCast(n_pf * d * @sizeOf(f32)));
+        _ = try mtp_ref.stepFromGpuHidden(51, next_h, n_pf, false);
+        _ = try mtp_pref.stepFromGpuHidden(51, next_h, n_pf, false);
+        const lg_ref = try allocator.dupe(f32, try mtp_ref.logits_buf.asSliceConst(f32));
+        defer allocator.free(lg_ref);
+        const lg_pref = try allocator.dupe(f32, try mtp_pref.logits_buf.asSliceConst(f32));
+        defer allocator.free(lg_pref);
+        try testing.expect(maxAbsDiff(lg_ref, lg_pref) <= 5e-3);
+
+        try testing.expect(try mtp_pref.restorePrefixCheckpointAt(0));
+        try testing.expectEqual(n_pf, mtp_pref.pos);
+        _ = try mtp_pref.stepFromGpuHidden(51, next_h, n_pf, false);
+        try testing.expect(maxAbsDiff(lg_pref, try mtp_pref.logits_buf.asSliceConst(f32)) <= 1e-5);
+
+        // Q4-G64 body + windowed Coarse-2 + hardware indirect early-exit + fused bridge
+        var mtp_q4 = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw_i8, &mtp_mw, 128, .i8);
+        defer mtp_q4.deinit();
+        try mtp_q4.attachFastKernels(&fast_kernels);
+        try mtp_q4.prefillChunkGpu(&pf_toks, metal.BufferSlice.whole(&h_buf), 0);
+        var rng = refract.generation.SplitMix64.init(42);
+        const c2_early = (try mtp_q4.draftCoarse2ChainWindowed(
+            51,
+            next_h,
+            n_pf,
+            6,
+            .{ .mode = .greedy },
+            &rng,
+            0.9999, // force hardware indirect early-exit after step 0!
+            0.9999,
+            .{ .prefix_len = 64, .tail_start = 112 },
+            null,
+        )).?;
+        try testing.expectEqual(@as(usize, 1), c2_early.len);
+        try testing.expectEqual(n_pf + 1, mtp_q4.pos);
+
+        // Full chain with fused bridge in the same CB
+        const c2_bridge = (try mtp_q4.draftCoarse2ChainWindowed(
+            55,
+            next_h,
+            n_pf + 2,
+            4,
+            .{ .mode = .greedy },
+            &rng,
+            0.0,
+            0.0,
+            .{ .prefix_len = 64, .tail_start = 112 },
+            .{ .token_id = 53, .hidden = next_h, .rope_pos = n_pf + 1 },
+        )).?;
+        try testing.expectEqual(@as(usize, 4), c2_bridge.len);
+        try testing.expectEqual(n_pf + 2, c2_bridge.saved_pos);
+        try testing.expectEqual(n_pf + 6, mtp_q4.pos);
+    }
+
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+}

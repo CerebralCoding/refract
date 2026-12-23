@@ -358,12 +358,66 @@ const TopKSplitVStatsParams = extern struct {
 };
 
 pub const COARSE2_STAGE1_CANDS: usize = 512 * 4;
+pub const MTP_INDIRECT_SLOTS_PER_STEP: usize = 32;
+
+const FullQPrepGqaF16Params = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    pos_offset: u32,
+    attn_output_gate: u32,
+    padded_rows_per_kv: u32,
+    eps: f32,
+    scale: f32,
+    rope_theta: f32,
+    yarn_factor: f32,
+    yarn_orig_max_pos: u32,
+    yarn_beta_fast: f32,
+    yarn_beta_slow: f32,
+    log_theta_hi: f32,
+    log_theta_lo: f32,
+    _pad: u32 = 0,
+};
+
+const Q4G64Params = extern struct {
+    rows: u32,
+    cols: u32,
+    groups: u32,
+    add_res: u32 = 0,
+};
+
+const Q4G64QkvParams = extern struct {
+    n_q: u32,
+    n_kv: u32,
+    k: u32,
+    groups: u32,
+};
+
+const MtpPrepCombineParams = extern struct {
+    seq_len: u32,
+    vocab_size: u32,
+    d_model: u32,
+    eps: f32,
+};
 
 const Coarse2LmHeadParams = extern struct {
     vocab_size: u32,
     d: u32,
     groups: u32,
     top_k: u32,
+};
+
+const Coarse2WindowParams = extern struct {
+    vocab_size: u32,
+    d: u32,
+    groups: u32,
+    top_k: u32,
+    prefix_len: u32,
+    tail_start: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
 };
 
 const MtpSampleStepParams = extern struct {
@@ -375,6 +429,21 @@ const MtpSampleStepParams = extern struct {
     top_p: f32,
     min_p: f32,
     u_rand: f32,
+};
+
+const MtpSampleGatedParams = extern struct {
+    top_k_cand: u32,
+    top_k_out: u32,
+    step_idx: u32,
+    is_stochastic: u32,
+    inv_temp: f32,
+    top_p: f32,
+    min_p: f32,
+    u_rand: f32,
+    max_k: u32,
+    slots_per_step: u32,
+    min_top1_prob: f32,
+    min_cum_prob: f32,
 };
 
 pub const VerifyPenaltySpec = struct {
@@ -510,6 +579,7 @@ pub const Qwen38KernelLib = struct {
     gdn_replay_direct_hd128_f32: Pipeline,
     rope_partial_f32: Pipeline,
     full_q_prep_f32: Pipeline,
+    full_q_prep_gqa_f16: Pipeline,
     full_kv_prep_i8: Pipeline,
     rope_partial_mrope_f32: Pipeline,
     rope_partial_chunked_prefix_f32: Pipeline,
@@ -535,9 +605,17 @@ pub const Qwen38KernelLib = struct {
     topk_splitv_stats_stage2_f32: Pipeline,
     i8_to_coarse2_g64: Pipeline,
     coarse2_lm_head_topk_stage1_f32: Pipeline,
+    coarse2_lm_head_topk_windowed_stage1_f32: Pipeline,
     coarse2_topk_stage2_f32: Pipeline,
     i8_rescore_candidates_f32: Pipeline,
     rescore_sort_sample_mtp_f32: Pipeline,
+    rescore_sort_sample_mtp_gated_f32: Pipeline,
+    i8_to_q4_g64: Pipeline,
+    mtp_prep_combine_f16emb_f32: Pipeline,
+    mtp_prep_combine_f32emb_f32: Pipeline,
+    gemv_q4_g64_f32: Pipeline,
+    gemv_q4_g64_qkv_f32: Pipeline,
+    gemv_q4_g64_swiglu_f32: Pipeline,
     pack_i8_to_w8a8_b256: Pipeline,
     silu_mul_fwht_i8_b256: Pipeline,
     kv_write_f32: Pipeline,
@@ -581,6 +659,7 @@ pub const Qwen38KernelLib = struct {
             .{ .fn_name = "qwen38_gdn_replay_direct_hd128_f32", .dst_req = &lib.gdn_replay_direct_hd128_f32 },
             .{ .fn_name = "qwen38_rope_partial_f32", .dst_req = &lib.rope_partial_f32 },
             .{ .fn_name = "qwen38_full_q_prep_f32", .dst_req = &lib.full_q_prep_f32 },
+            .{ .fn_name = "qwen38_full_q_prep_gqa_f16", .dst_req = &lib.full_q_prep_gqa_f16 },
             .{ .fn_name = "qwen38_full_kv_prep_i8", .dst_req = &lib.full_kv_prep_i8 },
             .{ .fn_name = "qwen38_rope_partial_mrope_f32", .dst_req = &lib.rope_partial_mrope_f32 },
             .{ .fn_name = "qwen38_rope_partial_chunked_prefix_f32", .dst_req = &lib.rope_partial_chunked_prefix_f32 },
@@ -606,9 +685,17 @@ pub const Qwen38KernelLib = struct {
             .{ .fn_name = "qwen38_topk_splitv_stats_stage2_f32", .dst_req = &lib.topk_splitv_stats_stage2_f32 },
             .{ .fn_name = "qwen38_i8_to_coarse2_g64", .dst_req = &lib.i8_to_coarse2_g64 },
             .{ .fn_name = "qwen38_coarse2_lm_head_topk_stage1_f32", .dst_req = &lib.coarse2_lm_head_topk_stage1_f32 },
+            .{ .fn_name = "qwen38_coarse2_lm_head_topk_windowed_stage1_f32", .dst_req = &lib.coarse2_lm_head_topk_windowed_stage1_f32 },
             .{ .fn_name = "qwen38_coarse2_topk_stage2_f32", .dst_req = &lib.coarse2_topk_stage2_f32 },
             .{ .fn_name = "qwen38_i8_rescore_candidates_f32", .dst_req = &lib.i8_rescore_candidates_f32 },
             .{ .fn_name = "qwen38_rescore_sort_sample_mtp_f32", .dst_req = &lib.rescore_sort_sample_mtp_f32 },
+            .{ .fn_name = "qwen38_rescore_sort_sample_mtp_gated_f32", .dst_req = &lib.rescore_sort_sample_mtp_gated_f32 },
+            .{ .fn_name = "qwen38_i8_to_q4_g64", .dst_req = &lib.i8_to_q4_g64 },
+            .{ .fn_name = "qwen38_mtp_prep_combine_f16emb_f32", .dst_req = &lib.mtp_prep_combine_f16emb_f32 },
+            .{ .fn_name = "qwen38_mtp_prep_combine_f32emb_f32", .dst_req = &lib.mtp_prep_combine_f32emb_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_f32", .dst_req = &lib.gemv_q4_g64_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_qkv_f32", .dst_req = &lib.gemv_q4_g64_qkv_f32 },
+            .{ .fn_name = "qwen38_gemv_q4_g64_swiglu_f32", .dst_req = &lib.gemv_q4_g64_swiglu_f32 },
             .{ .fn_name = "qwen38_pack_i8_to_w8a8_b256", .dst_req = &lib.pack_i8_to_w8a8_b256 },
             .{ .fn_name = "qwen38_silu_mul_fwht_i8_b256", .dst_req = &lib.silu_mul_fwht_i8_b256 },
             .{ .fn_name = "qwen38_kv_write_f32", .dst_req = &lib.kv_write_f32 },
@@ -649,9 +736,17 @@ pub const Qwen38KernelLib = struct {
         self.kv_write_f32.deinit();
         self.silu_mul_fwht_i8_b256.deinit();
         self.pack_i8_to_w8a8_b256.deinit();
+        self.gemv_q4_g64_swiglu_f32.deinit();
+        self.gemv_q4_g64_qkv_f32.deinit();
+        self.gemv_q4_g64_f32.deinit();
+        self.mtp_prep_combine_f32emb_f32.deinit();
+        self.mtp_prep_combine_f16emb_f32.deinit();
+        self.i8_to_q4_g64.deinit();
+        self.rescore_sort_sample_mtp_gated_f32.deinit();
         self.rescore_sort_sample_mtp_f32.deinit();
         self.i8_rescore_candidates_f32.deinit();
         self.coarse2_topk_stage2_f32.deinit();
+        self.coarse2_lm_head_topk_windowed_stage1_f32.deinit();
         self.coarse2_lm_head_topk_stage1_f32.deinit();
         self.i8_to_coarse2_g64.deinit();
         self.topk_splitv_stats_stage2_f32.deinit();
@@ -677,6 +772,7 @@ pub const Qwen38KernelLib = struct {
         self.rope_partial_chunked_prefix_f32.deinit();
         self.rope_partial_mrope_f32.deinit();
         self.full_kv_prep_i8.deinit();
+        self.full_q_prep_gqa_f16.deinit();
         self.full_q_prep_f32.deinit();
         self.rope_partial_f32.deinit();
         self.gdn_replay_direct_hd128_f32.deinit();
@@ -1043,6 +1139,61 @@ pub const Qwen38KernelLib = struct {
             .{ 32, 1, 1 },
             &.{ q_src.binding(0), q_norm_w.binding(1), q_out.binding(2), gate_out.binding(3) },
             &.{BytesBinding.fromValue(FullQPrepParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeFullQPrepGqaF16(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q_src: BufferSlice,
+        q_norm_w: BufferSlice,
+        q_f16_out: BufferSlice,
+        gate_out: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        attn_output_gate: bool,
+        eps: f32,
+        rope_theta: f32,
+        yarn_factor: f32,
+        yarn_orig_max_pos: usize,
+        yarn_beta_fast: f32,
+        yarn_beta_slow: f32,
+    ) MetalError!void {
+        if (seq_len == 0 or n_heads == 0 or n_kv_heads == 0) return;
+        const gqa = n_heads / n_kv_heads;
+        const padded_rows_per_kv = std.mem.alignForward(usize, seq_len * gqa, 64);
+        const log_theta_f64: f64 = @log(@as(f64, rope_theta));
+        const log_theta_hi: f32 = @floatCast(log_theta_f64);
+        const log_theta_lo: f32 = @floatCast(log_theta_f64 - @as(f64, log_theta_hi));
+        const params = FullQPrepGqaF16Params{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .attn_output_gate = if (attn_output_gate) 1 else 0,
+            .padded_rows_per_kv = try checkedU32(padded_rows_per_kv),
+            .eps = eps,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .rope_theta = rope_theta,
+            .yarn_factor = yarn_factor,
+            .yarn_orig_max_pos = try checkedU32(yarn_orig_max_pos),
+            .yarn_beta_fast = yarn_beta_fast,
+            .yarn_beta_slow = yarn_beta_slow,
+            .log_theta_hi = log_theta_hi,
+            .log_theta_lo = log_theta_lo,
+        };
+        try enc.dispatchThreadgroups(
+            &self.full_q_prep_gqa_f16,
+            .{ @intCast(n_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ q_src.binding(0), q_norm_w.binding(1), q_f16_out.binding(2), gate_out.binding(3) },
+            &.{BytesBinding.fromValue(FullQPrepGqaF16Params, &params, 4)},
         );
     }
 
@@ -2009,6 +2160,273 @@ pub const Qwen38KernelLib = struct {
                 out_topk_lens.binding(7),
             },
             &.{BytesBinding.fromValue(MtpSampleStepParams, &s_params, 8)},
+        );
+    }
+
+    pub fn encodeCoarse2FusedRescoreAndSampleMtpGated(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x_in: BufferSlice,
+        coarse_w: BufferSlice,
+        coarse_sb: BufferSlice,
+        lm_w: BufferSlice,
+        lm_s: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        cand_ids: BufferSlice,
+        rescored_vals: BufferSlice,
+        next_tok_buf: BufferSlice,
+        out_tokens: BufferSlice,
+        out_top1_probs: BufferSlice,
+        out_topk_ids: BufferSlice,
+        out_topk_probs: BufferSlice,
+        out_topk_lens: BufferSlice,
+        ctrl_buf: BufferSlice,
+        indirect_args: BufferSlice,
+        vocab_size: usize,
+        d: usize,
+        cand_k: usize,
+        out_top_k: usize,
+        prefix_len: usize,
+        tail_start: usize,
+        step_idx: usize,
+        max_k: usize,
+        slots_per_step: usize,
+        is_stochastic: bool,
+        inv_temp: f32,
+        top_p: f32,
+        min_p: f32,
+        u_rand: f32,
+        min_top1_prob: f32,
+        min_cum_prob: f32,
+    ) MetalError!void {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) return error.InvalidThreadgroupSize;
+        const w_params = Coarse2WindowParams{
+            .vocab_size = try checkedU32(vocab_size),
+            .d = try checkedU32(d),
+            .groups = try checkedU32(d / 64),
+            .top_k = try checkedU32(cand_k),
+            .prefix_len = try checkedU32(prefix_len),
+            .tail_start = try checkedU32(tail_start),
+        };
+        const c_params = Coarse2LmHeadParams{
+            .vocab_size = w_params.vocab_size,
+            .d = w_params.d,
+            .groups = w_params.groups,
+            .top_k = w_params.top_k,
+        };
+        try enc.dispatchThreadgroups(
+            &self.coarse2_lm_head_topk_windowed_stage1_f32,
+            .{ 128, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), coarse_w.binding(1), coarse_sb.binding(2), part_ids.binding(3), part_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2WindowParams, &w_params, 5)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.coarse2_topk_stage2_f32,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_ids.binding(0), part_vals.binding(1), cand_ids.binding(2) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.i8_rescore_candidates_f32,
+            .{ @intCast(cand_k), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_in.binding(0), lm_w.binding(1), lm_s.binding(2), cand_ids.binding(3), rescored_vals.binding(4) },
+            &.{BytesBinding.fromValue(Coarse2LmHeadParams, &c_params, 5)},
+        );
+        enc.memoryBarrier();
+        const s_params = MtpSampleGatedParams{
+            .top_k_cand = try checkedU32(cand_k),
+            .top_k_out = try checkedU32(@max(@as(usize, 1), @min(out_top_k, cand_k))),
+            .step_idx = try checkedU32(step_idx),
+            .is_stochastic = if (is_stochastic) 1 else 0,
+            .inv_temp = inv_temp,
+            .top_p = top_p,
+            .min_p = min_p,
+            .u_rand = u_rand,
+            .max_k = try checkedU32(max_k),
+            .slots_per_step = try checkedU32(slots_per_step),
+            .min_top1_prob = min_top1_prob,
+            .min_cum_prob = min_cum_prob,
+        };
+        try enc.dispatchThreadgroups(
+            &self.rescore_sort_sample_mtp_gated_f32,
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            &.{
+                cand_ids.binding(0),
+                rescored_vals.binding(1),
+                next_tok_buf.binding(2),
+                out_tokens.binding(3),
+                out_top1_probs.binding(4),
+                out_topk_ids.binding(5),
+                out_topk_probs.binding(6),
+                out_topk_lens.binding(7),
+                ctrl_buf.binding(8),
+                indirect_args.binding(9),
+            },
+            &.{BytesBinding.fromValue(MtpSampleGatedParams, &s_params, 10)},
+        );
+    }
+
+    pub fn encodeI8ToQ4G64(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        src_w: BufferSlice,
+        src_s: BufferSlice,
+        dst_w: BufferSlice,
+        dst_sb: BufferSlice,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64Params{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.i8_to_q4_g64,
+            .{ @intCast(rows), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ src_w.binding(0), src_s.binding(1), dst_w.binding(2), dst_sb.binding(3) },
+            &.{BytesBinding.fromValue(Q4G64Params, &params, 4)},
+        );
+    }
+
+    pub fn encodeMtpPrepCombine(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        tok_ids: BufferSlice,
+        embed_w: BufferSlice,
+        embed_is_f16: bool,
+        prev_hid: BufferSlice,
+        norm_emb_w: BufferSlice,
+        norm_hid_w: BufferSlice,
+        concat_out: BufferSlice,
+        seq_len: usize,
+        vocab_size: usize,
+        d_model: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = MtpPrepCombineParams{
+            .seq_len = try checkedU32(seq_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .d_model = try checkedU32(d_model),
+            .eps = eps,
+        };
+        const pipe = if (embed_is_f16) &self.mtp_prep_combine_f16emb_f32 else &self.mtp_prep_combine_f32emb_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ tok_ids.binding(0), embed_w.binding(1), prev_hid.binding(2), norm_emb_w.binding(3), norm_hid_w.binding(4), concat_out.binding(5) },
+            &.{BytesBinding.fromValue(MtpPrepCombineParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        sb: BufferSlice,
+        residual: ?BufferSlice,
+        out: BufferSlice,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64Params{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+            .add_res = if (residual != null) 1 else 0,
+        };
+        const res_sl = residual orelse out;
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_f32,
+            .{ (@as(u64, @intCast(rows)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), w.binding(1), sb.binding(2), res_sl.binding(3), out.binding(4) },
+            &.{BytesBinding.fromValue(Q4G64Params, &params, 5)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64Qkv(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        wq: BufferSlice,
+        sbq: BufferSlice,
+        wk: BufferSlice,
+        sbk: BufferSlice,
+        wv: BufferSlice,
+        sbv: BufferSlice,
+        out_q: BufferSlice,
+        out_k: BufferSlice,
+        out_v: BufferSlice,
+        n_q: usize,
+        n_kv: usize,
+        k: usize,
+    ) MetalError!void {
+        const total = n_q + 2 * n_kv;
+        if (total == 0 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64QkvParams{
+            .n_q = try checkedU32(n_q),
+            .n_kv = try checkedU32(n_kv),
+            .k = try checkedU32(k),
+            .groups = try checkedU32(k / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_qkv_f32,
+            .{ (@as(u64, @intCast(total)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x.binding(0),
+                wq.binding(1),
+                sbq.binding(2),
+                wk.binding(3),
+                sbk.binding(4),
+                wv.binding(5),
+                sbv.binding(6),
+                out_q.binding(7),
+                out_k.binding(8),
+                out_v.binding(9),
+            },
+            &.{BytesBinding.fromValue(Q4G64QkvParams, &params, 10)},
+        );
+    }
+
+    pub fn encodeGemvQ4G64SwiGlu(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        wg: BufferSlice,
+        sbg: BufferSlice,
+        wu: BufferSlice,
+        sbu: BufferSlice,
+        out: BufferSlice,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (rows == 0 or cols == 0 or (cols % 64) != 0) return error.InvalidThreadgroupSize;
+        const params = Q4G64Params{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .groups = try checkedU32(cols / 64),
+        };
+        try enc.dispatchThreadgroups(
+            &self.gemv_q4_g64_swiglu_f32,
+            .{ (@as(u64, @intCast(rows)) + 3) / 4, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), wg.binding(1), sbg.binding(2), wu.binding(3), sbu.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(Q4G64Params, &params, 6)},
         );
     }
 
