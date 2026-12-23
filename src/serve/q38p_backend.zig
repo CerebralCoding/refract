@@ -27,9 +27,9 @@ pub const GUEST_MAX_SHARED_PREFIX: usize = 128;
 
 pub const MAX_PREFIX_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_PREFIX_CHECKPOINTS;
 pub const MAX_BATCH_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_BATCH_SLOTS;
-pub const BATCH_SHORT_PREFILL_FAST_CAP: usize = 1024;
+pub const BATCH_SHORT_PREFILL_FAST_CAP: usize = 640;
 pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 256;
-pub const BATCH_INTERLEAVE_DECODE_STEPS: usize = 4;
+pub const BATCH_INTERLEAVE_DECODE_STEPS: usize = 10;
 
 pub const BatchStepFinished = struct {
     slot_idx: usize,
@@ -4148,13 +4148,35 @@ pub const Q38pServeEngine = struct {
             self.committed_tokens.items.len == target.pos() and
             self.committed_tokens.items.len > eff_prompt.len)
         {
+            const prot_a = restored_slot orelse prefill_end_slot;
+            var prot_b = if (tail_saved_slot != null and tail_saved_slot != prot_a)
+                tail_saved_slot
+            else if (prefill_end_slot != null and prefill_end_slot != prot_a)
+                prefill_end_slot
+            else
+                pre_think_saved_slot;
+            if (prot_b == null or prot_b == prot_a) {
+                // Preserve the shallowest shared document/system prefix checkpoint (`tail_snap_len`)
+                // across creative warm repeats so follow-up questions hit ~99.5% prefix cache.
+                var best_shared: ?usize = null;
+                var best_shared_len: usize = std.math.maxInt(usize);
+                for (&self.prefix_slots, 0..) |*slot, idx| {
+                    if (!slot.valid or (prot_a != null and idx == prot_a.?)) continue;
+                    const slen = slot.tokens.items.len;
+                    if (slen >= 256 and slen < eff_prompt.len and slen < best_shared_len and std.mem.eql(u32, eff_prompt[0..slen], slot.tokens.items)) {
+                        best_shared = idx;
+                        best_shared_len = slen;
+                    }
+                }
+                if (best_shared) |bs| prot_b = bs;
+            }
             _ = try self.savePrefixSlotWithOptionalLogits(
                 target,
                 df_opt,
                 self.committed_tokens.items,
                 null,
-                restored_slot orelse prefill_end_slot,
-                prefill_end_slot orelse (pre_think_saved_slot orelse tail_saved_slot),
+                prot_a,
+                prot_b,
             );
         }
 

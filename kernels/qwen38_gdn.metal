@@ -7992,13 +7992,11 @@ kernel void qwen38_dense_sdpa_prefill_gqa_nax_i8(
 struct SdpaHd256Gqa32NaxShared {
     half q_tile[32][256];       // 16,384 B
     half kv_tile[16][256];      //  8,192 B
-    union {
-        float s_nax[32][16];    //  2,048 B
-        half  p_nax[32][16];    //  1,024 B
-    } sp;
+    float s_nax[32][16];        //  2,048 B (separate from p_nax -> kills 1 barrier/tile!)
+    half  p_nax[32][16];        //  1,024 B
     float rs_tg[32];            //    128 B
     float inv_l_tg[32];         //    128 B
-};                              // Total = 26,880 B (< 32 KiB)
+};                              // Total = 27,904 B (< 32 KiB)
 
 template <int KV_FMT, bool SPLIT_K>
 static inline void qwen38_dense_sdpa_gqa32_nax_impl(
@@ -8076,8 +8074,8 @@ static inline void qwen38_dense_sdpa_gqa32_nax_impl(
 
     auto tQ = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(&sh.q_tile[0][0], dextents<int32_t, 2>(256, 32));
     auto tKV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(&sh.kv_tile[0][0], dextents<int32_t, 2>(256, 16));
-    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(&sh.sp.s_nax[0][0], dextents<int32_t, 2>(16, 32));
-    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(&sh.sp.p_nax[0][0], dextents<int32_t, 2>(16, 32));
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(&sh.s_nax[0][0], dextents<int32_t, 2>(16, 32));
+    auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(&sh.p_nax[0][0], dextents<int32_t, 2>(16, 32));
 
     auto cT_o = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
     #pragma clang loop unroll(full)
@@ -8131,30 +8129,23 @@ static inline void qwen38_dense_sdpa_gqa32_nax_impl(
         op_qk.run(tQ, tKV, tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Strictly FP32 causal online softmax + OVERLAPPED V[16, 256] load
-        float s_row[4];
-        #pragma clang loop unroll(full)
-        for (uint k = 0u; k < 4u; ++k) {
-            s_row[k] = (simd_lane < 16u) ? sh.sp.s_nax[simd_id + k * 8u][simd_lane] : -FLT_MAX;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
+        // 3. Strictly FP32 causal online softmax + OVERLAPPED V[16, 256] load (s_nax & p_nax disjoint!)
         for (uint k = 0u; k < 4u; ++k) {
             const uint r = simd_id + k * 8u;
             const uint my_tile_len = (valid_kv_row[k] > tile_start) ? min(tile_len, valid_kv_row[k] - tile_start) : 0u;
             if (my_tile_len > 0u) {
-                const float s = (simd_lane < my_tile_len) ? s_row[k] : -FLT_MAX;
+                const float s = (simd_lane < my_tile_len) ? sh.s_nax[r][simd_lane] : -FLT_MAX;
                 const float tile_max = simd_max(s);
                 const float new_max = (l_i[k] > 0.0f) ? max(m_i[k], tile_max) : tile_max;
                 const float rs = (l_i[k] > 0.0f) ? exp2((m_i[k] - new_max) * M_LOG2E_F) : 0.0f;
                 const float w = (simd_lane < my_tile_len) ? exp2((s - new_max) * M_LOG2E_F) : 0.0f;
                 const float tile_sum = simd_sum(w);
-                if (simd_lane < 16u) sh.sp.p_nax[r][simd_lane] = half(w);
+                if (simd_lane < 16u) sh.p_nax[r][simd_lane] = half(w);
                 if (simd_lane == 0u) sh.rs_tg[r] = (l_i[k] > 0.0f) ? rs : 1.0f;
                 l_i[k] = l_i[k] * rs + tile_sum;
                 m_i[k] = new_max;
             } else {
-                if (simd_lane < 16u) sh.sp.p_nax[r][simd_lane] = half(0.0h);
+                if (simd_lane < 16u) sh.p_nax[r][simd_lane] = half(0.0h);
                 if (simd_lane == 0u) sh.rs_tg[r] = 1.0f;
             }
         }

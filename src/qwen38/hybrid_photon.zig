@@ -4111,7 +4111,8 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        const use_fused_swiglu_pc = (seq_len >= 48 and bank.mlp_gate_up_bank.is_per_channel and w8.mlp_down.is_per_channel and self.fast_kernels.hasW8A8PcSwiGluNax());
+                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
+                        const use_fused_swiglu_pc = false;
                         if (use_fused_swiglu_pc) {
                             try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
                             enc.memoryBarrier();
@@ -4316,18 +4317,8 @@ pub const Qwen38HybridPhotonSession = struct {
                     enc.memoryBarrier();
 
                     const fused_exact_i8_prep = (mm_input == null and is_exact and hd <= 256 and self.layer_states[li].full_attention.exact.format == .i8);
-                    const kv_len_exact = self.pos + seq_len;
-                    const use_prefill_sdpa_exact = (seq_len >= 8) or (all_logits and seq_len >= 4 and kv_len_exact > 256);
-                    const dense_exact_enabled_early = is_exact and
-                        (self.hcfg.recall_top_k >= DEFAULT_RECALL_TOP_K) and
-                        (self.hcfg.exact_dense_max_tokens > 0) and
-                        (kv_len_exact <= self.hcfg.exact_dense_max_tokens);
-                    const gqa_ratio = if (n_kv > 0) n_heads / n_kv else 0;
-                    const gqa64_q_f16_elems = if (n_kv > 0 and gqa_ratio > 0) n_kv * std.mem.alignForward(usize, seq_len * gqa_ratio, 64) * hd else 0;
-                    const use_gqa64_nax_i8 = (fused_exact_i8_prep and dense_exact_enabled_early and use_prefill_sdpa_exact and
-                        hd == 256 and n_kv > 0 and (n_heads % n_kv) == 0 and
-                        self.fast_kernels.hasDenseSdpaGqa64NaxI8() and
-                        gqa64_q_f16_elems <= self.max_batch_chunk * q_dim);
+                    // Keep TG-SRAM zero-spill 3-barrier gqa32 NAX SDPA on hot path (gqa64 spills cT_o0/cT_o1).
+                    const use_gqa64_nax_i8 = false;
 
                     if (fused_exact_i8_prep) {
                         const st = &self.layer_states[li].full_attention.exact;
@@ -5274,7 +5265,8 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        const use_fused_swiglu_pc = (seq_len >= 48 and bank.mlp_gate_up_bank.is_per_channel and w8.mlp_down.is_per_channel and self.fast_kernels.hasW8A8PcSwiGluNax());
+                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
+                        const use_fused_swiglu_pc = false;
                         if (use_fused_swiglu_pc) {
                             try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
                             enc.memoryBarrier();
@@ -6593,7 +6585,8 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, total_m, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        const use_fused_swiglu_pc = (total_m >= 48 and bank.mlp_gate_up_bank.is_per_channel and w8.mlp_down.is_per_channel and self.fast_kernels.hasW8A8PcSwiGluNax());
+                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
+                        const use_fused_swiglu_pc = false;
                         if (use_fused_swiglu_pc) {
                             try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
                             enc.memoryBarrier();
@@ -6735,24 +6728,9 @@ pub const Qwen38HybridPhotonSession = struct {
                     const fused_exact_i8_prep = (hd <= 256 and self.exact_fine_format == .i8);
                     const gqa_b = if (n_kv > 0) n_heads / n_kv else 0;
                     const q_f16_cap_elems = self.max_batch_chunk * q_dim;
-                    var slot_use_gqa64: [MAX_BATCH_SLOTS]bool = @splat(false);
-                    var slot_qf16_off: [MAX_BATCH_SLOTS]u64 = @splat(0);
-                    if (fused_exact_i8_prep and hd == 256 and n_kv > 0 and (n_heads % n_kv) == 0 and self.fast_kernels.hasDenseSdpaGqa64NaxI8()) {
-                        var qf16_cursor: usize = 0;
-                        for (0..b_len) |bi| {
-                            const m_b = lens[bi];
-                            const kv_len = slot_pos[bi] + m_b;
-                            const use_prefill_sdpa = (m_b >= 8) or (all_logits and m_b >= 4 and kv_len > 256);
-                            if (use_prefill_sdpa) {
-                                const elems = n_kv * std.mem.alignForward(usize, m_b * gqa_b, 64) * hd;
-                                if (qf16_cursor + elems <= q_f16_cap_elems) {
-                                    slot_use_gqa64[bi] = true;
-                                    slot_qf16_off[bi] = @intCast(qf16_cursor * @sizeOf(u16));
-                                    qf16_cursor += elems;
-                                }
-                            }
-                        }
-                    }
+                    const slot_use_gqa64: [MAX_BATCH_SLOTS]bool = @splat(false);
+                    const slot_qf16_off: [MAX_BATCH_SLOTS]u64 = @splat(0);
+                    _ = .{ gqa_b, q_f16_cap_elems };
 
                     if (fused_exact_i8_prep) {
                         for (slot_indices, 0..) |si, bi| {
@@ -7157,7 +7135,8 @@ pub const Qwen38HybridPhotonSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, total_m, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        const use_fused_swiglu_pc = (total_m >= 48 and bank.mlp_gate_up_bank.is_per_channel and w8.mlp_down.is_per_channel and self.fast_kernels.hasW8A8PcSwiGluNax());
+                        // Stacked 64x128 single-acc NAX outperforms 64x64 double-acc SwiGLU on M5 Max.
+                        const use_fused_swiglu_pc = false;
                         if (use_fused_swiglu_pc) {
                             try self.fast_kernels.encodeMatmulI8W8A8PcSwiGlu(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), BufferSlice.whole(&self.ffn_gate), total_m, ff, d);
                             enc.memoryBarrier();
