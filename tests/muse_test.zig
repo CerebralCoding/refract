@@ -2487,3 +2487,123 @@ test "muse: Wave 2b multi-SG PostNorm+Res+PreNorm (D=6656, 13 SGs) & SinglePass 
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "muse: MuseContinuousBatch preserves prefill and decode-end prefix snapshots across concurrent turns" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var cfg = try makeTinyMuseConfig(alloc, false);
+    defer cfg.deinit();
+
+    var host = try muse.MuseHostWeights.initSynthetic(alloc, cfg, 0xCAFE_B012);
+    defer host.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try muse.rfrt_io.writeHostWeightsToRfrt(alloc, tmp.dir, io, "tiny_muse_batch_cache.rfrt", &host);
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var engine = try serve.muse_backend.MuseServeEngine.create(
+            alloc,
+            &device,
+            tmp.dir,
+            io,
+            "tiny_muse_batch_cache.rfrt",
+            .{
+                .max_context_tokens = 256,
+                .prefill_chunk = 64,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+            },
+        );
+        defer engine.destroy();
+
+        const Capture = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+
+        var prompt1: [40]u32 = undefined;
+        for (0..prompt1.len) |i| prompt1[i] = @intCast((i * 7 + 3) % (cfg.vocab_size - 4) + 1);
+        var fork_prompt: [48]u32 = undefined;
+        @memcpy(fork_prompt[0..40], &prompt1);
+        for (40..48) |i| fork_prompt[i] = @intCast((i * 11 + 5) % (cfg.vocab_size - 4) + 1);
+
+        var cap1 = Capture{ .alloc = alloc };
+        defer cap1.toks.deinit(alloc);
+        var cap_fork = Capture{ .alloc = alloc };
+        defer cap_fork.toks.deinit(alloc);
+        var cancel = std.atomic.Value(bool).init(false);
+        var stopping = std.atomic.Value(bool).init(false);
+
+        const req1 = serve.q38p_backend.Q38pRunRequest{
+            .prompt = &prompt1,
+            .max_new_tokens = 24,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cap1), .push_fn = Capture.push },
+            .io = io,
+        };
+        const req_fork = serve.q38p_backend.Q38pRunRequest{
+            .prompt = &fork_prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cap_fork), .push_fn = Capture.push },
+            .io = io,
+        };
+
+        // Run Turn 1 and concurrent title-fork inside MuseContinuousBatch
+        var tag1: usize = 1;
+        var tag_fork: usize = 2;
+        var batch = try serve.muse_backend.MuseContinuousBatch.init(engine);
+        defer batch.deinit();
+        _ = try batch.admitRequest(req1, @ptrCast(&tag1));
+        _ = try batch.admitRequest(req_fork, @ptrCast(&tag_fork));
+
+        var fin_buf: [serve.muse_backend.MAX_BATCH_SLOTS]serve.q38p_backend.BatchStepFinished = undefined;
+        while (batch.active_count > 0) {
+            if (batch.nextPrefillingSlot() != null) {
+                _ = try batch.stepPrefillBatch(64, &fin_buf);
+            }
+            if (batch.hasDecodingSlots()) {
+                _ = try batch.stepDecode(&fin_buf);
+            }
+        }
+        try testing.expectEqual(@as(usize, 24), cap1.toks.items.len);
+        try testing.expectEqual(@as(usize, 12), cap_fork.toks.items.len);
+
+        // Turn 2 extends Turn 1's full prompt + generated tokens: must hit Turn 1's decode-end snapshot!
+        var prompt2: std.ArrayList(u32) = .empty;
+        defer prompt2.deinit(alloc);
+        try prompt2.appendSlice(alloc, &prompt1);
+        try prompt2.appendSlice(alloc, cap1.toks.items[0..23]); // all 23 committed decode tokens
+        try prompt2.appendSlice(alloc, &[_]u32{ 5, 6, 7, 8 });
+
+        var cap2 = Capture{ .alloc = alloc };
+        defer cap2.toks.deinit(alloc);
+        const out2 = try engine.runRequest(.{
+            .prompt = prompt2.items,
+            .max_new_tokens = 4,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cap2), .push_fn = Capture.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, prompt1.len + 23), out2.cached_prompt_tokens);
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

@@ -22,7 +22,7 @@ pub const DEFAULT_MUSE_MAX_CONTEXT: usize = 32768;
 pub const DEFAULT_MUSE_PREFILL_CHUNK: usize = 2048;
 pub const MAX_MUSE_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = 4;
-pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 2048;
+pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 512;
 pub const MAX_SUFFIX_VERIFY_TOKENS: usize = 32;
 pub const SUFFIX_MAX_PROMPT_SEED: usize = 32_768;
 pub const MAX_PREFIX_HEADER_STEPS: usize = 8;
@@ -1248,21 +1248,100 @@ pub const MuseServeEngine = struct {
         const self = try allocator.create(MuseServeEngine);
         errdefer allocator.destroy(self);
 
-        var muse_k = try muse.MuseKernelLib.init(device);
-        errdefer muse_k.deinit();
-        var photon_k = try metal.PhotonKernelLib.init(device);
-        errdefer photon_k.deinit();
-        var int8_k = try metal.int8_kernels.Int8KernelLib.init(device);
-        errdefer int8_k.deinit();
-        var q38_k = try qwen38.Qwen38KernelLib.init(device);
-        errdefer q38_k.deinit();
+        const want_df = (cfg.draft_mode == .dflash2 or cfg.draft_mode == .cascade);
+
+        // Overlap Metal kernel library compilation (`MuseKernelLib`, `PhotonKernelLib`,
+        // `Int8KernelLib`, `Qwen38KernelLib`, `DFlash2KernelLib`) with RFRT mmap + parallel weight loading!
+        const PhotonRes = @typeInfo(@TypeOf(metal.PhotonKernelLib.init)).@"fn".return_type.?;
+        const Int8Res = @typeInfo(@TypeOf(metal.int8_kernels.Int8KernelLib.init)).@"fn".return_type.?;
+        const Q38Res = @typeInfo(@TypeOf(qwen38.Qwen38KernelLib.init)).@"fn".return_type.?;
+        const DfKernRes = @typeInfo(@TypeOf(qwen38.dflash2.DFlash2KernelLib.init)).@"fn".return_type.?;
+        const WeightsRes = @typeInfo(@TypeOf(muse.MuseMetalWeights.loadFromRfrt)).@"fn".return_type.?;
+
+        var photon_res: ?PhotonRes = null;
+        var int8_res: ?Int8Res = null;
+        var q38_res: ?Q38Res = null;
+        var dfk_res: ?DfKernRes = null;
+        var weights_res: ?WeightsRes = null;
 
         var rf = try muse.MuseRfrtFile.open(allocator, dir, io, rfrt_path, cfg.verify_checksum);
         defer rf.close();
 
-        const want_df = (cfg.draft_mode == .dflash2 or cfg.draft_mode == .cascade);
         const load_embedded_df = want_df and cfg.dflash2_dir == null and rf.header.hasDFlash2();
-        var weights = try muse.MuseMetalWeights.loadFromRfrt(allocator, device, &rf, rf.header.hasVision(), load_embedded_df);
+        const will_have_df = load_embedded_df or (want_df and cfg.dflash2_dir != null);
+
+        const InitWorkers = struct {
+            fn initPhoton(dev: *Device, out: *?PhotonRes) void {
+                out.* = metal.PhotonKernelLib.init(dev);
+            }
+            fn initInt8(dev: *Device, out: *?Int8Res) void {
+                out.* = metal.int8_kernels.Int8KernelLib.init(dev);
+            }
+            fn initQ38(dev: *Device, out: *?Q38Res) void {
+                out.* = qwen38.Qwen38KernelLib.init(dev);
+            }
+            fn initDfk(dev: *Device, out: *?DfKernRes) void {
+                out.* = qwen38.dflash2.DFlash2KernelLib.init(dev);
+            }
+            fn loadWeights(a: std.mem.Allocator, dev: *Device, f: *muse.MuseRfrtFile, lv: bool, ld: bool, out: *?WeightsRes) void {
+                out.* = muse.MuseMetalWeights.loadFromRfrt(a, dev, f, lv, ld);
+            }
+        };
+
+        const t_photon = std.Thread.spawn(.{}, InitWorkers.initPhoton, .{ device, &photon_res }) catch null;
+        const t_int8 = std.Thread.spawn(.{}, InitWorkers.initInt8, .{ device, &int8_res }) catch null;
+        const t_q38 = std.Thread.spawn(.{}, InitWorkers.initQ38, .{ device, &q38_res }) catch null;
+        const t_dfk = if (will_have_df) std.Thread.spawn(.{}, InitWorkers.initDfk, .{ device, &dfk_res }) catch null else null;
+        const t_weights = std.Thread.spawn(.{}, InitWorkers.loadWeights, .{ allocator, device, &rf, rf.header.hasVision(), load_embedded_df, &weights_res }) catch null;
+
+        const muse_res = muse.MuseKernelLib.init(device);
+        if (t_photon) |t| t.join() else InitWorkers.initPhoton(device, &photon_res);
+        if (t_int8) |t| t.join() else InitWorkers.initInt8(device, &int8_res);
+        if (t_q38) |t| t.join() else InitWorkers.initQ38(device, &q38_res);
+        if (t_dfk) |t| t.join() else if (will_have_df) InitWorkers.initDfk(device, &dfk_res);
+        if (t_weights) |t| t.join() else InitWorkers.loadWeights(allocator, device, &rf, rf.header.hasVision(), load_embedded_df, &weights_res);
+
+        var muse_k = muse_res catch |err| {
+            if (photon_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (int8_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (q38_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (dfk_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (weights_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            return err;
+        };
+        errdefer muse_k.deinit();
+
+        var photon_k = photon_res.? catch |err| {
+            if (int8_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (q38_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (dfk_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (weights_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            return err;
+        };
+        errdefer photon_k.deinit();
+
+        var int8_k = int8_res.? catch |err| {
+            if (q38_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (dfk_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (weights_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            return err;
+        };
+        errdefer int8_k.deinit();
+
+        var q38_k = q38_res.? catch |err| {
+            if (dfk_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            if (weights_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            return err;
+        };
+        errdefer q38_k.deinit();
+
+        var precompiled_dfk: ?qwen38.dflash2.DFlash2KernelLib = if (will_have_df) (dfk_res.? catch |err| {
+            if (weights_res) |r| if (r) |ok| { var tmp = ok; tmp.deinit(); } else |_| {};
+            return err;
+        }) else null;
+        errdefer if (precompiled_dfk) |*dk| dk.deinit();
+
+        var weights = try weights_res.?;
         errdefer weights.deinit();
 
         var external_df: ?qwen38.dflash2.DFlash2MetalWeights = null;
@@ -1352,7 +1431,8 @@ pub const MuseServeEngine = struct {
             null;
 
         if (live_df_ptr) |dfw| {
-            self.df_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+            self.df_kernels = precompiled_dfk orelse try qwen38.dflash2.DFlash2KernelLib.init(device);
+            precompiled_dfk = null;
             errdefer if (self.df_kernels) |*dk| dk.deinit();
 
             self.df_session = try qwen38.dflash2.DFlash2MetalSession.init(
@@ -1724,6 +1804,123 @@ pub const MuseServeEngine = struct {
         return victim;
     }
 
+    fn savePrefixSlotFromBatchSlot(
+        self: *MuseServeEngine,
+        batch_slot_idx: usize,
+        prompt_prefix: []const u32,
+        first_logits_opt: ?[]const f32,
+        swa_valid_from: usize,
+        has_df_state: bool,
+        protected_a: ?usize,
+        protected_b: ?usize,
+    ) ?usize {
+        if (prompt_prefix.len < 32) return null;
+        const mc = &self.weights.config;
+        const vocab = mc.vocab_size;
+
+        if (self.findExactPrefixSlot(prompt_prefix)) |existing| {
+            const sl = &self.prefix_slots[existing];
+            if (first_logits_opt) |lg| {
+                if (sl.first_logits.len != lg.len) {
+                    if (sl.first_logits.len > 0) self.allocator.free(sl.first_logits);
+                    sl.first_logits = self.allocator.dupe(f32, lg) catch &.{};
+                } else {
+                    @memcpy(sl.first_logits, lg);
+                }
+                if (sl.first_logits.len == vocab) {
+                    sl.first_argmax = argmaxSliceF32(sl.first_logits);
+                    sl.first_top64 = .{};
+                    sl.top64_ready = false;
+                }
+            }
+            self.prefix_clock += 1;
+            sl.last_used = self.prefix_clock;
+            return existing;
+        }
+
+        const est_bytes = self.estimateSnapshotGpuBytes(prompt_prefix.len);
+        if (est_bytes > self.max_prefix_cache_gpu_bytes) return null;
+        while (self.prefixCacheGpuBytes() + est_bytes > self.max_prefix_cache_gpu_bytes) {
+            if (!self.evictLruSlotExcept(protected_a, protected_b)) {
+                if (!self.evictLruSlotExcept(null, null)) return null;
+            }
+        }
+
+        var victim: usize = 0;
+        var found_free = false;
+        var oldest_ts: u64 = std.math.maxInt(u64);
+        for (&self.prefix_slots, 0..) |*sl, si| {
+            if (!sl.valid) {
+                victim = si;
+                found_free = true;
+                break;
+            }
+            if ((protected_a != null and si == protected_a.?) or (protected_b != null and si == protected_b.?)) continue;
+            if (sl.last_used < oldest_ts) {
+                oldest_ts = sl.last_used;
+                victim = si;
+            }
+        }
+        if (!found_free and self.prefix_slots[victim].valid) {
+            self.prefix_evictions += 1;
+            self.prefix_slots[victim].deinit(self.allocator);
+        }
+
+        const snap = self.session.savePrefixSnapshotFromBatchSlot(batch_slot_idx, self.allocator, swa_valid_from) catch return null;
+        if (snap.pos != prompt_prefix.len) {
+            var tmp = snap;
+            tmp.deinit();
+            return null;
+        }
+        const toks = self.allocator.dupe(u32, prompt_prefix) catch {
+            var tmp = snap;
+            tmp.deinit();
+            return null;
+        };
+        const lg_copy: []f32 = if (first_logits_opt) |lg|
+            self.allocator.dupe(f32, lg) catch {
+                self.allocator.free(toks);
+                var tmp = snap;
+                tmp.deinit();
+                return null;
+            }
+        else
+            &.{};
+
+        const first_am: u32 = if (lg_copy.len == vocab) argmaxSliceF32(lg_copy) else 0;
+        self.prefix_clock += 1;
+        var df_ckpt: ?usize = null;
+        if (has_df_state) {
+            if (self.df_session) |*ds| {
+                if (ds.savePrefixCheckpointFromBatchSlot(batch_slot_idx, victim) catch false) {
+                    if (ds.prefixCheckpointPosAt(victim)) |ck_pos| {
+                        if (ck_pos == snap.pos) {
+                            df_ckpt = victim;
+                        }
+                    }
+                }
+            }
+        }
+        self.prefix_slots[victim] = .{
+            .tokens = toks,
+            .first_logits = lg_copy,
+            .first_argmax = first_am,
+            .first_top64 = .{},
+            .header_tokens = @splat(0),
+            .header_argmax = @splat(0),
+            .header_top64 = @splat(.{}),
+            .header_logits = &.{},
+            .header_len = 0,
+            .header_raw_unscaled = false,
+            .top64_ready = false,
+            .snap = snap,
+            .df_ckpt_slot = df_ckpt,
+            .last_used = self.prefix_clock,
+            .valid = true,
+        };
+        return victim;
+    }
+
     fn finalizePrefixSlotHeader(self: *MuseServeEngine, slot_idx: usize) void {
         if (slot_idx >= MAX_PREFIX_SLOTS) return;
         const sl = &self.prefix_slots[slot_idx];
@@ -1909,16 +2106,20 @@ pub const MuseServeEngine = struct {
         return best;
     }
 
-    fn shouldUseGuestScope(self: *const MuseServeEngine, req: Q38pRunRequest, muse_images: []const muse.MusePreprocessedImage) bool {
-        if (muse_images.len > 0) return false;
+    fn isShortSidecarPrompt(self: *const MuseServeEngine, prompt: []const u32) bool {
         const main_len = self.longestValidMainPrefixLen();
         if (main_len < q38p_backend.GUEST_MIN_MAIN_PREFIX) return false;
         const guest_cap: usize = @min(self.config.guest_max_seq, self.config.max_context_tokens);
-        if (req.prompt.len >= guest_cap) return false;
-        if (req.prompt.len > q38p_backend.GUEST_MAX_PROMPT_TOKENS) return false;
-        if (req.prompt.len * 2 > main_len) return false;
-        const match_len = self.bestMainPrefixMatchLen(req.prompt);
+        if (prompt.len >= guest_cap) return false;
+        if (prompt.len > q38p_backend.GUEST_MAX_PROMPT_TOKENS) return false;
+        if (prompt.len * 2 > main_len) return false;
+        const match_len = self.bestMainPrefixMatchLen(prompt);
         return match_len < q38p_backend.GUEST_MAX_SHARED_PREFIX and match_len * 4 < main_len;
+    }
+
+    fn shouldUseGuestScope(self: *const MuseServeEngine, req: Q38pRunRequest, muse_images: []const muse.MusePreprocessedImage) bool {
+        if (muse_images.len > 0) return false;
+        return self.isShortSidecarPrompt(req.prompt);
     }
 
     fn ensureGuestSession(self: *MuseServeEngine) !*muse.MuseMetalSession {
@@ -3438,11 +3639,22 @@ pub const MuseContinuousBatch = struct {
         df_vocab_ctrl: qwen38.dflash2.AdaptiveDraftVocabController = undefined,
         df_k_ctrl: MuseDFlash2VerifyKController = .{},
         exact_hit_slot: ?usize = null,
+        restored_slot: ?usize = null,
+        prefill_saved_slot: ?usize = null,
+        committed_tokens: std.ArrayList(u32) = .empty,
+        swa_valid_from: usize = 0,
         cached_tokens: usize = 0,
         prefill_off: usize = 0,
         emitted: usize = 0,
         next_tok: u32 = 0,
         has_df_state: bool = false,
+
+        fn notePosAdvance(self: *Slot, new_pos: usize, swa_cap: usize) void {
+            const min_valid = new_pos -| swa_cap;
+            if (min_valid > self.swa_valid_from) {
+                self.swa_valid_from = min_valid;
+            }
+        }
     };
 
     engine: *MuseServeEngine,
@@ -3523,9 +3735,14 @@ pub const MuseContinuousBatch = struct {
         if (sl.phase == .empty) return;
         sl.penalty_state.deinit(self.engine.allocator);
         sl.penalty_state = .{};
+        sl.committed_tokens.deinit(self.engine.allocator);
+        sl.committed_tokens = .empty;
         if (sl.suffix) |*suf| suf.deinit();
         sl.suffix = null;
         sl.exact_hit_slot = null;
+        sl.restored_slot = null;
+        sl.prefill_saved_slot = null;
+        sl.swa_valid_from = 0;
         sl.phase = .empty;
         sl.user_ctx = null;
         if (comptime has_muse_batch_slots) {
@@ -3570,6 +3787,13 @@ pub const MuseContinuousBatch = struct {
             suf_opt = suf;
         }
 
+        var committed_toks: std.ArrayList(u32) = .empty;
+        errdefer committed_toks.deinit(self.engine.allocator);
+        const slot_pos = self.engine.session.batchSlotPos(si);
+        if (self.engine.committed_valid and self.engine.committed_tokens.items.len == slot_pos) {
+            try committed_toks.appendSlice(self.engine.allocator, self.engine.committed_tokens.items);
+        }
+
         self.slots[si] = .{
             .phase = .decoding,
             .user_ctx = user_ctx,
@@ -3581,6 +3805,10 @@ pub const MuseContinuousBatch = struct {
             .df_vocab_ctrl = handover.df_vocab_ctrl,
             .df_k_ctrl = handover.df_k_ctrl,
             .exact_hit_slot = null,
+            .restored_slot = null,
+            .prefill_saved_slot = null,
+            .committed_tokens = committed_toks,
+            .swa_valid_from = self.engine.live_swa_valid_from,
             .cached_tokens = handover.cached_tokens,
             .prefill_off = handover.req.prompt.len,
             .emitted = handover.emitted,
@@ -3648,6 +3876,8 @@ pub const MuseContinuousBatch = struct {
 
         var cached_toks: usize = 0;
         var exact_slot: ?usize = null;
+        var restored_slot: ?usize = null;
+        var swa_valid_from: usize = 0;
         var has_df_state = (df_opt != null);
 
         // Reuse BOTH exact (0 prefill tokens!) and partial cached snapshots directly into this batch slot!
@@ -3659,8 +3889,10 @@ pub const MuseContinuousBatch = struct {
                     self.engine.prefix_clock += 1;
                     pslot.last_used = self.engine.prefix_clock;
                     try sess.restorePrefixSnapshotToSlot(si, &pslot.snap.?);
+                    swa_valid_from = pslot.snap.?.pos -| pslot.snap.?.swa_saved_len;
                     cached_toks = req.prompt.len;
                     exact_slot = hit.idx;
+                    restored_slot = hit.idx;
                     self.engine.cached_prompt_tokens += cached_toks;
                     if (df_opt) |df| {
                         if (pslot.df_ckpt_slot) |ck| {
@@ -3678,11 +3910,13 @@ pub const MuseContinuousBatch = struct {
                     self.engine.prefix_clock += 1;
                     pslot.last_used = self.engine.prefix_clock;
                     try sess.restorePrefixSnapshotToSlot(si, &pslot.snap.?);
+                    swa_valid_from = pslot.snap.?.pos -| pslot.snap.?.swa_saved_len;
                     const full_snap = (hit.matched == pslot.snap.?.pos);
                     if (!full_snap) {
                         sess.rollbackBatchSlot(si, hit.matched);
                     }
                     cached_toks = hit.matched;
+                    restored_slot = hit.idx;
                     self.engine.cached_prompt_tokens += cached_toks;
                     if (df_opt) |df| {
                         if (full_snap and pslot.df_ckpt_slot != null) {
@@ -3706,6 +3940,12 @@ pub const MuseContinuousBatch = struct {
             if (df_opt) |df| try df.resetBatchSlot(si);
         }
 
+        var committed_toks: std.ArrayList(u32) = .empty;
+        errdefer committed_toks.deinit(self.engine.allocator);
+        if (cached_toks > 0) {
+            try committed_toks.appendSlice(self.engine.allocator, req.prompt[0..cached_toks]);
+        }
+
         const seed_val: u64 = if (req.sampling.seed != 0)
             req.sampling.seed
         else
@@ -3721,6 +3961,10 @@ pub const MuseContinuousBatch = struct {
             .df_vocab_ctrl = df_vctrl,
             .df_k_ctrl = .{},
             .exact_hit_slot = exact_slot,
+            .restored_slot = restored_slot,
+            .prefill_saved_slot = exact_slot,
+            .committed_tokens = committed_toks,
+            .swa_valid_from = swa_valid_from,
             .cached_tokens = cached_toks,
             .prefill_off = cached_toks,
             .emitted = 0,
@@ -3732,7 +3976,23 @@ pub const MuseContinuousBatch = struct {
     }
 
     fn finishSlot(self: *MuseContinuousBatch, slot_idx: usize, stop_reason: generation.StopReason) BatchStepFinished {
-        const sl = self.slots[slot_idx];
+        const sl = &self.slots[slot_idx];
+        const sess = &self.engine.session;
+        if (stop_reason != .cancelled and
+            sl.committed_tokens.items.len == sess.batchSlotPos(slot_idx) and
+            sl.committed_tokens.items.len > sl.req.prompt.len + 16 and
+            !self.engine.isShortSidecarPrompt(sl.req.prompt))
+        {
+            _ = self.engine.savePrefixSlotFromBatchSlot(
+                slot_idx,
+                sl.committed_tokens.items,
+                null,
+                sl.swa_valid_from,
+                sl.has_df_state,
+                sl.prefill_saved_slot,
+                sl.restored_slot,
+            );
+        }
         const ctx = sl.user_ctx.?;
         const out = Q38pRunOutcome{
             .stop_reason = stop_reason,
@@ -3865,6 +4125,9 @@ pub const MuseContinuousBatch = struct {
                 if (target_pos < sess.batchSlotPos(si)) {
                     sess.rollbackBatchSlot(si, target_pos);
                 }
+                if (matched_h > 0 and sl.committed_tokens.items.len == sl.req.prompt.len) {
+                    try sl.committed_tokens.appendSlice(self.engine.allocator, pslot.header_tokens[0..matched_h]);
+                }
                 if (matched_h < pslot.header_len and sl.has_df_state) {
                     if (self.activeDFlash2()) |df| {
                         df.resetBatchSlot(si) catch {};
@@ -3888,6 +4151,21 @@ pub const MuseContinuousBatch = struct {
 
         const first = try self.sampleSlotFromLogits(sl, row_lg);
         if (self.engine.isStop(sl.req, first.tok)) {
+            if (exact_slot_idx == null and
+                sl.req.prompt.len >= 32 and
+                sl.committed_tokens.items.len == sess.batchSlotPos(si) and
+                !self.engine.isShortSidecarPrompt(sl.req.prompt))
+            {
+                sl.prefill_saved_slot = self.engine.savePrefixSlotFromBatchSlot(
+                    si,
+                    sl.req.prompt,
+                    row_lg,
+                    sl.swa_valid_from,
+                    sl.has_df_state,
+                    sl.restored_slot,
+                    null,
+                );
+            }
             finished_out[fin_count.*] = self.finishSlot(si, .eos);
             fin_count.* += 1;
             return;
@@ -3896,6 +4174,21 @@ pub const MuseContinuousBatch = struct {
         sl.emitted += 1;
         self.engine.total_tokens_emitted += 1;
         try self.observeEmittedToken(sl, first.tok, true);
+        if (exact_slot_idx == null and
+            sl.req.prompt.len >= 32 and
+            sl.committed_tokens.items.len == sess.batchSlotPos(si) and
+            !self.engine.isShortSidecarPrompt(sl.req.prompt))
+        {
+            sl.prefill_saved_slot = self.engine.savePrefixSlotFromBatchSlot(
+                si,
+                sl.req.prompt,
+                row_lg,
+                sl.swa_valid_from,
+                sl.has_df_state,
+                sl.restored_slot,
+                null,
+            );
+        }
         if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.max_seq) {
             finished_out[fin_count.*] = self.finishSlot(si, .max_tokens);
             fin_count.* += 1;
@@ -4051,7 +4344,12 @@ pub const MuseContinuousBatch = struct {
             for (0..n_pref) |bi| {
                 const si = slot_ids[bi];
                 const sl = &self.slots[si];
+                const prev_off = sl.prefill_off;
                 sl.prefill_off += lens[bi];
+                if (sl.committed_tokens.items.len == prev_off) {
+                    try sl.committed_tokens.appendSlice(self.engine.allocator, sl.req.prompt[prev_off .. prev_off + lens[bi]]);
+                }
+                sl.notePosAdvance(sess.batchSlotPos(si), sess.swa_cap);
                 if (!comp_lg[bi]) continue;
 
                 const row_lg = all_logits[lg_idx * vocab_size ..][0..vocab_size];
@@ -4072,7 +4370,12 @@ pub const MuseContinuousBatch = struct {
                     try df.ingestBatchTargetContextGpu(&.{si}, tb, &.{0}, &.{take});
                 }
             }
+            const prev_off = sl.prefill_off;
             sl.prefill_off += take;
+            if (sl.committed_tokens.items.len == prev_off) {
+                try sl.committed_tokens.appendSlice(self.engine.allocator, sl.req.prompt[prev_off .. prev_off + take]);
+            }
+            sl.notePosAdvance(sess.batchSlotPos(si), sess.swa_cap);
             if (!is_last) return fin_count;
             try self.completePrefillSlotWithLogits(si, lg_opt.?, finished_out, &fin_count);
             return fin_count;
@@ -4600,7 +4903,11 @@ pub const MuseContinuousBatch = struct {
             }
 
             const commit_n = 1 + emitted_drafts;
+            sl.notePosAdvance(saved_pos[bi] + m_b, sess.swa_cap);
             sess.rollbackBatchSlot(si, saved_pos[bi] + commit_n);
+            if (sl.committed_tokens.items.len == saved_pos[bi]) {
+                try sl.committed_tokens.appendSlice(self.engine.allocator, verify_bufs[bi][0..commit_n]);
+            }
 
             if (stop_reason_opt == null) {
                 if (self.engine.isStop(sl.req, bonus_tok)) {
@@ -4626,6 +4933,13 @@ pub const MuseContinuousBatch = struct {
             }
 
             if (stop_reason_opt) |sr| {
+                if (sr != .cancelled and sl.has_df_state) {
+                    if (df_opt) |df| {
+                        if (sess.tap_hidden_buf) |*tb| {
+                            df.ingestBatchTargetContextGpu(&.{si}, tb, &.{ro}, &.{commit_n}) catch {};
+                        }
+                    }
+                }
                 finished_out[fin_count] = self.finishSlot(si, sr);
                 fin_count += 1;
             } else if (sl.has_df_state) {

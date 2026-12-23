@@ -359,226 +359,86 @@ pub const MuseKernelLib = struct {
         var lib = try device.loadLibraryFromData(MUSE_GLIMMER_METALLIB_BYTES);
         errdefer lib.deinit();
 
-        var p_embed = try lib.createPipeline("muse_embed_a8g64_norm");
-        errdefer p_embed.deinit();
-        var p_scatter = try lib.createPipeline("muse_scatter_vision_embeds");
-        errdefer p_scatter.deinit();
-        var p_gather = try lib.createPipeline("muse_gather_rows_f32");
-        errdefer p_gather.deinit();
-        var p_qk = try lib.createPipeline("muse_qk_norm_rope_kv_write");
-        errdefer p_qk.deinit();
-        var p_qk16 = try lib.createPipeline("muse_qk_norm_rope_kv_write_q16");
-        errdefer p_qk16.deinit();
-        var p_splitk = try lib.createPipeline("muse_sdpa_splitk");
-        errdefer p_splitk.deinit();
-        var p_reduce = try lib.createPipeline("muse_sdpa_reduce");
-        errdefer p_reduce.deinit();
-
         const supports_nax = device.info.supports_apple10 and device.info.supports_metal4;
-        var p_nax_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_f32") catch null else null;
-        errdefer if (p_nax_f32) |*p| p.deinit();
-        var p_nax_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_i8") catch null else null;
-        errdefer if (p_nax_i8) |*p| p.deinit();
-        var p_nax_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_q4") catch null else null;
-        errdefer if (p_nax_q4) |*p| p.deinit();
-        var p_nax_p64_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64_f32") catch null else null;
-        errdefer if (p_nax_p64_f32) |*p| p.deinit();
-        var p_nax_p64_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64_i8") catch null else null;
-        errdefer if (p_nax_p64_i8) |*p| p.deinit();
-        var p_nax_p64_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64_q4") catch null else null;
-        errdefer if (p_nax_p64_q4) |*p| p.deinit();
-        var p_nax_p64x64_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64x64_f32") catch null else null;
-        errdefer if (p_nax_p64x64_f32) |*p| p.deinit();
-        var p_nax_p64x64_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64x64_i8") catch null else null;
-        errdefer if (p_nax_p64x64_i8) |*p| p.deinit();
-        var p_nax_p64x64_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_prefill64x64_q4") catch null else null;
-        errdefer if (p_nax_p64x64_q4) |*p| p.deinit();
-        var p_nax_sk64x64_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk64x64_f32") catch null else null;
-        errdefer if (p_nax_sk64x64_f32) |*p| p.deinit();
-        var p_nax_sk64x64_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk64x64_i8") catch null else null;
-        errdefer if (p_nax_sk64x64_i8) |*p| p.deinit();
-        var p_nax_sk64x64_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk64x64_q4") catch null else null;
-        errdefer if (p_nax_sk64x64_q4) |*p| p.deinit();
-        var p_nax_sk_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_f32") catch null else null;
-        errdefer if (p_nax_sk_f32) |*p| p.deinit();
-        var p_nax_sk_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_i8") catch null else null;
-        errdefer if (p_nax_sk_i8) |*p| p.deinit();
-        var p_nax_sk_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_splitk_q4") catch null else null;
-        errdefer if (p_nax_sk_q4) |*p| p.deinit();
-        var p_nax_m1_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_f32") catch null else null;
-        errdefer if (p_nax_m1_f32) |*p| p.deinit();
-        var p_nax_m1_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_i8") catch null else null;
-        errdefer if (p_nax_m1_i8) |*p| p.deinit();
-        var p_nax_m1_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_q4") catch null else null;
-        errdefer if (p_nax_m1_q4) |*p| p.deinit();
-        var p_nax_m1_4sg_f32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_4sg_f32") catch null else null;
-        errdefer if (p_nax_m1_4sg_f32) |*p| p.deinit();
-        var p_nax_m1_4sg_i8: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_4sg_i8") catch null else null;
-        errdefer if (p_nax_m1_4sg_i8) |*p| p.deinit();
-        var p_nax_m1_4sg_q4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_sdpa_nax_hd128_m1_splitk_4sg_q4") catch null else null;
-        errdefer if (p_nax_m1_4sg_q4) |*p| p.deinit();
-        var p_w8a8_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_bk128_sg4_f32") catch null else null;
-        errdefer if (p_w8a8_bk128) |*p| p.deinit();
-        var p_w8a8_s4_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4_f32") catch null else null;
-        errdefer if (p_w8a8_s4_bk128) |*p| p.deinit();
-        var p_w8a8_16_bk64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_16_bk64) |*p| p.deinit();
-        var p_w8a8_32_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4_f32") catch null else null;
-        errdefer if (p_w8a8_32_bk128) |*p| p.deinit();
-        var p_w8a8_64_sg4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_64x64_sg4_f32") catch null else null;
-        errdefer if (p_w8a8_64_sg4) |*p| p.deinit();
-        var p_w8a8_s4_16_bk64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_s4_16_bk64) |*p| p.deinit();
-        var p_w8a8_s4_32_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4_f32") catch null else null;
-        errdefer if (p_w8a8_s4_32_bk128) |*p| p.deinit();
-        var p_w8a8_s4_64_sg4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4_f32") catch null else null;
-        errdefer if (p_w8a8_s4_64_sg4) |*p| p.deinit();
-        var p_w8a8_pre128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_pre128) |*p| p.deinit();
-        var p_w8a8_s4_pre128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_s4_pre128) |*p| p.deinit();
-        var p_lm_argmax_sk: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_splitk_16x32_sg8_f32") catch null else null;
-        errdefer if (p_lm_argmax_sk) |*p| p.deinit();
-        var p_lm_argmax_32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_32x32_sg1_f32") catch null else null;
-        errdefer if (p_lm_argmax_32) |*p| p.deinit();
-        var p_lm_argmax_64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_64x32_sg2_f32") catch null else null;
-        errdefer if (p_lm_argmax_64) |*p| p.deinit();
+        var self: MuseKernelLib = undefined;
+        self.library = lib;
 
-        var p_silu_fwht = try lib.createPipeline("muse_silu_mul_fwht_i8_pc");
-        errdefer p_silu_fwht.deinit();
-        var p_rgf_f32 = try lib.createPipeline("muse_sdpa_reduce_gate_fwht_f32");
-        errdefer p_rgf_f32.deinit();
-        var p_rgf_i8 = try lib.createPipeline("muse_sdpa_reduce_gate_fwht_i8_pc");
-        errdefer p_rgf_i8.deinit();
-        var p_ppn_f32 = try lib.createPipeline("muse_post_norm_res_pre_norm_rot_f32");
-        errdefer p_ppn_f32.deinit();
-        var p_ppn_i8 = try lib.createPipeline("muse_post_norm_res_pre_norm_i8_pc");
-        errdefer p_ppn_i8.deinit();
-        var p_argmax = try lib.createPipeline("muse_argmax_rows_f32");
-        errdefer p_argmax.deinit();
-        var p_argmax_s1 = try lib.createPipeline("muse_argmax_rows_splitv_stage1_f32");
-        errdefer p_argmax_s1.deinit();
-        var p_argmax_s2 = try lib.createPipeline("muse_argmax_rows_splitv_stage2_f32");
-        errdefer p_argmax_s2.deinit();
-        var p_argmax_rp = try lib.createPipeline("muse_argmax_reduce_partials_f32");
-        errdefer p_argmax_rp.deinit();
-
-        var p_post = try lib.createPipeline("muse_post_norm_add_residual");
-        errdefer p_post.deinit();
-        var p_logit = try lib.createPipeline("muse_logit_scale_softcap");
-        errdefer p_logit.deinit();
-        var p_tap = try lib.createPipeline("muse_copy_tap_hidden");
-        errdefer p_tap.deinit();
-        var p_vpatch = try lib.createPipeline("muse_vision_patch_pos_ln");
-        errdefer p_vpatch.deinit();
-        var p_vln = try lib.createPipeline("muse_vision_layernorm_f32");
-        errdefer p_vln.deinit();
-        var p_vln_fwht = try lib.createPipeline("muse_vision_ln_fwht_i8_pc");
-        errdefer p_vln_fwht.deinit();
-        var p_vadd_ln_fwht = try lib.createPipeline("muse_vision_add_ln_fwht_i8_pc");
-        errdefer p_vadd_ln_fwht.deinit();
-        var p_vgelu_fwht = try lib.createPipeline("muse_vision_gelu_fwht_i8_pc");
-        errdefer p_vgelu_fwht.deinit();
-        var p_vrope = try lib.createPipeline("muse_vision_2d_rope_f32");
-        errdefer p_vrope.deinit();
-        var p_vsdpa = try lib.createPipeline("muse_vision_sdpa_f32");
-        errdefer p_vsdpa.deinit();
-        var p_vsdpa_nax: ?Pipeline = if (supports_nax) lib.createPipeline("muse_vision_sdpa_nax_hd96") catch null else null;
-        errdefer if (p_vsdpa_nax) |*p| p.deinit();
-        var p_vgelu = try lib.createPipeline("muse_vision_gelu_exact_f32");
-        errdefer p_vgelu.deinit();
-        var p_add = try lib.createPipeline("muse_add_inplace_f32");
-        errdefer p_add.deinit();
-        var p_vshuf = try lib.createPipeline("muse_vision_pixel_shuffle_f32");
-        errdefer p_vshuf.deinit();
-        var p_srms = try lib.createPipeline("muse_scaleless_rmsnorm_f32");
-        errdefer p_srms.deinit();
-        var p_conv = try lib.createPipeline("muse_convert_bf16_to_hint8_pc");
-        errdefer p_conv.deinit();
-        var p_pen = try lib.createPipeline("muse_apply_penalties_verify_f32");
-        errdefer p_pen.deinit();
-        var p_tk1 = try lib.createPipeline("muse_topk_splitv_stage1_f32");
-        errdefer p_tk1.deinit();
-        var p_tk2 = try lib.createPipeline("muse_topk_splitv_stage2_f32");
-        errdefer p_tk2.deinit();
-        var p_tks1 = try lib.createPipeline("muse_topk_splitv_stats_stage1_f32");
-        errdefer p_tks1.deinit();
-        const p_tks2 = try lib.createPipeline("muse_topk_splitv_stats_stage2_f32");
-
-        return .{
-            .library = lib,
-            .embed_a8g64_norm = p_embed,
-            .scatter_vision_embeds = p_scatter,
-            .gather_rows_f32 = p_gather,
-            .qk_norm_rope_kv_write = p_qk,
-            .qk_norm_rope_kv_write_q16 = p_qk16,
-            .sdpa_splitk = p_splitk,
-            .sdpa_reduce = p_reduce,
-            .sdpa_nax_hd128_f32 = p_nax_f32,
-            .sdpa_nax_hd128_i8 = p_nax_i8,
-            .sdpa_nax_hd128_q4 = p_nax_q4,
-            .sdpa_nax_hd128_prefill64_f32 = p_nax_p64_f32,
-            .sdpa_nax_hd128_prefill64_i8 = p_nax_p64_i8,
-            .sdpa_nax_hd128_prefill64_q4 = p_nax_p64_q4,
-            .sdpa_nax_hd128_prefill64x64_f32 = p_nax_p64x64_f32,
-            .sdpa_nax_hd128_prefill64x64_i8 = p_nax_p64x64_i8,
-            .sdpa_nax_hd128_prefill64x64_q4 = p_nax_p64x64_q4,
-            .sdpa_nax_hd128_splitk64x64_f32 = p_nax_sk64x64_f32,
-            .sdpa_nax_hd128_splitk64x64_i8 = p_nax_sk64x64_i8,
-            .sdpa_nax_hd128_splitk64x64_q4 = p_nax_sk64x64_q4,
-            .sdpa_nax_hd128_splitk_f32 = p_nax_sk_f32,
-            .sdpa_nax_hd128_splitk_i8 = p_nax_sk_i8,
-            .sdpa_nax_hd128_splitk_q4 = p_nax_sk_q4,
-            .sdpa_nax_hd128_m1_splitk_f32 = p_nax_m1_f32,
-            .sdpa_nax_hd128_m1_splitk_i8 = p_nax_m1_i8,
-            .sdpa_nax_hd128_m1_splitk_q4 = p_nax_m1_q4,
-            .sdpa_nax_hd128_m1_splitk_4sg_f32 = p_nax_m1_4sg_f32,
-            .sdpa_nax_hd128_m1_splitk_4sg_i8 = p_nax_m1_4sg_i8,
-            .sdpa_nax_hd128_m1_splitk_4sg_q4 = p_nax_m1_4sg_q4,
-            .matmul_i8_w8a8_nax_pc_narrow_bk128_sg4 = p_w8a8_bk128,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4 = p_w8a8_s4_bk128,
-            .matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8 = p_w8a8_16_bk64,
-            .matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4 = p_w8a8_32_bk128,
-            .matmul_i8_w8a8_nax_pc_narrow_64x64_sg4 = p_w8a8_64_sg4,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8 = p_w8a8_s4_16_bk64,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4 = p_w8a8_s4_32_bk128,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4 = p_w8a8_s4_64_sg4,
-            .matmul_i8_w8a8_nax_pc_prefill_128x128_sg8 = p_w8a8_pre128,
-            .matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8 = p_w8a8_s4_pre128,
-            .lm_head_argmax_splitk_16x32_sg8 = p_lm_argmax_sk,
-            .lm_head_argmax_32x32_sg1 = p_lm_argmax_32,
-            .lm_head_argmax_64x32_sg2 = p_lm_argmax_64,
-            .silu_mul_fwht_i8_pc = p_silu_fwht,
-            .sdpa_reduce_gate_fwht_f32 = p_rgf_f32,
-            .sdpa_reduce_gate_fwht_i8_pc = p_rgf_i8,
-            .post_norm_res_pre_norm_rot_f32 = p_ppn_f32,
-            .post_norm_res_pre_norm_i8_pc = p_ppn_i8,
-            .argmax_rows_f32 = p_argmax,
-            .argmax_rows_splitv_stage1_f32 = p_argmax_s1,
-            .argmax_rows_splitv_stage2_f32 = p_argmax_s2,
-            .argmax_reduce_partials_f32 = p_argmax_rp,
-            .post_norm_add_residual = p_post,
-            .logit_scale_softcap = p_logit,
-            .copy_tap_hidden = p_tap,
-            .vision_patch_pos_ln = p_vpatch,
-            .vision_layernorm_f32 = p_vln,
-            .vision_ln_fwht_i8_pc = p_vln_fwht,
-            .vision_add_ln_fwht_i8_pc = p_vadd_ln_fwht,
-            .vision_gelu_fwht_i8_pc = p_vgelu_fwht,
-            .vision_2d_rope_f32 = p_vrope,
-            .vision_sdpa_f32 = p_vsdpa,
-            .vision_sdpa_nax_hd96 = p_vsdpa_nax,
-            .vision_gelu_exact_f32 = p_vgelu,
-            .add_inplace_f32 = p_add,
-            .vision_pixel_shuffle_f32 = p_vshuf,
-            .scaleless_rmsnorm_f32 = p_srms,
-            .convert_bf16_to_hint8_pc = p_conv,
-            .apply_penalties_verify_f32 = p_pen,
-            .topk_splitv_stage1_f32 = p_tk1,
-            .topk_splitv_stage2_f32 = p_tk2,
-            .topk_splitv_stats_stage1_f32 = p_tks1,
-            .topk_splitv_stats_stage2_f32 = p_tks2,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "muse_embed_a8g64_norm", .dst_req = &self.embed_a8g64_norm },
+            .{ .fn_name = "muse_scatter_vision_embeds", .dst_req = &self.scatter_vision_embeds },
+            .{ .fn_name = "muse_gather_rows_f32", .dst_req = &self.gather_rows_f32 },
+            .{ .fn_name = "muse_qk_norm_rope_kv_write", .dst_req = &self.qk_norm_rope_kv_write },
+            .{ .fn_name = "muse_qk_norm_rope_kv_write_q16", .dst_req = &self.qk_norm_rope_kv_write_q16 },
+            .{ .fn_name = "muse_sdpa_splitk", .dst_req = &self.sdpa_splitk },
+            .{ .fn_name = "muse_sdpa_reduce", .dst_req = &self.sdpa_reduce },
+            .{ .fn_name = "muse_sdpa_nax_hd128_f32", .dst_opt = &self.sdpa_nax_hd128_f32, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_i8", .dst_opt = &self.sdpa_nax_hd128_i8, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_q4", .dst_opt = &self.sdpa_nax_hd128_q4, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_prefill64_f32", .dst_opt = &self.sdpa_nax_hd128_prefill64_f32, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_prefill64_i8", .dst_opt = &self.sdpa_nax_hd128_prefill64_i8, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_prefill64_q4", .dst_opt = &self.sdpa_nax_hd128_prefill64_q4, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_prefill64x64_f32", .dst_opt = &self.sdpa_nax_hd128_prefill64x64_f32, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_prefill64x64_i8", .dst_opt = &self.sdpa_nax_hd128_prefill64x64_i8, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_prefill64x64_q4", .dst_opt = &self.sdpa_nax_hd128_prefill64x64_q4, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_splitk64x64_f32", .dst_opt = &self.sdpa_nax_hd128_splitk64x64_f32, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_splitk64x64_i8", .dst_opt = &self.sdpa_nax_hd128_splitk64x64_i8, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_splitk64x64_q4", .dst_opt = &self.sdpa_nax_hd128_splitk64x64_q4, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_splitk_f32", .dst_opt = &self.sdpa_nax_hd128_splitk_f32, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_splitk_i8", .dst_opt = &self.sdpa_nax_hd128_splitk_i8, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_splitk_q4", .dst_opt = &self.sdpa_nax_hd128_splitk_q4, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_m1_splitk_f32", .dst_opt = &self.sdpa_nax_hd128_m1_splitk_f32, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_m1_splitk_i8", .dst_opt = &self.sdpa_nax_hd128_m1_splitk_i8, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_m1_splitk_q4", .dst_opt = &self.sdpa_nax_hd128_m1_splitk_q4, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_m1_splitk_4sg_f32", .dst_opt = &self.sdpa_nax_hd128_m1_splitk_4sg_f32, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_m1_splitk_4sg_i8", .dst_opt = &self.sdpa_nax_hd128_m1_splitk_4sg_i8, .enabled = supports_nax },
+            .{ .fn_name = "muse_sdpa_nax_hd128_m1_splitk_4sg_q4", .dst_opt = &self.sdpa_nax_hd128_m1_splitk_4sg_q4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_bk128_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_bk128_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_64x64_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_argmax_splitk_16x32_sg8_f32", .dst_opt = &self.lm_head_argmax_splitk_16x32_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_argmax_32x32_sg1_f32", .dst_opt = &self.lm_head_argmax_32x32_sg1, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_argmax_64x32_sg2_f32", .dst_opt = &self.lm_head_argmax_64x32_sg2, .enabled = supports_nax },
+            .{ .fn_name = "muse_silu_mul_fwht_i8_pc", .dst_req = &self.silu_mul_fwht_i8_pc },
+            .{ .fn_name = "muse_sdpa_reduce_gate_fwht_f32", .dst_req = &self.sdpa_reduce_gate_fwht_f32 },
+            .{ .fn_name = "muse_sdpa_reduce_gate_fwht_i8_pc", .dst_req = &self.sdpa_reduce_gate_fwht_i8_pc },
+            .{ .fn_name = "muse_post_norm_res_pre_norm_rot_f32", .dst_req = &self.post_norm_res_pre_norm_rot_f32 },
+            .{ .fn_name = "muse_post_norm_res_pre_norm_i8_pc", .dst_req = &self.post_norm_res_pre_norm_i8_pc },
+            .{ .fn_name = "muse_argmax_rows_f32", .dst_req = &self.argmax_rows_f32 },
+            .{ .fn_name = "muse_argmax_rows_splitv_stage1_f32", .dst_req = &self.argmax_rows_splitv_stage1_f32 },
+            .{ .fn_name = "muse_argmax_rows_splitv_stage2_f32", .dst_req = &self.argmax_rows_splitv_stage2_f32 },
+            .{ .fn_name = "muse_argmax_reduce_partials_f32", .dst_req = &self.argmax_reduce_partials_f32 },
+            .{ .fn_name = "muse_post_norm_add_residual", .dst_req = &self.post_norm_add_residual },
+            .{ .fn_name = "muse_logit_scale_softcap", .dst_req = &self.logit_scale_softcap },
+            .{ .fn_name = "muse_copy_tap_hidden", .dst_req = &self.copy_tap_hidden },
+            .{ .fn_name = "muse_vision_patch_pos_ln", .dst_req = &self.vision_patch_pos_ln },
+            .{ .fn_name = "muse_vision_layernorm_f32", .dst_req = &self.vision_layernorm_f32 },
+            .{ .fn_name = "muse_vision_ln_fwht_i8_pc", .dst_req = &self.vision_ln_fwht_i8_pc },
+            .{ .fn_name = "muse_vision_add_ln_fwht_i8_pc", .dst_req = &self.vision_add_ln_fwht_i8_pc },
+            .{ .fn_name = "muse_vision_gelu_fwht_i8_pc", .dst_req = &self.vision_gelu_fwht_i8_pc },
+            .{ .fn_name = "muse_vision_2d_rope_f32", .dst_req = &self.vision_2d_rope_f32 },
+            .{ .fn_name = "muse_vision_sdpa_f32", .dst_req = &self.vision_sdpa_f32 },
+            .{ .fn_name = "muse_vision_sdpa_nax_hd96", .dst_opt = &self.vision_sdpa_nax_hd96, .enabled = supports_nax },
+            .{ .fn_name = "muse_vision_gelu_exact_f32", .dst_req = &self.vision_gelu_exact_f32 },
+            .{ .fn_name = "muse_add_inplace_f32", .dst_req = &self.add_inplace_f32 },
+            .{ .fn_name = "muse_vision_pixel_shuffle_f32", .dst_req = &self.vision_pixel_shuffle_f32 },
+            .{ .fn_name = "muse_scaleless_rmsnorm_f32", .dst_req = &self.scaleless_rmsnorm_f32 },
+            .{ .fn_name = "muse_convert_bf16_to_hint8_pc", .dst_req = &self.convert_bf16_to_hint8_pc },
+            .{ .fn_name = "muse_apply_penalties_verify_f32", .dst_req = &self.apply_penalties_verify_f32 },
+            .{ .fn_name = "muse_topk_splitv_stage1_f32", .dst_req = &self.topk_splitv_stage1_f32 },
+            .{ .fn_name = "muse_topk_splitv_stage2_f32", .dst_req = &self.topk_splitv_stage2_f32 },
+            .{ .fn_name = "muse_topk_splitv_stats_stage1_f32", .dst_req = &self.topk_splitv_stats_stage1_f32 },
+            .{ .fn_name = "muse_topk_splitv_stats_stage2_f32", .dst_req = &self.topk_splitv_stats_stage2_f32 },
         };
+
+        try Pipeline.initManyParallel(device, &self.library, &jobs);
+        return self;
     }
 
     pub fn deinit(self: *MuseKernelLib) void {

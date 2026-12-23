@@ -767,9 +767,9 @@ pub const MuseMetalSession = struct {
         return .{
             .embed_tokens = .{
                 .affine_u8_g64 = .{
-                    .weight = BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    .scales = BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    .biases = BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    .weight = self.weights.embed_tokens.weightsSlice(),
+                    .scales = self.weights.embed_tokens.scalesSlice(),
+                    .biases = self.weights.embed_tokens.biasesSlice(),
                 },
             },
             .lm_head = lm_head_view_storage,
@@ -898,6 +898,28 @@ pub const MuseMetalSession = struct {
         allocator: std.mem.Allocator,
         min_swa_valid_from: usize,
     ) !MusePrefixSnapshot {
+        return self.savePrefixSnapshotFromKv(self.kv, self.pos, allocator, min_swa_valid_from);
+    }
+
+    pub fn savePrefixSnapshotFromBatchSlot(
+        self: *const MuseMetalSession,
+        slot_idx: usize,
+        allocator: std.mem.Allocator,
+        min_swa_valid_from: usize,
+    ) !MusePrefixSnapshot {
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return error.InvalidConfig;
+        const sl = &(self.batch_slots[slot_idx] orelse return error.InvalidConfig);
+        if (!sl.active) return error.InvalidConfig;
+        return self.savePrefixSnapshotFromKv(sl.kv, sl.pos, allocator, min_swa_valid_from);
+    }
+
+    fn savePrefixSnapshotFromKv(
+        self: *const MuseMetalSession,
+        kv_slice: []const LayerKvState,
+        pos: usize,
+        allocator: std.mem.Allocator,
+        min_swa_valid_from: usize,
+    ) !MusePrefixSnapshot {
         const mc = &self.weights.config;
         const n_layers = mc.num_hidden_layers;
         const k_bufs = try allocator.alloc(Buffer, n_layers);
@@ -913,12 +935,12 @@ pub const MuseMetalSession = struct {
 
         const row_bytes = kvRowBytes(mc.head_dim, self.kv_format);
         const sc_row_bytes = kvScaleRowBytes(mc.head_dim, self.kv_format);
-        const valid_swa_avail = self.pos -| min_swa_valid_from;
+        const valid_swa_avail = pos -| min_swa_valid_from;
         const swa_target_len = @min(
-            self.pos,
+            pos,
             @min(self.swa_cap, @min(valid_swa_avail, mc.sliding_window + SNAP_SWA_ROLLBACK_SLACK)),
         );
-        const swa_saved_len = @max(@min(self.pos, mc.sliding_window), swa_target_len);
+        const swa_saved_len = @max(@min(pos, mc.sliding_window), swa_target_len);
 
         var built: usize = 0;
         errdefer {
@@ -935,8 +957,8 @@ pub const MuseMetalSession = struct {
         var blit = try cb.beginBlitEncoder();
 
         for (0..n_layers) |li| {
-            const lk = &self.kv[li];
-            const active_len = if (lk.is_sliding) swa_saved_len else self.pos;
+            const lk = &kv_slice[li];
+            const active_len = if (lk.is_sliding) swa_saved_len else pos;
             const alloc_len = @max(@as(usize, 1), active_len);
             saved_lens[li] = active_len;
 
@@ -954,7 +976,7 @@ pub const MuseMetalSession = struct {
 
             if (active_len > 0) {
                 if (lk.is_sliding) {
-                    const win_start = self.pos - active_len;
+                    const win_start = pos - active_len;
                     const start_slot = win_start % lk.cap;
                     const first_part = @min(active_len, lk.cap - start_slot);
                     const second_part = active_len - first_part;
@@ -995,7 +1017,7 @@ pub const MuseMetalSession = struct {
 
         return .{
             .allocator = allocator,
-            .pos = self.pos,
+            .pos = pos,
             .swa_saved_len = swa_saved_len,
             .kv_precision = self.kv_format.toMetalKvPrecision(),
             .kv_format = self.kv_format,
@@ -1320,9 +1342,9 @@ pub const MuseMetalSession = struct {
         try self.muse_k.encodeEmbedA8G64Norm(
             &enc,
             BufferSlice.whole(&self.tok_buf),
-            BufferSlice.whole(&self.weights.embed_tokens.weight),
-            BufferSlice.whole(&self.weights.embed_tokens.scales),
-            BufferSlice.whole(&self.weights.embed_tokens.biases),
+            self.weights.embed_tokens.weightsSlice(),
+            self.weights.embed_tokens.scalesSlice(),
+            self.weights.embed_tokens.biasesSlice(),
             BufferSlice.whole(&self.h_buf),
             m,
             d,
@@ -2014,9 +2036,9 @@ pub const MuseMetalSession = struct {
         try self.muse_k.encodeEmbedA8G64Norm(
             &enc,
             BufferSlice.whole(&self.tok_buf),
-            BufferSlice.whole(&self.weights.embed_tokens.weight),
-            BufferSlice.whole(&self.weights.embed_tokens.scales),
-            BufferSlice.whole(&self.weights.embed_tokens.biases),
+            self.weights.embed_tokens.weightsSlice(),
+            self.weights.embed_tokens.scalesSlice(),
+            self.weights.embed_tokens.biasesSlice(),
             BufferSlice.whole(&self.h_buf),
             total_m,
             d,
