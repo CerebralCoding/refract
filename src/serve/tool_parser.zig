@@ -1940,23 +1940,14 @@ fn parseJsonSchemaTypeName(type_str: []const u8) ParamSchemaType {
     return .any;
 }
 
-fn collectToolParamSchemas(
+fn collectToolParamSchemasFromValue(
     allocator: std.mem.Allocator,
-    tool: template.ToolDefinition,
+    tool_name: []const u8,
+    root_val: std.json.Value,
     out: *std.ArrayList(ToolParamSchema),
 ) std.mem.Allocator.Error!void {
-    if (tool.name.len == 0) return;
-    const trimmed = std.mem.trim(u8, tool.parameters_json, " \t\r\n");
-    if (trimmed.len < 2 or trimmed[0] != '{') return;
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return,
-    };
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return;
-    const props_v = parsed.value.object.get("properties") orelse return;
+    if (root_val != .object) return;
+    const props_v = root_val.object.get("properties") orelse return;
     if (props_v != .object) return;
 
     var it = props_v.object.iterator();
@@ -1979,7 +1970,7 @@ fn collectToolParamSchemas(
         };
         if (param_type == .any) continue;
 
-        const owned_tool = try allocator.dupe(u8, tool.name);
+        const owned_tool = try allocator.dupe(u8, tool_name);
         errdefer allocator.free(owned_tool);
         const owned_param = try allocator.dupe(u8, param_name);
         errdefer allocator.free(owned_param);
@@ -1989,6 +1980,27 @@ fn collectToolParamSchemas(
             .param_type = param_type,
         });
     }
+}
+
+fn collectToolParamSchemas(
+    allocator: std.mem.Allocator,
+    tool: template.ToolDefinition,
+    out: *std.ArrayList(ToolParamSchema),
+) std.mem.Allocator.Error!void {
+    if (tool.name.len == 0) return;
+    if (tool.parameters_value) |pv| {
+        return collectToolParamSchemasFromValue(allocator, tool.name, pv, out);
+    }
+    const trimmed = std.mem.trim(u8, tool.parameters_json, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{') return;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    defer parsed.deinit();
+
+    return collectToolParamSchemasFromValue(allocator, tool.name, parsed.value, out);
 }
 
 fn stripMatchingQuotes(s: []const u8) []const u8 {

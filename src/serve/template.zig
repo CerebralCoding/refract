@@ -71,6 +71,11 @@ pub const ToolDefinition = struct {
     description: []const u8 = "",
     parameters_json: []const u8 = "{}",
     raw_json: ?[]const u8 = null,
+    /// Optional borrowed parsed JSON value for the full tool entry (eliminates redundant
+    /// JSON serialize -> re-parse round-trips on the HTTP chat request hot path).
+    raw_value: ?std.json.Value = null,
+    /// Optional borrowed parsed JSON value for `function.parameters`.
+    parameters_value: ?std.json.Value = null,
 };
 
 pub const ToolChoice = union(enum) {
@@ -868,6 +873,10 @@ fn renderTemplateOnce(
         const tool_list = try ca.create(jinja.JList);
         tool_list.* = .{};
         for (tools) |tool| {
+            if (tool.raw_value) |rv| {
+                try tool_list.items.append(ca, try jinja.valueFromJson(ca, rv, .input));
+                continue;
+            }
             if (tool.raw_json) |raw| {
                 const trimmed_raw = std.mem.trim(u8, raw, " \t\r\n");
                 if (trimmed_raw.len > 0) {

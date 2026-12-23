@@ -2166,4 +2166,59 @@ test "SERVE-OPT-1: 16K Jinja render, SIMD validateJsonDepth, O(N) StreamParser +
         try testing.expectEqual(@as(usize, 14112), last_matched);
         std.debug.print("  [SERVE-OPT-1] CoarsePrefixCache 16x16K match: {d:.1} us/lookup\n", .{elapsed_us / 200.0});
     }
+
+    // 5. 30-tool zero-reserialize `ToolDefinition.raw_value` + SIMD `tojson` render parity & speed.
+    {
+        var req_json: std.ArrayList(u8) = .empty;
+        defer req_json.deinit(allocator);
+        try req_json.appendSlice(allocator, "{\"tools\":[");
+        for (0..30) |ti| {
+            if (ti > 0) try req_json.append(allocator, ',');
+            var tb: [384]u8 = undefined;
+            const entry = std.fmt.bufPrint(
+                &tb,
+                "{{\"type\":\"function\",\"function\":{{\"name\":\"tool_{d}\",\"description\":\"Execute agentic action number {d} with \\\"quoted\\\" path\\\\name and unicode \\u00e9\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"limit\":{{\"type\":\"integer\"}}}},\"required\":[\"path\"]}}}}}}",
+                .{ ti, ti },
+            ) catch unreachable;
+            try req_json.appendSlice(allocator, entry);
+        }
+        try req_json.appendSlice(allocator, "]}");
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, req_json.items, .{});
+        defer parsed.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const tools = try serve.server.parseTools(arena.allocator(), parsed.value.object);
+        try testing.expectEqual(@as(usize, 30), tools.len);
+        try testing.expect(tools[0].raw_value != null);
+        try testing.expect(tools[0].parameters_value != null);
+
+        const tool_tmpl =
+            "{%- for t in tools -%}{{ t | tojson }}\n{%- endfor -%}" ++
+            "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
+        var ct = try serve.ChatTemplate.compileSource(allocator, tool_tmpl, null, null);
+        defer ct.deinit();
+        const msgs = [_]serve.ChatMessage{.{ .role = .user, .content = "run" }};
+
+        // Parity check: raw_value fast path must match string-only raw_json path byte-for-byte.
+        const tools_str_only = try arena.allocator().dupe(serve.ToolDefinition, tools);
+        for (tools_str_only) |*t| {
+            t.raw_value = null;
+            t.parameters_value = null;
+        }
+        var p_fast = try serve.renderChatPrompt(allocator, &msgs, tools, .auto, .{ .chat_template = &ct });
+        defer p_fast.deinit(allocator);
+        var p_str = try serve.renderChatPrompt(allocator, &msgs, tools_str_only, .auto, .{ .chat_template = &ct });
+        defer p_str.deinit(allocator);
+        try testing.expectEqualStrings(p_str.text, p_fast.text);
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        for (0..50) |_| {
+            var p = try serve.renderChatPrompt(allocator, &msgs, tools, .auto, .{ .chat_template = &ct });
+            p.deinit(allocator);
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        std.debug.print("  [SERVE-OPT-1] 30-tool zero-reparse + SIMD tojson render: {d:.1} us/req\n", .{elapsed_us / 50.0});
+    }
 }

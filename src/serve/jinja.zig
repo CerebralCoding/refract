@@ -4810,6 +4810,123 @@ const Evaluator = struct {
         @setRuntimeSafety(true);
         const hex = "0123456789abcdef";
         try w.appendSlice("\"", .template);
+
+        // Fast SIMD bulk-copy path for uniform-origin strings (99.9% of tool schemas & JSON strings).
+        if (s.runs.len == 0) {
+            const orig = s.uniform_origin;
+            const V16 = @Vector(16, u8);
+            const v_space: V16 = @splat(0x20);
+            const v_del: V16 = @splat(0x7F);
+            const v_quote: V16 = @splat('"');
+            const v_bslash: V16 = @splat('\\');
+
+            var pos: usize = 0;
+            var run_start: usize = 0;
+            var step_acc: usize = 0;
+            while (pos < s.bytes.len) {
+                while (pos + 16 <= s.bytes.len) {
+                    const chunk: V16 = s.bytes[pos..][0..16].*;
+                    const slow = (chunk < v_space) | (chunk >= v_del) | (chunk == v_quote) | (chunk == v_bslash);
+                    const mask: u16 = @bitCast(slow);
+                    if (mask == 0) {
+                        pos += 16;
+                        step_acc += 16;
+                        if (step_acc >= 64) {
+                            step_acc = 0;
+                            try self.step();
+                        }
+                        continue;
+                    }
+                    pos += @ctz(mask);
+                    break;
+                }
+                if (pos >= s.bytes.len) break;
+                const b0 = s.bytes[pos];
+                if (b0 >= 0x20 and b0 < 0x7F and b0 != '"' and b0 != '\\') {
+                    pos += 1;
+                    step_acc += 1;
+                    if (step_acc >= 64) {
+                        step_acc = 0;
+                        try self.step();
+                    }
+                    continue;
+                }
+                if (pos > run_start) {
+                    try w.appendSlice(s.bytes[run_start..pos], orig);
+                }
+                const ch = decodeUtf8At(s.bytes, pos);
+                if (ch.len == 0) {
+                    run_start = pos;
+                    break;
+                }
+                if (!ch.valid) {
+                    var esc = [6]u8{ '\\', 'u', '0', '0', hex[(b0 >> 4) & 0xF], hex[b0 & 0xF] };
+                    try w.appendSlice(&esc, orig);
+                    pos += 1;
+                    run_start = pos;
+                    continue;
+                }
+                const cp = ch.cp;
+                switch (cp) {
+                    '"' => try w.appendSlice("\\\"", orig),
+                    '\\' => try w.appendSlice("\\\\", orig),
+                    0x08 => try w.appendSlice("\\b", orig),
+                    0x0C => try w.appendSlice("\\f", orig),
+                    '\n' => try w.appendSlice("\\n", orig),
+                    '\r' => try w.appendSlice("\\r", orig),
+                    '\t' => try w.appendSlice("\\t", orig),
+                    0x00...0x07, 0x0B, 0x0E...0x1F => {
+                        const b: u8 = @intCast(cp);
+                        var esc = [6]u8{ '\\', 'u', '0', '0', hex[(b >> 4) & 0xF], hex[b & 0xF] };
+                        try w.appendSlice(&esc, orig);
+                    },
+                    else => {
+                        if (ensure_ascii and cp >= 0x7F) {
+                            if (cp <= 0xFFFF) {
+                                var esc = [6]u8{
+                                    '\\',
+                                    'u',
+                                    hex[(cp >> 12) & 0xF],
+                                    hex[(cp >> 8) & 0xF],
+                                    hex[(cp >> 4) & 0xF],
+                                    hex[cp & 0xF],
+                                };
+                                try w.appendSlice(&esc, orig);
+                            } else {
+                                const u = cp - 0x10000;
+                                const hi: u16 = @intCast(0xD800 + (u >> 10));
+                                const lo: u16 = @intCast(0xDC00 + (u & 0x3FF));
+                                var esc = [12]u8{
+                                    '\\',
+                                    'u',
+                                    hex[(hi >> 12) & 0xF],
+                                    hex[(hi >> 8) & 0xF],
+                                    hex[(hi >> 4) & 0xF],
+                                    hex[hi & 0xF],
+                                    '\\',
+                                    'u',
+                                    hex[(lo >> 12) & 0xF],
+                                    hex[(lo >> 8) & 0xF],
+                                    hex[(lo >> 4) & 0xF],
+                                    hex[lo & 0xF],
+                                };
+                                try w.appendSlice(&esc, orig);
+                            }
+                        } else {
+                            try w.appendSlice(s.bytes[pos .. pos + ch.len], orig);
+                        }
+                    },
+                }
+                pos += ch.len;
+                run_start = pos;
+            }
+            if (s.bytes.len > run_start) {
+                try w.appendSlice(s.bytes[run_start..s.bytes.len], orig);
+            }
+            try w.appendSlice("\"", .template);
+            return;
+        }
+
         var cursor = OriginCursor.init(s);
         var pos: usize = 0;
         while (pos < s.bytes.len) {

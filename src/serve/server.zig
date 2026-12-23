@@ -129,7 +129,8 @@ const GenerationJob = struct {
     // Synchronization between HTTP connection handler (consumer) and GPU worker (producer).
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
-    tokens: std.ArrayList(JobTokenEvent) = .empty,
+    tokens: std.ArrayList(u32) = .empty,
+    logprobs: std.ArrayList(?generation.TokenLogprob) = .empty,
     read_cursor: usize = 0,
 
     // Worker-side tracking fields (owned by GPU worker thread while active).
@@ -164,12 +165,20 @@ const GenerationJob = struct {
         if (self.shadow_prompt_tail.len > 0) self.allocator.free(self.shadow_prompt_tail);
         if (self.prompt.len > 0) self.allocator.free(self.prompt);
         self.tokens.deinit(self.allocator);
+        self.logprobs.deinit(self.allocator);
     }
 
     fn pushToken(self: *GenerationJob, tok: u32, lp: ?generation.TokenLogprob) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.tokens.append(self.allocator, .{ .token = tok, .logprob = lp });
+        if (lp != null or self.logprobs.items.len > 0) {
+            try self.logprobs.ensureUnusedCapacity(self.allocator, (self.tokens.items.len - self.logprobs.items.len) + 1);
+            while (self.logprobs.items.len < self.tokens.items.len) {
+                self.logprobs.appendAssumeCapacity(null);
+            }
+            self.logprobs.appendAssumeCapacity(lp);
+        }
+        try self.tokens.append(self.allocator, tok);
         self.completion_tokens += 1;
         self.cond.signal(self.io);
     }
@@ -183,14 +192,20 @@ const GenerationJob = struct {
         if (toks.len == 0) return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.tokens.ensureUnusedCapacity(self.allocator, toks.len);
-        for (toks, 0..) |tok, i| {
-            const lp: ?generation.TokenLogprob = if (lps) |lp_slice|
-                if (i < lp_slice.len) lp_slice[i] else null
-            else
-                null;
-            self.tokens.appendAssumeCapacity(.{ .token = tok, .logprob = lp });
+        const has_lps = (lps != null and lps.?.len > 0) or self.logprobs.items.len > 0;
+        if (has_lps) {
+            const pad = self.tokens.items.len - self.logprobs.items.len;
+            try self.logprobs.ensureUnusedCapacity(self.allocator, pad + toks.len);
+            for (0..pad) |_| self.logprobs.appendAssumeCapacity(null);
+            for (0..toks.len) |i| {
+                const lp: ?generation.TokenLogprob = if (lps) |lp_slice|
+                    if (i < lp_slice.len) lp_slice[i] else null
+                else
+                    null;
+                self.logprobs.appendAssumeCapacity(lp);
+            }
         }
+        try self.tokens.appendSlice(self.allocator, toks);
         self.completion_tokens += toks.len;
         self.cond.signal(self.io);
     }
@@ -203,11 +218,17 @@ const GenerationJob = struct {
         if (toks.len == 0) return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.tokens.ensureUnusedCapacity(self.allocator, toks.len);
-        for (toks, 0..) |tok, i| {
-            const lp: ?generation.TokenLogprob = if (i < lps.len) lps[i] else null;
-            self.tokens.appendAssumeCapacity(.{ .token = tok, .logprob = lp });
+        const has_lps = lps.len > 0 or self.logprobs.items.len > 0;
+        if (has_lps) {
+            const pad = self.tokens.items.len - self.logprobs.items.len;
+            try self.logprobs.ensureUnusedCapacity(self.allocator, pad + toks.len);
+            for (0..pad) |_| self.logprobs.appendAssumeCapacity(null);
+            for (0..toks.len) |i| {
+                const lp: ?generation.TokenLogprob = if (i < lps.len) lps[i] else null;
+                self.logprobs.appendAssumeCapacity(lp);
+            }
         }
+        try self.tokens.appendSlice(self.allocator, toks);
         self.completion_tokens += toks.len;
         self.cond.signal(self.io);
     }
@@ -245,40 +266,24 @@ const GenerationJob = struct {
         self.cond.broadcast(self.io);
     }
 
-    /// Waits up to `timeout_ms` for the next token or job completion.
-    fn nextTokenTimeout(self: *GenerationJob, timeout_ms: u64) TokenWaitResult {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.read_cursor < self.tokens.items.len) {
-            const ev = self.tokens.items[self.read_cursor];
-            self.read_cursor += 1;
-            return .{ .token = ev };
+    inline fn drainAvailableLocked(self: *GenerationJob, out_buf: []JobTokenEvent) usize {
+        const avail = @min(self.tokens.items.len - self.read_cursor, out_buf.len);
+        const start = self.read_cursor;
+        const has_lps = self.logprobs.items.len >= start + avail;
+        for (0..avail) |i| {
+            out_buf[i] = .{
+                .token = self.tokens.items[start + i],
+                .logprob = if (has_lps) self.logprobs.items[start + i] else null,
+            };
         }
-        if (self.done) return .done;
-
-        const wait_ms: i64 = @intCast(@max(@as(u64, 1), @min(timeout_ms, 60_000)));
-        self.cond.waitTimeout(self.io, &self.mutex, .{
-            .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake },
-        }) catch |err| switch (err) {
-            error.Timeout => {
-                if (self.read_cursor < self.tokens.items.len) {
-                    const ev = self.tokens.items[self.read_cursor];
-                    self.read_cursor += 1;
-                    return .{ .token = ev };
-                }
-                if (self.done) return .done;
-                return .timeout;
-            },
-            error.Canceled => return .done,
-        };
-
-        if (self.read_cursor < self.tokens.items.len) {
-            const ev = self.tokens.items[self.read_cursor];
-            self.read_cursor += 1;
-            return .{ .token = ev };
+        self.read_cursor = start + avail;
+        // Reclaim buffer immediately when consumer catches up so long streams stay O(1) RAM.
+        if (self.read_cursor == self.tokens.items.len) {
+            self.tokens.clearRetainingCapacity();
+            self.logprobs.clearRetainingCapacity();
+            self.read_cursor = 0;
         }
-        if (self.done) return .done;
-        return .timeout;
+        return avail;
     }
 
     /// Waits up to `timeout_ms` for at least one token or job completion, then drains all
@@ -288,10 +293,7 @@ const GenerationJob = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.read_cursor < self.tokens.items.len) {
-            const avail = @min(self.tokens.items.len - self.read_cursor, out_buf.len);
-            @memcpy(out_buf[0..avail], self.tokens.items[self.read_cursor .. self.read_cursor + avail]);
-            self.read_cursor += avail;
-            return .{ .tokens = avail };
+            return .{ .tokens = self.drainAvailableLocked(out_buf) };
         }
         if (self.done) return .done;
 
@@ -301,10 +303,7 @@ const GenerationJob = struct {
         }) catch |err| switch (err) {
             error.Timeout => {
                 if (self.read_cursor < self.tokens.items.len) {
-                    const avail = @min(self.tokens.items.len - self.read_cursor, out_buf.len);
-                    @memcpy(out_buf[0..avail], self.tokens.items[self.read_cursor .. self.read_cursor + avail]);
-                    self.read_cursor += avail;
-                    return .{ .tokens = avail };
+                    return .{ .tokens = self.drainAvailableLocked(out_buf) };
                 }
                 if (self.done) return .done;
                 return .timeout;
@@ -313,10 +312,7 @@ const GenerationJob = struct {
         };
 
         if (self.read_cursor < self.tokens.items.len) {
-            const avail = @min(self.tokens.items.len - self.read_cursor, out_buf.len);
-            @memcpy(out_buf[0..avail], self.tokens.items[self.read_cursor .. self.read_cursor + avail]);
-            self.read_cursor += avail;
-            return .{ .tokens = avail };
+            return .{ .tokens = self.drainAvailableLocked(out_buf) };
         }
         if (self.done) return .done;
         return .timeout;
@@ -1222,7 +1218,7 @@ pub const RefractServer = struct {
             const messages = parseChatMessages(req_arena, obj) catch {
                 return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'messages' array");
             };
-            const tools = parseTools(req_arena, obj) catch {
+            const tools = parseToolsWithOptions(req_arena, obj, self.config.chat_template == null) catch {
                 return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tools' definition");
             };
             const tool_choice = parseToolChoice(obj) catch {
@@ -2495,14 +2491,16 @@ pub const RefractServer = struct {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "'messages' must contain at least one message");
         }
 
-        const tools = parseTools(req_arena, obj) catch {
-            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tools' definition");
-        };
         const tool_choice = parseToolChoice(obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tool_choice' parameter");
         };
         const response_format = parseResponseFormatExtended(req_arena, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'response_format' parameter");
+        };
+        const need_serialized_tools = (self.config.chat_template == null) or
+            (response_format == .text and tool_choice != .none and !self.config.chat_template.?.usesXmlToolCalls());
+        const tools = parseToolsWithOptions(req_arena, obj, need_serialized_tools) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tools' definition");
         };
         const params = parseSamplingParams(obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid sampling or generation parameters");
@@ -3778,9 +3776,9 @@ pub const RefractServer = struct {
                             last_activity_ns = now_ns;
                         }
                         const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2)
-                            2_800_000
+                            1_200_000
                         else
-                            1_000_000;
+                            500_000;
                         const quiet_deadline_ns = last_activity_ns + quiet_ns;
                         if (pending.items.len >= peers_now and now_ns >= quiet_deadline_ns) break;
                         const target_deadline_ns = if (pending.items.len < peers_now)
@@ -4170,9 +4168,9 @@ pub const RefractServer = struct {
                             last_activity_ns = now_ns;
                         }
                         const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2)
-                            1_200_000
+                            1_000_000
                         else
-                            1_000_000;
+                            400_000;
                         const quiet_deadline_ns = last_activity_ns + quiet_ns;
                         if (pending.items.len >= peers_now and now_ns >= quiet_deadline_ns) break;
                         const target_deadline_ns = if (pending.items.len < peers_now)
@@ -4508,9 +4506,9 @@ pub const RefractServer = struct {
                             last_activity_ns = now_ns;
                         }
                         const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2)
-                            1_200_000
+                            1_000_000
                         else
-                            1_000_000;
+                            400_000;
                         const quiet_deadline_ns = last_activity_ns + quiet_ns;
                         if (pending.items.len >= peers_now and now_ns >= quiet_deadline_ns) break;
                         const target_deadline_ns = if (pending.items.len < peers_now)
@@ -5413,6 +5411,14 @@ pub fn parseChatMessages(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]t
 }
 
 pub fn parseTools(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template.ToolDefinition {
+    return parseToolsWithOptions(arena, obj, true);
+}
+
+fn parseToolsWithOptions(
+    arena: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    serialize_json: bool,
+) ![]template.ToolDefinition {
     const tv = obj.get("tools") orelse return &.{};
     if (tv == .null) return &.{};
     const arr = switch (tv) {
@@ -5420,6 +5426,7 @@ pub fn parseTools(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template
         else => return error.InvalidTools,
     };
     var list: std.ArrayList(template.ToolDefinition) = .empty;
+    try list.ensureTotalCapacity(arena, arr.items.len);
     for (arr.items) |item| {
         const tobj = switch (item) {
             .object => |o| o,
@@ -5438,20 +5445,26 @@ pub fn parseTools(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template
             if (dv == .string) dv.string else ""
         else
             "";
+        const params_val = fn_obj.get("parameters");
         var params_json: []const u8 = "{}";
-        if (fn_obj.get("parameters")) |pv| {
-            var pbuf: std.ArrayList(u8) = .empty;
-            try tool_parser.serializeJsonValue(&pbuf, arena, pv);
-            params_json = try pbuf.toOwnedSlice(arena);
+        var raw_json: ?[]const u8 = null;
+        if (serialize_json) {
+            if (params_val) |pv| {
+                var pbuf: std.ArrayList(u8) = .empty;
+                try tool_parser.serializeJsonValue(&pbuf, arena, pv);
+                params_json = try pbuf.toOwnedSlice(arena);
+            }
+            var raw_buf: std.ArrayList(u8) = .empty;
+            try tool_parser.serializeJsonValue(&raw_buf, arena, item);
+            raw_json = try raw_buf.toOwnedSlice(arena);
         }
-        var raw_buf: std.ArrayList(u8) = .empty;
-        try tool_parser.serializeJsonValue(&raw_buf, arena, item);
-        const raw_json = try raw_buf.toOwnedSlice(arena);
-        try list.append(arena, .{
+        list.appendAssumeCapacity(.{
             .name = name,
             .description = desc,
             .parameters_json = params_json,
             .raw_json = raw_json,
+            .raw_value = item,
+            .parameters_value = params_val,
         });
     }
     return list.toOwnedSlice(arena);

@@ -22,6 +22,8 @@ typedef void (*RefractBeginCbFn)(__unsafe_unretained id, SEL, __unsafe_unretaine
 typedef void (*RefractSetArgTableFn)(__unsafe_unretained id, SEL, __unsafe_unretained id<MTL4ArgumentTable>);
 typedef void (*RefractQueueCommitFn)(__unsafe_unretained id, SEL, const id<MTL4CommandBuffer> __unsafe_unretained *, NSUInteger);
 typedef void (*RefractQueueSignalEventFn)(__unsafe_unretained id, SEL, __unsafe_unretained id<MTLEvent>, uint64_t);
+typedef id<MTL4ComputeCommandEncoder> (*RefractBeginComputeEncFn)(__unsafe_unretained id, SEL);
+typedef BOOL (*RefractWaitEventFn)(__unsafe_unretained id, SEL, uint64_t, uint64_t);
 typedef uint64_t (*RefractSignaledValueFn)(__unsafe_unretained id, SEL);
 
 typedef struct RefractQueueBox RefractQueueBox;
@@ -52,6 +54,7 @@ typedef struct RefractMTL4Slot {
     __unsafe_unretained id<MTL4CommandBuffer> cb;
     RefractBeginCbFn cb_begin_fn;
     RefractVoidFn cb_end_fn;
+    RefractBeginComputeEncFn cb_compute_enc_fn;
     void *arg_table_ref;
     __unsafe_unretained id<MTL4ArgumentTable> arg_table;
     RefractSetAddressFn set_address_fn;
@@ -82,7 +85,7 @@ typedef struct RefractMTL4Slot {
     RefractVoidFn enc_end_fn;
     RefractMetalPipeline last_pipe;
     uint64_t bound_addr[31];
-    uint16_t bound_const_len[31];
+    uint32_t bound_const_len[31];
     uint32_t bound_mask;
     uint32_t dispatch_count;
     bool is_concurrent;
@@ -112,6 +115,7 @@ struct RefractQueueBox {
     void *event_ref;
     __unsafe_unretained id<MTLSharedEvent> event;
     RefractSignaledValueFn signaled_value_fn;
+    RefractWaitEventFn wait_event_fn;
     os_unfair_lock lock;
     uint64_t next_event_val;
     RefractMTL4Slot **slots;
@@ -313,6 +317,8 @@ static RefractMTL4Slot *slot_create(RefractQueueBox *qbox) {
             methodForSelector:@selector(beginCommandBufferWithAllocator:)];
         slot->cb_end_fn = (RefractVoidFn)[(NSObject *)cb
             methodForSelector:@selector(endCommandBuffer)];
+        slot->cb_compute_enc_fn = (RefractBeginComputeEncFn)[(NSObject *)cb
+            methodForSelector:@selector(computeCommandEncoder)];
         slot->arg_table_ref = (void *)CFBridgingRetain(arg_table);
         slot->arg_table = arg_table;
         slot->set_address_fn = (RefractSetAddressFn)[(NSObject *)arg_table
@@ -370,10 +376,9 @@ static void slot_wait_event(RefractMTL4Slot *slot) {
                 break;
             }
         }
+        RefractWaitEventFn wait_val = qbox->wait_event_fn;
         while (cur < target) {
-            @autoreleasepool {
-                [ev waitUntilSignaledValue:target timeoutMS:10000ULL];
-            }
+            (void)wait_val(ev, @selector(waitUntilSignaledValue:timeoutMS:), target, 10000ULL);
             cur = get_val(ev, @selector(signaledValue));
         }
     }
@@ -686,6 +691,8 @@ RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
         qbox->event = event;
         qbox->signaled_value_fn = (RefractSignaledValueFn)[(NSObject *)event
             methodForSelector:@selector(signaledValue)];
+        qbox->wait_event_fn = (RefractWaitEventFn)[(NSObject *)event
+            methodForSelector:@selector(waitUntilSignaledValue:timeoutMS:)];
 
         // Pre-warm 1 slot so driverCurrentAllocatedBytes() baseline includes the pooled constants buffer.
         RefractMTL4Slot *init_slot = slot_create(qbox);
@@ -1148,7 +1155,8 @@ static RefractMetalComputeEncoder begin_compute_internal(RefractMetalCommandBuff
     }
     @autoreleasepool {
         RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
-        id<MTL4ComputeCommandEncoder> enc = [slot->cb computeCommandEncoder];
+        id<MTL4ComputeCommandEncoder> enc =
+            slot->cb_compute_enc_fn(slot->cb, @selector(computeCommandEncoder));
         if (enc == nil) {
             return NULL;
         }
@@ -1253,6 +1261,42 @@ static inline uint64_t slot_stage_bytes(RefractMTL4Slot *slot, const void *data,
     return slot_stage_bytes_overflow(slot, data, len, aligned);
 }
 
+static inline bool bytes_equal_fast(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (len == 32) {
+        uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+        memcpy(&a0, a, 8);
+        memcpy(&a1, a + 8, 8);
+        memcpy(&a2, a + 16, 8);
+        memcpy(&a3, a + 24, 8);
+        memcpy(&b0, b, 8);
+        memcpy(&b1, b + 8, 8);
+        memcpy(&b2, b + 16, 8);
+        memcpy(&b3, b + 24, 8);
+        return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
+    }
+    if (len == 16) {
+        uint64_t a0, a1, b0, b1;
+        memcpy(&a0, a, 8);
+        memcpy(&a1, a + 8, 8);
+        memcpy(&b0, b, 8);
+        memcpy(&b1, b + 8, 8);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    if (len == 4) {
+        uint32_t a0, b0;
+        memcpy(&a0, a, 4);
+        memcpy(&b0, b, 4);
+        return a0 == b0;
+    }
+    if (len == 8) {
+        uint64_t a0, b0;
+        memcpy(&a0, a, 8);
+        memcpy(&b0, b, 8);
+        return a0 == b0;
+    }
+    return memcmp(a, b, len) == 0;
+}
+
 static inline void bind_bytes_args(
     RefractMTL4Slot *slot,
     __unsafe_unretained id<MTL4ArgumentTable> arg_table,
@@ -1268,7 +1312,7 @@ static inline void bind_bytes_args(
         if ((slot->bound_mask & bit) != 0 && slot->bound_const_len[idx] == len) {
             uint64_t prev_addr = slot->bound_addr[idx];
             if (prev_addr >= const_base && prev_addr + len <= const_base + slot->const_offset) {
-                if (memcmp(slot->const_cpu_ptr + (prev_addr - const_base), bytes_bindings[i].data, len) == 0) {
+                if (bytes_equal_fast(slot->const_cpu_ptr + (prev_addr - const_base), (const uint8_t *)bytes_bindings[i].data, len)) {
                     continue;
                 }
             }
@@ -1277,7 +1321,7 @@ static inline void bind_bytes_args(
         const_base = slot->const_gpu_addr;
         set_addr(arg_table, @selector(setAddress:atIndex:), (MTLGPUAddress)addr, (NSUInteger)idx);
         slot->bound_addr[idx] = addr;
-        slot->bound_const_len[idx] = (uint16_t)len;
+        slot->bound_const_len[idx] = (uint32_t)len;
         slot->bound_mask |= bit;
     }
 }
@@ -1573,7 +1617,8 @@ RefractMetalBlitEncoder refract_metal_cmd_begin_blit(RefractMetalCommandBuffer c
     }
     @autoreleasepool {
         RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
-        id<MTL4ComputeCommandEncoder> enc = [slot->cb computeCommandEncoder];
+        id<MTL4ComputeCommandEncoder> enc =
+            slot->cb_compute_enc_fn(slot->cb, @selector(computeCommandEncoder));
         if (enc == nil) {
             return NULL;
         }
