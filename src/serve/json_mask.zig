@@ -1599,19 +1599,47 @@ const MaskState = struct {
         tools: []const OwnedToolSpec,
         force_close: bool,
     ) JsonState.AllowedFirstBytesResult {
-        if (self.phase == .json_body) {
-            const schema = self.activeSchema(mode, root_schema, tools);
-            return self.json.allowedFirstBytesDetailed(schema, force_close);
+        switch (self.phase) {
+            .json_body => {
+                const schema = self.activeSchema(mode, root_schema, tools);
+                return self.json.allowedFirstBytesDetailed(schema, force_close);
+            },
+            .in_think, .free_text => {
+                return .{ .mask = @splat(true), .effective_force_close = force_close };
+            },
+            .expect_stop => {
+                return .{ .mask = @splat(false), .effective_force_close = force_close };
+            },
+            .literal_open, .literal_args_prefix, .literal_close => {
+                var mask: [256]bool = @splat(false);
+                if (self.phase == .literal_open and self.using_auto_open and self.literal_pos == 0) {
+                    mask[' '] = true;
+                    mask['\t'] = true;
+                    mask['\n'] = true;
+                    mask['\r'] = true;
+                }
+                const lit = self.currentLiteral();
+                if (self.literal_pos < lit.len) {
+                    mask[lit[self.literal_pos]] = true;
+                }
+                return .{ .mask = mask, .effective_force_close = force_close };
+            },
+            .match_tool_name => {
+                var mask: [256]bool = @splat(false);
+                const cur = self.name_buf[0..self.name_len];
+                for (tools) |t| {
+                    if (t.name.len > cur.len and
+                        std.mem.eql(u8, t.name[0..cur.len], cur) and
+                        self.name_len < self.name_buf.len)
+                    {
+                        mask[t.name[cur.len]] = true;
+                    } else if (std.mem.eql(u8, t.name, cur)) {
+                        mask[LITERAL_ARGS_PREFIX[0]] = true;
+                    }
+                }
+                return .{ .mask = mask, .effective_force_close = force_close };
+            },
         }
-        var mask: [256]bool = @splat(false);
-        var tmp: MaskState = undefined;
-        for (0..256) |b| {
-            copyMaskStateFast(&tmp, self);
-            if (tmp.stepByte(@intCast(b), mode, root_schema, tools, force_close)) {
-                mask[b] = true;
-            }
-        }
-        return .{ .mask = mask, .effective_force_close = force_close };
     }
 
     /// Optional exact expected next byte for deterministic literal phases (accelerates
@@ -1677,7 +1705,7 @@ pub const ConstrainedJsonMask = struct {
     think_open_len: usize = 0,
     tail_buf: [32]u8 = @splat(0),
     tail_len: usize = 0,
-    allowed_scratch: []bool,
+    allowed_bits: []u64,
     trie_states: []MaskState,
 
     /// Full schema-aware & reasoning-aware initializer.
@@ -1734,9 +1762,10 @@ pub const ConstrainedJsonMask = struct {
             inited += 1;
         }
 
-        const allowed_scratch = try allocator.alloc(bool, vocab.vocab_size);
-        errdefer allocator.free(allowed_scratch);
-        @memset(allowed_scratch, false);
+        const bit_words = (vocab.vocab_size + 63) / 64;
+        const allowed_bits = try allocator.alloc(u64, bit_words);
+        errdefer allocator.free(allowed_bits);
+        @memset(allowed_bits, 0);
 
         const trie_states = try allocator.alloc(MaskState, MAX_TRIE_DEPTH);
         errdefer allocator.free(trie_states);
@@ -1755,7 +1784,7 @@ pub const ConstrainedJsonMask = struct {
             .max_tokens = max_tokens,
             .state = init_state,
             .allow_think_prefix = opts.allow_think_prefix,
-            .allowed_scratch = allowed_scratch,
+            .allowed_bits = allowed_bits,
             .trie_states = trie_states,
         };
     }
@@ -1764,11 +1793,11 @@ pub const ConstrainedJsonMask = struct {
         if (self.root_schema) |*rs| rs.deinit();
         for (self.tools) |*t| t.deinit(self.allocator);
         self.allocator.free(self.tools);
-        self.allocator.free(self.allowed_scratch);
+        self.allocator.free(self.allowed_bits);
         self.allocator.free(self.trie_states);
         self.root_schema = null;
         self.tools = &.{};
-        self.allowed_scratch = &.{};
+        self.allowed_bits = &.{};
         self.trie_states = &.{};
     }
 
@@ -1875,6 +1904,14 @@ pub const ConstrainedJsonMask = struct {
         }
     }
 
+    inline fn markAllowedBit(self: *ConstrainedJsonMask, tid: u32) bool {
+        const w = tid >> 6;
+        const bit: u64 = @as(u64, 1) << @intCast(tid & 63);
+        const was_set = (self.allowed_bits[w] & bit) != 0;
+        self.allowed_bits[w] |= bit;
+        return !was_set;
+    }
+
     /// Masks illegal next-token logits to `-inf` in-place.
     /// Deadlock-safe: guarantees every reachable non-terminal state admits >= 1 legal byte
     /// and never masks all logits to `-inf`.
@@ -1897,7 +1934,8 @@ pub const ConstrainedJsonMask = struct {
         const force_close = first_res.effective_force_close;
         const exact_two = self.state.exactNextTwoBytes();
 
-        @memset(self.allowed_scratch[0..n], false);
+        const n_words = (n + 63) / 64;
+        @memset(self.allowed_bits[0..n_words], 0);
         var allowed_count: usize = 0;
 
         // If currently partway through a multi-token `<think>` / `<|channel>thought` opener,
@@ -1932,8 +1970,7 @@ pub const ConstrainedJsonMask = struct {
             };
             for (stops) |maybe_id| {
                 if (maybe_id) |sid| {
-                    if (sid < n and !self.allowed_scratch[sid]) {
-                        self.allowed_scratch[sid] = true;
+                    if (sid < n and self.markAllowedBit(sid)) {
                         allowed_count += 1;
                     }
                 }
@@ -1952,8 +1989,7 @@ pub const ConstrainedJsonMask = struct {
                 const sbytes = self.vocab.tokenBytes(tid);
                 if (sbytes.len == 0) continue;
                 if (can_open_think and thinkOpenerCanAcceptBytes(cur_think_prefix, sbytes)) {
-                    self.allowed_scratch[tid] = true;
-                    allowed_count += 1;
+                    if (self.markAllowedBit(tid)) allowed_count += 1;
                     continue;
                 }
                 if (allow_json_path and (self.state.phase == .literal_open or self.state.phase == .literal_close)) {
@@ -1965,8 +2001,7 @@ pub const ConstrainedJsonMask = struct {
                             break;
                         }
                     }
-                    if (ok) {
-                        self.allowed_scratch[tid] = true;
+                    if (ok and self.markAllowedBit(tid)) {
                         allowed_count += 1;
                     }
                 }
@@ -2011,7 +2046,7 @@ pub const ConstrainedJsonMask = struct {
 
                 // 1-byte token fast path: `first_ok[b]` already proved this byte is legal!
                 if (tlen == 1 and (ok_json_first or ok_think_first)) {
-                    self.allowed_scratch[tid] = true;
+                    self.allowed_bits[tid >> 6] |= (@as(u64, 1) << @intCast(tid & 63));
                     allowed_count += 1;
                     continue;
                 }
@@ -2025,7 +2060,7 @@ pub const ConstrainedJsonMask = struct {
 
                 // Plain string interior fast path (O(1) per token).
                 if (fast_plain_str and f.is_plain_str_body and @as(usize, self.state.json.str_len) + tlen <= effective_str_max) {
-                    self.allowed_scratch[tid] = true;
+                    self.allowed_bits[tid >> 6] |= (@as(u64, 1) << @intCast(tid & 63));
                     allowed_count += 1;
                     continue;
                 }
@@ -2034,7 +2069,7 @@ pub const ConstrainedJsonMask = struct {
 
                 // Allow `<think>` / `<|channel>thought` opener prefix/completion before payload begins.
                 if (ok_think_first and thinkOpenerCanAcceptBytes(cur_think_prefix, bytes)) {
-                    self.allowed_scratch[tid] = true;
+                    self.allowed_bits[tid >> 6] |= (@as(u64, 1) << @intCast(tid & 63));
                     allowed_count += 1;
                     continue;
                 }
@@ -2084,7 +2119,7 @@ pub const ConstrainedJsonMask = struct {
                 }
 
                 if (ok) {
-                    self.allowed_scratch[tid] = true;
+                    self.allowed_bits[tid >> 6] |= (@as(u64, 1) << @intCast(tid & 63));
                     allowed_count += 1;
                 }
             }
@@ -2093,9 +2128,32 @@ pub const ConstrainedJsonMask = struct {
         // Strict deadlock guard: never mask all logits to -inf.
         if (allowed_count == 0) return;
 
-        for (0..n) |i| {
-            if (!self.allowed_scratch[i]) {
-                logits[i] = -std.math.inf(f32);
+        const neg_inf = -std.math.inf(f32);
+        const full_words = n / 64;
+        for (0..full_words) |wi| {
+            const w = self.allowed_bits[wi];
+            if (w == ~@as(u64, 0)) continue;
+            const base = wi * 64;
+            if (w == 0) {
+                @memset(logits[base .. base + 64], neg_inf);
+                continue;
+            }
+            var inv = ~w;
+            while (inv != 0) {
+                const bit: usize = @ctz(inv);
+                logits[base + bit] = neg_inf;
+                inv &= inv - 1;
+            }
+        }
+        const rem_start = full_words * 64;
+        if (rem_start < n) {
+            const rem_bits = n - rem_start;
+            const valid_mask: u64 = (@as(u64, 1) << @intCast(rem_bits)) - 1;
+            var inv = (~self.allowed_bits[full_words]) & valid_mask;
+            while (inv != 0) {
+                const bit: usize = @ctz(inv);
+                logits[rem_start + bit] = neg_inf;
+                inv &= inv - 1;
             }
         }
     }

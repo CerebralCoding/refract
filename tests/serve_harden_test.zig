@@ -1938,3 +1938,232 @@ test "SERVE-HARDEN-6: Strip post-</think> and post-<channel|> leading newlines w
         try testing.expectEqualStrings("only thinking", r2.reasoning);
     }
 }
+
+test "SERVE-OPT-1: 16K Jinja render, SIMD validateJsonDepth, O(N) StreamParser + repetition guard, bitset ConstrainedJsonMask, and 16K CoarsePrefixCache" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Jinja 16K-token (~64 KB) Muse/Qwen-style multi-replace + trim + macro render.
+    {
+        const tmpl_src =
+            "{%- macro esc(v) -%}{{- v | string | replace('<|', '< |') | replace('<image>', '< image>') | replace('<video>', '< video>') -}}{%- endmacro -%}" ++
+            "{%- macro render_content(c) -%}{{- esc(c) -}}{%- endmacro -%}" ++
+            "{%- for m in messages -%}" ++
+            "{{- '<|im_start|>' + m.role + '\\n' + (render_content(m.content) | trim) + '<|im_end|>\\n' -}}" ++
+            "{%- endfor -%}" ++
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}";
+        var ct = try serve.ChatTemplate.compileSource(allocator, tmpl_src, null, "<|im_end|>");
+        defer ct.deinit();
+
+        const big_user = try allocator.alloc(u8, 64 * 1024);
+        defer allocator.free(big_user);
+        for (big_user, 0..) |*b, idx| {
+            b.* = if ((idx % 64) == 63) '\n' else @as(u8, 'a' + @as(u8, @intCast(idx % 26)));
+        }
+        big_user[0] = ' ';
+        big_user[big_user.len - 1] = ' ';
+
+        const msgs = [_]serve.ChatMessage{
+            .{ .role = .system, .content = "You are a helpful coding assistant." },
+            .{ .role = .user, .content = big_user },
+        };
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        const iters: usize = 20;
+        for (0..iters) |_| {
+            var formatted = try serve.renderChatPrompt(allocator, &msgs, &.{}, .auto, .{
+                .chat_template = &ct,
+                .add_generation_prompt = true,
+            });
+            defer formatted.deinit(allocator);
+            try testing.expect(formatted.prompt_opened_think);
+            try testing.expect(formatted.text.len > 64 * 1024);
+            try testing.expect(std.mem.endsWith(u8, formatted.text, "<|im_start|>assistant\n<think>"));
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        std.debug.print("\n  [SERVE-OPT-1] Jinja 64KB render: {d:.1} us/req\n", .{elapsed_us / @as(f64, @floatFromInt(iters))});
+    }
+
+    // 2. SIMD validateJsonDepth correctness across 16-byte chunk boundaries & escaped quotes.
+    {
+        try testing.expect(serve.server.validateJsonDepth("{\"a\":\"0123456789abcde\\\"{{{{{{{{{{{{{{{{{{{{{\",\"b\":[[[1]]]}", 4));
+        try testing.expect(!serve.server.validateJsonDepth("{\"a\":[[[1]]]}", 3));
+        try testing.expect(serve.server.validateJsonDepth("{\"a\":\"\\\\\\\\\\\"{{{{{{\"}", 1));
+        const big_json = try allocator.alloc(u8, 128 * 1024);
+        defer allocator.free(big_json);
+        @memset(big_json, 'x');
+        big_json[0] = '{';
+        big_json[1] = '"';
+        big_json[2] = 'p';
+        big_json[3] = '"';
+        big_json[4] = ':';
+        big_json[5] = '"';
+        big_json[big_json.len - 2] = '"';
+        big_json[big_json.len - 1] = '}';
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        for (0..100) |_| {
+            try testing.expect(serve.server.validateJsonDepth(big_json, 4096));
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        std.debug.print("  [SERVE-OPT-1] SIMD validateJsonDepth 128KB: {d:.1} us/req\n", .{elapsed_us / 100.0});
+    }
+
+    // 3. StreamParser O(N) large tool call (XML + Mistral JSON) + normal/think fast paths + repetition detector.
+    {
+        // 3a. Large 32KB XML tool call streamed in 4-byte tokens (previously O(N^2)).
+        var parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"write_file"},
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        });
+        defer parser.deinit();
+
+        var xml_payload: std.ArrayList(u8) = .empty;
+        defer xml_payload.deinit(allocator);
+        try xml_payload.appendSlice(allocator, "<think>");
+        for (0..500) |i| {
+            var line_buf: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&line_buf, "step {d} ok; ", .{i}) catch unreachable;
+            try xml_payload.appendSlice(allocator, s);
+        }
+        try xml_payload.appendSlice(allocator, "</think>\n<tool_call>\n<function=write_file>\n<parameter=content>\n");
+        for (0..2048) |i| {
+            var line_buf: [24]u8 = undefined;
+            const s = std.fmt.bufPrint(&line_buf, "line_{d:0>4}=val\n", .{i}) catch unreachable;
+            try xml_payload.appendSlice(allocator, s);
+        }
+        try xml_payload.appendSlice(allocator, "</parameter>\n</function>\n</tool_call>");
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var calls_found: usize = 0;
+        var pos: usize = 0;
+        while (pos < xml_payload.items.len) {
+            const end = @min(pos + 4, xml_payload.items.len);
+            const d = try parser.pushTokenBytesBorrowed(xml_payload.items[pos..end]);
+            calls_found += d.tool_calls.len;
+            pos = end;
+        }
+        const fin = try parser.finishBorrowed();
+        calls_found += fin.tool_calls.len;
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        try testing.expectEqual(@as(usize, 1), calls_found);
+        try testing.expect(!parser.wasRepetitionStopped());
+        std.debug.print("  [SERVE-OPT-1] StreamParser 32KB think+tool_call (4B tokens): {d:.1} us\n", .{elapsed_us});
+
+        // 3a-2. Normal text streaming throughput (10,000 realistic 4B tokens with full 2KB rep window).
+        var norm_parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"write_file"},
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        });
+        defer norm_parser.deinit();
+        const words = [_][]const u8{
+            "The ", "qui", "ck ", "bro", "wn ", "fox ", "jum", "ps ",
+            "ove", "r a ", "laz", "y d", "og. ", "Zig ", "and ", "Met",
+            "al4 ", "run ", "fas", "t!\n", "App", "le ", "Sil", "ico",
+            "n M", "5 M", "ax ", "has ", "hig", "h b", "and", "wid",
+        };
+        const tn0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var total_emitted: usize = 0;
+        var prng = std.Random.DefaultPrng.init(42);
+        const rng = prng.random();
+        for (0..10_000) |_| {
+            const d = try norm_parser.pushTokenBytesBorrowed(words[rng.intRangeLessThan(usize, 0, words.len)]);
+            total_emitted += d.content.len;
+        }
+        const nfin = try norm_parser.finishBorrowed();
+        total_emitted += nfin.content.len;
+        const norm_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - tn0)) / 1000.0;
+        try testing.expect(total_emitted > 30_000);
+        std.debug.print("  [SERVE-OPT-1] StreamParser 10K normal tokens: {d:.1} us ({d:.1} ns/tok)\n", .{ norm_us, norm_us * 1000.0 / 10_000.0 });
+
+        // 3b. Mistral JSON incremental balance check across 4-byte chunks.
+        var mparser = try serve.StreamParser.initWithOptions(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"search"},
+        });
+        defer mparser.deinit();
+        const mistral_in = "[TOOL_CALLS][{\"name\":\"search\",\"arguments\":{\"q\":\"hello } world \\\"test\\\"\"}}]after";
+        var mcalls: usize = 0;
+        var mafter: std.ArrayList(u8) = .empty;
+        defer mafter.deinit(allocator);
+        var mp: usize = 0;
+        while (mp < mistral_in.len) {
+            const end = @min(mp + 3, mistral_in.len);
+            const d = try mparser.pushTokenBytesBorrowed(mistral_in[mp..end]);
+            mcalls += d.tool_calls.len;
+            try mafter.appendSlice(allocator, d.content);
+            mp = end;
+        }
+        const mfin = try mparser.finishBorrowed();
+        mcalls += mfin.tool_calls.len;
+        try mafter.appendSlice(allocator, mfin.content);
+        try testing.expectEqual(@as(usize, 1), mcalls);
+        try testing.expectEqualStrings("after", mafter.items);
+
+        // 3c. Exact repetition detector check: short cycle, long cycle, and non-alphanumeric divider guard.
+        var short_rep: [64]u8 = undefined;
+        for (0..16) |k| @memcpy(short_rep[k * 4 ..][0..4], "abcd");
+        try testing.expect(serve.tool_parser.detectCyclicRepetition(&short_rep));
+        const long_unit = "The quick brown fox jumps over the lazy dog 012345678901234567890123456789!";
+        const long_rep = long_unit ++ long_unit ++ long_unit;
+        try testing.expect(serve.tool_parser.detectCyclicRepetition(long_rep));
+        var divider: [80]u8 = undefined;
+        @memset(&divider, '-');
+        try testing.expect(!serve.tool_parser.detectCyclicRepetition(&divider));
+    }
+
+    // 4. CoarsePrefixCache rolling block-hash matching across 16 cached 16K-token prefixes.
+    {
+        var cache = serve.CoarsePrefixCache.init(allocator, .{
+            .max_entries = 16,
+            .max_gpu_bytes = 1024 * 1024 * 1024,
+        });
+        defer cache.deinit();
+
+        const prompt_len: usize = 16384;
+        const meta_stride: usize = 16;
+        for (0..16) |eidx| {
+            const toks = try allocator.alloc(u32, prompt_len);
+            for (0..prompt_len) |ti| {
+                toks[ti] = @intCast((ti * 31 + 7) % 100000);
+            }
+            // Diverge each entry at a distinct point between 10240 and 16000.
+            const div_pos = 10240 + eidx * 352;
+            for (div_pos..prompt_len) |ti| {
+                toks[ti] = @intCast(500000 + eidx * 100000 + ti);
+            }
+            try cache.insert(.{
+                .allocator = allocator,
+                .prefix_tokens = toks,
+                .num_levels = 1,
+                .meta_stride = meta_stride,
+                .kv_precision = .i8,
+                .total_gpu_bytes = 1024,
+            });
+        }
+
+        const query = try allocator.alloc(u32, prompt_len);
+        defer allocator.free(query);
+        for (0..prompt_len) |ti| {
+            query[ti] = @intCast((ti * 31 + 7) % 100000);
+        }
+        // Match entry 11 up to 10240 + 11*352 = 14112 tokens, then diverge at 14115.
+        for (14112..prompt_len) |ti| {
+            query[ti] = @intCast(500000 + 11 * 100000 + ti);
+        }
+        query[14115] = 9999999;
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        var last_matched: usize = 0;
+        for (0..200) |_| {
+            const m = cache.matchLongestAligned(query, meta_stride, .i8, false) orelse return error.TestUnexpectedResult;
+            last_matched = m.matched_tokens;
+        }
+        const elapsed_us: f64 = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+        try testing.expectEqual(@as(usize, 14112), last_matched);
+        std.debug.print("  [SERVE-OPT-1] CoarsePrefixCache 16x16K match: {d:.1} us/lookup\n", .{elapsed_us / 200.0});
+    }
+}

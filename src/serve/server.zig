@@ -967,6 +967,21 @@ pub const RefractServer = struct {
         var transfer_buf: [8192]u8 = undefined;
         const body_reader = request.readerExpectContinue(&transfer_buf) catch return error.ReadBodyFailed;
 
+        if (request.head.content_length) |cl_u64| {
+            const cl: usize = @intCast(cl_u64);
+            if (cl == 0) return try self.allocator.alloc(u8, 0);
+            const buf = try self.allocator.alloc(u8, cl);
+            errdefer self.allocator.free(buf);
+            var filled: usize = 0;
+            while (filled < cl) {
+                const n = body_reader.readSliceShort(buf[filled..]) catch return error.ReadBodyFailed;
+                if (n == 0) break;
+                filled += n;
+            }
+            if (filled == cl) return buf;
+            return self.allocator.realloc(buf, filled);
+        }
+
         var body: std.ArrayList(u8) = .empty;
         errdefer body.deinit(self.allocator);
 
@@ -2028,15 +2043,20 @@ pub const RefractServer = struct {
         var chunk_lps: std.ArrayList(generation.TokenLogprob) = .empty;
         defer chunk_lps.deinit(self.allocator);
 
+        var sse_prefix_buf: std.ArrayList(u8) = .empty;
+        defer sse_prefix_buf.deinit(self.allocator);
+        self.buildCompletionSsePrefix(&sse_prefix_buf, resp_id) catch return false;
+        const sse_prefix = sse_prefix_buf.items;
+
         var hit_stop_token = false;
-        var last_write_ns = self.monotonicNs();
-        var last_token_ns = last_write_ns;
+        var now_ns = self.monotonicNs();
+        var last_write_ns = now_ns;
+        var last_token_ns = now_ns;
         const keepalive_ms = self.config.keepalive_interval_ms;
         const stall_limit_ms = self.config.stall_timeout_ms;
         var ev_buf: [64]JobTokenEvent = undefined;
 
         while (true) {
-            const now_ns = self.monotonicNs();
             const since_tok = elapsedMsBetween(now_ns, last_token_ns);
             if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
                 self.metrics.recordTimedOut();
@@ -2056,7 +2076,8 @@ pub const RefractServer = struct {
                     return false;
                 };
                 self.metrics.recordSseKeepalive();
-                last_write_ns = self.monotonicNs();
+                now_ns = self.monotonicNs();
+                last_write_ns = now_ns;
                 since_write = 0;
             }
 
@@ -2071,11 +2092,14 @@ pub const RefractServer = struct {
             }
 
             switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
-                .timeout => continue,
+                .timeout => {
+                    now_ns = self.monotonicNs();
+                    continue;
+                },
                 .done => break,
                 .tokens => |count| {
-                    const tok_ns = self.monotonicNs();
-                    last_token_ns = tok_ns;
+                    now_ns = self.monotonicNs();
+                    last_token_ns = now_ns;
                     chunk_buf.clearRetainingCapacity();
                     var stop_loop = false;
                     var cancel_on_stop = false;
@@ -2114,7 +2138,7 @@ pub const RefractServer = struct {
                                 }
                             }
                             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
-                            self.appendCompletionSseChunk(&chunk_buf, resp_id, delta.content, lp_slice, null, null) catch {
+                            self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, delta.content, lp_slice, null, null) catch {
                                 stop_loop = true;
                                 break;
                             };
@@ -2144,7 +2168,7 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        last_write_ns = tok_ns;
+                        last_write_ns = now_ns;
                     }
                     if (cancel_on_stop) self.notifyCancel(job);
                     if (stop_loop) break;
@@ -2157,7 +2181,7 @@ pub const RefractServer = struct {
         if (final_delta.content.len > 0) {
             chunk_buf.clearRetainingCapacity();
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
-            self.appendCompletionSseChunk(&chunk_buf, resp_id, final_delta.content, lp_slice, null, null) catch return false;
+            self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, final_delta.content, lp_slice, null, null) catch return false;
             bw.writer.writeAll(chunk_buf.items) catch return false;
             flushSse(&bw) catch return false;
         }
@@ -2165,7 +2189,7 @@ pub const RefractServer = struct {
 
         const finish_reason: []const u8 = if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos) "stop" else "length";
         chunk_buf.clearRetainingCapacity();
-        self.appendCompletionSseChunk(&chunk_buf, resp_id, "", null, finish_reason, null) catch return false;
+        self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, "", null, finish_reason, null) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch return false;
 
         if (include_usage) {
@@ -2383,14 +2407,10 @@ pub const RefractServer = struct {
         return out.toOwnedSlice(self.allocator);
     }
 
-    fn appendCompletionSseChunk(
+    fn buildCompletionSsePrefix(
         self: *RefractServer,
         out: *std.ArrayList(u8),
         resp_id: []const u8,
-        text: []const u8,
-        logprobs_content: ?[]const generation.TokenLogprob,
-        finish_reason: ?[]const u8,
-        usage: ?UsageInfo,
     ) !void {
         try out.appendSlice(self.allocator, "data: {\"id\":");
         try template.appendJsonQuotedString(out, self.allocator, resp_id);
@@ -2399,6 +2419,18 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, h);
         try template.appendJsonQuotedString(out, self.allocator, self.config.model_id);
         try out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"text\":");
+    }
+
+    fn appendCompletionSseChunkWithPrefix(
+        self: *RefractServer,
+        out: *std.ArrayList(u8),
+        prefix: []const u8,
+        text: []const u8,
+        logprobs_content: ?[]const generation.TokenLogprob,
+        finish_reason: ?[]const u8,
+        usage: ?UsageInfo,
+    ) !void {
+        try out.appendSlice(self.allocator, prefix);
         try template.appendJsonQuotedString(out, self.allocator, text);
         try out.appendSlice(self.allocator, ",\"logprobs\":");
         if (logprobs_content) |lps| {
@@ -3297,8 +3329,13 @@ pub const RefractServer = struct {
         var chunk_lps: std.ArrayList(generation.TokenLogprob) = .empty;
         defer chunk_lps.deinit(self.allocator);
 
+        var sse_prefix_buf: std.ArrayList(u8) = .empty;
+        defer sse_prefix_buf.deinit(self.allocator);
+        self.appendChatSsePrefix(&sse_prefix_buf, resp_id) catch return false;
+        const sse_prefix = sse_prefix_buf.items;
+
         // Initial assistant role delta chunk.
-        self.appendChatSseRoleChunk(&chunk_buf, resp_id) catch return false;
+        self.appendChatSseRoleChunkWithPrefix(&chunk_buf, sse_prefix) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch {
             self.metrics.recordCancelled();
             self.notifyCancel(job);
@@ -3312,14 +3349,14 @@ pub const RefractServer = struct {
 
         var emitted_tool_idx: usize = 0;
         var hit_stop_token = false;
-        var last_write_ns = self.monotonicNs();
-        var last_token_ns = last_write_ns;
+        var now_ns = self.monotonicNs();
+        var last_write_ns = now_ns;
+        var last_token_ns = now_ns;
         const keepalive_ms = self.config.keepalive_interval_ms;
         const stall_limit_ms = self.config.stall_timeout_ms;
         var ev_buf: [64]JobTokenEvent = undefined;
 
         while (true) {
-            const now_ns = self.monotonicNs();
             const since_tok = elapsedMsBetween(now_ns, last_token_ns);
             if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
                 self.metrics.recordTimedOut();
@@ -3339,7 +3376,8 @@ pub const RefractServer = struct {
                     return false;
                 };
                 self.metrics.recordSseKeepalive();
-                last_write_ns = self.monotonicNs();
+                now_ns = self.monotonicNs();
+                last_write_ns = now_ns;
                 since_write = 0;
             }
 
@@ -3354,11 +3392,14 @@ pub const RefractServer = struct {
             }
 
             switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
-                .timeout => continue,
+                .timeout => {
+                    now_ns = self.monotonicNs();
+                    continue;
+                },
                 .done => break,
                 .tokens => |count| {
-                    const tok_ns = self.monotonicNs();
-                    last_token_ns = tok_ns;
+                    now_ns = self.monotonicNs();
+                    last_token_ns = now_ns;
                     chunk_buf.clearRetainingCapacity();
                     var stop_loop = false;
                     var cancel_on_stop = false;
@@ -3384,7 +3425,7 @@ pub const RefractServer = struct {
 
                         if (delta.reasoning_content.len > 0) {
                             pending_lps.clearRetainingCapacity();
-                            self.appendChatSseReasoningChunk(&chunk_buf, resp_id, delta.reasoning_content) catch {
+                            self.appendChatSseReasoningChunkWithPrefix(&chunk_buf, sse_prefix, delta.reasoning_content) catch {
                                 stop_loop = true;
                                 break;
                             };
@@ -3407,7 +3448,7 @@ pub const RefractServer = struct {
                                 }
                             }
                             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
-                            self.appendChatSseContentChunk(&chunk_buf, resp_id, delta.content, lp_slice) catch {
+                            self.appendChatSseContentChunkWithPrefix(&chunk_buf, sse_prefix, delta.content, lp_slice) catch {
                                 stop_loop = true;
                                 break;
                             };
@@ -3422,7 +3463,7 @@ pub const RefractServer = struct {
                             }
                         }
                         for (delta.tool_calls) |tc| {
-                            self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch {
+                            self.appendChatSseToolCallChunkWithPrefix(&chunk_buf, sse_prefix, emitted_tool_idx, tc) catch {
                                 stop_loop = true;
                                 break;
                             };
@@ -3447,7 +3488,7 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        last_write_ns = tok_ns;
+                        last_write_ns = now_ns;
                     }
                     if (cancel_on_stop) self.notifyCancel(job);
                     if (stop_loop) break;
@@ -3459,14 +3500,14 @@ pub const RefractServer = struct {
         const final_delta = parser.finishBorrowed() catch return false;
         chunk_buf.clearRetainingCapacity();
         if (final_delta.reasoning_content.len > 0) {
-            self.appendChatSseReasoningChunk(&chunk_buf, resp_id, final_delta.reasoning_content) catch return false;
+            self.appendChatSseReasoningChunkWithPrefix(&chunk_buf, sse_prefix, final_delta.reasoning_content) catch return false;
         }
         if (final_delta.content.len > 0) {
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
-            self.appendChatSseContentChunk(&chunk_buf, resp_id, final_delta.content, lp_slice) catch return false;
+            self.appendChatSseContentChunkWithPrefix(&chunk_buf, sse_prefix, final_delta.content, lp_slice) catch return false;
         }
         for (final_delta.tool_calls) |tc| {
-            self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch return false;
+            self.appendChatSseToolCallChunkWithPrefix(&chunk_buf, sse_prefix, emitted_tool_idx, tc) catch return false;
             emitted_tool_idx += 1;
         }
         if (chunk_buf.items.len > 0) {
@@ -3487,7 +3528,7 @@ pub const RefractServer = struct {
             "length";
 
         chunk_buf.clearRetainingCapacity();
-        self.appendChatSseFinishChunk(&chunk_buf, resp_id, finish_reason) catch return false;
+        self.appendChatSseFinishChunkWithPrefix(&chunk_buf, sse_prefix, finish_reason) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch return false;
 
         const reasoning_toks = parser.reasoningTokenCount();
@@ -3584,19 +3625,19 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"delta\":");
     }
 
-    fn appendChatSseRoleChunk(self: *RefractServer, out: *std.ArrayList(u8), resp_id: []const u8) !void {
-        try self.appendChatSsePrefix(out, resp_id);
+    fn appendChatSseRoleChunkWithPrefix(self: *RefractServer, out: *std.ArrayList(u8), prefix: []const u8) !void {
+        try out.appendSlice(self.allocator, prefix);
         try out.appendSlice(self.allocator, "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
     }
 
-    fn appendChatSseContentChunk(
+    fn appendChatSseContentChunkWithPrefix(
         self: *RefractServer,
         out: *std.ArrayList(u8),
-        resp_id: []const u8,
+        prefix: []const u8,
         delta: []const u8,
         logprobs_content: ?[]const generation.TokenLogprob,
     ) !void {
-        try self.appendChatSsePrefix(out, resp_id);
+        try out.appendSlice(self.allocator, prefix);
         try out.appendSlice(self.allocator, "{\"content\":");
         try template.appendJsonQuotedString(out, self.allocator, delta);
         if (logprobs_content) |lps| {
@@ -3608,21 +3649,21 @@ pub const RefractServer = struct {
         }
     }
 
-    fn appendChatSseReasoningChunk(self: *RefractServer, out: *std.ArrayList(u8), resp_id: []const u8, delta: []const u8) !void {
-        try self.appendChatSsePrefix(out, resp_id);
+    fn appendChatSseReasoningChunkWithPrefix(self: *RefractServer, out: *std.ArrayList(u8), prefix: []const u8, delta: []const u8) !void {
+        try out.appendSlice(self.allocator, prefix);
         try out.appendSlice(self.allocator, "{\"reasoning_content\":");
         try template.appendJsonQuotedString(out, self.allocator, delta);
         try out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n");
     }
 
-    fn appendChatSseToolCallChunk(
+    fn appendChatSseToolCallChunkWithPrefix(
         self: *RefractServer,
         out: *std.ArrayList(u8),
-        resp_id: []const u8,
+        prefix: []const u8,
         idx: usize,
         tc: tool_parser.ParsedToolCall,
     ) !void {
-        try self.appendChatSsePrefix(out, resp_id);
+        try out.appendSlice(self.allocator, prefix);
         var idx_buf: [48]u8 = undefined;
         const idx_s = std.fmt.bufPrint(&idx_buf, "{{\"tool_calls\":[{{\"index\":{d},\"id\":", .{idx}) catch unreachable;
         try out.appendSlice(self.allocator, idx_s);
@@ -3634,13 +3675,13 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "}}]},\"finish_reason\":null}]}\n\n");
     }
 
-    fn appendChatSseFinishChunk(
+    fn appendChatSseFinishChunkWithPrefix(
         self: *RefractServer,
         out: *std.ArrayList(u8),
-        resp_id: []const u8,
+        prefix: []const u8,
         finish_reason: []const u8,
     ) !void {
-        try self.appendChatSsePrefix(out, resp_id);
+        try out.appendSlice(self.allocator, prefix);
         try out.appendSlice(self.allocator, "{},\"finish_reason\":");
         try template.appendJsonQuotedString(out, self.allocator, finish_reason);
         try out.appendSlice(self.allocator, "}]}\n\n");
@@ -4109,7 +4150,10 @@ pub const RefractServer = struct {
                     self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
                     q4_backend.MAX_BATCH_SLOTS,
                 );
-                if (peers_init > pending.items.len or pending.items.len >= 2) {
+                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
+                    (pending.items.len >= 2 or
+                    (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
+                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
                     var last_activity_ns = start_ns;
@@ -4263,6 +4307,8 @@ pub const RefractServer = struct {
             };
         }
 
+        var initial_burst_prefill = (initial_handover == null);
+
         while (true) {
             const step_pool = metal.c_abi.refract_metal_autorelease_pool_push();
             defer metal.c_abi.refract_metal_autorelease_pool_pop(step_pool);
@@ -4317,8 +4363,8 @@ pub const RefractServer = struct {
             //   508.5 MiB lm_head ONCE across all B prompts -> ~7x lower burst TTFT!).
             // - Mid-batch admission (other slots already decoding): pack/interleave up to 512 tokens
             //   per decode step so active streams never stall!
-            const had_decoding = batch.hasDecodingSlots();
-            if (!had_decoding) {
+            const has_pref = (batch.nextPrefillingSlot() != null);
+            if (initial_burst_prefill and has_pref) {
                 var finished_pref: [q4_backend.MAX_BATCH_SLOTS]q4_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -4336,10 +4382,12 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
-                if (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0) {
+                if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
                     continue;
                 }
-            } else if (batch.nextPrefillingSlot() != null) {
+                initial_burst_prefill = false;
+            } else if (has_pref) {
+                initial_burst_prefill = false;
                 var finished_pref: [q4_backend.MAX_BATCH_SLOTS]q4_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(q4_backend.BATCH_INTERLEAVE_PREFILL_CHUNK, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -4357,6 +4405,8 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
+            } else {
+                initial_burst_prefill = false;
             }
 
             if (batch.hasDecodingSlots()) {
@@ -5145,14 +5195,39 @@ pub const RefractServer = struct {
     }
 };
 
-/// Fast O(N) pre-scanner that enforces `max_depth` on JSON container nesting (`{`, `[`)
-/// before invoking recursive JSON parsing.
+/// Fast SIMD-accelerated O(N) pre-scanner that enforces `max_depth` on JSON container
+/// nesting (`{`, `[`) before invoking recursive JSON parsing.
 pub fn validateJsonDepth(bytes: []const u8, max_depth: usize) bool {
+    const V16 = @Vector(16, u8);
+    const v_quote: V16 = @splat('"');
+    const v_bslash: V16 = @splat('\\');
+    const v_lbrace: V16 = @splat('{');
+    const v_rbrace: V16 = @splat('}');
+    const v_lbrack: V16 = @splat('[');
+    const v_rbrack: V16 = @splat(']');
+
     var depth: usize = 0;
     var in_string = false;
     var escaped = false;
-    for (bytes) |b| {
+    var i: usize = 0;
+    while (i < bytes.len) {
         if (in_string) {
+            if (!escaped) {
+                while (i + 16 <= bytes.len) {
+                    const chunk: V16 = bytes[i..][0..16].*;
+                    const special = (chunk == v_quote) | (chunk == v_bslash);
+                    const mask: u16 = @bitCast(special);
+                    if (mask == 0) {
+                        i += 16;
+                        continue;
+                    }
+                    i += @ctz(mask);
+                    break;
+                }
+                if (i >= bytes.len) break;
+            }
+            const b = bytes[i];
+            i += 1;
             if (escaped) {
                 escaped = false;
             } else if (b == '\\') {
@@ -5162,6 +5237,21 @@ pub fn validateJsonDepth(bytes: []const u8, max_depth: usize) bool {
             }
             continue;
         }
+        while (i + 16 <= bytes.len) {
+            const chunk: V16 = bytes[i..][0..16].*;
+            const special = (chunk == v_quote) | (chunk == v_lbrace) | (chunk == v_rbrace) |
+                (chunk == v_lbrack) | (chunk == v_rbrack);
+            const mask: u16 = @bitCast(special);
+            if (mask == 0) {
+                i += 16;
+                continue;
+            }
+            i += @ctz(mask);
+            break;
+        }
+        if (i >= bytes.len) break;
+        const b = bytes[i];
+        i += 1;
         switch (b) {
             '"' => in_string = true,
             '{', '[' => {

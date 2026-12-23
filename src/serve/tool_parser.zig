@@ -152,6 +152,8 @@ pub const StreamParser = struct {
     parse_tool_calls: bool,
     parse_reasoning: bool,
     enable_repetition_guard: bool,
+    normal_trigger_bytes: [256]bool = @splat(false),
+    max_tool_boundary_len: usize = 0,
 
     state: ParserState = .normal,
     think_style: ThinkStyle = .xml_think,
@@ -162,6 +164,13 @@ pub const StreamParser = struct {
     holdback: std.ArrayList(u8) = .empty,
     think_holdback: std.ArrayList(u8) = .empty,
     tool_buf: std.ArrayList(u8) = .empty,
+    tool_scan_pos: usize = 0,
+    mistral_json_pos: usize = 0,
+    mistral_json_depth: usize = 0,
+    mistral_json_in_str: bool = false,
+    mistral_json_esc: bool = false,
+    mistral_json_started: bool = false,
+    mistral_json_invalid: bool = false,
     // Double-sized sliding window for O(1) amortized repetition tracking with zero per-token shifts/allocs.
     rep_ring: [2 * REP_WINDOW_BYTES]u8 = undefined,
     rep_start: usize = 0,
@@ -231,6 +240,24 @@ pub const StreamParser = struct {
         const prefix_len: usize = @min(eff_prefix.len, prefix_buf.len);
         @memcpy(prefix_buf[0..prefix_len], eff_prefix[0..prefix_len]);
 
+        var trigger_bytes: [256]bool = @splat(false);
+        trigger_bytes['<'] = true;
+        trigger_bytes['='] = true;
+        if (opts.parse_tool_calls) trigger_bytes['['] = true;
+
+        var max_tool_boundary: usize = @max(
+            @max(TOOL_CLOSE_TAG.len, LLAMA_EOM_TAG.len),
+            MUSE_ATEM_CLOSE_TAG.len,
+        );
+        for (cstops.items) |s| {
+            if (s.len > 0) trigger_bytes[s[0]] = true;
+            max_tool_boundary = @max(max_tool_boundary, s.len);
+        }
+        for (ustops.items) |s| {
+            if (s.len > 0) trigger_bytes[s[0]] = true;
+            max_tool_boundary = @max(max_tool_boundary, s.len);
+        }
+
         return .{
             .allocator = allocator,
             .chat_stops = try cstops.toOwnedSlice(allocator),
@@ -240,6 +267,8 @@ pub const StreamParser = struct {
             .parse_tool_calls = opts.parse_tool_calls,
             .parse_reasoning = opts.parse_reasoning,
             .enable_repetition_guard = opts.enable_repetition_guard,
+            .normal_trigger_bytes = trigger_bytes,
+            .max_tool_boundary_len = max_tool_boundary,
             .state = if (opts.prompt_opened_think and opts.parse_reasoning) .in_think else .normal,
             .think_style = if (opts.prompt_opened_think and opts.parse_reasoning) .prompt_opened else .xml_think,
             .call_id_prefix_buf = prefix_buf,
@@ -728,6 +757,27 @@ pub const StreamParser = struct {
         while (self.state == .in_think and self.think_holdback.items.len > 0) {
             const buf = self.think_holdback.items;
 
+            // Fast path: all think closers (`</think>`, `<channel|>`, `<|eom|>`) and chat stops
+            // start with `'<'`. If `'<'` is absent, neither a full tag nor any partial prefix exists.
+            if (std.mem.indexOfScalar(u8, buf, '<') == null) {
+                try out_reasoning.appendSlice(self.allocator, buf);
+                const loop_hit = self.pushRepWindow(buf);
+                self.think_holdback.clearRetainingCapacity();
+                if (loop_hit) {
+                    rep_detected.* = true;
+                    if (!self.think_loop_recovered_once) {
+                        self.think_loop_recovered_once = true;
+                        think_recovered.* = true;
+                        self.clearRepWindow();
+                        self.state = .normal;
+                    } else {
+                        self.repetition_loop_stopped = true;
+                        self.state = .stopped;
+                    }
+                }
+                return;
+            }
+
             var earliest_pos: ?usize = null;
             var earliest_closer_len: usize = 0;
             var earliest_is_closer = false;
@@ -969,6 +1019,39 @@ pub const StreamParser = struct {
         while (self.state == .normal and self.holdback.items.len > 0) {
             const buf = self.holdback.items;
 
+            // Fast path: single pass over token bytes checking if any trigger byte is present.
+            var has_trigger = false;
+            for (buf) |b| {
+                if (self.normal_trigger_bytes[b]) {
+                    has_trigger = true;
+                    break;
+                }
+            }
+            if (!has_trigger) {
+                const last_b = buf[buf.len - 1];
+                const keep: usize = if (last_b == ' ' or last_b == 't' or last_b == 'o')
+                    @max(suffixPrefixOverlap(buf, " to="), suffixPrefixOverlap(buf, "to="))
+                else
+                    0;
+                const emit_len = buf.len - keep;
+                if (emit_len > 0) {
+                    const emitted = buf[0..emit_len];
+                    try self.appendVisibleContent(out_content, emitted);
+                    const loop_hit = self.pushRepWindow(emitted);
+                    if (keep > 0) {
+                        std.mem.copyForwards(u8, self.holdback.items[0..keep], buf[emit_len..]);
+                    }
+                    self.holdback.items.len = keep;
+                    if (loop_hit) {
+                        rep_detected.* = true;
+                        self.repetition_loop_stopped = true;
+                        self.holdback.clearRetainingCapacity();
+                        self.state = .stopped;
+                    }
+                }
+                return;
+            }
+
             var earliest_pos: ?usize = null;
             var earliest_len: usize = 0;
             var earliest_kind: NormalHitKind = .stop_chat;
@@ -1112,6 +1195,13 @@ pub const StreamParser = struct {
                             else => unreachable,
                         };
                         self.tool_buf.clearRetainingCapacity();
+                        self.tool_scan_pos = 0;
+                        self.mistral_json_pos = 0;
+                        self.mistral_json_depth = 0;
+                        self.mistral_json_in_str = false;
+                        self.mistral_json_esc = false;
+                        self.mistral_json_started = false;
+                        self.mistral_json_invalid = false;
                         try self.tool_buf.appendSlice(self.allocator, buf[after..]);
                         self.holdback.clearRetainingCapacity();
                         self.state = .in_tool_call;
@@ -1164,12 +1254,23 @@ pub const StreamParser = struct {
                 return;
             }
 
+            const scan_start: usize = self.tool_scan_pos -| (self.max_tool_boundary_len -| 1);
+
+            // Fast path: for `<`-delimited tool dialects with no user stops, if no `'<'` appears
+            // in the newly appended tail window, neither a chat stop nor the closing tag can exist.
+            if (self.tool_dialect != .mistral_json and self.user_stops.len == 0 and
+                std.mem.indexOfScalarPos(u8, buf, scan_start, '<') == null)
+            {
+                self.tool_scan_pos = buf.len;
+                return;
+            }
+
             var earliest_stop_pos: ?usize = null;
             var earliest_stop_is_chat = true;
             var earliest_stop_idx: usize = 0;
 
             for (self.chat_stops, 0..) |stop, idx| {
-                if (std.mem.indexOf(u8, buf, stop)) |pos| {
+                if (std.mem.indexOfPos(u8, buf, scan_start, stop)) |pos| {
                     if (earliest_stop_pos == null or pos < earliest_stop_pos.?) {
                         earliest_stop_pos = pos;
                         earliest_stop_is_chat = true;
@@ -1178,7 +1279,7 @@ pub const StreamParser = struct {
                 }
             }
             for (self.user_stops, 0..) |stop, idx| {
-                if (std.mem.indexOf(u8, buf, stop)) |pos| {
+                if (std.mem.indexOfPos(u8, buf, scan_start, stop)) |pos| {
                     if (earliest_stop_pos == null or pos < earliest_stop_pos.?) {
                         earliest_stop_pos = pos;
                         earliest_stop_is_chat = false;
@@ -1187,31 +1288,31 @@ pub const StreamParser = struct {
                 }
             }
 
-            // Determine dialect-specific completion boundary.
+            // Determine dialect-specific completion boundary incrementally in O(N).
             var close_pos: ?usize = null;
             var close_tag_len: usize = 0;
 
             switch (self.tool_dialect) {
                 .hermes_xml_or_json => {
-                    if (std.mem.indexOf(u8, buf, TOOL_CLOSE_TAG)) |cp| {
+                    if (std.mem.indexOfPos(u8, buf, scan_start, TOOL_CLOSE_TAG)) |cp| {
                         close_pos = cp;
                         close_tag_len = TOOL_CLOSE_TAG.len;
                     }
                 },
                 .llama_python => {
-                    if (std.mem.indexOf(u8, buf, LLAMA_EOM_TAG)) |cp| {
+                    if (std.mem.indexOfPos(u8, buf, scan_start, LLAMA_EOM_TAG)) |cp| {
                         close_pos = cp;
                         close_tag_len = LLAMA_EOM_TAG.len;
                     }
                 },
                 .mistral_json => {
-                    if (findBalancedJsonEnd(buf)) |end_idx| {
+                    if (self.advanceMistralJsonEnd(buf)) |end_idx| {
                         close_pos = end_idx;
                         close_tag_len = 0;
                     }
                 },
                 .muse_atem => {
-                    if (std.mem.indexOf(u8, buf, MUSE_ATEM_CLOSE_TAG)) |cp| {
+                    if (std.mem.indexOfPos(u8, buf, scan_start, MUSE_ATEM_CLOSE_TAG)) |cp| {
                         close_pos = cp;
                         close_tag_len = MUSE_ATEM_CLOSE_TAG.len;
                     }
@@ -1233,6 +1334,7 @@ pub const StreamParser = struct {
                     defer self.allocator.free(tail);
 
                     self.tool_buf.clearRetainingCapacity();
+                    self.tool_scan_pos = 0;
                     self.state = .normal;
                     if (tail.len > 0) {
                         try self.holdback.appendSlice(self.allocator, tail);
@@ -1253,12 +1355,63 @@ pub const StreamParser = struct {
                 const stop_slice = if (earliest_stop_is_chat) self.chat_stops[earliest_stop_idx] else self.user_stops[earliest_stop_idx];
                 self.matched_stop = try self.allocator.dupe(u8, stop_slice);
                 self.tool_buf.clearRetainingCapacity();
+                self.tool_scan_pos = 0;
                 self.state = .stopped;
                 return;
             }
 
+            self.tool_scan_pos = buf.len;
             return;
         }
+    }
+
+    fn advanceMistralJsonEnd(self: *StreamParser, buf: []const u8) ?usize {
+        if (self.mistral_json_invalid) return null;
+        var i = self.mistral_json_pos;
+        if (!self.mistral_json_started) {
+            while (i < buf.len and (buf[i] == ' ' or buf[i] == '\t' or buf[i] == '\r' or buf[i] == '\n')) : (i += 1) {}
+            if (i >= buf.len) {
+                self.mistral_json_pos = i;
+                return null;
+            }
+            if (buf[i] != '[' and buf[i] != '{') {
+                self.mistral_json_invalid = true;
+                self.mistral_json_pos = i;
+                return null;
+            }
+            self.mistral_json_started = true;
+        }
+        while (i < buf.len) : (i += 1) {
+            const c = buf[i];
+            if (self.mistral_json_in_str) {
+                if (self.mistral_json_esc) {
+                    self.mistral_json_esc = false;
+                } else if (c == '\\') {
+                    self.mistral_json_esc = true;
+                } else if (c == '"') {
+                    self.mistral_json_in_str = false;
+                }
+            } else {
+                if (c == '"') {
+                    self.mistral_json_in_str = true;
+                } else if (c == '{' or c == '[') {
+                    self.mistral_json_depth += 1;
+                } else if (c == '}' or c == ']') {
+                    if (self.mistral_json_depth == 0) {
+                        self.mistral_json_invalid = true;
+                        self.mistral_json_pos = i;
+                        return null;
+                    }
+                    self.mistral_json_depth -= 1;
+                    if (self.mistral_json_depth == 0) {
+                        self.mistral_json_pos = i + 1;
+                        return i + 1;
+                    }
+                }
+            }
+        }
+        self.mistral_json_pos = i;
+        return null;
     }
 
     fn longestHeldPrefixLen(self: *const StreamParser, buf: []const u8) usize {
@@ -2288,45 +2441,70 @@ fn extractCompletePythonCallName(payload: []const u8) ?[]const u8 {
 /// - Long cycle: period `p` in `65..256` repeating `>= 3` times (`span >= 3*p`, `>= 195` bytes).
 /// Avoids false positives on normal structured JSON/code indentation by requiring
 /// non-whitespace content and full multi-repeat spans.
-pub fn detectCyclicRepetition(buf: []const u8) bool {
-    if (buf.len < 64) return false;
-
-    // 1. Short cycles (4..64 bytes, >= 6 consecutive repeats, >= 64 bytes total).
-    const max_short: usize = @min(@as(usize, 64), buf.len / 6);
-    var p: usize = 4;
-    while (p <= max_short) : (p += 1) {
+inline fn checkRepetitionPeriod(buf: []const u8, tail4: u32, p: usize) bool {
+    const n = buf.len;
+    if (p <= 64) {
+        if (p * 6 > n) return false;
+        if (std.mem.readInt(u32, buf[n - p - 4 ..][0..4], .little) != tail4) return false;
+        if (std.mem.readInt(u32, buf[n - 2 * p - 4 ..][0..4], .little) != tail4) return false;
         const reps: usize = @max(@as(usize, 6), (64 + p - 1) / p);
         const span = p * reps;
-        if (span > buf.len) continue;
-        const unit = buf[buf.len - p ..];
-        if (!hasAlphanumericByte(unit)) continue;
-        var matched = true;
+        if (span > n) return false;
+        const unit = buf[n - p ..];
         var r: usize = 2;
         while (r <= reps) : (r += 1) {
-            const start = buf.len - r * p;
-            if (!std.mem.eql(u8, buf[start .. start + p], unit)) {
-                matched = false;
-                break;
-            }
+            const start = n - r * p;
+            if (!std.mem.eql(u8, buf[start .. start + p], unit)) return false;
         }
-        if (matched) return true;
+        return hasAlphanumericByte(unit);
+    } else {
+        if (p * 3 > n) return false;
+        if (std.mem.readInt(u32, buf[n - p - 4 ..][0..4], .little) != tail4) return false;
+        if (std.mem.readInt(u32, buf[n - 2 * p - 4 ..][0..4], .little) != tail4) return false;
+        const unit = buf[n - p ..];
+        const s1 = n - 2 * p;
+        const s2 = n - 3 * p;
+        return std.mem.eql(u8, buf[s1 .. s1 + p], unit) and
+            std.mem.eql(u8, buf[s2 .. s2 + p], unit) and
+            hasAlphanumericByte(unit);
     }
+}
 
-    // 2. Long cycles (65..256 bytes, >= 3 consecutive repeats).
-    const max_long: usize = @min(@as(usize, 256), buf.len / 3);
-    p = 65;
-    while (p <= max_long) : (p += 1) {
-        const span = p * 3;
-        if (span > buf.len) break;
-        const unit = buf[buf.len - p ..];
-        if (!hasAlphanumericByte(unit)) continue;
-        const s1 = buf.len - 2 * p;
-        const s2 = buf.len - 3 * p;
-        if (std.mem.eql(u8, buf[s1 .. s1 + p], unit) and std.mem.eql(u8, buf[s2 .. s2 + p], unit)) {
-            return true;
+pub fn detectCyclicRepetition(buf: []const u8) bool {
+    const n = buf.len;
+    if (n < 64) return false;
+
+    const max_p: usize = @min(@as(usize, 256), n / 3);
+    if (max_p < 4) return false;
+
+    const tail4 = std.mem.readInt(u32, buf[n - 4 ..][0..4], .little);
+    const last_b = buf[n - 1];
+    const prev_b = buf[n - 2];
+
+    const V16 = @Vector(16, u8);
+    const v_last: V16 = @splat(last_b);
+    const v_prev: V16 = @splat(prev_b);
+
+    const scan_start = n - 1 - max_p;
+    const scan_end = n - 4; // exclusive; pos in [scan_start, scan_end) maps to p = n - 1 - pos in [4, max_p]
+    var i = scan_start;
+    while (i + 16 <= scan_end) : (i += 16) {
+        const c1: V16 = buf[i..][0..16].*;
+        const c0: V16 = buf[i - 1 ..][0..16].*;
+        var mask: u16 = @bitCast((c1 == v_last) & (c0 == v_prev));
+        while (mask != 0) {
+            const bit: usize = @ctz(mask);
+            const p = n - 1 - (i + bit);
+            if (checkRepetitionPeriod(buf, tail4, p)) return true;
+            mask &= mask - 1;
         }
     }
-
+    while (i < scan_end) : (i += 1) {
+        if (buf[i] == last_b and buf[i - 1] == prev_b) {
+            const p = n - 1 - i;
+            if (checkRepetitionPeriod(buf, tail4, p)) return true;
+        }
+    }
     return false;
 }
 
