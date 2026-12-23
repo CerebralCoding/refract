@@ -1,0 +1,6 @@
+{"mode":"eval","source":"copy","n":2049,"limit":16,"output":"zig-out/phase8/abi-direct.jsonl","cells":[
+{"id":"native","arm":"n8"},{"id":"a1","arm":"a1"},{"id":"a4","arm":"a","c":4,"jump":true,"mass":true},
+{"id":"append","arm":"append_replay","c":4,"mass":true,"jump":true,"policy":"lexical","spans":1},
+{"id":"repair","arm":"replacement","c":4,"mass":true,"jump":true,"position":"end","policy":"lexical","spans":1},
+{"id":"nf","arm":"nf"},{"id":"nv","arm":"nv"}
+]}

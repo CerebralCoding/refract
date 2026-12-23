@@ -1,0 +1,21 @@
+{
+  "status":"PARTIAL",
+  "role":"diagnostic only",
+  "screen_binary_sha256":"bb2d35918bb3b8d3fc46cb18445e64d7ea3e6f31978a73dc6f2eceb15bddfd12",
+  "model_sha256":"241408526471775de2623712fac47170254e2a317bd7b3c804d5efd5d7a10f46",
+  "local_split_sha256":"56957281d309c6d96188069028d25827900511e82160c71dacf9a407e7eae1a9",
+  "split":{"fit_families":2,"validation_families":1,"dev_families_including_debug":3,"cross_role_job_pairs":106,"max_13_token_containment":0,"rejected":0,"confirm":"sealed"},
+  "format":{"magic":"RF8TRACE","version":1,"storage":"f32_le","layout":"row-major","vectors":["fine post-D","T raw K","T V","F raw K","F V"],"early_width":5120,"kv_width":1024,"kv_heads":4,"layer":3,"layer_indices":"zero based","C":4,"D":3,"position":"compact","start":256,"tail":512,"phase":"relative to middle","post_k_norm":false,"post_rope":false,"kv_cache":"int8","teacher_forced":true,"mask":"all complete groups"},
+  "shards":[
+    {"role":"calibration_fit","seed":8101,"name":"zig-out/phase8/telemetry.bin","n":2048,"fine":1280,"groups":320,"staging_bytes":132210688,"sha256":"ee3ffdcdfe5d40e370416fa5705b13a239fcd1e54b60f779e6a23b1f48613b2b"},
+    {"role":"calibration_fit","seed":8102,"name":"zig-out/phase8/catalog.bin","n":4096,"fine":3328,"groups":832,"staging_bytes":308371456,"sha256":"96c518be5749f187d66ae29744a2732018c92523b8335afd40965986450b117a"},
+    {"role":"calibration_val","seed":8201,"name":"zig-out/phase8/timetable.bin","n":8192,"fine":7424,"groups":1856,"staging_bytes":660692992,"sha256":"ff7c244fe9c89f34e157e10e3134ccbc87f3862173e5a022bc03e052354eeeae"}
+  ],
+  "sidecars":{"magic":"RF8RIDGE","local_only":true,"fit_identity":"532d79bf5ab36bc560d2165e85baed90ea1dea59ee8495c7686f3d33a4b1a8e0","validation_identity":"a1bff013277f189d732b01918436e816851b5f20a81a2347c674f9051f1f01f4","closed_loop_sha256":{
+    "zig-out/phase8/zero.bin":"9192f041cbabe6d4aed0529b18b73e905456442dbb674776bf8245778919b699",
+    "zig-out/phase8/interp.bin":"00c558095678b3ff54262ce00ac91f572ee050de93656155b33f5a5e928fbc24",
+    "zig-out/phase8/ridge.bin":"49097166d83c2d25d44db9bcc69ec08ce7f45a54336b1149de4adcf839689620",
+    "zig-out/phase8/c-r128-1.bin":"9e202ee13e04860a5709eacf4f5187d51e9baa0ba96316dee3e4c70ea3903b46"
+  }},
+  "diagnostics":"Per-source and per-target hashes in development rows and local split. Boundary metrics persisted as scalars only. Trace header and each tensor have independent identities. Additional ridge trial hashes are in the individual fit records."
+}

@@ -1,0 +1,83 @@
+{
+  "phase": 8, "status": "BLOCKED_BEFORE_CONFIRMATION", "default_all_lengths": "native", "confirmation_opened": false,
+  "development_receipt": {
+    "jobs":38,"rows":129,"partial":0,"direct_and_trace_rows":116,"fit_rows":13,
+    "file_sha256":"dd79ce9faf9dc8f27524e910cdd28aedc58df806f76696957125f8a16e30d37d",
+    "head":"91e49a848c72cd6f2e2ce59a51022ef0cb078a1cf49f9c2e9b535df745bcba9c",
+    "prefix_bytes":868875,"post_fix_rows":8
+  },
+  "development_prefix": {
+    "jobs":36,"rows":121,"partial":0,"direct_and_trace_rows":108,"fit_rows":13,
+    "file_sha256":"d92f1200b8add3a421a3fac6d9fd5077a88dc0970e2cbd1cebc9a279795d516b",
+    "head":"9a58dd35f3fdc0f10986b42226fba9deee884059b256950aff73d321d0ee1970",
+    "pilot_unfrozen_sha256":"b177ce5d53d4ac021332310be10c9aee8346bcbe62332723b355636b6e242709",
+    "pilot_rows":3,"screen_rows":106,"greedy_and_visibility_build_rows":12
+  },
+  "git": {
+    "merge_base": "b0c35c74cd80407a67392012586a0327f12ceb82",
+    "parents": ["dee52d0a9d8dc76b70b7630d15cb9e8117481146","db1e65d78075fa53515b5dcfa7c5bcdbfa1851e3"],
+    "merge": "3d5b8fa07a358fd12a9bee5e7c147b94d51e2900",
+    "merge_tree": "78011a26a44d4d882dd42d4c7aadf391b03415cc",
+    "experimental_build_source": "deca43ef5edeb8f4fdb6466ff487e12a6972ac0d",
+    "split_and_jobs": "81048db8f92acef93f9bd00a53034e595713d86b",
+    "greedy_and_visibility_source": "b7cf7bdd6f907bee984af54f29258a7c78dd5ae3"
+  },
+  "historical": {
+    "source": "b25cfc1e9b792d943e1f6fd349fc047cc656f219",
+    "file": "1617cd7f8a59d3c7b81523f312c5a5dfaae03799f54b275ffcc26f9c67697b32",
+    "lock": "8fba265e6ce61f808dd21dd5307832bdb6dfef3729b9dadd68808865ad570a1f",
+    "metadata_head": "f5fc3c4c00c26c08a58b41e820959981ee6b0427e71bff6edc31b4a79ca63dde",
+    "rows": 39, "quality_rows": 18, "windows": 144, "targets_each": 512,
+    "length_k": [1,4,16,32,64,128], "paired_pct": [-0.416,0.593,2.059,3.144,21.621,6.839], "over_5": [0,0,0,3,8,6]
+  },
+  "local_logs_sha256": {
+    "zig-out/phase8/audit/fixedfull.jsonl": "d55a9b0263f02f2b6727b24dd1d2d605cb23c85388f24b43240c52c6a36ef381",
+    "zig-out/phase8/audit/postfull.jsonl": "9e81406b4ad857e28ecea99282b9c107b888565802f439756e062ddbb834550f",
+    "zig-out/phase8/audit/parent-p7.jsonl": "20770d3cfce4be3d6cded2e3c58f57e755d10a9e52630c1672ccc965d20d8f72",
+    "zig-out/phase8/audit/main.jsonl": "b205563f9e42f19b0bea3858f1fa5ee0e01dfc3c566284ae3cc1fe2a095296a9",
+    "zig-out/phase8/audit/merged.jsonl": "e04899a8fba4f6d69e98468a80c9aab313fe2d398d4ba9d9ad5bca7a4901c703"
+  },
+  "hardware": {"chip":"Apple M5 Max","bytes":137438953472,"os":"macOS 27.3.1 26C91","sdk":"27.3","metal":"32023.928","zig":"0.17.1","power":"AC","latch":false,"concurrent_gpu_jobs":false},
+  "merged_sha256": {
+    "refract":"891fa9b5c57ec0f0624b5e3d06e6613de9d9c0cf4ba55a0041660021a46268d3",
+    "refract-convert":"5cb9b1c6e7b5bfe62a748d3eef5a8fb5787821050762aed394f71132db166fd9",
+    "qwen38_gdn.metallib":"0066afa67e694d9fc202f7b3bc39c06b9a09a8227f9802e10f6b16e095eee101"
+  },
+  "screen_sha256": {
+    "refract-convert":"bb2d35918bb3b8d3fc46cb18445e64d7ea3e6f31978a73dc6f2eceb15bddfd12",
+    "phase8_pool.metallib":"1979bc3459c6be221d4628719b020b23f9551c4f544ae513e3a95dd14e6555db",
+    "qwen38_gdn.metallib":"753acafefd4b0bef90c71cfd3871931753a25d2431319129dca85fbc963ef02c",
+    "photon_ops.metallib":"70db597ff75befe666f2b92f2f3a0a36d0dc8728c24b57e9d30f097cee8f42a8",
+    "photon_int8.metallib":"fa13775923c0b266287d7c39c409b7f62cfe1faa409bd1a34fb595151a4dae11"
+  },
+  "greedy_and_visibility_sha256": {
+    "refract":"074275675bb5662c047fb1104eaf7c40e95918d2e1b80e0b8203e65c8c7c6e5a",
+    "refract-convert":"d9bc016d423215b94f936bf588d2e2ec25f0d45cb846a91549b443879cb63051"
+  },
+  "pre_fix_verifier": {
+    "source":"8e0eea1f429c199833f5e2c813740428e5b7e812",
+    "refract":"84872981d7e2fa1272762782f950a8e6963467a34fcf76ef08b64d4e2b2ffbdd",
+    "refract-convert":"904581248b3dce01a89be587d8aea1da7626344ca3a88924345cbee73f397d7c",
+    "verified_rows":121,
+    "p8_integration_pass":2,
+    "p8_module_pass":27
+  },
+  "verified_build": {
+    "source":"347e37b4288a296b5c01f39827e8d3f82ea792c6",
+    "refract":"7912ec597c8ac458618cf51b784e059dca43e190efaa1796758805441699e937",
+    "refract-convert":"aabf833d4c11efdb27d0fe654faed3a5504129e8e77932b722a5cd1b8945c87f",
+    "verified_rows":129,"suite_pass":605,"suite_skip":4,"suite_failed":5,"p8_pass":29
+  },
+  "inputs_sha256": {
+    "../refract/zig-out/models/qwen38-27b-p3-256k-hint8.rfrt":"241408526471775de2623712fac47170254e2a317bd7b3c804d5efd5d7a10f46",
+    "../refract/zig-out/models/exp-wsp-p4-qwen38-27b-fulldec1-div-256k-hint8pc.rfrt":"c06c66ff0607b505f10a780135eda7dea528a8158fabc71fcdd6747fdcdc2ce5",
+    "../refract/zig-out/hf-cache/Qwen3.8-27B/tokenizer.json":"0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "template_unused":"af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+    "five_fixture_ids_and_masks":"82504bb4db78a92ca8fffc87a801907175b10d436acccd4c0295208d5989dc28"
+  },
+  "native": {"bytes":30196453664,"weights":"HINT8-PC","order":"GGGA x16","hidden":5120,"ffn":17408,"vocab":248320,"heads":[24,4],"head_dim":256,"rope_dim":64,"theta":10000000,"yarn_factor":1,"limit":262144,"gdn_heads":[16,48],"dense_top_k":64,"pruning":false,"chunk":1024,"chunks_tested":[256,512,1024,2048],"kv":"int8","NF_kv":"fp32"},
+  "direct": {"batch":1,"requests":1,"cold_prefix":true,"load_drafter":false,"load_mtp":false,"suffix":false,"max_verify_tokens":1,"padding":64,"native_reservation":512,"seed":8,"near_tie":0.0001,"a1":"exact first logits and all scored loss and top-1"},
+  "p7":{"mode":"rec_gen","recgen_cadence":4,"router":"p6_g2b_ckv_i8","seed":20260301,"swa":512,"k":32,"block":16,"subblocks":2,"shortlist":128,"sink":1,"retention":"normalized_all_layer_salience","int8_payload_mib":1024,"active_kv":"f32","resident_backfill":true,"norm_resident_only":true,"sticky_resident_only":false,"gamma":0.85,"beta":0.25,"alpha":0.5,"prefill_group":256,"route":16,"background_budget":120,"decode_refresh":1,"sdpa":3,"fast_prefill":true,"pilot_reservation":16,"visibility_reservation":512},
+  "base_a4": {"contract":"final_prompt","head":256,"tail_min":512,"min_n":2048,"min_groups":16,"depth":3,"c":4,"pool":"rms","mass":"log C","position":"compact","jump":true,"conv":"coarse","early_kv":"none","replay":0,"sidecar":null},
+  "permissions": {"calibration_fit":["telemetry","catalog"],"calibration_val":["timetable"],"dev":["zig_ast","copy","paraphrase","distractor","switch_topic"],"debug":["p6_dev_4k_fineweb_edu_000"],"confirm":[]}
+}
