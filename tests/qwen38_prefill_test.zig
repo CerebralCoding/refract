@@ -2708,7 +2708,38 @@ test "QWEN38-WAVE1: GQA64 NAX SDPA, W8A8-PC SwiGLU, Fused LM-Head Argmax, Q4-G64
         defer allocator.free(lg_ref);
         const lg_pref = try allocator.dupe(f32, try mtp_pref.logits_buf.asSliceConst(f32));
         defer allocator.free(lg_pref);
-        try testing.expect(maxAbsDiff(lg_ref, lg_pref) <= 5e-3);
+        // Verify exact FP32 parity on small-M (< nax_f16_min_m) and FP16-NAX parity on batched M=12
+        const pref_diff = maxAbsDiff(lg_ref, lg_pref);
+        try testing.expect(pref_diff <= 2.5e-2);
+        var ref_arg: usize = 0;
+        var pref_arg: usize = 0;
+        for (1..lg_ref.len) |vi| {
+            if (lg_ref[vi] > lg_ref[ref_arg]) ref_arg = vi;
+            if (lg_pref[vi] > lg_pref[pref_arg]) pref_arg = vi;
+        }
+        try testing.expectEqual(ref_arg, pref_arg);
+
+        // Also verify FP32-path prefillChunkGpu (M=3 < nax_f16_min_m=4) matches step-by-step tightly (<= 1e-4)
+        {
+            var mtp_r3 = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw_i8, &mtp_mw, 128, .i8);
+            defer mtp_r3.deinit();
+            try mtp_r3.attachFastKernels(&fast_kernels);
+            mtp_r3.use_q4_body = false;
+
+            var mtp_p3 = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw_i8, &mtp_mw, 128, .i8);
+            defer mtp_p3.deinit();
+            try mtp_p3.attachFastKernels(&fast_kernels);
+            mtp_p3.use_q4_body = false;
+
+            for (0..3) |t| {
+                const hs = metal.BufferSlice.at(&h_buf, @intCast(t * d * @sizeOf(f32)));
+                try mtp_r3.stepKvOnlyFromGpuHidden(pf_toks[t], hs, t);
+            }
+            try mtp_p3.prefillChunkGpu(pf_toks[0..3], metal.BufferSlice.whole(&h_buf), 0);
+            _ = try mtp_r3.stepFromGpuHidden(51, next_h, 3, false);
+            _ = try mtp_p3.stepFromGpuHidden(51, next_h, 3, false);
+            try testing.expect(maxAbsDiff(try mtp_r3.logits_buf.asSliceConst(f32), try mtp_p3.logits_buf.asSliceConst(f32)) <= 1e-4);
+        }
 
         try testing.expect(try mtp_pref.restorePrefixCheckpointAt(0));
         try testing.expectEqual(n_pf, mtp_pref.pos);
@@ -2736,7 +2767,7 @@ test "QWEN38-WAVE1: GQA64 NAX SDPA, W8A8-PC SwiGLU, Fused LM-Head Argmax, Q4-G64
         try testing.expectEqual(@as(usize, 1), c2_early.len);
         try testing.expectEqual(n_pf + 1, mtp_q4.pos);
 
-        // Full chain with fused bridge in the same CB
+        // Full gated chain (low threshold must NOT falsely early-exit) with fused bridge in the same CB
         const c2_bridge = (try mtp_q4.draftCoarse2ChainWindowed(
             55,
             next_h,
@@ -2744,8 +2775,8 @@ test "QWEN38-WAVE1: GQA64 NAX SDPA, W8A8-PC SwiGLU, Fused LM-Head Argmax, Q4-G64
             4,
             .{ .mode = .greedy },
             &rng,
-            0.0,
-            0.0,
+            1e-6,
+            1e-9,
             .{ .prefix_len = 64, .tail_start = 112 },
             .{ .token_id = 53, .hidden = next_h, .rope_pos = n_pf + 1 },
         )).?;

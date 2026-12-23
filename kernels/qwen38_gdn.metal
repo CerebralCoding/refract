@@ -9894,9 +9894,10 @@ kernel void qwen38_rescore_sort_sample_mtp_f32(
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint n_in = min(K, max(1u, p.top_k_out));
+    const uint n_soft = (p.is_stochastic == 0u) ? K : n_in;
     const float gmax = s_val[0];
     const float inv_t_log2 = ((p.is_stochastic != 0u) ? p.inv_temp : 1.0f) * M_LOG2E_F;
-    const float w_lane = (simd_lane < n_in && isfinite(s_val[simd_lane]))
+    const float w_lane = (simd_lane < n_soft && isfinite(s_val[simd_lane]))
         ? exp2((s_val[simd_lane] - gmax) * inv_t_log2)
         : 0.0f;
     const float w_sum = simd_sum(w_lane);
@@ -11418,7 +11419,7 @@ kernel void qwen38_rescore_sort_sample_mtp_gated_f32(
     uint simd_lane                       [[thread_index_in_simdgroup]])
 {
     const uint K = p.top_k_cand;
-    if (K == 0u || K > 32u) return;
+    if (K == 0u || K > 32u || ctrl_buf[0] != 0u) return;
 
     float v = (simd_lane < K) ? rescored_vals[simd_lane] : -INFINITY;
     uint id = (simd_lane < K) ? cand_ids[simd_lane] : 0xffffffffu;
@@ -11441,9 +11442,10 @@ kernel void qwen38_rescore_sort_sample_mtp_gated_f32(
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint n_in = min(K, max(1u, p.top_k_out));
+    const uint n_soft = (p.is_stochastic == 0u) ? K : n_in;
     const float gmax = s_val[0];
     const float inv_t_log2 = ((p.is_stochastic != 0u) ? p.inv_temp : 1.0f) * M_LOG2E_F;
-    const float w_lane = (simd_lane < n_in && isfinite(s_val[simd_lane]))
+    const float w_lane = (simd_lane < n_soft && isfinite(s_val[simd_lane]))
         ? exp2((s_val[simd_lane] - gmax) * inv_t_log2)
         : 0.0f;
     const float w_sum = simd_sum(w_lane);
@@ -11527,8 +11529,8 @@ kernel void qwen38_rescore_sort_sample_mtp_gated_f32(
 
     if (should_stop_sh != 0u && p.step_idx + 1u < p.max_k && p.slots_per_step > 0u) {
         device uint4* ind4 = reinterpret_cast<device uint4*>(indirect_args);
-        const uint start_slot = p.step_idx * p.slots_per_step;
-        const uint total_slots = (p.max_k - 1u) * p.slots_per_step;
+        const uint start_slot = (p.step_idx + 1u) * p.slots_per_step;
+        const uint total_slots = p.max_k * p.slots_per_step;
         for (uint s = start_slot + simd_lane; s < total_slots; s += 32u) {
             ind4[s] = uint4(0u, 0u, 0u, 0u);
         }

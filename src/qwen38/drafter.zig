@@ -1561,9 +1561,9 @@ pub const MtpMetalSession = struct {
         tok_mem[1] = seed_token;
 
         const ctrl_mem = try c2.ctrl_buf.asSliceMut(u32);
-        ctrl_mem[0] = @bitCast(@as(f32, 1.0));
+        ctrl_mem[0] = 0;
         ctrl_mem[1] = 0;
-        ctrl_mem[2] = 0;
+        ctrl_mem[2] = @bitCast(@as(f32, 1.0));
         ctrl_mem[3] = 0;
 
         const use_indirect_gate = (k >= 2) and (min_top1_prob > 0.0 or min_cum_prob > 0.0);
