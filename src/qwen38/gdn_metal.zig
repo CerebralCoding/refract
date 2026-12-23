@@ -80,45 +80,8 @@ pub const RopeSeries = struct {
     }
 };
 
-const FullQPrepParams = extern struct {
-    seq_len: u32,
-    n_heads: u32,
-    head_dim: u32,
-    rotary_dim: u32,
-    pos_offset: u32,
-    attn_output_gate: u32,
-    eps: f32,
-    rope_theta: f32,
-    yarn_factor: f32 = 1.0,
-    yarn_orig_max_pos: u32 = 262144,
-    yarn_beta_fast: f32 = 32.0,
-    yarn_beta_slow: f32 = 1.0,
-    log_theta_hi: f32 = 0.0,
-    log_theta_lo: f32 = 0.0,
-    step: u32,
-    half: u32,
-};
-
-const FullKvPrepParams = extern struct {
-    seq_len: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    rotary_dim: u32,
-    pos_offset: u32,
-    rope_pos_offset: u32,
-    max_seq: u32,
-    eps: f32,
-    rope_theta: f32,
-    yarn_factor: f32 = 1.0,
-    yarn_orig_max_pos: u32 = 262144,
-    yarn_beta_fast: f32 = 32.0,
-    yarn_beta_slow: f32 = 1.0,
-    log_theta_hi: f32 = 0.0,
-    log_theta_lo: f32 = 0.0,
-    _pad: u32 = 0,
-    step: u32,
-    half: u32,
-};
+const FullQPrepParams = @import("../metal/gdn_kernels.zig").FullQPrepParams;
+const FullKvPrepParams = @import("../metal/gdn_kernels.zig").FullKvPrepParams;
 
 pub const PartialMropeParams = extern struct {
     seq_len: u32,

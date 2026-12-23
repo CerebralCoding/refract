@@ -67,6 +67,8 @@ pub const FullQPrepParams = extern struct {
     yarn_beta_slow: f32 = 1.0,
     log_theta_hi: f32 = 0.0,
     log_theta_lo: f32 = 0.0,
+    step: u32 = 1,
+    half: u32 = 0,
 };
 
 pub const FullKvPrepParams = extern struct {
@@ -86,6 +88,8 @@ pub const FullKvPrepParams = extern struct {
     log_theta_hi: f32 = 0.0,
     log_theta_lo: f32 = 0.0,
     _pad: u32 = 0,
+    step: u32 = 1,
+    half: u32 = 0,
 };
 
 pub const PartialRopeChunkedPrefixParams = extern struct {
@@ -141,8 +145,10 @@ comptime {
     std.debug.assert(@sizeOf(GdnConvParams) == 16);
     std.debug.assert(@sizeOf(GdnStepParams) == 36);
     std.debug.assert(@sizeOf(PartialRopeParams) == 48);
-    std.debug.assert(@sizeOf(FullQPrepParams) == 56);
-    std.debug.assert(@sizeOf(FullKvPrepParams) == 64);
+    std.debug.assert(@sizeOf(FullQPrepParams) == 64);
+    std.debug.assert(@offsetOf(FullQPrepParams, "step") == 56);
+    std.debug.assert(@sizeOf(FullKvPrepParams) == 72);
+    std.debug.assert(@offsetOf(FullKvPrepParams, "step") == 64);
     std.debug.assert(@sizeOf(PartialRopeChunkedPrefixParams) == 32);
     std.debug.assert(@sizeOf(SplitQGateParams) == 16);
     std.debug.assert(@sizeOf(GateElemParams) == 8);
