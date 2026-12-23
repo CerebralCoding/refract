@@ -255,17 +255,6 @@ const MuseLmHeadArgmaxParams = extern struct {
     _pad2: u32 = 0,
 };
 
-const MuseMlpGateUpSiluFwhtParams = extern struct {
-    m: u32,
-    ff: u32,
-    k: u32,
-    num_blocks: u32,
-    scale_off_gate: u32,
-    scale_off_up: u32,
-    seed: u32,
-    _pad0: u32 = 0,
-};
-
 const MuseTopKSplitVStatsParams = extern struct {
     m: u32,
     vocab_size: u32,
@@ -325,18 +314,16 @@ pub const MuseKernelLib = struct {
     matmul_i8_w8a8_nax_pc_narrow_bk128_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8: ?Pipeline,
-    matmul_i8_w8a8_nax_pc_narrow_32x32_bk64_sg8: ?Pipeline,
-    matmul_i8_w8a8_nax_pc_narrow_64x32_bk128_sg8: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_64x64_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8: ?Pipeline,
-    matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk64_sg8: ?Pipeline,
-    matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_bk128_sg8: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_prefill_128x128_sg8: ?Pipeline,
     matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8: ?Pipeline,
     lm_head_argmax_splitk_16x32_sg8: ?Pipeline,
-    lm_head_argmax_splitk_32x32_sg8: ?Pipeline,
-    lm_head_argmax_splitk_64x32_sg8: ?Pipeline,
-    mlp_gate_up_silu_fwht_rot_amax_64x256: ?Pipeline,
-    quantize_f32_pc_from_block_amax: Pipeline,
+    lm_head_argmax_32x32_sg1: ?Pipeline,
+    lm_head_argmax_64x32_sg2: ?Pipeline,
     silu_mul_fwht_i8_pc: Pipeline,
     sdpa_reduce_gate_fwht_f32: Pipeline,
     sdpa_reduce_gate_fwht_i8_pc: Pipeline,
@@ -436,30 +423,26 @@ pub const MuseKernelLib = struct {
         errdefer if (p_w8a8_s4_bk128) |*p| p.deinit();
         var p_w8a8_16_bk64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8_f32") catch null else null;
         errdefer if (p_w8a8_16_bk64) |*p| p.deinit();
-        var p_w8a8_32_bk64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_32x32_bk64_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_32_bk64) |*p| p.deinit();
-        var p_w8a8_64_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_64x32_bk128_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_64_bk128) |*p| p.deinit();
+        var p_w8a8_32_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4_f32") catch null else null;
+        errdefer if (p_w8a8_32_bk128) |*p| p.deinit();
+        var p_w8a8_64_sg4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_64x64_sg4_f32") catch null else null;
+        errdefer if (p_w8a8_64_sg4) |*p| p.deinit();
         var p_w8a8_s4_16_bk64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8_f32") catch null else null;
         errdefer if (p_w8a8_s4_16_bk64) |*p| p.deinit();
-        var p_w8a8_s4_32_bk64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk64_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_s4_32_bk64) |*p| p.deinit();
-        var p_w8a8_s4_64_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_bk128_sg8_f32") catch null else null;
-        errdefer if (p_w8a8_s4_64_bk128) |*p| p.deinit();
+        var p_w8a8_s4_32_bk128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4_f32") catch null else null;
+        errdefer if (p_w8a8_s4_32_bk128) |*p| p.deinit();
+        var p_w8a8_s4_64_sg4: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4_f32") catch null else null;
+        errdefer if (p_w8a8_s4_64_sg4) |*p| p.deinit();
         var p_w8a8_pre128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32") catch null else null;
         errdefer if (p_w8a8_pre128) |*p| p.deinit();
         var p_w8a8_s4_pre128: ?Pipeline = if (supports_nax) lib.createPipeline("muse_matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32") catch null else null;
         errdefer if (p_w8a8_s4_pre128) |*p| p.deinit();
         var p_lm_argmax_sk: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_splitk_16x32_sg8_f32") catch null else null;
         errdefer if (p_lm_argmax_sk) |*p| p.deinit();
-        var p_lm_argmax_sk32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_splitk_32x32_sg8_f32") catch null else null;
-        errdefer if (p_lm_argmax_sk32) |*p| p.deinit();
-        var p_lm_argmax_sk64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_splitk_64x32_sg8_f32") catch null else null;
-        errdefer if (p_lm_argmax_sk64) |*p| p.deinit();
-        var p_mlp_gu_silu: ?Pipeline = if (supports_nax) lib.createPipeline("muse_mlp_gate_up_silu_fwht_rot_amax_64x256_f32") catch null else null;
-        errdefer if (p_mlp_gu_silu) |*p| p.deinit();
-        var p_quant_ba = try lib.createPipeline("muse_quantize_f32_pc_from_block_amax");
-        errdefer p_quant_ba.deinit();
+        var p_lm_argmax_32: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_32x32_sg1_f32") catch null else null;
+        errdefer if (p_lm_argmax_32) |*p| p.deinit();
+        var p_lm_argmax_64: ?Pipeline = if (supports_nax) lib.createPipeline("muse_lm_head_argmax_64x32_sg2_f32") catch null else null;
+        errdefer if (p_lm_argmax_64) |*p| p.deinit();
 
         var p_silu_fwht = try lib.createPipeline("muse_silu_mul_fwht_i8_pc");
         errdefer p_silu_fwht.deinit();
@@ -555,18 +538,16 @@ pub const MuseKernelLib = struct {
             .matmul_i8_w8a8_nax_pc_narrow_bk128_sg4 = p_w8a8_bk128,
             .matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4 = p_w8a8_s4_bk128,
             .matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8 = p_w8a8_16_bk64,
-            .matmul_i8_w8a8_nax_pc_narrow_32x32_bk64_sg8 = p_w8a8_32_bk64,
-            .matmul_i8_w8a8_nax_pc_narrow_64x32_bk128_sg8 = p_w8a8_64_bk128,
+            .matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4 = p_w8a8_32_bk128,
+            .matmul_i8_w8a8_nax_pc_narrow_64x64_sg4 = p_w8a8_64_sg4,
             .matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8 = p_w8a8_s4_16_bk64,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk64_sg8 = p_w8a8_s4_32_bk64,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_bk128_sg8 = p_w8a8_s4_64_bk128,
+            .matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4 = p_w8a8_s4_32_bk128,
+            .matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4 = p_w8a8_s4_64_sg4,
             .matmul_i8_w8a8_nax_pc_prefill_128x128_sg8 = p_w8a8_pre128,
             .matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8 = p_w8a8_s4_pre128,
             .lm_head_argmax_splitk_16x32_sg8 = p_lm_argmax_sk,
-            .lm_head_argmax_splitk_32x32_sg8 = p_lm_argmax_sk32,
-            .lm_head_argmax_splitk_64x32_sg8 = p_lm_argmax_sk64,
-            .mlp_gate_up_silu_fwht_rot_amax_64x256 = p_mlp_gu_silu,
-            .quantize_f32_pc_from_block_amax = p_quant_ba,
+            .lm_head_argmax_32x32_sg1 = p_lm_argmax_32,
+            .lm_head_argmax_64x32_sg2 = p_lm_argmax_64,
             .silu_mul_fwht_i8_pc = p_silu_fwht,
             .sdpa_reduce_gate_fwht_f32 = p_rgf_f32,
             .sdpa_reduce_gate_fwht_i8_pc = p_rgf_i8,
@@ -631,18 +612,16 @@ pub const MuseKernelLib = struct {
         self.sdpa_reduce_gate_fwht_i8_pc.deinit();
         self.sdpa_reduce_gate_fwht_f32.deinit();
         self.silu_mul_fwht_i8_pc.deinit();
-        self.quantize_f32_pc_from_block_amax.deinit();
-        if (self.mlp_gate_up_silu_fwht_rot_amax_64x256) |*p| p.deinit();
-        if (self.lm_head_argmax_splitk_64x32_sg8) |*p| p.deinit();
-        if (self.lm_head_argmax_splitk_32x32_sg8) |*p| p.deinit();
+        if (self.lm_head_argmax_64x32_sg2) |*p| p.deinit();
+        if (self.lm_head_argmax_32x32_sg1) |*p| p.deinit();
         if (self.lm_head_argmax_splitk_16x32_sg8) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8) |*p| p.deinit();
-        if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_bk128_sg8) |*p| p.deinit();
-        if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk64_sg8) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8) |*p| p.deinit();
-        if (self.matmul_i8_w8a8_nax_pc_narrow_64x32_bk128_sg8) |*p| p.deinit();
-        if (self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk64_sg8) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_bk128_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_bk128_sg4) |*p| p.deinit();
@@ -966,17 +945,13 @@ pub const MuseKernelLib = struct {
 
     pub fn hasLmHeadArgmaxSplitKM64(self: *const MuseKernelLib) bool {
         return self.lm_head_argmax_splitk_16x32_sg8 != null and
-            self.lm_head_argmax_splitk_32x32_sg8 != null and
-            self.lm_head_argmax_splitk_64x32_sg8 != null;
+            self.lm_head_argmax_32x32_sg1 != null and
+            self.lm_head_argmax_64x32_sg2 != null;
     }
 
     pub fn hasW8A8NarrowM64(self: *const MuseKernelLib) bool {
-        return self.matmul_i8_w8a8_nax_pc_narrow_64x32_bk128_sg8 != null and
-            self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_bk128_sg8 != null;
-    }
-
-    pub fn hasFusedMlpGateUpSiluFwht64x256(self: *const MuseKernelLib) bool {
-        return self.mlp_gate_up_silu_fwht_rot_amax_64x256 != null;
+        return self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4 != null and
+            self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4 != null;
     }
 
     pub fn hasSdpaNaxHd128M1SplitK(self: *const MuseKernelLib) bool {
@@ -993,9 +968,9 @@ pub const MuseKernelLib = struct {
 
     pub fn hasW8A8NarrowBk64Sg8(self: *const MuseKernelLib) bool {
         return self.matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8 != null and
-            self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk64_sg8 != null and
+            self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4 != null and
             self.matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8 != null and
-            self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk64_sg8 != null;
+            self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4 != null;
     }
 
     pub fn hasW8A8NarrowBk128Sg4(self: *const MuseKernelLib) bool {
@@ -1565,7 +1540,7 @@ pub const MuseKernelLib = struct {
                 return;
             }
         } else if (m <= 32) {
-            if ((k % 512) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk64_sg8 != null) {
+            if ((k % 512) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4 != null) {
                 const padded_m = std.mem.alignForward(usize, m, 32);
                 const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
                 const params = MuseW8A8NarrowParams{
@@ -1576,16 +1551,16 @@ pub const MuseKernelLib = struct {
                     .flags = (if (bias != null) @as(u32, 1) else 0) | x_padded_flag,
                 };
                 try enc.dispatchThreadgroups(
-                    &self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk64_sg8.?,
+                    &self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4.?,
                     .{ divCeilU64(@intCast(n), 32), divCeilU64(@intCast(m), 32), 1 },
-                    .{ 256, 1, 1 },
+                    .{ 128, 1, 1 },
                     &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), bias_slice.binding(4), out_f32.binding(5) },
                     &.{BytesBinding.fromValue(MuseW8A8NarrowParams, &params, 6)},
                 );
                 return;
             }
         } else {
-            if ((k % 512) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_64x32_bk128_sg8 != null) {
+            if (self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4 != null) {
                 const padded_m = std.mem.alignForward(usize, m, 64);
                 const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
                 const params = MuseW8A8NarrowParams{
@@ -1596,9 +1571,9 @@ pub const MuseKernelLib = struct {
                     .flags = (if (bias != null) @as(u32, 1) else 0) | x_padded_flag,
                 };
                 try enc.dispatchThreadgroups(
-                    &self.matmul_i8_w8a8_nax_pc_narrow_64x32_bk128_sg8.?,
-                    .{ divCeilU64(@intCast(n), 32), divCeilU64(@intCast(m), 64), 1 },
-                    .{ 256, 1, 1 },
+                    &self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4.?,
+                    .{ divCeilU64(@intCast(n), 64), divCeilU64(@intCast(m), 64), 1 },
+                    .{ 128, 1, 1 },
                     &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), bias_slice.binding(4), out_f32.binding(5) },
                     &.{BytesBinding.fromValue(MuseW8A8NarrowParams, &params, 6)},
                 );
@@ -1662,7 +1637,7 @@ pub const MuseKernelLib = struct {
                 return;
             }
         } else if (m <= 32) {
-            if ((k % 512) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk64_sg8 != null) {
+            if ((k % 512) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4 != null) {
                 const padded_m = std.mem.alignForward(usize, m, 32);
                 const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
                 const params = MuseW8A8NarrowStacked4Params{
@@ -1675,16 +1650,16 @@ pub const MuseKernelLib = struct {
                     .out_mode = (if (contiguous_out) @as(u32, 1) else 0) | x_padded_flag,
                 };
                 try enc.dispatchThreadgroups(
-                    &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk64_sg8.?,
+                    &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4.?,
                     .{ divCeilU64(@intCast(total_n), 32), divCeilU64(@intCast(m), 32), 1 },
-                    .{ 256, 1, 1 },
+                    .{ 128, 1, 1 },
                     &.{ x_i8.binding(0), x_scales.binding(1), w_stacked.binding(2), s_stacked.binding(3), out0.binding(4), (out1 orelse out0).binding(5), (out2 orelse out0).binding(6), (out3 orelse out0).binding(7) },
                     &.{BytesBinding.fromValue(MuseW8A8NarrowStacked4Params, &params, 8)},
                 );
                 return;
             }
         } else {
-            if ((k % 512) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_bk128_sg8 != null) {
+            if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4 != null) {
                 const padded_m = std.mem.alignForward(usize, m, 64);
                 const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
                 const params = MuseW8A8NarrowStacked4Params{
@@ -1697,9 +1672,9 @@ pub const MuseKernelLib = struct {
                     .out_mode = (if (contiguous_out) @as(u32, 1) else 0) | x_padded_flag,
                 };
                 try enc.dispatchThreadgroups(
-                    &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_bk128_sg8.?,
-                    .{ divCeilU64(@intCast(total_n), 32), divCeilU64(@intCast(m), 64), 1 },
-                    .{ 256, 1, 1 },
+                    &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4.?,
+                    .{ divCeilU64(@intCast(total_n), 64), divCeilU64(@intCast(m), 64), 1 },
+                    .{ 128, 1, 1 },
                     &.{ x_i8.binding(0), x_scales.binding(1), w_stacked.binding(2), s_stacked.binding(3), out0.binding(4), (out1 orelse out0).binding(5), (out2 orelse out0).binding(6), (out3 orelse out0).binding(7) },
                     &.{BytesBinding.fromValue(MuseW8A8NarrowStacked4Params, &params, 8)},
                 );
@@ -1833,13 +1808,14 @@ pub const MuseKernelLib = struct {
         const num_tiles_n = (n + 31) / 32;
         const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
 
-        const use_m64 = (m > 32 and (k % 512) == 0 and self.lm_head_argmax_splitk_64x32_sg8 != null);
-        const use_m32 = (!use_m64 and m > 16 and self.lm_head_argmax_splitk_32x32_sg8 != null);
+        const use_m64 = (m > 32 and self.lm_head_argmax_64x32_sg2 != null);
+        const use_m32 = (!use_m64 and m > 16 and self.lm_head_argmax_32x32_sg1 != null);
         const tile_m: usize = if (use_m64) 64 else if (use_m32) 32 else 16;
+        const tg_threads: u64 = if (use_m64) 64 else if (use_m32) 32 else 256;
         const pipe = if (use_m64)
-            &self.lm_head_argmax_splitk_64x32_sg8.?
+            &self.lm_head_argmax_64x32_sg2.?
         else if (use_m32)
-            &self.lm_head_argmax_splitk_32x32_sg8.?
+            &self.lm_head_argmax_32x32_sg1.?
         else
             &(self.lm_head_argmax_splitk_16x32_sg8 orelse return error.Metal4Unavailable);
 
@@ -1855,7 +1831,7 @@ pub const MuseKernelLib = struct {
         try enc.dispatchThreadgroups(
             pipe,
             .{ @intCast(num_tiles_n), divCeilU64(@intCast(m), @intCast(tile_m)), 1 },
-            .{ 256, 1, 1 },
+            .{ tg_threads, 1, 1 },
             &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), part_v.binding(4), part_i.binding(5) },
             &.{BytesBinding.fromValue(MuseLmHeadArgmaxParams, &params, 6)},
         );
@@ -1871,62 +1847,6 @@ pub const MuseKernelLib = struct {
             .{ 256, 1, 1 },
             &.{ part_v.binding(0), part_i.binding(1), out_tokens.binding(2) },
             &.{BytesBinding.fromValue(MuseArgmaxParams, &rparams, 3)},
-        );
-    }
-
-    /// Fused Prefill MLP Gate+Up + SiLU + FWHT-256 + Per-Row I8-PC Quantize (`M >= 64`, `FF % 256 == 0`).
-    /// Eliminates `mlp_gate_buf` + `mlp_up_buf` DRAM writes & reads (34.03 GB/chunk on Muse 30B!).
-    pub fn encodeFusedMlpGateUpSiluFwhtI8Pc(
-        self: *const MuseKernelLib,
-        enc: *ComputeEncoder,
-        x_i8: BufferSlice,
-        x_scales: BufferSlice,
-        w_stacked: BufferSlice,
-        s_stacked: BufferSlice,
-        x_rot: BufferSlice,
-        part_amax: BufferSlice,
-        out_i8: BufferSlice,
-        out_scales: BufferSlice,
-        m: usize,
-        ff: usize,
-        k: usize,
-        scale_off_gate: usize,
-        scale_off_up: usize,
-        seed: u32,
-    ) MetalError!void {
-        if (m == 0 or ff == 0) return;
-        if ((ff % config_mod.HINT8_BLOCK_SIZE) != 0) return error.InvalidThreadgroupSize;
-        const pipe = &(self.mlp_gate_up_silu_fwht_rot_amax_64x256 orelse return error.Metal4Unavailable);
-        const num_blocks = ff / config_mod.HINT8_BLOCK_SIZE;
-        const params = MuseMlpGateUpSiluFwhtParams{
-            .m = try checkedU32(m),
-            .ff = try checkedU32(ff),
-            .k = try checkedU32(k),
-            .num_blocks = try checkedU32(num_blocks),
-            .scale_off_gate = try checkedU32(scale_off_gate),
-            .scale_off_up = try checkedU32(scale_off_up),
-            .seed = seed,
-        };
-        try enc.dispatchThreadgroups(
-            pipe,
-            .{ @intCast(num_blocks), divCeilU64(@intCast(m), 64), 1 },
-            .{ 512, 1, 1 },
-            &.{ x_i8.binding(0), x_scales.binding(1), w_stacked.binding(2), s_stacked.binding(3), x_rot.binding(4), part_amax.binding(5) },
-            &.{BytesBinding.fromValue(MuseMlpGateUpSiluFwhtParams, &params, 6)},
-        );
-        enc.memoryBarrier();
-        const qparams = MuseSiluFwhtParams{
-            .seq_len = try checkedU32(m),
-            .dim = try checkedU32(ff),
-            .num_blocks = try checkedU32(num_blocks),
-            .seed = seed,
-        };
-        try enc.dispatchThreadgroups(
-            &self.quantize_f32_pc_from_block_amax,
-            .{ divCeilU64(@intCast(num_blocks), 4), @intCast(m), 1 },
-            .{ 128, 1, 1 },
-            &.{ x_rot.binding(0), part_amax.binding(1), out_i8.binding(2), out_scales.binding(3) },
-            &.{BytesBinding.fromValue(MuseSiluFwhtParams, &qparams, 4)},
         );
     }
 

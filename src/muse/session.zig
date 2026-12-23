@@ -1308,7 +1308,7 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
+        const can_single_silu = (m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
 
@@ -2001,7 +2001,7 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = self.muse_k.canSinglePassSiluFwhtI8Pc(ff);
+        const can_single_silu = (total_m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
         const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
         const dummy_sc = BufferSlice.whole(&self.dummy_scale_buf);

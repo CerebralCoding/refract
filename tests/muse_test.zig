@@ -2043,7 +2043,7 @@ test "muse: Bitonic Top-K+sum_exp fused softcap & raw-logit inverse-tanh top_p s
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
 
-test "muse: Wave 2 M=33..64 single-read 64x32 (+stacked4), M=17..64 fused LM-head argmax, and fused 64x256 MLP Gate+Up+SiLU+FWHT parity" {
+test "muse: Wave 2c M=17..32 4-SG Split-K 32x32, M=33..64 zero-SRAM 64x64 (+stacked4), M=17..64 zero-barrier LM-head argmax, and in-place Split SiLU+FWHT parity" {
     var device = try metal.Device.initDefault();
     defer device.deinit();
     const live_before = device.accounting.live_buffer_count;
@@ -2053,13 +2053,13 @@ test "muse: Wave 2 M=33..64 single-read 64x32 (+stacked4), M=17..64 fused LM-hea
         var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
         defer int8_k.deinit();
 
-        if (!muse_k.hasW8A8NarrowM64() or !muse_k.hasLmHeadArgmaxSplitKM64() or !muse_k.hasFusedMlpGateUpSiluFwht64x256()) return;
+        if (!muse_k.hasW8A8NarrowBk64Sg8() or !muse_k.hasW8A8NarrowM64() or !muse_k.hasLmHeadArgmaxSplitKM64()) return;
 
         var prng = std.Random.DefaultPrng.init(0x2026_1223);
         const rand = prng.random();
 
-        // 1. M=45 (boundary inside 64x32!) and M=64 (interior) single-read 64x32 + stacked4 parity vs CPU FP64
-        inline for (.{ 45, 64 }) |m_val| {
+        // 1. M=25 (32x32_bk128_sg4), M=45 (64x64_sg4 boundary), and M=64 (64x64_sg4 interior) + stacked4 parity vs CPU FP64
+        inline for (.{ 25, 45, 64 }) |m_val| {
             const m: usize = m_val;
             const k: usize = 512;
             const n0: usize = 96;
@@ -2243,129 +2243,75 @@ test "muse: Wave 2 M=33..64 single-read 64x32 (+stacked4), M=17..64 fused LM-hea
             }
         }
 
-        // 3. Fused prefill 64x256 MLP Gate+Up+SiLU+FWHT+I8-PC (`M = 64` interior & `M = 77` boundary!) vs unfused path
-        inline for (.{ 64, 77 }) |m_val| {
-            const m: usize = m_val;
-            const k: usize = 512;
-            const ff: usize = 512;
+        // 3. In-place `rot_out = gate_buf` parity for `encodeSiluMulFwhtI8PcSplit` (prefill M=128, FF=19968)
+        {
+            const m: usize = 128;
+            const ff: usize = 19968;
             const num_blocks = ff / muse.config.HINT8_BLOCK_SIZE;
             const seed = muse.config.HINT8_SEED;
-            const scale_off_up: usize = ff + 64; // test non-trivial padded scale offset!
 
-            var x_buf = try device.allocShared(m * k);
-            defer x_buf.deinit();
-            var xs_buf = try device.allocShared(m * @sizeOf(f32));
-            defer xs_buf.deinit();
-            var w_stacked = try device.allocShared(2 * ff * k);
-            defer w_stacked.deinit();
-            var s_stacked = try device.allocShared((scale_off_up + ff) * @sizeOf(f32));
-            defer s_stacked.deinit();
-
-            var gate_ref = try device.allocPrivate(m * ff * @sizeOf(f32));
+            var gate_ref = try device.allocShared(m * ff * @sizeOf(f32));
             defer gate_ref.deinit();
-            var up_ref = try device.allocPrivate(m * ff * @sizeOf(f32));
-            defer up_ref.deinit();
-            var rot_ref = try device.allocShared(m * ff * @sizeOf(f32));
+            var gate_inp = try device.allocShared(m * ff * @sizeOf(f32));
+            defer gate_inp.deinit();
+            var up_buf = try device.allocShared(m * ff * @sizeOf(f32));
+            defer up_buf.deinit();
+            var rot_ref = try device.allocPrivate(m * ff * @sizeOf(f32));
             defer rot_ref.deinit();
-            var pa_ref = try device.allocPrivate(m * num_blocks * @sizeOf(f32));
-            defer pa_ref.deinit();
+            var pa_tmp = try device.allocPrivate(m * num_blocks * @sizeOf(f32));
+            defer pa_tmp.deinit();
             var i8_ref = try device.allocShared(m * ff);
             defer i8_ref.deinit();
             var sc_ref = try device.allocShared(m * @sizeOf(f32));
             defer sc_ref.deinit();
+            var i8_inp = try device.allocShared(m * ff);
+            defer i8_inp.deinit();
+            var sc_inp = try device.allocShared(m * @sizeOf(f32));
+            defer sc_inp.deinit();
 
-            var rot_fused = try device.allocShared(m * ff * @sizeOf(f32));
-            defer rot_fused.deinit();
-            var pa_fused = try device.allocPrivate(m * num_blocks * @sizeOf(f32));
-            defer pa_fused.deinit();
-            var i8_fused = try device.allocShared(m * ff);
-            defer i8_fused.deinit();
-            var sc_fused = try device.allocShared(m * @sizeOf(f32));
-            defer sc_fused.deinit();
-
-            const xh = try x_buf.asSliceMut(i8);
-            const xsh = try xs_buf.asSliceMut(f32);
-            const wh = try w_stacked.asSliceMut(i8);
-            const sh = try s_stacked.asSliceMut(f32);
-            @memset(sh, 0.0);
-            for (xh) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -80, 80)));
-            for (xsh) |*v| v.* = 0.005 + rand.float(f32) * 0.01;
-            for (wh) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -80, 80)));
-            for (0..ff) |i| {
-                sh[i] = 0.004 + rand.float(f32) * 0.008;
-                sh[scale_off_up + i] = 0.004 + rand.float(f32) * 0.008;
+            const gr = try gate_ref.asSliceMut(f32);
+            const gi = try gate_inp.asSliceMut(f32);
+            const ub = try up_buf.asSliceMut(f32);
+            for (0..m * ff) |i| {
+                const gv = (rand.float(f32) * 2.0 - 1.0) * 3.0;
+                gr[i] = gv;
+                gi[i] = gv;
+                ub[i] = (rand.float(f32) * 2.0 - 1.0) * 2.0;
             }
 
             var cb = try device.beginCommandBuffer();
             defer cb.deinit();
             var enc = try cb.beginComputeEncoder();
-            // Unfused reference
-            try int8_k.encodeMatmulI8W8A8PcStacked4(
-                &enc,
-                metal.BufferSlice.whole(&x_buf),
-                metal.BufferSlice.whole(&xs_buf),
-                metal.BufferSlice.whole(&w_stacked),
-                metal.BufferSlice.whole(&s_stacked),
-                metal.BufferSlice.whole(&gate_ref),
-                metal.BufferSlice.whole(&up_ref),
-                null,
-                null,
-                m,
-                k,
-                2,
-                .{ ff, ff, 0, 0 },
-                .{ 0, scale_off_up, 0, 0 },
-                false,
-            );
-            enc.memoryBarrier();
             try int8_k.encodeSiluMulFwhtI8PcSplit(
                 &enc,
                 metal.BufferSlice.whole(&gate_ref),
-                metal.BufferSlice.whole(&up_ref),
+                metal.BufferSlice.whole(&up_buf),
                 metal.BufferSlice.whole(&rot_ref),
-                metal.BufferSlice.whole(&pa_ref),
+                metal.BufferSlice.whole(&pa_tmp),
                 metal.BufferSlice.whole(&i8_ref),
                 metal.BufferSlice.whole(&sc_ref),
                 m,
                 ff,
                 seed,
             );
-            // Fused 64x256 prefill kernel
-            try muse_k.encodeFusedMlpGateUpSiluFwhtI8Pc(
+            enc.memoryBarrier();
+            try int8_k.encodeSiluMulFwhtI8PcSplit(
                 &enc,
-                metal.BufferSlice.whole(&x_buf),
-                metal.BufferSlice.whole(&xs_buf),
-                metal.BufferSlice.whole(&w_stacked),
-                metal.BufferSlice.whole(&s_stacked),
-                metal.BufferSlice.whole(&rot_fused),
-                metal.BufferSlice.whole(&pa_fused),
-                metal.BufferSlice.whole(&i8_fused),
-                metal.BufferSlice.whole(&sc_fused),
+                metal.BufferSlice.whole(&gate_inp),
+                metal.BufferSlice.whole(&up_buf),
+                metal.BufferSlice.whole(&gate_inp),
+                metal.BufferSlice.whole(&pa_tmp),
+                metal.BufferSlice.whole(&i8_inp),
+                metal.BufferSlice.whole(&sc_inp),
                 m,
                 ff,
-                k,
-                0,
-                scale_off_up,
                 seed,
             );
             enc.end();
-            _ = try cb.commitAndWait(null, "muse_test_w2_fused_mlp_64x256");
+            _ = try cb.commitAndWait(null, "muse_test_w2c_silu_inplace");
 
-            const r_ref = try rot_ref.asSliceConst(f32);
-            const r_fus = try rot_fused.asSliceConst(f32);
-            const s_ref = try sc_ref.asSliceConst(f32);
-            const s_fus = try sc_fused.asSliceConst(f32);
-            const q_ref = try i8_ref.asSliceConst(i8);
-            const q_fus = try i8_fused.asSliceConst(i8);
-
-            try testing.expect(maxAbsDiff(r_ref, r_fus) < 2e-3);
-            try testing.expect(maxAbsDiff(s_ref, s_fus) < 1e-4);
-            var max_q_diff: i32 = 0;
-            for (q_ref, q_fus) |a, b| {
-                const d_q: i32 = @intCast(@abs(@as(i32, a) - @as(i32, b)));
-                if (d_q > max_q_diff) max_q_diff = d_q;
-            }
-            try testing.expect(max_q_diff <= 1);
+            try testing.expectEqualSlices(f32, try sc_ref.asSliceConst(f32), try sc_inp.asSliceConst(f32));
+            try testing.expectEqualSlices(i8, try i8_ref.asSliceConst(i8), try i8_inp.asSliceConst(i8));
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
