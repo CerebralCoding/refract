@@ -14,7 +14,7 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 - **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation (`refract-train`, `refract-convert`).
 
 > [!WARNING]
-> **Experimental / Pre-Release Software (`0.5.9-experimental`)**
+> **Experimental / Pre-Release Software (`0.5.10-experimental`)**
 >
 > Refract is an **experimental research inference engine** under active development and is **not production-ready**. CLI flags, HTTP/SSE serving endpoints, internal Zig/Metal APIs, and the `RFRT v1` binary checkpoint format may change without notice prior to `1.0`.
 >
@@ -77,7 +77,7 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, 
 
 ### 3. `Muse-Glimmer-1.5-30B` Pure 8-Bit (`llmprobe v0.6.21`, Apple M5 Max 128 GiB)
 
-Performance verified on **`Refract 0.5.9-experimental`** ([CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8](https://huggingface.co/CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8), `--kv-quant i8 --max-context 32768 --max-concurrency 8`, `draft_mode=cascade`, `30.32 GiB` GPU weights / `31.82 GiB` total GPU, `2.65 s` load, 1 ms channel-header prefix cache, single-read `M=17..64` NAX + zero-barrier `lm_head_argmax`, Bitonic GPU Top-K+`sum_exp`); full `llmprobe` conformance/capability/fidelity suite previously verified on `0.5.1-experimental` (`100%` Surface Core `9/9`, `97.4%` Conformance `76/78`, `100%` Model Capability `36/36` strong, `100%` Engine Fidelity `36/36` Cloze / `3/3` byte-exact greedy / `36/36` logprob consistency):
+Performance verified on **`Refract 0.5.9-experimental`** ([CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8](https://huggingface.co/CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8), `--kv-quant i8 --max-context 32768 --max-concurrency 8`, `draft_mode=cascade`, `30.32 GiB` GPU weights / `31.82 GiB` total GPU, `0.65 s` parallel load in `0.5.10-experimental`, 1 ms channel-header prefix cache, batch prefix-cache preservation + fair prefill/decode interleaving, single-read `M=17..64` NAX + zero-barrier `lm_head_argmax`, Bitonic GPU Top-K+`sum_exp`); full `llmprobe` conformance/capability/fidelity suite previously verified on `0.5.1-experimental` (`100%` Surface Core `9/9`, `97.4%` Conformance `76/78`, `100%` Model Capability `36/36` strong, `100%` Engine Fidelity `36/36` Cloze / `3/3` byte-exact greedy / `36/36` logprob consistency):
 
 | Metric | Greedy (`t=0`) | Creative (`t=1.0, top_p=0.95`) |
 |---|---:|---:|
