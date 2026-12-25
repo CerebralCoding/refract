@@ -122,12 +122,14 @@ pub const Q38DFlash2VerifyKController = struct {
     pub const MTP_PROBE_INTERVAL: usize = 8;
     pub const MTP_LONG_CTX_THRESHOLD: usize = 2048;
     pub const MTP_LONG_CTX_PROBE_INTERVAL: usize = 12;
+    pub const MTP_MAX_PROBE_INTERVAL: usize = 32;
 
     cur_k: usize = 15,
-    ema_df_accepted: f32 = 6.0,
+    ema_df_accepted: f32 = 3.5,
     ema_df_step_acc: f32 = 0.72,
     ema_mtp_accepted: f32 = 2.5,
     ema_mtp_step_acc: f32 = 0.68,
+    df_steps_observed: usize = 0,
     consecutive_zeros: usize = 0,
     low_df_streak: usize = 0,
     early_exit_streak: usize = 0,
@@ -136,6 +138,7 @@ pub const Q38DFlash2VerifyKController = struct {
     mtp_active: bool = false,
     long_ctx_df_hot: bool = false,
     mtp_steps_since_probe: usize = 0,
+    mtp_probe_fail_streak: usize = 0,
     mtp_cur_k: usize = 6,
     mtp_zero_streak: usize = 0,
 
@@ -189,7 +192,9 @@ pub const Q38DFlash2VerifyKController = struct {
         if (!has_mtp) return false;
         const long_ctx = ctx_len > MTP_LONG_CTX_THRESHOLD;
         const switch_ema: f32 = if (mtp_synced) (if (long_ctx) 2.60 else 2.00) else 0.75;
-        const probe_interval: usize = if (long_ctx) MTP_LONG_CTX_PROBE_INTERVAL else MTP_PROBE_INTERVAL;
+        const base_probe: usize = if (long_ctx) MTP_LONG_CTX_PROBE_INTERVAL else MTP_PROBE_INTERVAL;
+        const shift: u6 = @intCast(@min(self.mtp_probe_fail_streak, @as(usize, 2)));
+        const probe_interval: usize = @min(MTP_MAX_PROBE_INTERVAL, base_probe << shift);
         if (!self.mtp_active) {
             const low_trigger = if (mtp_synced)
                 ((self.ema_df_accepted < switch_ema and self.low_df_streak >= 2) or self.consecutive_zeros >= 2)
@@ -206,7 +211,7 @@ pub const Q38DFlash2VerifyKController = struct {
         }
         if (self.mtp_steps_since_probe >= probe_interval) {
             self.mtp_steps_since_probe = 0;
-            return false; // periodic DFlash-2 probe with full dl=15
+            return false; // periodic DFlash-2 probe with exponential backoff (8->16->32 / 12->24->32)
         }
         return true;
     }
@@ -331,11 +336,15 @@ pub const Q38DFlash2VerifyKController = struct {
 
     pub fn recordEarlyExit(self: *Q38DFlash2VerifyKController, max_k: usize) void {
         if (max_k == 0) return;
-        self.ema_df_accepted = 0.70 * self.ema_df_accepted;
+        self.ema_df_accepted = if (self.df_steps_observed == 0) 0.0 else 0.70 * self.ema_df_accepted;
+        self.df_steps_observed += 1;
         self.ema_df_step_acc = 0.85 * self.ema_df_step_acc;
         self.consecutive_zeros += 1;
         self.low_df_streak += 1;
         self.novel_miss_streak += 1;
+        if (self.mtp_active) {
+            self.mtp_probe_fail_streak += 1;
+        }
         if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.50) {
             self.skip_draft_remaining = if (self.ema_df_accepted < 0.25) SUSTAINED_NOVEL_SKIP_STEPS else NOVEL_SKIP_STEPS;
             self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
@@ -357,8 +366,16 @@ pub const Q38DFlash2VerifyKController = struct {
             self.recordEarlyExit(max_k);
             return;
         }
-        self.ema_df_accepted = 0.70 * self.ema_df_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
-        const step_acc = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(@min(draft_len, accepted + 1)));
+        const acc_f: f32 = @floatFromInt(accepted);
+        if (self.df_steps_observed == 0) {
+            self.ema_df_accepted = acc_f;
+        } else if (self.df_steps_observed == 1) {
+            self.ema_df_accepted = 0.50 * self.ema_df_accepted + 0.50 * acc_f;
+        } else {
+            self.ema_df_accepted = 0.70 * self.ema_df_accepted + 0.30 * acc_f;
+        }
+        self.df_steps_observed += 1;
+        const step_acc = acc_f / @as(f32, @floatFromInt(@min(draft_len, accepted + 1)));
         self.ema_df_step_acc = 0.75 * self.ema_df_step_acc + 0.25 * step_acc;
         const mtp_beat_thresh: usize = if (self.mtp_active)
             @max(@as(usize, 3), @as(usize, @intFromFloat(@ceil(self.ema_mtp_accepted))))
@@ -366,11 +383,15 @@ pub const Q38DFlash2VerifyKController = struct {
             2;
         if (accepted >= mtp_beat_thresh) {
             self.mtp_active = false;
+            self.mtp_probe_fail_streak = 0;
             self.low_df_streak = 0;
             self.long_ctx_df_hot = (accepted >= 3);
             self.mtp_steps_since_probe = 0;
         } else {
             self.long_ctx_df_hot = false;
+            if (self.mtp_active) {
+                self.mtp_probe_fail_streak += 1;
+            }
             if (accepted <= 1) {
                 self.low_df_streak += 1;
             } else {
@@ -440,7 +461,10 @@ pub const Q38MtpController = struct {
         return @min(max_k, @max(floor, self.cur_k));
     }
 
-    /// Active-nucleus calibrated verify-K for stochastic MTP chains (`T > 0`).
+    /// Active-nucleus calibrated verify-K for already-drafted stochastic MTP chains (`T > 0`).
+    /// Draft cost is already sunk when this runs, and `M=2` (`k=1`) stays on HINT8 decode (~+1.5 ms
+    /// over `M=1`), so discarding a valid drafted chain to `k=0` is only warranted when `eff_probs[0]`
+    /// is negligible.
     pub fn resolveStochasticVerifyKForContext(
         self: *Q38MtpController,
         mtp_res: *const qwen38.drafter.MtpChainDraftResult,
@@ -463,21 +487,44 @@ pub const Q38MtpController = struct {
             const conc_acc: f32 = if (n_eff <= 2)
                 @max(raw, 0.88)
             else if (n_eff <= 6)
-                @max(raw, 0.78)
+                @max(raw, 0.80)
             else if (n_eff <= 12)
-                @max(raw, 0.66)
-            else if (n_eff <= 20)
-                @max(raw, 0.50)
+                @max(raw, 0.72)
+            else if (n_eff <= 24)
+                @max(raw, 0.60)
+            else if (n_eff <= 48)
+                @max(raw, 0.48)
             else
-                @max(raw, 0.32);
+                @max(raw, 0.36);
             eff_probs[i] = std.math.clamp((0.60 * conc_acc + 0.40 * emp) * chain_decay, 0.0, 0.98);
-            chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 16) @as(f32, 0.88) else @as(f32, 0.78);
+            chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 24) @as(f32, 0.88) else @as(f32, 0.80);
         }
-        const k_star = @min(avail, selectOptimalQ38VerifyKForContext(eff_probs[0..avail], ctx_len, avail));
-        if (k_star > 0) {
+        // Sunk-cost verify latency curve for already-drafted MTP chains (`M=1..9`).
+        const mtp_verify_ms = [9]f64{ 49.0, 50.5, 53.2, 53.6, 54.0, 54.4, 54.8, 55.2, 55.6 };
+        const ctx_extra_ms: f64 = @min(12.0, (@as(f64, @floatFromInt(ctx_len)) / 1024.0) * Q38_VERIFY_CTX_COST_MS_PER_1K);
+        var best_k: usize = 0;
+        var best_rate: f64 = 1.0 / (mtp_verify_ms[0] + ctx_extra_ms);
+        var cum_accept: f64 = 0.0;
+        var prefix_prob: f64 = 1.0;
+        for (0..avail) |i| {
+            prefix_prob *= @as(f64, eff_probs[i]);
+            cum_accept += prefix_prob;
+            const k_cand = i + 1;
+            const rate = (1.0 + cum_accept) / (mtp_verify_ms[k_cand] + ctx_extra_ms);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = k_cand;
+            }
+        }
+        if (best_k > 0) {
             self.early_exit_streak = 0;
-            if (eff_probs[0] >= 0.40 and self.ema_mtp_accepted >= 1.2) return avail;
-            return @min(avail, @max(k_star, @as(usize, 2)));
+            if (eff_probs[0] >= 0.35 and self.ema_mtp_accepted >= 1.0) return avail;
+            return @min(avail, @max(best_k, @as(usize, 2)));
+        }
+        // Keep at least k=1 on HINT8 M=2 unless step-0 probability is truly negligible.
+        if (eff_probs[0] >= 0.08) {
+            self.early_exit_streak = 0;
+            return 1;
         }
         if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
             self.early_exit_streak = 0;
@@ -1259,6 +1306,8 @@ pub const Q38pServeEngine = struct {
         if (self.warmup_stop.load(.acquire)) return;
         if (self.dflash2_session) |*df| {
             df.prewarmQ4() catch {};
+            if (self.warmup_stop.load(.acquire)) return;
+            df.prewarmFastLmHead(self.targetSession().sharedDFlash2Ref()) catch {};
             if (self.warmup_stop.load(.acquire)) return;
         }
         if (self.mtp_session) |*ms| {
@@ -2460,6 +2509,7 @@ pub const Q38pServeEngine = struct {
                             }
                         }
 
+                        var guest_mtp_cur_tok_ingested = false;
                         if (!step_used_suffix and !guest_mtp_ctrl.shouldSkipMtpDraft()) {
                             const max_guest_mtp_k = @min(step_max_k, qwen38.drafter.MAX_MTP_CHAIN_K);
                             const want_k = guest_mtp_ctrl.recommendK(max_guest_mtp_k);
@@ -2482,6 +2532,7 @@ pub const Q38pServeEngine = struct {
                                         mtpGateV2ForContext(guest_mtp_ctrl.ema_mtp_step_acc, target.pos()),
                                     )) |c2_res| {
                                         guest_pending_mtp_refresh.count = 0;
+                                        guest_mtp_cur_tok_ingested = true;
                                         step_mtp_res = c2_res;
                                         const k_take = if (greedy)
                                             c2_res.len
@@ -2499,7 +2550,7 @@ pub const Q38pServeEngine = struct {
                         }
 
                         // Keep guest MTP KV 100% continuous on SAM hits or skipped steps before Target overwrites hiddens!
-                        if (!step_used_mtp) {
+                        if (!step_used_mtp and !guest_mtp_cur_tok_ingested) {
                             if (guest_pending_mtp_refresh.count > 0) {
                                 var batch_toks: [qwen38.drafter.MAX_MTP_REFRESH_TOKENS + 1]u32 = undefined;
                                 const rc = guest_pending_mtp_refresh.count;
@@ -4300,6 +4351,7 @@ pub const Q38pServeEngine = struct {
                         }
                     }
 
+                    var mtp_cur_tok_ingested = false;
                     if (!step_used_header_cache and !step_used_suffix and !main_mtp_ctrl.shouldSkipMtpDraft()) {
                         const mtp_cap = main_mtp_ctrl.recommendK(@min(max_mtp_k, step_max_k));
                         const rf_slots = pending_mtp_refresh.count;
@@ -4322,6 +4374,7 @@ pub const Q38pServeEngine = struct {
                                         mtpGateV2ForContext(main_mtp_ctrl.ema_mtp_step_acc, cur_pos),
                                     )) |c2_res| {
                                         pending_mtp_refresh.count = 0;
+                                        mtp_cur_tok_ingested = true;
                                         step_mtp_res = c2_res;
                                         mtp_saved_pos = c2_res.saved_pos;
                                         const k_take = if (greedy)
@@ -4367,7 +4420,8 @@ pub const Q38pServeEngine = struct {
                     }
 
                     // Keep MTP KV 100% synced on Tier-0 header, Tier-1 SAM, or skipped MTP steps (zero CPU stall!).
-                    if (!step_used_mtp and m.canUseCoarse2LmHead()) {
+                    // Never re-ingest `cur_tok` when `draftCoarse2ChainZeroDriftGatedV2` already advanced `m.pos`!
+                    if (!step_used_mtp and !mtp_cur_tok_ingested and m.canUseCoarse2LmHead()) {
                         if (seed_hid_opt) |seed_hid| {
                             const rc = pending_mtp_refresh.count;
                             if (m.pos + rc + 1 <= m.max_seq) {

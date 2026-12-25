@@ -536,310 +536,75 @@ pub const DFlash2KernelLib = struct {
     nax_f16_q2g64_64x32_f32: ?Pipeline,
     device_supports_nax: bool,
 
-    fn createOptionalPipeline(library: *const Library, name: [:0]const u8) MetalError!?Pipeline {
-        return library.createPipeline(name) catch |err| switch (err) {
-            error.FunctionNotFound => null,
-            else => return err,
-        };
-    }
-
     pub fn init(device: *Device) MetalError!DFlash2KernelLib {
         return initFromData(device, qwen38_dflash2_metallib_bytes);
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!DFlash2KernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
-
-        var dyn_conv2_f32 = try library.createPipeline("dflash2_dyn_conv2_f32");
-        errdefer dyn_conv2_f32.deinit();
-
-        var dyn_conv2_pre_f16 = try library.createPipeline("dflash2_dyn_conv2_pre_f16");
-        errdefer dyn_conv2_pre_f16.deinit();
-
-        var dyn_conv2_post_rmsnorm_dual = try library.createPipeline("dflash2_dyn_conv2_post_rmsnorm_dual");
-        errdefer dyn_conv2_post_rmsnorm_dual.deinit();
-
-        var rmsnorm_dual = try library.createPipeline("dflash2_rmsnorm_dual");
-        errdefer rmsnorm_dual.deinit();
-
-        var qk_rmsnorm_rope_f32 = try library.createPipeline("dflash2_qk_rmsnorm_rope_f32");
-        errdefer qk_rmsnorm_rope_f32.deinit();
-
-        var qk_rmsnorm_rope_hd128_f32 = try library.createPipeline("dflash2_qk_rmsnorm_rope_hd128_f32");
-        errdefer qk_rmsnorm_rope_hd128_f32.deinit();
-
-        var ingest_knorm_rope_append_f16 = try library.createPipeline("dflash2_ingest_knorm_rope_append_f16");
-        errdefer ingest_knorm_rope_append_f16.deinit();
-
-        var ingest_knorm_rope_append_hd128_f16 = try library.createPipeline("dflash2_ingest_knorm_rope_append_hd128_f16");
-        errdefer ingest_knorm_rope_append_hd128_f16.deinit();
-
-        var kv_ring_op_f32 = try library.createPipeline("dflash2_kv_ring_op_f32");
-        errdefer kv_ring_op_f32.deinit();
-
-        var kv_ring_append_f32_to_f16 = try library.createPipeline("dflash2_kv_ring_append_f32_to_f16");
-        errdefer kv_ring_append_f32_to_f16.deinit();
-
-        var kv_ring_copy_f16 = try library.createPipeline("dflash2_kv_ring_copy_f16");
-        errdefer kv_ring_copy_f16.deinit();
-
-        var noncausal_swa_sdpa_f32 = try library.createPipeline("dflash2_noncausal_swa_sdpa_f32");
-        errdefer noncausal_swa_sdpa_f32.deinit();
-
-        var noncausal_swa_sdpa_f16kv = try library.createPipeline("dflash2_noncausal_swa_sdpa_f16kv");
-        errdefer noncausal_swa_sdpa_f16kv.deinit();
+        var lib: DFlash2KernelLib = undefined;
+        lib.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer lib.library.deinit();
 
         const hw_nax = device.info.supports_apple10 and device.info.supports_metal4;
-        var noncausal_swa_sdpa_f16kv_nax_hd128: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_noncausal_swa_sdpa_f16kv_nax_hd128")
-        else
-            null;
-        errdefer if (noncausal_swa_sdpa_f16kv_nax_hd128) |*p| p.deinit();
+        lib.device_supports_nax = hw_nax;
 
-        var noncausal_swa_sdpa_f16kv_nax_hd128_f16out: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_noncausal_swa_sdpa_f16kv_nax_hd128_f16out")
-        else
-            null;
-        errdefer if (noncausal_swa_sdpa_f16kv_nax_hd128_f16out) |*p| p.deinit();
-
-        var noncausal_swa_sdpa_split_combine_f32 = try library.createPipeline("dflash2_noncausal_swa_sdpa_split_combine_f32");
-        errdefer noncausal_swa_sdpa_split_combine_f32.deinit();
-
-        var noncausal_swa_sdpa_split_combine_f16out = try library.createPipeline("dflash2_noncausal_swa_sdpa_split_combine_f16out");
-        errdefer noncausal_swa_sdpa_split_combine_f16out.deinit();
-
-        var topk_f32 = try library.createPipeline("dflash2_topk_f32");
-        errdefer topk_f32.deinit();
-
-        var topk_splitv_stage1_f32 = try library.createPipeline("dflash2_topk_splitv_stage1_f32");
-        errdefer topk_splitv_stage1_f32.deinit();
-
-        var topk_splitv_stage2_f32 = try library.createPipeline("dflash2_topk_splitv_stage2_f32");
-        errdefer topk_splitv_stage2_f32.deinit();
-
-        var concat_taps_f32 = try library.createPipeline("dflash2_concat_taps_f32");
-        errdefer concat_taps_f32.deinit();
-
-        var embed_lookup_a8g64 = try library.createPipeline("dflash2_embed_lookup_a8g64");
-        errdefer embed_lookup_a8g64.deinit();
-
-        var gemv_i8_smallm_f32 = try library.createPipeline("dflash2_gemv_i8_smallm_f32");
-        errdefer gemv_i8_smallm_f32.deinit();
-
-        var nax_f16_i8_16x32_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_i8_16x32_f32")
-        else
-            null;
-        errdefer if (nax_f16_i8_16x32_f32) |*p| p.deinit();
-
-        var nax_f16_i8_32x32_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_i8_32x32_f32")
-        else
-            null;
-        errdefer if (nax_f16_i8_32x32_f32) |*p| p.deinit();
-
-        var nax_f16_i8_qkv_16x32_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_i8_qkv_16x32_f32")
-        else
-            null;
-        errdefer if (nax_f16_i8_qkv_16x32_f32) |*p| p.deinit();
-
-        var nax_f16_i8_qkv_32x32_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_i8_qkv_32x32_f32")
-        else
-            null;
-        errdefer if (nax_f16_i8_qkv_32x32_f32) |*p| p.deinit();
-
-        var nax_f16_i8_swiglu_16x64_f16: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_i8_swiglu_16x64_f16")
-        else
-            null;
-        errdefer if (nax_f16_i8_swiglu_16x64_f16) |*p| p.deinit();
-
-        var nax_f16_i8_swiglu_16x32_sg8_f16: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_i8_swiglu_16x32_sg8_f16")
-        else
-            null;
-        errdefer if (nax_f16_i8_swiglu_16x32_sg8_f16) |*p| p.deinit();
-
-        var nax_f16_i8_swiglu_32x32_sg4_k128_f16: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_i8_swiglu_32x32_sg4_k128_f16")
-        else
-            null;
-        errdefer if (nax_f16_i8_swiglu_32x32_sg4_k128_f16) |*p| p.deinit();
-
-        var nax_i8_w8a8_pc_16x32_sg4_k128_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_i8_w8a8_pc_16x32_sg4_k128_f32")
-        else
-            null;
-        errdefer if (nax_i8_w8a8_pc_16x32_sg4_k128_f32) |*p| p.deinit();
-
-        var nax_i8_w8a8_pc_16x32_sg8_k64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_i8_w8a8_pc_16x32_sg8_k64_f32")
-        else
-            null;
-        errdefer if (nax_i8_w8a8_pc_16x32_sg8_k64_f32) |*p| p.deinit();
-
-        var nax_i8_w8a8_pc_32x32_sg8_k64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_i8_w8a8_pc_32x32_sg8_k64_f32")
-        else
-            null;
-        errdefer if (nax_i8_w8a8_pc_32x32_sg8_k64_f32) |*p| p.deinit();
-
-        var i8_to_q4_g64 = try library.createPipeline("dflash2_i8_to_q4_g64");
-        errdefer i8_to_q4_g64.deinit();
-
-        var i8_to_q2_g64 = try library.createPipeline("dflash2_i8_to_q2_g64");
-        errdefer i8_to_q2_g64.deinit();
-
-        var gemv_q4g64_smallm_f32 = try library.createPipeline("dflash2_gemv_q4g64_smallm_f32");
-        errdefer gemv_q4g64_smallm_f32.deinit();
-
-        var i8_rescore_batch_f32 = try library.createPipeline("dflash2_i8_rescore_batch_f32");
-        errdefer i8_rescore_batch_f32.deinit();
-
-        var rescore_sort_topk_f32 = try library.createPipeline("dflash2_rescore_sort_topk_f32");
-        errdefer rescore_sort_topk_f32.deinit();
-
-        var dyn_conv2_pre_batch_f16 = try library.createPipeline("dflash2_dyn_conv2_pre_batch_f16");
-        errdefer dyn_conv2_pre_batch_f16.deinit();
-
-        var dyn_conv2_post_rmsnorm_dual_batch = try library.createPipeline("dflash2_dyn_conv2_post_rmsnorm_dual_batch");
-        errdefer dyn_conv2_post_rmsnorm_dual_batch.deinit();
-
-        var qk_rmsnorm_rope_hd128_batch_f32 = try library.createPipeline("dflash2_qk_rmsnorm_rope_hd128_batch_f32");
-        errdefer qk_rmsnorm_rope_hd128_batch_f32.deinit();
-
-        var nax_f16_q4g64_16x64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_16x64_f32")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_16x64_f32) |*p| p.deinit();
-
-        var nax_f16_q4g64_32x64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_32x64_f32")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_32x64_f32) |*p| p.deinit();
-
-        var nax_f16_q4g64_qkv_16x64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_qkv_16x64_f32")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_qkv_16x64_f32) |*p| p.deinit();
-
-        var nax_f16_q4g64_qkv_32x64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_qkv_32x64_f32")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_qkv_32x64_f32) |*p| p.deinit();
-
-        var nax_f16_q4g64_swiglu_16x64_f16: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_swiglu_16x64_f16")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_swiglu_16x64_f16) |*p| p.deinit();
-
-        var nax_f16_q4g64_swiglu_32x64_f16: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_swiglu_32x64_f16")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_swiglu_32x64_f16) |*p| p.deinit();
-
-        var nax_f16_q2g64_16x64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q2g64_16x64_f32")
-        else
-            null;
-        errdefer if (nax_f16_q2g64_16x64_f32) |*p| p.deinit();
-
-        var nax_f16_q2g64_32x64_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q2g64_32x64_f32")
-        else
-            null;
-        errdefer if (nax_f16_q2g64_32x64_f32) |*p| p.deinit();
-
-        var nax_f16_q4g64_64x32_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_64x32_f32")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_64x32_f32) |*p| p.deinit();
-
-        var nax_f16_q4g64_qkv_64x32_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_qkv_64x32_f32")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_qkv_64x32_f32) |*p| p.deinit();
-
-        var nax_f16_q4g64_swiglu_64x32_f16: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q4g64_swiglu_64x32_f16")
-        else
-            null;
-        errdefer if (nax_f16_q4g64_swiglu_64x32_f16) |*p| p.deinit();
-
-        var nax_f16_q2g64_64x32_f32: ?Pipeline = if (hw_nax)
-            try createOptionalPipeline(&library, "dflash2_nax_f16_q2g64_64x32_f32")
-        else
-            null;
-        errdefer if (nax_f16_q2g64_64x32_f32) |*p| p.deinit();
-
-        return .{
-            .library = library,
-            .dyn_conv2_f32 = dyn_conv2_f32,
-            .dyn_conv2_pre_f16 = dyn_conv2_pre_f16,
-            .dyn_conv2_post_rmsnorm_dual = dyn_conv2_post_rmsnorm_dual,
-            .rmsnorm_dual = rmsnorm_dual,
-            .qk_rmsnorm_rope_f32 = qk_rmsnorm_rope_f32,
-            .qk_rmsnorm_rope_hd128_f32 = qk_rmsnorm_rope_hd128_f32,
-            .ingest_knorm_rope_append_f16 = ingest_knorm_rope_append_f16,
-            .ingest_knorm_rope_append_hd128_f16 = ingest_knorm_rope_append_hd128_f16,
-            .kv_ring_op_f32 = kv_ring_op_f32,
-            .kv_ring_append_f32_to_f16 = kv_ring_append_f32_to_f16,
-            .kv_ring_copy_f16 = kv_ring_copy_f16,
-            .noncausal_swa_sdpa_f32 = noncausal_swa_sdpa_f32,
-            .noncausal_swa_sdpa_f16kv = noncausal_swa_sdpa_f16kv,
-            .noncausal_swa_sdpa_f16kv_nax_hd128 = noncausal_swa_sdpa_f16kv_nax_hd128,
-            .noncausal_swa_sdpa_f16kv_nax_hd128_f16out = noncausal_swa_sdpa_f16kv_nax_hd128_f16out,
-            .noncausal_swa_sdpa_split_combine_f32 = noncausal_swa_sdpa_split_combine_f32,
-            .noncausal_swa_sdpa_split_combine_f16out = noncausal_swa_sdpa_split_combine_f16out,
-            .topk_f32 = topk_f32,
-            .topk_splitv_stage1_f32 = topk_splitv_stage1_f32,
-            .topk_splitv_stage2_f32 = topk_splitv_stage2_f32,
-            .concat_taps_f32 = concat_taps_f32,
-            .embed_lookup_a8g64 = embed_lookup_a8g64,
-            .gemv_i8_smallm_f32 = gemv_i8_smallm_f32,
-            .nax_f16_i8_16x32_f32 = nax_f16_i8_16x32_f32,
-            .nax_f16_i8_32x32_f32 = nax_f16_i8_32x32_f32,
-            .nax_f16_i8_qkv_16x32_f32 = nax_f16_i8_qkv_16x32_f32,
-            .nax_f16_i8_qkv_32x32_f32 = nax_f16_i8_qkv_32x32_f32,
-            .nax_f16_i8_swiglu_16x64_f16 = nax_f16_i8_swiglu_16x64_f16,
-            .nax_f16_i8_swiglu_16x32_sg8_f16 = nax_f16_i8_swiglu_16x32_sg8_f16,
-            .nax_f16_i8_swiglu_32x32_sg4_k128_f16 = nax_f16_i8_swiglu_32x32_sg4_k128_f16,
-            .nax_i8_w8a8_pc_16x32_sg4_k128_f32 = nax_i8_w8a8_pc_16x32_sg4_k128_f32,
-            .nax_i8_w8a8_pc_16x32_sg8_k64_f32 = nax_i8_w8a8_pc_16x32_sg8_k64_f32,
-            .nax_i8_w8a8_pc_32x32_sg8_k64_f32 = nax_i8_w8a8_pc_32x32_sg8_k64_f32,
-            .i8_to_q4_g64 = i8_to_q4_g64,
-            .i8_to_q2_g64 = i8_to_q2_g64,
-            .gemv_q4g64_smallm_f32 = gemv_q4g64_smallm_f32,
-            .i8_rescore_batch_f32 = i8_rescore_batch_f32,
-            .rescore_sort_topk_f32 = rescore_sort_topk_f32,
-            .dyn_conv2_pre_batch_f16 = dyn_conv2_pre_batch_f16,
-            .dyn_conv2_post_rmsnorm_dual_batch = dyn_conv2_post_rmsnorm_dual_batch,
-            .qk_rmsnorm_rope_hd128_batch_f32 = qk_rmsnorm_rope_hd128_batch_f32,
-            .nax_f16_q4g64_16x64_f32 = nax_f16_q4g64_16x64_f32,
-            .nax_f16_q4g64_32x64_f32 = nax_f16_q4g64_32x64_f32,
-            .nax_f16_q4g64_qkv_16x64_f32 = nax_f16_q4g64_qkv_16x64_f32,
-            .nax_f16_q4g64_qkv_32x64_f32 = nax_f16_q4g64_qkv_32x64_f32,
-            .nax_f16_q4g64_swiglu_16x64_f16 = nax_f16_q4g64_swiglu_16x64_f16,
-            .nax_f16_q4g64_swiglu_32x64_f16 = nax_f16_q4g64_swiglu_32x64_f16,
-            .nax_f16_q2g64_16x64_f32 = nax_f16_q2g64_16x64_f32,
-            .nax_f16_q2g64_32x64_f32 = nax_f16_q2g64_32x64_f32,
-            .nax_f16_q4g64_64x32_f32 = nax_f16_q4g64_64x32_f32,
-            .nax_f16_q4g64_qkv_64x32_f32 = nax_f16_q4g64_qkv_64x32_f32,
-            .nax_f16_q4g64_swiglu_64x32_f16 = nax_f16_q4g64_swiglu_64x32_f16,
-            .nax_f16_q2g64_64x32_f32 = nax_f16_q2g64_64x32_f32,
-            .device_supports_nax = hw_nax,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "dflash2_dyn_conv2_f32", .dst_req = &lib.dyn_conv2_f32 },
+            .{ .fn_name = "dflash2_dyn_conv2_pre_f16", .dst_req = &lib.dyn_conv2_pre_f16 },
+            .{ .fn_name = "dflash2_dyn_conv2_post_rmsnorm_dual", .dst_req = &lib.dyn_conv2_post_rmsnorm_dual },
+            .{ .fn_name = "dflash2_rmsnorm_dual", .dst_req = &lib.rmsnorm_dual },
+            .{ .fn_name = "dflash2_qk_rmsnorm_rope_f32", .dst_req = &lib.qk_rmsnorm_rope_f32 },
+            .{ .fn_name = "dflash2_qk_rmsnorm_rope_hd128_f32", .dst_req = &lib.qk_rmsnorm_rope_hd128_f32 },
+            .{ .fn_name = "dflash2_ingest_knorm_rope_append_f16", .dst_req = &lib.ingest_knorm_rope_append_f16 },
+            .{ .fn_name = "dflash2_ingest_knorm_rope_append_hd128_f16", .dst_req = &lib.ingest_knorm_rope_append_hd128_f16 },
+            .{ .fn_name = "dflash2_kv_ring_op_f32", .dst_req = &lib.kv_ring_op_f32 },
+            .{ .fn_name = "dflash2_kv_ring_append_f32_to_f16", .dst_req = &lib.kv_ring_append_f32_to_f16 },
+            .{ .fn_name = "dflash2_kv_ring_copy_f16", .dst_req = &lib.kv_ring_copy_f16 },
+            .{ .fn_name = "dflash2_noncausal_swa_sdpa_f32", .dst_req = &lib.noncausal_swa_sdpa_f32 },
+            .{ .fn_name = "dflash2_noncausal_swa_sdpa_f16kv", .dst_req = &lib.noncausal_swa_sdpa_f16kv },
+            .{ .fn_name = "dflash2_noncausal_swa_sdpa_f16kv_nax_hd128", .dst_opt = &lib.noncausal_swa_sdpa_f16kv_nax_hd128, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_noncausal_swa_sdpa_f16kv_nax_hd128_f16out", .dst_opt = &lib.noncausal_swa_sdpa_f16kv_nax_hd128_f16out, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_noncausal_swa_sdpa_split_combine_f32", .dst_req = &lib.noncausal_swa_sdpa_split_combine_f32 },
+            .{ .fn_name = "dflash2_noncausal_swa_sdpa_split_combine_f16out", .dst_req = &lib.noncausal_swa_sdpa_split_combine_f16out },
+            .{ .fn_name = "dflash2_topk_f32", .dst_req = &lib.topk_f32 },
+            .{ .fn_name = "dflash2_topk_splitv_stage1_f32", .dst_req = &lib.topk_splitv_stage1_f32 },
+            .{ .fn_name = "dflash2_topk_splitv_stage2_f32", .dst_req = &lib.topk_splitv_stage2_f32 },
+            .{ .fn_name = "dflash2_concat_taps_f32", .dst_req = &lib.concat_taps_f32 },
+            .{ .fn_name = "dflash2_embed_lookup_a8g64", .dst_req = &lib.embed_lookup_a8g64 },
+            .{ .fn_name = "dflash2_gemv_i8_smallm_f32", .dst_req = &lib.gemv_i8_smallm_f32 },
+            .{ .fn_name = "dflash2_nax_f16_i8_16x32_f32", .dst_opt = &lib.nax_f16_i8_16x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_i8_32x32_f32", .dst_opt = &lib.nax_f16_i8_32x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_i8_qkv_16x32_f32", .dst_opt = &lib.nax_f16_i8_qkv_16x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_i8_qkv_32x32_f32", .dst_opt = &lib.nax_f16_i8_qkv_32x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_i8_swiglu_16x64_f16", .dst_opt = &lib.nax_f16_i8_swiglu_16x64_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_i8_swiglu_16x32_sg8_f16", .dst_opt = &lib.nax_f16_i8_swiglu_16x32_sg8_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_i8_swiglu_32x32_sg4_k128_f16", .dst_opt = &lib.nax_f16_i8_swiglu_32x32_sg4_k128_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_i8_w8a8_pc_16x32_sg4_k128_f32", .dst_opt = &lib.nax_i8_w8a8_pc_16x32_sg4_k128_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_i8_w8a8_pc_16x32_sg8_k64_f32", .dst_opt = &lib.nax_i8_w8a8_pc_16x32_sg8_k64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_i8_w8a8_pc_32x32_sg8_k64_f32", .dst_opt = &lib.nax_i8_w8a8_pc_32x32_sg8_k64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_i8_to_q4_g64", .dst_req = &lib.i8_to_q4_g64 },
+            .{ .fn_name = "dflash2_i8_to_q2_g64", .dst_req = &lib.i8_to_q2_g64 },
+            .{ .fn_name = "dflash2_gemv_q4g64_smallm_f32", .dst_req = &lib.gemv_q4g64_smallm_f32 },
+            .{ .fn_name = "dflash2_i8_rescore_batch_f32", .dst_req = &lib.i8_rescore_batch_f32 },
+            .{ .fn_name = "dflash2_rescore_sort_topk_f32", .dst_req = &lib.rescore_sort_topk_f32 },
+            .{ .fn_name = "dflash2_dyn_conv2_pre_batch_f16", .dst_req = &lib.dyn_conv2_pre_batch_f16 },
+            .{ .fn_name = "dflash2_dyn_conv2_post_rmsnorm_dual_batch", .dst_req = &lib.dyn_conv2_post_rmsnorm_dual_batch },
+            .{ .fn_name = "dflash2_qk_rmsnorm_rope_hd128_batch_f32", .dst_req = &lib.qk_rmsnorm_rope_hd128_batch_f32 },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_16x64_f32", .dst_opt = &lib.nax_f16_q4g64_16x64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_32x64_f32", .dst_opt = &lib.nax_f16_q4g64_32x64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_qkv_16x64_f32", .dst_opt = &lib.nax_f16_q4g64_qkv_16x64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_qkv_32x64_f32", .dst_opt = &lib.nax_f16_q4g64_qkv_32x64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_swiglu_16x64_f16", .dst_opt = &lib.nax_f16_q4g64_swiglu_16x64_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_swiglu_32x64_f16", .dst_opt = &lib.nax_f16_q4g64_swiglu_32x64_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q2g64_16x64_f32", .dst_opt = &lib.nax_f16_q2g64_16x64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q2g64_32x64_f32", .dst_opt = &lib.nax_f16_q2g64_32x64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_64x32_f32", .dst_opt = &lib.nax_f16_q4g64_64x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_qkv_64x32_f32", .dst_opt = &lib.nax_f16_q4g64_qkv_64x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_swiglu_64x32_f16", .dst_opt = &lib.nax_f16_q4g64_swiglu_64x32_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q2g64_64x32_f32", .dst_opt = &lib.nax_f16_q2g64_64x32_f32, .enabled = hw_nax },
         };
+        try Pipeline.initManyParallel(device, &lib.library, &jobs);
+        return lib;
     }
 
     pub fn deinit(self: *DFlash2KernelLib) void {
@@ -6558,6 +6323,16 @@ pub const DFlash2MetalSession = struct {
         try self.ensureQ4Body();
     }
 
+    /// Pre-builds the Q2/Q4 fast `lm_head` rescore cache off Request 1's critical path
+    /// so compact/medium/full draft tiers hit pre-quantized GPU weights immediately.
+    pub fn prewarmFastLmHead(self: *DFlash2MetalSession, target_shared: TargetSharedRef) MetalError!void {
+        const cfg = self.weights.config;
+        const d = cfg.hidden_size;
+        const full_range = resolveDraftVocabRange(cfg.vocab_size, cfg.selector_top_k, d, target_shared, .full);
+        const min_rows = @max(@as(usize, 16), cfg.block_size);
+        try self.ensureFastLmHead(target_shared, full_range, min_rows, self.lm_x_rot != null);
+    }
+
     fn ensureQ4Body(self: *DFlash2MetalSession) DFlash2Error!void {
         if (!self.use_q4_body or self.q4_body != null) return;
         self.q4_body = try DFlash2Q4Body.buildFromI8Weights(self.allocator, self.device, self.dflash2_kernels, self.weights);
@@ -6581,7 +6356,7 @@ pub const DFlash2MetalSession = struct {
         return switch (self.fast_lm_head_mode) {
             .disabled => .disabled,
             .auto => blk: {
-                if (d < 1024 or cfg.vocab_size < 65_536 or v_range.prefix < 98_304) break :blk .disabled;
+                if (d < 1024 or cfg.vocab_size < 65_536 or v_range.prefix < 65_536) break :blk .disabled;
                 if (self.dflash2_kernels.hasNaxQ2()) break :blk .q2_rescore;
                 if (self.dflash2_kernels.hasNaxQ4M16()) break :blk .q4_rescore;
                 break :blk .disabled;

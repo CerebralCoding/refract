@@ -287,7 +287,7 @@ pub const MtpCpuSession = struct {
 
 pub const MAX_MTP_CHAIN_K: usize = 8;
 pub const MAX_MTP_REFRESH_TOKENS: usize = 16;
-pub const MTP_SPARSE_TOP_K: usize = 32;
+pub const MTP_SPARSE_TOP_K: usize = 128;
 pub const MTP_PREFILL_CHUNK: usize = 256;
 pub const MTP_MAX_PREFIX_CHECKPOINTS: usize = Qwen38HybridPhotonSession.MAX_PREFIX_CHECKPOINTS;
 pub const MTP_MAX_BATCH_SLOTS: usize = Qwen38HybridPhotonSession.MAX_BATCH_SLOTS;
@@ -2458,7 +2458,14 @@ pub const MtpMetalSession = struct {
         const d = cfg.hidden_size;
         const d_bytes: u64 = @intCast(d * @sizeOf(f32));
         const lm = self.target_weights.lm_head.?.i8;
-        const cand_k: usize = @min(@as(usize, MTP_SPARSE_TOP_K), cfg.vocab_size);
+        var any_stochastic = false;
+        for (samplings) |sc| {
+            if (sc.mode != .greedy) {
+                any_stochastic = true;
+                break;
+            }
+        }
+        const cand_k: usize = @min(if (any_stochastic) @as(usize, 64) else @as(usize, 32), cfg.vocab_size);
 
         var br_slots: [MTP_MAX_BATCH_SLOTS]usize = undefined;
         var br_ropes: [MTP_MAX_BATCH_SLOTS]usize = undefined;
@@ -2778,7 +2785,14 @@ pub const MtpMetalSession = struct {
         const d = cfg.hidden_size;
         const d_bytes: u64 = @intCast(d * @sizeOf(f32));
         const lm = self.target_weights.lm_head.?.i8;
-        const cand_k: usize = @min(@as(usize, MTP_SPARSE_TOP_K), cfg.vocab_size);
+        var any_stochastic = false;
+        for (samplings) |sc| {
+            if (sc.mode != .greedy) {
+                any_stochastic = true;
+                break;
+            }
+        }
+        const cand_k: usize = @min(if (any_stochastic) @as(usize, 64) else @as(usize, 32), cfg.vocab_size);
 
         var total_refresh_toks: usize = 0;
         var slot_pack_off: [MTP_MAX_BATCH_SLOTS]usize = @splat(0);
@@ -3642,7 +3656,7 @@ pub const MtpMetalSession = struct {
         const lm = self.target_weights.lm_head.?.i8;
         const greedy = (sampling_cfg.mode == .greedy);
         const step_kv_base = self.pos + pre_slots;
-        const cand_k: usize = @min(@as(usize, MTP_SPARSE_TOP_K), cfg.vocab_size);
+        const cand_k: usize = @min(if (greedy) @as(usize, 32) else @as(usize, 64), cfg.vocab_size);
         const out_top_k: usize = if (greedy)
             1
         else if (sampling_cfg.top_k) |tk|

@@ -1248,10 +1248,13 @@ pub const Qwen38KernelLib = struct {
             8 => &self.gdn_conv_step_multi_pingpong_hd128_m8_f32,
             else => &self.gdn_conv_step_multi_pingpong_hd128_m9to17_f32,
         };
+        const use_dvsplit = (seq_len <= 4);
+        const grid_x: u64 = if (use_dvsplit) @intCast(num_v_heads * 4) else @intCast(num_v_heads);
+        const tg_x: u64 = if (use_dvsplit) 128 else 512;
         try enc.dispatchThreadgroups(
             pipe,
-            .{ @intCast(num_v_heads), 1, 1 },
-            .{ 512, 1, 1 },
+            .{ grid_x, 1, 1 },
+            .{ tg_x, 1, 1 },
             &.{
                 qkv_in.binding(0),
                 conv_w.binding(1),
@@ -2725,7 +2728,7 @@ pub const Qwen38KernelLib = struct {
         min_p: f32,
         u_rand: f32,
     ) MetalError!void {
-        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) return error.InvalidThreadgroupSize;
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 128) return error.InvalidThreadgroupSize;
         const c_params = Coarse2LmHeadParams{
             .vocab_size = try checkedU32(vocab_size),
             .d = try checkedU32(d),
@@ -2821,7 +2824,7 @@ pub const Qwen38KernelLib = struct {
         min_top1_prob: f32,
         min_cum_prob: f32,
     ) MetalError!void {
-        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) return error.InvalidThreadgroupSize;
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 128) return error.InvalidThreadgroupSize;
         const w_params = Coarse2WindowParams{
             .vocab_size = try checkedU32(vocab_size),
             .d = try checkedU32(d),
@@ -2935,7 +2938,7 @@ pub const Qwen38KernelLib = struct {
         step_draft_ms: f32,
         next_verify_delta_ms: f32,
     ) MetalError!void {
-        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) return error.InvalidThreadgroupSize;
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 128) return error.InvalidThreadgroupSize;
         const w_params = Coarse2WindowParams{
             .vocab_size = try checkedU32(vocab_size),
             .d = try checkedU32(d),
@@ -3302,7 +3305,7 @@ pub const Qwen38KernelLib = struct {
         tail_start: usize,
         step_idx: usize,
     ) MetalError!void {
-        if (batch_size == 0 or batch_size > 8 or vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 32) {
+        if (batch_size == 0 or batch_size > 8 or vocab_size == 0 or d == 0 or (d % 64) != 0 or cand_k == 0 or cand_k > 128) {
             return error.InvalidThreadgroupSize;
         }
         const wp = Coarse2BatchWindowParams{
@@ -6058,7 +6061,7 @@ pub const SessionMemoryReport = struct {
 
 pub const Qwen38MetalSession = struct {
     pub const MAX_TAP_LAYERS: usize = 8;
-    pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
+    pub const MAX_PREFIX_CHECKPOINTS: usize = 8;
     pub const TOPK_SPLITV_SPLITS: usize = @import("gdn_metal.zig").TOPK_SPLITV_SPLITS;
     pub const TOPK_SPLITV_MAX_K: usize = @import("gdn_metal.zig").TOPK_SPLITV_MAX_K;
     pub const MAX_GPU_PENALTY_BASE: usize = @import("gdn_metal.zig").MAX_GPU_PENALTY_BASE;
