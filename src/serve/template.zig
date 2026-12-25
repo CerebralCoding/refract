@@ -846,8 +846,8 @@ fn renderTemplateOnce(
                 if (trimmed_args.len > 0) {
                     // `std.json.ObjectMap` (`StringArrayHashMap`) + `jinja.JDict` preserve exact JSON key order
                     // so multi-turn tool-call prefixes remain 100% KV-cache-hot.
-                    if (std.json.parseFromSlice(std.json.Value, ca, trimmed_args, .{ .duplicate_field_behavior = .use_last })) |parsed_args| {
-                        const jv = try jinja.valueFromJson(ca, parsed_args.value, .assistant);
+                    if (std.json.parseFromSliceLeaky(std.json.Value, ca, trimmed_args, .{ .duplicate_field_behavior = .use_last })) |parsed_args| {
+                        const jv = try jinja.valueFromJsonBorrowed(ca, parsed_args, .assistant);
                         try fn_dict.putStr(ca, "arguments", jv);
                     } else |_| {
                         try fn_dict.putStr(ca, "arguments", .{ .string = jinja.JString.fromOrigin(tc.arguments, .assistant) });
@@ -872,16 +872,17 @@ fn renderTemplateOnce(
     if (tools.len > 0) {
         const tool_list = try ca.create(jinja.JList);
         tool_list.* = .{};
+        try tool_list.items.ensureTotalCapacity(ca, tools.len);
         for (tools) |tool| {
             if (tool.raw_value) |rv| {
-                try tool_list.items.append(ca, try jinja.valueFromJson(ca, rv, .input));
+                tool_list.items.appendAssumeCapacity(try jinja.valueFromJsonBorrowed(ca, rv, .input));
                 continue;
             }
             if (tool.raw_json) |raw| {
                 const trimmed_raw = std.mem.trim(u8, raw, " \t\r\n");
                 if (trimmed_raw.len > 0) {
-                    if (std.json.parseFromSlice(std.json.Value, ca, trimmed_raw, .{})) |parsed_raw| {
-                        try tool_list.items.append(ca, try jinja.valueFromJson(ca, parsed_raw.value, .input));
+                    if (std.json.parseFromSliceLeaky(std.json.Value, ca, trimmed_raw, .{})) |parsed_raw| {
+                        tool_list.items.appendAssumeCapacity(try jinja.valueFromJsonBorrowed(ca, parsed_raw, .input));
                         continue;
                     } else |_| {}
                 }
@@ -898,8 +899,8 @@ fn renderTemplateOnce(
 
             const trimmed_p = std.mem.trim(u8, tool.parameters_json, " \t\r\n");
             if (trimmed_p.len > 0) {
-                if (std.json.parseFromSlice(std.json.Value, ca, trimmed_p, .{})) |parsed_p| {
-                    try fd.putStr(ca, "parameters", try jinja.valueFromJson(ca, parsed_p.value, .input));
+                if (std.json.parseFromSliceLeaky(std.json.Value, ca, trimmed_p, .{})) |parsed_p| {
+                    try fd.putStr(ca, "parameters", try jinja.valueFromJsonBorrowed(ca, parsed_p, .input));
                 } else |_| {
                     const empty_d = try ca.create(jinja.JDict);
                     empty_d.* = .{};
@@ -912,7 +913,7 @@ fn renderTemplateOnce(
             }
 
             try td.putStr(ca, "function", .{ .dict = fd });
-            try tool_list.items.append(ca, .{ .dict = td });
+            tool_list.items.appendAssumeCapacity(.{ .dict = td });
         }
         try ctx.putStr(ca, "tools", .{ .list = tool_list });
     }

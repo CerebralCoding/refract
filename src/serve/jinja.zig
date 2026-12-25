@@ -234,7 +234,6 @@ pub const JRange = struct {
     step: i64,
 
     pub fn length(self: JRange) usize {
-        @setRuntimeSafety(true);
         const start128: i128 = self.start;
         const stop128: i128 = self.stop;
         const step128: i128 = self.step;
@@ -253,7 +252,6 @@ pub const JRange = struct {
     }
 
     pub fn itemAt(self: JRange, idx: usize) i64 {
-        @setRuntimeSafety(true);
         const v: i128 = @as(i128, self.start) + @as(i128, @intCast(idx)) * @as(i128, self.step);
         return @intCast(v);
     }
@@ -327,13 +325,32 @@ fn isZeroDecimal(s: []const u8) bool {
 }
 
 /// Converts a parsed `std.json.Value` into a Jinja `Value` allocated inside `arena`,
-/// tagging all leaf strings with `origin` so provenance flows cleanly from inputs.
+/// copying leaf strings so the result outlives the source `std.json.Value`.
 pub fn valueFromJson(
     arena: std.mem.Allocator,
     jval: std.json.Value,
     origin: Origin,
 ) std.mem.Allocator.Error!Value {
-    @setRuntimeSafety(true);
+    return valueFromJsonImpl(arena, jval, origin, true);
+}
+
+/// Converts a parsed `std.json.Value` into a Jinja `Value` allocated inside `arena`,
+/// borrowing leaf string/key slices directly (zero string dupes; caller guarantees
+/// `jval`'s backing buffers outlive `arena` / the render call).
+pub fn valueFromJsonBorrowed(
+    arena: std.mem.Allocator,
+    jval: std.json.Value,
+    origin: Origin,
+) std.mem.Allocator.Error!Value {
+    return valueFromJsonImpl(arena, jval, origin, false);
+}
+
+fn valueFromJsonImpl(
+    arena: std.mem.Allocator,
+    jval: std.json.Value,
+    origin: Origin,
+    comptime copy_strings: bool,
+) std.mem.Allocator.Error!Value {
     return switch (jval) {
         .null => .none,
         .bool => |b| .{ .bool_val = b },
@@ -347,27 +364,32 @@ pub fn valueFromJson(
                     const f = std.fmt.parseFloat(f64, s) catch 0.0;
                     break :blk .{ .float = f };
                 }
-                const dup = try arena.dupe(u8, s);
-                break :blk .{ .bigint = dup };
+                const str = if (copy_strings) try arena.dupe(u8, s) else s;
+                break :blk .{ .bigint = str };
             }
         },
-        .string => |s| .{ .string = JString.fromOrigin(try arena.dupe(u8, s), origin) },
+        .string => |s| .{ .string = JString.fromOrigin(if (copy_strings) try arena.dupe(u8, s) else s, origin) },
         .array => |arr| blk: {
             const list = try arena.create(JList);
             list.* = .{};
             try list.items.ensureTotalCapacity(arena, arr.items.len);
             for (arr.items) |elem| {
-                list.items.appendAssumeCapacity(try valueFromJson(arena, elem, origin));
+                list.items.appendAssumeCapacity(try valueFromJsonImpl(arena, elem, origin, copy_strings));
             }
             break :blk .{ .list = list };
         },
         .object => |obj| blk: {
             const dict = try arena.create(JDict);
             dict.* = .{};
+            const n = obj.count();
+            if (n > 0) {
+                try dict.entries.ensureTotalCapacity(arena, n);
+                try dict.str_index.ensureTotalCapacity(arena, @intCast(n));
+            }
             var it = obj.iterator();
             while (it.next()) |kv| {
-                const k = try arena.dupe(u8, kv.key_ptr.*);
-                const v = try valueFromJson(arena, kv.value_ptr.*, origin);
+                const k = if (copy_strings) try arena.dupe(u8, kv.key_ptr.*) else kv.key_ptr.*;
+                const v = try valueFromJsonImpl(arena, kv.value_ptr.*, origin, copy_strings);
                 try dict.put(arena, .{ .string = JString.fromOrigin(k, origin) }, v);
             }
             break :blk .{ .dict = dict };
@@ -400,7 +422,6 @@ const MeteredAllocator = struct {
     };
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        @setRuntimeSafety(true);
         const self: *MeteredAllocator = @ptrCast(@alignCast(ctx));
         const next_used = std.math.add(usize, self.used, len) catch {
             self.exceeded = true;
@@ -416,7 +437,6 @@ const MeteredAllocator = struct {
     }
 
     fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        @setRuntimeSafety(true);
         const self: *MeteredAllocator = @ptrCast(@alignCast(ctx));
         if (new_len > memory.len) {
             const delta = new_len - memory.len;
@@ -438,7 +458,6 @@ const MeteredAllocator = struct {
     }
 
     fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        @setRuntimeSafety(true);
         const self: *MeteredAllocator = @ptrCast(@alignCast(ctx));
         if (new_len > memory.len) {
             const delta = new_len - memory.len;
@@ -496,7 +515,6 @@ const Utf8Char = struct {
 };
 
 fn decodeUtf8At(bytes: []const u8, pos: usize) Utf8Char {
-    @setRuntimeSafety(true);
     if (pos >= bytes.len) return .{ .cp = 0, .len = 0, .valid = false };
     const seq_len = std.unicode.utf8ByteSequenceLength(bytes[pos]) catch {
         return .{ .cp = bytes[pos], .len = 1, .valid = false };
@@ -575,7 +593,6 @@ fn kmpFind(
     steps: *usize,
     max_steps: usize,
 ) Error!?usize {
-    @setRuntimeSafety(true);
     if (start_pos > haystack.len) return null;
     if (needle.len == 0) return start_pos;
     if (needle.len > haystack.len - start_pos) return null;
@@ -664,7 +681,6 @@ fn stableMergeSort(
     ctx: Ctx,
     comptime lessThan: fn (Ctx, T, T) Error!bool,
 ) Error!void {
-    @setRuntimeSafety(true);
     if (items.len <= 1) return;
     const scratch = try arena.alloc(T, items.len);
     var width: usize = 1;
@@ -715,7 +731,6 @@ const OutputWriter = struct {
     single_js: ?JString = null,
 
     fn appendSliceRaw(self: *OutputWriter, data: []const u8, origin: Origin) Error!void {
-        @setRuntimeSafety(true);
         if (data.len == 0) return;
         const new_len = std.math.add(usize, self.bytes.items.len, data.len) catch return error.OutputLimitExceeded;
         if (new_len > self.max_bytes) return error.OutputLimitExceeded;
@@ -732,7 +747,6 @@ const OutputWriter = struct {
     }
 
     fn appendJStringRaw(self: *OutputWriter, js: JString) Error!void {
-        @setRuntimeSafety(true);
         if (js.bytes.len == 0) return;
         if (js.runs.len == 0) {
             try self.appendSliceRaw(js.bytes, js.uniform_origin);
@@ -762,7 +776,6 @@ const OutputWriter = struct {
     }
 
     fn appendSlice(self: *OutputWriter, data: []const u8, origin: Origin) Error!void {
-        @setRuntimeSafety(true);
         if (data.len == 0) return;
         if (self.bytes.items.len == 0 and self.single_js == null) {
             if (data.len > self.max_bytes) return error.OutputLimitExceeded;
@@ -774,7 +787,6 @@ const OutputWriter = struct {
     }
 
     fn appendJString(self: *OutputWriter, js: JString) Error!void {
-        @setRuntimeSafety(true);
         if (js.bytes.len == 0) return;
         if (self.bytes.items.len == 0 and self.single_js == null) {
             if (js.bytes.len > self.max_bytes) return error.OutputLimitExceeded;
@@ -790,7 +802,6 @@ const OutputWriter = struct {
     }
 
     fn toJString(self: *OutputWriter) Error!JString {
-        @setRuntimeSafety(true);
         if (self.single_js) |js| {
             return .{
                 .bytes = js.bytes,
@@ -820,7 +831,6 @@ const OutputWriter = struct {
 };
 
 fn sliceJStringBytes(arena: std.mem.Allocator, s: JString, b_start: usize, b_end: usize) Error!JString {
-    @setRuntimeSafety(true);
     const start = @min(b_start, s.bytes.len);
     const end = @min(@max(b_end, start), s.bytes.len);
     const sub = s.bytes[start..end];
@@ -852,7 +862,6 @@ fn sliceJStringBytes(arena: std.mem.Allocator, s: JString, b_start: usize, b_end
 }
 
 fn concatJStrings(arena: std.mem.Allocator, a: JString, b: JString, max_len: usize) Error!JString {
-    @setRuntimeSafety(true);
     if (a.bytes.len == 0) return b;
     if (b.bytes.len == 0) return a;
     const total = std.math.add(usize, a.bytes.len, b.bytes.len) catch return error.OutputLimitExceeded;
@@ -953,7 +962,6 @@ const Lexer = struct {
     }
 
     fn tokenize(self: *Lexer) Error![]const Token {
-        @setRuntimeSafety(true);
         while (self.pos < self.src.len) {
             try self.bumpStep();
             // Scan raw text until next `{{`, `{%`, `{#`.
@@ -1109,7 +1117,6 @@ const Lexer = struct {
     }
 
     fn lexTagBody(self: *Lexer, is_block: bool) Error!void {
-        @setRuntimeSafety(true);
         const close_first: u8 = if (is_block) '%' else '}';
         while (self.pos < self.src.len) {
             try self.bumpStep();
@@ -1251,7 +1258,6 @@ const Lexer = struct {
     }
 
     fn lexStringLiteral(self: *Lexer, quote: u8) Error![]const u8 {
-        @setRuntimeSafety(true);
         _ = self.advanceByte(); // consume opening quote
         var out: std.ArrayList(u8) = .empty;
         while (self.pos < self.src.len) {
@@ -1331,7 +1337,6 @@ const Lexer = struct {
     }
 
     fn lexNumber(self: *Lexer, tok_line: usize, tok_col: usize) Error!void {
-        @setRuntimeSafety(true);
         const start = self.pos;
         var is_float = false;
         var base: u8 = 10;
@@ -1613,6 +1618,7 @@ pub const Stmt = struct {
             filter_cond: ?*const Expr,
             body: []const Stmt,
             else_body: []const Stmt,
+            can_reuse_frame: bool = false,
         },
         break_stmt,
         continue_stmt,
@@ -1738,7 +1744,6 @@ const Parser = struct {
     }
 
     fn parseBlock(self: *Parser, stop_keywords: []const []const u8) Error![]const Stmt {
-        @setRuntimeSafety(true);
         if (self.depth >= self.limits.max_parse_depth) return error.RecursionLimitExceeded;
         self.depth += 1;
         defer self.depth -= 1;
@@ -1805,7 +1810,6 @@ const Parser = struct {
     }
 
     fn parseStatement(self: *Parser) Error!Stmt {
-        @setRuntimeSafety(true);
         const start = try self.expect(.block_start);
         const kw = try self.expect(.ident);
 
@@ -1934,8 +1938,75 @@ const Parser = struct {
                     .filter_cond = filter_cond,
                     .body = body,
                     .else_body = else_body,
+                    .can_reuse_frame = stmtsCanReuseLoopFrame(body),
                 },
             },
+        };
+    }
+
+    fn stmtsCanReuseLoopFrame(stmts: []const Stmt) bool {
+        for (stmts) |*s| {
+            switch (s.node) {
+                .macro_stmt, .call_stmt => return false,
+                .if_stmt => |is| {
+                    for (is.branches) |br| {
+                        if (!stmtsCanReuseLoopFrame(br.body)) return false;
+                    }
+                    if (!stmtsCanReuseLoopFrame(is.else_body)) return false;
+                },
+                .for_stmt => |fs| {
+                    if (!stmtsCanReuseLoopFrame(fs.body)) return false;
+                    if (!stmtsCanReuseLoopFrame(fs.else_body)) return false;
+                },
+                .set_assign => |sa| {
+                    if (sa.target == .attr and exprMentionsBareLoop(sa.value)) return false;
+                },
+                .set_block => |sb| {
+                    if (!stmtsCanReuseLoopFrame(sb.body)) return false;
+                },
+                .filter_stmt => |fl| {
+                    if (!stmtsCanReuseLoopFrame(fl.body)) return false;
+                },
+                .generation_stmt => |body| {
+                    if (!stmtsCanReuseLoopFrame(body)) return false;
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
+
+    fn exprMentionsBareLoop(e: *const Expr) bool {
+        return switch (e.node) {
+            .ident => |name| std.mem.eql(u8, name, "loop"),
+            .getattr => |g| {
+                // `loop.index` / `loop.first` etc. reads a primitive/item, never escapes the `loop` dict itself.
+                if (g.obj.node == .ident and std.mem.eql(u8, g.obj.node.ident, "loop")) return false;
+                return exprMentionsBareLoop(g.obj);
+            },
+            .list, .tuple => |elems| blk: {
+                for (elems) |el| if (exprMentionsBareLoop(el)) break :blk true;
+                break :blk false;
+            },
+            .dict => |pairs| blk: {
+                for (pairs) |p| if (exprMentionsBareLoop(p.key) or exprMentionsBareLoop(p.value)) break :blk true;
+                break :blk false;
+            },
+            .ternary => |t| exprMentionsBareLoop(t.true_expr) or (if (t.false_expr) |fe| exprMentionsBareLoop(fe) else false),
+            .binary => |b| exprMentionsBareLoop(b.lhs) or exprMentionsBareLoop(b.rhs),
+            .call => |c| blk: {
+                for (c.args) |a| {
+                    const ae = switch (a) {
+                        .positional => |pe| pe,
+                        .keyword => |kw| kw.value,
+                        .star => |se| se,
+                        .double_star => |dse| dse,
+                    };
+                    if (exprMentionsBareLoop(ae)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
         };
     }
 
@@ -2119,7 +2190,6 @@ const Parser = struct {
 
     // Precedence: ternary < or < and < not < compare/test < ~ < +/- < * / % < unary < filter | < postfix < primary
     fn parseExpr(self: *Parser) Error!*const Expr {
-        @setRuntimeSafety(true);
         if (self.depth >= self.limits.max_parse_depth) return error.RecursionLimitExceeded;
         self.depth += 1;
         defer self.depth -= 1;
@@ -2740,7 +2810,6 @@ pub const Template = struct {
     facts: Facts,
 
     pub fn compile(allocator: std.mem.Allocator, source: []const u8, opts: CompileOptions) Error!Template {
-        @setRuntimeSafety(true);
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -2787,6 +2856,43 @@ pub const Template = struct {
         self.facts = .{};
     }
 
+    fn estimateOutputCapacity(context_vars: *const JDict) usize {
+        var est: usize = 512;
+        if (context_vars.getStr("messages")) |mv| {
+            if (mv == .list) {
+                for (mv.list.items.items) |m| {
+                    if (m == .dict) {
+                        if (m.dict.getStr("content")) |cv| {
+                            switch (cv) {
+                                .string => |s| est += s.bytes.len + 32,
+                                .list => |pl| {
+                                    for (pl.items.items) |part| {
+                                        if (part == .dict) {
+                                            if (part.dict.getStr("text")) |tv| {
+                                                if (tv == .string) est += tv.string.bytes.len + 16;
+                                            }
+                                        }
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                        if (m.dict.getStr("reasoning_content")) |rv| {
+                            if (rv == .string) est += rv.string.bytes.len + 24;
+                        }
+                        est += 48;
+                    }
+                }
+            }
+        }
+        if (context_vars.getStr("tools")) |tv| {
+            if (tv == .list) {
+                est += tv.list.items.items.len * 512;
+            }
+        }
+        return est;
+    }
+
     /// Renders this compiled template using `context_vars` (populated via `ContextBuilder` or
     /// `JDict`) and returns owned rendered bytes + byte-origin `PromptSpan`s.
     pub fn render(
@@ -2795,7 +2901,6 @@ pub const Template = struct {
         context_vars: *const JDict,
         opts: RenderOptions,
     ) Error!RenderResult {
-        @setRuntimeSafety(true);
         var metered = MeteredAllocator{
             .child = allocator,
             .limit = opts.limits.max_arena_bytes,
@@ -2809,6 +2914,7 @@ pub const Template = struct {
             .parent = null,
             .is_call_boundary = true,
         };
+        try root_frame.vars.ensureTotalCapacity(ra, @intCast(context_vars.entries.items.len + 8));
         // Populate builtins in root frame.
         try root_frame.vars.put(ra, "range", .{ .builtin_fn = .range });
         try root_frame.vars.put(ra, "namespace", .{ .builtin_fn = .namespace });
@@ -2823,10 +2929,30 @@ pub const Template = struct {
             }
         }
 
+        // Allocate root OutputWriter directly on `metered.allocator()` (backed by `allocator`)
+        // with pre-sized capacity so the final prompt transfers ownership via `toOwnedSlice`
+        // without a full-prompt `allocator.dupe` copy while still honoring `max_arena_bytes`.
+        const out_alloc = metered.allocator();
         var out = OutputWriter{
-            .alloc = ra,
+            .alloc = out_alloc,
             .max_bytes = opts.limits.max_output_bytes,
         };
+        errdefer {
+            out.bytes.deinit(allocator);
+            out.spans.deinit(allocator);
+        }
+        const max_presize = @min(opts.limits.max_output_bytes, opts.limits.max_arena_bytes / 2);
+        const init_cap = @min(estimateOutputCapacity(context_vars), max_presize);
+        if (init_cap >= 256) {
+            out.bytes.ensureTotalCapacity(out_alloc, init_cap) catch {
+                metered.exceeded = false;
+            };
+        }
+        if (max_presize >= 1024) {
+            out.spans.ensureTotalCapacity(out_alloc, 32) catch {
+                metered.exceeded = false;
+            };
+        }
 
         var eval = Evaluator{
             .caller_alloc = allocator,
@@ -2843,6 +2969,10 @@ pub const Template = struct {
         if (flow != .normal) return error.SyntaxError;
 
         if (out.single_js) |js| {
+            out.bytes.deinit(allocator);
+            out.spans.deinit(allocator);
+            out.bytes = .empty;
+            out.spans = .empty;
             const owned_text = try allocator.dupe(u8, js.bytes);
             errdefer allocator.free(owned_text);
             if (js.bytes.len == 0) {
@@ -2853,14 +2983,34 @@ pub const Template = struct {
                 owned_spans[0] = .{ .start = 0, .len = js.bytes.len, .origin = js.uniform_origin };
                 return .{ .text = owned_text, .spans = owned_spans };
             }
-            try out.materialize();
-            const owned_spans = try allocator.dupe(PromptSpan, out.spans.items);
-            return .{ .text = owned_text, .spans = owned_spans };
+            var spans_buf: std.ArrayList(PromptSpan) = .empty;
+            errdefer spans_buf.deinit(allocator);
+            try spans_buf.ensureTotalCapacity(allocator, js.runs.len);
+            var off: usize = 0;
+            for (js.runs) |r| {
+                const end = @min(off + r.len, js.bytes.len);
+                if (end > off) {
+                    const len = end - off;
+                    if (spans_buf.items.len > 0 and
+                        spans_buf.items[spans_buf.items.len - 1].origin == r.origin and
+                        spans_buf.items[spans_buf.items.len - 1].start + spans_buf.items[spans_buf.items.len - 1].len == off)
+                    {
+                        spans_buf.items[spans_buf.items.len - 1].len += len;
+                    } else {
+                        try spans_buf.append(allocator, .{ .start = off, .len = len, .origin = r.origin });
+                    }
+                }
+                off = end;
+            }
+            if (off < js.bytes.len) {
+                try spans_buf.append(allocator, .{ .start = off, .len = js.bytes.len - off, .origin = js.uniform_origin });
+            }
+            return .{ .text = owned_text, .spans = try spans_buf.toOwnedSlice(allocator) };
         }
 
-        const owned_text = try allocator.dupe(u8, out.bytes.items);
+        const owned_text = try out.bytes.toOwnedSlice(allocator);
         errdefer allocator.free(owned_text);
-        const owned_spans = try allocator.dupe(PromptSpan, out.spans.items);
+        const owned_spans = try out.spans.toOwnedSlice(allocator);
         return .{
             .text = owned_text,
             .spans = owned_spans,
@@ -2943,7 +3093,6 @@ const Evaluator = struct {
     }
 
     fn execBlock(self: *Evaluator, stmts: []const Stmt, frame: *Frame) Error!Flow {
-        @setRuntimeSafety(true);
         for (stmts) |*stmt| {
             try self.step();
             const flow = try self.execStmt(stmt, frame);
@@ -2953,7 +3102,6 @@ const Evaluator = struct {
     }
 
     fn execStmt(self: *Evaluator, stmt: *const Stmt, frame: *Frame) Error!Flow {
-        @setRuntimeSafety(true);
         switch (stmt.node) {
             .text => |t| {
                 try self.out.appendSlice(t, .template);
@@ -3065,7 +3213,6 @@ const Evaluator = struct {
     }
 
     fn execFor(self: *Evaluator, fs: anytype, frame: *Frame) Error!Flow {
-        @setRuntimeSafety(true);
         const iter_val = try self.evalExpr(fs.iter, frame);
 
         // Pre-filter items if `for x in iter if cond` is present, so `loop.length`, `loop.last`,
@@ -3078,24 +3225,51 @@ const Evaluator = struct {
             if (total == 0) {
                 return self.execBlock(fs.else_body, frame);
             }
-            var idx: usize = 0;
-            while (idx < total) : (idx += 1) {
-                try self.step();
+            if (fs.can_reuse_frame) {
                 const iter_frame = try self.newFrame(frame, false);
-                const cur_val = Value{ .int = r.itemAt(idx) };
-                try self.bindForTargets(fs.targets, cur_val, iter_frame);
-                const loop_dict = try self.buildLoopObject(
-                    idx,
-                    total,
-                    if (idx > 0) Value{ .int = r.itemAt(idx - 1) } else Value{ .undefined_val = "previtem" },
-                    if (idx + 1 < total) Value{ .int = r.itemAt(idx + 1) } else Value{ .undefined_val = "nextitem" },
-                );
-                try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+                try iter_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 4));
+                const loop_dict = try self.initReusableLoopObject(total);
+                var idx: usize = 0;
+                while (idx < total) : (idx += 1) {
+                    try self.step();
+                    iter_frame.vars.clearRetainingCapacity();
+                    const cur_val = Value{ .int = r.itemAt(idx) };
+                    try self.bindForTargets(fs.targets, cur_val, iter_frame);
+                    updateReusableLoopObject(
+                        loop_dict,
+                        idx,
+                        total,
+                        if (idx > 0) Value{ .int = r.itemAt(idx - 1) } else Value{ .undefined_val = "previtem" },
+                        if (idx + 1 < total) Value{ .int = r.itemAt(idx + 1) } else Value{ .undefined_val = "nextitem" },
+                    );
+                    try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
 
-                const flow = try self.execBlock(fs.body, iter_frame);
-                switch (flow) {
-                    .normal, .cont => {},
-                    .brk => break,
+                    const flow = try self.execBlock(fs.body, iter_frame);
+                    switch (flow) {
+                        .normal, .cont => {},
+                        .brk => break,
+                    }
+                }
+            } else {
+                var idx: usize = 0;
+                while (idx < total) : (idx += 1) {
+                    try self.step();
+                    const iter_frame = try self.newFrame(frame, false);
+                    const cur_val = Value{ .int = r.itemAt(idx) };
+                    try self.bindForTargets(fs.targets, cur_val, iter_frame);
+                    const loop_dict = try self.buildLoopObject(
+                        idx,
+                        total,
+                        if (idx > 0) Value{ .int = r.itemAt(idx - 1) } else Value{ .undefined_val = "previtem" },
+                        if (idx + 1 < total) Value{ .int = r.itemAt(idx + 1) } else Value{ .undefined_val = "nextitem" },
+                    );
+                    try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+
+                    const flow = try self.execBlock(fs.body, iter_frame);
+                    switch (flow) {
+                        .normal, .cont => {},
+                        .brk => break,
+                    }
                 }
             }
             return .normal;
@@ -3104,9 +3278,11 @@ const Evaluator = struct {
         const raw_items = try self.materializeIterable(iter_val);
         if (fs.filter_cond) |fc| {
             var filtered: std.ArrayList(Value) = .empty;
+            const cond_frame = try self.newFrame(frame, false);
+            try cond_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 2));
             for (raw_items) |item| {
                 try self.step();
-                const cond_frame = try self.newFrame(frame, false);
+                cond_frame.vars.clearRetainingCapacity();
                 try self.bindForTargets(fs.targets, item, cond_frame);
                 const keep = try self.evalExpr(fc, cond_frame);
                 if (keep.isTruthy()) {
@@ -3120,6 +3296,28 @@ const Evaluator = struct {
 
         if (items.len == 0) {
             return self.execBlock(fs.else_body, frame);
+        }
+
+        if (fs.can_reuse_frame) {
+            const iter_frame = try self.newFrame(frame, false);
+            try iter_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 4));
+            const loop_dict = try self.initReusableLoopObject(items.len);
+            for (items, 0..) |item, idx| {
+                try self.step();
+                iter_frame.vars.clearRetainingCapacity();
+                try self.bindForTargets(fs.targets, item, iter_frame);
+                const prev_item: Value = if (idx > 0) items[idx - 1] else .{ .undefined_val = "previtem" };
+                const next_item: Value = if (idx + 1 < items.len) items[idx + 1] else .{ .undefined_val = "nextitem" };
+                updateReusableLoopObject(loop_dict, idx, items.len, prev_item, next_item);
+                try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+
+                const flow = try self.execBlock(fs.body, iter_frame);
+                switch (flow) {
+                    .normal, .cont => {},
+                    .brk => break,
+                }
+            }
+            return .normal;
         }
 
         for (items, 0..) |item, idx| {
@@ -3154,23 +3352,42 @@ const Evaluator = struct {
         }
     }
 
-    fn buildLoopObject(self: *Evaluator, idx: usize, total: usize, prev_item: Value, next_item: Value) Error!*JDict {
+    fn initReusableLoopObject(self: *Evaluator, total: usize) Error!*JDict {
         const d = try self.arena.create(JDict);
         d.* = .{};
-        try d.putStr(self.arena, "index", .{ .int = @intCast(idx + 1) });
-        try d.putStr(self.arena, "index0", .{ .int = @intCast(idx) });
-        try d.putStr(self.arena, "revindex", .{ .int = @intCast(total - idx) });
-        try d.putStr(self.arena, "revindex0", .{ .int = @intCast(total - idx - 1) });
-        try d.putStr(self.arena, "first", .{ .bool_val = idx == 0 });
-        try d.putStr(self.arena, "last", .{ .bool_val = idx + 1 == total });
+        try d.entries.ensureTotalCapacity(self.arena, 9);
+        try d.str_index.ensureTotalCapacity(self.arena, 9);
+        try d.putStr(self.arena, "index", .{ .int = 1 });
+        try d.putStr(self.arena, "index0", .{ .int = 0 });
+        try d.putStr(self.arena, "revindex", .{ .int = @intCast(total) });
+        try d.putStr(self.arena, "revindex0", .{ .int = @intCast(total -| 1) });
+        try d.putStr(self.arena, "first", .{ .bool_val = true });
+        try d.putStr(self.arena, "last", .{ .bool_val = total == 1 });
         try d.putStr(self.arena, "length", .{ .int = @intCast(total) });
-        try d.putStr(self.arena, "previtem", prev_item);
-        try d.putStr(self.arena, "nextitem", next_item);
+        try d.putStr(self.arena, "previtem", .{ .undefined_val = "previtem" });
+        try d.putStr(self.arena, "nextitem", .{ .undefined_val = "nextitem" });
+        return d;
+    }
+
+    inline fn updateReusableLoopObject(d: *JDict, idx: usize, total: usize, prev_item: Value, next_item: Value) void {
+        d.entries.items[0].value = .{ .int = @intCast(idx + 1) };
+        d.entries.items[1].value = .{ .int = @intCast(idx) };
+        d.entries.items[2].value = .{ .int = @intCast(total - idx) };
+        d.entries.items[3].value = .{ .int = @intCast(total - idx - 1) };
+        d.entries.items[4].value = .{ .bool_val = idx == 0 };
+        d.entries.items[5].value = .{ .bool_val = idx + 1 == total };
+        d.entries.items[6].value = .{ .int = @intCast(total) };
+        d.entries.items[7].value = prev_item;
+        d.entries.items[8].value = next_item;
+    }
+
+    fn buildLoopObject(self: *Evaluator, idx: usize, total: usize, prev_item: Value, next_item: Value) Error!*JDict {
+        const d = try self.initReusableLoopObject(total);
+        updateReusableLoopObject(d, idx, total, prev_item, next_item);
         return d;
     }
 
     fn materializeIterable(self: *Evaluator, val: Value) Error![]const Value {
-        @setRuntimeSafety(true);
         return switch (val) {
             .undefined_val => &.{},
             .list => |l| l.items.items,
@@ -3212,7 +3429,6 @@ const Evaluator = struct {
     }
 
     fn evalExpr(self: *Evaluator, expr: *const Expr, frame: *Frame) Error!Value {
-        @setRuntimeSafety(true);
         try self.step();
         return switch (expr.node) {
             .none_lit => .none,
@@ -3324,7 +3540,6 @@ const Evaluator = struct {
     }
 
     fn evalBinary(self: *Evaluator, op: BinOp, lhs_e: *const Expr, rhs_e: *const Expr, frame: *Frame) Error!Value {
-        @setRuntimeSafety(true);
         // Short-circuiting `and` / `or` returning last evaluated operand (Python/Jinja2).
         if (op == .or_op) {
             const lhs = try self.evalExpr(lhs_e, frame);
@@ -3410,7 +3625,6 @@ const Evaluator = struct {
     }
 
     fn repeatString(self: *Evaluator, s: JString, count_i64: i64) Error!Value {
-        @setRuntimeSafety(true);
         if (count_i64 <= 0 or s.bytes.len == 0) return .{ .string = JString.fromOrigin("", s.uniform_origin) };
         const count: usize = @intCast(count_i64);
         const total = std.math.mul(usize, s.bytes.len, count) catch return error.OutputLimitExceeded;
@@ -3424,7 +3638,6 @@ const Evaluator = struct {
     }
 
     fn evalComparePair(self: *Evaluator, op: CmpOp, lhs: Value, rhs: Value) Error!bool {
-        @setRuntimeSafety(true);
         return switch (op) {
             .eq => try self.valuesEqual(lhs, rhs),
             .ne => !(try self.valuesEqual(lhs, rhs)),
@@ -3438,7 +3651,6 @@ const Evaluator = struct {
     }
 
     fn evalIn(self: *Evaluator, needle: Value, haystack: Value) Error!bool {
-        @setRuntimeSafety(true);
         return switch (haystack) {
             .undefined_val => false,
             .string => |hs| blk: {
@@ -3473,7 +3685,6 @@ const Evaluator = struct {
     }
 
     fn valuesEqual(self: *Evaluator, a: Value, b: Value) Error!bool {
-        @setRuntimeSafety(true);
         try self.step();
         if (a == .undefined_val and b == .undefined_val) return true;
         if (a == .undefined_val or b == .undefined_val) return false;
@@ -3502,7 +3713,6 @@ const Evaluator = struct {
     }
 
     fn compareOrder(self: *Evaluator, a: Value, b: Value) Error!std.math.Order {
-        @setRuntimeSafety(true);
         try self.step();
         if (a == .string and b == .string) {
             return std.mem.order(u8, a.string.bytes, b.string.bytes);
@@ -3525,7 +3735,6 @@ const Evaluator = struct {
     }
 
     fn getAttr(self: *Evaluator, obj: Value, attr: []const u8) Error!Value {
-        @setRuntimeSafety(true);
         if (isDunder(attr)) return error.UnsupportedFeature;
         switch (obj) {
             .undefined_val => return .{ .undefined_val = attr },
@@ -3570,7 +3779,6 @@ const Evaluator = struct {
     }
 
     fn getItem(self: *Evaluator, obj: Value, key: Value) Error!Value {
-        @setRuntimeSafety(true);
         switch (obj) {
             .undefined_val => return .{ .undefined_val = "" },
             .dict => |d| {
@@ -3625,7 +3833,6 @@ const Evaluator = struct {
     }
 
     fn evalSlice(self: *Evaluator, obj: Value, start_v: ?Value, stop_v: ?Value, step_v: ?Value) Error!Value {
-        @setRuntimeSafety(true);
         if (obj == .dict or obj == .namespace) return error.TypeError;
         if (obj == .undefined_val) return .{ .undefined_val = "" };
 
@@ -3707,7 +3914,6 @@ const Evaluator = struct {
     }
 
     fn evalCallArgs(self: *Evaluator, raw_args: []const CallArg, frame: *Frame) Error!EvalCallArgs {
-        @setRuntimeSafety(true);
         var pos: std.ArrayList(Value) = .empty;
         var kw: std.ArrayList(EvalKwArg) = .empty;
         for (raw_args) |a| {
@@ -3746,7 +3952,6 @@ const Evaluator = struct {
         line: usize,
         col: usize,
     ) Error!Value {
-        @setRuntimeSafety(true);
         if (self.call_depth >= self.opts.limits.max_call_depth) return error.RecursionLimitExceeded;
         self.call_depth += 1;
         defer self.call_depth -= 1;
@@ -3808,7 +4013,6 @@ const Evaluator = struct {
     }
 
     fn invokeBuiltin(self: *Evaluator, bf: BuiltinFn, args: EvalCallArgs, line: usize, col: usize) Error!Value {
-        @setRuntimeSafety(true);
         switch (bf) {
             .range => {
                 var start: i64 = 0;
@@ -3892,7 +4096,6 @@ const Evaluator = struct {
     // ========================================================================
 
     fn invokeMethod(self: *Evaluator, receiver: Value, name: []const u8, args: EvalCallArgs) Error!Value {
-        @setRuntimeSafety(true);
         switch (receiver) {
             .string => |s| return self.invokeStrMethod(s, name, args),
             .dict => |d| return self.invokeDictMethod(d, name, args),
@@ -3943,7 +4146,6 @@ const Evaluator = struct {
     }
 
     fn invokeStrMethod(self: *Evaluator, s: JString, name: []const u8, args: EvalCallArgs) Error!Value {
-        @setRuntimeSafety(true);
         if (std.mem.eql(u8, name, "upper")) return .{ .string = try self.mapStringCase(s, .upper) };
         if (std.mem.eql(u8, name, "lower")) return .{ .string = try self.mapStringCase(s, .lower) };
         if (std.mem.eql(u8, name, "capitalize")) return .{ .string = try self.mapStringCase(s, .capitalize) };
@@ -3996,7 +4198,6 @@ const Evaluator = struct {
     }
 
     fn strSplit(self: *Evaluator, s: JString, args: EvalCallArgs, right: bool) Error!Value {
-        @setRuntimeSafety(true);
         const sep_val: Value = if (args.pos.len >= 1) args.pos[0] else (args.getKw("sep") orelse .none);
         const maxsplit_val: Value = if (args.pos.len >= 2) args.pos[1] else (args.getKw("maxsplit") orelse .{ .int = -1 });
         const maxsplit: i64 = asInt(maxsplit_val) orelse return error.TypeError;
@@ -4114,7 +4315,6 @@ const Evaluator = struct {
     // ========================================================================
 
     fn applyFilter(self: *Evaluator, val: Value, flt: FilterApply, frame: *Frame) Error!Value {
-        @setRuntimeSafety(true);
         try self.step();
         const args = try self.evalCallArgs(flt.args, frame);
         const name = flt.name;
@@ -4220,9 +4420,8 @@ const Evaluator = struct {
         }
         if (std.mem.eql(u8, name, "fromjson")) {
             const s = try self.valueToJString(val);
-            var parsed = std.json.parseFromSlice(std.json.Value, self.arena, s.bytes, .{}) catch return error.InvalidJson;
-            defer parsed.deinit();
-            return valueFromJson(self.arena, parsed.value, s.worstOrigin());
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.arena, s.bytes, .{}) catch return error.InvalidJson;
+            return valueFromJsonBorrowed(self.arena, parsed, s.worstOrigin());
         }
         if (std.mem.eql(u8, name, "indent")) {
             const s = try self.valueToJString(val);
@@ -4666,7 +4865,6 @@ const Evaluator = struct {
     // ========================================================================
 
     fn filterToJson(self: *Evaluator, val: Value, args: EvalCallArgs) Error!JString {
-        @setRuntimeSafety(true);
         const indent_val: Value = if (args.pos.len >= 1) args.pos[0] else (args.getKw("indent") orelse .none);
         const ensure_ascii: bool = if (args.getKw("ensure_ascii")) |v| v.isTruthy() else false;
         const sort_keys: bool = if (args.getKw("sort_keys")) |v| v.isTruthy() else false;
@@ -4719,7 +4917,6 @@ const Evaluator = struct {
     };
 
     fn writeJsonValue(self: *Evaluator, w: *OutputWriter, val: Value, opts: JsonOpts, depth: usize) Error!void {
-        @setRuntimeSafety(true);
         try self.step();
         if (depth > self.opts.limits.max_call_depth) return error.RecursionLimitExceeded;
 
@@ -4807,7 +5004,6 @@ const Evaluator = struct {
     }
 
     fn writeJsonString(self: *Evaluator, w: *OutputWriter, s: JString, ensure_ascii: bool) Error!void {
-        @setRuntimeSafety(true);
         const hex = "0123456789abcdef";
         try w.appendSlice("\"", .template);
 
@@ -5003,7 +5199,6 @@ const Evaluator = struct {
     // ========================================================================
 
     fn applyTest(self: *Evaluator, val: Value, name: []const u8, args: EvalCallArgs) Error!bool {
-        @setRuntimeSafety(true);
         try self.step();
         if (std.mem.eql(u8, name, "boolean")) return val == .bool_val;
         if (std.mem.eql(u8, name, "callable")) return val == .macro or val == .caller or val == .builtin_fn or val == .bound_method;
@@ -5101,7 +5296,6 @@ const Evaluator = struct {
     const CaseMode = enum { upper, lower, capitalize };
 
     fn mapStringCase(self: *Evaluator, s: JString, mode: CaseMode) Error!JString {
-        @setRuntimeSafety(true);
         if (s.bytes.len == 0) return s;
         const buf = try self.arena.alloc(u8, s.bytes.len);
         for (s.bytes, 0..) |b, i| {
@@ -5120,7 +5314,6 @@ const Evaluator = struct {
     }
 
     fn mapStringTitle(self: *Evaluator, s: JString, jinja_separators: bool) Error!JString {
-        @setRuntimeSafety(true);
         if (s.bytes.len == 0) return s;
         const buf = try self.arena.alloc(u8, s.bytes.len);
         var cap_next = true;
@@ -5149,7 +5342,6 @@ const Evaluator = struct {
     }
 
     fn stripJString(self: *Evaluator, s: JString, args: EvalCallArgs, left: bool, right: bool) Error!JString {
-        @setRuntimeSafety(true);
         const chars_opt: ?[]const u8 = if (args.pos.len >= 1) blk: {
             if (args.pos[0] == .none) break :blk null;
             if (args.pos[0] != .string) return error.TypeError;
@@ -5200,7 +5392,6 @@ const Evaluator = struct {
     }
 
     fn replaceJString(self: *Evaluator, s: JString, old_s: JString, new_s: JString, count_opt: ?i64) Error!JString {
-        @setRuntimeSafety(true);
         const max_repl: ?usize = if (count_opt) |c| (if (c < 0) null else @as(usize, @intCast(c))) else null;
         if (max_repl != null and max_repl.? == 0) return s;
 
@@ -5251,7 +5442,6 @@ const Evaluator = struct {
     }
 
     fn indentJString(self: *Evaluator, s: JString, args: EvalCallArgs) Error!JString {
-        @setRuntimeSafety(true);
         const width_val: Value = if (args.pos.len >= 1) args.pos[0] else (args.getKw("width") orelse .{ .int = 4 });
         const first: bool = if (args.pos.len >= 2) args.pos[1].isTruthy() else if (args.getKw("first")) |v| v.isTruthy() else false;
         const blank: bool = if (args.pos.len >= 3) args.pos[2].isTruthy() else if (args.getKw("blank")) |v| v.isTruthy() else false;
@@ -5289,7 +5479,6 @@ const Evaluator = struct {
     }
 
     fn percentFormat(self: *Evaluator, fmt: JString, arg: Value) Error!Value {
-        @setRuntimeSafety(true);
         var w = OutputWriter{ .alloc = self.arena, .max_bytes = self.opts.limits.max_string_bytes };
         const pos_args: []const Value = if (arg == .list and arg.list.is_tuple) arg.list.items.items else &.{arg};
         const map_arg: ?*const JDict = if (arg == .dict) arg.dict else if (arg == .namespace) arg.namespace else null;
@@ -5367,7 +5556,6 @@ const Evaluator = struct {
     }
 
     fn braceFormat(self: *Evaluator, fmt: JString, args: EvalCallArgs) Error!JString {
-        @setRuntimeSafety(true);
         var w = OutputWriter{ .alloc = self.arena, .max_bytes = self.opts.limits.max_string_bytes };
         var cursor = OriginCursor.init(fmt);
         var auto_idx: usize = 0;
@@ -5413,13 +5601,11 @@ const Evaluator = struct {
     // ========================================================================
 
     fn writeValue(self: *Evaluator, val: Value) Error!void {
-        @setRuntimeSafety(true);
         const js = try self.valueToJString(val);
         try self.out.appendJString(js);
     }
 
     fn valueToJString(self: *Evaluator, val: Value) Error!JString {
-        @setRuntimeSafety(true);
         return switch (val) {
             .undefined_val => JString.fromLiteral(""),
             .none => JString.fromLiteral("None"),
@@ -5447,7 +5633,6 @@ const Evaluator = struct {
     }
 
     fn appendRepr(self: *Evaluator, w: *OutputWriter, val: Value, depth: usize) Error!void {
-        @setRuntimeSafety(true);
         if (depth > self.opts.limits.max_call_depth) return error.RecursionLimitExceeded;
         switch (val) {
             .undefined_val => try w.appendSlice("", .template),
@@ -5525,7 +5710,6 @@ const SliceBounds = struct {
 };
 
 fn computeSliceIndices(len: usize, start_opt: ?i64, stop_opt: ?i64, step128: i128) SliceBounds {
-    @setRuntimeSafety(true);
     const len128: i128 = @intCast(len);
     if (step128 > 0) {
         var start: i128 = if (start_opt) |s| @as(i128, s) else 0;
@@ -5566,7 +5750,6 @@ fn appendRepeatedIndent(w: *OutputWriter, ind: JString, count: usize, max_bytes:
 }
 
 fn pythonModInt(a: i64, b: i64) Error!i64 {
-    @setRuntimeSafety(true);
     if (b == 0) return error.DivisionByZero;
     const a128: i128 = a;
     const b128: i128 = b;
@@ -5578,7 +5761,6 @@ fn pythonModInt(a: i64, b: i64) Error!i64 {
 }
 
 fn pythonModFloat(a: f64, b: f64) Error!f64 {
-    @setRuntimeSafety(true);
     if (b == 0.0) return error.DivisionByZero;
     var rem = @rem(a, b);
     if (rem != 0.0 and (rem < 0.0) != (b < 0.0)) {
@@ -5588,7 +5770,6 @@ fn pythonModFloat(a: f64, b: f64) Error!f64 {
 }
 
 fn safeFloatToI64(f: f64) ?i64 {
-    @setRuntimeSafety(true);
     if (!std.math.isFinite(f)) return null;
     const t = @trunc(f);
     // -2^63 and +2^63 are exact in IEEE-754 f64; i64 range is [-2^63, 2^63 - 1].
@@ -5838,7 +6019,6 @@ fn formatPythonFloat(f: f64, buf: *[64]u8) []const u8 {
 }
 
 fn formatFixedFloat(arena: std.mem.Allocator, f: f64, prec: usize) Error![]const u8 {
-    @setRuntimeSafety(true);
     if (std.math.isNan(f)) return "nan";
     if (std.math.isInf(f)) return if (f < 0) "-inf" else "inf";
     const clamped_prec: usize = @min(prec, @as(usize, 20));
@@ -5893,7 +6073,6 @@ fn currentUtcSeconds() i64 {
 /// specifiers (`%Y`, `%m`, `%d`, `%B`, `%b`, `%A`, `%a`, `%H`, `%M`, `%S`, `%I`, `%p`,
 /// `%F`, `%T`, `%R`, `%D`, `%j`, `%w`, `%u`, `%e`, `%-d`, `%-m`, `%Z`, `%z`, `%s`, `%%`).
 fn formatStrftimeUtc(arena: std.mem.Allocator, fmt: []const u8, epoch_sec: i64, max_bytes: usize) Error![]const u8 {
-    @setRuntimeSafety(true);
     const clamped: u64 = if (epoch_sec < 0) 0 else @intCast(epoch_sec);
     const es = std.time.epoch.EpochSeconds{ .secs = clamped };
     const day_secs = es.getDaySeconds();

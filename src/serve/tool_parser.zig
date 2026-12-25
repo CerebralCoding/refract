@@ -28,6 +28,7 @@ pub const DEFAULT_CHAT_STOP_SEQUENCES = [_][]const u8{
 };
 
 const REP_WINDOW_BYTES: usize = 2048;
+const REP_CHECK_STRIDE_BYTES: usize = 24;
 
 pub const ParsedToolCall = struct {
     id: []u8,
@@ -175,6 +176,8 @@ pub const StreamParser = struct {
     rep_ring: [2 * REP_WINDOW_BYTES]u8 = undefined,
     rep_start: usize = 0,
     rep_end: usize = 0,
+    rep_bytes_since_check: usize = 0,
+    tool_rep_checked_len: usize = 0,
     // Persistent reusable scratch buffers eliminating per-token heap alloc/free churn.
     utf8_in_scratch: std.ArrayList(u8) = .empty,
     utf8_out_scratch: std.ArrayList(u8) = .empty,
@@ -690,6 +693,7 @@ pub const StreamParser = struct {
     inline fn clearRepWindow(self: *StreamParser) void {
         self.rep_start = 0;
         self.rep_end = 0;
+        self.rep_bytes_since_check = 0;
     }
 
     fn pushRepWindow(self: *StreamParser, bytes: []const u8) bool {
@@ -711,6 +715,10 @@ pub const StreamParser = struct {
                 self.rep_start = self.rep_end - REP_WINDOW_BYTES;
             }
         }
+        if (self.rep_end - self.rep_start < 64) return false;
+        self.rep_bytes_since_check += bytes.len;
+        if (self.rep_bytes_since_check < REP_CHECK_STRIDE_BYTES) return false;
+        self.rep_bytes_since_check = 0;
         return detectCyclicRepetition(self.rep_ring[self.rep_start..self.rep_end]);
     }
 
@@ -1196,6 +1204,7 @@ pub const StreamParser = struct {
                         };
                         self.tool_buf.clearRetainingCapacity();
                         self.tool_scan_pos = 0;
+                        self.tool_rep_checked_len = 0;
                         self.mistral_json_pos = 0;
                         self.mistral_json_depth = 0;
                         self.mistral_json_in_str = false;
@@ -1245,13 +1254,16 @@ pub const StreamParser = struct {
         while (self.state == .in_tool_call) {
             const buf = self.tool_buf.items;
 
-            // Guard against runaway repetition inside a corrupted tool-call block.
-            if (self.enable_repetition_guard and buf.len >= 128 and detectCyclicRepetition(buf[@min(buf.len, buf.len -| REP_WINDOW_BYTES)..])) {
-                rep_detected.* = true;
-                self.repetition_loop_stopped = true;
-                self.tool_buf.clearRetainingCapacity();
-                self.state = .stopped;
-                return;
+            // Guard against runaway repetition inside a corrupted tool-call block (throttled per stride).
+            if (self.enable_repetition_guard and buf.len >= 128 and buf.len -| self.tool_rep_checked_len >= REP_CHECK_STRIDE_BYTES) {
+                self.tool_rep_checked_len = buf.len;
+                if (detectCyclicRepetition(buf[@min(buf.len, buf.len -| REP_WINDOW_BYTES)..])) {
+                    rep_detected.* = true;
+                    self.repetition_loop_stopped = true;
+                    self.tool_buf.clearRetainingCapacity();
+                    self.state = .stopped;
+                    return;
+                }
             }
 
             const scan_start: usize = self.tool_scan_pos -| (self.max_tool_boundary_len -| 1);
@@ -1457,6 +1469,36 @@ pub const StreamParser = struct {
         return .any;
     }
 
+    /// Emits a tool call whose `args_buf` is already canonical, RFC 8259-valid JSON
+    /// constructed by our own serializer — transfers `args_buf` directly with zero re-parse/re-serialize.
+    fn emitPrevalidatedCallOwned(
+        self: *StreamParser,
+        out_calls: *std.ArrayList(ParsedToolCall),
+        fn_name: []const u8,
+        args_buf: *std.ArrayList(u8),
+    ) std.mem.Allocator.Error!bool {
+        if (!self.isAllowedToolName(fn_name)) return false;
+
+        const call_id = try std.fmt.allocPrint(self.allocator, "{s}{d}", .{
+            self.call_id_prefix_buf[0..self.call_id_prefix_len],
+            self.next_call_index,
+        });
+        errdefer self.allocator.free(call_id);
+        const owned_name = try self.allocator.dupe(u8, fn_name);
+        errdefer self.allocator.free(owned_name);
+        const owned_args = try args_buf.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_args);
+
+        try out_calls.append(self.allocator, .{
+            .id = call_id,
+            .name = owned_name,
+            .arguments = owned_args,
+        });
+        self.next_call_index += 1;
+        self.total_tool_calls_emitted += 1;
+        return true;
+    }
+
     fn emitValidatedCall(
         self: *StreamParser,
         out_calls: *std.ArrayList(ParsedToolCall),
@@ -1476,24 +1518,7 @@ pub const StreamParser = struct {
         errdefer canonical_args.deinit(self.allocator);
         try serializeJsonValue(&canonical_args, self.allocator, validated.value);
 
-        const call_id = try std.fmt.allocPrint(self.allocator, "{s}{d}", .{
-            self.call_id_prefix_buf[0..self.call_id_prefix_len],
-            self.next_call_index,
-        });
-        errdefer self.allocator.free(call_id);
-        const owned_name = try self.allocator.dupe(u8, fn_name);
-        errdefer self.allocator.free(owned_name);
-        const owned_args = try canonical_args.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(owned_args);
-
-        try out_calls.append(self.allocator, .{
-            .id = call_id,
-            .name = owned_name,
-            .arguments = owned_args,
-        });
-        self.next_call_index += 1;
-        self.total_tool_calls_emitted += 1;
-        return true;
+        return self.emitPrevalidatedCallOwned(out_calls, fn_name, &canonical_args);
     }
 
     /// Strict dialect priority:
@@ -1583,7 +1608,7 @@ pub const StreamParser = struct {
             }
             try args_buf.append(self.allocator, '}');
 
-            if (try self.emitValidatedCall(out_calls, fn_name, args_buf.items)) {
+            if (try self.emitPrevalidatedCallOwned(out_calls, fn_name, &args_buf)) {
                 emitted += 1;
             }
             pos = if (body_end + invoke_close.len <= payload.len) body_end + invoke_close.len else payload.len;
@@ -1685,7 +1710,7 @@ pub const StreamParser = struct {
             }
             try args_json.append(self.allocator, '}');
 
-            if (try self.emitValidatedCall(out_calls, fn_name, args_json.items)) {
+            if (try self.emitPrevalidatedCallOwned(out_calls, fn_name, &args_json)) {
                 count += 1;
             }
 
@@ -1757,6 +1782,7 @@ pub const StreamParser = struct {
 
         var args_buf: std.ArrayList(u8) = .empty;
         defer args_buf.deinit(self.allocator);
+        var already_validated = true;
 
         const raw_args = target.get("arguments") orelse target.get("parameters");
         if (raw_args) |args_val| {
@@ -1776,6 +1802,7 @@ pub const StreamParser = struct {
                             const rep = try repairJsonTolerant(self.allocator, trimmed);
                             defer self.allocator.free(rep);
                             try args_buf.appendSlice(self.allocator, rep);
+                            already_validated = false;
                         }
                     }
                 },
@@ -1787,6 +1814,9 @@ pub const StreamParser = struct {
             try args_buf.appendSlice(self.allocator, "{}");
         }
 
+        if (already_validated) {
+            return self.emitPrevalidatedCallOwned(out_calls, fn_name, &args_buf);
+        }
         return self.emitValidatedCall(out_calls, fn_name, args_buf.items);
     }
 
@@ -1857,7 +1887,7 @@ pub const StreamParser = struct {
             }
             try args_json.append(self.allocator, '}');
 
-            if (try self.emitValidatedCall(out_calls, fn_name, args_json.items)) {
+            if (try self.emitPrevalidatedCallOwned(out_calls, fn_name, &args_json)) {
                 count += 1;
             }
         }

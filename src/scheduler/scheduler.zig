@@ -226,6 +226,7 @@ pub const ConcurrentScheduler = struct {
     batched_executor: ?metal.MetalBatchedRecGenExecutor = null,
 
     requests: std.ArrayList(*RequestEntry) = .empty,
+    request_map: std.AutoHashMapUnmanaged(u64, *RequestEntry) = .empty,
     next_request_id: u64 = 1,
 
     peak_concurrency: usize = 0,
@@ -319,6 +320,7 @@ pub const ConcurrentScheduler = struct {
             self.allocator.destroy(req);
         }
         self.requests.deinit(self.allocator);
+        self.request_map.deinit(self.allocator);
         if (self.batched_executor) |*ex| ex.deinit();
         if (self.owned_int8_kernels) |*ik| ik.deinit();
         if (self.queue_pool.len > 0) {
@@ -369,10 +371,7 @@ pub const ConcurrentScheduler = struct {
     }
 
     fn findRequest(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!*RequestEntry {
-        for (self.requests.items) |req| {
-            if (req.id == request_id) return req;
-        }
-        return error.RequestNotFound;
+        return self.request_map.get(request_id) orelse error.RequestNotFound;
     }
 
     pub fn activeCount(self: *const ConcurrentScheduler) usize {
@@ -508,14 +507,24 @@ pub const ConcurrentScheduler = struct {
             .submitted_ns = now,
         };
         try req.emitted_tokens.ensureTotalCapacity(self.allocator, spec.max_new_tokens);
+        errdefer req.emitted_tokens.deinit(self.allocator);
         if (spec.session_config.return_logprobs) {
             try req.emitted_logprobs.ensureTotalCapacity(self.allocator, spec.max_new_tokens);
         }
+        errdefer req.emitted_logprobs.deinit(self.allocator);
         if (spec.capture_pre_sample_logits) {
             try req.captured_logits.ensureTotalCapacity(self.allocator, spec.max_new_tokens * cfg.vocab_size);
         }
+        errdefer req.captured_logits.deinit(self.allocator);
 
-        try self.requests.append(self.allocator, req);
+        try self.requests.ensureUnusedCapacity(self.allocator, 1);
+        try self.request_map.ensureUnusedCapacity(self.allocator, 1);
+        self.requests.appendAssumeCapacity(req);
+        self.request_map.putAssumeCapacity(id, req);
+        errdefer {
+            _ = self.request_map.remove(id);
+            _ = self.requests.pop();
+        }
 
         if (!(try self.tryAdmitRequest(req))) {
             const q = self.queuedCount();
@@ -1280,6 +1289,25 @@ pub const ConcurrentScheduler = struct {
         return self.metrics();
     }
 
+    pub const RequestTickState = struct {
+        status: RequestStatus,
+        stop_reason: ?generation.StopReason,
+        cached_prompt_tokens: usize,
+        emitted_tokens: []const u32,
+        emitted_logprobs: []const ?generation.TokenLogprob,
+    };
+
+    pub fn requestTickState(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!RequestTickState {
+        const req = try self.findRequest(request_id);
+        return .{
+            .status = req.status,
+            .stop_reason = req.stop_reason,
+            .cached_prompt_tokens = req.cached_prompt_tokens,
+            .emitted_tokens = req.emitted_tokens.items,
+            .emitted_logprobs = req.emitted_logprobs.items,
+        };
+    }
+
     pub fn requestStatus(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!RequestStatus {
         return (try self.findRequest(request_id)).status;
     }
@@ -1303,17 +1331,18 @@ pub const ConcurrentScheduler = struct {
     /// Reclaims host bookkeeping for a completed or cancelled request so long-running servers
     /// maintain O(active) memory. No-op if the request is still active or not found.
     pub fn removeFinished(self: *ConcurrentScheduler, request_id: u64) void {
-        for (self.requests.items, 0..) |req, idx| {
-            if (req.id == request_id) {
-                if (req.status == .completed or req.status == .cancelled) {
-                    req.releaseActiveSession(&self.budget);
-                    req.deinit(self.allocator);
-                    self.allocator.destroy(req);
-                    _ = self.requests.orderedRemove(idx);
-                }
-                return;
+        const req = self.request_map.get(request_id) orelse return;
+        if (req.status != .completed and req.status != .cancelled) return;
+        _ = self.request_map.remove(request_id);
+        for (self.requests.items, 0..) |r, idx| {
+            if (r == req) {
+                _ = self.requests.orderedRemove(idx);
+                break;
             }
         }
+        req.releaseActiveSession(&self.budget);
+        req.deinit(self.allocator);
+        self.allocator.destroy(req);
     }
 
     pub fn requestCapturedLogits(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!?[]const f32 {

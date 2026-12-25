@@ -68,9 +68,16 @@ pub const ServerConfig = struct {
     borrowed_int8_kernels: ?*const metal.int8_kernels.Int8KernelLib = null,
     /// Optional artificial per-tick delay in ms for deterministic keepalive / queue tests (0 = off).
     test_tick_delay_ms: u64 = 0,
+    /// Bounded cap on concurrent HTTP connection handler threads (`null` defaults to
+    /// `max(effectiveMaxQueuedRequests() * 2 + 16, 128)`). Excess connections receive `503`.
+    max_connections: ?usize = null,
 
     pub fn effectiveMaxQueuedRequests(self: ServerConfig) usize {
         return self.max_queued_requests orelse (self.max_concurrency + 32);
+    }
+
+    pub fn effectiveMaxConnections(self: ServerConfig) usize {
+        return self.max_connections orelse @max(self.effectiveMaxQueuedRequests() * 2 + 16, 128);
     }
 };
 
@@ -375,6 +382,7 @@ pub const RefractServer = struct {
     backend: ServeBackend,
     tokenizer: *const model.Tokenizer,
     vocab_table: json_mask.VocabByteTable,
+    schema_cache: json_mask.CompiledSchemaCache,
     specials: template.SpecialTokenIds,
     think_open_token_id: ?u32,
     think_close_token_id: ?u32,
@@ -393,9 +401,10 @@ pub const RefractServer = struct {
     worker_cond: Io.Condition = .init,
     inbox: std.ArrayList(*GenerationJob) = .empty,
     inbox_len_atomic: std.atomic.Value(usize) = .init(0),
-    in_flight_gen_requests: std.atomic.Value(usize) = .init(0),
+    /// Tracks strictly in-flight active generation POST requests (incremented on POST start,
+    /// `defer` decremented on request finish) rather than open keep-alive TCP sockets.
+    active_gen_reqs_atomic: std.atomic.Value(usize) = .init(0),
     pending_accept_handshakes: std.atomic.Value(usize) = .init(0),
-    gen_conns_atomic: std.atomic.Value(usize) = .init(0),
     worker_pending_count: std.atomic.Value(usize) = .init(0),
     next_job_id: u64 = 1,
     next_resp_id: std.atomic.Value(u64) = .init(1),
@@ -448,6 +457,7 @@ pub const RefractServer = struct {
             } },
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
+            .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -489,6 +499,7 @@ pub const RefractServer = struct {
             .backend = .{ .q38p = engine },
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
+            .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -542,6 +553,7 @@ pub const RefractServer = struct {
             .backend = .{ .qwen4 = engine },
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
+            .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -583,6 +595,7 @@ pub const RefractServer = struct {
             .backend = .{ .muse = engine },
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
+            .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -596,6 +609,7 @@ pub const RefractServer = struct {
     pub fn deinit(self: *RefractServer) void {
         self.stop();
         self.auth.deinit();
+        self.schema_cache.deinit();
         self.vocab_table.deinit();
         self.inbox.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -720,15 +734,33 @@ pub const RefractServer = struct {
                 );
             }
 
+            const max_conns = self.config.effectiveMaxConnections();
+            self.conn_mutex.lockUncancelable(self.io);
+            const at_conn_cap = self.active_conns >= max_conns;
+            if (!at_conn_cap) {
+                self.active_conns += 1;
+                _ = self.pending_accept_handshakes.fetchAdd(1, .acq_rel);
+            }
+            self.conn_mutex.unlock(self.io);
+            if (at_conn_cap) {
+                self.metrics.recordHttpStatus(503);
+                var err_buf: [512]u8 = undefined;
+                var sw = stream.writer(self.io, &err_buf);
+                writeRawHttpError(&sw.interface, .service_unavailable, "Too many concurrent connections") catch {};
+                stream.close(self.io);
+                continue;
+            }
+
             const ctx = self.allocator.create(ConnCtx) catch {
+                self.conn_mutex.lockUncancelable(self.io);
+                self.active_conns -= 1;
+                _ = self.pending_accept_handshakes.fetchSub(1, .acq_rel);
+                if (self.active_conns == 0) self.conn_cond.broadcast(self.io);
+                self.conn_mutex.unlock(self.io);
                 stream.close(self.io);
                 continue;
             };
             ctx.* = .{ .server = self, .stream = stream };
-            self.conn_mutex.lockUncancelable(self.io);
-            self.active_conns += 1;
-            _ = self.pending_accept_handshakes.fetchAdd(1, .acq_rel);
-            self.conn_mutex.unlock(self.io);
 
             const t = std.Thread.spawn(.{}, handleConnectionThread, .{ctx}) catch {
                 self.conn_mutex.lockUncancelable(self.io);
@@ -757,15 +789,10 @@ pub const RefractServer = struct {
         const stream = ctx.stream;
         self.allocator.destroy(ctx);
         var handshake_counted = true;
-        var counted_gen_conn = false;
         defer {
             if (handshake_counted) {
                 _ = self.pending_accept_handshakes.fetchSub(1, .acq_rel);
                 handshake_counted = false;
-            }
-            if (counted_gen_conn) {
-                _ = self.gen_conns_atomic.fetchSub(1, .acq_rel);
-                counted_gen_conn = false;
             }
             stream.close(self.io);
             self.conn_mutex.lockUncancelable(self.io);
@@ -803,14 +830,10 @@ pub const RefractServer = struct {
             const is_gen_req = (request.head.method == .POST) and
                 (std.mem.eql(u8, req_path, "/v1/chat/completions") or std.mem.eql(u8, req_path, "/v1/completions"));
             if (is_gen_req) {
-                if (!counted_gen_conn) {
-                    _ = self.gen_conns_atomic.fetchAdd(1, .acq_rel);
-                    counted_gen_conn = true;
-                }
-                _ = self.in_flight_gen_requests.fetchAdd(1, .acq_rel);
+                _ = self.active_gen_reqs_atomic.fetchAdd(1, .acq_rel);
             }
             defer if (is_gen_req) {
-                _ = self.in_flight_gen_requests.fetchSub(1, .acq_rel);
+                _ = self.active_gen_reqs_atomic.fetchSub(1, .acq_rel);
             };
             if (handshake_counted) {
                 _ = self.pending_accept_handshakes.fetchSub(1, .acq_rel);
@@ -1393,6 +1416,28 @@ pub const RefractServer = struct {
             }
         }
         try bw.flush();
+    }
+
+    /// Writes and flushes one SSE event payload into `bw.http_protocol_output` in a single
+    /// buffered write (chunk header + payload + `\r\n` trailer) with one flush syscall,
+    /// avoiding the double-buffer copy and separate `\r\n` write of `BodyWriter.writer.flush()`.
+    fn writeAndFlushSse(bw: *http.BodyWriter, data: []const u8) !void {
+        if (data.len == 0) return;
+        if (!bw.isEliding() and bw.writer.end == 0) {
+            switch (bw.state) {
+                .chunk_len => |len| if (len == 0 and data.len <= std.math.maxInt(u32)) {
+                    var hdr_buf: [16]u8 = undefined;
+                    const hdr = std.fmt.bufPrint(&hdr_buf, "{x}\r\n", .{data.len}) catch unreachable;
+                    var vecs = [_][]const u8{ hdr, data, "\r\n" };
+                    try bw.http_protocol_output.writeVecAll(&vecs);
+                    try bw.http_protocol_output.flush();
+                    return;
+                },
+                else => {},
+            }
+        }
+        try bw.writer.writeAll(data);
+        try flushSse(bw);
     }
 
     pub fn parseTemplateOptions(obj: std.json.ObjectMap) !ParsedTemplateOpts {
@@ -2061,12 +2106,7 @@ pub const RefractServer = struct {
             }
             var since_write = elapsedMsBetween(now_ns, last_write_ns);
             if (keepalive_ms > 0 and since_write >= keepalive_ms) {
-                bw.writer.writeAll(": keepalive\n\n") catch {
-                    self.metrics.recordCancelled();
-                    self.notifyCancel(job);
-                    return false;
-                };
-                flushSse(&bw) catch {
+                writeAndFlushSse(&bw, ": keepalive\n\n") catch {
                     self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
@@ -2154,12 +2194,7 @@ pub const RefractServer = struct {
                     }
 
                     if (chunk_buf.items.len > 0) {
-                        bw.writer.writeAll(chunk_buf.items) catch {
-                            self.metrics.recordCancelled();
-                            self.notifyCancel(job);
-                            return false;
-                        };
-                        flushSse(&bw) catch {
+                        writeAndFlushSse(&bw, chunk_buf.items) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
                             return false;
@@ -2178,8 +2213,7 @@ pub const RefractServer = struct {
             chunk_buf.clearRetainingCapacity();
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
             self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, final_delta.content, lp_slice, null, null) catch return false;
-            bw.writer.writeAll(chunk_buf.items) catch return false;
-            flushSse(&bw) catch return false;
+            writeAndFlushSse(&bw, chunk_buf.items) catch return false;
         }
         if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
@@ -2451,7 +2485,10 @@ pub const RefractServer = struct {
     const ParsedResponseFormat = union(enum) {
         text,
         json_object,
-        json_schema: []const u8,
+        json_schema: struct {
+            raw_json: []const u8,
+            object: std.json.ObjectMap,
+        },
     };
 
     fn handleChatCompletions(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
@@ -2497,8 +2534,7 @@ pub const RefractServer = struct {
         const response_format = parseResponseFormatExtended(req_arena, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'response_format' parameter");
         };
-        const need_serialized_tools = (self.config.chat_template == null) or
-            (response_format == .text and tool_choice != .none and !self.config.chat_template.?.usesXmlToolCalls());
+        const need_serialized_tools = (self.config.chat_template == null);
         const tools = parseToolsWithOptions(req_arena, obj, need_serialized_tools) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tools' definition");
         };
@@ -2867,6 +2903,15 @@ pub const RefractServer = struct {
             if (maybe_mask) |*m| m.deinit();
         };
 
+        var cached_tool_schemas: std.ArrayList(*json_mask.CachedCompiledSchema) = .empty;
+        defer {
+            for (cached_tool_schemas.items) |cs| cs.release();
+            cached_tool_schemas.deinit(self.allocator);
+        }
+
+        const xml_tool_template = if (self.config.chat_template) |ct| ct.usesXmlToolCalls() else false;
+        const need_tool_mask_schemas = (response_format == .text) and parse_tools_enabled and !xml_tool_template;
+
         const tool_specs = req_arena.alloc(json_mask.ToolConstraintSpec, tools.len) catch {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
         };
@@ -2874,7 +2919,46 @@ pub const RefractServer = struct {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
         };
         for (tools, 0..) |t, i| {
-            tool_specs[i] = .{ .name = t.name, .parameters_json = t.parameters_json };
+            var cached_arg: ?*json_mask.CachedCompiledSchema = null;
+            if (need_tool_mask_schemas) {
+                if (t.parameters_value) |pv| {
+                    if (pv == .object and pv.object.count() > 0) {
+                        var key_buf: std.ArrayList(u8) = .empty;
+                        tool_parser.serializeJsonValue(&key_buf, req_arena, pv) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        if (self.schema_cache.getOrCompileJsonValue(self.io, key_buf.items, pv.object, true)) |cs| {
+                            cached_tool_schemas.append(self.allocator, cs) catch {
+                                cs.release();
+                                return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                            };
+                            cached_arg = cs;
+                        } else |err| switch (err) {
+                            error.OutOfMemory => return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory"),
+                            else => {},
+                        }
+                    }
+                } else {
+                    const trimmed = std.mem.trim(u8, t.parameters_json, " \t\r\n");
+                    if (trimmed.len > 2 and !std.mem.eql(u8, trimmed, "{}")) {
+                        if (self.schema_cache.getOrCompileJson(self.io, trimmed, true)) |cs| {
+                            cached_tool_schemas.append(self.allocator, cs) catch {
+                                cs.release();
+                                return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                            };
+                            cached_arg = cs;
+                        } else |err| switch (err) {
+                            error.OutOfMemory => return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory"),
+                            else => {},
+                        }
+                    }
+                }
+            }
+            tool_specs[i] = .{
+                .name = t.name,
+                .parameters_json = if (cached_arg != null) null else t.parameters_json,
+                .cached_args_schema = cached_arg,
+            };
             declared_tool_names[i] = t.name;
         }
 
@@ -2893,13 +2977,23 @@ pub const RefractServer = struct {
                     return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to initialize JSON mask");
                 };
             },
-            .json_schema => |schema_json| {
+            .json_schema => |schema_info| {
+                const cached_root = self.schema_cache.getOrCompileJsonValue(
+                    self.io,
+                    schema_info.raw_json,
+                    schema_info.object,
+                    false,
+                ) catch |err| switch (err) {
+                    error.InvalidSchemaJson => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON Schema in response_format"),
+                    else => return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to compile JSON Schema"),
+                };
+                defer cached_root.release();
                 maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
                     self.allocator,
                     &self.vocab_table,
                     .json_schema,
                     .{
-                        .root_schema_json = schema_json,
+                        .cached_root_schema = cached_root,
                         .prompt_opened_think = formatted.prompt_opened_think,
                         .allow_think_prefix = allow_think_prefix,
                     },
@@ -2910,7 +3004,6 @@ pub const RefractServer = struct {
                 };
             },
             .text => {
-                const xml_tool_template = if (self.config.chat_template) |ct| ct.usesXmlToolCalls() else false;
                 if (parse_tools_enabled and !xml_tool_template) {
                     switch (tool_choice) {
                         .required => {
@@ -2930,9 +3023,9 @@ pub const RefractServer = struct {
                         },
                         .function => |fn_name| {
                             var single_spec = [1]json_mask.ToolConstraintSpec{.{ .name = fn_name, .parameters_json = null }};
-                            for (tools) |t| {
-                                if (std.mem.eql(u8, t.name, fn_name)) {
-                                    single_spec[0].parameters_json = t.parameters_json;
+                            for (tool_specs) |ts| {
+                                if (std.mem.eql(u8, ts.name, fn_name)) {
+                                    single_spec[0] = ts;
                                     break;
                                 }
                             }
@@ -3334,12 +3427,7 @@ pub const RefractServer = struct {
 
         // Initial assistant role delta chunk.
         self.appendChatSseRoleChunkWithPrefix(&chunk_buf, sse_prefix) catch return false;
-        bw.writer.writeAll(chunk_buf.items) catch {
-            self.metrics.recordCancelled();
-            self.notifyCancel(job);
-            return false;
-        };
-        flushSse(&bw) catch {
+        writeAndFlushSse(&bw, chunk_buf.items) catch {
             self.metrics.recordCancelled();
             self.notifyCancel(job);
             return false;
@@ -3363,12 +3451,7 @@ pub const RefractServer = struct {
             }
             var since_write = elapsedMsBetween(now_ns, last_write_ns);
             if (keepalive_ms > 0 and since_write >= keepalive_ms) {
-                bw.writer.writeAll(": keepalive\n\n") catch {
-                    self.metrics.recordCancelled();
-                    self.notifyCancel(job);
-                    return false;
-                };
-                flushSse(&bw) catch {
+                writeAndFlushSse(&bw, ": keepalive\n\n") catch {
                     self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
@@ -3476,12 +3559,7 @@ pub const RefractServer = struct {
                     }
 
                     if (chunk_buf.items.len > 0) {
-                        bw.writer.writeAll(chunk_buf.items) catch {
-                            self.metrics.recordCancelled();
-                            self.notifyCancel(job);
-                            return false;
-                        };
-                        flushSse(&bw) catch {
+                        writeAndFlushSse(&bw, chunk_buf.items) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
                             return false;
@@ -3509,8 +3587,7 @@ pub const RefractServer = struct {
             emitted_tool_idx += 1;
         }
         if (chunk_buf.items.len > 0) {
-            bw.writer.writeAll(chunk_buf.items) catch return false;
-            flushSse(&bw) catch return false;
+            writeAndFlushSse(&bw, chunk_buf.items) catch return false;
         }
         if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
@@ -3752,14 +3829,15 @@ pub const RefractServer = struct {
 
             // Adaptive burst-coalescing window (0.000 ms for single-stream & exact prefix cache hits).
             if (can_batch and !self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < muse_backend.MAX_BATCH_SLOTS) {
+                const active_gen_reqs = self.active_gen_reqs_atomic.load(.acquire);
                 const peers_init: usize = @min(
-                    self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                    active_gen_reqs + self.pending_accept_handshakes.load(.acquire),
                     muse_backend.MAX_BATCH_SLOTS,
                 );
-                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
+                const multi_req_hint = active_gen_reqs >= 2 and
                     (pending.items.len >= 2 or
                     (pending.items[0].muse_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
-                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
+                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_req_hint) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 25 * std.time.ns_per_ms;
                     var last_activity_ns = start_ns;
@@ -3768,7 +3846,7 @@ pub const RefractServer = struct {
                         const now_ns = self.monotonicNs();
                         if (now_ns >= hard_deadline_ns) break;
                         const peers_now: usize = @min(
-                            self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                            self.active_gen_reqs_atomic.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
                             muse_backend.MAX_BATCH_SLOTS,
                         );
                         if (peers_now > max_seen_peers) {
@@ -3828,12 +3906,12 @@ pub const RefractServer = struct {
                 continue;
             }
 
-            if (can_batch) {
+            if (can_batch and pending.items[0].muse_images.len == 0) {
                 var batchable_count: usize = 0;
                 for (pending.items) |pj| {
-                    if (pj.muse_images.len == 0 and !pj.cancel_requested.load(.acquire)) {
-                        batchable_count += 1;
-                    }
+                    if (pj.cancel_requested.load(.acquire)) continue;
+                    if (pj.muse_images.len > 0) break;
+                    batchable_count += 1;
                 }
                 if (batchable_count >= 2) {
                     self.runMuseContinuousBatch(engine, &pending, &total_served, null, null);
@@ -3940,22 +4018,19 @@ pub const RefractServer = struct {
                 break;
             }
 
-            while (batch.hasFreeSlot()) {
-                var pick_idx: ?usize = null;
-                for (pending.items, 0..) |pj, pi| {
-                    if (pj.muse_images.len == 0) {
-                        pick_idx = pi;
-                        break;
-                    }
-                }
-                const pi = pick_idx orelse break;
-                const job = pending.orderedRemove(pi);
-                self.worker_pending_count.store(pending.items.len, .release);
-
-                if (job.cancel_requested.load(.acquire)) {
-                    job.markDone(.cancelled, 0);
+            // Admit text-only jobs in FIFO order; stop at any waiting multimodal job so it
+            // never starves under sustained text traffic.
+            while (batch.hasFreeSlot() and pending.items.len > 0) {
+                const front = pending.items[0];
+                if (front.cancel_requested.load(.acquire)) {
+                    _ = pending.orderedRemove(0);
+                    self.worker_pending_count.store(pending.items.len, .release);
+                    front.markDone(.cancelled, 0);
                     continue;
                 }
+                if (front.muse_images.len > 0) break;
+                const job = pending.orderedRemove(0);
+                self.worker_pending_count.store(pending.items.len, .release);
 
                 const run_req = self.buildEngineRunRequest(job);
                 _ = batch.admitRequest(run_req, @ptrCast(job)) catch |err| {
@@ -3972,7 +4047,7 @@ pub const RefractServer = struct {
             const has_pref = (batch.nextPrefillingSlot() != null);
             const has_dec_before_pref = batch.hasDecodingSlots();
             var did_interleaved_pref = false;
-            if (initial_burst_prefill and has_pref) {
+            if (initial_burst_prefill and has_pref and !has_dec_before_pref) {
                 var finished_pref: [muse_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -3990,10 +4065,16 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
-                if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                // Once ANY admitted slot finishes prefill and is ready to decode, exit burst-prefill
+                // immediately and fall through to `stepDecode` so short prompts never HOL-block behind
+                // long 32K-64K prompts!
+                if (batch.hasDecodingSlots()) {
+                    initial_burst_prefill = false;
+                } else if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
                     continue;
+                } else {
+                    initial_burst_prefill = false;
                 }
-                initial_burst_prefill = false;
             } else if (has_pref) {
                 initial_burst_prefill = false;
                 // Only throttle prefill chunks when another slot is actively decoding so
@@ -4164,14 +4245,15 @@ pub const RefractServer = struct {
             //   quiet window (1.0-1.2 ms quiet, 10 ms hard cap) so all concurrent prompts pack into
             //   ONE `prefillBatchSlots` sweep instead of splitting into staggered waves.
             if (!self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < q4_backend.MAX_BATCH_SLOTS) {
+                const active_gen_reqs = self.active_gen_reqs_atomic.load(.acquire);
                 const peers_init: usize = @min(
-                    self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                    active_gen_reqs + self.pending_accept_handshakes.load(.acquire),
                     q4_backend.MAX_BATCH_SLOTS,
                 );
-                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
+                const multi_req_hint = active_gen_reqs >= 2 and
                     (pending.items.len >= 2 or
                     (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
-                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
+                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_req_hint) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
                     var last_activity_ns = start_ns;
@@ -4180,7 +4262,7 @@ pub const RefractServer = struct {
                         const now_ns = self.monotonicNs();
                         if (now_ns >= hard_deadline_ns) break;
                         const peers_now: usize = @min(
-                            self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                            self.active_gen_reqs_atomic.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
                             q4_backend.MAX_BATCH_SLOTS,
                         );
                         if (peers_now > max_seen_peers) {
@@ -4241,17 +4323,18 @@ pub const RefractServer = struct {
                 continue;
             }
 
-            // Count batchable (text-only) jobs in `pending`
-            var batchable_count: usize = 0;
-            for (pending.items) |pj| {
-                if (pj.q38p_images.len == 0 and !pj.cancel_requested.load(.acquire)) {
+            // Count leading batchable (text-only) jobs in FIFO order; stop at any multimodal job.
+            if (pending.items[0].q38p_images.len == 0) {
+                var batchable_count: usize = 0;
+                for (pending.items) |pj| {
+                    if (pj.cancel_requested.load(.acquire)) continue;
+                    if (pj.q38p_images.len > 0) break;
                     batchable_count += 1;
                 }
-            }
-
-            if (batchable_count >= 2) {
-                self.runQwen4ContinuousBatch(engine, &pending, &total_served, null, null);
-                continue;
+                if (batchable_count >= 2) {
+                    self.runQwen4ContinuousBatch(engine, &pending, &total_served, null, null);
+                    continue;
+                }
             }
 
             // Single-stream path (`B = 1` with full SAM + DFlash-2-Agent + 4-slot prefix cache + GuestScope)
@@ -4345,23 +4428,19 @@ pub const RefractServer = struct {
                 break;
             }
 
-            // Admit compatible text-only jobs into free batch slots
-            while (batch.hasFreeSlot()) {
-                var pick_idx: ?usize = null;
-                for (pending.items, 0..) |pj, pi| {
-                    if (pj.q38p_images.len == 0) {
-                        pick_idx = pi;
-                        break;
-                    }
-                }
-                const pi = pick_idx orelse break;
-                const job = pending.orderedRemove(pi);
-                self.worker_pending_count.store(pending.items.len, .release);
-
-                if (job.cancel_requested.load(.acquire)) {
-                    job.markDone(.cancelled, 0);
+            // Admit compatible text-only jobs in FIFO order; stop at any waiting multimodal job
+            // so vision requests never starve under sustained text batches.
+            while (batch.hasFreeSlot() and pending.items.len > 0) {
+                const front = pending.items[0];
+                if (front.cancel_requested.load(.acquire)) {
+                    _ = pending.orderedRemove(0);
+                    self.worker_pending_count.store(pending.items.len, .release);
+                    front.markDone(.cancelled, 0);
                     continue;
                 }
+                if (front.q38p_images.len > 0) break;
+                const job = pending.orderedRemove(0);
+                self.worker_pending_count.store(pending.items.len, .release);
 
                 const run_req = self.buildEngineRunRequest(job);
                 _ = batch.admitRequest(run_req, @ptrCast(job)) catch |err| {
@@ -4377,12 +4456,14 @@ pub const RefractServer = struct {
 
             // Prefill phase:
             // - Initial burst (no slots decoding yet): packed multi-slot prefill (`stepPrefillBatch`)
-            //   concatenates ALL admitted prompts into ONE forward pass (reading 35 GiB weights +
-            //   508.5 MiB lm_head ONCE across all B prompts -> ~7x lower burst TTFT!).
-            // - Mid-batch admission (other slots already decoding): pack/interleave up to 512 tokens
-            //   per decode step so active streams never stall!
+            //   concatenates ALL admitted prompts into ONE forward pass; exits immediately once ANY
+            //   admitted slot enters decoding so short prompts never HOL-block behind 32K-64K prompts.
+            // - Mid-batch admission (other slots already decoding): interleave `BATCH_INTERLEAVE_PREFILL_CHUNK`
+            //   tokens with multi-step decode so active streams keep crisp ITL/TTFT!
             const has_pref = (batch.nextPrefillingSlot() != null);
-            if (initial_burst_prefill and has_pref) {
+            const has_dec_before_pref = batch.hasDecodingSlots();
+            var did_interleaved_pref = false;
+            if (initial_burst_prefill and has_pref and !has_dec_before_pref) {
                 var finished_pref: [q4_backend.MAX_BATCH_SLOTS]q4_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -4400,14 +4481,22 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
-                if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                if (batch.hasDecodingSlots()) {
+                    initial_burst_prefill = false;
+                } else if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
                     continue;
+                } else {
+                    initial_burst_prefill = false;
                 }
-                initial_burst_prefill = false;
             } else if (has_pref) {
                 initial_burst_prefill = false;
+                const pref_budget = if (has_dec_before_pref)
+                    @min(engine.config.prefill_chunk, q4_backend.BATCH_INTERLEAVE_PREFILL_CHUNK)
+                else
+                    engine.config.prefill_chunk;
+                did_interleaved_pref = has_dec_before_pref;
                 var finished_pref: [q4_backend.MAX_BATCH_SLOTS]q4_backend.BatchStepFinished = undefined;
-                if (batch.stepPrefillBatch(q4_backend.BATCH_INTERLEAVE_PREFILL_CHUNK, &finished_pref)) |n_fin| {
+                if (batch.stepPrefillBatch(pref_budget, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
                         const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
                         total_served.* += 1;
@@ -4428,26 +4517,34 @@ pub const RefractServer = struct {
             }
 
             if (batch.hasDecodingSlots()) {
-                if (self.config.test_tick_delay_ms > 0) {
-                    self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
-                }
-                var finished_buf: [q4_backend.MAX_BATCH_SLOTS]q4_backend.BatchStepFinished = undefined;
-                if (batch.stepDecode(&finished_buf)) |n_fin| {
-                    for (finished_buf[0..n_fin]) |fin| {
-                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
-                        total_served.* += 1;
-                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                const dec_iters: usize = if (did_interleaved_pref and batch.nextPrefillingSlot() != null) 2 else 1;
+                var dec_failed = false;
+                var dstep: usize = 0;
+                while (dstep < dec_iters and batch.hasDecodingSlots() and !self.stopping.load(.acquire)) : (dstep += 1) {
+                    if (dstep > 0 and batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0) break;
+                    if (self.config.test_tick_delay_ms > 0) {
+                        self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
                     }
-                } else |err| {
-                    var active_ctxs: [q4_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
-                    const n_act = batch.failAllActive(&active_ctxs);
-                    for (active_ctxs[0..n_act]) |ctx| {
-                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
-                        total_served.* += 1;
-                        failJobWithEngineError(job, err);
+                    var finished_buf: [q4_backend.MAX_BATCH_SLOTS]q4_backend.BatchStepFinished = undefined;
+                    if (batch.stepDecode(&finished_buf)) |n_fin| {
+                        for (finished_buf[0..n_fin]) |fin| {
+                            const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                            total_served.* += 1;
+                            job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                        }
+                    } else |err| {
+                        var active_ctxs: [q4_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                        const n_act = batch.failAllActive(&active_ctxs);
+                        for (active_ctxs[0..n_act]) |ctx| {
+                            const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                            total_served.* += 1;
+                            failJobWithEngineError(job, err);
+                        }
+                        dec_failed = true;
+                        break;
                     }
-                    break;
                 }
+                if (dec_failed) break;
             }
         }
 
@@ -4502,14 +4599,15 @@ pub const RefractServer = struct {
 
             // Adaptive burst-coalescing window (0.000 ms for single-stream & exact prefix cache hits).
             if (!self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < q38p_backend.MAX_BATCH_SLOTS) {
+                const active_gen_reqs = self.active_gen_reqs_atomic.load(.acquire);
                 const peers_init: usize = @min(
-                    self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                    active_gen_reqs + self.pending_accept_handshakes.load(.acquire),
                     q38p_backend.MAX_BATCH_SLOTS,
                 );
-                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
+                const multi_req_hint = active_gen_reqs >= 2 and
                     (pending.items.len >= 2 or
                     (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
-                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
+                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_req_hint) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
                     var last_activity_ns = start_ns;
@@ -4518,7 +4616,7 @@ pub const RefractServer = struct {
                         const now_ns = self.monotonicNs();
                         if (now_ns >= hard_deadline_ns) break;
                         const peers_now: usize = @min(
-                            self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                            self.active_gen_reqs_atomic.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
                             q38p_backend.MAX_BATCH_SLOTS,
                         );
                         if (peers_now > max_seen_peers) {
@@ -4578,16 +4676,17 @@ pub const RefractServer = struct {
                 continue;
             }
 
-            var batchable_count: usize = 0;
-            for (pending.items) |pj| {
-                if (pj.q38p_images.len == 0 and !pj.cancel_requested.load(.acquire)) {
+            if (pending.items[0].q38p_images.len == 0) {
+                var batchable_count: usize = 0;
+                for (pending.items) |pj| {
+                    if (pj.cancel_requested.load(.acquire)) continue;
+                    if (pj.q38p_images.len > 0) break;
                     batchable_count += 1;
                 }
-            }
-
-            if (batchable_count >= 2) {
-                self.runQ38pContinuousBatch(engine, &pending, &total_served, null, null);
-                continue;
+                if (batchable_count >= 2) {
+                    self.runQ38pContinuousBatch(engine, &pending, &total_served, null, null);
+                    continue;
+                }
             }
 
             // Single-stream fast path (`B = 1`) with mid-flight handover when a concurrent peer arrives!
@@ -4689,22 +4788,19 @@ pub const RefractServer = struct {
                 break;
             }
 
-            while (batch.hasFreeSlot()) {
-                var pick_idx: ?usize = null;
-                for (pending.items, 0..) |pj, pi| {
-                    if (pj.q38p_images.len == 0) {
-                        pick_idx = pi;
-                        break;
-                    }
-                }
-                const pi = pick_idx orelse break;
-                const job = pending.orderedRemove(pi);
-                self.worker_pending_count.store(pending.items.len, .release);
-
-                if (job.cancel_requested.load(.acquire)) {
-                    job.markDone(.cancelled, 0);
+            // Admit text-only jobs in FIFO order; stop at any waiting multimodal job so vision
+            // requests never starve under sustained text traffic.
+            while (batch.hasFreeSlot() and pending.items.len > 0) {
+                const front = pending.items[0];
+                if (front.cancel_requested.load(.acquire)) {
+                    _ = pending.orderedRemove(0);
+                    self.worker_pending_count.store(pending.items.len, .release);
+                    front.markDone(.cancelled, 0);
                     continue;
                 }
+                if (front.q38p_images.len > 0) break;
+                const job = pending.orderedRemove(0);
+                self.worker_pending_count.store(pending.items.len, .release);
 
                 const run_req = self.buildEngineRunRequest(job);
                 _ = batch.admitRequest(run_req, @ptrCast(job)) catch |err| {
@@ -4721,7 +4817,7 @@ pub const RefractServer = struct {
             const has_pref = (batch.nextPrefillingSlot() != null);
             const had_decoders_before_pref = batch.hasDecodingSlots();
             var did_interleaved_prefill = false;
-            if (initial_burst_prefill and has_pref) {
+            if (initial_burst_prefill and has_pref and !had_decoders_before_pref) {
                 var finished_pref: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk_tokens, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -4739,10 +4835,15 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
-                if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                // Exit burst-prefill as soon as ANY slot is ready to decode so short prompts
+                // never HOL-block behind 32K-64K prompts.
+                if (batch.hasDecodingSlots()) {
+                    initial_burst_prefill = false;
+                } else if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
                     continue;
+                } else {
+                    initial_burst_prefill = false;
                 }
-                initial_burst_prefill = false;
             } else if (has_pref) {
                 initial_burst_prefill = false;
                 const pref_budget = if (had_decoders_before_pref)
@@ -5144,10 +5245,17 @@ pub const RefractServer = struct {
                         job.captured_snapshot = null;
                         prefix_cache.insert(snap) catch {};
                     }
-                    job.cached_prompt_tokens = sched.requestCachedTokens(sid) catch job.cached_prompt_tokens;
+                    const tick_st = sched.requestTickState(sid) catch scheduler_mod.ConcurrentScheduler.RequestTickState{
+                        .status = .completed,
+                        .stop_reason = .max_tokens,
+                        .cached_prompt_tokens = job.cached_prompt_tokens,
+                        .emitted_tokens = &.{},
+                        .emitted_logprobs = &.{},
+                    };
+                    job.cached_prompt_tokens = tick_st.cached_prompt_tokens;
 
-                    const toks = sched.requestTokens(sid) catch &.{};
-                    const lps = sched.requestLogprobs(sid) catch &.{};
+                    const toks = tick_st.emitted_tokens;
+                    const lps = tick_st.emitted_logprobs;
                     if (job.emitted_pushed < toks.len) {
                         const new_toks = toks[job.emitted_pushed..];
                         const new_lps = if (job.emitted_pushed < lps.len)
@@ -5158,15 +5266,14 @@ pub const RefractServer = struct {
                         job.emitted_pushed = toks.len;
                     }
 
-                    const st = sched.requestStatus(sid) catch .completed;
-                    if (st != .prefilling) {
+                    if (tick_st.status != .prefilling) {
                         if (job.pinned_prefix_id) |pid| {
                             prefix_cache.unpin(pid);
                             job.pinned_prefix_id = null;
                         }
                     }
-                    if (st == .completed or st == .cancelled) {
-                        const reason = (sched.requestStopReason(sid) catch null) orelse .max_tokens;
+                    if (tick_st.status == .completed or tick_st.status == .cancelled) {
+                        const reason = tick_st.stop_reason orelse .max_tokens;
                         sched.removeFinished(sid);
                         _ = active.swapRemove(j_idx);
                         total_served += 1;
@@ -5542,7 +5649,10 @@ fn parseResponseFormatExtended(
                 if (schema_v != .object) return error.InvalidResponseFormat;
                 var sbuf: std.ArrayList(u8) = .empty;
                 try tool_parser.serializeJsonValue(&sbuf, arena, schema_v);
-                return .{ .json_schema = try sbuf.toOwnedSlice(arena) };
+                return .{ .json_schema = .{
+                    .raw_json = try sbuf.toOwnedSlice(arena),
+                    .object = schema_v.object,
+                } };
             }
             return error.InvalidResponseFormat;
         },

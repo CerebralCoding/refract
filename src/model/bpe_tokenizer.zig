@@ -137,11 +137,15 @@ const PairHashContext = struct {
     }
 };
 
-const CachedTokenSpan = struct {
-    /// When `len == 1`, stores the token ID directly inline (zero `tok_pool` indirection).
-    /// When `len > 1`, stores the start offset into `WordCacheShard.tok_pool`.
-    start_or_id: u32,
-    len: u32,
+const CacheSlot = struct {
+    hash: u64,
+    key_start: u32,
+    /// When `tok_len == 1`, stores the token ID directly inline (zero `tok_pool` indirection).
+    /// When `tok_len > 1`, stores the start offset into `WordCacheShard.tok_pool`.
+    tok_start_or_id: u32,
+    key_len: u16,
+    tok_len: u16,
+    ref: u8,
 };
 
 const KeySpan = struct {
@@ -258,7 +262,8 @@ const LocalWordCache = struct {
 /// Aligned and padded to 128 bytes (Apple Silicon cache-line size) to eliminate cross-core false sharing.
 const WordCacheShard = struct {
     lock: std.atomic.Value(u32) align(128) = .init(0),
-    map: std.HashMapUnmanaged(KeySpan, CachedTokenSpan, KeySpanContext, std.hash_map.default_max_load_percentage) = .empty,
+    map: std.HashMapUnmanaged(KeySpan, u32, KeySpanContext, std.hash_map.default_max_load_percentage) = .empty,
+    slots: std.ArrayList(CacheSlot) = .empty,
     key_pool: std.ArrayList(u8) = .empty,
     tok_pool: std.ArrayList(u32) = .empty,
 
@@ -274,14 +279,111 @@ const WordCacheShard = struct {
 
     fn deinit(self: *WordCacheShard, allocator: std.mem.Allocator) void {
         self.map.deinit(allocator);
+        self.slots.deinit(allocator);
         self.key_pool.deinit(allocator);
         self.tok_pool.deinit(allocator);
     }
 
-    fn clearRetainingCapacity(self: *WordCacheShard) void {
+    /// Bounded second-chance (clock) partial eviction with zero-allocation in-place compaction:
+    /// preserves hot referenced entries (`ref == 1`) instead of wiping all 2048 shard entries on cap.
+    fn evictClockPartial(self: *WordCacheShard, needed_key_bytes: usize, needed_toks: usize) void {
+        const old_len = self.slots.items.len;
+        if (old_len == 0) return;
+
+        var cold_count: usize = 0;
+        var kept_key_bytes: usize = 0;
+        var kept_toks: usize = 0;
+        for (self.slots.items) |s| {
+            if (s.ref == 0) {
+                cold_count += 1;
+            } else {
+                kept_key_bytes += s.key_len;
+                if (s.tok_len > 1) kept_toks += s.tok_len;
+            }
+        }
+
+        const min_evict: usize = @max(@as(usize, 1), old_len / 4);
+        const clock_sufficient = (cold_count >= min_evict) and
+            (kept_key_bytes + needed_key_bytes <= WORD_CACHE_SHARD_MAX_KEY_BYTES) and
+            (kept_toks + needed_toks <= WORD_CACHE_SHARD_MAX_TOKENS);
+
+        var write_slot: usize = 0;
+        var write_key: u32 = 0;
+        var write_tok: u32 = 0;
+
+        if (clock_sufficient) {
+            for (self.slots.items) |s_in| {
+                if (s_in.ref == 0) continue;
+                var s = s_in;
+                s.ref = 0;
+                const klen: usize = s.key_len;
+                if (write_key != s.key_start) {
+                    std.mem.copyForwards(u8, self.key_pool.items[write_key .. write_key + klen], self.key_pool.items[s.key_start .. s.key_start + klen]);
+                }
+                s.key_start = write_key;
+                write_key += @intCast(klen);
+                if (s.tok_len > 1) {
+                    const tlen: usize = s.tok_len;
+                    if (write_tok != s.tok_start_or_id) {
+                        std.mem.copyForwards(u32, self.tok_pool.items[write_tok .. write_tok + tlen], self.tok_pool.items[s.tok_start_or_id .. s.tok_start_or_id + tlen]);
+                    }
+                    s.tok_start_or_id = write_tok;
+                    write_tok += @intCast(tlen);
+                }
+                self.slots.items[write_slot] = s;
+                write_slot += 1;
+            }
+        } else {
+            // Almost all entries were hot since last sweep: clear clock bits and drop oldest
+            // prefix entries until at least 25% of entries and required pool headroom are freed.
+            var rem_entries = old_len;
+            var rem_key_bytes = self.key_pool.items.len;
+            var rem_toks = self.tok_pool.items.len;
+            var drop_prefix: usize = 0;
+            while (drop_prefix < old_len) : (drop_prefix += 1) {
+                const enough_slots = (drop_prefix >= min_evict) and (rem_entries < WORD_CACHE_SHARD_MAX_ENTRIES);
+                const enough_keys = (rem_key_bytes + needed_key_bytes <= WORD_CACHE_SHARD_MAX_KEY_BYTES);
+                const enough_toks = (rem_toks + needed_toks <= WORD_CACHE_SHARD_MAX_TOKENS);
+                if (enough_slots and enough_keys and enough_toks) break;
+                const d = self.slots.items[drop_prefix];
+                rem_entries -= 1;
+                rem_key_bytes -|= d.key_len;
+                if (d.tok_len > 1) rem_toks -|= d.tok_len;
+            }
+            for (self.slots.items[drop_prefix..old_len]) |s_in| {
+                var s = s_in;
+                s.ref = 0;
+                const klen: usize = s.key_len;
+                if (write_key != s.key_start) {
+                    std.mem.copyForwards(u8, self.key_pool.items[write_key .. write_key + klen], self.key_pool.items[s.key_start .. s.key_start + klen]);
+                }
+                s.key_start = write_key;
+                write_key += @intCast(klen);
+                if (s.tok_len > 1) {
+                    const tlen: usize = s.tok_len;
+                    if (write_tok != s.tok_start_or_id) {
+                        std.mem.copyForwards(u32, self.tok_pool.items[write_tok .. write_tok + tlen], self.tok_pool.items[s.tok_start_or_id .. s.tok_start_or_id + tlen]);
+                    }
+                    s.tok_start_or_id = write_tok;
+                    write_tok += @intCast(tlen);
+                }
+                self.slots.items[write_slot] = s;
+                write_slot += 1;
+            }
+        }
+
+        self.slots.items.len = write_slot;
+        self.key_pool.items.len = write_key;
+        self.tok_pool.items.len = write_tok;
         self.map.clearRetainingCapacity();
-        self.key_pool.clearRetainingCapacity();
-        self.tok_pool.clearRetainingCapacity();
+
+        const ctx = KeySpanContext{ .keys = self.key_pool.items };
+        for (self.slots.items, 0..) |s, idx| {
+            self.map.putAssumeCapacityContext(.{
+                .start = s.key_start,
+                .len = s.key_len,
+            }, @intCast(idx), ctx);
+        }
     }
 };
 
@@ -308,21 +410,39 @@ pub const EncodeWordCache = struct {
         out_ids: *std.ArrayList(u32),
     ) std.mem.Allocator.Error!bool {
         if (word.len > MAX_CACHED_WORD_BYTES) return false;
-        const shard = self.shardForHash(h);
-        shard.acquire();
-        defer shard.release();
+        var stack_toks: [MAX_CACHED_WORD_BYTES]u32 = undefined;
+        var found_len: usize = 0;
 
-        if (shard.map.count() == 0) return false;
-        const adapter = PrehashedSliceAdapter{ .keys = shard.key_pool.items };
-        if (shard.map.getAdapted(PrehashedSlice{ .bytes = word, .hash = h }, adapter)) |span| {
-            if (span.len == 1) {
-                try out_ids.append(out_allocator, span.start_or_id);
-            } else {
-                try out_ids.appendSlice(out_allocator, shard.tok_pool.items[span.start_or_id .. span.start_or_id + span.len]);
+        {
+            const shard = self.shardForHash(h);
+            shard.acquire();
+            defer shard.release();
+
+            if (shard.map.count() > 0) {
+                const adapter = PrehashedSliceAdapter{ .keys = shard.key_pool.items };
+                if (shard.map.getAdapted(PrehashedSlice{ .bytes = word, .hash = h }, adapter)) |slot_idx| {
+                    const slot = &shard.slots.items[slot_idx];
+                    slot.ref = 1;
+                    if (slot.tok_len == 1) {
+                        stack_toks[0] = slot.tok_start_or_id;
+                        found_len = 1;
+                    } else if (slot.tok_len <= stack_toks.len) {
+                        const tlen: usize = slot.tok_len;
+                        @memcpy(stack_toks[0..tlen], shard.tok_pool.items[slot.tok_start_or_id .. slot.tok_start_or_id + tlen]);
+                        found_len = tlen;
+                    }
+                }
             }
-            return true;
         }
-        return false;
+
+        // Never hold shard spinlock across caller `out_ids` malloc/realloc!
+        if (found_len == 0) return false;
+        if (found_len == 1) {
+            try out_ids.append(out_allocator, stack_toks[0]);
+        } else {
+            try out_ids.appendSlice(out_allocator, stack_toks[0..found_len]);
+        }
+        return true;
     }
 
     fn insert(
@@ -332,7 +452,7 @@ pub const EncodeWordCache = struct {
         h: u64,
         tokens: []const u32,
     ) void {
-        if (word.len == 0 or word.len > MAX_CACHED_WORD_BYTES or tokens.len == 0 or tokens.len > WORD_CACHE_SHARD_MAX_TOKENS) return;
+        if (word.len == 0 or word.len > MAX_CACHED_WORD_BYTES or tokens.len == 0 or tokens.len > MAX_CACHED_WORD_BYTES) return;
         const shard = self.shardForHash(h);
         shard.acquire();
         defer shard.release();
@@ -341,34 +461,45 @@ pub const EncodeWordCache = struct {
         if (shard.map.count() > 0 and shard.map.containsAdapted(PrehashedSlice{ .bytes = word, .hash = h }, adapter)) return;
 
         const extra_toks: usize = if (tokens.len == 1) 0 else tokens.len;
-        if (shard.map.count() >= WORD_CACHE_SHARD_MAX_ENTRIES or
+        if (shard.slots.items.len >= WORD_CACHE_SHARD_MAX_ENTRIES or
             shard.key_pool.items.len + word.len > WORD_CACHE_SHARD_MAX_KEY_BYTES or
             shard.tok_pool.items.len + extra_toks > WORD_CACHE_SHARD_MAX_TOKENS)
         {
-            shard.clearRetainingCapacity();
+            shard.evictClockPartial(word.len, extra_toks);
         }
 
         const key_start: u32 = @intCast(shard.key_pool.items.len);
         const tok_start: u32 = @intCast(shard.tok_pool.items.len);
+        const slot_idx: u32 = @intCast(shard.slots.items.len);
+
         shard.key_pool.appendSlice(cache_allocator, word) catch return;
-        const val: CachedTokenSpan = if (tokens.len == 1) .{
-            .start_or_id = tokens[0],
-            .len = 1,
-        } else blk: {
+        const tok_start_or_id: u32 = if (tokens.len == 1)
+            tokens[0]
+        else blk: {
             shard.tok_pool.appendSlice(cache_allocator, tokens) catch {
                 shard.key_pool.items.len = key_start;
                 return;
             };
-            break :blk .{
-                .start_or_id = tok_start,
-                .len = @intCast(tokens.len),
-            };
+            break :blk tok_start;
+        };
+        shard.slots.append(cache_allocator, .{
+            .hash = h,
+            .key_start = key_start,
+            .tok_start_or_id = tok_start_or_id,
+            .key_len = @intCast(word.len),
+            .tok_len = @intCast(tokens.len),
+            .ref = 0,
+        }) catch {
+            shard.key_pool.items.len = key_start;
+            shard.tok_pool.items.len = tok_start;
+            return;
         };
         const ctx = KeySpanContext{ .keys = shard.key_pool.items };
         shard.map.putContext(cache_allocator, .{
             .start = key_start,
             .len = @intCast(word.len),
-        }, val, ctx) catch {
+        }, slot_idx, ctx) catch {
+            shard.slots.items.len = slot_idx;
             shard.key_pool.items.len = key_start;
             shard.tok_pool.items.len = tok_start;
         };
@@ -945,7 +1076,8 @@ pub const BpeTokenizer = struct {
     merges: std.HashMapUnmanaged(u64, MergeTarget, PairHashContext, std.hash_map.default_max_load_percentage),
     added_tokens: []AddedToken,
     added_buckets: [256]AddedBucket,
-    added_first_bytes: [4]u8,
+    added_first_byte_lut: [256]u8,
+    added_first_bytes: [8]u8,
     added_first_byte_count: u8,
     specials: SpecialTokens,
     pre_tokenizer: PreTokenizerConfig,
@@ -1130,7 +1262,8 @@ pub const BpeTokenizer = struct {
         std.mem.sort(AddedToken, added_tokens, {}, addedTokenBucketOrder);
 
         var added_buckets: [256]AddedBucket = @splat(.{});
-        var added_first_bytes: [4]u8 = @splat(0);
+        var added_first_byte_lut: [256]u8 = @splat(0);
+        var added_first_bytes: [8]u8 = @splat(0);
         var added_first_byte_count: u8 = 0;
         var b_idx: usize = 0;
         while (b_idx < added_tokens.len) {
@@ -1141,11 +1274,12 @@ pub const BpeTokenizer = struct {
                 .start = @intCast(start),
                 .len = @intCast(b_idx - start),
             };
-            if (added_first_byte_count < 4) {
+            added_first_byte_lut[fb] = 1;
+            if (added_first_byte_count < 8) {
                 added_first_bytes[added_first_byte_count] = fb;
                 added_first_byte_count += 1;
             } else {
-                added_first_byte_count = 5;
+                added_first_byte_count = 9;
             }
         }
 
@@ -1268,6 +1402,7 @@ pub const BpeTokenizer = struct {
             .merges = merges,
             .added_tokens = added_tokens,
             .added_buckets = added_buckets,
+            .added_first_byte_lut = added_first_byte_lut,
             .added_first_bytes = added_first_bytes,
             .added_first_byte_count = added_first_byte_count,
             .specials = specials,
@@ -1313,6 +1448,7 @@ pub const BpeTokenizer = struct {
         self.is_added = &.{};
         self.added_tokens = &.{};
         self.added_buckets = @splat(.{});
+        self.added_first_byte_lut = @splat(0);
         self.added_first_byte_count = 0;
     }
 
@@ -1602,28 +1738,48 @@ pub const BpeTokenizer = struct {
         if (self.added_first_byte_count == 1) {
             return std.mem.indexOfScalarPos(u8, text, start, self.added_first_bytes[0]) orelse text.len;
         }
-        if (self.added_first_byte_count >= 2 and self.added_first_byte_count <= 4) {
+        if (self.added_first_byte_count >= 2 and self.added_first_byte_count <= 8) {
             const Vec = @Vector(16, u8);
             const v0: Vec = @splat(self.added_first_bytes[0]);
             const v1: Vec = @splat(self.added_first_bytes[1]);
             const v2: Vec = @splat(self.added_first_bytes[2]);
             const v3: Vec = @splat(self.added_first_bytes[3]);
+            const v4: Vec = @splat(self.added_first_bytes[4]);
+            const v5: Vec = @splat(self.added_first_bytes[5]);
+            const v6: Vec = @splat(self.added_first_bytes[6]);
+            const v7: Vec = @splat(self.added_first_bytes[7]);
+            const cnt = self.added_first_byte_count;
             var pos = start;
             while (pos + 16 <= text.len) : (pos += 16) {
                 const chunk: Vec = text[pos..][0..16].*;
                 var mask: u16 = @as(u16, @bitCast(chunk == v0)) | @as(u16, @bitCast(chunk == v1));
-                if (self.added_first_byte_count >= 3) mask |= @as(u16, @bitCast(chunk == v2));
-                if (self.added_first_byte_count == 4) mask |= @as(u16, @bitCast(chunk == v3));
+                if (cnt >= 3) mask |= @as(u16, @bitCast(chunk == v2));
+                if (cnt >= 4) mask |= @as(u16, @bitCast(chunk == v3));
+                if (cnt >= 5) mask |= @as(u16, @bitCast(chunk == v4));
+                if (cnt >= 6) mask |= @as(u16, @bitCast(chunk == v5));
+                if (cnt >= 7) mask |= @as(u16, @bitCast(chunk == v6));
+                if (cnt == 8) mask |= @as(u16, @bitCast(chunk == v7));
                 if (mask != 0) return pos + @ctz(mask);
             }
             while (pos < text.len) : (pos += 1) {
-                if (self.added_buckets[text[pos]].len > 0) return pos;
+                if (self.added_first_byte_lut[text[pos]] != 0) return pos;
             }
             return text.len;
         }
+        // >8 distinct added first-bytes: 8-byte unrolled branchless reduction over L1-resident 256B LUT.
+        const lut = &self.added_first_byte_lut;
         var pos = start;
+        while (pos + 8 <= text.len) : (pos += 8) {
+            const any = lut[text[pos]] | lut[text[pos + 1]] | lut[text[pos + 2]] | lut[text[pos + 3]] |
+                lut[text[pos + 4]] | lut[text[pos + 5]] | lut[text[pos + 6]] | lut[text[pos + 7]];
+            if (any != 0) {
+                inline for (0..8) |k| {
+                    if (lut[text[pos + k]] != 0) return pos + k;
+                }
+            }
+        }
         while (pos < text.len) : (pos += 1) {
-            if (self.added_buckets[text[pos]].len > 0) return pos;
+            if (lut[text[pos]] != 0) return pos;
         }
         return text.len;
     }
@@ -1671,7 +1827,36 @@ pub const BpeTokenizer = struct {
         }
     }
 
-    fn encodePlainSegment(
+    const PARALLEL_ENCODE_MIN_BYTES: usize = 16 * 1024;
+    const PARALLEL_ENCODE_MAX_THREADS: usize = 6;
+
+    /// Returns true iff splitting a plain BPE segment at `cut` (`0 < cut < segment.len`) is
+    /// guaranteed to coincide with an exact pre-token boundary for both CL100K and GPT-2 regexes.
+    inline fn isSafePlainSplitBoundary(segment: []const u8, cut: usize) bool {
+        const prev = segment[cut - 1];
+        const next_cls = ASCII_CLS[segment[cut]];
+        if (prev == '\n' and (next_cls & (CLS_WS | CLS_NON_ASCII)) == 0) return true;
+        if ((ASCII_CLS[prev] & CLS_LETTER) != 0 and (next_cls & (CLS_LETTER | CLS_NON_ASCII)) == 0) return true;
+        return false;
+    }
+
+    fn findSafePlainSplitPoint(segment: []const u8, target: usize, min_pos: usize, max_pos: usize) ?usize {
+        if (min_pos >= max_pos or max_pos > segment.len) return null;
+        const clamped = @min(@max(target, min_pos), max_pos - 1);
+        var radius: usize = 0;
+        const max_radius: usize = @min(@as(usize, 4096), max_pos - min_pos);
+        while (radius < max_radius) : (radius += 1) {
+            if (clamped + radius < max_pos and isSafePlainSplitBoundary(segment, clamped + radius)) {
+                return clamped + radius;
+            }
+            if (radius > 0 and clamped >= min_pos + radius and isSafePlainSplitBoundary(segment, clamped - radius)) {
+                return clamped - radius;
+            }
+        }
+        return null;
+    }
+
+    fn encodePlainSegmentSerial(
         self: *const BpeTokenizer,
         allocator: std.mem.Allocator,
         segment: []const u8,
@@ -1686,6 +1871,130 @@ pub const BpeTokenizer = struct {
             try self.encodePreToken(allocator, segment[pos..end], out_ids, scratch, local_cache, word_cache);
             pos = end;
         }
+    }
+
+    const ParallelChunkTask = struct {
+        tok: *const BpeTokenizer,
+        segment: []const u8,
+        word_cache: *EncodeWordCache,
+        ids: std.ArrayList(u32) = .empty,
+        err: ?(TokenizerError || std.mem.Allocator.Error) = null,
+
+        fn run(self: *ParallelChunkTask) void {
+            const alloc = self.tok.allocator;
+            if (self.segment.len >= 32) {
+                self.ids.ensureTotalCapacity(alloc, self.segment.len / 4 + 16) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+            var scratch: EncodeScratch = .{};
+            defer scratch.deinit(alloc);
+            var local_cache_storage: LocalWordCache = undefined;
+            local_cache_storage.initInto(self.segment);
+            self.tok.encodePlainSegmentSerial(
+                alloc,
+                self.segment,
+                &self.ids,
+                &scratch,
+                &local_cache_storage,
+                self.word_cache,
+            ) catch |e| {
+                self.err = e;
+            };
+        }
+    };
+
+    fn encodePlainSegment(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        segment: []const u8,
+        out_ids: *std.ArrayList(u32),
+        scratch: *EncodeScratch,
+        local_cache: ?*LocalWordCache,
+        word_cache: ?*EncodeWordCache,
+    ) (TokenizerError || std.mem.Allocator.Error)!void {
+        if (segment.len >= PARALLEL_ENCODE_MIN_BYTES) {
+            if (word_cache) |wc| {
+                const cpu_count = std.Thread.getCpuCount() catch 4;
+                const desired: usize = @min(
+                    PARALLEL_ENCODE_MAX_THREADS,
+                    @min(cpu_count, segment.len / (PARALLEL_ENCODE_MIN_BYTES / 2)),
+                );
+                if (desired >= 2) {
+                    var bounds: [PARALLEL_ENCODE_MAX_THREADS + 1]usize = undefined;
+                    var num_chunks: usize = 0;
+                    bounds[0] = 0;
+                    var prev: usize = 0;
+                    for (1..desired) |ci| {
+                        const target = (segment.len * ci) / desired;
+                        const min_p = prev + 1024;
+                        const max_p = segment.len -| 1024;
+                        if (min_p >= max_p) break;
+                        if (findSafePlainSplitPoint(segment, target, min_p, max_p)) |cut| {
+                            if (cut > prev and cut < segment.len) {
+                                num_chunks += 1;
+                                bounds[num_chunks] = cut;
+                                prev = cut;
+                            }
+                        }
+                    }
+                    num_chunks += 1;
+                    bounds[num_chunks] = segment.len;
+
+                    if (num_chunks >= 2) {
+                        var tasks: [PARALLEL_ENCODE_MAX_THREADS]ParallelChunkTask = undefined;
+                        var threads: [PARALLEL_ENCODE_MAX_THREADS]?std.Thread = @splat(null);
+                        for (0..num_chunks) |i| {
+                            tasks[i] = .{
+                                .tok = self,
+                                .segment = segment[bounds[i]..bounds[i + 1]],
+                                .word_cache = wc,
+                            };
+                        }
+                        defer {
+                            for (0..num_chunks) |i| {
+                                if (threads[i]) |t| {
+                                    t.join();
+                                    threads[i] = null;
+                                }
+                            }
+                            for (0..num_chunks) |i| {
+                                tasks[i].ids.deinit(self.allocator);
+                            }
+                        }
+
+                        // Spawn worker threads for chunks 1..num_chunks-1; calling thread handles chunk 0
+                        // (plus any chunk whose thread spawn fails).
+                        for (1..num_chunks) |i| {
+                            threads[i] = std.Thread.spawn(.{}, ParallelChunkTask.run, .{&tasks[i]}) catch null;
+                        }
+                        tasks[0].run();
+                        for (1..num_chunks) |i| {
+                            if (threads[i] == null) tasks[i].run();
+                        }
+                        for (1..num_chunks) |i| {
+                            if (threads[i]) |t| {
+                                t.join();
+                                threads[i] = null;
+                            }
+                        }
+
+                        var total_new: usize = 0;
+                        for (0..num_chunks) |i| {
+                            if (tasks[i].err) |e| return e;
+                            total_new += tasks[i].ids.items.len;
+                        }
+                        try out_ids.ensureUnusedCapacity(allocator, total_new);
+                        for (0..num_chunks) |i| {
+                            out_ids.appendSliceAssumeCapacity(tasks[i].ids.items);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        try self.encodePlainSegmentSerial(allocator, segment, out_ids, scratch, local_cache, word_cache);
     }
 
     fn encodePreToken(
@@ -2234,4 +2543,106 @@ fn detectSpecialTokens(
     }
 
     return specials;
+}
+
+test "bpe_tokenizer: parallel >=16KiB encode parity, >4 added first-bytes & clock partial eviction" {
+    const allocator = std.testing.allocator;
+
+    // Build a valid byte-level BPE tokenizer JSON with all 256 single-byte tokens,
+    // real merges, and 9 distinct added-token first bytes (exercising both <=8 SIMD and >8 LUT paths).
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(allocator);
+    try json_buf.appendSlice(allocator, "{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+
+    for (0..256) |b| {
+        if (b > 0) try json_buf.append(allocator, ',');
+        var ubuf: [4]u8 = undefined;
+        const s = byteToUtf8(@intCast(b), &ubuf);
+        try json_buf.append(allocator, '"');
+        for (s) |ch| {
+            switch (ch) {
+                '"' => try json_buf.appendSlice(allocator, "\\\""),
+                '\\' => try json_buf.appendSlice(allocator, "\\\\"),
+                else => try json_buf.append(allocator, ch),
+            }
+        }
+        var id_buf: [24]u8 = undefined;
+        const id_s = std.fmt.bufPrint(&id_buf, "\":{d}", .{b}) catch unreachable;
+        try json_buf.appendSlice(allocator, id_s);
+    }
+    try json_buf.appendSlice(allocator,
+        \\,"he":256,"ll":257,"lo":258,"hello":259,"wo":260,"rl":261,"ld":262,"world":263,"th":264,"the":265},
+        \\"merges":["h e","l l","l o","he ll","hell o","w o","r l","l d","wo rl","t h","th e"]},
+        \\"pre_tokenizer":{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}},
+        \\"added_tokens":[
+        \\{"id":266,"content":"<|im_start|>","special":true},
+        \\{"id":267,"content":"[INST]","special":true},
+        \\{"id":268,"content":"{SYS}","special":true},
+        \\{"id":269,"content":"|SEP|","special":true},
+        \\{"id":270,"content":"#TAG#","special":true},
+        \\{"id":271,"content":"@USR@","special":true},
+        \\{"id":272,"content":"$END$","special":true},
+        \\{"id":273,"content":"%BOS%","special":true},
+        \\{"id":274,"content":"~EOS~","special":true}
+        \\]}
+    );
+
+    var bpe = try BpeTokenizer.initFromJsonBytes(allocator, json_buf.items);
+    defer bpe.deinit();
+    try std.testing.expect(bpe.added_first_byte_count > 8);
+
+    // Construct a >24 KiB prompt with prose, contractions, JSON, newlines, and added tokens.
+    var prompt: std.ArrayList(u8) = .empty;
+    defer prompt.deinit(allocator);
+    for (0..320) |i| {
+        if (i % 40 == 0) try prompt.appendSlice(allocator, "<|im_start|>user\n");
+        if (i % 53 == 0) try prompt.appendSlice(allocator, "[INST]{SYS}|SEP|#TAG#@USR@$END$%BOS%~EOS~");
+        try prompt.appendSlice(allocator, "hello world! it's the quick brown fox 123456 {\"key\":\"value\",\"n\":42}\n");
+    }
+    try std.testing.expect(prompt.items.len >= 24 * 1024);
+
+    const par_ids = try bpe.encode(allocator, prompt.items);
+    defer allocator.free(par_ids);
+    const ref_ids = try bpe.encodeUncached(allocator, prompt.items);
+    defer allocator.free(ref_ids);
+    try std.testing.expectEqualSlices(u32, ref_ids, par_ids);
+
+    // Exercise clock partial eviction in `EncodeWordCache` directly.
+    var shard_cache = EncodeWordCache{};
+    defer shard_cache.deinit(allocator);
+    const hot_word = "hot_word_retained";
+    const hot_h = hashWord(hot_word);
+    const hot_toks = [_]u32{ 259, 263 };
+    shard_cache.insert(allocator, hot_word, hot_h, &hot_toks);
+
+    var tmp_ids: std.ArrayList(u32) = .empty;
+    defer tmp_ids.deinit(allocator);
+    // Mark `hot_word` and 150 warm words referenced so clock eviction retains them while dropping cold 1-shot words.
+    var inserted: usize = 0;
+    var n: usize = 0;
+    const target_shard = (hot_h >> 16) & (WORD_CACHE_SHARDS - 1);
+    while (inserted < WORD_CACHE_SHARD_MAX_ENTRIES + 64) : (n += 1) {
+        var wbuf: [32]u8 = undefined;
+        const w = std.fmt.bufPrint(&wbuf, "cold_{d}", .{n}) catch unreachable;
+        const wh = hashWord(w);
+        if (((wh >> 16) & (WORD_CACHE_SHARDS - 1)) != target_shard) continue;
+        const t = [_]u32{@intCast(n & 0xFF)};
+        shard_cache.insert(allocator, w, wh, &t);
+        if (inserted < 150) {
+            tmp_ids.clearRetainingCapacity();
+            try std.testing.expect(try shard_cache.lookupAndAppend(w, wh, allocator, &tmp_ids));
+        }
+        if (inserted == WORD_CACHE_SHARD_MAX_ENTRIES - 1) {
+            tmp_ids.clearRetainingCapacity();
+            try std.testing.expect(try shard_cache.lookupAndAppend(hot_word, hot_h, allocator, &tmp_ids));
+        }
+        inserted += 1;
+    }
+    // Verify the shard retained surviving hot entries instead of wiping all 2048 entries!
+    const shard = shard_cache.shardForHash(hot_h);
+    try std.testing.expect(shard.slots.items.len >= 151);
+    try std.testing.expect(shard.slots.items.len < WORD_CACHE_SHARD_MAX_ENTRIES);
+    tmp_ids.clearRetainingCapacity();
+    try std.testing.expect(try shard_cache.lookupAndAppend(hot_word, hot_h, allocator, &tmp_ids));
+    try std.testing.expectEqualSlices(u32, &hot_toks, tmp_ids.items);
 }
