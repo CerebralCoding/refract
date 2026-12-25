@@ -322,9 +322,9 @@ pub const MtpBatchPendingRefresh = struct {
 /// When `emp_step_acc <= 0.0`, falls back to classic V1 threshold gating.
 pub const MtpGateV2Config = struct {
     emp_step_acc: f32 = 0.0,
-    cur_verify_ms: f32 = 50.0,
-    step_draft_ms: f32 = 1.4,
-    next_verify_delta_ms: f32 = 0.6,
+    cur_verify_ms: f32 = 58.0,
+    step_draft_ms: f32 = 1.9,
+    next_verify_delta_ms: f32 = 0.35,
 };
 
 pub const MtpChainDraftResult = struct {
@@ -1456,6 +1456,42 @@ pub const MtpMetalSession = struct {
             off += take;
         }
         self.pos += tokens_shifted.len;
+    }
+
+    /// Non-blocking exact KV-only batch ingestion (`1..MTP_PREFILL_CHUNK` tokens) submitted via
+    /// `cmd.commit()` with zero CPU-GPU sync stall. Safe when immediately followed by a synchronous
+    /// Target verify/decode CB on the shared Metal queue (FIFO GPU event ordered).
+    pub fn ingestKvOnlyBatchAsync(
+        self: *MtpMetalSession,
+        tokens_shifted: []const u32,
+        prev_hiddens: BufferSlice,
+        base_rope_pos: usize,
+    ) MetalRuntimeError!void {
+        if (tokens_shifted.len == 0) return;
+        if (tokens_shifted.len > MTP_PREFILL_CHUNK) {
+            return self.ingestKvOnlyBatch(tokens_shifted, prev_hiddens, base_rope_pos);
+        }
+        const cfg = &self.target_weights.config;
+        if (self.pos + tokens_shifted.len > self.max_seq) return error.ContextLengthExceeded;
+        for (tokens_shifted) |t| {
+            if (t >= cfg.vocab_size) return error.InvalidTokenId;
+        }
+        if (self.prefill_scratch == null) {
+            self.prefill_scratch = try MtpPrefillScratch.init(self.device, cfg);
+        }
+        const ps = &self.prefill_scratch.?;
+        const q4_opt = self.ensureQ4Body();
+        const take = tokens_shifted.len;
+        @memcpy((try ps.tok_buf.asSliceMut(u32))[0..take], tokens_shifted[0..take]);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        errdefer enc.end();
+        try self.encodeKvOnlyBatchOnEncoder(ps, &enc, BufferSlice.whole(&ps.tok_buf), prev_hiddens, take, self.pos, base_rope_pos, q4_opt);
+        enc.end();
+        try cmd.commit();
+        self.pos += take;
     }
 
     /// Non-blocking 1-token KV-only update (`fc + k_proj + v_proj + k_norm + RoPE + KV write` only!).
@@ -4584,6 +4620,20 @@ pub fn generateQwen38(
         .mtp => |m| m,
         else => null,
     };
+    if (mtp_opt) |m| {
+        if (m.fast_kernels == null) {
+            switch (target) {
+                .hybrid => |hs| {
+                    m.reset();
+                    try m.attachFastKernels(&hs.fast_kernels);
+                },
+                .vanilla => {},
+            }
+        }
+        if (m.canUseCoarse2LmHead()) {
+            m.warmupOptimizedWeights();
+        }
+    }
     const mtp_fast_coarse2: bool = if (mtp_opt) |m| m.canUseCoarse2LmHead() else false;
     var mtp_capture_enabled = false;
     if (mtp_fast_coarse2) {
@@ -4828,6 +4878,7 @@ pub fn generateQwen38(
     var seed_hidden_row: usize = 0;
     var seed_from_prefill = true;
     var pending_mtp_refresh: MtpPendingRefresh = .{};
+    var mtp_ema_step_acc: f32 = 0.72;
 
     // Defer post-verify DFlash-2 context ingestion so the next DFlash-2 draft fuses
     // `ingest(commit_n)` + `draftStep()` into ONE GPU command buffer (1 fewer sync/step!).
@@ -4908,7 +4959,8 @@ pub fn generateQwen38(
                 mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
                 if (mtp_fast_coarse2) {
                     const rf_opt: ?MtpPendingRefresh = if (pending_mtp_refresh.count > 0) pending_mtp_refresh else null;
-                    if (try m.draftCoarse2ChainZeroDrift(
+                    const ctx_ms: f32 = @min(@as(f32, 16.0), (@as(f32, @floatFromInt(target.pos())) / 1024.0) * 0.45);
+                    if (try m.draftCoarse2ChainZeroDriftGatedV2(
                         cur_tok,
                         seed_hid,
                         mtp_rope_base,
@@ -4919,6 +4971,12 @@ pub fn generateQwen38(
                         if (greedy) 0.06 else 0.03,
                         mtp_vocab_ctrl.currentWindow(),
                         rf_opt,
+                        .{
+                            .emp_step_acc = std.math.clamp(mtp_ema_step_acc, 0.35, 0.94),
+                            .cur_verify_ms = 58.0 + ctx_ms,
+                            .step_draft_ms = 1.9,
+                            .next_verify_delta_ms = 0.35,
+                        },
                     )) |c2_res| {
                         pending_mtp_refresh.count = 0;
                         step_mtp_res = c2_res;
@@ -5233,6 +5291,8 @@ pub fn generateQwen38(
             .none => unreachable,
             .mtp => |m| {
                 if (step_used_mtp_coarse2) {
+                    const step_acc = @as(f32, @floatFromInt(outcome.accepted_count)) / @as(f32, @floatFromInt(@min(k, outcome.accepted_count + 1)));
+                    mtp_ema_step_acc = 0.75 * mtp_ema_step_acc + 0.25 * step_acc;
                     pending_mtp_refresh.count = outcome.accepted_count;
                     if (outcome.accepted_count > 0) {
                         @memcpy(pending_mtp_refresh.tokens[0..outcome.accepted_count], draft_toks[0..outcome.accepted_count]);

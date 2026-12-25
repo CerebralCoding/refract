@@ -5710,9 +5710,9 @@ pub const DFlash2SessionOptions = struct {
     /// Store DFlash-2's KV ring & prefix checkpoint in FP16 (`null` defaults to `true` for `.i8`
     /// production sessions and `false` for strict `.f32` parity tests).
     kv_f16: ?bool = null,
-    /// Lazily compress DFlash-2's 5-layer per-row I8 body + `fc` to Clip-MSE Affine Q4-G64 on GPU
-    /// (`null` auto-enables for production models with `hidden_size >= 1024` on Apple10 NAX,
-    /// preserving exact I8 for small unit-test parity configs).
+    /// Opt-in Clip-MSE Affine Q4-G64 compression of DFlash-2's 5-layer I8 body + `fc`
+    /// (`null` defaults to `false`: full per-row I8 body preserves higher long-chain acceptance
+    /// on 27B dense, saves ~964 MiB duplicate VRAM, and runs faster on batched B=8 `M=64`).
     use_q4_body: ?bool = null,
     /// Accelerated `lm_head` path when vocab widens to medium/full (`131K`/`248K`).
     fast_lm_head_mode: FastLmHeadMode = .auto,
@@ -6152,7 +6152,7 @@ pub const DFlash2MetalSession = struct {
         const use_q4_body = if (opts.use_q4_body) |explicit|
             (explicit and q4_dims_ok)
         else
-            (q4_dims_ok and d >= 1024);
+            false;
 
         return .{
             .allocator = allocator,
