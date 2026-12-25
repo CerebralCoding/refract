@@ -154,6 +154,7 @@ void refract_metal_cmd_release(RefractMetalCommandBuffer cmd);
 RefractMetalComputeEncoder refract_metal_cmd_begin_compute(RefractMetalCommandBuffer cmd);
 RefractMetalComputeEncoder refract_metal_cmd_begin_compute_concurrent(RefractMetalCommandBuffer cmd);
 void refract_metal_compute_memory_barrier(RefractMetalComputeEncoder encoder);
+void refract_metal_compute_execution_barrier(RefractMetalComputeEncoder encoder);
 void refract_metal_compute_dispatch_threads(
     RefractMetalComputeEncoder encoder,
     RefractMetalPipeline pipeline,

@@ -7486,24 +7486,6 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32(
         x_i8, x_scales, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
-kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32(
-    device const int8_t* x_i8 [[buffer(0)]],
-    device const float* x_scales [[buffer(1)]],
-    device const int8_t* w_i8 [[buffer(2)]],
-    device const float* w_scales [[buffer(3)]],
-    device const float* bias [[buffer(4)]],
-    device float* out [[buffer(5)]],
-    constant LinearW8A8Params& params [[buffer(6)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup int32_t tg_partials[8u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<false, 8u, 128>(
-        x_i8, x_scales, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
-}
-
 kernel void matmul_i8_w8a8_nax_pc_narrow_add_residual_f32(
     device const int8_t* x_i8 [[buffer(0)]],
     device const float* x_scales [[buffer(1)]],
@@ -7542,23 +7524,105 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32(
         x_i8, x_scales, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
-kernel void matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32(
+// Zero-SRAM, Zero-Barrier dynamic_extent W8A8-PC NAX for M < 48 & large N (>= 8192).
+// 4 SGs x 16x32 = 16x128 output tile per TG; avoids Split-K SRAM + barrier overhead on lm_head / d_ff.
+kernel void matmul_i8_w8a8_nax_pc_narrow_nosram_f32(
     device const int8_t* x_i8 [[buffer(0)]],
     device const float* x_scales [[buffer(1)]],
     device const int8_t* w_i8 [[buffer(2)]],
     device const float* w_scales [[buffer(3)]],
     device const float* bias [[buffer(4)]],
-    device const float* residual [[buffer(5)]],
-    device float* out [[buffer(6)]],
-    constant LinearW8A8Params& params [[buffer(7)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup int32_t tg_partials[8u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<true, 8u, 128>(
-        x_i8, x_scales, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
+    constexpr int TILE_M = 16;
+    constexpr int TILE_N = 128;
+    constexpr int SG_N = 32;
+
+    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N + static_cast<int>(simd_id) * SG_N;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) return;
+
+    const bool has_bias_flag = (params.has_bias & 1u) != 0u;
+    const bool x_padded_flag = (params.has_bias & 2u) != 0u;
+    const int M_eff = x_padded_flag ? ((M + 15) & ~15) : M;
+
+    constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M, SG_N, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+    const uint u_block_n = static_cast<uint>(block_n);
+    const uint lane_gm = static_cast<uint>(block_m) + simd_lane;
+    const float xs_lane = (simd_lane < 16u && lane_gm < params.m) ? x_scales[lane_gm] : 0.0f;
+    const uint lane_gn = u_block_n + simd_lane;
+    const float ws_lane = (lane_gn < params.n) ? w_scales[lane_gn] : 0.0f;
+    const float b_lane = (has_bias_flag && lane_gn < params.n) ? bias[lane_gn] : 0.0f;
+
+    if (block_m + TILE_M <= M_eff && block_n + SG_N <= N) {
+        auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M_eff));
+        auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.template slice<dynamic_extent, SG_N>(0, block_n);
+        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
+        op_full.run(sA, sB, cT);
+
+        const uint16_t cap = cT.get_capacity();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cap; ++i) {
+            const bool valid = cT.is_valid_element(i);
+            auto idx = cT.get_multidimensional_index(i);
+            const ushort r = valid ? static_cast<ushort>(idx[1]) : 0u;
+            const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+            const float xs_v = simd_shuffle(xs_lane, r);
+            const float ws_v = simd_shuffle(ws_lane, c);
+            const float b_v = has_bias_flag ? simd_shuffle(b_lane, c) : 0.0f;
+            if (valid) {
+                const uint gm = static_cast<uint>(block_m) + static_cast<uint>(r);
+                if (gm < params.m) {
+                    out[(size_t)gm * (size_t)params.n + (size_t)(u_block_n + static_cast<uint>(c))] =
+                        float(cT[i]) * (xs_v * ws_v) + b_v;
+                }
+            }
+        }
+        return;
+    }
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+    auto mA = tA.slice(0, block_m);
+    auto mB = tB.slice(0, block_n);
+    auto cT = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+    op_full.run(mA, mB, cT);
+
+    const uint16_t cap = cT.get_capacity();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cap; ++i) {
+        const bool valid = cT.is_valid_element(i);
+        auto idx = cT.get_multidimensional_index(i);
+        const ushort r = valid ? static_cast<ushort>(idx[1]) : 0u;
+        const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+        const float xs_v = simd_shuffle(xs_lane, r);
+        const float ws_v = simd_shuffle(ws_lane, c);
+        const float b_v = has_bias_flag ? simd_shuffle(b_lane, c) : 0.0f;
+        if (valid) {
+            const uint gn = u_block_n + static_cast<uint>(c);
+            const uint gm = static_cast<uint>(block_m) + static_cast<uint>(r);
+            if (gn < params.n && gm < params.m) {
+                out[(size_t)gm * (size_t)params.n + (size_t)gn] = float(cT[i]) * (xs_v * ws_v) + b_v;
+            }
+        }
+    }
 }
 
 template <uint NUM_SGS, int BLOCK_K = 256>

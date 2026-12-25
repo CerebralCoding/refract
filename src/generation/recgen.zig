@@ -129,15 +129,10 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
             const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
             const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
-            const tok_emb = try allocator.alloc(f32, d_0_dec);
-            defer allocator.free(tok_emb);
-            const dec_out = try allocator.alloc(f32, d_0_dec);
-            defer allocator.free(dec_out);
-
-            try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
-            try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
-            @memcpy(session.active_token_rec, dec_out);
-            ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, session.step_tok_emb);
+            try prefill_mod.stepSwaDec0Token(session, session.step_tok_emb, session.step_dec_out);
+            @memcpy(session.active_token_rec, session.step_dec_out);
+            ops.lmHeadForward(session.step_dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
             if (session.open_tokens_len < c_top) return;
         }
 
@@ -151,15 +146,10 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
         const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
         const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
-        const tok_emb = try allocator.alloc(f32, d_0_dec);
-        defer allocator.free(tok_emb);
-        const dec_out = try allocator.alloc(f32, d_0_dec);
-        defer allocator.free(dec_out);
-
-        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
-        try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
-        @memcpy(session.active_token_rec, dec_out);
-        ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, session.step_tok_emb);
+        try prefill_mod.stepSwaDec0Token(session, session.step_tok_emb, session.step_dec_out);
+        @memcpy(session.active_token_rec, session.step_dec_out);
+        ops.lmHeadForward(session.step_dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
         if (session.open_tokens_len < cfg.chunk_sizes[0]) return;
     }
 
@@ -181,10 +171,8 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         std.debug.assert(session.open_bottleneck_len == c_top);
         session.open_tokens_len = 0;
 
-        const agg = try allocator.alloc(f32, d_model);
-        defer allocator.free(agg);
-        const x_new_top = try allocator.alloc(f32, d_model);
-        defer allocator.free(x_new_top);
+        const agg = session.roll_agg;
+        const x_new_top = session.roll_enc_vec;
 
         try ops.chunkerForward(
             allocator,

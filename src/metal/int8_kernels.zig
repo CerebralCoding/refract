@@ -595,10 +595,9 @@ pub const Int8KernelLib = struct {
     matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_16x32_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32: ?Pipeline,
-    matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_nosram_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_add_residual_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32: ?Pipeline,
-    matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_16x32_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_add_residual_f32: ?Pipeline,
@@ -615,353 +614,95 @@ pub const Int8KernelLib = struct {
     matmul_i8_hint8_pc_inline_f16in_f32: ?Pipeline,
     device_supports_nax: bool,
 
-    fn createOptionalPipeline(library: *const Library, name: [:0]const u8) MetalError!?Pipeline {
-        return library.createPipeline(name) catch |err| switch (err) {
-            error.FunctionNotFound => null,
-            else => return err,
-        };
-    }
-
     pub fn init(device: *Device) MetalError!Int8KernelLib {
         return initFromData(device, photon_int8_metallib_bytes);
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!Int8KernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
-
-        var matvec_i8_per_row_f32 = try library.createPipeline("matvec_i8_per_row_f32");
-        errdefer matvec_i8_per_row_f32.deinit();
-
-        var matvec_i8_add_residual_f32 = try library.createPipeline("matvec_i8_add_residual_f32");
-        errdefer matvec_i8_add_residual_f32.deinit();
-
-        var matvec_i8_qkv_f32 = try library.createPipeline("matvec_i8_qkv_f32");
-        errdefer matvec_i8_qkv_f32.deinit();
-
-        var matvec_i8_swiglu_f32 = try library.createPipeline("matvec_i8_swiglu_f32");
-        errdefer matvec_i8_swiglu_f32.deinit();
-
-        var matvec_i8_per_row_small_m_f32 = try library.createPipeline("matvec_i8_per_row_small_m_f32");
-        errdefer matvec_i8_per_row_small_m_f32.deinit();
-
-        var matvec_i8_group_f32 = try library.createPipeline("matvec_i8_group_f32");
-        errdefer matvec_i8_group_f32.deinit();
-
-        var matmul_i8_per_row_f32 = try library.createPipeline("matmul_i8_per_row_f32");
-        errdefer matmul_i8_per_row_f32.deinit();
-
-        var matmul_i8_group_f32 = try library.createPipeline("matmul_i8_group_f32");
-        errdefer matmul_i8_group_f32.deinit();
+        var self: Int8KernelLib = undefined;
+        self.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer self.library.deinit();
 
         const hw_nax = device.info.supports_apple10 and device.info.supports_metal4;
-        var matmul_i8_nax_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_nax_f32) |*p| p.deinit();
-
-        var matmul_i8_nax_f16_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_nax_f16_f32) |*p| p.deinit();
-
-        var matmul_i8_nax_f16_m16_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_nax_f16_m16_f32) |*p| p.deinit();
-
-        var matmul_i8_nax_f16_m32_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_nax_f16_m32_f32) |*p| p.deinit();
-
-        var cast_f32_to_f16: ?Pipeline = null;
-        errdefer if (cast_f32_to_f16) |*p| p.deinit();
-
-        var rotate_hint8_b256_f32 = try createOptionalPipeline(&library, "rotate_hint8_b256_f32");
-        errdefer if (rotate_hint8_b256_f32) |*p| p.deinit();
-
-        var rmsnorm_rotate_hint8_b256_f32 = try createOptionalPipeline(&library, "rmsnorm_rotate_hint8_b256_f32");
-        errdefer if (rmsnorm_rotate_hint8_b256_f32) |*p| p.deinit();
-
-        var residual_add_rmsnorm_rotate_hint8_b256_f32 = try createOptionalPipeline(&library, "residual_add_rmsnorm_rotate_hint8_b256_f32");
-        errdefer if (residual_add_rmsnorm_rotate_hint8_b256_f32) |*p| p.deinit();
-
-        var fwht_quantize_i8_b256_f32 = try createOptionalPipeline(&library, "fwht_quantize_i8_b256_f32");
-        errdefer if (fwht_quantize_i8_b256_f32) |*p| p.deinit();
-
-        var fwht_quantize_i8_pc_f32 = try createOptionalPipeline(&library, "fwht_quantize_i8_pc_f32");
-        errdefer if (fwht_quantize_i8_pc_f32) |*p| p.deinit();
-
-        var fwht_quantize_i8_pc_f16 = try createOptionalPipeline(&library, "fwht_quantize_i8_pc_f16");
-        errdefer if (fwht_quantize_i8_pc_f16) |*p| p.deinit();
-
-        var silu_mul_fwht_i8_b256_f32 = try createOptionalPipeline(&library, "silu_mul_fwht_i8_b256_f32");
-        errdefer if (silu_mul_fwht_i8_b256_f32) |*p| p.deinit();
-
-        var silu_mul_fwht_i8_pc_f32 = try createOptionalPipeline(&library, "silu_mul_fwht_i8_pc_f32");
-        errdefer if (silu_mul_fwht_i8_pc_f32) |*p| p.deinit();
-
-        var silu_mul_fwht_i8_pc_single3_f32 = try createOptionalPipeline(&library, "silu_mul_fwht_i8_pc_single3_f32");
-        errdefer if (silu_mul_fwht_i8_pc_single3_f32) |*p| p.deinit();
-
-        var silu_mul_fwht_rot_amax_f32 = try createOptionalPipeline(&library, "silu_mul_fwht_rot_amax_f32");
-        errdefer if (silu_mul_fwht_rot_amax_f32) |*p| p.deinit();
-
-        var quantize_f32_pc_from_part_amax = try createOptionalPipeline(&library, "quantize_f32_pc_from_part_amax");
-        errdefer if (quantize_f32_pc_from_part_amax) |*p| p.deinit();
-
-        var sigmoid_gate_fwht_quantize_i8_pc_f32 = try createOptionalPipeline(&library, "sigmoid_gate_fwht_quantize_i8_pc_f32");
-        errdefer if (sigmoid_gate_fwht_quantize_i8_pc_f32) |*p| p.deinit();
-
-        var sigmoid_gate_rotate_hint8_b256_f32 = try createOptionalPipeline(&library, "sigmoid_gate_rotate_hint8_b256_f32");
-        errdefer if (sigmoid_gate_rotate_hint8_b256_f32) |*p| p.deinit();
-
-        var rmsnorm_fwht_quantize_i8_b256_f32 = try createOptionalPipeline(&library, "rmsnorm_fwht_quantize_i8_b256_f32");
-        errdefer if (rmsnorm_fwht_quantize_i8_b256_f32) |*p| p.deinit();
-
-        var rmsnorm_fwht_quantize_i8_pc_f32 = try createOptionalPipeline(&library, "rmsnorm_fwht_quantize_i8_pc_f32");
-        errdefer if (rmsnorm_fwht_quantize_i8_pc_f32) |*p| p.deinit();
-
-        var residual_add_rmsnorm_fwht_i8_b256_f32 = try createOptionalPipeline(&library, "residual_add_rmsnorm_fwht_i8_b256_f32");
-        errdefer if (residual_add_rmsnorm_fwht_i8_b256_f32) |*p| p.deinit();
-
-        var residual_add_rmsnorm_fwht_i8_pc_f32 = try createOptionalPipeline(&library, "residual_add_rmsnorm_fwht_i8_pc_f32");
-        errdefer if (residual_add_rmsnorm_fwht_i8_pc_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_f32");
-        errdefer if (gemv_hint8_prerotated_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_add_residual_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_add_residual_f32");
-        errdefer if (gemv_hint8_prerotated_add_residual_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_swiglu_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_swiglu_f32");
-        errdefer if (gemv_hint8_prerotated_swiglu_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_stacked_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_stacked_f32");
-        errdefer if (gemv_hint8_prerotated_stacked_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_small_m_f32");
-        errdefer if (gemv_hint8_prerotated_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_add_residual_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_add_residual_small_m_f32");
-        errdefer if (gemv_hint8_prerotated_add_residual_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_swiglu_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_swiglu_small_m_f32");
-        errdefer if (gemv_hint8_prerotated_swiglu_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_prerotated_stacked_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_stacked_small_m_f32");
-        errdefer if (gemv_hint8_prerotated_stacked_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_f32");
-        errdefer if (gemv_hint8_pc_prerotated_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_small_m_f32");
-        errdefer if (gemv_hint8_pc_prerotated_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_add_residual_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_add_residual_f32");
-        errdefer if (gemv_hint8_pc_prerotated_add_residual_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_add_residual_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_add_residual_small_m_f32");
-        errdefer if (gemv_hint8_pc_prerotated_add_residual_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_swiglu_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_swiglu_f32");
-        errdefer if (gemv_hint8_pc_prerotated_swiglu_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_swiglu_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_swiglu_small_m_f32");
-        errdefer if (gemv_hint8_pc_prerotated_swiglu_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_stacked_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_stacked_f32");
-        errdefer if (gemv_hint8_pc_prerotated_stacked_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_prerotated_stacked_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_stacked_small_m_f32");
-        errdefer if (gemv_hint8_pc_prerotated_stacked_small_m_f32) |*p| p.deinit();
-
-        var gemv_hint8_inline_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_f32");
-        errdefer if (gemv_hint8_inline_f32) |*p| p.deinit();
-
-        var gemv_hint8_pc_inline_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_inline_f32");
-        errdefer if (gemv_hint8_pc_inline_f32) |*p| p.deinit();
-
-        var gemv_hint8_inline_f16in_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_f16in_f32");
-        errdefer if (gemv_hint8_inline_f16in_f32) |*p| p.deinit();
-
-        var gemv_hint8_inline_add_residual_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_add_residual_f32");
-        errdefer if (gemv_hint8_inline_add_residual_f32) |*p| p.deinit();
-
-        var gemv_hint8_inline_swiglu_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_swiglu_f32");
-        errdefer if (gemv_hint8_inline_swiglu_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_b256_layouts_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_b256_layouts_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_layouts_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_layouts_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_16x32_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_16x32_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_add_residual_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_add_residual_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_b256_narrow_16x32_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_b256_narrow_16x32_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_b256_narrow_add_residual_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_b256_narrow_add_residual_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_b256_layouts_stacked4_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_b256_layouts_stacked4_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_layouts_stacked4_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_layouts_stacked4_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_stacked4_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_stacked4_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32) |*p| p.deinit();
-
-        var matmul_i8_w8a8_nax_b256_narrow_stacked4_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_b256_narrow_stacked4_f32) |*p| p.deinit();
-
-        var matmul_i8_hint8_inline_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_hint8_inline_f32) |*p| p.deinit();
-
-        var matmul_i8_hint8_inline_f16in_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_hint8_inline_f16in_f32) |*p| p.deinit();
-
-        var matmul_i8_hint8_pc_inline_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_hint8_pc_inline_f32) |*p| p.deinit();
-
-        var matmul_i8_hint8_pc_inline_f16in_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_hint8_pc_inline_f16in_f32) |*p| p.deinit();
-
-        if (hw_nax) {
-            matmul_i8_nax_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f32");
-            matmul_i8_nax_f16_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_f32");
-            matmul_i8_nax_f16_m16_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_m16_f32");
-            matmul_i8_nax_f16_m32_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_m32_f32");
-            cast_f32_to_f16 = try createOptionalPipeline(&library, "cast_f32_to_f16");
-            matmul_i8_w8a8_nax_b256_layouts_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_layouts_f32");
-            matmul_i8_w8a8_nax_pc_layouts_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_layouts_f32");
-            matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32");
-            matmul_i8_w8a8_nax_pc_narrow_16x32_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_16x32_f32");
-            matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32");
-            matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32");
-            matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_add_residual_f32");
-            matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32");
-            matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32");
-            matmul_i8_w8a8_nax_b256_narrow_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_f32");
-            matmul_i8_w8a8_nax_b256_narrow_16x32_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_16x32_f32");
-            matmul_i8_w8a8_nax_b256_narrow_add_residual_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_add_residual_f32");
-            matmul_i8_w8a8_nax_b256_layouts_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_layouts_stacked4_f32");
-            matmul_i8_w8a8_nax_pc_layouts_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_layouts_stacked4_f32");
-            matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32");
-            matmul_i8_w8a8_nax_pc_narrow_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_stacked4_f32");
-            matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32");
-            matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32");
-            matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_stacked4_f32");
-            matmul_i8_hint8_inline_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f32");
-            matmul_i8_hint8_inline_f16in_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f16in_f32");
-            matmul_i8_hint8_pc_inline_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_pc_inline_f32");
-            matmul_i8_hint8_pc_inline_f16in_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_pc_inline_f16in_f32");
-        }
-
-        return .{
-            .library = library,
-            .matvec_i8_per_row_f32 = matvec_i8_per_row_f32,
-            .matvec_i8_add_residual_f32 = matvec_i8_add_residual_f32,
-            .matvec_i8_qkv_f32 = matvec_i8_qkv_f32,
-            .matvec_i8_swiglu_f32 = matvec_i8_swiglu_f32,
-            .matvec_i8_per_row_small_m_f32 = matvec_i8_per_row_small_m_f32,
-            .matvec_i8_group_f32 = matvec_i8_group_f32,
-            .matmul_i8_per_row_f32 = matmul_i8_per_row_f32,
-            .matmul_i8_group_f32 = matmul_i8_group_f32,
-            .matmul_i8_nax_f32 = matmul_i8_nax_f32,
-            .matmul_i8_nax_f16_f32 = matmul_i8_nax_f16_f32,
-            .matmul_i8_nax_f16_m16_f32 = matmul_i8_nax_f16_m16_f32,
-            .matmul_i8_nax_f16_m32_f32 = matmul_i8_nax_f16_m32_f32,
-            .cast_f32_to_f16 = cast_f32_to_f16,
-            .rotate_hint8_b256_f32 = rotate_hint8_b256_f32,
-            .rmsnorm_rotate_hint8_b256_f32 = rmsnorm_rotate_hint8_b256_f32,
-            .residual_add_rmsnorm_rotate_hint8_b256_f32 = residual_add_rmsnorm_rotate_hint8_b256_f32,
-            .fwht_quantize_i8_b256_f32 = fwht_quantize_i8_b256_f32,
-            .fwht_quantize_i8_pc_f32 = fwht_quantize_i8_pc_f32,
-            .fwht_quantize_i8_pc_f16 = fwht_quantize_i8_pc_f16,
-            .silu_mul_fwht_i8_b256_f32 = silu_mul_fwht_i8_b256_f32,
-            .silu_mul_fwht_i8_pc_f32 = silu_mul_fwht_i8_pc_f32,
-            .silu_mul_fwht_i8_pc_single3_f32 = silu_mul_fwht_i8_pc_single3_f32,
-            .silu_mul_fwht_rot_amax_f32 = silu_mul_fwht_rot_amax_f32,
-            .quantize_f32_pc_from_part_amax = quantize_f32_pc_from_part_amax,
-            .sigmoid_gate_fwht_quantize_i8_pc_f32 = sigmoid_gate_fwht_quantize_i8_pc_f32,
-            .sigmoid_gate_rotate_hint8_b256_f32 = sigmoid_gate_rotate_hint8_b256_f32,
-            .rmsnorm_fwht_quantize_i8_b256_f32 = rmsnorm_fwht_quantize_i8_b256_f32,
-            .rmsnorm_fwht_quantize_i8_pc_f32 = rmsnorm_fwht_quantize_i8_pc_f32,
-            .residual_add_rmsnorm_fwht_i8_b256_f32 = residual_add_rmsnorm_fwht_i8_b256_f32,
-            .residual_add_rmsnorm_fwht_i8_pc_f32 = residual_add_rmsnorm_fwht_i8_pc_f32,
-            .gemv_hint8_prerotated_f32 = gemv_hint8_prerotated_f32,
-            .gemv_hint8_prerotated_add_residual_f32 = gemv_hint8_prerotated_add_residual_f32,
-            .gemv_hint8_prerotated_swiglu_f32 = gemv_hint8_prerotated_swiglu_f32,
-            .gemv_hint8_prerotated_stacked_f32 = gemv_hint8_prerotated_stacked_f32,
-            .gemv_hint8_prerotated_small_m_f32 = gemv_hint8_prerotated_small_m_f32,
-            .gemv_hint8_prerotated_add_residual_small_m_f32 = gemv_hint8_prerotated_add_residual_small_m_f32,
-            .gemv_hint8_prerotated_swiglu_small_m_f32 = gemv_hint8_prerotated_swiglu_small_m_f32,
-            .gemv_hint8_prerotated_stacked_small_m_f32 = gemv_hint8_prerotated_stacked_small_m_f32,
-            .gemv_hint8_pc_prerotated_f32 = gemv_hint8_pc_prerotated_f32,
-            .gemv_hint8_pc_prerotated_small_m_f32 = gemv_hint8_pc_prerotated_small_m_f32,
-            .gemv_hint8_pc_prerotated_add_residual_f32 = gemv_hint8_pc_prerotated_add_residual_f32,
-            .gemv_hint8_pc_prerotated_add_residual_small_m_f32 = gemv_hint8_pc_prerotated_add_residual_small_m_f32,
-            .gemv_hint8_pc_prerotated_swiglu_f32 = gemv_hint8_pc_prerotated_swiglu_f32,
-            .gemv_hint8_pc_prerotated_swiglu_small_m_f32 = gemv_hint8_pc_prerotated_swiglu_small_m_f32,
-            .gemv_hint8_pc_prerotated_stacked_f32 = gemv_hint8_pc_prerotated_stacked_f32,
-            .gemv_hint8_pc_prerotated_stacked_small_m_f32 = gemv_hint8_pc_prerotated_stacked_small_m_f32,
-            .gemv_hint8_inline_f32 = gemv_hint8_inline_f32,
-            .gemv_hint8_pc_inline_f32 = gemv_hint8_pc_inline_f32,
-            .gemv_hint8_inline_f16in_f32 = gemv_hint8_inline_f16in_f32,
-            .gemv_hint8_inline_add_residual_f32 = gemv_hint8_inline_add_residual_f32,
-            .gemv_hint8_inline_swiglu_f32 = gemv_hint8_inline_swiglu_f32,
-            .matmul_i8_w8a8_nax_b256_layouts_f32 = matmul_i8_w8a8_nax_b256_layouts_f32,
-            .matmul_i8_w8a8_nax_pc_layouts_f32 = matmul_i8_w8a8_nax_pc_layouts_f32,
-            .matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32 = matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_16x32_f32 = matmul_i8_w8a8_nax_pc_narrow_16x32_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32 = matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32 = matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 = matmul_i8_w8a8_nax_pc_narrow_add_residual_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32 = matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32 = matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32,
-            .matmul_i8_w8a8_nax_b256_narrow_f32 = matmul_i8_w8a8_nax_b256_narrow_f32,
-            .matmul_i8_w8a8_nax_b256_narrow_16x32_f32 = matmul_i8_w8a8_nax_b256_narrow_16x32_f32,
-            .matmul_i8_w8a8_nax_b256_narrow_add_residual_f32 = matmul_i8_w8a8_nax_b256_narrow_add_residual_f32,
-            .matmul_i8_w8a8_nax_b256_layouts_stacked4_f32 = matmul_i8_w8a8_nax_b256_layouts_stacked4_f32,
-            .matmul_i8_w8a8_nax_pc_layouts_stacked4_f32 = matmul_i8_w8a8_nax_pc_layouts_stacked4_f32,
-            .matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32 = matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_f32 = matmul_i8_w8a8_nax_pc_narrow_stacked4_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32 = matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32,
-            .matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32 = matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32,
-            .matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 = matmul_i8_w8a8_nax_b256_narrow_stacked4_f32,
-            .matmul_i8_hint8_inline_f32 = matmul_i8_hint8_inline_f32,
-            .matmul_i8_hint8_inline_f16in_f32 = matmul_i8_hint8_inline_f16in_f32,
-            .matmul_i8_hint8_pc_inline_f32 = matmul_i8_hint8_pc_inline_f32,
-            .matmul_i8_hint8_pc_inline_f16in_f32 = matmul_i8_hint8_pc_inline_f16in_f32,
-            .device_supports_nax = hw_nax,
+        self.device_supports_nax = hw_nax;
+
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "matvec_i8_per_row_f32", .dst_req = &self.matvec_i8_per_row_f32 },
+            .{ .fn_name = "matvec_i8_add_residual_f32", .dst_req = &self.matvec_i8_add_residual_f32 },
+            .{ .fn_name = "matvec_i8_qkv_f32", .dst_req = &self.matvec_i8_qkv_f32 },
+            .{ .fn_name = "matvec_i8_swiglu_f32", .dst_req = &self.matvec_i8_swiglu_f32 },
+            .{ .fn_name = "matvec_i8_per_row_small_m_f32", .dst_req = &self.matvec_i8_per_row_small_m_f32 },
+            .{ .fn_name = "matvec_i8_group_f32", .dst_req = &self.matvec_i8_group_f32 },
+            .{ .fn_name = "matmul_i8_per_row_f32", .dst_req = &self.matmul_i8_per_row_f32 },
+            .{ .fn_name = "matmul_i8_group_f32", .dst_req = &self.matmul_i8_group_f32 },
+            .{ .fn_name = "rotate_hint8_b256_f32", .dst_opt = &self.rotate_hint8_b256_f32 },
+            .{ .fn_name = "rmsnorm_rotate_hint8_b256_f32", .dst_opt = &self.rmsnorm_rotate_hint8_b256_f32 },
+            .{ .fn_name = "residual_add_rmsnorm_rotate_hint8_b256_f32", .dst_opt = &self.residual_add_rmsnorm_rotate_hint8_b256_f32 },
+            .{ .fn_name = "fwht_quantize_i8_b256_f32", .dst_opt = &self.fwht_quantize_i8_b256_f32 },
+            .{ .fn_name = "fwht_quantize_i8_pc_f32", .dst_opt = &self.fwht_quantize_i8_pc_f32 },
+            .{ .fn_name = "fwht_quantize_i8_pc_f16", .dst_opt = &self.fwht_quantize_i8_pc_f16 },
+            .{ .fn_name = "silu_mul_fwht_i8_b256_f32", .dst_opt = &self.silu_mul_fwht_i8_b256_f32 },
+            .{ .fn_name = "silu_mul_fwht_i8_pc_f32", .dst_opt = &self.silu_mul_fwht_i8_pc_f32 },
+            .{ .fn_name = "silu_mul_fwht_i8_pc_single3_f32", .dst_opt = &self.silu_mul_fwht_i8_pc_single3_f32 },
+            .{ .fn_name = "silu_mul_fwht_rot_amax_f32", .dst_opt = &self.silu_mul_fwht_rot_amax_f32 },
+            .{ .fn_name = "quantize_f32_pc_from_part_amax", .dst_opt = &self.quantize_f32_pc_from_part_amax },
+            .{ .fn_name = "sigmoid_gate_fwht_quantize_i8_pc_f32", .dst_opt = &self.sigmoid_gate_fwht_quantize_i8_pc_f32 },
+            .{ .fn_name = "sigmoid_gate_rotate_hint8_b256_f32", .dst_opt = &self.sigmoid_gate_rotate_hint8_b256_f32 },
+            .{ .fn_name = "rmsnorm_fwht_quantize_i8_b256_f32", .dst_opt = &self.rmsnorm_fwht_quantize_i8_b256_f32 },
+            .{ .fn_name = "rmsnorm_fwht_quantize_i8_pc_f32", .dst_opt = &self.rmsnorm_fwht_quantize_i8_pc_f32 },
+            .{ .fn_name = "residual_add_rmsnorm_fwht_i8_b256_f32", .dst_opt = &self.residual_add_rmsnorm_fwht_i8_b256_f32 },
+            .{ .fn_name = "residual_add_rmsnorm_fwht_i8_pc_f32", .dst_opt = &self.residual_add_rmsnorm_fwht_i8_pc_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_f32", .dst_opt = &self.gemv_hint8_prerotated_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_add_residual_f32", .dst_opt = &self.gemv_hint8_prerotated_add_residual_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_swiglu_f32", .dst_opt = &self.gemv_hint8_prerotated_swiglu_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_stacked_f32", .dst_opt = &self.gemv_hint8_prerotated_stacked_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_small_m_f32", .dst_opt = &self.gemv_hint8_prerotated_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_add_residual_small_m_f32", .dst_opt = &self.gemv_hint8_prerotated_add_residual_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_swiglu_small_m_f32", .dst_opt = &self.gemv_hint8_prerotated_swiglu_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_prerotated_stacked_small_m_f32", .dst_opt = &self.gemv_hint8_prerotated_stacked_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_small_m_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_add_residual_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_add_residual_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_add_residual_small_m_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_add_residual_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_swiglu_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_swiglu_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_swiglu_small_m_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_swiglu_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_stacked_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_stacked_f32 },
+            .{ .fn_name = "gemv_hint8_pc_prerotated_stacked_small_m_f32", .dst_opt = &self.gemv_hint8_pc_prerotated_stacked_small_m_f32 },
+            .{ .fn_name = "gemv_hint8_inline_f32", .dst_opt = &self.gemv_hint8_inline_f32 },
+            .{ .fn_name = "gemv_hint8_pc_inline_f32", .dst_opt = &self.gemv_hint8_pc_inline_f32 },
+            .{ .fn_name = "gemv_hint8_inline_f16in_f32", .dst_opt = &self.gemv_hint8_inline_f16in_f32 },
+            .{ .fn_name = "gemv_hint8_inline_add_residual_f32", .dst_opt = &self.gemv_hint8_inline_add_residual_f32 },
+            .{ .fn_name = "gemv_hint8_inline_swiglu_f32", .dst_opt = &self.gemv_hint8_inline_swiglu_f32 },
+            .{ .fn_name = "matmul_i8_nax_f32", .dst_opt = &self.matmul_i8_nax_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_nax_f16_f32", .dst_opt = &self.matmul_i8_nax_f16_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_nax_f16_m16_f32", .dst_opt = &self.matmul_i8_nax_f16_m16_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_nax_f16_m32_f32", .dst_opt = &self.matmul_i8_nax_f16_m32_f32, .enabled = hw_nax },
+            .{ .fn_name = "cast_f32_to_f16", .dst_opt = &self.cast_f32_to_f16, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_b256_layouts_f32", .dst_opt = &self.matmul_i8_w8a8_nax_b256_layouts_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_layouts_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_layouts_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_16x32_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_16x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_nosram_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_nosram_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_add_residual_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_add_residual_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_b256_narrow_f32", .dst_opt = &self.matmul_i8_w8a8_nax_b256_narrow_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_b256_narrow_16x32_f32", .dst_opt = &self.matmul_i8_w8a8_nax_b256_narrow_16x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_b256_narrow_add_residual_f32", .dst_opt = &self.matmul_i8_w8a8_nax_b256_narrow_add_residual_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_b256_layouts_stacked4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_b256_layouts_stacked4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_layouts_stacked4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_layouts_stacked4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_stacked4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_w8a8_nax_b256_narrow_stacked4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_b256_narrow_stacked4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_hint8_inline_f32", .dst_opt = &self.matmul_i8_hint8_inline_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_hint8_inline_f16in_f32", .dst_opt = &self.matmul_i8_hint8_inline_f16in_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_hint8_pc_inline_f32", .dst_opt = &self.matmul_i8_hint8_pc_inline_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_hint8_pc_inline_f16in_f32", .dst_opt = &self.matmul_i8_hint8_pc_inline_f16in_f32, .enabled = hw_nax },
         };
+        try Pipeline.initManyParallel(device, &self.library, &jobs);
+        return self;
     }
 
     pub fn deinit(self: *Int8KernelLib) void {
@@ -979,10 +720,9 @@ pub const Int8KernelLib = struct {
         if (self.matmul_i8_w8a8_nax_b256_narrow_add_residual_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_16x32_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
-        if (self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_add_residual_f32) |*p| p.deinit();
-        if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_nosram_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32) |*p| p.deinit();
@@ -3090,8 +2830,13 @@ pub const Int8KernelLib = struct {
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         if (m < 48) {
+            if (n >= 8192) {
+                if (self.matmul_i8_w8a8_nax_pc_narrow_nosram_f32) |*pipe_nosram| {
+                    return encodeW8A8NaxGrid(pipe_nosram, 16, 128, 4, enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+                }
+            }
             const num_blocks = k / w8a8_hadamard_block_size;
-            if (num_blocks < 8 and num_blocks >= 4 and (num_blocks % 4) == 0) {
+            if (num_blocks < 8 or ((num_blocks % 4) == 0 and (num_blocks % 8) != 0)) {
                 if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32) |*pipe_sg4| {
                     return encodeW8A8NaxGrid(pipe_sg4, 16, 32, 4, enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
                 }
@@ -3224,7 +2969,7 @@ pub const Int8KernelLib = struct {
                 }
             }
             const num_blocks = k / w8a8_hadamard_block_size;
-            const use_sg4 = (num_blocks >= 4 and (num_blocks % 4) == 0 and (num_blocks % 8) != 0 and
+            const use_sg4 = ((num_blocks < 8 or ((num_blocks % 4) == 0 and (num_blocks % 8) != 0)) and
                 self.matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32 != null);
             const pipe = if (use_sg4)
                 &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32.?
@@ -3379,7 +3124,7 @@ pub const Int8KernelLib = struct {
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         const num_blocks = k / w8a8_hadamard_block_size;
-        const use_sg4 = (num_blocks < 8 and num_blocks >= 4 and (num_blocks % 4) == 0 and
+        const use_sg4 = ((num_blocks < 8 or ((num_blocks % 4) == 0 and (num_blocks % 8) != 0)) and
             self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32 != null);
         const pipe = if (use_sg4)
             &self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32.?

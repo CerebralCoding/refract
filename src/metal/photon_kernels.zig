@@ -456,179 +456,57 @@ pub const PhotonKernelLib = struct {
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!PhotonKernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
+        var self: PhotonKernelLib = undefined;
+        self.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer self.library.deinit();
 
-        var rmsnorm_f32 = try library.createPipeline("rmsnorm_f32");
-        errdefer rmsnorm_f32.deinit();
-
-        var rope_f32 = try library.createPipeline("rope_f32");
-        errdefer rope_f32.deinit();
-
-        var rope_scaled_f32 = try library.createPipeline("rope_scaled_f32");
-        errdefer rope_scaled_f32.deinit();
-
-        var silu_mul_f32 = try library.createPipeline("silu_mul_f32");
-        errdefer silu_mul_f32.deinit();
-
-        var residual_add_f32 = try library.createPipeline("residual_add_f32");
-        errdefer residual_add_f32.deinit();
-
-        var add_row_broadcast_f32 = try library.createPipeline("add_row_broadcast_f32");
-        errdefer add_row_broadcast_f32.deinit();
-
-        var embed_lookup_f32 = try library.createPipeline("embed_lookup_f32");
-        errdefer embed_lookup_f32.deinit();
-
-        var matvec_f32 = try library.createPipeline("matvec_f32");
-        errdefer matvec_f32.deinit();
-
-        var matvec_small_m_f32 = try library.createPipeline("matvec_small_m_f32");
-        errdefer matvec_small_m_f32.deinit();
-
-        var matmul_f32 = try library.createPipeline("matmul_f32");
-        errdefer matmul_f32.deinit();
-
-        var causal_sdpa_f32 = try library.createPipeline("causal_sdpa_f32");
-        errdefer causal_sdpa_f32.deinit();
-
-        var chunk_concat_f32 = try library.createPipeline("chunk_concat_f32");
-        errdefer chunk_concat_f32.deinit();
-
-        var converter_proj_f32 = try library.createPipeline("converter_proj_f32");
-        errdefer converter_proj_f32.deinit();
-
-        var kv_cache_append_f32 = try library.createPipeline("kv_cache_append_f32");
-        errdefer kv_cache_append_f32.deinit();
-        var kv_cache_append_strided_tail_f32 = try library.createPipeline("kv_cache_append_strided_tail_f32");
-        errdefer kv_cache_append_strided_tail_f32.deinit();
-        var kv_cache_append_strided_tail_indexed_f32 = try library.createPipeline("kv_cache_append_strided_tail_indexed_f32");
-        errdefer kv_cache_append_strided_tail_indexed_f32.deinit();
-
-        var kv_cache_append_i8_f32 = try library.createPipeline("kv_cache_append_i8_f32");
-        errdefer kv_cache_append_i8_f32.deinit();
-
-        var causal_sdpa_kv_i8_f32 = try library.createPipeline("causal_sdpa_kv_i8_f32");
-        errdefer causal_sdpa_kv_i8_f32.deinit();
-        var causal_sdpa_kv_i8_prefill_f32 = try library.createPipeline("causal_sdpa_kv_i8_prefill_f32");
-        errdefer causal_sdpa_kv_i8_prefill_f32.deinit();
-        var causal_sdpa_kv_i8_prefill_mma_f32 = try library.createPipeline("causal_sdpa_kv_i8_prefill_mma_f32");
-        errdefer causal_sdpa_kv_i8_prefill_mma_f32.deinit();
-        var causal_sdpa_prefill_mma_f32 = try library.createPipeline("causal_sdpa_prefill_mma_f32");
-        errdefer causal_sdpa_prefill_mma_f32.deinit();
-
-        var kv_ring_append_f32 = try library.createPipeline("kv_ring_append_f32");
-        errdefer kv_ring_append_f32.deinit();
-
-        var rope_chunked_prefix_f32 = try library.createPipeline("rope_chunked_prefix_f32");
-        errdefer rope_chunked_prefix_f32.deinit();
-
-        var causal_sdpa_chunked_prefix_f32 = try library.createPipeline("causal_sdpa_chunked_prefix_f32");
-        errdefer causal_sdpa_chunked_prefix_f32.deinit();
-
-        var causal_sdpa_swa_f32 = try library.createPipeline("causal_sdpa_swa_f32");
-        errdefer causal_sdpa_swa_f32.deinit();
-
-        var rope_blocks_indexed_f32 = try library.createPipeline("rope_blocks_indexed_f32");
-        errdefer rope_blocks_indexed_f32.deinit();
-
-        var causal_sdpa_swa_recall_f32 = try library.createPipeline("causal_sdpa_swa_recall_f32");
-        errdefer causal_sdpa_swa_recall_f32.deinit();
-
-        var causal_sdpa_swa_recall_prefill_f32 = try library.createPipeline("causal_sdpa_swa_recall_prefill_f32");
-        errdefer causal_sdpa_swa_recall_prefill_f32.deinit();
-
-        var lightning_indexer_scores_f32 = try library.createPipeline("lightning_indexer_scores_f32");
-        errdefer lightning_indexer_scores_f32.deinit();
-
-        var causal_sdpa_splitk_part_f32 = try library.createPipeline("causal_sdpa_splitk_part_f32");
-        errdefer causal_sdpa_splitk_part_f32.deinit();
-
-        var causal_sdpa_splitk_kv_i8_part_f32 = try library.createPipeline("causal_sdpa_splitk_kv_i8_part_f32");
-        errdefer causal_sdpa_splitk_kv_i8_part_f32.deinit();
-
-        var causal_sdpa_splitk_reduce_f32 = try library.createPipeline("causal_sdpa_splitk_reduce_f32");
-        errdefer causal_sdpa_splitk_reduce_f32.deinit();
-
-        var argmax_stage1_f32 = try library.createPipeline("argmax_stage1_f32");
-        errdefer argmax_stage1_f32.deinit();
-
-        var argmax_stage2_f32 = try library.createPipeline("argmax_stage2_f32");
-        errdefer argmax_stage2_f32.deinit();
-
-        var residual_add_rmsnorm_f32 = try library.createPipeline("residual_add_rmsnorm_f32");
-        errdefer residual_add_rmsnorm_f32.deinit();
-
-        var rmsnorm_f32_to_f16 = try library.createPipeline("rmsnorm_f32_to_f16");
-        errdefer rmsnorm_f32_to_f16.deinit();
-
-        var residual_add_rmsnorm_f32_to_f16 = try library.createPipeline("residual_add_rmsnorm_f32_to_f16");
-        errdefer residual_add_rmsnorm_f32_to_f16.deinit();
-
-        var silu_mul_f32_to_f16 = try library.createPipeline("silu_mul_f32_to_f16");
-        errdefer silu_mul_f32_to_f16.deinit();
-
-        var rope_qk_swa_ring_append_f32 = try library.createPipeline("rope_qk_swa_ring_append_f32");
-        errdefer rope_qk_swa_ring_append_f32.deinit();
-
-        var rope_qk_kv_append_f32 = try library.createPipeline("rope_qk_kv_append_f32");
-        errdefer rope_qk_kv_append_f32.deinit();
-
-        var rope_qk_kv_append_i8_f32 = try library.createPipeline("rope_qk_kv_append_i8_f32");
-        errdefer rope_qk_kv_append_i8_f32.deinit();
-
-        var batched_rope_stride_f32 = try library.createPipeline("batched_rope_stride_f32");
-        errdefer batched_rope_stride_f32.deinit();
-
-        var axpy_f32 = try library.createPipeline("axpy_f32");
-        errdefer axpy_f32.deinit();
-
-        return .{
-            .library = library,
-            .rmsnorm_f32 = rmsnorm_f32,
-            .rope_f32 = rope_f32,
-            .rope_scaled_f32 = rope_scaled_f32,
-            .silu_mul_f32 = silu_mul_f32,
-            .residual_add_f32 = residual_add_f32,
-            .add_row_broadcast_f32 = add_row_broadcast_f32,
-            .embed_lookup_f32 = embed_lookup_f32,
-            .matvec_f32 = matvec_f32,
-            .matvec_small_m_f32 = matvec_small_m_f32,
-            .matmul_f32 = matmul_f32,
-            .causal_sdpa_f32 = causal_sdpa_f32,
-            .causal_sdpa_prefill_mma_f32 = causal_sdpa_prefill_mma_f32,
-            .chunk_concat_f32 = chunk_concat_f32,
-            .converter_proj_f32 = converter_proj_f32,
-            .kv_cache_append_f32 = kv_cache_append_f32,
-            .kv_cache_append_strided_tail_f32 = kv_cache_append_strided_tail_f32,
-            .kv_cache_append_strided_tail_indexed_f32 = kv_cache_append_strided_tail_indexed_f32,
-            .kv_cache_append_i8_f32 = kv_cache_append_i8_f32,
-            .causal_sdpa_kv_i8_f32 = causal_sdpa_kv_i8_f32,
-            .causal_sdpa_kv_i8_prefill_f32 = causal_sdpa_kv_i8_prefill_f32,
-            .causal_sdpa_kv_i8_prefill_mma_f32 = causal_sdpa_kv_i8_prefill_mma_f32,
-            .kv_ring_append_f32 = kv_ring_append_f32,
-            .rope_chunked_prefix_f32 = rope_chunked_prefix_f32,
-            .causal_sdpa_chunked_prefix_f32 = causal_sdpa_chunked_prefix_f32,
-            .causal_sdpa_swa_f32 = causal_sdpa_swa_f32,
-            .rope_blocks_indexed_f32 = rope_blocks_indexed_f32,
-            .causal_sdpa_swa_recall_f32 = causal_sdpa_swa_recall_f32,
-            .causal_sdpa_swa_recall_prefill_f32 = causal_sdpa_swa_recall_prefill_f32,
-            .lightning_indexer_scores_f32 = lightning_indexer_scores_f32,
-            .causal_sdpa_splitk_part_f32 = causal_sdpa_splitk_part_f32,
-            .causal_sdpa_splitk_kv_i8_part_f32 = causal_sdpa_splitk_kv_i8_part_f32,
-            .causal_sdpa_splitk_reduce_f32 = causal_sdpa_splitk_reduce_f32,
-            .argmax_stage1_f32 = argmax_stage1_f32,
-            .argmax_stage2_f32 = argmax_stage2_f32,
-            .residual_add_rmsnorm_f32 = residual_add_rmsnorm_f32,
-            .rmsnorm_f32_to_f16 = rmsnorm_f32_to_f16,
-            .residual_add_rmsnorm_f32_to_f16 = residual_add_rmsnorm_f32_to_f16,
-            .silu_mul_f32_to_f16 = silu_mul_f32_to_f16,
-            .rope_qk_swa_ring_append_f32 = rope_qk_swa_ring_append_f32,
-            .rope_qk_kv_append_f32 = rope_qk_kv_append_f32,
-            .rope_qk_kv_append_i8_f32 = rope_qk_kv_append_i8_f32,
-            .batched_rope_stride_f32 = batched_rope_stride_f32,
-            .axpy_f32 = axpy_f32,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "rmsnorm_f32", .dst_req = &self.rmsnorm_f32 },
+            .{ .fn_name = "rope_f32", .dst_req = &self.rope_f32 },
+            .{ .fn_name = "rope_scaled_f32", .dst_req = &self.rope_scaled_f32 },
+            .{ .fn_name = "silu_mul_f32", .dst_req = &self.silu_mul_f32 },
+            .{ .fn_name = "residual_add_f32", .dst_req = &self.residual_add_f32 },
+            .{ .fn_name = "add_row_broadcast_f32", .dst_req = &self.add_row_broadcast_f32 },
+            .{ .fn_name = "embed_lookup_f32", .dst_req = &self.embed_lookup_f32 },
+            .{ .fn_name = "matvec_f32", .dst_req = &self.matvec_f32 },
+            .{ .fn_name = "matvec_small_m_f32", .dst_req = &self.matvec_small_m_f32 },
+            .{ .fn_name = "matmul_f32", .dst_req = &self.matmul_f32 },
+            .{ .fn_name = "causal_sdpa_f32", .dst_req = &self.causal_sdpa_f32 },
+            .{ .fn_name = "causal_sdpa_prefill_mma_f32", .dst_req = &self.causal_sdpa_prefill_mma_f32 },
+            .{ .fn_name = "chunk_concat_f32", .dst_req = &self.chunk_concat_f32 },
+            .{ .fn_name = "converter_proj_f32", .dst_req = &self.converter_proj_f32 },
+            .{ .fn_name = "kv_cache_append_f32", .dst_req = &self.kv_cache_append_f32 },
+            .{ .fn_name = "kv_cache_append_strided_tail_f32", .dst_req = &self.kv_cache_append_strided_tail_f32 },
+            .{ .fn_name = "kv_cache_append_strided_tail_indexed_f32", .dst_req = &self.kv_cache_append_strided_tail_indexed_f32 },
+            .{ .fn_name = "kv_cache_append_i8_f32", .dst_req = &self.kv_cache_append_i8_f32 },
+            .{ .fn_name = "causal_sdpa_kv_i8_f32", .dst_req = &self.causal_sdpa_kv_i8_f32 },
+            .{ .fn_name = "causal_sdpa_kv_i8_prefill_f32", .dst_req = &self.causal_sdpa_kv_i8_prefill_f32 },
+            .{ .fn_name = "causal_sdpa_kv_i8_prefill_mma_f32", .dst_req = &self.causal_sdpa_kv_i8_prefill_mma_f32 },
+            .{ .fn_name = "kv_ring_append_f32", .dst_req = &self.kv_ring_append_f32 },
+            .{ .fn_name = "rope_chunked_prefix_f32", .dst_req = &self.rope_chunked_prefix_f32 },
+            .{ .fn_name = "causal_sdpa_chunked_prefix_f32", .dst_req = &self.causal_sdpa_chunked_prefix_f32 },
+            .{ .fn_name = "causal_sdpa_swa_f32", .dst_req = &self.causal_sdpa_swa_f32 },
+            .{ .fn_name = "rope_blocks_indexed_f32", .dst_req = &self.rope_blocks_indexed_f32 },
+            .{ .fn_name = "causal_sdpa_swa_recall_f32", .dst_req = &self.causal_sdpa_swa_recall_f32 },
+            .{ .fn_name = "causal_sdpa_swa_recall_prefill_f32", .dst_req = &self.causal_sdpa_swa_recall_prefill_f32 },
+            .{ .fn_name = "lightning_indexer_scores_f32", .dst_req = &self.lightning_indexer_scores_f32 },
+            .{ .fn_name = "causal_sdpa_splitk_part_f32", .dst_req = &self.causal_sdpa_splitk_part_f32 },
+            .{ .fn_name = "causal_sdpa_splitk_kv_i8_part_f32", .dst_req = &self.causal_sdpa_splitk_kv_i8_part_f32 },
+            .{ .fn_name = "causal_sdpa_splitk_reduce_f32", .dst_req = &self.causal_sdpa_splitk_reduce_f32 },
+            .{ .fn_name = "argmax_stage1_f32", .dst_req = &self.argmax_stage1_f32 },
+            .{ .fn_name = "argmax_stage2_f32", .dst_req = &self.argmax_stage2_f32 },
+            .{ .fn_name = "residual_add_rmsnorm_f32", .dst_req = &self.residual_add_rmsnorm_f32 },
+            .{ .fn_name = "rmsnorm_f32_to_f16", .dst_req = &self.rmsnorm_f32_to_f16 },
+            .{ .fn_name = "residual_add_rmsnorm_f32_to_f16", .dst_req = &self.residual_add_rmsnorm_f32_to_f16 },
+            .{ .fn_name = "silu_mul_f32_to_f16", .dst_req = &self.silu_mul_f32_to_f16 },
+            .{ .fn_name = "rope_qk_swa_ring_append_f32", .dst_req = &self.rope_qk_swa_ring_append_f32 },
+            .{ .fn_name = "rope_qk_kv_append_f32", .dst_req = &self.rope_qk_kv_append_f32 },
+            .{ .fn_name = "rope_qk_kv_append_i8_f32", .dst_req = &self.rope_qk_kv_append_i8_f32 },
+            .{ .fn_name = "batched_rope_stride_f32", .dst_req = &self.batched_rope_stride_f32 },
+            .{ .fn_name = "axpy_f32", .dst_req = &self.axpy_f32 },
         };
+        try Pipeline.initManyParallel(device, &self.library, &jobs);
+        return self;
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
@@ -2520,12 +2398,12 @@ pub const PhotonKernelLib = struct {
             .scale = scale,
             .out_stride = try checkedU32(out_stride),
         };
-        const tg_x: u64 = @min(@as(u64, @intCast(k_len)), 16);
-        const tg_y: u64 = @min(@as(u64, @intCast(q_len)), 16);
-        try enc.dispatchThreads(
+        const simd_w: u64 = self.lightning_indexer_scores_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        try enc.dispatchThreadgroups(
             &self.lightning_indexer_scores_f32,
-            .{ @intCast(k_len), @intCast(q_len), 1 },
-            .{ tg_x, tg_y, 1 },
+            .{ divCeilU64(@intCast(k_len), 4), @intCast(q_len), 1 },
+            .{ simd_w * 4, 1, 1 },
             &.{
                 q.binding(0),
                 k.binding(1),

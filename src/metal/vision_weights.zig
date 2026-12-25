@@ -454,6 +454,12 @@ pub const MetalVisionWeights = struct {
     }
 };
 
+const VisionHint8Scratch = struct {
+    x_rot: BufferSlice,
+    x_i8: BufferSlice,
+    x_scales: BufferSlice,
+};
+
 fn encodeVisionLinear(
     photon_lib: *const PhotonKernelLib,
     int8_lib: ?*const Int8KernelLib,
@@ -464,6 +470,7 @@ fn encodeVisionLinear(
     bias: ?BufferSlice,
     out: BufferSlice,
     f16_scratch: ?BufferSlice,
+    hint8_scratch: ?VisionHint8Scratch,
     m: usize,
     n: usize,
     k: usize,
@@ -479,6 +486,7 @@ fn encodeVisionLinear(
             if (precision == .i8_row_f16 and m >= Int8KernelLib.nax_min_m and lib.hasNaxF16()) {
                 const x_f16 = f16_scratch orelse return error.BufferAllocationFailed;
                 try lib.encodeCastF32ToF16(enc, x, x_f16, m * k);
+                enc.memoryBarrier();
                 try lib.encodeMatmulNaxPerRowF16(enc, x_f16, qw.weights, qw.scales, bias, out, m, n, k);
                 dispatches.* += 2;
             } else {
@@ -488,6 +496,23 @@ fn encodeVisionLinear(
         },
         .hint8_b256 => |qw| {
             const lib = int8_lib orelse return error.Metal4Unavailable;
+            if (hint8_scratch != null and (k % int8_kernels.w8a8_hadamard_block_size) == 0) {
+                const hs = hint8_scratch.?;
+                const small_m_max = if (lib.hasW8A8Nax()) Int8KernelLib.hint8_small_m_route_max else Int8KernelLib.hint8_small_m_max;
+                if (m <= small_m_max and lib.hasHint8Decode() and (m == 1 or lib.hasHint8SmallM())) {
+                    try lib.encodeRotateHint8B256(enc, x, hs.x_rot, m, k, qw.seed);
+                    enc.memoryBarrier();
+                    try lib.encodeGemvHint8PreRotated(enc, hs.x_rot, qw.weights, qw.scales, bias, out, m, n, k);
+                    dispatches.* += 2;
+                    return;
+                } else if (m >= 2 and lib.hasW8A8Nax()) {
+                    try lib.encodeFwhtQuantizeI8B256(enc, x, hs.x_i8, hs.x_scales, m, k, qw.seed);
+                    enc.memoryBarrier();
+                    try lib.encodeMatmulI8W8A8HadamardB256(enc, hs.x_i8, hs.x_scales, qw.weights, qw.scales, bias, out, m, n, k);
+                    dispatches.* += 2;
+                    return;
+                }
+            }
             if (m == 1) {
                 try lib.encodeGemvHint8Inline(enc, x, qw.weights, qw.scales, bias, out, 1, n, k, qw.seed);
             } else if (lib.hasHint8InlineNax()) {
@@ -499,10 +524,115 @@ fn encodeVisionLinear(
         },
         .hint8_pc => |qw| {
             const lib = int8_lib orelse return error.Metal4Unavailable;
+            if (hint8_scratch != null and (k % int8_kernels.w8a8_hadamard_block_size) == 0) {
+                const hs = hint8_scratch.?;
+                const small_m_max = if (lib.hasW8A8PcNax()) Int8KernelLib.hint8_small_m_route_max else Int8KernelLib.hint8_small_m_max;
+                if (m <= small_m_max and lib.gemv_hint8_pc_prerotated_f32 != null and (m == 1 or lib.gemv_hint8_pc_prerotated_small_m_f32 != null)) {
+                    try lib.encodeRotateHint8B256(enc, x, hs.x_rot, m, k, qw.seed);
+                    enc.memoryBarrier();
+                    try lib.encodeGemvHint8PcPreRotated(enc, hs.x_rot, qw.weights, qw.scales, bias, out, m, n, k);
+                    dispatches.* += 2;
+                    return;
+                } else if (m >= 2 and lib.hasW8A8PcNax()) {
+                    try lib.encodeFwhtQuantizeI8Pc(enc, x, hs.x_i8, hs.x_scales, m, k, qw.seed);
+                    enc.memoryBarrier();
+                    try lib.encodeMatmulI8W8A8Pc(enc, hs.x_i8, hs.x_scales, qw.weights, qw.scales, bias, out, m, n, k);
+                    dispatches.* += 2;
+                    return;
+                }
+            }
             try lib.encodeLinearHint8Pc(enc, x, qw.weights, qw.scales, bias, out, m, n, k, qw.seed);
             dispatches.* += 1;
         },
     }
+}
+
+fn encodeVisionQkv(
+    photon_lib: *const PhotonKernelLib,
+    int8_lib: ?*const Int8KernelLib,
+    enc: *ComputeEncoder,
+    precision: WeightPrecision,
+    norm_s: BufferSlice,
+    layer: MetalVisionLayerSlices,
+    q_s: BufferSlice,
+    k_s: BufferSlice,
+    v_s: BufferSlice,
+    f16_s: ?BufferSlice,
+    hint8_s: ?VisionHint8Scratch,
+    m: usize,
+    d_v: usize,
+    dispatches: *u64,
+) VisionMetalError!void {
+    if (int8_lib) |lib| {
+        if (precision == .i8_row_f16 and layer.w_q == .i8_row and layer.w_k == .i8_row and layer.w_v == .i8_row and
+            m >= Int8KernelLib.nax_min_m and lib.hasNaxF16())
+        {
+            const x_f16 = f16_s orelse return error.BufferAllocationFailed;
+            // Cast FP32 -> FP16 once per layer (saves 2 redundant casts per layer = 54 fewer casts in 27L ViT)
+            // and dispatch Q, K, V concurrently.
+            try lib.encodeCastF32ToF16(enc, norm_s, x_f16, m * d_v);
+            enc.memoryBarrier();
+            try lib.encodeMatmulNaxPerRowF16(enc, x_f16, layer.w_q.i8_row.weights, layer.w_q.i8_row.scales, layer.b_q, q_s, m, d_v, d_v);
+            try lib.encodeMatmulNaxPerRowF16(enc, x_f16, layer.w_k.i8_row.weights, layer.w_k.i8_row.scales, layer.b_k, k_s, m, d_v, d_v);
+            try lib.encodeMatmulNaxPerRowF16(enc, x_f16, layer.w_v.i8_row.weights, layer.w_v.i8_row.scales, layer.b_v, v_s, m, d_v, d_v);
+            dispatches.* += 4;
+            return;
+        }
+        if (hint8_s != null and (d_v % int8_kernels.w8a8_hadamard_block_size) == 0) {
+            const hs = hint8_s.?;
+            if (layer.w_q == .hint8_pc and layer.w_k == .hint8_pc and layer.w_v == .hint8_pc and
+                layer.w_q.hint8_pc.seed == layer.w_k.hint8_pc.seed and layer.w_q.hint8_pc.seed == layer.w_v.hint8_pc.seed)
+            {
+                const seed = layer.w_q.hint8_pc.seed;
+                const small_m_max = if (lib.hasW8A8PcNax()) Int8KernelLib.hint8_small_m_route_max else Int8KernelLib.hint8_small_m_max;
+                if (m <= small_m_max and lib.gemv_hint8_pc_prerotated_f32 != null and (m == 1 or lib.gemv_hint8_pc_prerotated_small_m_f32 != null)) {
+                    try lib.encodeRotateHint8B256(enc, norm_s, hs.x_rot, m, d_v, seed);
+                    enc.memoryBarrier();
+                    try lib.encodeGemvHint8PcPreRotated(enc, hs.x_rot, layer.w_q.hint8_pc.weights, layer.w_q.hint8_pc.scales, layer.b_q, q_s, m, d_v, d_v);
+                    try lib.encodeGemvHint8PcPreRotated(enc, hs.x_rot, layer.w_k.hint8_pc.weights, layer.w_k.hint8_pc.scales, layer.b_k, k_s, m, d_v, d_v);
+                    try lib.encodeGemvHint8PcPreRotated(enc, hs.x_rot, layer.w_v.hint8_pc.weights, layer.w_v.hint8_pc.scales, layer.b_v, v_s, m, d_v, d_v);
+                    dispatches.* += 4;
+                    return;
+                } else if (m >= 2 and lib.hasW8A8PcNax()) {
+                    try lib.encodeFwhtQuantizeI8Pc(enc, norm_s, hs.x_i8, hs.x_scales, m, d_v, seed);
+                    enc.memoryBarrier();
+                    try lib.encodeMatmulI8W8A8Pc(enc, hs.x_i8, hs.x_scales, layer.w_q.hint8_pc.weights, layer.w_q.hint8_pc.scales, layer.b_q, q_s, m, d_v, d_v);
+                    try lib.encodeMatmulI8W8A8Pc(enc, hs.x_i8, hs.x_scales, layer.w_k.hint8_pc.weights, layer.w_k.hint8_pc.scales, layer.b_k, k_s, m, d_v, d_v);
+                    try lib.encodeMatmulI8W8A8Pc(enc, hs.x_i8, hs.x_scales, layer.w_v.hint8_pc.weights, layer.w_v.hint8_pc.scales, layer.b_v, v_s, m, d_v, d_v);
+                    dispatches.* += 4;
+                    return;
+                }
+            } else if (layer.w_q == .hint8_b256 and layer.w_k == .hint8_b256 and layer.w_v == .hint8_b256 and
+                layer.w_q.hint8_b256.seed == layer.w_k.hint8_b256.seed and layer.w_q.hint8_b256.seed == layer.w_v.hint8_b256.seed)
+            {
+                const seed = layer.w_q.hint8_b256.seed;
+                const small_m_max = if (lib.hasW8A8Nax()) Int8KernelLib.hint8_small_m_route_max else Int8KernelLib.hint8_small_m_max;
+                if (m <= small_m_max and lib.hasHint8Decode() and (m == 1 or lib.hasHint8SmallM())) {
+                    try lib.encodeRotateHint8B256(enc, norm_s, hs.x_rot, m, d_v, seed);
+                    enc.memoryBarrier();
+                    try lib.encodeGemvHint8PreRotated(enc, hs.x_rot, layer.w_q.hint8_b256.weights, layer.w_q.hint8_b256.scales, layer.b_q, q_s, m, d_v, d_v);
+                    try lib.encodeGemvHint8PreRotated(enc, hs.x_rot, layer.w_k.hint8_b256.weights, layer.w_k.hint8_b256.scales, layer.b_k, k_s, m, d_v, d_v);
+                    try lib.encodeGemvHint8PreRotated(enc, hs.x_rot, layer.w_v.hint8_b256.weights, layer.w_v.hint8_b256.scales, layer.b_v, v_s, m, d_v, d_v);
+                    dispatches.* += 4;
+                    return;
+                } else if (m >= 2 and lib.hasW8A8Nax()) {
+                    try lib.encodeFwhtQuantizeI8B256(enc, norm_s, hs.x_i8, hs.x_scales, m, d_v, seed);
+                    enc.memoryBarrier();
+                    try lib.encodeMatmulI8W8A8HadamardB256(enc, hs.x_i8, hs.x_scales, layer.w_q.hint8_b256.weights, layer.w_q.hint8_b256.scales, layer.b_q, q_s, m, d_v, d_v);
+                    try lib.encodeMatmulI8W8A8HadamardB256(enc, hs.x_i8, hs.x_scales, layer.w_k.hint8_b256.weights, layer.w_k.hint8_b256.scales, layer.b_k, k_s, m, d_v, d_v);
+                    try lib.encodeMatmulI8W8A8HadamardB256(enc, hs.x_i8, hs.x_scales, layer.w_v.hint8_b256.weights, layer.w_v.hint8_b256.scales, layer.b_v, v_s, m, d_v, d_v);
+                    dispatches.* += 4;
+                    return;
+                }
+            }
+        }
+    }
+    const need_per_proj_barrier = (f16_s != null or hint8_s != null);
+    try encodeVisionLinear(photon_lib, int8_lib, enc, precision, norm_s, layer.w_q, layer.b_q, q_s, f16_s, hint8_s, m, d_v, d_v, dispatches);
+    if (need_per_proj_barrier) enc.memoryBarrier();
+    try encodeVisionLinear(photon_lib, int8_lib, enc, precision, norm_s, layer.w_k, layer.b_k, k_s, f16_s, hint8_s, m, d_v, d_v, dispatches);
+    if (need_per_proj_barrier) enc.memoryBarrier();
+    try encodeVisionLinear(photon_lib, int8_lib, enc, precision, norm_s, layer.w_v, layer.b_v, v_s, f16_s, hint8_s, m, d_v, d_v, dispatches);
 }
 
 pub const VisionEncodeStats = struct {
@@ -567,6 +697,14 @@ pub fn encodeTilesIntoBuffer(
     const merged_s = BufferSlice.at(scratch_buf, layout.merged);
     const proj_hid_s = BufferSlice.at(scratch_buf, layout.proj_hid);
     const f16_s: ?BufferSlice = if (layout.f16_act) |off| BufferSlice.at(scratch_buf, off) else null;
+    const hint8_s: ?VisionHint8Scratch = if (layout.hint8_rot != null and layout.hint8_i8 != null and layout.hint8_scales != null)
+        .{
+            .x_rot = BufferSlice.at(scratch_buf, layout.hint8_rot.?),
+            .x_i8 = BufferSlice.at(scratch_buf, layout.hint8_i8.?),
+            .x_scales = BufferSlice.at(scratch_buf, layout.hint8_scales.?),
+        }
+    else
+        null;
 
     _ = device;
 
@@ -586,35 +724,44 @@ pub fn encodeTilesIntoBuffer(
         base_grid,
     );
     dispatches.* += 1;
+    enc.memoryBarrier();
 
-    // 2. N_v Pre-LayerNorm Bidirectional ViT Encoder Blocks
+    // 2. N_v Pre-LayerNorm Bidirectional ViT Encoder Blocks (concurrent-safe explicit barriers)
     for (0..cfg.vision_layers) |li| {
         const layer = try weights.layerSlices(li);
 
         try vision_lib.encodeLayerNorm(enc, x_s, layer.ln1_weight, layer.ln1_bias, norm_s, total_p, d_v, cfg.norm_eps);
         dispatches.* += 1;
+        enc.memoryBarrier();
 
-        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, norm_s, layer.w_q, layer.b_q, q_s, f16_s, total_p, d_v, d_v, dispatches);
-        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, norm_s, layer.w_k, layer.b_k, k_s, f16_s, total_p, d_v, d_v, dispatches);
-        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, norm_s, layer.w_v, layer.b_v, v_s, f16_s, total_p, d_v, d_v, dispatches);
+        try encodeVisionQkv(photon_lib, int8_lib, enc, weights.precision, norm_s, layer, q_s, k_s, v_s, f16_s, hint8_s, total_p, d_v, dispatches);
+        enc.memoryBarrier();
 
         try vision_lib.encodeBidirectionalSdpa(enc, q_s, k_s, v_s, ctx_s, num_tiles, n_p, n_heads, head_dim);
         dispatches.* += 1;
+        enc.memoryBarrier();
 
-        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, ctx_s, layer.w_o, layer.b_o, proj_s, f16_s, total_p, d_v, d_v, dispatches);
+        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, ctx_s, layer.w_o, layer.b_o, proj_s, f16_s, hint8_s, total_p, d_v, d_v, dispatches);
+        enc.memoryBarrier();
         try photon_lib.encodeResidualAdd(enc, x_s, proj_s, x_s, total_p * d_v);
         dispatches.* += 1;
+        enc.memoryBarrier();
 
         try vision_lib.encodeLayerNorm(enc, x_s, layer.ln2_weight, layer.ln2_bias, norm_s, total_p, d_v, cfg.norm_eps);
         dispatches.* += 1;
+        enc.memoryBarrier();
 
-        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, norm_s, layer.fc1_weight, layer.fc1_bias, mlp_s, f16_s, total_p, d_ff, d_v, dispatches);
+        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, norm_s, layer.fc1_weight, layer.fc1_bias, mlp_s, f16_s, hint8_s, total_p, d_ff, d_v, dispatches);
+        enc.memoryBarrier();
         try vision_lib.encodeGeluTanh(enc, mlp_s, mlp_s, total_p * d_ff);
         dispatches.* += 1;
+        enc.memoryBarrier();
 
-        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, mlp_s, layer.fc2_weight, layer.fc2_bias, proj_s, f16_s, total_p, d_v, d_ff, dispatches);
+        try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, mlp_s, layer.fc2_weight, layer.fc2_bias, proj_s, f16_s, hint8_s, total_p, d_v, d_ff, dispatches);
+        enc.memoryBarrier();
         try photon_lib.encodeResidualAdd(enc, x_s, proj_s, x_s, total_p * d_v);
         dispatches.* += 1;
+        enc.memoryBarrier();
     }
 
     // 3. Post-LayerNorm -> norm_s
@@ -629,31 +776,36 @@ pub fn encodeTilesIntoBuffer(
         cfg.norm_eps,
     );
     dispatches.* += 1;
+    enc.memoryBarrier();
 
     // 4. Spatial s x s Pixel-Shuffle Merge -> merged_s
     try vision_lib.encodePixelShuffleMerge(enc, norm_s, merged_s, num_tiles, h_p, w_p, d_v, s);
     dispatches.* += 1;
+    enc.memoryBarrier();
 
     // 5. Multimodal Projector -> out_slice
     const proj_w = weights.projector_weight_off.linearWeight(w_buf, weights.precision);
     switch (cfg.projector_type) {
         .linear_no_bias => {
-            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, merged_s, proj_w, null, out_slice, f16_s, total_v, proj_out, proj_in, dispatches);
+            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, merged_s, proj_w, null, out_slice, f16_s, hint8_s, total_v, proj_out, proj_in, dispatches);
         },
         .linear_bias => {
             const b_s = BufferSlice.at(w_buf, weights.projector_bias_off.?);
-            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, merged_s, proj_w, b_s, out_slice, f16_s, total_v, proj_out, proj_in, dispatches);
+            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, merged_s, proj_w, b_s, out_slice, f16_s, hint8_s, total_v, proj_out, proj_in, dispatches);
         },
         .mlp_gelu_2layer => {
             const b1_s = BufferSlice.at(w_buf, weights.projector_bias_off.?);
             const w2 = weights.projector_fc2_weight_off.?.linearWeight(w_buf, weights.precision);
             const b2_s = BufferSlice.at(w_buf, weights.projector_fc2_bias_off.?);
-            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, merged_s, proj_w, b1_s, proj_hid_s, f16_s, total_v, proj_hid, proj_in, dispatches);
+            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, merged_s, proj_w, b1_s, proj_hid_s, f16_s, hint8_s, total_v, proj_hid, proj_in, dispatches);
+            enc.memoryBarrier();
             try vision_lib.encodeGeluTanh(enc, proj_hid_s, proj_hid_s, total_v * proj_hid);
             dispatches.* += 1;
-            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, proj_hid_s, w2, b2_s, out_slice, f16_s, total_v, proj_out, proj_hid, dispatches);
+            enc.memoryBarrier();
+            try encodeVisionLinear(photon_lib, int8_lib, enc, weights.precision, proj_hid_s, w2, b2_s, out_slice, f16_s, hint8_s, total_v, proj_out, proj_hid, dispatches);
         },
     }
+    enc.memoryBarrier();
 }
 
 pub const ScratchLayout = struct {
@@ -668,6 +820,9 @@ pub const ScratchLayout = struct {
     merged: u64,
     proj_hid: u64,
     f16_act: ?u64,
+    hint8_rot: ?u64 = null,
+    hint8_i8: ?u64 = null,
+    hint8_scales: ?u64 = null,
     total_bytes: usize,
 
     pub fn plan(
@@ -709,6 +864,28 @@ pub const ScratchLayout = struct {
             f16_act = off;
         }
 
+        var hint8_rot: ?u64 = null;
+        var hint8_i8: ?u64 = null;
+        var hint8_scales: ?u64 = null;
+        if (precision.isQuantizedI8()) {
+            const max_dim_p = @max(d_v, d_ff);
+            const max_dim_v = @max(proj_in, proj_hid);
+            const padded_p = std.mem.alignForward(usize, @max(total_p, 1), 16);
+            const padded_v = std.mem.alignForward(usize, @max(total_v, 1), 16);
+            const max_elems = @max(total_p * max_dim_p, total_v * max_dim_v);
+            const max_i8_elems = @max(padded_p * max_dim_p, padded_v * max_dim_v);
+            const max_scale_elems = @max(
+                @max(total_p, 1) * @max(max_dim_p / int8_kernels.w8a8_hadamard_block_size, 1),
+                @max(total_v, 1) * @max(max_dim_v / int8_kernels.w8a8_hadamard_block_size, 1),
+            );
+            hint8_rot = try reserveF32(&cursor, max_elems);
+            const i8_bytes = try checkedBytes(@max(max_i8_elems, 1), 1);
+            const i8_off = alignUp(cursor, SLICE_ALIGN_F32);
+            cursor = std.math.add(u64, i8_off, i8_bytes) catch return error.ByteSizeOverflow;
+            hint8_i8 = i8_off;
+            hint8_scales = try reserveF32(&cursor, max_scale_elems);
+        }
+
         return .{
             .x = x,
             .norm = norm,
@@ -721,6 +898,9 @@ pub const ScratchLayout = struct {
             .merged = merged,
             .proj_hid = ph,
             .f16_act = f16_act,
+            .hint8_rot = hint8_rot,
+            .hint8_i8 = hint8_i8,
+            .hint8_scales = hint8_scales,
             .total_bytes = @intCast(alignUp(cursor, SLICE_ALIGN_F32)),
         };
     }
@@ -784,7 +964,7 @@ pub fn encodeTilesMetal(
 
     var dispatches: u64 = 0;
     {
-        var enc = try cmd.beginComputeEncoder();
+        var enc = try cmd.beginComputeEncoderConcurrent();
         defer enc.end();
         try encodeTilesIntoBuffer(
             device,

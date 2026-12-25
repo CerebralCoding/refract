@@ -89,32 +89,19 @@ pub const VisionKernelLib = struct {
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!VisionKernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
+        var self: VisionKernelLib = undefined;
+        self.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer self.library.deinit();
 
-        var patch_embed = try library.createPipeline("patch_embed_2d_f32");
-        errdefer patch_embed.deinit();
-
-        var vit_ln = try library.createPipeline("vit_layernorm_f32");
-        errdefer vit_ln.deinit();
-
-        var gelu = try library.createPipeline("gelu_tanh_f32");
-        errdefer gelu.deinit();
-
-        var bi_sdpa = try library.createPipeline("vit_bidirectional_sdpa_f32");
-        errdefer bi_sdpa.deinit();
-
-        var px_shuffle = try library.createPipeline("pixel_shuffle_merge_f32");
-        errdefer px_shuffle.deinit();
-
-        return .{
-            .library = library,
-            .patch_embed_2d_f32 = patch_embed,
-            .vit_layernorm_f32 = vit_ln,
-            .gelu_tanh_f32 = gelu,
-            .vit_bidirectional_sdpa_f32 = bi_sdpa,
-            .pixel_shuffle_merge_f32 = px_shuffle,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "patch_embed_2d_f32", .dst_req = &self.patch_embed_2d_f32 },
+            .{ .fn_name = "vit_layernorm_f32", .dst_req = &self.vit_layernorm_f32 },
+            .{ .fn_name = "gelu_tanh_f32", .dst_req = &self.gelu_tanh_f32 },
+            .{ .fn_name = "vit_bidirectional_sdpa_f32", .dst_req = &self.vit_bidirectional_sdpa_f32 },
+            .{ .fn_name = "pixel_shuffle_merge_f32", .dst_req = &self.pixel_shuffle_merge_f32 },
         };
+        try Pipeline.initManyParallel(device, &self.library, &jobs);
+        return self;
     }
 
     pub fn deinit(self: *VisionKernelLib) void {

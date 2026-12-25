@@ -195,104 +195,37 @@ pub const GdnKernelLib = struct {
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!GdnKernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
+        var self: GdnKernelLib = undefined;
+        self.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer self.library.deinit();
 
-        var gdn_conv1d_silu_f32 = try library.createPipeline("qwen38_gdn_conv1d_silu_f32");
-        errdefer gdn_conv1d_silu_f32.deinit();
-
-        var gdn_conv1d_silu_out_f32 = try library.createPipeline("qwen38_gdn_conv1d_silu_out_f32");
-        errdefer gdn_conv1d_silu_out_f32.deinit();
-
-        var gdn_step_f32 = try library.createPipeline("qwen38_gdn_step_f32");
-        errdefer gdn_step_f32.deinit();
-
-        var gdn_step_hd128_f32 = try library.createPipeline("qwen38_gdn_step_hd128_f32");
-        errdefer gdn_step_hd128_f32.deinit();
-
-        var gdn_smallm_hd128_f32 = try library.createPipeline("qwen38_gdn_smallm_hd128_f32");
-        errdefer gdn_smallm_hd128_f32.deinit();
-
-        var gdn_prefill_f32 = try library.createPipeline("qwen38_gdn_prefill_f32");
-        errdefer gdn_prefill_f32.deinit();
-
-        var gdn_prefill_wy_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_f32");
-        errdefer gdn_prefill_wy_f32.deinit();
-
-        var gdn_prefill_wy_pingpong_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_pingpong_f32");
-        errdefer gdn_prefill_wy_pingpong_f32.deinit();
-
-        var gdn_verify_pingpong_hd128_f32 = try library.createPipeline("qwen38_gdn_verify_pingpong_hd128_f32");
-        errdefer gdn_verify_pingpong_hd128_f32.deinit();
-
-        var gdn_prefill_wy_f16out = try library.createPipeline("qwen38_gdn_prefill_wy_f16out");
-        errdefer gdn_prefill_wy_f16out.deinit();
-
-        var gdn_replay_state_f32 = try library.createPipeline("qwen38_gdn_replay_state_f32");
-        errdefer gdn_replay_state_f32.deinit();
-
-        var gdn_replay_wy_hd128_f32 = try library.createPipeline("qwen38_gdn_replay_wy_hd128_f32");
-        errdefer gdn_replay_wy_hd128_f32.deinit();
-
-        var gdn_replay_direct_hd128_f32 = try library.createPipeline("qwen38_gdn_replay_direct_hd128_f32");
-        errdefer gdn_replay_direct_hd128_f32.deinit();
-
-        var full_q_prep_f32 = try library.createPipeline("qwen38_full_q_prep_f32");
-        errdefer full_q_prep_f32.deinit();
-
-        var full_kv_prep_i8 = try library.createPipeline("qwen38_full_kv_prep_i8");
-        errdefer full_kv_prep_i8.deinit();
-
-        var rope_partial_f32 = try library.createPipeline("qwen38_rope_partial_f32");
-        errdefer rope_partial_f32.deinit();
-
-        var rope_partial_chunked_prefix_f32 = try library.createPipeline("qwen38_rope_partial_chunked_prefix_f32");
-        errdefer rope_partial_chunked_prefix_f32.deinit();
-
-        var split_q_gate_f32 = try library.createPipeline("qwen38_split_q_gate_f32");
-        errdefer split_q_gate_f32.deinit();
-
-        var apply_sigmoid_gate_f32 = try library.createPipeline("qwen38_apply_sigmoid_gate_f32");
-        errdefer apply_sigmoid_gate_f32.deinit();
-
-        var apply_sigmoid_gate_to_f16 = try library.createPipeline("qwen38_apply_sigmoid_gate_to_f16");
-        errdefer apply_sigmoid_gate_to_f16.deinit();
-
-        var swa_prefill_f32 = try library.createPipeline("qwen38_swa_prefill_f32");
-        errdefer swa_prefill_f32.deinit();
-
-        var causal_sdpa_prefill_hd256_f32 = try library.createPipeline("qwen38_causal_sdpa_prefill_hd256_f32");
-        errdefer causal_sdpa_prefill_hd256_f32.deinit();
-
-        var causal_sdpa_prefill_kvi8_hd256_f32 = try library.createPipeline("qwen38_causal_sdpa_prefill_kvi8_hd256_f32");
-        errdefer causal_sdpa_prefill_kvi8_hd256_f32.deinit();
-
-        return .{
-            .library = library,
-            .gdn_conv1d_silu_f32 = gdn_conv1d_silu_f32,
-            .gdn_conv1d_silu_out_f32 = gdn_conv1d_silu_out_f32,
-            .gdn_step_f32 = gdn_step_f32,
-            .gdn_step_hd128_f32 = gdn_step_hd128_f32,
-            .gdn_smallm_hd128_f32 = gdn_smallm_hd128_f32,
-            .gdn_prefill_f32 = gdn_prefill_f32,
-            .gdn_prefill_wy_f32 = gdn_prefill_wy_f32,
-            .gdn_prefill_wy_pingpong_f32 = gdn_prefill_wy_pingpong_f32,
-            .gdn_verify_pingpong_hd128_f32 = gdn_verify_pingpong_hd128_f32,
-            .gdn_prefill_wy_f16out = gdn_prefill_wy_f16out,
-            .gdn_replay_state_f32 = gdn_replay_state_f32,
-            .gdn_replay_wy_hd128_f32 = gdn_replay_wy_hd128_f32,
-            .gdn_replay_direct_hd128_f32 = gdn_replay_direct_hd128_f32,
-            .full_q_prep_f32 = full_q_prep_f32,
-            .full_kv_prep_i8 = full_kv_prep_i8,
-            .rope_partial_f32 = rope_partial_f32,
-            .rope_partial_chunked_prefix_f32 = rope_partial_chunked_prefix_f32,
-            .split_q_gate_f32 = split_q_gate_f32,
-            .apply_sigmoid_gate_f32 = apply_sigmoid_gate_f32,
-            .apply_sigmoid_gate_to_f16 = apply_sigmoid_gate_to_f16,
-            .swa_prefill_f32 = swa_prefill_f32,
-            .causal_sdpa_prefill_hd256_f32 = causal_sdpa_prefill_hd256_f32,
-            .causal_sdpa_prefill_kvi8_hd256_f32 = causal_sdpa_prefill_kvi8_hd256_f32,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "qwen38_gdn_conv1d_silu_f32", .dst_req = &self.gdn_conv1d_silu_f32 },
+            .{ .fn_name = "qwen38_gdn_conv1d_silu_out_f32", .dst_req = &self.gdn_conv1d_silu_out_f32 },
+            .{ .fn_name = "qwen38_gdn_step_f32", .dst_req = &self.gdn_step_f32 },
+            .{ .fn_name = "qwen38_gdn_step_hd128_f32", .dst_req = &self.gdn_step_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_smallm_hd128_f32", .dst_req = &self.gdn_smallm_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_f32", .dst_req = &self.gdn_prefill_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_wy_f32", .dst_req = &self.gdn_prefill_wy_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_wy_pingpong_f32", .dst_req = &self.gdn_prefill_wy_pingpong_f32 },
+            .{ .fn_name = "qwen38_gdn_verify_pingpong_hd128_f32", .dst_req = &self.gdn_verify_pingpong_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_prefill_wy_f16out", .dst_req = &self.gdn_prefill_wy_f16out },
+            .{ .fn_name = "qwen38_gdn_replay_state_f32", .dst_req = &self.gdn_replay_state_f32 },
+            .{ .fn_name = "qwen38_gdn_replay_wy_hd128_f32", .dst_req = &self.gdn_replay_wy_hd128_f32 },
+            .{ .fn_name = "qwen38_gdn_replay_direct_hd128_f32", .dst_req = &self.gdn_replay_direct_hd128_f32 },
+            .{ .fn_name = "qwen38_full_q_prep_f32", .dst_req = &self.full_q_prep_f32 },
+            .{ .fn_name = "qwen38_full_kv_prep_i8", .dst_req = &self.full_kv_prep_i8 },
+            .{ .fn_name = "qwen38_rope_partial_f32", .dst_req = &self.rope_partial_f32 },
+            .{ .fn_name = "qwen38_rope_partial_chunked_prefix_f32", .dst_req = &self.rope_partial_chunked_prefix_f32 },
+            .{ .fn_name = "qwen38_split_q_gate_f32", .dst_req = &self.split_q_gate_f32 },
+            .{ .fn_name = "qwen38_apply_sigmoid_gate_f32", .dst_req = &self.apply_sigmoid_gate_f32 },
+            .{ .fn_name = "qwen38_apply_sigmoid_gate_to_f16", .dst_req = &self.apply_sigmoid_gate_to_f16 },
+            .{ .fn_name = "qwen38_swa_prefill_f32", .dst_req = &self.swa_prefill_f32 },
+            .{ .fn_name = "qwen38_causal_sdpa_prefill_hd256_f32", .dst_req = &self.causal_sdpa_prefill_hd256_f32 },
+            .{ .fn_name = "qwen38_causal_sdpa_prefill_kvi8_hd256_f32", .dst_req = &self.causal_sdpa_prefill_kvi8_hd256_f32 },
         };
+        try Pipeline.initManyParallel(device, &self.library, &jobs);
+        return self;
     }
 
     pub fn deinit(self: *GdnKernelLib) void {

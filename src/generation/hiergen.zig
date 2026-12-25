@@ -80,15 +80,10 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
         const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
         const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
-        const tok_emb = try allocator.alloc(f32, d_0_dec);
-        defer allocator.free(tok_emb);
-        const dec_out = try allocator.alloc(f32, d_0_dec);
-        defer allocator.free(dec_out);
-
-        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
-        try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
-        @memcpy(session.active_token_rec, dec_out);
-        ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, session.step_tok_emb);
+        try prefill_mod.stepSwaDec0Token(session, session.step_tok_emb, session.step_dec_out);
+        @memcpy(session.active_token_rec, session.step_dec_out);
+        ops.lmHeadForward(session.step_dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
         if (session.open_tokens_len < cfg.chunk_sizes[0]) return;
     }
 
@@ -103,10 +98,8 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
     const num_levels = cfg.num_levels;
     const d_model = cfg.d_model;
 
-    const agg = try allocator.alloc(f32, d_model);
-    defer allocator.free(agg);
-    const enc_vec = try allocator.alloc(f32, d_model);
-    defer allocator.free(enc_vec);
+    const agg = session.roll_agg;
+    const enc_vec = session.roll_enc_vec;
 
     // Level 0 (1-based l = 1): embed `open_tokens[0..C_1]`, chunk, and advance `enc[0]`.
     {
@@ -114,8 +107,7 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
         const enc_emb_table = try (try weights_ref.encEmbed()).asSliceConst(f32);
         const chunker_w = try weights_ref.chunker(0);
         const encoder_w = try weights_ref.encoder(0);
-        const x0_chunk = try allocator.alloc(f32, c_0 * cfg.d_0_enc);
-        defer allocator.free(x0_chunk);
+        const x0_chunk = session.roll_x0_chunk;
 
         try ops.embedLookup(session.open_tokens[0..c_0], enc_emb_table, cfg.vocab_size, cfg.d_0_enc, x0_chunk);
         try ops.chunkerForward(
@@ -230,8 +222,7 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
         // Advance parent local decoder `dec[max_lvl + 1]` by 1 teacher-forced step `X_new^(max_lvl + 1)`,
         // then recompute converters & reset bounded local caches for levels `max_lvl .. 0`.
         const adv_lvl = max_lvl + 1;
-        const adv_out = try allocator.alloc(f32, d_model);
-        defer allocator.free(adv_out);
+        const adv_out = session.roll_agg;
         try prefill_mod.stepLocalDecoder(session, adv_lvl, enc_vec, adv_out);
         @memcpy(session.active_rec_state[max_lvl], adv_out);
         try prefill_mod.cascadeTopDownFrom(session, max_lvl);
@@ -264,15 +255,10 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
         const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
         const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
-        const tok_emb = try allocator.alloc(f32, d_0_dec);
-        defer allocator.free(tok_emb);
-        const dec_out = try allocator.alloc(f32, d_0_dec);
-        defer allocator.free(dec_out);
-
-        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
-        try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
-        @memcpy(session.active_token_rec, dec_out);
-        ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, session.step_tok_emb);
+        try prefill_mod.stepSwaDec0Token(session, session.step_tok_emb, session.step_dec_out);
+        @memcpy(session.active_token_rec, session.step_dec_out);
+        ops.lmHeadForward(session.step_dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
         if (session.open_tokens_len < cfg.chunk_sizes[0]) return;
     }
 
@@ -301,8 +287,7 @@ fn rolloverChunkMeta(session: *GenerationSession) Error!void {
     // Case B1: Intra-meta-context boundary (`max_lvl < L - 1`): hat-fed top-down advance, zero encoder calls!
     if (max_lvl < num_levels - 1) {
         const adv_lvl = max_lvl + 1;
-        const adv_out = try allocator.alloc(f32, d_model);
-        defer allocator.free(adv_out);
+        const adv_out = session.roll_agg;
         // Feed active decoder reconstruction `X_hat^(max_lvl + 1)` back into `dec[adv_lvl]`.
         try prefill_mod.stepLocalDecoder(session, adv_lvl, session.active_rec_state[max_lvl], adv_out);
         @memcpy(session.active_rec_state[max_lvl], adv_out);

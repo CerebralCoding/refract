@@ -137,6 +137,7 @@ pub extern "c" fn refract_metal_cmd_release(cmd: CommandBufferHandle) void;
 pub extern "c" fn refract_metal_cmd_begin_compute(cmd: CommandBufferHandle) ComputeEncoderHandle;
 pub extern "c" fn refract_metal_cmd_begin_compute_concurrent(cmd: CommandBufferHandle) ComputeEncoderHandle;
 pub extern "c" fn refract_metal_compute_memory_barrier(encoder: ComputeEncoderHandle) void;
+pub extern "c" fn refract_metal_compute_execution_barrier(encoder: ComputeEncoderHandle) void;
 pub extern "c" fn refract_metal_compute_dispatch_threads(
     encoder: ComputeEncoderHandle,
     pipeline: PipelineHandle,

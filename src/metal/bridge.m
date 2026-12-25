@@ -35,8 +35,9 @@ typedef struct RefractDeviceBox {
     __unsafe_unretained id<MTLResidencySet> rset;
     os_unfair_lock lock;
     _Atomic bool residency_dirty;
+    _Atomic bool has_deferred_bufs;
     uint32_t pending_removes;
-    uint32_t active_cmd_count;
+    _Atomic uint32_t active_cmd_count;
     void **deferred_bufs;
     size_t deferred_count;
     size_t deferred_cap;
@@ -152,6 +153,7 @@ static void dev_box_flush_residency_locked(RefractDeviceBox *dev_box) {
 
 static void dev_box_drain_deferred_locked(RefractDeviceBox *dev_box) {
     if (dev_box->deferred_count == 0) {
+        atomic_store_explicit(&dev_box->has_deferred_bufs, false, memory_order_release);
         return;
     }
     void **to_free = dev_box->deferred_bufs;
@@ -159,6 +161,7 @@ static void dev_box_drain_deferred_locked(RefractDeviceBox *dev_box) {
     dev_box->deferred_bufs = NULL;
     dev_box->deferred_count = 0;
     dev_box->deferred_cap = 0;
+    atomic_store_explicit(&dev_box->has_deferred_bufs, false, memory_order_release);
 
     if (dev_box->rset != nil) {
         for (size_t i = 0; i < count; i++) {
@@ -202,25 +205,36 @@ static void dev_box_remove_residency_immediate(RefractDeviceBox *dev_box, id<MTL
     os_unfair_lock_unlock(&dev_box->lock);
 }
 
+static uint32_t dev_box_sub_active_cmd_atomic(RefractDeviceBox *dev_box, uint32_t count) {
+    uint32_t cur = atomic_load_explicit(&dev_box->active_cmd_count, memory_order_acquire);
+    while (cur > 0) {
+        uint32_t next = (cur > count) ? (cur - count) : 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &dev_box->active_cmd_count, &cur, next, memory_order_acq_rel, memory_order_acquire)) {
+            return next;
+        }
+    }
+    return 0;
+}
+
 static void dev_box_decrement_active_cmd_n(RefractDeviceBox *dev_box, uint32_t count) {
     if (count == 0) {
         return;
     }
-    os_unfair_lock_lock(&dev_box->lock);
-    if (dev_box->active_cmd_count >= count) {
-        dev_box->active_cmd_count -= count;
-    } else {
-        dev_box->active_cmd_count = 0;
+    uint32_t remaining = dev_box_sub_active_cmd_atomic(dev_box, count);
+    if (__builtin_expect(
+            remaining == 0 && atomic_load_explicit(&dev_box->has_deferred_bufs, memory_order_acquire), 0)) {
+        os_unfair_lock_lock(&dev_box->lock);
+        if (atomic_load_explicit(&dev_box->active_cmd_count, memory_order_acquire) == 0) {
+            dev_box_drain_deferred_locked(dev_box);
+        }
+        os_unfair_lock_unlock(&dev_box->lock);
     }
-    if (dev_box->active_cmd_count == 0) {
-        dev_box_drain_deferred_locked(dev_box);
-    }
-    os_unfair_lock_unlock(&dev_box->lock);
 }
 
 // Strict lock order: dev_box->lock -> qbox->lock.
 static void dev_box_reap_completed_locked(RefractDeviceBox *dev_box) {
-    if (dev_box->active_cmd_count == 0) {
+    if (atomic_load_explicit(&dev_box->active_cmd_count, memory_order_acquire) == 0) {
         return;
     }
     uint32_t retired = 0;
@@ -239,12 +253,7 @@ static void dev_box_reap_completed_locked(RefractDeviceBox *dev_box) {
         os_unfair_lock_unlock(&qbox->lock);
     }
     if (retired > 0) {
-        if (dev_box->active_cmd_count >= retired) {
-            dev_box->active_cmd_count -= retired;
-        } else {
-            dev_box->active_cmd_count = 0;
-        }
-        if (dev_box->active_cmd_count == 0) {
+        if (dev_box_sub_active_cmd_atomic(dev_box, retired) == 0) {
             dev_box_drain_deferred_locked(dev_box);
         }
     }
@@ -370,7 +379,7 @@ static void slot_wait_event(RefractMTL4Slot *slot) {
 
     uint64_t cur = get_val(ev, @selector(signaledValue));
     if (cur < target) {
-        for (uint32_t spin = 0; spin < 2048; spin++) {
+        for (uint32_t spin = 0; spin < 64; spin++) {
 #if defined(__aarch64__)
             __asm__ volatile("yield" ::: "memory");
 #endif
@@ -650,7 +659,7 @@ uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device) 
         RefractDeviceBox *box = (RefractDeviceBox *)device;
         os_unfair_lock_lock(&box->lock);
         dev_box_reap_completed_locked(box);
-        if (box->active_cmd_count == 0) {
+        if (atomic_load_explicit(&box->active_cmd_count, memory_order_acquire) == 0) {
             dev_box_drain_deferred_locked(box);
             if (box->pending_removes > 0) {
                 dev_box_flush_residency_locked(box);
@@ -859,10 +868,10 @@ void refract_metal_buffer_release_on_device(RefractMetalDevice device, RefractMe
         }
         RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
         os_unfair_lock_lock(&dev_box->lock);
-        if (dev_box->active_cmd_count > 0) {
+        if (atomic_load_explicit(&dev_box->active_cmd_count, memory_order_acquire) > 0) {
             dev_box_reap_completed_locked(dev_box);
         }
-        if (dev_box->active_cmd_count > 0) {
+        if (atomic_load_explicit(&dev_box->active_cmd_count, memory_order_acquire) > 0) {
             if (dev_box->deferred_count == dev_box->deferred_cap) {
                 size_t new_cap = dev_box->deferred_cap == 0 ? 16 : dev_box->deferred_cap * 2;
                 void **grown = (void **)realloc(dev_box->deferred_bufs, new_cap * sizeof(void *));
@@ -873,6 +882,7 @@ void refract_metal_buffer_release_on_device(RefractMetalDevice device, RefractMe
             }
             if (dev_box->deferred_count < dev_box->deferred_cap) {
                 dev_box->deferred_bufs[dev_box->deferred_count++] = buffer;
+                atomic_store_explicit(&dev_box->has_deferred_bufs, true, memory_order_release);
                 os_unfair_lock_unlock(&dev_box->lock);
                 return;
             }
@@ -896,23 +906,19 @@ void *refract_metal_buffer_contents(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return NULL;
     }
-    @autoreleasepool {
-        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-        if ([buf storageMode] != MTLStorageModeShared) {
-            return NULL;
-        }
-        return [buf contents];
+    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+    if ([buf storageMode] != MTLStorageModeShared) {
+        return NULL;
     }
+    return [buf contents];
 }
 
 uint64_t refract_metal_buffer_length(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return 0;
     }
-    @autoreleasepool {
-        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-        return (uint64_t)[buf length];
-    }
+    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+    return (uint64_t)[buf length];
 }
 
 uint64_t refract_metal_buffer_allocated_size(RefractMetalBuffer buffer) {
@@ -1126,9 +1132,7 @@ RefractMetalCommandBuffer refract_metal_cmd_create(RefractMetalQueue queue) {
     }
 
     atomic_store_explicit(&chosen->active_counted, true, memory_order_release);
-    os_unfair_lock_lock(&dev_box->lock);
-    dev_box->active_cmd_count++;
-    os_unfair_lock_unlock(&dev_box->lock);
+    atomic_fetch_add_explicit(&dev_box->active_cmd_count, 1, memory_order_acq_rel);
 
     chosen->cb_begin_fn(chosen->cb, @selector(beginCommandBufferWithAllocator:), chosen->allocator);
     chosen->begun = true;
@@ -1230,6 +1234,20 @@ void refract_metal_compute_memory_barrier(RefractMetalComputeEncoder encoder) {
         MTLStageDispatch,
         MTLStageDispatch,
         MTL4VisibilityOptionDevice
+    );
+}
+
+void refract_metal_compute_execution_barrier(RefractMetalComputeEncoder encoder) {
+    if (encoder == NULL) {
+        return;
+    }
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    slot->barrier_fn(
+        slot->enc,
+        @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+        MTLStageDispatch,
+        MTLStageDispatch,
+        MTL4VisibilityOptionNone
     );
 }
 
@@ -1684,9 +1702,10 @@ bool refract_metal_cmd_encode_blit_copy(
     }
     @autoreleasepool {
         RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
-        id<MTLBuffer> s = (__bridge id<MTLBuffer>)src;
-        id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
-        id<MTL4ComputeCommandEncoder> enc = [slot->cb computeCommandEncoder];
+        __unsafe_unretained id<MTLBuffer> s = (__bridge id<MTLBuffer>)src;
+        __unsafe_unretained id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
+        id<MTL4ComputeCommandEncoder> enc =
+            slot->cb_compute_enc_fn(slot->cb, @selector(computeCommandEncoder));
         if (enc == nil) {
             return false;
         }

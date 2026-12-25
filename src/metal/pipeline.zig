@@ -578,11 +578,19 @@ pub const ComputeEncoder = struct {
         self.cmd.dispatch_count += 1;
     }
 
-    /// Inserts a buffer-scope memory barrier when encoding into a concurrent compute encoder.
-    /// No-op for standard serial compute encoders.
+    /// Inserts a buffer-scope memory barrier (`MTL4VisibilityOptionDevice`) when encoding into a
+    /// concurrent compute encoder. No-op for standard serial compute encoders.
     pub fn memoryBarrier(self: *ComputeEncoder) void {
         if (!self.is_concurrent or self.handle == null) return;
         c.refract_metal_compute_memory_barrier(self.handle);
+    }
+
+    /// Inserts an execution-only barrier (`MTL4VisibilityOptionNone`, no cache flush) when encoding
+    /// into a concurrent compute encoder — suitable for WAR hazards where subsequent dispatches
+    /// overwrite previously read buffers. No-op for standard serial compute encoders.
+    pub fn executionBarrier(self: *ComputeEncoder) void {
+        if (!self.is_concurrent or self.handle == null) return;
+        c.refract_metal_compute_execution_barrier(self.handle);
     }
 
     pub fn end(self: *ComputeEncoder) void {

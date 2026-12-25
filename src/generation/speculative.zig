@@ -203,11 +203,54 @@ pub fn sampleDenseSoftmax(logits: []const f32, inv_temp: f64, u: f64) Speculativ
     return last_nz;
 }
 
+/// Reusable scratch for zero-allocation sparse speculative verification across steps.
+pub const SparseVerifyScratch = struct {
+    active: std.ArrayList(SparseProb) = .empty,
+    draft_active: std.ArrayList(SparseProb) = .empty,
+
+    pub fn deinit(self: *SparseVerifyScratch, allocator: std.mem.Allocator) void {
+        self.active.deinit(allocator);
+        self.draft_active.deinit(allocator);
+        self.active = .empty;
+        self.draft_active = .empty;
+    }
+};
+
+fn sampleSparseResidualTwoLists(
+    target_active: []const SparseProb,
+    draft_active: []const SparseProb,
+    u: f64,
+) u32 {
+    std.debug.assert(target_active.len > 0);
+    var res_sum: f64 = 0.0;
+    for (target_active) |tc| {
+        const pd = lookupSparseProb(draft_active, tc.idx);
+        const diff = tc.p - pd;
+        if (diff > 0.0) res_sum += diff;
+    }
+    if (res_sum <= 1e-15) {
+        return sampleFromSparse(target_active, u);
+    }
+    const target_u = u * res_sum;
+    var cum: f64 = 0.0;
+    var last_nz: u32 = target_active[0].idx;
+    for (target_active) |tc| {
+        const pd = lookupSparseProb(draft_active, tc.idx);
+        const diff = tc.p - pd;
+        if (diff > 0.0) {
+            last_nz = tc.idx;
+            cum += diff;
+            if (target_u < cum) return tc.idx;
+        }
+    }
+    return last_nz;
+}
+
 /// Exact lossless Leviathan et al. (2023) speculative rejection sampling:
 /// - Accepts `x_i` if `u < min(1, p_target(x_i) / p_draft(x_i))`
 /// - On first rejection at `i`, resamples from normalized `max(0, p_target - p_draft)`
 /// - If all `K` tokens accepted, samples bonus token from `p_target[K]`.
-/// Preserves the exact target distribution `p_target` identically!
+/// Sparse-first implementation (avoids per-step 6 MB dense `f64` allocations on 248K vocab).
 pub fn verifyStochastic(
     allocator: std.mem.Allocator,
     draft_tokens: []const u32,
@@ -215,6 +258,22 @@ pub fn verifyStochastic(
     target_logits: []const f32,
     vocab_size: usize,
     sampling_cfg: SamplingConfig,
+    rng: *SplitMix64,
+) SpeculativeError!VerifyOutcome {
+    var scratch = SparseVerifyScratch{};
+    defer scratch.deinit(allocator);
+    return verifyStochasticSparseWithScratch(allocator, draft_tokens, draft_logits, target_logits, vocab_size, sampling_cfg, &scratch, rng);
+}
+
+/// Reusable-scratch sparse-first exact Leviathan speculative rejection sampling (zero 6 MB allocs).
+pub fn verifyStochasticSparseWithScratch(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    draft_logits: []const f32,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: SamplingConfig,
+    scratch: *SparseVerifyScratch,
     rng: *SplitMix64,
 ) SpeculativeError!VerifyOutcome {
     const k = draft_tokens.len;
@@ -227,13 +286,125 @@ pub fn verifyStochastic(
     }
     try sampling_cfg.validate();
 
-    const p_draft = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(p_draft);
-    const p_target = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(p_target);
-    const residual = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(residual);
-    return verifyStochasticWithScratch(allocator, draft_tokens, draft_logits, target_logits, vocab_size, sampling_cfg, p_draft, p_target, residual, rng);
+    const needs_filter = sampling_cfg.top_k != null or sampling_cfg.top_p < 1.0 or sampling_cfg.min_p > 0.0;
+    if (needs_filter) {
+        try scratch.active.ensureTotalCapacity(allocator, 256);
+        try scratch.draft_active.ensureTotalCapacity(allocator, 256);
+
+        for (0..k) |i| {
+            const x = draft_tokens[i];
+            if (x >= vocab_size) return error.TokenOutOfRange;
+
+            const d_row = draft_logits[i * vocab_size .. (i + 1) * vocab_size];
+            const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+            try extractFilteredSupport(allocator, d_row, sampling_cfg, &scratch.draft_active);
+            try extractFilteredSupport(allocator, t_row, sampling_cfg, &scratch.active);
+
+            const pd = lookupSparseProb(scratch.draft_active.items, x);
+            const pt = lookupSparseProb(scratch.active.items, x);
+            const accept_p: f64 = if (pd <= 0.0)
+                (if (pt > 0.0) 1.0 else 0.0)
+            else
+                @min(1.0, pt / pd);
+
+            if (rng.nextUnitF64() < accept_p) continue;
+
+            const next_tok = sampleSparseResidualTwoLists(scratch.active.items, scratch.draft_active.items, rng.nextUnitF64());
+            return .{
+                .accepted_count = i,
+                .next_token = next_tok,
+                .all_accepted = false,
+            };
+        }
+
+        const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+        try extractFilteredSupport(allocator, bonus_row, sampling_cfg, &scratch.active);
+        const bonus_tok = sampleFromSparse(scratch.active.items, rng.nextUnitF64());
+        return .{
+            .accepted_count = k,
+            .next_token = bonus_tok,
+            .all_accepted = true,
+        };
+    }
+
+    // Unfiltered pure temperature softmax: zero heap allocations on both accept and reject!
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(sampling_cfg.temperature));
+    for (0..k) |i| {
+        const x = draft_tokens[i];
+        if (x >= vocab_size) return error.TokenOutOfRange;
+
+        const d_row = draft_logits[i * vocab_size .. (i + 1) * vocab_size];
+        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+
+        var max_d: f32 = -std.math.inf(f32);
+        var max_t: f32 = -std.math.inf(f32);
+        for (d_row, t_row) |dv, tv| {
+            if (!std.math.isFinite(dv) or !std.math.isFinite(tv)) return error.NonFiniteLogits;
+            if (dv > max_d) max_d = dv;
+            if (tv > max_t) max_t = tv;
+        }
+        const max_d64: f64 = @floatCast(max_d);
+        const max_t64: f64 = @floatCast(max_t);
+        var sum_d: f64 = 0.0;
+        var sum_t: f64 = 0.0;
+        for (d_row, t_row) |dv, tv| {
+            sum_d += @exp((@as(f64, @floatCast(dv)) - max_d64) * inv_temp);
+            sum_t += @exp((@as(f64, @floatCast(tv)) - max_t64) * inv_temp);
+        }
+        if (sum_d <= 0.0 or !std.math.isFinite(sum_d) or sum_t <= 0.0 or !std.math.isFinite(sum_t)) {
+            return error.NonFiniteLogits;
+        }
+        const inv_sum_d = 1.0 / sum_d;
+        const inv_sum_t = 1.0 / sum_t;
+        const pd = @exp((@as(f64, @floatCast(d_row[x])) - max_d64) * inv_temp) * inv_sum_d;
+        const pt = @exp((@as(f64, @floatCast(t_row[x])) - max_t64) * inv_temp) * inv_sum_t;
+        const accept_p: f64 = if (pd <= 0.0)
+            (if (pt > 0.0) 1.0 else 0.0)
+        else
+            @min(1.0, pt / pd);
+
+        if (rng.nextUnitF64() < accept_p) continue;
+
+        // Streaming 2-pass residual sampling (zero vocab-sized heap allocations!).
+        var res_sum: f64 = 0.0;
+        for (d_row, t_row) |dv, tv| {
+            const ptv = @exp((@as(f64, @floatCast(tv)) - max_t64) * inv_temp) * inv_sum_t;
+            const pdv = @exp((@as(f64, @floatCast(dv)) - max_d64) * inv_temp) * inv_sum_d;
+            const diff = ptv - pdv;
+            if (diff > 0.0) res_sum += diff;
+        }
+        const u_res = rng.nextUnitF64();
+        const next_tok: u32 = if (res_sum > 1e-15) blk: {
+            const target_u = u_res * res_sum;
+            var cum: f64 = 0.0;
+            var last_nz: u32 = 0;
+            for (d_row, t_row, 0..) |dv, tv, v| {
+                const ptv = @exp((@as(f64, @floatCast(tv)) - max_t64) * inv_temp) * inv_sum_t;
+                const pdv = @exp((@as(f64, @floatCast(dv)) - max_d64) * inv_temp) * inv_sum_d;
+                const diff = ptv - pdv;
+                if (diff > 0.0) {
+                    last_nz = @intCast(v);
+                    cum += diff;
+                    if (target_u < cum) break :blk @intCast(v);
+                }
+            }
+            break :blk last_nz;
+        } else try sampleDenseSoftmax(t_row, inv_temp, u_res);
+
+        return .{
+            .accepted_count = i,
+            .next_token = next_tok,
+            .all_accepted = false,
+        };
+    }
+
+    const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+    const bonus_tok = try sampleDenseSoftmax(bonus_row, inv_temp, rng.nextUnitF64());
+    return .{
+        .accepted_count = k,
+        .next_token = bonus_tok,
+        .all_accepted = true,
+    };
 }
 
 /// Zero-alloc variant of `verifyStochastic` using caller-owned reusable `f64` scratch buffers.
@@ -625,6 +796,39 @@ pub fn verifySparseStochasticFromTopK(
     sampling_cfg: SamplingConfig,
     rng: *SplitMix64,
 ) SpeculativeError!VerifyOutcome {
+    var scratch = SparseVerifyScratch{};
+    defer scratch.deinit(allocator);
+    return verifySparseStochasticFromTopKWithScratch(
+        allocator,
+        draft_tokens,
+        sparse_dists,
+        topk_ids,
+        topk_vals,
+        topk_flags,
+        top_k,
+        target_logits,
+        vocab_size,
+        sampling_cfg,
+        &scratch,
+        rng,
+    );
+}
+
+/// Reusable-scratch variant of `verifySparseStochasticFromTopK` (avoids per-step `ArrayList` allocs).
+pub fn verifySparseStochasticFromTopKWithScratch(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    sparse_dists: ?[]const SparseDraftDist,
+    topk_ids: []const u32,
+    topk_vals: []const f32,
+    topk_flags: []const u32,
+    top_k: usize,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: SamplingConfig,
+    scratch: *SparseVerifyScratch,
+    rng: *SplitMix64,
+) SpeculativeError!VerifyOutcome {
     const k = draft_tokens.len;
     const m = k + 1;
     if (vocab_size == 0 or top_k == 0) return error.EmptyLogits;
@@ -636,8 +840,8 @@ pub fn verifySparseStochasticFromTopK(
     }
     try sampling_cfg.validate();
 
-    var active: std.ArrayList(SparseProb) = .empty;
-    defer active.deinit(allocator);
+    const active = &scratch.active;
+    active.clearRetainingCapacity();
     try active.ensureTotalCapacity(allocator, top_k);
 
     for (0..k) |i| {
@@ -651,14 +855,14 @@ pub fn verifySparseStochasticFromTopK(
         if ((flag & 1) != 0) return error.NonFiniteLogits;
         if ((flag & 2) != 0) {
             const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
-            try extractFilteredSupport(allocator, t_row, sampling_cfg, &active);
+            try extractFilteredSupport(allocator, t_row, sampling_cfg, active);
         } else {
             try buildSparseSupportFromTopK(
                 allocator,
                 topk_ids[i * top_k .. (i + 1) * top_k],
                 topk_vals[i * top_k .. (i + 1) * top_k],
                 sampling_cfg,
-                &active,
+                active,
             );
         }
 
@@ -685,14 +889,14 @@ pub fn verifySparseStochasticFromTopK(
     if ((bflag & 1) != 0) return error.NonFiniteLogits;
     if ((bflag & 2) != 0) {
         const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
-        try extractFilteredSupport(allocator, bonus_row, sampling_cfg, &active);
+        try extractFilteredSupport(allocator, bonus_row, sampling_cfg, active);
     } else {
         try buildSparseSupportFromTopK(
             allocator,
             topk_ids[k * top_k .. (k + 1) * top_k],
             topk_vals[k * top_k .. (k + 1) * top_k],
             sampling_cfg,
-            &active,
+            active,
         );
     }
     const bonus_tok = sampleFromSparse(active.items, rng.nextUnitF64());
@@ -914,6 +1118,41 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
     sampling_cfg: SamplingConfig,
     rng: *SplitMix64,
 ) SpeculativeError!VerifyOutcome {
+    var scratch = SparseVerifyScratch{};
+    defer scratch.deinit(allocator);
+    return verifySparseStochasticFromTopKWithSumExpScratch(
+        allocator,
+        draft_tokens,
+        sparse_dists,
+        topk_ids,
+        topk_vals,
+        topk_flags,
+        topk_sum_exp,
+        top_k,
+        target_logits,
+        vocab_size,
+        sampling_cfg,
+        &scratch,
+        rng,
+    );
+}
+
+/// Reusable-scratch variant of `verifySparseStochasticFromTopKWithSumExp` (zero per-step `ArrayList` allocs).
+pub fn verifySparseStochasticFromTopKWithSumExpScratch(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    sparse_dists: ?[]const SparseDraftDist,
+    topk_ids: []const u32,
+    topk_vals: []const f32,
+    topk_flags: []const u32,
+    topk_sum_exp: []const f32,
+    top_k: usize,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: SamplingConfig,
+    scratch: *SparseVerifyScratch,
+    rng: *SplitMix64,
+) SpeculativeError!VerifyOutcome {
     const k = draft_tokens.len;
     const m = k + 1;
     if (vocab_size == 0 or top_k == 0) return error.EmptyLogits;
@@ -927,8 +1166,8 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
     }
     try sampling_cfg.validate();
 
-    var active: std.ArrayList(SparseProb) = .empty;
-    defer active.deinit(allocator);
+    const active = &scratch.active;
+    active.clearRetainingCapacity();
     try active.ensureTotalCapacity(allocator, top_k);
 
     for (0..k) |i| {
@@ -945,7 +1184,7 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
             topk_flags[i],
             topk_sum_exp[i],
             sampling_cfg,
-            &active,
+            active,
         );
         if (!ok) {
             const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
@@ -956,10 +1195,10 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
                 topk_flags[i],
                 topk_sum_exp[i],
                 sampling_cfg,
-                &active,
+                active,
             );
             if (!fast_ok) {
-                try extractFilteredSupport(allocator, t_row, sampling_cfg, &active);
+                try extractFilteredSupport(allocator, t_row, sampling_cfg, active);
             }
         }
 
@@ -989,7 +1228,7 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
         topk_flags[k],
         topk_sum_exp[k],
         sampling_cfg,
-        &active,
+        active,
     );
     if (!bok) {
         const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
@@ -1000,10 +1239,10 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
             topk_flags[k],
             topk_sum_exp[k],
             sampling_cfg,
-            &active,
+            active,
         );
         if (!fast_bok) {
-            try extractFilteredSupport(allocator, bonus_row, sampling_cfg, &active);
+            try extractFilteredSupport(allocator, bonus_row, sampling_cfg, active);
         }
     }
     const bonus_tok = sampleFromSparse(active.items, rng.nextUnitF64());
@@ -1118,8 +1357,10 @@ pub fn runRfrtDualModelSpeculative(
     defer allocator.free(draft_logits);
     const target_logits = try allocator.alloc(f32, (opts.draft_k + 1) * vocab_size);
     defer allocator.free(target_logits);
-    const probs_tmp = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(probs_tmp);
+    var verify_scratch = SparseVerifyScratch{};
+    defer verify_scratch.deinit(allocator);
+    var sample_active: std.ArrayList(SparseProb) = .empty;
+    defer sample_active.deinit(allocator);
 
     while (emitted.items.len < opts.max_new_tokens) {
         const remaining = opts.max_new_tokens - emitted.items.len;
@@ -1133,8 +1374,8 @@ pub fn runRfrtDualModelSpeculative(
             const d_tok: u32 = if (opts.sampling.mode == .greedy)
                 try sampler_mod.sampleGreedy(dl[0..vocab_size])
             else blk: {
-                try computeFilteredProbs(allocator, dl[0..vocab_size], opts.sampling, probs_tmp);
-                break :blk sampleFromProbs(probs_tmp, rng.nextUnitF64());
+                try extractFilteredSupport(allocator, dl[0..vocab_size], opts.sampling, &sample_active);
+                break :blk sampleFromSparse(sample_active.items, rng.nextUnitF64());
             };
             draft_toks[i] = d_tok;
             if (i + 1 < k) {
@@ -1142,25 +1383,33 @@ pub fn runRfrtDualModelSpeculative(
             }
         }
 
-        // 2. Verify `[cur_tok, d_0, ..., d_{k-1}]` on Target
-        _ = try target_sess.stepForcedToken(cur_tok);
-        @memcpy(target_logits[0..vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
-        for (0..k) |i| {
-            _ = try target_sess.stepForcedToken(draft_toks[i]);
-            @memcpy(target_logits[(i + 1) * vocab_size .. (i + 2) * vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
+        // 2. Verify `[cur_tok, d_0, ..., d_{k-1}]` on Target (batched if supported, else sequential)
+        if (@hasDecl(TargetSession, "verifyBatchForcedTokens")) {
+            var verify_toks: [17]u32 = undefined;
+            verify_toks[0] = cur_tok;
+            @memcpy(verify_toks[1 .. 1 + k], draft_toks[0..k]);
+            try target_sess.verifyBatchForcedTokens(verify_toks[0 .. k + 1], target_logits[0 .. (k + 1) * vocab_size]);
+        } else {
+            _ = try target_sess.stepForcedToken(cur_tok);
+            @memcpy(target_logits[0..vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
+            for (0..k) |i| {
+                _ = try target_sess.stepForcedToken(draft_toks[i]);
+                @memcpy(target_logits[(i + 1) * vocab_size .. (i + 2) * vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
+            }
         }
 
-        // 3. Exact lossless acceptance (greedy or Leviathan stochastic)
+        // 3. Exact lossless acceptance (greedy or sparse-first Leviathan stochastic)
         const outcome = if (opts.sampling.mode == .greedy)
             try verifyGreedy(draft_toks[0..k], target_logits[0 .. (k + 1) * vocab_size], vocab_size)
         else
-            try verifyStochastic(
+            try verifyStochasticSparseWithScratch(
                 allocator,
                 draft_toks[0..k],
                 draft_logits[0 .. k * vocab_size],
                 target_logits[0 .. (k + 1) * vocab_size],
                 vocab_size,
                 opts.sampling,
+                &verify_scratch,
                 &rng,
             );
 
@@ -1195,16 +1444,23 @@ pub fn runRfrtDualModelSpeculative(
         }
         if (emitted.items.len >= opts.max_new_tokens) break;
 
-        // 4. Synchronize both sessions to exact committed `history`
+        // 4. Synchronize both sessions to exact committed `history` (O(1) truncateTo when supported!)
         if (outcome.all_accepted) {
             // Target already ingested `[cur_tok_prev, d_0..d_{k-1}]`; draft ingested `[cur_tok_prev, d_0..d_{k-2}]`
             _ = try draft_sess.stepForcedToken(draft_toks[k - 1]);
         } else {
-            // Exact rollback to committed history
-            try target_sess.reset();
-            try target_sess.prefill(history.items);
-            try draft_sess.reset();
-            try draft_sess.prefill(history.items);
+            if (@hasDecl(TargetSession, "truncateTo")) {
+                try target_sess.truncateTo(history.items.len);
+            } else {
+                try target_sess.reset();
+                try target_sess.prefill(history.items);
+            }
+            if (@hasDecl(DraftSession, "truncateTo")) {
+                try draft_sess.truncateTo(history.items.len);
+            } else {
+                try draft_sess.reset();
+                try draft_sess.prefill(history.items);
+            }
         }
     }
 
@@ -1253,15 +1509,15 @@ pub fn runRfrtSuffixSpeculative(
         };
     }
 
-    const probs_tmp: []f64 = if (!greedy) try allocator.alloc(f64, vocab_size) else &.{};
-    defer if (!greedy) allocator.free(probs_tmp);
+    var sample_active: std.ArrayList(SparseProb) = .empty;
+    defer sample_active.deinit(allocator);
 
     const init_target_logits = try getNextLogits(target_sess);
     var cur_tok: u32 = if (greedy)
         try sampler_mod.sampleGreedy(init_target_logits)
     else blk: {
-        try computeFilteredProbs(allocator, init_target_logits, opts.sampling, probs_tmp);
-        break :blk sampleFromProbs(probs_tmp, rng.nextUnitF64());
+        try extractFilteredSupport(allocator, init_target_logits, opts.sampling, &sample_active);
+        break :blk sampleFromSparse(sample_active.items, rng.nextUnitF64());
     };
 
     try emitted.append(allocator, cur_tok);
@@ -1297,8 +1553,8 @@ pub fn runRfrtSuffixSpeculative(
             const next_tok: u32 = if (greedy)
                 try sampler_mod.sampleGreedy(tl[0..vocab_size])
             else blk: {
-                try computeFilteredProbs(allocator, tl[0..vocab_size], opts.sampling, probs_tmp);
-                break :blk sampleFromProbs(probs_tmp, rng.nextUnitF64());
+                try extractFilteredSupport(allocator, tl[0..vocab_size], opts.sampling, &sample_active);
+                break :blk sampleFromSparse(sample_active.items, rng.nextUnitF64());
             };
             stats.steps += 1;
             cur_tok = next_tok;
@@ -1316,11 +1572,18 @@ pub fn runRfrtSuffixSpeculative(
         stats.suffix_hits += 1;
         stats.suffix_proposed += k;
 
-        _ = try target_sess.stepForcedToken(cur_tok);
-        @memcpy(target_logits[0..vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
-        for (0..k) |i| {
-            _ = try target_sess.stepForcedToken(draft_slice[i]);
-            @memcpy(target_logits[(i + 1) * vocab_size .. (i + 2) * vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
+        if (@hasDecl(TargetSession, "verifyBatchForcedTokens")) {
+            var verify_toks: [suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
+            verify_toks[0] = cur_tok;
+            @memcpy(verify_toks[1 .. 1 + k], draft_slice);
+            try target_sess.verifyBatchForcedTokens(verify_toks[0 .. k + 1], target_logits[0 .. (k + 1) * vocab_size]);
+        } else {
+            _ = try target_sess.stepForcedToken(cur_tok);
+            @memcpy(target_logits[0..vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
+            for (0..k) |i| {
+                _ = try target_sess.stepForcedToken(draft_slice[i]);
+                @memcpy(target_logits[(i + 1) * vocab_size .. (i + 2) * vocab_size], (try getNextLogits(target_sess))[0..vocab_size]);
+            }
         }
 
         const outcome = if (greedy)
@@ -1362,8 +1625,12 @@ pub fn runRfrtSuffixSpeculative(
         if (emitted.items.len >= opts.max_new_tokens) break;
 
         if (!outcome.all_accepted) {
-            try target_sess.reset();
-            try target_sess.prefill(history.items);
+            if (@hasDecl(TargetSession, "truncateTo")) {
+                try target_sess.truncateTo(history.items.len);
+            } else {
+                try target_sess.reset();
+                try target_sess.prefill(history.items);
+            }
         }
     }
 

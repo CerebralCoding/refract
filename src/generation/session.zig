@@ -787,6 +787,13 @@ pub const GenerationSession = struct {
     /// Convention-P next-token logits `[V]` predicting `t[tokens_ingested]` given `t[0..tokens_ingested - 1]`.
     last_logits: []f32,
 
+    /// Reusable per-step / per-rollover scratch slices (eliminates per-token heap allocations in RecGen/HierGen).
+    step_tok_emb: []f32,
+    step_dec_out: []f32,
+    roll_agg: []f32,
+    roll_enc_vec: []f32,
+    roll_x0_chunk: []f32,
+
     /// Optional retained token history allocated ONLY when `mode == .rec_gen` and `retain_encoder_for_multiturn == true`
     /// so explicit multi-turn external `appendTokens` can perform a clean counted fallback re-prefill.
     retained_tokens: std.ArrayList(u32),
@@ -1003,6 +1010,17 @@ pub const GenerationSession = struct {
         errdefer allocator.free(last_logits);
         @memset(last_logits, 0.0);
 
+        const step_tok_emb = try allocator.alloc(f32, d_0_dec);
+        errdefer allocator.free(step_tok_emb);
+        const step_dec_out = try allocator.alloc(f32, d_0_dec);
+        errdefer allocator.free(step_dec_out);
+        const roll_agg = try allocator.alloc(f32, d_model);
+        errdefer allocator.free(roll_agg);
+        const roll_enc_vec = try allocator.alloc(f32, d_model);
+        errdefer allocator.free(roll_enc_vec);
+        const roll_x0_chunk = try allocator.alloc(f32, cfg.chunk_sizes[0] * cfg.d_0_enc);
+        errdefer allocator.free(roll_x0_chunk);
+
         return .{
             .allocator = allocator,
             .weights_ref = weights_ref,
@@ -1038,6 +1056,11 @@ pub const GenerationSession = struct {
             .active_conv_prefix = active_conv_prefix,
             .active_rec_state = active_rec_state,
             .last_logits = last_logits,
+            .step_tok_emb = step_tok_emb,
+            .step_dec_out = step_dec_out,
+            .roll_agg = roll_agg,
+            .roll_enc_vec = roll_enc_vec,
+            .roll_x0_chunk = roll_x0_chunk,
             .retained_tokens = .empty,
             .lower_encoders_released = false,
             .lower_encoder_kv_bytes_released = 0,
@@ -1083,6 +1106,12 @@ pub const GenerationSession = struct {
 
         for (self.active_rec_state) |buf| self.allocator.free(buf);
         self.allocator.free(self.active_rec_state);
+
+        self.allocator.free(self.roll_x0_chunk);
+        self.allocator.free(self.roll_enc_vec);
+        self.allocator.free(self.roll_agg);
+        self.allocator.free(self.step_dec_out);
+        self.allocator.free(self.step_tok_emb);
 
         self.allocator.free(self.last_logits);
         self.retained_tokens.deinit(self.allocator);

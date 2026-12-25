@@ -428,270 +428,74 @@ pub const TrainKernelLib = struct {
     }
 
     pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!TrainKernelLib {
-        var library = try device.loadLibraryFromData(metallib_bytes);
-        errdefer library.deinit();
-
-        var matmul_f32 = try library.createPipeline("matmul_f32");
-        errdefer matmul_f32.deinit();
-
-        var matmul_grad_x_f32 = try library.createPipeline("matmul_grad_x_f32");
-        errdefer matmul_grad_x_f32.deinit();
-
-        var matmul_grad_w_f32 = try library.createPipeline("matmul_grad_w_f32");
-        errdefer matmul_grad_w_f32.deinit();
-
-        var bias_grad_f32 = try library.createPipeline("bias_grad_f32");
-        errdefer bias_grad_f32.deinit();
-
-        var rmsnorm_fwd_train_f32 = try library.createPipeline("rmsnorm_fwd_train_f32");
-        errdefer rmsnorm_fwd_train_f32.deinit();
-
-        var rmsnorm_bwd_dx_f32 = try library.createPipeline("rmsnorm_bwd_dx_f32");
-        errdefer rmsnorm_bwd_dx_f32.deinit();
-
-        var rmsnorm_bwd_dw_f32 = try library.createPipeline("rmsnorm_bwd_dw_f32");
-        errdefer rmsnorm_bwd_dw_f32.deinit();
-
-        var silu_mul_bwd_f32 = try library.createPipeline("silu_mul_bwd_f32");
-        errdefer silu_mul_bwd_f32.deinit();
-
-        var batched_rope_f32 = try library.createPipeline("batched_rope_f32");
-        errdefer batched_rope_f32.deinit();
-
-        var residual_add_save_f32 = try library.createPipeline("residual_add_save_f32");
-        errdefer residual_add_save_f32.deinit();
-
-        var batched_causal_attn_fwd_f32 = try library.createPipeline("batched_causal_attn_fwd_f32");
-        errdefer batched_causal_attn_fwd_f32.deinit();
-
-        var batched_causal_attn_fwd_d128_f32 = try library.createPipeline("batched_causal_attn_fwd_d128_f32");
-        errdefer batched_causal_attn_fwd_d128_f32.deinit();
-
-        var batched_causal_attn_bwd_dq_f32 = try library.createPipeline("batched_causal_attn_bwd_dq_f32");
-        errdefer batched_causal_attn_bwd_dq_f32.deinit();
-
-        var batched_causal_attn_bwd_dkv_f32 = try library.createPipeline("batched_causal_attn_bwd_dkv_f32");
-        errdefer batched_causal_attn_bwd_dkv_f32.deinit();
-
-        var cross_entropy_topk_kl_f32 = try library.createPipeline("cross_entropy_topk_kl_f32");
-        errdefer cross_entropy_topk_kl_f32.deinit();
-
-        var cross_entropy_full_kl_f32 = try library.createPipeline("cross_entropy_full_kl_f32");
-        errdefer cross_entropy_full_kl_f32.deinit();
-
-        var grad_norm_sq_f32 = try library.createPipeline("grad_norm_sq_f32");
-        errdefer grad_norm_sq_f32.deinit();
-
-        var adamw_step_f32 = try library.createPipeline("adamw_step_f32");
-        errdefer adamw_step_f32.deinit();
-
-        var zero_f32 = try library.createPipeline("zero_f32");
-        errdefer zero_f32.deinit();
-
-        var hidden_mse_cosine_loss_f32 = try library.createPipeline("hidden_mse_cosine_loss_f32");
-        errdefer hidden_mse_cosine_loss_f32.deinit();
-
-        var topk_extract_f32 = try library.createPipeline("topk_extract_f32");
-        errdefer topk_extract_f32.deinit();
-
-        var batched_swa_rope_f32 = try library.createPipeline("batched_swa_rope_f32");
-        errdefer batched_swa_rope_f32.deinit();
-
-        var batched_swa_prefix_attn_fwd_f32 = try library.createPipeline("batched_swa_prefix_attn_fwd_f32");
-        errdefer batched_swa_prefix_attn_fwd_f32.deinit();
-
-        var batched_swa_prefix_attn_bwd_dq_f32 = try library.createPipeline("batched_swa_prefix_attn_bwd_dq_f32");
-        errdefer batched_swa_prefix_attn_bwd_dq_f32.deinit();
-
-        var batched_swa_prefix_attn_bwd_dkv_f32 = try library.createPipeline("batched_swa_prefix_attn_bwd_dkv_f32");
-        errdefer batched_swa_prefix_attn_bwd_dkv_f32.deinit();
-
-        var batched_recall_block_rope_f32 = try library.createPipeline("batched_recall_block_rope_f32");
-        errdefer batched_recall_block_rope_f32.deinit();
-
-        var batched_swa_recall_attn_fwd_f32 = try library.createPipeline("batched_swa_recall_attn_fwd_f32");
-        errdefer batched_swa_recall_attn_fwd_f32.deinit();
-
-        var batched_swa_recall_attn_bwd_dq_f32 = try library.createPipeline("batched_swa_recall_attn_bwd_dq_f32");
-        errdefer batched_swa_recall_attn_bwd_dq_f32.deinit();
-
-        var batched_swa_recall_attn_bwd_dkv_f32 = try library.createPipeline("batched_swa_recall_attn_bwd_dkv_f32");
-        errdefer batched_swa_recall_attn_bwd_dkv_f32.deinit();
-
-        var batched_swa_recall_attn_bwd_drecall_kv_f32 = try library.createPipeline("batched_swa_recall_attn_bwd_drecall_kv_f32");
-        errdefer batched_swa_recall_attn_bwd_drecall_kv_f32.deinit();
-
-        var teacher_block_attn_reduce_f32 = try library.createPipeline("teacher_block_attn_reduce_f32");
-        errdefer teacher_block_attn_reduce_f32.deinit();
-
-        var gdn_conv1d_silu_fwd_f32 = try library.createPipeline("gdn_conv1d_silu_fwd_f32");
-        errdefer gdn_conv1d_silu_fwd_f32.deinit();
-
-        var gdn_conv1d_silu_bwd_dx_f32 = try library.createPipeline("gdn_conv1d_silu_bwd_dx_f32");
-        errdefer gdn_conv1d_silu_bwd_dx_f32.deinit();
-
-        var gdn_conv1d_silu_bwd_dw_f32 = try library.createPipeline("gdn_conv1d_silu_bwd_dw_f32");
-        errdefer gdn_conv1d_silu_bwd_dw_f32.deinit();
-
-        var gdn_gate_prep_fwd_f32 = try library.createPipeline("gdn_gate_prep_fwd_f32");
-        errdefer gdn_gate_prep_fwd_f32.deinit();
-
-        var gdn_gate_prep_bwd_f32 = try library.createPipeline("gdn_gate_prep_bwd_f32");
-        errdefer gdn_gate_prep_bwd_f32.deinit();
-
-        var gdn_recurrence_fwd_f32 = try library.createPipeline("gdn_recurrence_fwd_f32");
-        errdefer gdn_recurrence_fwd_f32.deinit();
-
-        var gdn_recurrence_bwd_heads_f32 = try library.createPipeline("gdn_recurrence_bwd_heads_f32");
-        errdefer gdn_recurrence_bwd_heads_f32.deinit();
-
-        var gdn_recurrence_bwd_qk_norm_f32 = try library.createPipeline("gdn_recurrence_bwd_qk_norm_f32");
-        errdefer gdn_recurrence_bwd_qk_norm_f32.deinit();
-
-        var gdn_gated_rmsnorm_fwd_f32 = try library.createPipeline("gdn_gated_rmsnorm_fwd_f32");
-        errdefer gdn_gated_rmsnorm_fwd_f32.deinit();
-
-        var gdn_gated_rmsnorm_bwd_dx_f32 = try library.createPipeline("gdn_gated_rmsnorm_bwd_dx_f32");
-        errdefer gdn_gated_rmsnorm_bwd_dx_f32.deinit();
-
-        var gdn_gated_rmsnorm_bwd_dw_f32 = try library.createPipeline("gdn_gated_rmsnorm_bwd_dw_f32");
-        errdefer gdn_gated_rmsnorm_bwd_dw_f32.deinit();
-
-        var split_q_gate_f32 = try library.createPipeline("split_q_gate_f32");
-        errdefer split_q_gate_f32.deinit();
-
-        var merge_dq_dgate_f32 = try library.createPipeline("merge_dq_dgate_f32");
-        errdefer merge_dq_dgate_f32.deinit();
-
-        var attn_output_gate_fwd_f32 = try library.createPipeline("attn_output_gate_fwd_f32");
-        errdefer attn_output_gate_fwd_f32.deinit();
-
-        var attn_output_gate_bwd_f32 = try library.createPipeline("attn_output_gate_bwd_f32");
-        errdefer attn_output_gate_bwd_f32.deinit();
-
-        var batched_partial_rope_f32 = try library.createPipeline("batched_partial_rope_f32");
-        errdefer batched_partial_rope_f32.deinit();
-
-        var batched_swa_partial_rope_f32 = try library.createPipeline("batched_swa_partial_rope_f32");
-        errdefer batched_swa_partial_rope_f32.deinit();
-
-        var batched_recall_block_partial_rope_f32 = try library.createPipeline("batched_recall_block_partial_rope_f32");
-        errdefer batched_recall_block_partial_rope_f32.deinit();
+        var self: TrainKernelLib = undefined;
+        self.library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer self.library.deinit();
 
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
-        var cast_f32_to_bf16: ?Pipeline = null;
-        errdefer if (cast_f32_to_bf16) |*p| p.deinit();
-        var matmul_bf16_nax_f32: ?Pipeline = null;
-        errdefer if (matmul_bf16_nax_f32) |*p| p.deinit();
-        var matmul_grad_x_bf16_nax_f32: ?Pipeline = null;
-        errdefer if (matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
-        var matmul_grad_w_bf16_nax_f32: ?Pipeline = null;
-        errdefer if (matmul_grad_w_bf16_nax_f32) |*p| p.deinit();
-        var matmul_bf16_nax_splitk_f32: ?Pipeline = null;
-        errdefer if (matmul_bf16_nax_splitk_f32) |*p| p.deinit();
-        var matmul_grad_x_bf16_nax_splitk_f32: ?Pipeline = null;
-        errdefer if (matmul_grad_x_bf16_nax_splitk_f32) |*p| p.deinit();
-        var matmul_grad_w_bf16_nax_splitk_f32: ?Pipeline = null;
-        errdefer if (matmul_grad_w_bf16_nax_splitk_f32) |*p| p.deinit();
-        var splitk_reduce_f32: ?Pipeline = null;
-        errdefer if (splitk_reduce_f32) |*p| p.deinit();
+        self.device_supports_bf16_nax = hw_bf16_nax;
 
-        if (hw_bf16_nax) {
-            cast_f32_to_bf16 = library.createPipeline("cast_f32_to_bf16") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_bf16_nax_f32 = library.createPipeline("matmul_bf16_nax_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_grad_x_bf16_nax_f32 = library.createPipeline("matmul_grad_x_bf16_nax_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_grad_w_bf16_nax_f32 = library.createPipeline("matmul_grad_w_bf16_nax_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_bf16_nax_splitk_f32 = library.createPipeline("matmul_bf16_nax_splitk_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_grad_x_bf16_nax_splitk_f32 = library.createPipeline("matmul_grad_x_bf16_nax_splitk_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_grad_w_bf16_nax_splitk_f32 = library.createPipeline("matmul_grad_w_bf16_nax_splitk_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            splitk_reduce_f32 = library.createPipeline("splitk_reduce_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-        }
-
-        return .{
-            .library = library,
-            .matmul_f32 = matmul_f32,
-            .matmul_grad_x_f32 = matmul_grad_x_f32,
-            .matmul_grad_w_f32 = matmul_grad_w_f32,
-            .bias_grad_f32 = bias_grad_f32,
-            .rmsnorm_fwd_train_f32 = rmsnorm_fwd_train_f32,
-            .rmsnorm_bwd_dx_f32 = rmsnorm_bwd_dx_f32,
-            .rmsnorm_bwd_dw_f32 = rmsnorm_bwd_dw_f32,
-            .silu_mul_bwd_f32 = silu_mul_bwd_f32,
-            .batched_rope_f32 = batched_rope_f32,
-            .residual_add_save_f32 = residual_add_save_f32,
-            .batched_causal_attn_fwd_f32 = batched_causal_attn_fwd_f32,
-            .batched_causal_attn_fwd_d128_f32 = batched_causal_attn_fwd_d128_f32,
-            .batched_causal_attn_bwd_dq_f32 = batched_causal_attn_bwd_dq_f32,
-            .batched_causal_attn_bwd_dkv_f32 = batched_causal_attn_bwd_dkv_f32,
-            .cross_entropy_topk_kl_f32 = cross_entropy_topk_kl_f32,
-            .cross_entropy_full_kl_f32 = cross_entropy_full_kl_f32,
-            .grad_norm_sq_f32 = grad_norm_sq_f32,
-            .adamw_step_f32 = adamw_step_f32,
-            .zero_f32 = zero_f32,
-            .hidden_mse_cosine_loss_f32 = hidden_mse_cosine_loss_f32,
-            .topk_extract_f32 = topk_extract_f32,
-            .batched_swa_rope_f32 = batched_swa_rope_f32,
-            .batched_swa_prefix_attn_fwd_f32 = batched_swa_prefix_attn_fwd_f32,
-            .batched_swa_prefix_attn_bwd_dq_f32 = batched_swa_prefix_attn_bwd_dq_f32,
-            .batched_swa_prefix_attn_bwd_dkv_f32 = batched_swa_prefix_attn_bwd_dkv_f32,
-            .batched_recall_block_rope_f32 = batched_recall_block_rope_f32,
-            .batched_swa_recall_attn_fwd_f32 = batched_swa_recall_attn_fwd_f32,
-            .batched_swa_recall_attn_bwd_dq_f32 = batched_swa_recall_attn_bwd_dq_f32,
-            .batched_swa_recall_attn_bwd_dkv_f32 = batched_swa_recall_attn_bwd_dkv_f32,
-            .batched_swa_recall_attn_bwd_drecall_kv_f32 = batched_swa_recall_attn_bwd_drecall_kv_f32,
-            .teacher_block_attn_reduce_f32 = teacher_block_attn_reduce_f32,
-            .gdn_conv1d_silu_fwd_f32 = gdn_conv1d_silu_fwd_f32,
-            .gdn_conv1d_silu_bwd_dx_f32 = gdn_conv1d_silu_bwd_dx_f32,
-            .gdn_conv1d_silu_bwd_dw_f32 = gdn_conv1d_silu_bwd_dw_f32,
-            .gdn_gate_prep_fwd_f32 = gdn_gate_prep_fwd_f32,
-            .gdn_gate_prep_bwd_f32 = gdn_gate_prep_bwd_f32,
-            .gdn_recurrence_fwd_f32 = gdn_recurrence_fwd_f32,
-            .gdn_recurrence_bwd_heads_f32 = gdn_recurrence_bwd_heads_f32,
-            .gdn_recurrence_bwd_qk_norm_f32 = gdn_recurrence_bwd_qk_norm_f32,
-            .gdn_gated_rmsnorm_fwd_f32 = gdn_gated_rmsnorm_fwd_f32,
-            .gdn_gated_rmsnorm_bwd_dx_f32 = gdn_gated_rmsnorm_bwd_dx_f32,
-            .gdn_gated_rmsnorm_bwd_dw_f32 = gdn_gated_rmsnorm_bwd_dw_f32,
-            .split_q_gate_f32 = split_q_gate_f32,
-            .merge_dq_dgate_f32 = merge_dq_dgate_f32,
-            .attn_output_gate_fwd_f32 = attn_output_gate_fwd_f32,
-            .attn_output_gate_bwd_f32 = attn_output_gate_bwd_f32,
-            .batched_partial_rope_f32 = batched_partial_rope_f32,
-            .batched_swa_partial_rope_f32 = batched_swa_partial_rope_f32,
-            .batched_recall_block_partial_rope_f32 = batched_recall_block_partial_rope_f32,
-            .cast_f32_to_bf16 = cast_f32_to_bf16,
-            .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
-            .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
-            .matmul_grad_w_bf16_nax_f32 = matmul_grad_w_bf16_nax_f32,
-            .matmul_bf16_nax_splitk_f32 = matmul_bf16_nax_splitk_f32,
-            .matmul_grad_x_bf16_nax_splitk_f32 = matmul_grad_x_bf16_nax_splitk_f32,
-            .matmul_grad_w_bf16_nax_splitk_f32 = matmul_grad_w_bf16_nax_splitk_f32,
-            .splitk_reduce_f32 = splitk_reduce_f32,
-            .device_supports_bf16_nax = hw_bf16_nax,
+        const jobs = [_]Pipeline.ParallelJob{
+            .{ .fn_name = "matmul_f32", .dst_req = &self.matmul_f32 },
+            .{ .fn_name = "matmul_grad_x_f32", .dst_req = &self.matmul_grad_x_f32 },
+            .{ .fn_name = "matmul_grad_w_f32", .dst_req = &self.matmul_grad_w_f32 },
+            .{ .fn_name = "bias_grad_f32", .dst_req = &self.bias_grad_f32 },
+            .{ .fn_name = "rmsnorm_fwd_train_f32", .dst_req = &self.rmsnorm_fwd_train_f32 },
+            .{ .fn_name = "rmsnorm_bwd_dx_f32", .dst_req = &self.rmsnorm_bwd_dx_f32 },
+            .{ .fn_name = "rmsnorm_bwd_dw_f32", .dst_req = &self.rmsnorm_bwd_dw_f32 },
+            .{ .fn_name = "silu_mul_bwd_f32", .dst_req = &self.silu_mul_bwd_f32 },
+            .{ .fn_name = "batched_rope_f32", .dst_req = &self.batched_rope_f32 },
+            .{ .fn_name = "residual_add_save_f32", .dst_req = &self.residual_add_save_f32 },
+            .{ .fn_name = "batched_causal_attn_fwd_f32", .dst_req = &self.batched_causal_attn_fwd_f32 },
+            .{ .fn_name = "batched_causal_attn_fwd_d128_f32", .dst_req = &self.batched_causal_attn_fwd_d128_f32 },
+            .{ .fn_name = "batched_causal_attn_bwd_dq_f32", .dst_req = &self.batched_causal_attn_bwd_dq_f32 },
+            .{ .fn_name = "batched_causal_attn_bwd_dkv_f32", .dst_req = &self.batched_causal_attn_bwd_dkv_f32 },
+            .{ .fn_name = "cross_entropy_topk_kl_f32", .dst_req = &self.cross_entropy_topk_kl_f32 },
+            .{ .fn_name = "cross_entropy_full_kl_f32", .dst_req = &self.cross_entropy_full_kl_f32 },
+            .{ .fn_name = "grad_norm_sq_f32", .dst_req = &self.grad_norm_sq_f32 },
+            .{ .fn_name = "adamw_step_f32", .dst_req = &self.adamw_step_f32 },
+            .{ .fn_name = "zero_f32", .dst_req = &self.zero_f32 },
+            .{ .fn_name = "hidden_mse_cosine_loss_f32", .dst_req = &self.hidden_mse_cosine_loss_f32 },
+            .{ .fn_name = "topk_extract_f32", .dst_req = &self.topk_extract_f32 },
+            .{ .fn_name = "batched_swa_rope_f32", .dst_req = &self.batched_swa_rope_f32 },
+            .{ .fn_name = "batched_swa_prefix_attn_fwd_f32", .dst_req = &self.batched_swa_prefix_attn_fwd_f32 },
+            .{ .fn_name = "batched_swa_prefix_attn_bwd_dq_f32", .dst_req = &self.batched_swa_prefix_attn_bwd_dq_f32 },
+            .{ .fn_name = "batched_swa_prefix_attn_bwd_dkv_f32", .dst_req = &self.batched_swa_prefix_attn_bwd_dkv_f32 },
+            .{ .fn_name = "batched_recall_block_rope_f32", .dst_req = &self.batched_recall_block_rope_f32 },
+            .{ .fn_name = "batched_swa_recall_attn_fwd_f32", .dst_req = &self.batched_swa_recall_attn_fwd_f32 },
+            .{ .fn_name = "batched_swa_recall_attn_bwd_dq_f32", .dst_req = &self.batched_swa_recall_attn_bwd_dq_f32 },
+            .{ .fn_name = "batched_swa_recall_attn_bwd_dkv_f32", .dst_req = &self.batched_swa_recall_attn_bwd_dkv_f32 },
+            .{ .fn_name = "batched_swa_recall_attn_bwd_drecall_kv_f32", .dst_req = &self.batched_swa_recall_attn_bwd_drecall_kv_f32 },
+            .{ .fn_name = "teacher_block_attn_reduce_f32", .dst_req = &self.teacher_block_attn_reduce_f32 },
+            .{ .fn_name = "gdn_conv1d_silu_fwd_f32", .dst_req = &self.gdn_conv1d_silu_fwd_f32 },
+            .{ .fn_name = "gdn_conv1d_silu_bwd_dx_f32", .dst_req = &self.gdn_conv1d_silu_bwd_dx_f32 },
+            .{ .fn_name = "gdn_conv1d_silu_bwd_dw_f32", .dst_req = &self.gdn_conv1d_silu_bwd_dw_f32 },
+            .{ .fn_name = "gdn_gate_prep_fwd_f32", .dst_req = &self.gdn_gate_prep_fwd_f32 },
+            .{ .fn_name = "gdn_gate_prep_bwd_f32", .dst_req = &self.gdn_gate_prep_bwd_f32 },
+            .{ .fn_name = "gdn_recurrence_fwd_f32", .dst_req = &self.gdn_recurrence_fwd_f32 },
+            .{ .fn_name = "gdn_recurrence_bwd_heads_f32", .dst_req = &self.gdn_recurrence_bwd_heads_f32 },
+            .{ .fn_name = "gdn_recurrence_bwd_qk_norm_f32", .dst_req = &self.gdn_recurrence_bwd_qk_norm_f32 },
+            .{ .fn_name = "gdn_gated_rmsnorm_fwd_f32", .dst_req = &self.gdn_gated_rmsnorm_fwd_f32 },
+            .{ .fn_name = "gdn_gated_rmsnorm_bwd_dx_f32", .dst_req = &self.gdn_gated_rmsnorm_bwd_dx_f32 },
+            .{ .fn_name = "gdn_gated_rmsnorm_bwd_dw_f32", .dst_req = &self.gdn_gated_rmsnorm_bwd_dw_f32 },
+            .{ .fn_name = "split_q_gate_f32", .dst_req = &self.split_q_gate_f32 },
+            .{ .fn_name = "merge_dq_dgate_f32", .dst_req = &self.merge_dq_dgate_f32 },
+            .{ .fn_name = "attn_output_gate_fwd_f32", .dst_req = &self.attn_output_gate_fwd_f32 },
+            .{ .fn_name = "attn_output_gate_bwd_f32", .dst_req = &self.attn_output_gate_bwd_f32 },
+            .{ .fn_name = "batched_partial_rope_f32", .dst_req = &self.batched_partial_rope_f32 },
+            .{ .fn_name = "batched_swa_partial_rope_f32", .dst_req = &self.batched_swa_partial_rope_f32 },
+            .{ .fn_name = "batched_recall_block_partial_rope_f32", .dst_req = &self.batched_recall_block_partial_rope_f32 },
+            .{ .fn_name = "cast_f32_to_bf16", .dst_opt = &self.cast_f32_to_bf16, .enabled = hw_bf16_nax },
+            .{ .fn_name = "matmul_bf16_nax_f32", .dst_opt = &self.matmul_bf16_nax_f32, .enabled = hw_bf16_nax },
+            .{ .fn_name = "matmul_grad_x_bf16_nax_f32", .dst_opt = &self.matmul_grad_x_bf16_nax_f32, .enabled = hw_bf16_nax },
+            .{ .fn_name = "matmul_grad_w_bf16_nax_f32", .dst_opt = &self.matmul_grad_w_bf16_nax_f32, .enabled = hw_bf16_nax },
+            .{ .fn_name = "matmul_bf16_nax_splitk_f32", .dst_opt = &self.matmul_bf16_nax_splitk_f32, .enabled = hw_bf16_nax },
+            .{ .fn_name = "matmul_grad_x_bf16_nax_splitk_f32", .dst_opt = &self.matmul_grad_x_bf16_nax_splitk_f32, .enabled = hw_bf16_nax },
+            .{ .fn_name = "matmul_grad_w_bf16_nax_splitk_f32", .dst_opt = &self.matmul_grad_w_bf16_nax_splitk_f32, .enabled = hw_bf16_nax },
+            .{ .fn_name = "splitk_reduce_f32", .dst_opt = &self.splitk_reduce_f32, .enabled = hw_bf16_nax },
         };
+        try Pipeline.initManyParallel(device, &self.library, &jobs);
+        return self;
     }
 
     pub fn deinit(self: *TrainKernelLib) void {
@@ -1849,6 +1653,13 @@ pub const TrainKernelLib = struct {
         );
     }
 
+    /// Returns required FP32 partial-buffer bytes when Split-K is selected for `(rows, cols, k_dim)`, or 0 otherwise.
+    pub fn requiredBf16NaxSplitKScratchBytes(rows: usize, cols: usize, k_dim: usize) usize {
+        const split_k = chooseBf16NaxSplitK(rows, cols, k_dim);
+        if (split_k <= 1) return 0;
+        return splitKScratchBytes(rows, cols, split_k);
+    }
+
     /// Encodes Apple M5+ BF16 NAX forward GEMM (`64x128` tile, `8x8` L2 tile swizzle, auto Split-K):
     /// `Y_f32[m, n] = X_bf16[m, k] @ W_bf16[n, k]^T + optional bias_f32[n]`.
     pub fn encodeMatmulBf16Nax(
@@ -1862,13 +1673,38 @@ pub const TrainKernelLib = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
+        return self.encodeMatmulBf16NaxWithScratch(enc, x_bf16, w_bf16, bias, out_f32, null, m, n, k);
+    }
+
+    /// Reusable-scratch overload of `encodeMatmulBf16Nax`. When `splitk_scratch` is provided with
+    /// sufficient capacity (`>= requiredBf16NaxSplitKScratchBytes(m, n, k)`), avoids per-dispatch
+    /// private buffer allocation and `MTLResidencySet` churn.
+    pub fn encodeMatmulBf16NaxWithScratch(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        x_bf16: BufferSlice,
+        w_bf16: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        splitk_scratch: ?BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
         if (m == 0 or n == 0) return;
         if (k == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
 
         const split_k = chooseBf16NaxSplitK(m, n, k);
         if (split_k > 1 and self.hasBf16NaxSplitK()) {
-            var scratch = try enc.cmd.device.allocPrivate(splitKScratchBytes(m, n, split_k));
+            const need_bytes = splitKScratchBytes(m, n, split_k);
+            if (splitk_scratch) |sc| {
+                const avail = if (sc.buffer.logical_bytes > sc.offset) sc.buffer.logical_bytes - sc.offset else 0;
+                if (avail >= need_bytes) {
+                    return self.encodeMatmulBf16NaxSplitK(enc, x_bf16, w_bf16, bias, out_f32, sc, m, n, k, split_k);
+                }
+            }
+            var scratch = try enc.cmd.device.allocPrivate(need_bytes);
             defer scratch.deinit();
             return self.encodeMatmulBf16NaxSplitK(enc, x_bf16, w_bf16, bias, out_f32, BufferSlice.whole(&scratch), m, n, k, split_k);
         }
@@ -1952,13 +1788,36 @@ pub const TrainKernelLib = struct {
         k: usize,
         accumulate: bool,
     ) MetalError!void {
+        return self.encodeMatmulGradXBf16NaxWithScratch(enc, dy_bf16, w_bf16, dx_f32, null, m, n, k, accumulate);
+    }
+
+    /// Reusable-scratch overload of `encodeMatmulGradXBf16Nax`.
+    pub fn encodeMatmulGradXBf16NaxWithScratch(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dy_bf16: BufferSlice,
+        w_bf16: BufferSlice,
+        dx_f32: BufferSlice,
+        splitk_scratch: ?BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) MetalError!void {
         if (m == 0 or k == 0) return;
         if (n == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
 
         const split_k = chooseBf16NaxSplitK(m, k, n);
         if (split_k > 1 and self.hasBf16NaxSplitK()) {
-            var scratch = try enc.cmd.device.allocPrivate(splitKScratchBytes(m, k, split_k));
+            const need_bytes = splitKScratchBytes(m, k, split_k);
+            if (splitk_scratch) |sc| {
+                const avail = if (sc.buffer.logical_bytes > sc.offset) sc.buffer.logical_bytes - sc.offset else 0;
+                if (avail >= need_bytes) {
+                    return self.encodeMatmulGradXBf16NaxSplitK(enc, dy_bf16, w_bf16, dx_f32, sc, m, n, k, accumulate, split_k);
+                }
+            }
+            var scratch = try enc.cmd.device.allocPrivate(need_bytes);
             defer scratch.deinit();
             return self.encodeMatmulGradXBf16NaxSplitK(enc, dy_bf16, w_bf16, dx_f32, BufferSlice.whole(&scratch), m, n, k, accumulate, split_k);
         }
@@ -2041,13 +1900,36 @@ pub const TrainKernelLib = struct {
         k: usize,
         accumulate: bool,
     ) MetalError!void {
+        return self.encodeMatmulGradWBf16NaxWithScratch(enc, dy_bf16, x_bf16, dw_f32, null, m, n, k, accumulate);
+    }
+
+    /// Reusable-scratch overload of `encodeMatmulGradWBf16Nax`.
+    pub fn encodeMatmulGradWBf16NaxWithScratch(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dy_bf16: BufferSlice,
+        x_bf16: BufferSlice,
+        dw_f32: BufferSlice,
+        splitk_scratch: ?BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) MetalError!void {
         if (n == 0 or k == 0) return;
         if (m == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
 
         const split_k = chooseBf16NaxSplitK(n, k, m);
         if (split_k > 1 and self.hasBf16NaxSplitK()) {
-            var scratch = try enc.cmd.device.allocPrivate(splitKScratchBytes(n, k, split_k));
+            const need_bytes = splitKScratchBytes(n, k, split_k);
+            if (splitk_scratch) |sc| {
+                const avail = if (sc.buffer.logical_bytes > sc.offset) sc.buffer.logical_bytes - sc.offset else 0;
+                if (avail >= need_bytes) {
+                    return self.encodeMatmulGradWBf16NaxSplitK(enc, dy_bf16, x_bf16, dw_f32, sc, m, n, k, accumulate, split_k);
+                }
+            }
+            var scratch = try enc.cmd.device.allocPrivate(need_bytes);
             defer scratch.deinit();
             return self.encodeMatmulGradWBf16NaxSplitK(enc, dy_bf16, x_bf16, dw_f32, BufferSlice.whole(&scratch), m, n, k, accumulate, split_k);
         }

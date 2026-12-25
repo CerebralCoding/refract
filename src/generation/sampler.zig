@@ -194,20 +194,26 @@ pub const SamplingConfig = struct {
 pub const TokenPenaltyState = struct {
     prompt_seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
     generated_counts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Flat deduplicated list of all seen token IDs (prompt union generated) so `repetition_penalty`
+    /// runs as a cache-friendly linear pass with zero per-token hash lookups.
+    rep_seen_list: std.ArrayListUnmanaged(u32) = .empty,
 
     pub fn deinit(self: *TokenPenaltyState, allocator: std.mem.Allocator) void {
         self.prompt_seen.deinit(allocator);
         self.generated_counts.deinit(allocator);
+        self.rep_seen_list.deinit(allocator);
     }
 
     pub fn clearRetainingCapacity(self: *TokenPenaltyState) void {
         self.prompt_seen.clearRetainingCapacity();
         self.generated_counts.clearRetainingCapacity();
+        self.rep_seen_list.clearRetainingCapacity();
     }
 
     pub fn clearAndFree(self: *TokenPenaltyState, allocator: std.mem.Allocator) void {
         self.prompt_seen.clearAndFree(allocator);
         self.generated_counts.clearAndFree(allocator);
+        self.rep_seen_list.clearAndFree(allocator);
     }
 
     pub fn recordPromptTokens(
@@ -216,7 +222,12 @@ pub const TokenPenaltyState = struct {
         tokens: []const u32,
     ) std.mem.Allocator.Error!void {
         for (tokens) |tok| {
-            try self.prompt_seen.put(allocator, tok, {});
+            const gop = try self.prompt_seen.getOrPut(allocator, tok);
+            if (!gop.found_existing) {
+                if (!self.generated_counts.contains(tok)) {
+                    try self.rep_seen_list.append(allocator, tok);
+                }
+            }
         }
     }
 
@@ -230,6 +241,9 @@ pub const TokenPenaltyState = struct {
             gop.value_ptr.* +|= 1;
         } else {
             gop.value_ptr.* = 1;
+            if (!self.prompt_seen.contains(tok)) {
+                try self.rep_seen_list.append(allocator, tok);
+            }
         }
     }
 
@@ -255,37 +269,48 @@ pub const TokenPenaltyState = struct {
         const do_freq = config.frequency_penalty != 0.0;
         if (!do_rep and !do_pres and !do_freq) return;
 
-        const has_prompt = self.prompt_seen.count() > 0;
-        if (do_rep and has_prompt) {
+        if (do_rep) {
             const rp = config.repetition_penalty;
-            var pit = self.prompt_seen.keyIterator();
-            while (pit.next()) |tok_ptr| {
-                const idx: usize = tok_ptr.*;
-                if (idx < logits.len and std.math.isFinite(logits[idx])) {
-                    if (logits[idx] > 0.0) {
-                        logits[idx] /= rp;
-                    } else {
-                        logits[idx] *= rp;
+            const inv_rp = 1.0 / rp;
+            if (self.rep_seen_list.items.len > 0) {
+                for (self.rep_seen_list.items) |tok| {
+                    const idx: usize = tok;
+                    if (idx < logits.len and std.math.isFinite(logits[idx])) {
+                        logits[idx] = if (logits[idx] > 0.0) logits[idx] * inv_rp else logits[idx] * rp;
+                    }
+                }
+            } else {
+                // Fallback if maps were populated manually outside `recordPromptTokens`/`recordGeneratedToken`.
+                const has_prompt = self.prompt_seen.count() > 0;
+                if (has_prompt) {
+                    var pit = self.prompt_seen.keyIterator();
+                    while (pit.next()) |tok_ptr| {
+                        const idx: usize = tok_ptr.*;
+                        if (idx < logits.len and std.math.isFinite(logits[idx])) {
+                            logits[idx] = if (logits[idx] > 0.0) logits[idx] * inv_rp else logits[idx] * rp;
+                        }
+                    }
+                }
+                if (self.generated_counts.count() > 0) {
+                    var git_rep = self.generated_counts.iterator();
+                    while (git_rep.next()) |entry| {
+                        const idx: usize = entry.key_ptr.*;
+                        if (entry.value_ptr.* == 0 or idx >= logits.len or !std.math.isFinite(logits[idx])) continue;
+                        if (!has_prompt or !self.prompt_seen.contains(entry.key_ptr.*)) {
+                            logits[idx] = if (logits[idx] > 0.0) logits[idx] * inv_rp else logits[idx] * rp;
+                        }
                     }
                 }
             }
         }
 
-        if (self.generated_counts.count() == 0) return;
+        if ((!do_pres and !do_freq) or self.generated_counts.count() == 0) return;
 
         var git = self.generated_counts.iterator();
         while (git.next()) |entry| {
             const idx: usize = entry.key_ptr.*;
             const cnt = entry.value_ptr.*;
             if (cnt == 0 or idx >= logits.len or !std.math.isFinite(logits[idx])) continue;
-            if (do_rep and (!has_prompt or !self.prompt_seen.contains(entry.key_ptr.*))) {
-                const rp = config.repetition_penalty;
-                if (logits[idx] > 0.0) {
-                    logits[idx] /= rp;
-                } else {
-                    logits[idx] *= rp;
-                }
-            }
             if (do_pres) {
                 logits[idx] -= config.presence_penalty;
             }
@@ -589,7 +614,7 @@ pub fn extractFilteredSupport(
     cfg: SamplingConfig,
     out_cands: *std.ArrayList(SparseProb),
 ) Error!void {
-    return extractFilteredSupportCore(allocator, logits, cfg, false, out_cands);
+    return extractFilteredSupportCore(allocator, logits, cfg, false, false, out_cands);
 }
 
 fn extractFilteredSupportCore(
@@ -597,6 +622,7 @@ fn extractFilteredSupportCore(
     logits: []const f32,
     cfg: SamplingConfig,
     comptime ignore_non_finite: bool,
+    comptime already_validated: bool,
     out_cands: *std.ArrayList(SparseProb),
 ) Error!void {
     if (logits.len == 0) return error.EmptyLogits;
@@ -612,7 +638,7 @@ fn extractFilteredSupportCore(
     if (cfg.mode == .stochastic and has_top_k and cfg.top_k.? <= 256) {
         const tk_req = cfg.top_k.?;
         if (tk_req == 1) {
-            const best_idx = try sampleGreedyCore(logits, ignore_non_finite);
+            const best_idx = try sampleGreedyCore(logits, ignore_non_finite, already_validated);
             try out_cands.append(allocator, .{ .idx = best_idx, .p = 1.0 });
             return;
         }
@@ -662,7 +688,7 @@ fn extractFilteredSupportCore(
         if (!ignore_non_finite) {
             while (i + 8 <= n) : (i += 8) {
                 const vec: Vec = logits[i..][0..8].*;
-                if (@reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
+                if (!already_validated and @reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
                 const vmax = @reduce(.Max, vec);
                 if (finite_count == 0 or vmax > max_logit) {
                     inline for (0..8) |lane| {
@@ -1075,7 +1101,7 @@ pub const LogitProcessor = struct {
     }
 };
 
-fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool) SamplerError!u32 {
+fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool, comptime already_validated: bool) SamplerError!u32 {
     if (logits.len == 0) return error.EmptyLogits;
     const Vec = @Vector(8, f32);
     const zero_v: Vec = @splat(0.0);
@@ -1090,7 +1116,7 @@ fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool) Sampl
     if (!ignore_non_finite) {
         while (i + 8 <= n) : (i += 8) {
             const vec: Vec = logits[i..][0..8].*;
-            if (@reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
+            if (!already_validated and @reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
             if (!found or @reduce(.Max, vec) > best_val) {
                 inline for (0..8) |lane| {
                     const v = vec[lane];
@@ -1125,7 +1151,7 @@ fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool) Sampl
 
     while (i < n) : (i += 1) {
         const v = logits[i];
-        if (!std.math.isFinite(v)) {
+        if (!already_validated and !std.math.isFinite(v)) {
             if (ignore_non_finite) continue;
             return error.NonFiniteLogits;
         }
@@ -1141,7 +1167,7 @@ fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool) Sampl
 
 /// Deterministic greedy argmax with lowest-ID tie-breaking.
 pub fn sampleGreedy(logits: []const f32) SamplerError!u32 {
-    return sampleGreedyCore(logits, false);
+    return sampleGreedyCore(logits, false, false);
 }
 
 /// Stateful deterministic token sampler supporting `.greedy` and seeded `.stochastic` modes.
@@ -1210,7 +1236,7 @@ pub const Sampler = struct {
         if (!apply_pen and processor == null) {
             return switch (self.config.mode) {
                 .greedy => sampleGreedy(logits),
-                .stochastic => self.sampleStochasticCoreWithScratch(allocator, logits, false, caller_scratch),
+                .stochastic => self.sampleStochasticCoreWithScratch(allocator, logits, false, false, caller_scratch),
             };
         }
 
@@ -1259,8 +1285,8 @@ pub const Sampler = struct {
             proc.process(work);
 
             const masked_res: Error!u32 = switch (self.config.mode) {
-                .greedy => sampleGreedyCore(work, true),
-                .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, true, caller_scratch),
+                .greedy => sampleGreedyCore(work, true, false),
+                .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, true, false, caller_scratch),
             };
             if (masked_res) |tok| {
                 return tok;
@@ -1272,8 +1298,8 @@ pub const Sampler = struct {
                         penalties.?.applyInPlace(self.config, work);
                     }
                     return switch (self.config.mode) {
-                        .greedy => sampleGreedy(work),
-                        .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, false, caller_scratch),
+                        .greedy => sampleGreedyCore(work, false, true),
+                        .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, false, true, caller_scratch),
                     };
                 },
                 else => return err,
@@ -1281,8 +1307,8 @@ pub const Sampler = struct {
         }
 
         return switch (self.config.mode) {
-            .greedy => sampleGreedy(work),
-            .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, false, caller_scratch),
+            .greedy => sampleGreedyCore(work, false, true),
+            .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, false, true, caller_scratch),
         };
     }
 
@@ -1292,7 +1318,7 @@ pub const Sampler = struct {
         logits: []const f32,
         comptime ignore_non_finite: bool,
     ) Error!u32 {
-        return self.sampleStochasticCoreWithScratch(allocator, logits, ignore_non_finite, null);
+        return self.sampleStochasticCoreWithScratch(allocator, logits, ignore_non_finite, false, null);
     }
 
     fn sampleStochasticCoreWithScratch(
@@ -1300,6 +1326,7 @@ pub const Sampler = struct {
         allocator: std.mem.Allocator,
         logits: []const f32,
         comptime ignore_non_finite: bool,
+        comptime already_validated: bool,
         caller_scratch: ?*SamplerScratch,
     ) Error!u32 {
         if (logits.len == 0) return error.EmptyLogits;
@@ -1336,7 +1363,7 @@ pub const Sampler = struct {
 
         const needs_filter = self.config.top_k != null or self.config.top_p < 1.0 or self.config.min_p > 0.0;
         if (needs_filter) {
-            try extractFilteredSupportCore(active_alloc, logits, self.config, ignore_non_finite, active);
+            try extractFilteredSupportCore(active_alloc, logits, self.config, ignore_non_finite, already_validated, active);
             const u = self.rng.nextUnitF64();
             return sampleSortedSparse(active.items, u);
         }
@@ -1355,7 +1382,7 @@ pub const Sampler = struct {
             if (!ignore_non_finite) {
                 while (i + 8 <= n) : (i += 8) {
                     const vec: Vec = logits[i..][0..8].*;
-                    if (@reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
+                    if (!already_validated and @reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
                     const vmax = @reduce(.Max, vec);
                     if (finite_count == 0 or vmax > max_logit) {
                         inline for (0..8) |lane| {

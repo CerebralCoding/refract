@@ -211,38 +211,87 @@ pub fn resizeRgba8Bilinear(
     const dh_f: f64 = @floatFromInt(dst_h);
     const max_x: f64 = @floatFromInt(src.width - 1);
     const max_y: f64 = @floatFromInt(src.height - 1);
+    const x_scale: f64 = sw_f / dw_f;
+    const y_scale: f64 = sh_f / dh_f;
+
+    const XTap = struct {
+        off0: usize,
+        off1: usize,
+        wx0: f64,
+        wx1: f64,
+    };
+    const STACK_TAPS = 2048;
+    var stack_taps: [STACK_TAPS]XTap = undefined;
+    const heap_taps: ?[]XTap = if (dst_w > STACK_TAPS) try allocator.alloc(XTap, dst_w) else null;
+    defer if (heap_taps) |ht| allocator.free(ht);
+    const x_taps: []XTap = if (heap_taps) |ht| ht else stack_taps[0..dst_w];
+
+    for (0..dst_w) |dx| {
+        const sx_raw = (@as(f64, @floatFromInt(dx)) + 0.5) * x_scale - 0.5;
+        const sx = std.math.clamp(sx_raw, 0.0, max_x);
+        const x0: usize = @intFromFloat(@floor(sx));
+        const x1: usize = @min(x0 + 1, @as(usize, src.width - 1));
+        const wx: f64 = sx - @as(f64, @floatFromInt(x0));
+        x_taps[dx] = .{
+            .off0 = x0 * 4,
+            .off1 = x1 * 4,
+            .wx0 = 1.0 - wx,
+            .wx1 = wx,
+        };
+    }
+
+    const Vec4 = @Vector(4, f64);
+    const zero4: Vec4 = @splat(0.0);
+    const max255_4: Vec4 = @splat(255.0);
+    const src_row_stride: usize = @as(usize, src.width) * 4;
+    const dst_row_stride: usize = @as(usize, dst_w) * 4;
 
     for (0..dst_h) |dy| {
-        const sy_raw = (@as(f64, @floatFromInt(dy)) + 0.5) * (sh_f / dh_f) - 0.5;
+        const sy_raw = (@as(f64, @floatFromInt(dy)) + 0.5) * y_scale - 0.5;
         const sy = std.math.clamp(sy_raw, 0.0, max_y);
         const y0: usize = @intFromFloat(@floor(sy));
         const y1: usize = @min(y0 + 1, @as(usize, src.height - 1));
         const wy: f64 = sy - @as(f64, @floatFromInt(y0));
-        const wy0: f64 = 1.0 - wy;
+        const wy0_v: Vec4 = @splat(1.0 - wy);
+        const wy1_v: Vec4 = @splat(wy);
 
-        for (0..dst_w) |dx| {
-            const sx_raw = (@as(f64, @floatFromInt(dx)) + 0.5) * (sw_f / dw_f) - 0.5;
-            const sx = std.math.clamp(sx_raw, 0.0, max_x);
-            const x0: usize = @intFromFloat(@floor(sx));
-            const x1: usize = @min(x0 + 1, @as(usize, src.width - 1));
-            const wx: f64 = sx - @as(f64, @floatFromInt(x0));
-            const wx0: f64 = 1.0 - wx;
+        const row0 = src.rgba_pixels[y0 * src_row_stride ..];
+        const row1 = src.rgba_pixels[y1 * src_row_stride ..];
+        const out_row = dst_px[dy * dst_row_stride ..];
 
-            const off00 = (y0 * @as(usize, src.width) + x0) * 4;
-            const off01 = (y0 * @as(usize, src.width) + x1) * 4;
-            const off10 = (y1 * @as(usize, src.width) + x0) * 4;
-            const off11 = (y1 * @as(usize, src.width) + x1) * 4;
-            const out_off = (dy * @as(usize, dst_w) + dx) * 4;
-
+        for (x_taps, 0..) |tap, dx| {
+            const p00: Vec4 = .{
+                @floatFromInt(row0[tap.off0 + 0]),
+                @floatFromInt(row0[tap.off0 + 1]),
+                @floatFromInt(row0[tap.off0 + 2]),
+                @floatFromInt(row0[tap.off0 + 3]),
+            };
+            const p01: Vec4 = .{
+                @floatFromInt(row0[tap.off1 + 0]),
+                @floatFromInt(row0[tap.off1 + 1]),
+                @floatFromInt(row0[tap.off1 + 2]),
+                @floatFromInt(row0[tap.off1 + 3]),
+            };
+            const p10: Vec4 = .{
+                @floatFromInt(row1[tap.off0 + 0]),
+                @floatFromInt(row1[tap.off0 + 1]),
+                @floatFromInt(row1[tap.off0 + 2]),
+                @floatFromInt(row1[tap.off0 + 3]),
+            };
+            const p11: Vec4 = .{
+                @floatFromInt(row1[tap.off1 + 0]),
+                @floatFromInt(row1[tap.off1 + 1]),
+                @floatFromInt(row1[tap.off1 + 2]),
+                @floatFromInt(row1[tap.off1 + 3]),
+            };
+            const wx0_v: Vec4 = @splat(tap.wx0);
+            const wx1_v: Vec4 = @splat(tap.wx1);
+            const top = p00 * wx0_v + p01 * wx1_v;
+            const bot = p10 * wx0_v + p11 * wx1_v;
+            const val = @min(@max(@round(top * wy0_v + bot * wy1_v), zero4), max255_4);
+            const out_off = dx * 4;
             inline for (0..4) |c| {
-                const p00: f64 = @floatFromInt(src.rgba_pixels[off00 + c]);
-                const p01: f64 = @floatFromInt(src.rgba_pixels[off01 + c]);
-                const p10: f64 = @floatFromInt(src.rgba_pixels[off10 + c]);
-                const p11: f64 = @floatFromInt(src.rgba_pixels[off11 + c]);
-                const top = p00 * wx0 + p01 * wx;
-                const bot = p10 * wx0 + p11 * wx;
-                const val = @round(top * wy0 + bot * wy);
-                dst_px[out_off + c] = @intFromFloat(std.math.clamp(val, 0.0, 255.0));
+                out_row[out_off + c] = @intFromFloat(val[c]);
             }
         }
     }
@@ -279,20 +328,44 @@ pub fn normalizeToPlanarChw(
 }
 
 fn writeNormalizedTile(dst: []f32, src: RgbaImageView, mean: [3]f32, std_dev: [3]f32) void {
-    const h: usize = src.height;
-    const w: usize = src.width;
-    const plane = h * w;
+    const plane: usize = @as(usize, src.height) * @as(usize, src.width);
     const inv255: f32 = 1.0 / 255.0;
+    const inv_std = [3]f32{ 1.0 / std_dev[0], 1.0 / std_dev[1], 1.0 / std_dev[2] };
 
-    for (0..h) |y| {
-        for (0..w) |x| {
-            const pix_idx = y * w + x;
-            const rgba_off = pix_idx * 4;
-            inline for (0..3) |c| {
-                const v: f32 = @floatFromInt(src.rgba_pixels[rgba_off + c]);
-                dst[c * plane + pix_idx] = (v * inv255 - mean[c]) / std_dev[c];
-            }
+    const Vec8 = @Vector(8, f32);
+    const inv255_v: Vec8 = @splat(inv255);
+    const mean0_v: Vec8 = @splat(mean[0]);
+    const mean1_v: Vec8 = @splat(mean[1]);
+    const mean2_v: Vec8 = @splat(mean[2]);
+    const istd0_v: Vec8 = @splat(inv_std[0]);
+    const istd1_v: Vec8 = @splat(inv_std[1]);
+    const istd2_v: Vec8 = @splat(inv_std[2]);
+
+    const rgba = src.rgba_pixels;
+    const dst_r = dst[0..plane];
+    const dst_g = dst[plane .. 2 * plane];
+    const dst_b = dst[2 * plane .. 3 * plane];
+
+    var pix: usize = 0;
+    while (pix + 8 <= plane) : (pix += 8) {
+        const base = pix * 4;
+        var r_v: Vec8 = undefined;
+        var g_v: Vec8 = undefined;
+        var b_v: Vec8 = undefined;
+        inline for (0..8) |lane| {
+            r_v[lane] = @floatFromInt(rgba[base + lane * 4 + 0]);
+            g_v[lane] = @floatFromInt(rgba[base + lane * 4 + 1]);
+            b_v[lane] = @floatFromInt(rgba[base + lane * 4 + 2]);
         }
+        dst_r[pix..][0..8].* = (r_v * inv255_v - mean0_v) * istd0_v;
+        dst_g[pix..][0..8].* = (g_v * inv255_v - mean1_v) * istd1_v;
+        dst_b[pix..][0..8].* = (b_v * inv255_v - mean2_v) * istd2_v;
+    }
+    while (pix < plane) : (pix += 1) {
+        const off = pix * 4;
+        dst_r[pix] = (@as(f32, @floatFromInt(rgba[off + 0])) * inv255 - mean[0]) * inv_std[0];
+        dst_g[pix] = (@as(f32, @floatFromInt(rgba[off + 1])) * inv255 - mean[1]) * inv_std[1];
+        dst_b[pix] = (@as(f32, @floatFromInt(rgba[off + 2])) * inv255 - mean[2]) * inv_std[2];
     }
 }
 

@@ -106,46 +106,73 @@ static RefractImageStatus apply_exif_orientation(
         return REFRACT_IMG_ERR_OUT_OF_MEMORY;
     }
 
-    for (uint32_t r = 0; r < raw_h; r++) {
-        for (uint32_t c = 0; c < raw_w; c++) {
-            uint32_t dr = r;
-            uint32_t dc = c;
-            switch (orientation) {
-                case 2: /* Flip horizontal */
-                    dr = r;
-                    dc = raw_w - 1u - c;
-                    break;
-                case 3: /* Rotate 180 */
-                    dr = raw_h - 1u - r;
-                    dc = raw_w - 1u - c;
-                    break;
-                case 4: /* Flip vertical */
-                    dr = raw_h - 1u - r;
-                    dc = c;
-                    break;
-                case 5: /* Transpose */
-                    dr = c;
-                    dc = r;
-                    break;
-                case 6: /* Rotate 90 CW */
-                    dr = c;
-                    dc = raw_h - 1u - r;
-                    break;
-                case 7: /* Transverse */
-                    dr = raw_w - 1u - c;
-                    dc = raw_h - 1u - r;
-                    break;
-                case 8: /* Rotate 90 CCW */
-                    dr = raw_w - 1u - c;
-                    dc = r;
-                    break;
-                default:
-                    break;
+    const uint32_t *src32 = (const uint32_t *)raw_rgba;
+    uint32_t *dst32 = (uint32_t *)dst;
+
+    switch (orientation) {
+        case 2: /* Flip horizontal */
+            for (uint32_t r = 0; r < raw_h; r++) {
+                const uint32_t *srow = src32 + (size_t)r * (size_t)raw_w;
+                uint32_t *drow = dst32 + (size_t)r * (size_t)raw_w;
+                for (uint32_t c = 0; c < raw_w; c++) {
+                    drow[raw_w - 1u - c] = srow[c];
+                }
             }
-            const size_t src_off = ((size_t)r * (size_t)raw_w + (size_t)c) * 4u;
-            const size_t dst_off = ((size_t)dr * (size_t)out_w + (size_t)dc) * 4u;
-            memcpy(dst + dst_off, raw_rgba + src_off, 4u);
-        }
+            break;
+        case 3: /* Rotate 180 */
+            for (uint32_t r = 0; r < raw_h; r++) {
+                const uint32_t *srow = src32 + (size_t)r * (size_t)raw_w;
+                uint32_t *drow = dst32 + (size_t)(raw_h - 1u - r) * (size_t)raw_w;
+                for (uint32_t c = 0; c < raw_w; c++) {
+                    drow[raw_w - 1u - c] = srow[c];
+                }
+            }
+            break;
+        case 4: /* Flip vertical */
+            for (uint32_t r = 0; r < raw_h; r++) {
+                memcpy(
+                    dst32 + (size_t)(raw_h - 1u - r) * (size_t)raw_w,
+                    src32 + (size_t)r * (size_t)raw_w,
+                    (size_t)raw_w * 4u
+                );
+            }
+            break;
+        case 5: /* Transpose */
+            for (uint32_t r = 0; r < raw_h; r++) {
+                const uint32_t *srow = src32 + (size_t)r * (size_t)raw_w;
+                for (uint32_t c = 0; c < raw_w; c++) {
+                    dst32[(size_t)c * (size_t)out_w + (size_t)r] = srow[c];
+                }
+            }
+            break;
+        case 6: /* Rotate 90 CW */
+            for (uint32_t r = 0; r < raw_h; r++) {
+                const uint32_t *srow = src32 + (size_t)r * (size_t)raw_w;
+                const size_t dc = (size_t)(raw_h - 1u - r);
+                for (uint32_t c = 0; c < raw_w; c++) {
+                    dst32[(size_t)c * (size_t)out_w + dc] = srow[c];
+                }
+            }
+            break;
+        case 7: /* Transverse */
+            for (uint32_t r = 0; r < raw_h; r++) {
+                const uint32_t *srow = src32 + (size_t)r * (size_t)raw_w;
+                const size_t dc = (size_t)(raw_h - 1u - r);
+                for (uint32_t c = 0; c < raw_w; c++) {
+                    dst32[(size_t)(raw_w - 1u - c) * (size_t)out_w + dc] = srow[c];
+                }
+            }
+            break;
+        case 8: /* Rotate 90 CCW */
+            for (uint32_t r = 0; r < raw_h; r++) {
+                const uint32_t *srow = src32 + (size_t)r * (size_t)raw_w;
+                for (uint32_t c = 0; c < raw_w; c++) {
+                    dst32[(size_t)(raw_w - 1u - c) * (size_t)out_w + (size_t)r] = srow[c];
+                }
+            }
+            break;
+        default:
+            break;
     }
 
     free(raw_rgba);
@@ -216,7 +243,8 @@ static RefractImageStatus decode_image_source(
     const uint32_t raw_w = (uint32_t)raw_w_sz;
     const uint32_t raw_h = (uint32_t)raw_h_sz;
     const size_t pixel_count = raw_w_sz * raw_h_sz;
-    uint8_t *raw_buf = (uint8_t *)calloc(pixel_count, 4u);
+    // CGContextDrawImage with kCGBlendModeCopy overwrites every pixel; no zero-fill needed.
+    uint8_t *raw_buf = (uint8_t *)malloc(pixel_count * 4u);
     if (raw_buf == NULL) {
         CGImageRelease(cg_img);
         return REFRACT_IMG_ERR_OUT_OF_MEMORY;
