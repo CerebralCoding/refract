@@ -1250,8 +1250,8 @@ pub const Qwen38KernelLib = struct {
         };
         try enc.dispatchThreadgroups(
             pipe,
-            .{ @intCast(num_v_heads * 4), 1, 1 },
-            .{ 128, 1, 1 },
+            .{ @intCast(num_v_heads), 1, 1 },
+            .{ 512, 1, 1 },
             &.{
                 qkv_in.binding(0),
                 conv_w.binding(1),
@@ -1349,8 +1349,8 @@ pub const Qwen38KernelLib = struct {
             &self.gdn_conv_step_batch_pingpong_hd128_m17_f32;
         try enc.dispatchThreadgroups(
             pipe,
-            .{ @intCast(num_v_heads * 4), @intCast(slots.len), 1 },
-            .{ 128, 1, 1 },
+            .{ @intCast(num_v_heads), @intCast(slots.len), 1 },
+            .{ 512, 1, 1 },
             &.{
                 qkv_in.binding(0),
                 conv_w.binding(1),

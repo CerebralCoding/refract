@@ -595,8 +595,10 @@ pub const Int8KernelLib = struct {
     matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_16x32_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_add_residual_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_16x32_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_add_residual_f32: ?Pipeline,
@@ -605,6 +607,7 @@ pub const Int8KernelLib = struct {
     matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_stacked4_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_stacked4_f32: ?Pipeline,
     matmul_i8_hint8_inline_f32: ?Pipeline,
     matmul_i8_hint8_inline_f16in_f32: ?Pipeline,
@@ -820,11 +823,20 @@ pub const Int8KernelLib = struct {
         var matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32) |*p| p.deinit();
 
+        var matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32) |*p| p.deinit();
+
         var matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32) |*p| p.deinit();
 
+        var matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32) |*p| p.deinit();
+
         var matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32) |*p| p.deinit();
+
+        var matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32) |*p| p.deinit();
 
         var matmul_i8_w8a8_nax_b256_narrow_stacked4_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_b256_narrow_stacked4_f32) |*p| p.deinit();
@@ -852,8 +864,10 @@ pub const Int8KernelLib = struct {
             matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32");
             matmul_i8_w8a8_nax_pc_narrow_16x32_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_16x32_f32");
             matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32");
+            matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32");
             matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_add_residual_f32");
             matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32");
+            matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32");
             matmul_i8_w8a8_nax_b256_narrow_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_f32");
             matmul_i8_w8a8_nax_b256_narrow_16x32_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_16x32_f32");
             matmul_i8_w8a8_nax_b256_narrow_add_residual_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_add_residual_f32");
@@ -862,6 +876,7 @@ pub const Int8KernelLib = struct {
             matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32");
             matmul_i8_w8a8_nax_pc_narrow_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_stacked4_f32");
             matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32");
+            matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32");
             matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_stacked4_f32");
             matmul_i8_hint8_inline_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f32");
             matmul_i8_hint8_inline_f16in_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f16in_f32");
@@ -927,8 +942,10 @@ pub const Int8KernelLib = struct {
             .matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32 = matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32,
             .matmul_i8_w8a8_nax_pc_narrow_16x32_f32 = matmul_i8_w8a8_nax_pc_narrow_16x32_f32,
             .matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32 = matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32,
+            .matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32 = matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32,
             .matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 = matmul_i8_w8a8_nax_pc_narrow_add_residual_f32,
             .matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32 = matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32,
+            .matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32 = matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32,
             .matmul_i8_w8a8_nax_b256_narrow_f32 = matmul_i8_w8a8_nax_b256_narrow_f32,
             .matmul_i8_w8a8_nax_b256_narrow_16x32_f32 = matmul_i8_w8a8_nax_b256_narrow_16x32_f32,
             .matmul_i8_w8a8_nax_b256_narrow_add_residual_f32 = matmul_i8_w8a8_nax_b256_narrow_add_residual_f32,
@@ -937,6 +954,7 @@ pub const Int8KernelLib = struct {
             .matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32 = matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32,
             .matmul_i8_w8a8_nax_pc_narrow_stacked4_f32 = matmul_i8_w8a8_nax_pc_narrow_stacked4_f32,
             .matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32 = matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32,
+            .matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32 = matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32,
             .matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 = matmul_i8_w8a8_nax_b256_narrow_stacked4_f32,
             .matmul_i8_hint8_inline_f32 = matmul_i8_hint8_inline_f32,
             .matmul_i8_hint8_inline_f16in_f32 = matmul_i8_hint8_inline_f16in_f32,
@@ -952,6 +970,7 @@ pub const Int8KernelLib = struct {
         if (self.matmul_i8_hint8_inline_f16in_f32) |*p| p.deinit();
         if (self.matmul_i8_hint8_inline_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_stacked4_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32) |*p| p.deinit();
@@ -960,8 +979,10 @@ pub const Int8KernelLib = struct {
         if (self.matmul_i8_w8a8_nax_b256_narrow_add_residual_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_16x32_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg8_k128_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_add_residual_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg8_k128_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32) |*p| p.deinit();
@@ -3070,7 +3091,7 @@ pub const Int8KernelLib = struct {
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         if (m < 48) {
             const num_blocks = k / w8a8_hadamard_block_size;
-            if (num_blocks >= 4 and (num_blocks % 4) == 0 and ((num_blocks % 8) != 0 or num_blocks == 24)) {
+            if (num_blocks < 8 and num_blocks >= 4 and (num_blocks % 4) == 0) {
                 if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32) |*pipe_sg4| {
                     return encodeW8A8NaxGrid(pipe_sg4, 16, 32, 4, enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
                 }
@@ -3175,8 +3196,35 @@ pub const Int8KernelLib = struct {
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         if (m < 48) {
+            var total_n: usize = 0;
+            for (0..num_slices) |si| total_n += slice_rows[si];
+            if (total_n >= 24576) {
+                if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32) |*pipe_nosram| {
+                    return encodeW8A8NaxStacked4Grid(
+                        pipe_nosram,
+                        16,
+                        128,
+                        4,
+                        enc,
+                        x_i8,
+                        x_scales,
+                        w_stacked,
+                        s_stacked,
+                        out0,
+                        out1,
+                        out2,
+                        out3,
+                        m,
+                        k,
+                        num_slices,
+                        slice_rows,
+                        scale_elem_offsets,
+                        contiguous_out,
+                    );
+                }
+            }
             const num_blocks = k / w8a8_hadamard_block_size;
-            const use_sg4 = (num_blocks >= 4 and (num_blocks % 4) == 0 and ((num_blocks % 8) != 0 or num_blocks == 24) and
+            const use_sg4 = (num_blocks >= 4 and (num_blocks % 4) == 0 and (num_blocks % 8) != 0 and
                 self.matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32 != null);
             const pipe = if (use_sg4)
                 &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32.?
@@ -3331,7 +3379,7 @@ pub const Int8KernelLib = struct {
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         const num_blocks = k / w8a8_hadamard_block_size;
-        const use_sg4 = (num_blocks >= 4 and (num_blocks % 4) == 0 and ((num_blocks % 8) != 0 or num_blocks == 24) and
+        const use_sg4 = (num_blocks < 8 and num_blocks >= 4 and (num_blocks % 4) == 0 and
             self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32 != null);
         const pipe = if (use_sg4)
             &self.matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32.?

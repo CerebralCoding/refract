@@ -4780,7 +4780,7 @@ pub const Qwen38HybridPhotonSession = struct {
                     const qf16_fits = (n_kv * qf16_padded_rows * hd <= self.max_batch_chunk * q_dim);
                     const can_bn32_nax_i8 = fused_exact_i8_prep and dense_exact_pre and hd == 256 and gqa_f > 0 and (n_heads % n_kv) == 0 and qf16_fits and self.fast_kernels.hasDenseSdpaHd256Bn32NaxI8();
                     const use_bn32_m1_nax_i8 = can_bn32_nax_i8 and seq_len == 1 and gqa_f <= 16 and kv_len_pre >= 1024;
-                    const use_bn32_multi_nax_i8 = can_bn32_nax_i8 and seq_len >= 2;
+                    const use_bn32_multi_nax_i8 = false;
                     const use_gqa_f16_nax_i8 = use_bn32_m1_nax_i8 or use_bn32_multi_nax_i8;
                     _ = use_prefill_sdpa_pre;
 
@@ -5158,7 +5158,7 @@ pub const Qwen38HybridPhotonSession = struct {
                             } else if (use_bn32_multi_nax_i8) {
                                 const part_out = BufferSlice.whole(&self.splitk_partial_out.?);
                                 const part_ml = BufferSlice.whole(&self.splitk_partial_ml.?);
-                                if (seq_len <= 5) {
+                                if (seq_len <= 17 and seq_len <= splitk_q_cap) {
                                     const max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
                                     const splits: usize = if (kv_len < 384) 1 else @min(max_splits, @max(@as(usize, 2), kv_len / 256));
                                     try self.fast_kernels.encodeDenseSdpaHd256Bm32Bn32SplitKNaxI8Stage1(
@@ -5218,13 +5218,68 @@ pub const Qwen38HybridPhotonSession = struct {
                                     }
                                     enc.memoryBarrier();
                                 } else {
-                                    const use_prefill_splitk = (seq_len <= 17 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
-                                    if (use_prefill_splitk) {
-                                        const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
-                                        const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
-                                        try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32SplitKNaxI8Stage1(
+                                    try self.fast_kernels.encodeDenseSdpaHd256Bm32Bn32PrefillNaxI8(
+                                        &enc,
+                                        BufferSlice.whole(&self.attn_out_f16),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                    );
+                                    enc.memoryBarrier();
+                                }
+                            } else if (use_prefill_sdpa) {
+                                const use_prefill_splitk = (seq_len <= 17 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                                const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
+                                const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
+                                switch (st.format) {
+                                    .f32 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKF32(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&self.splitk_partial_out.?),
+                                        BufferSlice.whole(&self.splitk_partial_ml.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        verify_splits,
+                                    ) else try self.fast_kernels.encodeDenseSdpaPrefillFastF32(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                    ),
+                                    .i8 => if (use_prefill_splitk) {
+                                        const part_out = BufferSlice.whole(&self.splitk_partial_out.?);
+                                        const part_ml = BufferSlice.whole(&self.splitk_partial_ml.?);
+                                        try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKI8Stage1(
                                             &enc,
-                                            BufferSlice.whole(&self.attn_out_f16),
+                                            BufferSlice.whole(&self.q_buf),
                                             BufferSlice.whole(&st.k_fine),
                                             BufferSlice.whole(&st.v_fine),
                                             BufferSlice.whole(&st.k_scales.?),
@@ -5277,84 +5332,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                         } else {
                                             try self.fast_kernels.encodeSplitKMerge(&enc, part_out, part_ml, BufferSlice.whole(&self.attn_out), seq_len, n_heads, hd, verify_splits);
                                         }
-                                    } else {
-                                        try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32PrefillNaxI8(
-                                            &enc,
-                                            BufferSlice.whole(&self.attn_out_f16),
-                                            BufferSlice.whole(&st.k_fine),
-                                            BufferSlice.whole(&st.v_fine),
-                                            BufferSlice.whole(&st.k_scales.?),
-                                            BufferSlice.whole(&st.v_scales.?),
-                                            BufferSlice.whole(&self.attn_out),
-                                            seq_len,
-                                            kv_len,
-                                            n_heads,
-                                            n_kv,
-                                            hd,
-                                            self.pos,
-                                            st.block_size,
-                                            st.padded_seq,
-                                        );
-                                    }
-                                    enc.memoryBarrier();
-                                }
-                            } else if (use_prefill_sdpa) {
-                                const use_prefill_splitk = (seq_len <= 17 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
-                                const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
-                                const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
-                                switch (st.format) {
-                                    .f32 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKF32(
-                                        &enc,
-                                        BufferSlice.whole(&self.q_buf),
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        BufferSlice.whole(&self.splitk_partial_out.?),
-                                        BufferSlice.whole(&self.splitk_partial_ml.?),
-                                        BufferSlice.whole(&self.attn_out),
-                                        seq_len,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        self.pos,
-                                        st.block_size,
-                                        st.padded_seq,
-                                        verify_splits,
-                                    ) else try self.fast_kernels.encodeDenseSdpaPrefillFastF32(
-                                        &enc,
-                                        BufferSlice.whole(&self.q_buf),
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        BufferSlice.whole(&self.attn_out),
-                                        seq_len,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        self.pos,
-                                        st.block_size,
-                                        st.padded_seq,
-                                    ),
-                                    .i8 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKI8(
-                                        &enc,
-                                        BufferSlice.whole(&self.q_buf),
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        BufferSlice.whole(&st.k_scales.?),
-                                        BufferSlice.whole(&st.v_scales.?),
-                                        BufferSlice.whole(&self.splitk_partial_out.?),
-                                        BufferSlice.whole(&self.splitk_partial_ml.?),
-                                        BufferSlice.whole(&self.attn_out),
-                                        seq_len,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        self.pos,
-                                        st.block_size,
-                                        st.padded_seq,
-                                        verify_splits,
-                                    ) else try self.fast_kernels.encodeDenseSdpaPrefillFastI8(
+                                    } else try self.fast_kernels.encodeDenseSdpaPrefillFastI8(
                                         &enc,
                                         BufferSlice.whole(&self.q_buf),
                                         BufferSlice.whole(&st.k_fine),
@@ -7773,7 +7751,7 @@ pub const Qwen38HybridPhotonSession = struct {
                             const m_b = lens[bi];
                             const kv_len_b = slot_pos[bi] + m_b;
                             const want_m1 = (m_b == 1 and gqa_b <= 16 and kv_len_b >= 1024);
-                            const want_multi = (m_b >= 2);
+                            const want_multi = false;
                             if (want_m1 or want_multi) {
                                 const padded_rows = std.mem.alignForward(usize, m_b * gqa_b, 64);
                                 const need_elems = n_kv * padded_rows * hd;
@@ -7975,7 +7953,7 @@ pub const Qwen38HybridPhotonSession = struct {
                             any_slot_needs_merge = true;
                         } else if (slot_use_bn32_multi[bi]) {
                             const qf16_s = BufferSlice.at(&self.attn_out_f16, slot_qf16_off[bi]);
-                            if (m_b <= 5) {
+                            if (m_b <= 17 and m_b <= splitk_q_cap) {
                                 const max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / m_b));
                                 const splits: usize = if (kv_len < 384) 1 else @min(max_splits, @max(@as(usize, 2), kv_len / 256));
                                 try self.fast_kernels.encodeDenseSdpaHd256Bm32Bn32SplitKNaxI8Stage1(
@@ -8000,51 +7978,24 @@ pub const Qwen38HybridPhotonSession = struct {
                                 slot_merge_splits[bi] = splits;
                                 any_slot_needs_merge = true;
                             } else {
-                                const use_prefill_splitk = (m_b <= 17 and m_b <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
-                                if (use_prefill_splitk) {
-                                    const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / m_b));
-                                    const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
-                                    try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32SplitKNaxI8Stage1(
-                                        &enc,
-                                        qf16_s,
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        BufferSlice.whole(&st.k_scales.?),
-                                        BufferSlice.whole(&st.v_scales.?),
-                                        part_out_b,
-                                        part_ml_b,
-                                        m_b,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        slot_pos[bi],
-                                        st.block_size,
-                                        st.padded_seq,
-                                        verify_splits,
-                                    );
-                                    slot_merge_splits[bi] = verify_splits;
-                                    any_slot_needs_merge = true;
-                                } else {
-                                    try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32PrefillNaxI8(
-                                        &enc,
-                                        qf16_s,
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        BufferSlice.whole(&st.k_scales.?),
-                                        BufferSlice.whole(&st.v_scales.?),
-                                        attn_s,
-                                        m_b,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        slot_pos[bi],
-                                        st.block_size,
-                                        st.padded_seq,
-                                    );
-                                    all_slots_need_merge = false;
-                                }
+                                try self.fast_kernels.encodeDenseSdpaHd256Bm32Bn32PrefillNaxI8(
+                                    &enc,
+                                    qf16_s,
+                                    BufferSlice.whole(&st.k_fine),
+                                    BufferSlice.whole(&st.v_fine),
+                                    BufferSlice.whole(&st.k_scales.?),
+                                    BufferSlice.whole(&st.v_scales.?),
+                                    attn_s,
+                                    m_b,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv,
+                                    hd,
+                                    slot_pos[bi],
+                                    st.block_size,
+                                    st.padded_seq,
+                                );
+                                all_slots_need_merge = false;
                             }
                         } else if (use_prefill_sdpa) {
                             const use_prefill_splitk = (m_b <= 17 and m_b <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
