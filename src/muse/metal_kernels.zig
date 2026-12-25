@@ -211,7 +211,7 @@ const MuseConvertHint8Params = extern struct {
     seed: u32,
 };
 
-pub const TOPK_SPLITV_MAX_K: usize = 64;
+pub const TOPK_SPLITV_MAX_K: usize = 128;
 pub const TOPK_SPLITV_SPLITS: usize = 8;
 
 pub const PenEntry = extern struct {
@@ -316,9 +316,11 @@ pub const MuseKernelLib = struct {
     matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_64x64_sg4: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_64x32_k2_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_prefill_128x128_sg8: ?Pipeline,
     matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8: ?Pipeline,
     lm_head_argmax_splitk_16x32_sg8: ?Pipeline,
@@ -327,6 +329,8 @@ pub const MuseKernelLib = struct {
     silu_mul_fwht_i8_pc: Pipeline,
     sdpa_reduce_gate_fwht_f32: Pipeline,
     sdpa_reduce_gate_fwht_i8_pc: Pipeline,
+    sdpa_reduce_gate_fwht_stage1_f32: Pipeline,
+    quantize_rot_i8_pc_from_amax: Pipeline,
     post_norm_res_pre_norm_rot_f32: Pipeline,
     post_norm_res_pre_norm_i8_pc: Pipeline,
     argmax_rows_f32: Pipeline,
@@ -337,11 +341,14 @@ pub const MuseKernelLib = struct {
     logit_scale_softcap: Pipeline,
     copy_tap_hidden: Pipeline,
     vision_patch_pos_ln: Pipeline,
+    vision_patch_gemm_f16_f32: Pipeline,
+    vision_pos_ln_f32: Pipeline,
     vision_layernorm_f32: Pipeline,
     vision_ln_fwht_i8_pc: Pipeline,
     vision_add_ln_fwht_i8_pc: Pipeline,
     vision_gelu_fwht_i8_pc: Pipeline,
     vision_2d_rope_f32: Pipeline,
+    vision_qkv_bias_2d_rope_f32: Pipeline,
     vision_sdpa_f32: Pipeline,
     vision_sdpa_nax_hd96: ?Pipeline,
     vision_gelu_exact_f32: Pipeline,
@@ -397,9 +404,11 @@ pub const MuseKernelLib = struct {
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_64x64_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_64x32_k2_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_64x32_k2_sg4, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8, .enabled = supports_nax },
             .{ .fn_name = "muse_lm_head_argmax_splitk_16x32_sg8_f32", .dst_opt = &self.lm_head_argmax_splitk_16x32_sg8, .enabled = supports_nax },
@@ -408,6 +417,8 @@ pub const MuseKernelLib = struct {
             .{ .fn_name = "muse_silu_mul_fwht_i8_pc", .dst_req = &self.silu_mul_fwht_i8_pc },
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_f32", .dst_req = &self.sdpa_reduce_gate_fwht_f32 },
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_i8_pc", .dst_req = &self.sdpa_reduce_gate_fwht_i8_pc },
+            .{ .fn_name = "muse_sdpa_reduce_gate_fwht_stage1_f32", .dst_req = &self.sdpa_reduce_gate_fwht_stage1_f32 },
+            .{ .fn_name = "muse_quantize_rot_i8_pc_from_amax", .dst_req = &self.quantize_rot_i8_pc_from_amax },
             .{ .fn_name = "muse_post_norm_res_pre_norm_rot_f32", .dst_req = &self.post_norm_res_pre_norm_rot_f32 },
             .{ .fn_name = "muse_post_norm_res_pre_norm_i8_pc", .dst_req = &self.post_norm_res_pre_norm_i8_pc },
             .{ .fn_name = "muse_argmax_rows_f32", .dst_req = &self.argmax_rows_f32 },
@@ -418,11 +429,14 @@ pub const MuseKernelLib = struct {
             .{ .fn_name = "muse_logit_scale_softcap", .dst_req = &self.logit_scale_softcap },
             .{ .fn_name = "muse_copy_tap_hidden", .dst_req = &self.copy_tap_hidden },
             .{ .fn_name = "muse_vision_patch_pos_ln", .dst_req = &self.vision_patch_pos_ln },
+            .{ .fn_name = "muse_vision_patch_gemm_f16_f32", .dst_req = &self.vision_patch_gemm_f16_f32 },
+            .{ .fn_name = "muse_vision_pos_ln_f32", .dst_req = &self.vision_pos_ln_f32 },
             .{ .fn_name = "muse_vision_layernorm_f32", .dst_req = &self.vision_layernorm_f32 },
             .{ .fn_name = "muse_vision_ln_fwht_i8_pc", .dst_req = &self.vision_ln_fwht_i8_pc },
             .{ .fn_name = "muse_vision_add_ln_fwht_i8_pc", .dst_req = &self.vision_add_ln_fwht_i8_pc },
             .{ .fn_name = "muse_vision_gelu_fwht_i8_pc", .dst_req = &self.vision_gelu_fwht_i8_pc },
             .{ .fn_name = "muse_vision_2d_rope_f32", .dst_req = &self.vision_2d_rope_f32 },
+            .{ .fn_name = "muse_vision_qkv_bias_2d_rope_f32", .dst_req = &self.vision_qkv_bias_2d_rope_f32 },
             .{ .fn_name = "muse_vision_sdpa_f32", .dst_req = &self.vision_sdpa_f32 },
             .{ .fn_name = "muse_vision_sdpa_nax_hd96", .dst_opt = &self.vision_sdpa_nax_hd96, .enabled = supports_nax },
             .{ .fn_name = "muse_vision_gelu_exact_f32", .dst_req = &self.vision_gelu_exact_f32 },
@@ -454,11 +468,14 @@ pub const MuseKernelLib = struct {
         self.vision_gelu_exact_f32.deinit();
         if (self.vision_sdpa_nax_hd96) |*p| p.deinit();
         self.vision_sdpa_f32.deinit();
+        self.vision_qkv_bias_2d_rope_f32.deinit();
         self.vision_2d_rope_f32.deinit();
         self.vision_gelu_fwht_i8_pc.deinit();
         self.vision_add_ln_fwht_i8_pc.deinit();
         self.vision_ln_fwht_i8_pc.deinit();
         self.vision_layernorm_f32.deinit();
+        self.vision_pos_ln_f32.deinit();
+        self.vision_patch_gemm_f16_f32.deinit();
         self.vision_patch_pos_ln.deinit();
         self.copy_tap_hidden.deinit();
         self.logit_scale_softcap.deinit();
@@ -469,6 +486,8 @@ pub const MuseKernelLib = struct {
         self.argmax_rows_f32.deinit();
         self.post_norm_res_pre_norm_i8_pc.deinit();
         self.post_norm_res_pre_norm_rot_f32.deinit();
+        self.quantize_rot_i8_pc_from_amax.deinit();
+        self.sdpa_reduce_gate_fwht_stage1_f32.deinit();
         self.sdpa_reduce_gate_fwht_i8_pc.deinit();
         self.sdpa_reduce_gate_fwht_f32.deinit();
         self.silu_mul_fwht_i8_pc.deinit();
@@ -477,9 +496,11 @@ pub const MuseKernelLib = struct {
         if (self.lm_head_argmax_splitk_16x32_sg8) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_32x32_bk128_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_16x32_bk64_sg8) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_64x32_k2_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_32x32_bk128_sg4) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_bk64_sg8) |*p| p.deinit();
@@ -1122,7 +1143,7 @@ pub const MuseKernelLib = struct {
                 try enc.dispatchThreadgroups(
                     pipe,
                     .{ grid_x, grid_y, grid_z },
-                    .{ 256, 1, 1 },
+                    .{ 128, 1, 1 },
                     &.{ q_half_gqa.binding(0), k_cache.binding(1), v_cache.binding(2), partial_out.binding(3), partial_m.binding(4), partial_l.binding(5) },
                     &.{BytesBinding.fromValue(MuseSdpaParams, &params, 6)},
                 );
@@ -1132,7 +1153,7 @@ pub const MuseKernelLib = struct {
                 try enc.dispatchThreadgroups(
                     pipe,
                     .{ grid_x, grid_y, grid_z },
-                    .{ 256, 1, 1 },
+                    .{ 128, 1, 1 },
                     &.{ q_half_gqa.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_m.binding(6), partial_l.binding(7) },
                     &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
                 );
@@ -1142,7 +1163,7 @@ pub const MuseKernelLib = struct {
                 try enc.dispatchThreadgroups(
                     pipe,
                     .{ grid_x, grid_y, grid_z },
-                    .{ 256, 1, 1 },
+                    .{ 128, 1, 1 },
                     &.{ q_half_gqa.binding(0), k_cache.binding(1), v_cache.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_m.binding(6), partial_l.binding(7) },
                     &.{BytesBinding.fromValue(MuseSdpaParams, &params, 8)},
                 );
@@ -1420,6 +1441,25 @@ pub const MuseKernelLib = struct {
                 return;
             }
         } else {
+            if (n <= 16384 and (k % 256) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_64x32_k2_sg4 != null) {
+                const padded_m = std.mem.alignForward(usize, m, 64);
+                const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
+                const params = MuseW8A8NarrowParams{
+                    .m = try checkedU32(m),
+                    .n = try checkedU32(n),
+                    .k = try checkedU32(k),
+                    .num_k128 = try checkedU32(k / 128),
+                    .flags = (if (bias != null) @as(u32, 1) else 0) | x_padded_flag,
+                };
+                try enc.dispatchThreadgroups(
+                    &self.matmul_i8_w8a8_nax_pc_narrow_64x32_k2_sg4.?,
+                    .{ divCeilU64(@intCast(n), 32), divCeilU64(@intCast(m), 64), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), bias_slice.binding(4), out_f32.binding(5) },
+                    &.{BytesBinding.fromValue(MuseW8A8NarrowParams, &params, 6)},
+                );
+                return;
+            }
             if (self.matmul_i8_w8a8_nax_pc_narrow_64x64_sg4 != null) {
                 const padded_m = std.mem.alignForward(usize, m, 64);
                 const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
@@ -1519,6 +1559,27 @@ pub const MuseKernelLib = struct {
                 return;
             }
         } else {
+            if (total_n <= 16384 and (k % 256) == 0 and self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4 != null) {
+                const padded_m = std.mem.alignForward(usize, m, 64);
+                const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
+                const params = MuseW8A8NarrowStacked4Params{
+                    .m = try checkedU32(m),
+                    .k = try checkedU32(k),
+                    .num_k128 = try checkedU32(k / 128),
+                    .num_slices = try checkedU32(num_slices),
+                    .slice_rows = sr_u32,
+                    .scale_offsets = so_u32,
+                    .out_mode = (if (contiguous_out) @as(u32, 1) else 0) | x_padded_flag,
+                };
+                try enc.dispatchThreadgroups(
+                    &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4.?,
+                    .{ divCeilU64(@intCast(total_n), 32), divCeilU64(@intCast(m), 64), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x_i8.binding(0), x_scales.binding(1), w_stacked.binding(2), s_stacked.binding(3), out0.binding(4), (out1 orelse out0).binding(5), (out2 orelse out0).binding(6), (out3 orelse out0).binding(7) },
+                    &.{BytesBinding.fromValue(MuseW8A8NarrowStacked4Params, &params, 8)},
+                );
+                return;
+            }
             if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x64_sg4 != null) {
                 const padded_m = std.mem.alignForward(usize, m, 64);
                 const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
@@ -1870,6 +1931,64 @@ pub const MuseKernelLib = struct {
         );
     }
 
+    pub fn encodeSdpaReduceGateFwhtI8PcParallel(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_m: BufferSlice,
+        partial_l: BufferSlice,
+        gate_buf: BufferSlice,
+        rot_scratch: BufferSlice,
+        part_amax: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const q_dim = n_heads * head_dim;
+        const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseReduceGateFwhtParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = try checkedU32(num_splits),
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce_gate_fwht_stage1_f32,
+            .{ @intCast(num_blocks), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                partial_out.binding(0),
+                partial_m.binding(1),
+                partial_l.binding(2),
+                gate_buf.binding(3),
+                rot_scratch.binding(4),
+                part_amax.binding(5),
+            },
+            &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 6)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.quantize_rot_i8_pc_from_amax,
+            .{ @intCast(num_blocks), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                rot_scratch.binding(0),
+                part_amax.binding(1),
+                out_i8.binding(2),
+                out_scales.binding(3),
+            },
+            &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 4)},
+        );
+    }
+
     pub fn canFusePostPreNorm(self: *const MuseKernelLib, hidden_size: usize, use_i8: bool) bool {
         if (hidden_size == 0 or (hidden_size % config_mod.HINT8_BLOCK_SIZE) != 0) return false;
         const num_blocks = hidden_size / config_mod.HINT8_BLOCK_SIZE;
@@ -2132,6 +2251,87 @@ pub const MuseKernelLib = struct {
             .{ tg, 1, 1 },
             &.{ patches.binding(0), patch_w.binding(1), pos_table.binding(2), ln_w.binding(3), ln_b.binding(4), out_h.binding(5) },
             &.{BytesBinding.fromValue(MuseVisPatchParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeVisionPatchPosLnTiled(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        patches: BufferSlice,
+        patch_w: BufferSlice,
+        pos_table: BufferSlice,
+        ln_w: BufferSlice,
+        ln_b: BufferSlice,
+        out_h: BufferSlice,
+        num_patches: usize,
+        patch_in: usize,
+        dv: usize,
+        gh: usize,
+        gw: usize,
+        pos_h: usize,
+        pos_w: usize,
+        use_ij: bool,
+        ln_eps: f32,
+    ) MetalError!void {
+        if (num_patches == 0) return;
+        const params = MuseVisPatchParams{
+            .num_patches = try checkedU32(num_patches),
+            .patch_in = try checkedU32(patch_in),
+            .dv = try checkedU32(dv),
+            .gh = try checkedU32(gh),
+            .gw = try checkedU32(gw),
+            .pos_h = try checkedU32(pos_h),
+            .pos_w = try checkedU32(pos_w),
+            .use_ij = if (use_ij) 1 else 0,
+            .ln_eps = ln_eps,
+        };
+        try enc.dispatchThreadgroups(
+            &self.vision_patch_gemm_f16_f32,
+            .{ divCeilU64(@intCast(dv), 64), divCeilU64(@intCast(num_patches), 64), 1 },
+            .{ 16, 16, 1 },
+            &.{ patches.binding(0), patch_w.binding(1), out_h.binding(2) },
+            &.{BytesBinding.fromValue(MuseVisPatchParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        const tg: u64 = @min(@as(u64, 256), self.vision_pos_ln_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.vision_pos_ln_f32,
+            .{ @intCast(num_patches), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{ out_h.binding(0), pos_table.binding(1), ln_w.binding(2), ln_b.binding(3) },
+            &.{BytesBinding.fromValue(MuseVisPatchParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeVisionQkvBias2dRope(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        q_buf: BufferSlice,
+        k_buf: BufferSlice,
+        v_buf: BufferSlice,
+        q_bias: BufferSlice,
+        k_bias: BufferSlice,
+        v_bias: BufferSlice,
+        num_patches: usize,
+        gw: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (num_patches == 0) return;
+        const params = MuseVisRopeParams{
+            .num_patches = try checkedU32(num_patches),
+            .gw = try checkedU32(gw),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_theta = rope_theta,
+        };
+        try enc.dispatchThreadgroups(
+            &self.vision_qkv_bias_2d_rope_f32,
+            .{ @intCast(n_heads), @intCast(num_patches), 1 },
+            .{ 32, 1, 1 },
+            &.{ q_buf.binding(0), k_buf.binding(1), v_buf.binding(2), q_bias.binding(3), k_bias.binding(4), v_bias.binding(5) },
+            &.{BytesBinding.fromValue(MuseVisRopeParams, &params, 6)},
         );
     }
 

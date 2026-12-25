@@ -206,16 +206,207 @@ pub fn extractPatchesDirect(
     };
 }
 
-/// Executes the full Muse Glimmer 1.5 Vision Tower + Vision Adapter + Vision Projection +
-/// `perception_emb_norm` on Apple Silicon Metal 4 (using HINT8-PC / M5 NAX W8A8 linears).
-/// Returns a device-shared `Buffer` containing `[pre.num_tokens, cfg.hidden_size]` FP32 embeddings.
-pub fn encodeImageMetal(
+/// Persistent per-session Vision Tower GPU scratch buffers reused across images
+/// (eliminating 15 Metal buffer alloc/deallocs per image).
+pub const MuseVisionScratch = struct {
+    cap_patches: usize = 0,
+    cap_tokens: usize = 0,
+    cap_patch_in: usize = 0,
+    patch_buf: ?Buffer = null,
+    h_buf: ?Buffer = null,
+    norm_buf: ?Buffer = null,
+    q_buf: ?Buffer = null,
+    k_buf: ?Buffer = null,
+    v_buf: ?Buffer = null,
+    attn_buf: ?Buffer = null,
+    proj_buf: ?Buffer = null,
+    mlp_buf: ?Buffer = null,
+    x_rot_buf: ?Buffer = null,
+    x_i8_buf: ?Buffer = null,
+    x_sc_buf: ?Buffer = null,
+    shuf_buf: ?Buffer = null,
+    a1_buf: ?Buffer = null,
+    a2_buf: ?Buffer = null,
+    out_buf: ?Buffer = null,
+
+    pub fn deinit(self: *MuseVisionScratch) void {
+        if (self.out_buf) |*b| b.deinit();
+        if (self.a2_buf) |*b| b.deinit();
+        if (self.a1_buf) |*b| b.deinit();
+        if (self.shuf_buf) |*b| b.deinit();
+        if (self.x_sc_buf) |*b| b.deinit();
+        if (self.x_i8_buf) |*b| b.deinit();
+        if (self.x_rot_buf) |*b| b.deinit();
+        if (self.mlp_buf) |*b| b.deinit();
+        if (self.proj_buf) |*b| b.deinit();
+        if (self.attn_buf) |*b| b.deinit();
+        if (self.v_buf) |*b| b.deinit();
+        if (self.k_buf) |*b| b.deinit();
+        if (self.q_buf) |*b| b.deinit();
+        if (self.norm_buf) |*b| b.deinit();
+        if (self.h_buf) |*b| b.deinit();
+        if (self.patch_buf) |*b| b.deinit();
+        self.* = .{};
+    }
+
+    pub fn ensureCapacity(
+        self: *MuseVisionScratch,
+        device: *Device,
+        cfg: *const MuseConfig,
+        n_patches: usize,
+        n_tokens: usize,
+        patch_in: usize,
+    ) !void {
+        if (self.patch_buf != null and n_patches <= self.cap_patches and n_tokens <= self.cap_tokens and patch_in <= self.cap_patch_in) {
+            return;
+        }
+        const new_p = @max(self.cap_patches, n_patches);
+        const new_t = @max(self.cap_tokens, n_tokens);
+        const new_pin = @max(self.cap_patch_in, patch_in);
+        const vc = cfg.vision_config;
+        const dv = vc.hidden_size;
+        const dff_v = vc.intermediate_size;
+        const max_k = @max(dff_v, @max(vc.out_hidden_size, vc.projector_hidden_size));
+
+        self.deinit();
+
+        var patch_buf = try device.allocShared(new_p * new_pin * @sizeOf(f32));
+        errdefer patch_buf.deinit();
+        var h_buf = try device.allocPrivate(new_p * dv * @sizeOf(f32));
+        errdefer h_buf.deinit();
+        var norm_buf = try device.allocPrivate(new_p * dv * @sizeOf(f32));
+        errdefer norm_buf.deinit();
+        var q_buf = try device.allocPrivate(new_p * dv * @sizeOf(f32));
+        errdefer q_buf.deinit();
+        var k_buf = try device.allocPrivate(new_p * dv * @sizeOf(f32));
+        errdefer k_buf.deinit();
+        var v_buf = try device.allocPrivate(new_p * dv * @sizeOf(f32));
+        errdefer v_buf.deinit();
+        var attn_buf = try device.allocPrivate(new_p * dv * @sizeOf(f32));
+        errdefer attn_buf.deinit();
+        var proj_buf = try device.allocPrivate(new_p * dv * @sizeOf(f32));
+        errdefer proj_buf.deinit();
+        var mlp_buf = try device.allocPrivate(new_p * dff_v * @sizeOf(f32));
+        errdefer mlp_buf.deinit();
+        var x_rot_buf = try device.allocPrivate(new_p * max_k * @sizeOf(f32));
+        errdefer x_rot_buf.deinit();
+        var x_i8_buf = try device.allocPrivate(new_p * max_k * @sizeOf(i8));
+        errdefer x_i8_buf.deinit();
+        var x_sc_buf = try device.allocPrivate(new_p * @sizeOf(f32));
+        errdefer x_sc_buf.deinit();
+        var shuf_buf = try device.allocPrivate(new_t * vc.out_hidden_size * @sizeOf(f32));
+        errdefer shuf_buf.deinit();
+        var a1_buf = try device.allocPrivate(new_t * vc.projector_hidden_size * @sizeOf(f32));
+        errdefer a1_buf.deinit();
+        var a2_buf = try device.allocPrivate(new_t * vc.projector_hidden_size * @sizeOf(f32));
+        errdefer a2_buf.deinit();
+        const out_buf = try device.allocShared(new_t * cfg.hidden_size * @sizeOf(f32));
+
+        self.* = .{
+            .cap_patches = new_p,
+            .cap_tokens = new_t,
+            .cap_patch_in = new_pin,
+            .patch_buf = patch_buf,
+            .h_buf = h_buf,
+            .norm_buf = norm_buf,
+            .q_buf = q_buf,
+            .k_buf = k_buf,
+            .v_buf = v_buf,
+            .attn_buf = attn_buf,
+            .proj_buf = proj_buf,
+            .mlp_buf = mlp_buf,
+            .x_rot_buf = x_rot_buf,
+            .x_i8_buf = x_i8_buf,
+            .x_sc_buf = x_sc_buf,
+            .shuf_buf = shuf_buf,
+            .a1_buf = a1_buf,
+            .a2_buf = a2_buf,
+            .out_buf = out_buf,
+        };
+    }
+};
+
+fn encodeVisionLinearW8A8(
+    muse_k: *const MuseKernelLib,
+    int8_k: *const Int8KernelLib,
+    enc: *metal.ComputeEncoder,
+    x_i8: BufferSlice,
+    x_sc: BufferSlice,
+    w_i8: BufferSlice,
+    w_sc: BufferSlice,
+    bias: ?BufferSlice,
+    out_f32: BufferSlice,
+    m: usize,
+    n: usize,
+    k: usize,
+) core.MetalError!void {
+    if (m >= 512 and (k % 128) == 0 and muse_k.hasW8A8Prefill128x128Sg8()) {
+        return muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(enc, x_i8, x_sc, w_i8, w_sc, bias, out_f32, m, n, k);
+    }
+    return int8_k.encodeMatmulI8W8A8Pc(enc, x_i8, x_sc, w_i8, w_sc, bias, out_f32, m, n, k);
+}
+
+fn encodeVisionLinearStacked3W8A8(
+    muse_k: *const MuseKernelLib,
+    int8_k: *const Int8KernelLib,
+    enc: *metal.ComputeEncoder,
+    x_i8: BufferSlice,
+    x_sc: BufferSlice,
+    bank: *const metal_weights.StackedHint8Bank,
+    out0: BufferSlice,
+    out1: BufferSlice,
+    out2: BufferSlice,
+    m: usize,
+    k: usize,
+) core.MetalError!void {
+    if (m >= 512 and (k % 128) == 0 and muse_k.hasW8A8Prefill128x128Sg8()) {
+        return muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(
+            enc,
+            x_i8,
+            x_sc,
+            bank.weightsSlice(),
+            bank.scalesSlice(),
+            out0,
+            out1,
+            out2,
+            null,
+            m,
+            k,
+            3,
+            bank.slice_rows,
+            bank.scale_elem_offsets,
+            false,
+        );
+    }
+    return int8_k.encodeMatmulI8W8A8PcStacked4(
+        enc,
+        x_i8,
+        x_sc,
+        bank.weightsSlice(),
+        bank.scalesSlice(),
+        out0,
+        out1,
+        out2,
+        null,
+        m,
+        k,
+        3,
+        bank.slice_rows,
+        bank.scale_elem_offsets,
+        false,
+    );
+}
+
+/// Encodes an image into `out_embeds_slice` using persistent reusable `scratch` buffers.
+pub fn encodeImageMetalInto(
     device: *Device,
     muse_k: *const MuseKernelLib,
     int8_k: *const Int8KernelLib,
     weights: *const MuseMetalWeights,
     pre: *const MusePreprocessedImage,
-) !Buffer {
+    scratch: *MuseVisionScratch,
+    out_embeds: BufferSlice,
+) !void {
     const vw = &(weights.vision orelse return error.InvalidConfig);
     const cfg = &weights.config;
     const vc = cfg.vision_config;
@@ -223,60 +414,40 @@ pub fn encodeImageMetal(
     const dff_v = vc.intermediate_size;
     const n_patches = pre.num_patches;
     const n_tokens = pre.num_tokens;
-    const max_k = @max(dff_v, @max(vc.out_hidden_size, vc.projector_hidden_size));
 
-    var patch_buf = try device.allocShared(pre.patches.len * @sizeOf(f32));
-    defer patch_buf.deinit();
-    @memcpy(try patch_buf.asSliceMut(f32), pre.patches);
+    try scratch.ensureCapacity(device, cfg, n_patches, n_tokens, pre.patch_in);
+    const patch_buf = &scratch.patch_buf.?;
+    const patch_dst = try patch_buf.asSliceMut(f32);
+    @memcpy(patch_dst[0..pre.patches.len], pre.patches);
 
-    var h_buf = try device.allocPrivate(n_patches * dv * @sizeOf(f32));
-    defer h_buf.deinit();
-    var norm_buf = try device.allocPrivate(n_patches * dv * @sizeOf(f32));
-    defer norm_buf.deinit();
-    var q_buf = try device.allocPrivate(n_patches * dv * @sizeOf(f32));
-    defer q_buf.deinit();
-    var k_buf = try device.allocPrivate(n_patches * dv * @sizeOf(f32));
-    defer k_buf.deinit();
-    var v_buf = try device.allocPrivate(n_patches * dv * @sizeOf(f32));
-    defer v_buf.deinit();
-    var attn_buf = try device.allocPrivate(n_patches * dv * @sizeOf(f32));
-    defer attn_buf.deinit();
-    var proj_buf = try device.allocPrivate(n_patches * dv * @sizeOf(f32));
-    defer proj_buf.deinit();
-    var mlp_buf = try device.allocPrivate(n_patches * dff_v * @sizeOf(f32));
-    defer mlp_buf.deinit();
-
-    // Scratch buffers for HINT8-PC / W8A8 NAX linears
-    var x_rot_buf = try device.allocPrivate(n_patches * max_k * @sizeOf(f32));
-    defer x_rot_buf.deinit();
-    var x_i8_buf = try device.allocPrivate(n_patches * max_k * @sizeOf(i8));
-    defer x_i8_buf.deinit();
-    var x_sc_buf = try device.allocPrivate(n_patches * @sizeOf(f32));
-    defer x_sc_buf.deinit();
-
-    var shuf_buf = try device.allocPrivate(n_tokens * vc.out_hidden_size * @sizeOf(f32));
-    defer shuf_buf.deinit();
-    var a1_buf = try device.allocPrivate(n_tokens * vc.projector_hidden_size * @sizeOf(f32));
-    defer a1_buf.deinit();
-    var a2_buf = try device.allocPrivate(n_tokens * vc.projector_hidden_size * @sizeOf(f32));
-    defer a2_buf.deinit();
-
-    var out_embeds = try device.allocShared(n_tokens * cfg.hidden_size * @sizeOf(f32));
-    errdefer out_embeds.deinit();
+    const h_s = BufferSlice.whole(&scratch.h_buf.?);
+    const norm_s = BufferSlice.whole(&scratch.norm_buf.?);
+    const q_s = BufferSlice.whole(&scratch.q_buf.?);
+    const k_s = BufferSlice.whole(&scratch.k_buf.?);
+    const v_s = BufferSlice.whole(&scratch.v_buf.?);
+    const attn_s = BufferSlice.whole(&scratch.attn_buf.?);
+    const proj_s = BufferSlice.whole(&scratch.proj_buf.?);
+    const mlp_s = BufferSlice.whole(&scratch.mlp_buf.?);
+    const x_rot_s = BufferSlice.whole(&scratch.x_rot_buf.?);
+    const x_i8_s = BufferSlice.whole(&scratch.x_i8_buf.?);
+    const x_sc_s = BufferSlice.whole(&scratch.x_sc_buf.?);
+    const shuf_s = BufferSlice.whole(&scratch.shuf_buf.?);
+    const a1_s = BufferSlice.whole(&scratch.a1_buf.?);
+    const a2_s = BufferSlice.whole(&scratch.a2_buf.?);
 
     var cb = try device.beginCommandBuffer();
     defer cb.deinit();
     var enc = try cb.beginComputeEncoderConcurrent();
 
-    // 1. Patch embed + ij bilinear pos_embed + ln_pre
-    try muse_k.encodeVisionPatchPosLn(
+    // 1. Coalesced 2D-tiled Patch Embedding GEMM + bilinear ij pos_embed + ln_pre
+    try muse_k.encodeVisionPatchPosLnTiled(
         &enc,
-        BufferSlice.whole(&patch_buf),
+        BufferSlice.whole(patch_buf),
         BufferSlice.whole(&vw.patch_embedding),
         BufferSlice.whole(&vw.position_embedding_table),
         BufferSlice.whole(&vw.ln_pre_w),
         BufferSlice.whole(&vw.ln_pre_b),
-        BufferSlice.whole(&h_buf),
+        h_s,
         n_patches,
         pre.patch_in,
         dv,
@@ -289,20 +460,18 @@ pub fn encodeImageMetal(
     );
     enc.memoryBarrier();
 
-    const x_rot_s = BufferSlice.whole(&x_rot_buf);
-    const x_i8_s = BufferSlice.whole(&x_i8_buf);
-    const x_sc_s = BufferSlice.whole(&x_sc_buf);
-
     const use_vis_nax = (n_patches > 1 and int8_k.hasW8A8PcNax());
     const can_fuse_ln = (use_vis_nax and muse_k.canFuseVisionLnFwht(dv));
     const can_fuse_gelu = (use_vis_nax and muse_k.canFuseVisionGeluFwht(dff_v));
+    const use_tok_nax = (n_tokens > 1 and int8_k.hasW8A8PcNax());
+    const can_fuse_adapter_gelu = (use_tok_nax and muse_k.canFuseVisionGeluFwht(vc.projector_hidden_size));
 
-    // 2. 50 Vision Transformer blocks
+    // 2. 50 Vision Transformer blocks (stacked QKV = 50 dispatches instead of 150!)
     if (can_fuse_ln and vw.layers.len > 0) {
         const vl0 = &vw.layers[0];
         try muse_k.encodeVisionLnFwhtI8Pc(
             &enc,
-            BufferSlice.whole(&h_buf),
+            h_s,
             BufferSlice.whole(&vl0.norm1_w),
             BufferSlice.whole(&vl0.norm1_b),
             x_i8_s,
@@ -310,48 +479,61 @@ pub fn encodeImageMetal(
             n_patches,
             dv,
             vc.layer_norm_eps,
-            vl0.q_proj.seed,
+            vl0.qkv_bank.seed,
         );
         enc.memoryBarrier();
     }
 
     for (vw.layers, 0..) |*vl, vli| {
         if (can_fuse_ln) {
-            try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.q_proj.weightsSlice(), vl.q_proj.scalesSlice(), BufferSlice.whole(&vl.q_bias), BufferSlice.whole(&q_buf), n_patches, dv, dv);
-            try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.k_proj.weightsSlice(), vl.k_proj.scalesSlice(), BufferSlice.whole(&vl.k_bias), BufferSlice.whole(&k_buf), n_patches, dv, dv);
-            try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.v_proj.weightsSlice(), vl.v_proj.scalesSlice(), BufferSlice.whole(&vl.v_bias), BufferSlice.whole(&v_buf), n_patches, dv, dv);
+            try encodeVisionLinearStacked3W8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, &vl.qkv_bank, q_s, k_s, v_s, n_patches, dv);
         } else {
             try muse_k.encodeVisionLayerNorm(
                 &enc,
-                BufferSlice.whole(&h_buf),
+                h_s,
                 BufferSlice.whole(&vl.norm1_w),
                 BufferSlice.whole(&vl.norm1_b),
-                BufferSlice.whole(&norm_buf),
+                norm_s,
                 n_patches,
                 dv,
                 vc.layer_norm_eps,
             );
             enc.memoryBarrier();
             if (use_vis_nax) {
-                try int8_k.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&norm_buf), x_i8_s, x_sc_s, n_patches, dv, vl.q_proj.seed);
+                try int8_k.encodeFwhtQuantizeI8Pc(&enc, norm_s, x_i8_s, x_sc_s, n_patches, dv, vl.qkv_bank.seed);
                 enc.memoryBarrier();
-                try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.q_proj.weightsSlice(), vl.q_proj.scalesSlice(), BufferSlice.whole(&vl.q_bias), BufferSlice.whole(&q_buf), n_patches, dv, dv);
-                try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.k_proj.weightsSlice(), vl.k_proj.scalesSlice(), BufferSlice.whole(&vl.k_bias), BufferSlice.whole(&k_buf), n_patches, dv, dv);
-                try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.v_proj.weightsSlice(), vl.v_proj.scalesSlice(), BufferSlice.whole(&vl.v_bias), BufferSlice.whole(&v_buf), n_patches, dv, dv);
+                try encodeVisionLinearStacked3W8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, &vl.qkv_bank, q_s, k_s, v_s, n_patches, dv);
             } else {
-                try int8_k.encodeRotateHint8B256(&enc, BufferSlice.whole(&norm_buf), x_rot_s, n_patches, dv, vl.q_proj.seed);
+                try int8_k.encodeRotateHint8B256(&enc, norm_s, x_rot_s, n_patches, dv, vl.qkv_bank.seed);
                 enc.memoryBarrier();
-                try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.q_proj.weightsSlice(), vl.q_proj.scalesSlice(), BufferSlice.whole(&vl.q_bias), BufferSlice.whole(&q_buf), n_patches, dv, dv);
-                try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.k_proj.weightsSlice(), vl.k_proj.scalesSlice(), BufferSlice.whole(&vl.k_bias), BufferSlice.whole(&k_buf), n_patches, dv, dv);
-                try int8_k.encodeGemvHint8PcPreRotated(&enc, x_rot_s, vl.v_proj.weightsSlice(), vl.v_proj.scalesSlice(), BufferSlice.whole(&vl.v_bias), BufferSlice.whole(&v_buf), n_patches, dv, dv);
+                try int8_k.encodeGemvHint8PcPreRotatedStacked(
+                    &enc,
+                    x_rot_s,
+                    vl.qkv_bank.weightsSlice(),
+                    vl.qkv_bank.scalesSlice(),
+                    q_s,
+                    k_s,
+                    v_s,
+                    null,
+                    n_patches,
+                    dv,
+                    3,
+                    vl.qkv_bank.slice_rows,
+                    vl.qkv_bank.scale_elem_offsets,
+                    false,
+                );
             }
         }
         enc.memoryBarrier();
 
-        try muse_k.encodeVision2dRope(
+        try muse_k.encodeVisionQkvBias2dRope(
             &enc,
-            BufferSlice.whole(&q_buf),
-            BufferSlice.whole(&k_buf),
+            q_s,
+            k_s,
+            v_s,
+            BufferSlice.whole(&vl.q_bias),
+            BufferSlice.whole(&vl.k_bias),
+            BufferSlice.whole(&vl.v_bias),
             n_patches,
             pre.gw,
             vc.num_attention_heads,
@@ -362,10 +544,10 @@ pub fn encodeImageMetal(
 
         try muse_k.encodeVisionSdpa(
             &enc,
-            BufferSlice.whole(&q_buf),
-            BufferSlice.whole(&k_buf),
-            BufferSlice.whole(&v_buf),
-            BufferSlice.whole(&attn_buf),
+            q_s,
+            k_s,
+            v_s,
+            attn_s,
             n_patches,
             pre.gh,
             pre.gw,
@@ -376,14 +558,20 @@ pub fn encodeImageMetal(
         );
         enc.memoryBarrier();
 
-        try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&attn_buf), x_rot_s, x_i8_s, x_sc_s, vl.o_proj.weightsSlice(), vl.o_proj.scalesSlice(), BufferSlice.whole(&vl.o_bias), BufferSlice.whole(&proj_buf), n_patches, dv, dv, vl.o_proj.seed);
+        if (use_vis_nax) {
+            try int8_k.encodeFwhtQuantizeI8Pc(&enc, attn_s, x_i8_s, x_sc_s, n_patches, dv, vl.o_proj.seed);
+            enc.memoryBarrier();
+            try encodeVisionLinearW8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, vl.o_proj.weightsSlice(), vl.o_proj.scalesSlice(), BufferSlice.whole(&vl.o_bias), proj_s, n_patches, dv, dv);
+        } else {
+            try int8_k.encodeLinearHint8PcWithScratch(&enc, attn_s, x_rot_s, x_i8_s, x_sc_s, vl.o_proj.weightsSlice(), vl.o_proj.scalesSlice(), BufferSlice.whole(&vl.o_bias), proj_s, n_patches, dv, dv, vl.o_proj.seed);
+        }
         enc.memoryBarrier();
 
         if (can_fuse_ln) {
             try muse_k.encodeVisionAddLnFwhtI8Pc(
                 &enc,
-                BufferSlice.whole(&h_buf),
-                BufferSlice.whole(&proj_buf),
+                h_s,
+                proj_s,
                 BufferSlice.whole(&vl.norm2_w),
                 BufferSlice.whole(&vl.norm2_b),
                 x_i8_s,
@@ -394,33 +582,33 @@ pub fn encodeImageMetal(
                 vl.fc1.seed,
             );
             enc.memoryBarrier();
-            try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.fc1.weightsSlice(), vl.fc1.scalesSlice(), BufferSlice.whole(&vl.fc1_bias), BufferSlice.whole(&mlp_buf), n_patches, dff_v, dv);
+            try encodeVisionLinearW8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, vl.fc1.weightsSlice(), vl.fc1.scalesSlice(), BufferSlice.whole(&vl.fc1_bias), mlp_s, n_patches, dff_v, dv);
         } else {
-            try muse_k.encodeAddInplace(&enc, BufferSlice.whole(&h_buf), BufferSlice.whole(&proj_buf), n_patches * dv);
+            try muse_k.encodeAddInplace(&enc, h_s, proj_s, n_patches * dv);
             enc.memoryBarrier();
             try muse_k.encodeVisionLayerNorm(
                 &enc,
-                BufferSlice.whole(&h_buf),
+                h_s,
                 BufferSlice.whole(&vl.norm2_w),
                 BufferSlice.whole(&vl.norm2_b),
-                BufferSlice.whole(&norm_buf),
+                norm_s,
                 n_patches,
                 dv,
                 vc.layer_norm_eps,
             );
             enc.memoryBarrier();
-            try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&norm_buf), x_rot_s, x_i8_s, x_sc_s, vl.fc1.weightsSlice(), vl.fc1.scalesSlice(), BufferSlice.whole(&vl.fc1_bias), BufferSlice.whole(&mlp_buf), n_patches, dff_v, dv, vl.fc1.seed);
+            try int8_k.encodeLinearHint8PcWithScratch(&enc, norm_s, x_rot_s, x_i8_s, x_sc_s, vl.fc1.weightsSlice(), vl.fc1.scalesSlice(), BufferSlice.whole(&vl.fc1_bias), mlp_s, n_patches, dff_v, dv, vl.fc1.seed);
         }
         enc.memoryBarrier();
 
         if (can_fuse_gelu) {
-            try muse_k.encodeVisionGeluFwhtI8Pc(&enc, BufferSlice.whole(&mlp_buf), x_i8_s, x_sc_s, n_patches, dff_v, vl.fc2.seed);
+            try muse_k.encodeVisionGeluFwhtI8Pc(&enc, mlp_s, x_i8_s, x_sc_s, n_patches, dff_v, vl.fc2.seed);
             enc.memoryBarrier();
-            try int8_k.encodeMatmulI8W8A8Pc(&enc, x_i8_s, x_sc_s, vl.fc2.weightsSlice(), vl.fc2.scalesSlice(), BufferSlice.whole(&vl.fc2_bias), BufferSlice.whole(&proj_buf), n_patches, dv, dff_v);
+            try encodeVisionLinearW8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, vl.fc2.weightsSlice(), vl.fc2.scalesSlice(), BufferSlice.whole(&vl.fc2_bias), proj_s, n_patches, dv, dff_v);
         } else {
-            try muse_k.encodeVisionGeluExact(&enc, BufferSlice.whole(&mlp_buf), n_patches * dff_v);
+            try muse_k.encodeVisionGeluExact(&enc, mlp_s, n_patches * dff_v);
             enc.memoryBarrier();
-            try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&mlp_buf), x_rot_s, x_i8_s, x_sc_s, vl.fc2.weightsSlice(), vl.fc2.scalesSlice(), BufferSlice.whole(&vl.fc2_bias), BufferSlice.whole(&proj_buf), n_patches, dv, dff_v, vl.fc2.seed);
+            try int8_k.encodeLinearHint8PcWithScratch(&enc, mlp_s, x_rot_s, x_i8_s, x_sc_s, vl.fc2.weightsSlice(), vl.fc2.scalesSlice(), BufferSlice.whole(&vl.fc2_bias), proj_s, n_patches, dv, dff_v, vl.fc2.seed);
         }
         enc.memoryBarrier();
 
@@ -428,8 +616,8 @@ pub fn encodeImageMetal(
             const next_vl = &vw.layers[vli + 1];
             try muse_k.encodeVisionAddLnFwhtI8Pc(
                 &enc,
-                BufferSlice.whole(&h_buf),
-                BufferSlice.whole(&proj_buf),
+                h_s,
+                proj_s,
                 BufferSlice.whole(&next_vl.norm1_w),
                 BufferSlice.whole(&next_vl.norm1_b),
                 x_i8_s,
@@ -437,10 +625,10 @@ pub fn encodeImageMetal(
                 n_patches,
                 dv,
                 vc.layer_norm_eps,
-                next_vl.q_proj.seed,
+                next_vl.qkv_bank.seed,
             );
         } else {
-            try muse_k.encodeAddInplace(&enc, BufferSlice.whole(&h_buf), BufferSlice.whole(&proj_buf), n_patches * dv);
+            try muse_k.encodeAddInplace(&enc, h_s, proj_s, n_patches * dv);
         }
         enc.memoryBarrier();
     }
@@ -448,10 +636,10 @@ pub fn encodeImageMetal(
     // 3. ln_post
     try muse_k.encodeVisionLayerNorm(
         &enc,
-        BufferSlice.whole(&h_buf),
+        h_s,
         BufferSlice.whole(&vw.ln_post_w),
         BufferSlice.whole(&vw.ln_post_b),
-        BufferSlice.whole(&h_buf),
+        h_s,
         n_patches,
         dv,
         vc.layer_norm_eps,
@@ -461,8 +649,8 @@ pub fn encodeImageMetal(
     // 4. Pixel shuffle (`merge_size = 2`)
     try muse_k.encodeVisionPixelShuffle(
         &enc,
-        BufferSlice.whole(&h_buf),
-        BufferSlice.whole(&shuf_buf),
+        h_s,
+        shuf_s,
         pre.gh_merged,
         pre.gw_merged,
         pre.gw,
@@ -471,23 +659,57 @@ pub fn encodeImageMetal(
     );
     enc.memoryBarrier();
 
-    // 5. Vision Adapter: gelu(fc2(gelu(fc1(x))))
-    try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&shuf_buf), x_rot_s, x_i8_s, x_sc_s, vw.adapter_fc1.weightsSlice(), vw.adapter_fc1.scalesSlice(), null, BufferSlice.whole(&a1_buf), n_tokens, vc.projector_hidden_size, vc.out_hidden_size, vw.adapter_fc1.seed);
-    enc.memoryBarrier();
-    try muse_k.encodeVisionGeluExact(&enc, BufferSlice.whole(&a1_buf), n_tokens * vc.projector_hidden_size);
+    // 5. Vision Adapter: gelu(fc2(gelu(fc1(x)))) using fused GELU+FWHT+I8-PC when eligible
+    if (use_tok_nax) {
+        try int8_k.encodeFwhtQuantizeI8Pc(&enc, shuf_s, x_i8_s, x_sc_s, n_tokens, vc.out_hidden_size, vw.adapter_fc1.seed);
+        enc.memoryBarrier();
+        try encodeVisionLinearW8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, vw.adapter_fc1.weightsSlice(), vw.adapter_fc1.scalesSlice(), null, a1_s, n_tokens, vc.projector_hidden_size, vc.out_hidden_size);
+    } else {
+        try int8_k.encodeLinearHint8PcWithScratch(&enc, shuf_s, x_rot_s, x_i8_s, x_sc_s, vw.adapter_fc1.weightsSlice(), vw.adapter_fc1.scalesSlice(), null, a1_s, n_tokens, vc.projector_hidden_size, vc.out_hidden_size, vw.adapter_fc1.seed);
+    }
     enc.memoryBarrier();
 
-    try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&a1_buf), x_rot_s, x_i8_s, x_sc_s, vw.adapter_fc2.weightsSlice(), vw.adapter_fc2.scalesSlice(), null, BufferSlice.whole(&a2_buf), n_tokens, vc.projector_hidden_size, vc.projector_hidden_size, vw.adapter_fc2.seed);
-    enc.memoryBarrier();
-    try muse_k.encodeVisionGeluExact(&enc, BufferSlice.whole(&a2_buf), n_tokens * vc.projector_hidden_size);
+    if (can_fuse_adapter_gelu) {
+        try muse_k.encodeVisionGeluFwhtI8Pc(&enc, a1_s, x_i8_s, x_sc_s, n_tokens, vc.projector_hidden_size, vw.adapter_fc2.seed);
+        enc.memoryBarrier();
+        try encodeVisionLinearW8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, vw.adapter_fc2.weightsSlice(), vw.adapter_fc2.scalesSlice(), null, a2_s, n_tokens, vc.projector_hidden_size, vc.projector_hidden_size);
+        enc.memoryBarrier();
+
+        try muse_k.encodeVisionGeluFwhtI8Pc(&enc, a2_s, x_i8_s, x_sc_s, n_tokens, vc.projector_hidden_size, vw.vision_projection.seed);
+        enc.memoryBarrier();
+        try encodeVisionLinearW8A8(muse_k, int8_k, &enc, x_i8_s, x_sc_s, vw.vision_projection.weightsSlice(), vw.vision_projection.scalesSlice(), null, out_embeds, n_tokens, cfg.hidden_size, vc.projector_hidden_size);
+    } else {
+        try muse_k.encodeVisionGeluExact(&enc, a1_s, n_tokens * vc.projector_hidden_size);
+        enc.memoryBarrier();
+        try int8_k.encodeLinearHint8PcWithScratch(&enc, a1_s, x_rot_s, x_i8_s, x_sc_s, vw.adapter_fc2.weightsSlice(), vw.adapter_fc2.scalesSlice(), null, a2_s, n_tokens, vc.projector_hidden_size, vc.projector_hidden_size, vw.adapter_fc2.seed);
+        enc.memoryBarrier();
+        try muse_k.encodeVisionGeluExact(&enc, a2_s, n_tokens * vc.projector_hidden_size);
+        enc.memoryBarrier();
+        try int8_k.encodeLinearHint8PcWithScratch(&enc, a2_s, x_rot_s, x_i8_s, x_sc_s, vw.vision_projection.weightsSlice(), vw.vision_projection.scalesSlice(), null, out_embeds, n_tokens, cfg.hidden_size, vc.projector_hidden_size, vw.vision_projection.seed);
+    }
     enc.memoryBarrier();
 
-    // 6. Vision Projection -> perception_emb_norm
-    try int8_k.encodeLinearHint8PcWithScratch(&enc, BufferSlice.whole(&a2_buf), x_rot_s, x_i8_s, x_sc_s, vw.vision_projection.weightsSlice(), vw.vision_projection.scalesSlice(), null, BufferSlice.whole(&out_embeds), n_tokens, cfg.hidden_size, vc.projector_hidden_size, vw.vision_projection.seed);
-    enc.memoryBarrier();
-    try muse_k.encodeScalelessRmsNorm(&enc, BufferSlice.whole(&out_embeds), n_tokens, cfg.hidden_size, cfg.rms_norm_eps);
+    // 6. perception_emb_norm
+    try muse_k.encodeScalelessRmsNorm(&enc, out_embeds, n_tokens, cfg.hidden_size, cfg.rms_norm_eps);
 
     enc.end();
     _ = try cb.commitAndWait(null, "muse_vision");
+}
+
+/// Executes the full Muse Glimmer 1.5 Vision Tower + Vision Adapter + Vision Projection +
+/// `perception_emb_norm` on Apple Silicon Metal 4 (using HINT8-PC / M5 NAX W8A8 linears).
+/// Returns a device-shared `Buffer` containing `[pre.num_tokens, cfg.hidden_size]` FP32 embeddings.
+pub fn encodeImageMetal(
+    device: *Device,
+    muse_k: *const MuseKernelLib,
+    int8_k: *const Int8KernelLib,
+    weights: *const MuseMetalWeights,
+    pre: *const MusePreprocessedImage,
+) !Buffer {
+    var scratch = MuseVisionScratch{};
+    defer scratch.deinit();
+    var out_embeds = try device.allocShared(pre.num_tokens * weights.config.hidden_size * @sizeOf(f32));
+    errdefer out_embeds.deinit();
+    try encodeImageMetalInto(device, muse_k, int8_k, weights, pre, &scratch, BufferSlice.whole(&out_embeds));
     return out_embeds;
 }

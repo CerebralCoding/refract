@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const model = @import("../model/mod.zig");
 const config_mod = @import("config.zig");
@@ -449,6 +450,11 @@ pub const MuseRfrtFile = struct {
         var file = try dir.openFile(io, path, .{});
         errdefer file.close(io);
 
+        if (comptime builtin.os.tag == .macos) {
+            const F_RDAHEAD: c_int = 45;
+            _ = std.c.fcntl(file.handle, F_RDAHEAD, @as(c_int, 1));
+        }
+
         const st = try file.stat(io);
         const actual_size: u64 = st.size;
         if (actual_size < MG_HEADER_BYTES + MG_TRAILER_BYTES) return error.TruncatedFile;
@@ -463,6 +469,23 @@ pub const MuseRfrtFile = struct {
         const table_end = std.math.add(u64, header.table_offset, table_bytes) catch return error.ByteSizeOverflow;
         if (table_end > header.data_offset or header.data_offset > actual_size - MG_TRAILER_BYTES) {
             return error.CorruptHeader;
+        }
+
+        if (comptime builtin.os.tag == .macos) {
+            const data_span = (actual_size - MG_TRAILER_BYTES) - header.data_offset;
+            if (data_span >= 4 * 1024 * 1024) {
+                const F_RDADVISE: c_int = 44;
+                const Radvisory = extern struct {
+                    ra_offset: i64,
+                    ra_count: c_int,
+                };
+                const advise_bytes: usize = @intCast(@min(data_span, @as(u64, 256 * 1024 * 1024)));
+                var ra = Radvisory{
+                    .ra_offset = @intCast(header.data_offset),
+                    .ra_count = @intCast(advise_bytes),
+                };
+                _ = std.c.fcntl(file.handle, F_RDADVISE, &ra);
+            }
         }
 
         const raw_table = try allocator.alloc(u8, @intCast(table_bytes));

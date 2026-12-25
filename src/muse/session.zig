@@ -42,7 +42,7 @@ pub inline fn applyMuseLogitPostF32(raw: f32, output_multiplier: f32, softcap: f
 }
 const SDPA_MAX_SPLITS: usize = 64;
 const SDPA_SPLITK_MAX_M: usize = 256;
-const SDPA_SPLITK_BUDGET: usize = 1024; // total (M * num_splits) rows in partial buffers (~16 MiB @ hd=128, H=32)
+const SDPA_SPLITK_BUDGET: usize = 2048; // total (M * num_splits) rows in partial buffers (~32 MiB @ hd=128, H=32)
 const ARGMAX_SPLITV_SPLITS: usize = 32;
 
 pub const VerifyPenaltySpec = struct {
@@ -443,10 +443,14 @@ pub const MuseMetalSession = struct {
     // Precomputed FP64-rounded per-layer RoPE inv_freq [num_layers, head_dim / 2] f32
     rope_inv_freq_buf: Buffer,
 
-    // Token IDs, multimodal scatter & batch prefill logit-gather staging
+    // Token IDs (double-buffered for 2-deep async prefill), multimodal scatter & batch prefill logit-gather staging
     tok_buf: Buffer, // [max_batch] u32
+    tok_buf_alt: Buffer, // [max_batch] u32
+    tok_buf_idx: u1 = 0,
+    in_flight_prefill_cb: ?metal.CommandBuffer = null,
     img_slot_buf: Buffer, // [max_batch] u32
     gather_row_buf: Buffer, // [MAX_BATCH_SLOTS] u32
+    vision_scratch: vision_mod.MuseVisionScratch = .{},
 
     // Layer activation buffers
     h_buf: Buffer, // [max_batch, hidden_size] f32
@@ -545,6 +549,8 @@ pub const MuseMetalSession = struct {
 
         var tok_buf = try device.allocShared(max_batch * @sizeOf(u32));
         errdefer tok_buf.deinit();
+        var tok_buf_alt = try device.allocShared(max_batch * @sizeOf(u32));
+        errdefer tok_buf_alt.deinit();
         var img_slot_buf = try device.allocShared(max_batch * @sizeOf(u32));
         errdefer img_slot_buf.deinit();
         var gather_row_buf = try device.allocShared(MuseMetalSession.MAX_BATCH_SLOTS * @sizeOf(u32));
@@ -624,6 +630,7 @@ pub const MuseMetalSession = struct {
             .kv = kv,
             .rope_inv_freq_buf = rope_inv_freq_buf,
             .tok_buf = tok_buf,
+            .tok_buf_alt = tok_buf_alt,
             .img_slot_buf = img_slot_buf,
             .gather_row_buf = gather_row_buf,
             .h_buf = h_buf,
@@ -651,7 +658,19 @@ pub const MuseMetalSession = struct {
         };
     }
 
+    pub fn waitInFlightPrefill(self: *MuseMetalSession) MetalError!void {
+        if (self.in_flight_prefill_cb) |*cb| {
+            defer {
+                cb.deinit();
+                self.in_flight_prefill_cb = null;
+            }
+            _ = try cb.wait(null, "muse_prefill_async");
+        }
+    }
+
     pub fn deinit(self: *MuseMetalSession) void {
+        self.waitInFlightPrefill() catch {};
+        self.vision_scratch.deinit();
         for (&self.batch_slots) |*ms| {
             if (ms.*) |*st| {
                 st.deinit(self.allocator);
@@ -684,6 +703,7 @@ pub const MuseMetalSession = struct {
         self.h_buf.deinit();
         self.gather_row_buf.deinit();
         self.img_slot_buf.deinit();
+        self.tok_buf_alt.deinit();
         self.tok_buf.deinit();
         self.rope_inv_freq_buf.deinit();
         for (self.kv) |*lk| lk.deinit();
@@ -691,17 +711,20 @@ pub const MuseMetalSession = struct {
     }
 
     pub fn reset(self: *MuseMetalSession) void {
+        self.waitInFlightPrefill() catch {};
         self.pos = 0;
         self.tap_last_rows = 0;
     }
 
     pub fn rollbackTo(self: *MuseMetalSession, new_pos: usize) void {
+        self.waitInFlightPrefill() catch {};
         if (new_pos <= self.pos) {
             self.pos = new_pos;
         }
     }
 
     pub fn ensureGlobalKvCapacity(self: *MuseMetalSession, needed: usize) !void {
+        try self.waitInFlightPrefill();
         try ensureKvSliceGlobalCapacity(self.allocator, self.device, &self.weights.config, self.kv, self.pos, self.max_seq, needed);
     }
 
@@ -822,18 +845,23 @@ pub const MuseMetalSession = struct {
         }
     }
 
-    /// Copies the main session's active KV cache (SWA window + Global 0..pos) into `slot_idx` in ONE CommandBuffer.
-    pub fn copyFromSessionToBatchSlot(self: *MuseMetalSession, slot_idx: usize) !void {
+    pub fn prepareCopyFromSessionToBatchSlot(self: *MuseMetalSession, slot_idx: usize) !void {
+        try self.waitInFlightPrefill();
+        const sl = try self.ensureBatchSlot(slot_idx);
+        if (self.pos > 0) {
+            try ensureKvSliceGlobalCapacity(self.allocator, self.device, &self.weights.config, sl.kv, 0, self.max_seq, self.pos);
+        }
+    }
+
+    /// Encodes main-session KV copy blits into `slot_idx` on a caller-owned `BlitEncoder`
+    /// so target + DFlash-2 handovers share ONE CommandBuffer + ONE wait.
+    pub fn encodeCopyFromSessionToBatchSlot(self: *MuseMetalSession, slot_idx: usize, blit: *metal.BlitEncoder) !void {
         const sl = try self.ensureBatchSlot(slot_idx);
         const mc = &self.weights.config;
         if (self.pos > 0) {
-            try ensureKvSliceGlobalCapacity(self.allocator, self.device, mc, sl.kv, 0, self.max_seq, self.pos);
             const row_bytes = kvRowBytes(mc.head_dim, self.kv_format);
             const sc_row_bytes = kvScaleRowBytes(mc.head_dim, self.kv_format);
 
-            var cb = try self.device.beginCommandBuffer();
-            defer cb.deinit();
-            var blit = try cb.beginBlitEncoder();
             for (0..mc.num_hidden_layers) |li| {
                 const src = &self.kv[li];
                 const dst = &sl.kv[li];
@@ -874,11 +902,34 @@ pub const MuseMetalSession = struct {
                     }
                 }
             }
+        }
+    }
+
+    pub fn finishCopyFromSessionToBatchSlot(self: *MuseMetalSession, slot_idx: usize) void {
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return;
+        if (self.batch_slots[slot_idx]) |*sl| {
+            sl.pos = self.pos;
+            sl.active = true;
+        }
+    }
+
+    /// Copies the main session's active KV cache (SWA window + Global 0..pos) into `slot_idx` in ONE CommandBuffer.
+    pub fn copyFromSessionToBatchSlot(self: *MuseMetalSession, slot_idx: usize) !void {
+        if (self.pos > 0) {
+            try self.waitInFlightPrefill();
+            const sl = try self.ensureBatchSlot(slot_idx);
+            try ensureKvSliceGlobalCapacity(self.allocator, self.device, &self.weights.config, sl.kv, 0, self.max_seq, self.pos);
+            var cb = try self.device.beginCommandBuffer();
+            defer cb.deinit();
+            var blit = try cb.beginBlitEncoder();
+            errdefer blit.end();
+            try self.encodeCopyFromSessionToBatchSlot(slot_idx, &blit);
             blit.end();
             _ = try cb.commitAndWait(null, "muse_batch_copy");
+        } else {
+            _ = try self.ensureBatchSlot(slot_idx);
         }
-        sl.pos = self.pos;
-        sl.active = true;
+        self.finishCopyFromSessionToBatchSlot(slot_idx);
     }
 
     // ------------------------------------------------------------------------
@@ -889,36 +940,63 @@ pub const MuseMetalSession = struct {
     /// For SWA layers, saves `min(pos, sliding_window + SNAP_SWA_ROLLBACK_SLACK)` valid entries
     /// (bounded by `min_swa_valid_from` and ring capacity) so cached snapshots support lossless
     /// partial rollback across multi-turn tool-call and sibling-branch boundaries.
-    pub fn savePrefixSnapshot(self: *const MuseMetalSession, allocator: std.mem.Allocator) !MusePrefixSnapshot {
+    pub fn savePrefixSnapshot(self: *MuseMetalSession, allocator: std.mem.Allocator) !MusePrefixSnapshot {
         return self.savePrefixSnapshotWithValidFrom(allocator, 0);
     }
 
     pub fn savePrefixSnapshotWithValidFrom(
-        self: *const MuseMetalSession,
+        self: *MuseMetalSession,
         allocator: std.mem.Allocator,
         min_swa_valid_from: usize,
     ) !MusePrefixSnapshot {
+        try self.waitInFlightPrefill();
         return self.savePrefixSnapshotFromKv(self.kv, self.pos, allocator, min_swa_valid_from);
     }
 
+    pub fn encodeSavePrefixSnapshotWithValidFrom(
+        self: *MuseMetalSession,
+        allocator: std.mem.Allocator,
+        min_swa_valid_from: usize,
+        blit: *metal.BlitEncoder,
+    ) !MusePrefixSnapshot {
+        try self.waitInFlightPrefill();
+        return self.encodeSavePrefixSnapshotFromKv(self.kv, self.pos, allocator, min_swa_valid_from, blit);
+    }
+
     pub fn savePrefixSnapshotFromBatchSlot(
-        self: *const MuseMetalSession,
+        self: *MuseMetalSession,
         slot_idx: usize,
         allocator: std.mem.Allocator,
         min_swa_valid_from: usize,
     ) !MusePrefixSnapshot {
+        try self.waitInFlightPrefill();
         if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return error.InvalidConfig;
         const sl = &(self.batch_slots[slot_idx] orelse return error.InvalidConfig);
         if (!sl.active) return error.InvalidConfig;
         return self.savePrefixSnapshotFromKv(sl.kv, sl.pos, allocator, min_swa_valid_from);
     }
 
-    fn savePrefixSnapshotFromKv(
+    pub fn encodeSavePrefixSnapshotFromBatchSlot(
+        self: *MuseMetalSession,
+        slot_idx: usize,
+        allocator: std.mem.Allocator,
+        min_swa_valid_from: usize,
+        blit: *metal.BlitEncoder,
+    ) !MusePrefixSnapshot {
+        try self.waitInFlightPrefill();
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return error.InvalidConfig;
+        const sl = &(self.batch_slots[slot_idx] orelse return error.InvalidConfig);
+        if (!sl.active) return error.InvalidConfig;
+        return self.encodeSavePrefixSnapshotFromKv(sl.kv, sl.pos, allocator, min_swa_valid_from, blit);
+    }
+
+    fn encodeSavePrefixSnapshotFromKv(
         self: *const MuseMetalSession,
         kv_slice: []const LayerKvState,
         pos: usize,
         allocator: std.mem.Allocator,
         min_swa_valid_from: usize,
+        blit: *metal.BlitEncoder,
     ) !MusePrefixSnapshot {
         const mc = &self.weights.config;
         const n_layers = mc.num_hidden_layers;
@@ -951,10 +1029,6 @@ pub const MuseMetalSession = struct {
                 if (vs_bufs[i]) |*b| b.deinit();
             }
         }
-
-        var cb = try self.device.beginCommandBuffer();
-        defer cb.deinit();
-        var blit = try cb.beginBlitEncoder();
 
         for (0..n_layers) |li| {
             const lk = &kv_slice[li];
@@ -1012,8 +1086,6 @@ pub const MuseMetalSession = struct {
                 }
             }
         }
-        blit.end();
-        _ = try cb.commitAndWait(null, "muse_snap_save");
 
         return .{
             .allocator = allocator,
@@ -1029,22 +1101,34 @@ pub const MuseMetalSession = struct {
         };
     }
 
-    fn restorePrefixSnapshotIntoKv(
+    fn savePrefixSnapshotFromKv(
+        self: *const MuseMetalSession,
+        kv_slice: []const LayerKvState,
+        pos: usize,
+        allocator: std.mem.Allocator,
+        min_swa_valid_from: usize,
+    ) !MusePrefixSnapshot {
+        var cb = try self.device.beginCommandBuffer();
+        defer cb.deinit();
+        var blit = try cb.beginBlitEncoder();
+        errdefer blit.end();
+        const snap = try self.encodeSavePrefixSnapshotFromKv(kv_slice, pos, allocator, min_swa_valid_from, &blit);
+        blit.end();
+        _ = try cb.commitAndWait(null, "muse_snap_save");
+        return snap;
+    }
+
+    fn encodeRestorePrefixSnapshotIntoKv(
         self: *MuseMetalSession,
         kv_slice: []LayerKvState,
-        pos_ptr: *usize,
         snap: *const MusePrefixSnapshot,
+        blit: *metal.BlitEncoder,
     ) !void {
         if (snap.kv_format != self.kv_format) return error.InvalidConfig;
         const mc = &self.weights.config;
         if (snap.pos > 0) {
-            try ensureKvSliceGlobalCapacity(self.allocator, self.device, mc, kv_slice, 0, self.max_seq, snap.pos);
             const row_bytes = kvRowBytes(mc.head_dim, self.kv_format);
             const sc_row_bytes = kvScaleRowBytes(mc.head_dim, self.kv_format);
-
-            var cb = try self.device.beginCommandBuffer();
-            defer cb.deinit();
-            var blit = try cb.beginBlitEncoder();
             for (0..mc.num_hidden_layers) |li| {
                 const lk = &kv_slice[li];
                 const active_len = snap.saved_lens[li];
@@ -1087,21 +1171,74 @@ pub const MuseMetalSession = struct {
                     }
                 }
             }
-            blit.end();
-            _ = try cb.commitAndWait(null, "muse_snap_restore");
         }
-        pos_ptr.* = snap.pos;
     }
 
-    pub fn restorePrefixSnapshot(self: *MuseMetalSession, snap: *const MusePrefixSnapshot) !void {
-        try self.restorePrefixSnapshotIntoKv(self.kv, &self.pos, snap);
+    pub fn prepareRestorePrefixSnapshot(self: *MuseMetalSession, snap: *const MusePrefixSnapshot) !void {
+        try self.waitInFlightPrefill();
+        if (snap.kv_format != self.kv_format) return error.InvalidConfig;
+        if (snap.pos > 0) {
+            try ensureKvSliceGlobalCapacity(self.allocator, self.device, &self.weights.config, self.kv, 0, self.max_seq, snap.pos);
+        }
+    }
+
+    pub fn encodeRestorePrefixSnapshot(self: *MuseMetalSession, snap: *const MusePrefixSnapshot, blit: *metal.BlitEncoder) !void {
+        try self.encodeRestorePrefixSnapshotIntoKv(self.kv, snap, blit);
+    }
+
+    pub fn finishRestorePrefixSnapshot(self: *MuseMetalSession, snap: *const MusePrefixSnapshot) void {
+        self.pos = snap.pos;
         self.tap_last_rows = 0;
     }
 
-    pub fn restorePrefixSnapshotToSlot(self: *MuseMetalSession, slot_idx: usize, snap: *const MusePrefixSnapshot) !void {
+    pub fn prepareRestorePrefixSnapshotToSlot(self: *MuseMetalSession, slot_idx: usize, snap: *const MusePrefixSnapshot) !void {
+        try self.waitInFlightPrefill();
+        if (snap.kv_format != self.kv_format) return error.InvalidConfig;
         const sl = try self.ensureBatchSlot(slot_idx);
-        try self.restorePrefixSnapshotIntoKv(sl.kv, &sl.pos, snap);
-        sl.active = true;
+        if (snap.pos > 0) {
+            try ensureKvSliceGlobalCapacity(self.allocator, self.device, &self.weights.config, sl.kv, 0, self.max_seq, snap.pos);
+        }
+    }
+
+    pub fn encodeRestorePrefixSnapshotToSlot(self: *MuseMetalSession, slot_idx: usize, snap: *const MusePrefixSnapshot, blit: *metal.BlitEncoder) !void {
+        const sl = try self.ensureBatchSlot(slot_idx);
+        try self.encodeRestorePrefixSnapshotIntoKv(sl.kv, snap, blit);
+    }
+
+    pub fn finishRestorePrefixSnapshotToSlot(self: *MuseMetalSession, slot_idx: usize, snap: *const MusePrefixSnapshot) void {
+        if (slot_idx >= MuseMetalSession.MAX_BATCH_SLOTS) return;
+        if (self.batch_slots[slot_idx]) |*sl| {
+            sl.pos = snap.pos;
+            sl.active = true;
+        }
+    }
+
+    pub fn restorePrefixSnapshot(self: *MuseMetalSession, snap: *const MusePrefixSnapshot) !void {
+        try self.prepareRestorePrefixSnapshot(snap);
+        if (snap.pos > 0) {
+            var cb = try self.device.beginCommandBuffer();
+            defer cb.deinit();
+            var blit = try cb.beginBlitEncoder();
+            errdefer blit.end();
+            try self.encodeRestorePrefixSnapshot(snap, &blit);
+            blit.end();
+            _ = try cb.commitAndWait(null, "muse_snap_restore");
+        }
+        self.finishRestorePrefixSnapshot(snap);
+    }
+
+    pub fn restorePrefixSnapshotToSlot(self: *MuseMetalSession, slot_idx: usize, snap: *const MusePrefixSnapshot) !void {
+        try self.prepareRestorePrefixSnapshotToSlot(slot_idx, snap);
+        if (snap.pos > 0) {
+            var cb = try self.device.beginCommandBuffer();
+            defer cb.deinit();
+            var blit = try cb.beginBlitEncoder();
+            errdefer blit.end();
+            try self.encodeRestorePrefixSnapshotToSlot(slot_idx, snap, &blit);
+            blit.end();
+            _ = try cb.commitAndWait(null, "muse_snap_restore");
+        }
+        self.finishRestorePrefixSnapshotToSlot(slot_idx, snap);
     }
 
     // ------------------------------------------------------------------------
@@ -1120,6 +1257,9 @@ pub const MuseMetalSession = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
+        if (m >= 512 and (k % 128) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
+            return self.muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
+        }
         const use_narrow_m64 = (m <= 64 and (m < 48 or n <= 16384) and self.muse_k.hasW8A8NarrowM64());
         if ((m <= 32 or use_narrow_m64) and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowFast(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
@@ -1146,6 +1286,46 @@ pub const MuseMetalSession = struct {
     ) MetalError!void {
         var total_n: usize = 0;
         for (0..num_slices) |i| total_n += slice_rows[i];
+        if (m >= 512 and (k % 128) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
+            return self.muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(
+                enc,
+                x_i8,
+                x_scales,
+                w_stacked,
+                s_stacked,
+                out0,
+                out1,
+                out2,
+                out3,
+                m,
+                k,
+                num_slices,
+                slice_rows,
+                scale_elem_offsets,
+                false,
+            );
+        }
+        // Route M <= 16 wide stacked projections (e.g. mlp_gate_up total_n=39,936) to int8_k's
+        // zero-SRAM, zero-barrier `narrow_stacked4_nosram` (16x128 4-SG)!
+        if (m <= 16 and total_n >= 24576 and (k % HINT8_BLOCK_SIZE) == 0 and self.int8_k.hasW8A8PcNax()) {
+            return self.int8_k.encodeMatmulI8W8A8PcStacked4(
+                enc,
+                x_i8,
+                x_scales,
+                w_stacked,
+                s_stacked,
+                out0,
+                out1,
+                out2,
+                out3,
+                m,
+                k,
+                num_slices,
+                slice_rows,
+                scale_elem_offsets,
+                false,
+            );
+        }
         const use_narrow_m64 = (m <= 64 and (m < 48 or total_n <= 16384) and self.muse_k.hasW8A8NarrowM64());
         if ((m <= 32 or use_narrow_m64) and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(
@@ -1292,6 +1472,33 @@ pub const MuseMetalSession = struct {
         img_embeds_buf: ?*const Buffer,
         img_embeds_row_offset: usize,
     ) !void {
+        return self.runChunkForKvImpl(
+            kv_slice,
+            pos_ptr,
+            tokens,
+            compute_logits_rows,
+            post_op,
+            capture_taps,
+            img_slots_slice,
+            img_embeds_buf,
+            img_embeds_row_offset,
+            false,
+        );
+    }
+
+    fn runChunkForKvImpl(
+        self: *MuseMetalSession,
+        kv_slice: []LayerKvState,
+        pos_ptr: *usize,
+        tokens: []const u32,
+        compute_logits_rows: usize,
+        post_op: PostVerifyOp,
+        capture_taps: bool,
+        img_slots_slice: ?[]const u32,
+        img_embeds_buf: ?*const Buffer,
+        img_embeds_row_offset: usize,
+        async_submit: bool,
+    ) !void {
         const mc = &self.weights.config;
         const m = tokens.len;
         if (m == 0) return error.EmptyPrompt;
@@ -1299,15 +1506,32 @@ pub const MuseMetalSession = struct {
         if (compute_logits_rows > self.max_batch_verify_rows) return error.InvalidConfig;
         for (tokens) |t| if (t >= mc.vocab_size) return error.InvalidTokenId;
         const cur_pos = pos_ptr.*;
-        try ensureKvSliceGlobalCapacity(self.allocator, self.device, mc, kv_slice, cur_pos, self.max_seq, cur_pos + m);
+        // If global KV needs reallocation, synchronize any in-flight async prefill first.
+        var need_grow = false;
+        for (kv_slice) |*lk| {
+            if (!lk.is_sliding and cur_pos + m > lk.cap) {
+                need_grow = true;
+                break;
+            }
+        }
+        if (need_grow) {
+            try self.waitInFlightPrefill();
+            try ensureKvSliceGlobalCapacity(self.allocator, self.device, mc, kv_slice, cur_pos, self.max_seq, cur_pos + m);
+        } else if (cur_pos + m > self.max_seq) {
+            return error.ContextLengthExceeded;
+        }
 
-        const tok_dst = try self.tok_buf.asSliceMut(u32);
+        // Double-buffer token upload so async CB encoding overlaps GPU execution of the previous chunk!
+        const active_tok_buf: *Buffer = if (self.tok_buf_idx == 0) &self.tok_buf else &self.tok_buf_alt;
+        self.tok_buf_idx ^= 1;
+        const tok_dst = try active_tok_buf.asSliceMut(u32);
         @memcpy(tok_dst[0..m], tokens);
 
         var num_img_slots: usize = 0;
         if (img_slots_slice) |sl| {
             num_img_slots = sl.len;
             if (num_img_slots > 0) {
+                try self.waitInFlightPrefill();
                 const slot_dst = try self.img_slot_buf.asSliceMut(u32);
                 @memcpy(slot_dst[0..num_img_slots], sl);
             }
@@ -1330,18 +1554,27 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = (m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
-        const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
+        const can_single_silu = (m >= 32 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
+        const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) 64 else 16;
+        const want_fused_lm_argmax = (post_op == .argmax and
+            compute_logits_rows > 0 and
+            compute_logits_rows <= max_fused_lm_rows and
+            d >= 512 and
+            (d % 64) == 0 and
+            mc.output_multiplier > 0.0 and
+            self.muse_k.hasLmHeadArgmaxSplitK() and
+            self.int8_k.hasW8A8PcNax());
+        const logits_use_nax = ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax) and self.int8_k.hasW8A8PcNax();
         const logits_use_i8 = logits_use_nax;
 
         var cb = try self.device.beginCommandBuffer();
-        defer cb.deinit();
+        errdefer cb.deinit();
         var enc = try cb.beginComputeEncoderConcurrent();
 
         // 1. Token embed + scaleless `embed_norm`
         try self.muse_k.encodeEmbedA8G64Norm(
             &enc,
-            BufferSlice.whole(&self.tok_buf),
+            BufferSlice.whole(active_tok_buf),
             self.weights.embed_tokens.weightsSlice(),
             self.weights.embed_tokens.scalesSlice(),
             self.weights.embed_tokens.biasesSlice(),
@@ -1498,20 +1731,39 @@ pub const MuseMetalSession = struct {
                     enc.memoryBarrier();
                     if (can_fuse_rgf) {
                         if (use_i8) {
-                            try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
-                                &enc,
-                                BufferSlice.whole(&self.sdpa_partial_out),
-                                BufferSlice.whole(&self.sdpa_partial_m),
-                                BufferSlice.whole(&self.sdpa_partial_l),
-                                BufferSlice.whole(&self.gate_buf),
-                                BufferSlice.whole(&self.x_i8_buf),
-                                BufferSlice.whole(&self.x_sc_buf),
-                                m,
-                                mc.num_attention_heads,
-                                mc.head_dim,
-                                num_splits,
-                                HINT8_SEED,
-                            );
+                            if (m < 40 and num_splits >= 4) {
+                                try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
+                                    &enc,
+                                    BufferSlice.whole(&self.sdpa_partial_out),
+                                    BufferSlice.whole(&self.sdpa_partial_m),
+                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.gate_buf),
+                                    BufferSlice.whole(&self.x_rot_buf),
+                                    BufferSlice.whole(&self.part_amax_buf),
+                                    BufferSlice.whole(&self.x_i8_buf),
+                                    BufferSlice.whole(&self.x_sc_buf),
+                                    m,
+                                    mc.num_attention_heads,
+                                    mc.head_dim,
+                                    num_splits,
+                                    HINT8_SEED,
+                                );
+                            } else {
+                                try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                    &enc,
+                                    BufferSlice.whole(&self.sdpa_partial_out),
+                                    BufferSlice.whole(&self.sdpa_partial_m),
+                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.gate_buf),
+                                    BufferSlice.whole(&self.x_i8_buf),
+                                    BufferSlice.whole(&self.x_sc_buf),
+                                    m,
+                                    mc.num_attention_heads,
+                                    mc.head_dim,
+                                    num_splits,
+                                    HINT8_SEED,
+                                );
+                            }
                         } else {
                             try self.muse_k.encodeSdpaReduceGateFwhtF32(
                                 &enc,
@@ -1731,7 +1983,6 @@ pub const MuseMetalSession = struct {
                 }
                 enc.memoryBarrier();
             }
-            const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) 64 else 16;
             const use_fused_lm_argmax = (post_op == .argmax and
                 logits_use_nax and
                 compute_logits_rows <= max_fused_lm_rows and
@@ -1927,7 +2178,21 @@ pub const MuseMetalSession = struct {
         }
 
         enc.end();
-        _ = try cb.commitAndWait(null, "muse_session");
+        if (async_submit) {
+            // Submit next CB to the GPU queue BEFORE waiting on previous in-flight CB -> zero GPU bubble!
+            try cb.commit();
+            self.waitInFlightPrefill() catch |err| {
+                _ = cb.wait(null, "muse_prefill_async_cleanup") catch {};
+                cb.deinit();
+                return err;
+            };
+            self.in_flight_prefill_cb = cb;
+        } else {
+            defer cb.deinit();
+            try cb.commit();
+            try self.waitInFlightPrefill();
+            _ = try cb.wait(null, "muse_session");
+        }
 
         pos_ptr.* = cur_pos + m;
         self.tap_last_rows = if (capture_taps and self.num_tap_layers > 0) m else 0;
@@ -1960,6 +2225,7 @@ pub const MuseMetalSession = struct {
         if (logit_mode == .selected_last_per_slot) {
             if (compute_logits_mask == null or compute_logits_mask.?.len != b_len) return error.InvalidConfig;
         }
+        try self.waitInFlightPrefill();
 
         const mc = &self.weights.config;
         var slot_pos: [MuseMetalSession.MAX_BATCH_SLOTS]usize = undefined;
@@ -2023,8 +2289,17 @@ pub const MuseMetalSession = struct {
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
-        const can_single_silu = (total_m <= 64 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
-        const logits_use_nax = (compute_logits_rows > small_m_limit and self.int8_k.hasW8A8PcNax());
+        const can_single_silu = (total_m >= 32 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
+        const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) 64 else 16;
+        const want_fused_lm_argmax = (post_op == .argmax and
+            compute_logits_rows > 0 and
+            compute_logits_rows <= max_fused_lm_rows and
+            d >= 512 and
+            (d % 64) == 0 and
+            mc.output_multiplier > 0.0 and
+            self.muse_k.hasLmHeadArgmaxSplitK() and
+            self.int8_k.hasW8A8PcNax());
+        const logits_use_nax = ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax) and self.int8_k.hasW8A8PcNax();
         const logits_use_i8 = logits_use_nax;
         const dummy_sc = BufferSlice.whole(&self.dummy_scale_buf);
 
@@ -2071,17 +2346,52 @@ pub const MuseMetalSession = struct {
             }
             enc.memoryBarrier();
 
-            var batch_splits: usize = 1;
+            // Per-slot Split-K selection so 1 short slot never crushes `splitk64x64` for long slots!
+            var slot_splits: [MuseMetalSession.MAX_BATCH_SLOTS]usize = @splat(1);
+            var slot_use_split64x64: [MuseMetalSession.MAX_BATCH_SLOTS]bool = @splat(false);
+            var slot_po_off: [MuseMetalSession.MAX_BATCH_SLOTS]u64 = @splat(0);
+            var slot_ml_off: [MuseMetalSession.MAX_BATCH_SLOTS]u64 = @splat(0);
+            var any_slot_splitk = false;
+            var all_same_splits = true;
+            var common_splits: usize = 1;
             if (can_nax_sdpa) {
-                var max_eff_kv: usize = 0;
-                var min_len: usize = std.math.maxInt(usize);
+                const target_per_slot = @max(@as(usize, 20), (160 + b_len - 1) / b_len);
+                var sum_partial_rows: usize = 0;
                 for (0..b_len) |bi| {
-                    const eff = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
-                    if (eff > max_eff_kv) max_eff_kv = eff;
-                    if (lens[bi] < min_len) min_len = lens[bi];
+                    const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
+                    const u64x64 = (can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512);
+                    slot_use_split64x64[bi] = u64x64;
+                    const sp = self.chooseNaxSdpaSplits(lens[bi], lens[bi] * b_len, slot_eff_kv, target_per_slot, u64x64);
+                    slot_splits[bi] = sp;
+                    sum_partial_rows += lens[bi] * sp;
                 }
-                const target_per_slot = @max(@as(usize, 16), (160 + b_len - 1) / b_len);
-                batch_splits = self.chooseNaxSdpaSplits(min_len, total_m, max_eff_kv, target_per_slot, can_splitk64x64 and min_len >= 3 and max_eff_kv >= 512);
+                while (sum_partial_rows > self.sdpa_partial_budget) {
+                    var max_bi: usize = 0;
+                    var max_sp: usize = 1;
+                    for (0..b_len) |bi| {
+                        if (slot_splits[bi] > max_sp) {
+                            max_sp = slot_splits[bi];
+                            max_bi = bi;
+                        }
+                    }
+                    if (max_sp <= 1) break;
+                    const new_sp = @max(@as(usize, 1), max_sp / 2);
+                    sum_partial_rows -= lens[max_bi] * (max_sp - new_sp);
+                    slot_splits[max_bi] = new_sp;
+                }
+                var cur_partial_rows: u64 = 0;
+                const head_po_bytes: u64 = @intCast(mc.num_attention_heads * mc.head_dim * @sizeOf(f32));
+                const head_ml_bytes: u64 = @intCast(mc.num_attention_heads * @sizeOf(f32));
+                common_splits = slot_splits[0];
+                for (0..b_len) |bi| {
+                    if (slot_splits[bi] > 1) any_slot_splitk = true;
+                    if (slot_splits[bi] != common_splits) all_same_splits = false;
+                    slot_po_off[bi] = cur_partial_rows * head_po_bytes;
+                    slot_ml_off[bi] = cur_partial_rows * head_ml_bytes;
+                    if (slot_splits[bi] > 1) {
+                        cur_partial_rows += @intCast(lens[bi] * slot_splits[bi]);
+                    }
+                }
             }
 
             // 2b. Per-slot QK-RMSNorm + RoPE + KV write (disjoint buffers -> execute concurrently!)
@@ -2091,8 +2401,7 @@ pub const MuseMetalSession = struct {
                 const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                 const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
                 const kv_off: u64 = @intCast(row_off[bi] * kv_dim * @sizeOf(f32));
-                const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
-                const slot_use_64x64 = (can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512) or (can_prefill64x64 and batch_splits == 1 and lens[bi] >= 64);
+                const slot_use_64x64 = slot_use_split64x64[bi] or (can_prefill64x64 and slot_splits[bi] == 1 and lens[bi] >= 64);
                 if (slot_use_64x64) {
                     const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                     try self.muse_k.encodeQkNormRopeKvWriteQ16(
@@ -2144,18 +2453,16 @@ pub const MuseMetalSession = struct {
             }
             enc.memoryBarrier();
 
-            // 2c. Per-slot Causal GQA SDPA (all B slots execute concurrently!)
+            // 2c. Per-slot Causal GQA SDPA (all B slots execute concurrently with independent per-slot splits!)
             var did_fused_gate = false;
             if (can_nax_sdpa) {
-                if (batch_splits > 1) {
-                    const po_row_bytes: u64 = @intCast(mc.num_attention_heads * batch_splits * mc.head_dim * @sizeOf(f32));
-                    const ml_row_bytes: u64 = @intCast(mc.num_attention_heads * batch_splits * @sizeOf(f32));
-                    for (slot_indices, 0..) |si, bi| {
-                        const lk = &self.batch_slots[si].?.kv[li];
-                        const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                        const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                        const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
-                        if (can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512) {
+                for (slot_indices, 0..) |si, bi| {
+                    const lk = &self.batch_slots[si].?.kv[li];
+                    const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                    const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                    const sp = slot_splits[bi];
+                    if (sp > 1) {
+                        if (slot_use_split64x64[bi]) {
                             const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                             try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
                                 &enc,
@@ -2164,9 +2471,9 @@ pub const MuseMetalSession = struct {
                                 BufferSlice.whole(&lk.v_cache),
                                 ks_slice,
                                 vs_slice,
-                                BufferSlice.at(&self.sdpa_partial_out, @as(u64, @intCast(row_off[bi])) * po_row_bytes),
-                                BufferSlice.at(&self.sdpa_partial_m, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
-                                BufferSlice.at(&self.sdpa_partial_l, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                                BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
                                 lens[bi],
                                 slot_pos[bi],
                                 mc.num_attention_heads,
@@ -2174,7 +2481,7 @@ pub const MuseMetalSession = struct {
                                 lk.cap,
                                 if (is_sliding) mc.sliding_window else 0,
                                 self.kv_format,
-                                batch_splits,
+                                sp,
                             );
                         } else {
                             const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
@@ -2185,9 +2492,9 @@ pub const MuseMetalSession = struct {
                                 BufferSlice.whole(&lk.v_cache),
                                 ks_slice,
                                 vs_slice,
-                                BufferSlice.at(&self.sdpa_partial_out, @as(u64, @intCast(row_off[bi])) * po_row_bytes),
-                                BufferSlice.at(&self.sdpa_partial_m, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
-                                BufferSlice.at(&self.sdpa_partial_l, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                                BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
                                 lens[bi],
                                 slot_pos[bi],
                                 mc.num_attention_heads,
@@ -2195,64 +2502,12 @@ pub const MuseMetalSession = struct {
                                 lk.cap,
                                 if (is_sliding) mc.sliding_window else 0,
                                 self.kv_format,
-                                batch_splits,
+                                sp,
                             );
                         }
-                    }
-                    enc.memoryBarrier();
-                    if (can_fuse_rgf) {
-                        if (use_i8) {
-                            try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
-                                &enc,
-                                BufferSlice.whole(&self.sdpa_partial_out),
-                                BufferSlice.whole(&self.sdpa_partial_m),
-                                BufferSlice.whole(&self.sdpa_partial_l),
-                                BufferSlice.whole(&self.gate_buf),
-                                BufferSlice.whole(&self.x_i8_buf),
-                                BufferSlice.whole(&self.x_sc_buf),
-                                total_m,
-                                mc.num_attention_heads,
-                                mc.head_dim,
-                                batch_splits,
-                                HINT8_SEED,
-                            );
-                        } else {
-                            try self.muse_k.encodeSdpaReduceGateFwhtF32(
-                                &enc,
-                                BufferSlice.whole(&self.sdpa_partial_out),
-                                BufferSlice.whole(&self.sdpa_partial_m),
-                                BufferSlice.whole(&self.sdpa_partial_l),
-                                BufferSlice.whole(&self.gate_buf),
-                                BufferSlice.whole(&self.x_rot_buf),
-                                total_m,
-                                mc.num_attention_heads,
-                                mc.head_dim,
-                                batch_splits,
-                                HINT8_SEED,
-                            );
-                        }
-                        did_fused_gate = true;
                     } else {
-                        try self.muse_k.encodeSdpaReduce(
-                            &enc,
-                            BufferSlice.whole(&self.sdpa_partial_out),
-                            BufferSlice.whole(&self.sdpa_partial_m),
-                            BufferSlice.whole(&self.sdpa_partial_l),
-                            BufferSlice.whole(&self.attn_out_buf),
-                            total_m,
-                            mc.num_attention_heads,
-                            mc.head_dim,
-                            batch_splits,
-                        );
-                    }
-                } else {
-                    for (slot_indices, 0..) |si, bi| {
-                        const lk = &self.batch_slots[si].?.kv[li];
-                        const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                        const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                         const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                        const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
-                        if ((can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512) or (lens[bi] >= 64 and can_prefill64x64)) {
+                        if (slot_use_split64x64[bi] or (lens[bi] >= 64 and can_prefill64x64)) {
                             const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
                             try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
                                 &enc,
@@ -2304,6 +2559,157 @@ pub const MuseMetalSession = struct {
                                 if (is_sliding) mc.sliding_window else 0,
                                 self.kv_format,
                             );
+                        }
+                    }
+                }
+                if (any_slot_splitk) {
+                    enc.memoryBarrier();
+                    if (all_same_splits and common_splits > 1) {
+                        if (can_fuse_rgf) {
+                            if (use_i8) {
+                                if (total_m < 40 and common_splits >= 4) {
+                                    try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
+                                        &enc,
+                                        BufferSlice.whole(&self.sdpa_partial_out),
+                                        BufferSlice.whole(&self.sdpa_partial_m),
+                                        BufferSlice.whole(&self.sdpa_partial_l),
+                                        BufferSlice.whole(&self.gate_buf),
+                                        BufferSlice.whole(&self.x_rot_buf),
+                                        BufferSlice.whole(&self.part_amax_buf),
+                                        BufferSlice.whole(&self.x_i8_buf),
+                                        BufferSlice.whole(&self.x_sc_buf),
+                                        total_m,
+                                        mc.num_attention_heads,
+                                        mc.head_dim,
+                                        common_splits,
+                                        HINT8_SEED,
+                                    );
+                                } else {
+                                    try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                        &enc,
+                                        BufferSlice.whole(&self.sdpa_partial_out),
+                                        BufferSlice.whole(&self.sdpa_partial_m),
+                                        BufferSlice.whole(&self.sdpa_partial_l),
+                                        BufferSlice.whole(&self.gate_buf),
+                                        BufferSlice.whole(&self.x_i8_buf),
+                                        BufferSlice.whole(&self.x_sc_buf),
+                                        total_m,
+                                        mc.num_attention_heads,
+                                        mc.head_dim,
+                                        common_splits,
+                                        HINT8_SEED,
+                                    );
+                                }
+                            } else {
+                                try self.muse_k.encodeSdpaReduceGateFwhtF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.sdpa_partial_out),
+                                    BufferSlice.whole(&self.sdpa_partial_m),
+                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.gate_buf),
+                                    BufferSlice.whole(&self.x_rot_buf),
+                                    total_m,
+                                    mc.num_attention_heads,
+                                    mc.head_dim,
+                                    common_splits,
+                                    HINT8_SEED,
+                                );
+                            }
+                            did_fused_gate = true;
+                        } else {
+                            try self.muse_k.encodeSdpaReduce(
+                                &enc,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_m),
+                                BufferSlice.whole(&self.sdpa_partial_l),
+                                BufferSlice.whole(&self.attn_out_buf),
+                                total_m,
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                common_splits,
+                            );
+                        }
+                    } else {
+                        // Heterogeneous per-slot splits: run disjoint per-slot reduce+gate+FWHT concurrently!
+                        if (can_fuse_rgf) {
+                            for (0..b_len) |bi| {
+                                const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                                const q_i8_off: u64 = @intCast(row_off[bi] * q_dim);
+                                const sc_off: u64 = @intCast(row_off[bi] * @sizeOf(f32));
+                                if (slot_splits[bi] > 1) {
+                                    if (use_i8) {
+                                        try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                            &enc,
+                                            BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                            BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                            BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                            BufferSlice.at(&self.gate_buf, q_f32_off),
+                                            BufferSlice.at(&self.x_i8_buf, q_i8_off),
+                                            BufferSlice.at(&self.x_sc_buf, sc_off),
+                                            lens[bi],
+                                            mc.num_attention_heads,
+                                            mc.head_dim,
+                                            slot_splits[bi],
+                                            HINT8_SEED,
+                                        );
+                                    } else {
+                                        try self.muse_k.encodeSdpaReduceGateFwhtF32(
+                                            &enc,
+                                            BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                            BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                            BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                            BufferSlice.at(&self.gate_buf, q_f32_off),
+                                            BufferSlice.at(&self.x_rot_buf, q_f32_off),
+                                            lens[bi],
+                                            mc.num_attention_heads,
+                                            mc.head_dim,
+                                            slot_splits[bi],
+                                            HINT8_SEED,
+                                        );
+                                    }
+                                } else {
+                                    if (use_i8) {
+                                        try self.int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(
+                                            &enc,
+                                            BufferSlice.at(&self.attn_out_buf, q_f32_off),
+                                            BufferSlice.at(&self.gate_buf, q_f32_off),
+                                            BufferSlice.at(&self.x_i8_buf, q_i8_off),
+                                            BufferSlice.at(&self.x_sc_buf, sc_off),
+                                            lens[bi],
+                                            q_dim,
+                                            HINT8_SEED,
+                                        );
+                                    } else {
+                                        try self.int8_k.encodeSigmoidGateRotateHint8B256(
+                                            &enc,
+                                            BufferSlice.at(&self.attn_out_buf, q_f32_off),
+                                            BufferSlice.at(&self.gate_buf, q_f32_off),
+                                            BufferSlice.at(&self.x_rot_buf, q_f32_off),
+                                            lens[bi],
+                                            q_dim,
+                                            HINT8_SEED,
+                                        );
+                                    }
+                                }
+                            }
+                            did_fused_gate = true;
+                        } else {
+                            for (0..b_len) |bi| {
+                                if (slot_splits[bi] > 1) {
+                                    const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                                    try self.muse_k.encodeSdpaReduce(
+                                        &enc,
+                                        BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                        BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                        BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                        BufferSlice.at(&self.attn_out_buf, q_f32_off),
+                                        lens[bi],
+                                        mc.num_attention_heads,
+                                        mc.head_dim,
+                                        slot_splits[bi],
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -2457,7 +2863,6 @@ pub const MuseMetalSession = struct {
                 }
                 enc.memoryBarrier();
             }
-            const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) 64 else 16;
             const use_fused_lm_argmax = (post_op == .argmax and
                 logits_use_nax and
                 compute_logits_rows <= max_fused_lm_rows and
@@ -2670,6 +3075,20 @@ pub const MuseMetalSession = struct {
         try self.runChunkForKv(self.kv, &self.pos, tokens, if (compute_logits) 1 else 0, .logits, self.num_tap_layers > 0, null, null, 0);
         if (!compute_logits) return null;
         return (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size];
+    }
+
+    /// Submits a non-final, non-tapped prefill chunk asynchronously (2-deep double-buffered CB
+    /// pipeline) so CPU encoding overlaps GPU execution with zero inter-chunk sync bubbles.
+    pub fn prefillChunkAsync(self: *MuseMetalSession, tokens: []const u32) !void {
+        const can_async = (self.num_tap_layers == 0);
+        try self.runChunkForKvImpl(self.kv, &self.pos, tokens, 0, .logits, false, null, null, 0, can_async);
+    }
+
+    /// Fast greedy prefill chunk returning GPU argmax token ID directly (uses fused `lm_head_argmax`
+    /// without writing 808 KB FP32 logits or scanning on CPU).
+    pub fn prefillChunkGreedy(self: *MuseMetalSession, tokens: []const u32) !u32 {
+        try self.runChunkForKv(self.kv, &self.pos, tokens, 1, .argmax, self.num_tap_layers > 0, null, null, 0);
+        return (try self.argmax_out_buf.asSliceConst(u32))[0];
     }
 
     pub fn prefillSlotChunk(self: *MuseMetalSession, slot_idx: usize, tokens: []const u32, compute_logits: bool) !?[]const f32 {
@@ -2886,12 +3305,16 @@ pub const MuseMetalSession = struct {
 
     pub fn prefill(self: *MuseMetalSession, tokens: []const u32) ![]const f32 {
         if (tokens.len == 0) return error.EmptyPrompt;
+        try self.ensureGlobalKvCapacity(self.pos + tokens.len);
+        errdefer self.waitInFlightPrefill() catch {};
         var off: usize = 0;
         var last_logits: []const f32 = &.{};
         while (off < tokens.len) {
             const take = @min(tokens.len - off, self.max_batch);
             const is_last = (off + take == tokens.len);
-            if (try self.prefillChunk(tokens[off .. off + take], is_last)) |l| {
+            if (!is_last and self.num_tap_layers == 0) {
+                try self.prefillChunkAsync(tokens[off .. off + take]);
+            } else if (try self.prefillChunk(tokens[off .. off + take], is_last)) |l| {
                 last_logits = l;
             }
             off += take;
@@ -2915,17 +3338,44 @@ pub const MuseMetalSession = struct {
         var total_img_tokens: usize = 0;
         for (images) |*img| total_img_tokens += img.num_tokens;
 
-        var all_img_embeds = try self.device.allocShared(total_img_tokens * mc.hidden_size * @sizeOf(f32));
-        defer all_img_embeds.deinit();
-        const dst_f32 = try all_img_embeds.asSliceMut(f32);
-        var img_cursor: usize = 0;
-        for (images) |*img| {
-            var enc_buf = try vision_mod.encodeImageMetal(self.device, self.muse_k, self.int8_k, self.weights, img);
-            defer enc_buf.deinit();
-            const src_f32 = try enc_buf.asSliceConst(f32);
-            const elems = img.num_tokens * mc.hidden_size;
-            @memcpy(dst_f32[img_cursor * mc.hidden_size ..][0..elems], src_f32[0..elems]);
-            img_cursor += img.num_tokens;
+        // Reuse persistent per-session ViT scratch buffers (zero per-image alloc/dealloc churn & zero CPU memcpy!).
+        var multi_img_embeds: ?Buffer = null;
+        defer if (multi_img_embeds) |*b| b.deinit();
+        var img_buf_ptr: *const Buffer = undefined;
+
+        if (images.len == 1) {
+            const img = &images[0];
+            try self.vision_scratch.ensureCapacity(self.device, mc, img.num_patches, img.num_tokens, img.patch_in);
+            try vision_mod.encodeImageMetalInto(
+                self.device,
+                self.muse_k,
+                self.int8_k,
+                self.weights,
+                img,
+                &self.vision_scratch,
+                BufferSlice.whole(&self.vision_scratch.out_buf.?),
+            );
+            img_buf_ptr = &self.vision_scratch.out_buf.?;
+        } else {
+            multi_img_embeds = try self.device.allocPrivate(total_img_tokens * mc.hidden_size * @sizeOf(f32));
+            var img_cursor: usize = 0;
+            for (images) |*img| {
+                const dst_slice = BufferSlice.at(
+                    &multi_img_embeds.?,
+                    @as(u64, @intCast(img_cursor * mc.hidden_size * @sizeOf(f32))),
+                );
+                try vision_mod.encodeImageMetalInto(
+                    self.device,
+                    self.muse_k,
+                    self.int8_k,
+                    self.weights,
+                    img,
+                    &self.vision_scratch,
+                    dst_slice,
+                );
+                img_cursor += img.num_tokens;
+            }
+            img_buf_ptr = &multi_img_embeds.?;
         }
 
         var slot_scratch = try self.allocator.alloc(u32, self.max_batch);
@@ -2958,7 +3408,7 @@ pub const MuseMetalSession = struct {
                 .logits,
                 want_taps,
                 if (chunk_slots > 0) slot_scratch[0..chunk_slots] else null,
-                if (chunk_slots > 0) &all_img_embeds else null,
+                if (chunk_slots > 0) img_buf_ptr else null,
                 img_tok_consumed,
             );
             img_tok_consumed += chunk_slots;
@@ -2991,6 +3441,8 @@ pub const MuseMetalSession = struct {
         df_opt: ?*qwen38.dflash2.DFlash2MetalSession,
     ) ![]const f32 {
         if (prompt_tokens.len == 0) return error.EmptyPrompt;
+        try self.ensureGlobalKvCapacity(self.pos + prompt_tokens.len);
+        errdefer self.waitInFlightPrefill() catch {};
         const mc = &self.weights.config;
         var off: usize = 0;
         var last_logits: []const f32 = &.{};
@@ -2999,7 +3451,18 @@ pub const MuseMetalSession = struct {
             const chunk_end = off + take;
             const is_last = (chunk_end == prompt_tokens.len);
             const want_taps = if (df_opt) |df| (chunk_end > (prompt_tokens.len -| df.ring_cap)) else false;
-            try self.runChunkForKv(self.kv, &self.pos, prompt_tokens[off..chunk_end], if (is_last) 1 else 0, .logits, want_taps, null, null, 0);
+            try self.runChunkForKvImpl(
+                self.kv,
+                &self.pos,
+                prompt_tokens[off..chunk_end],
+                if (is_last) 1 else 0,
+                .logits,
+                want_taps,
+                null,
+                null,
+                0,
+                !is_last and !want_taps,
+            );
             if (is_last) {
                 last_logits = (try self.logits_buf.asSliceConst(f32))[0..mc.vocab_size];
             }
