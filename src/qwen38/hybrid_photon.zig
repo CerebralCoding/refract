@@ -1952,7 +1952,7 @@ const HybridVerifySnapshot = struct {
     saved_pos: usize = 0,
     saved_chunk_fill: usize = 0,
     saved_active_chunk_idx: usize = 0,
-    verify_tokens: [16]u32 = @splat(0),
+    verify_tokens: [17]u32 = @splat(0),
     last_verify_m: usize = 0,
     valid: bool = false,
 
@@ -2050,7 +2050,7 @@ pub const Qwen38HybridPhotonSession = struct {
     pub const MAX_TAP_LAYERS: usize = 8;
     pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
     pub const MAX_BATCH_SLOTS: usize = 8;
-    pub const MAX_BATCH_VERIFY_M: usize = 16;
+    pub const MAX_BATCH_VERIFY_M: usize = 17;
     pub const MAIN_INIT_KV: usize = 4096;
     pub const BATCH_SLOT_INIT_KV: usize = 2048;
     pub const TOPK_SPLITV_SPLITS: usize = metal_mod.TOPK_SPLITV_SPLITS;
@@ -2070,6 +2070,9 @@ pub const Qwen38HybridPhotonSession = struct {
         kv_cap: usize = 0,
         pending_gdn_zero: bool = true,
         pending_gdn_replay_count: usize = 0,
+        pending_gdn_replay_compact: bool = false,
+        gdn_cap_slot: u1 = 0,
+        last_verify_dvsplit: bool = false,
         last_verify_ping_pong: bool = false,
         last_verify_m: usize = 0,
         gdn_pool: metal_mod.GdnStatePool,
@@ -2125,6 +2128,9 @@ pub const Qwen38HybridPhotonSession = struct {
 
     // Reusable GPU scratch sized for up to `max_batch_chunk` tokens
     tok_buf: Buffer, // [max_batch] u32 shared
+    tok_buf_alt: Buffer, // [max_batch] u32 shared (double-buffered for 2-deep async prefill!)
+    tok_buf_idx: u1 = 0,
+    in_flight_prefill_cmd: ?metal.CommandBuffer = null,
     hidden_a: Buffer, // [max_batch, D] f32
     hidden_b: Buffer, // [max_batch, D] f32
     normed: Buffer, // [max(max_batch, R_1), D] f32
@@ -2163,6 +2169,9 @@ pub const Qwen38HybridPhotonSession = struct {
     hybrid_snapshot: ?HybridVerifySnapshot = null,
     pending_snapshot_capture: bool = false,
     pending_gdn_replay_count: usize = 0,
+    pending_gdn_replay_compact: bool = false,
+    gdn_cap_slot: u1 = 0,
+    last_verify_dvsplit: bool = false,
     last_verify_ping_pong: bool = false,
     // Separate lazy prompt-boundary checkpoints (`.exact` mode only, isolated from `hybrid_snapshot`).
     // Budgeted self-contained Full-Attn KV snapshots (`prefix_full_kv`) allow O(1) GPU-blit restore
@@ -2279,7 +2288,7 @@ pub const Qwen38HybridPhotonSession = struct {
         const d = cfg.hidden_size;
         const ff = cfg.intermediate_size;
         const max_chunks = @max(@as(usize, 1), (max_seq + hcfg.coarse_chunk_size - 1) / hcfg.coarse_chunk_size);
-        const clamped_verify: usize = @max(@as(usize, 1), @min(max_verify_tokens, @as(usize, 16)));
+        const clamped_verify: usize = @max(@as(usize, 1), @min(max_verify_tokens, @as(usize, 17)));
         const min_batch: usize = @max(@max(hcfg.coarse_chunk_size, clamped_verify), @as(usize, 16));
         const capped_req: usize = @min(@max(max_prefill_chunk, min_batch), @max(max_seq, min_batch));
         const max_batch: usize = @max(min_batch, capped_req);
@@ -2388,6 +2397,8 @@ pub const Qwen38HybridPhotonSession = struct {
 
         var tok_buf = try device.allocShared(max_batch * @sizeOf(u32));
         errdefer tok_buf.deinit();
+        var tok_buf_alt = try device.allocShared(max_batch * @sizeOf(u32));
+        errdefer tok_buf_alt.deinit();
         var hidden_a = try device.allocPrivate(max_batch * d * @sizeOf(f32));
         errdefer hidden_a.deinit();
         var hidden_b = try device.allocPrivate(max_batch * d * @sizeOf(f32));
@@ -2506,6 +2517,7 @@ pub const Qwen38HybridPhotonSession = struct {
             .lower_staging = lower_staging,
             .chunk_accum_gpu = chunk_accum_gpu,
             .tok_buf = tok_buf,
+            .tok_buf_alt = tok_buf_alt,
             .hidden_a = hidden_a,
             .hidden_b = hidden_b,
             .normed = normed,
@@ -2555,6 +2567,7 @@ pub const Qwen38HybridPhotonSession = struct {
     }
 
     pub fn deinit(self: *Qwen38HybridPhotonSession) void {
+        self.waitInFlightPrefill() catch {};
         if (self.batch_splitk_partial_ml) |*b| b.deinit();
         if (self.batch_splitk_partial_out) |*b| b.deinit();
         if (self.batch_argmax_out) |*b| b.deinit();
@@ -2616,6 +2629,7 @@ pub const Qwen38HybridPhotonSession = struct {
         self.normed.deinit();
         self.hidden_b.deinit();
         self.hidden_a.deinit();
+        self.tok_buf_alt.deinit();
         self.tok_buf.deinit();
         self.chunk_accum_gpu.deinit();
         if (self.lower_staging) |*ls| ls.deinit();
@@ -2634,7 +2648,24 @@ pub const Qwen38HybridPhotonSession = struct {
         self.fast_kernels.deinit();
     }
 
+    inline fn curTokBuf(self: *Qwen38HybridPhotonSession) *Buffer {
+        return if (self.tok_buf_idx == 0) &self.tok_buf else &self.tok_buf_alt;
+    }
+
+    /// Waits for any asynchronously submitted prefill command buffer (`prefillChunkAsync`) to complete.
+    pub fn waitInFlightPrefill(self: *Qwen38HybridPhotonSession) MetalError!void {
+        if (self.in_flight_prefill_cmd) |*prev| {
+            defer {
+                prev.deinit();
+                self.in_flight_prefill_cmd = null;
+            }
+            _ = try prev.wait(null, "qwen38_prefill_async");
+        }
+    }
+
     pub fn reset(self: *Qwen38HybridPhotonSession) MetalRuntimeError!void {
+        try self.waitInFlightPrefill();
+        self.tok_buf_idx = 0;
         self.pos = 0;
         self.mrope_pos_offset = 0;
         self.chunk_fill = 0;
@@ -2645,6 +2676,9 @@ pub const Qwen38HybridPhotonSession = struct {
         self.mtp_prefill_rows = 0;
         self.pending_snapshot_capture = false;
         self.pending_gdn_replay_count = 0;
+        self.pending_gdn_replay_compact = false;
+        self.gdn_cap_slot = 0;
+        self.last_verify_dvsplit = false;
         self.last_verify_ping_pong = false;
         self.pending_gdn_zero = true;
         @memset(try self.chunk_accum_gpu.asBytesMut(), 0);
@@ -2730,30 +2764,45 @@ pub const Qwen38HybridPhotonSession = struct {
     }
 
     fn flushPendingGdnReplay(self: *Qwen38HybridPhotonSession) MetalRuntimeError!void {
+        try self.waitInFlightPrefill();
         if (self.pending_gdn_replay_count == 0) return;
         const snap = &(self.hybrid_snapshot orelse {
             self.pending_gdn_replay_count = 0;
+            self.pending_gdn_replay_compact = false;
             return;
         });
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
-        try snap.gdn.encodeReplayPendingInPlace(
-            &enc,
-            self.qwen38_kernels,
-            self.weights,
-            &self.gdn_pool,
-            self.pending_gdn_replay_count,
-        );
+        if (self.pending_gdn_replay_compact) {
+            try snap.gdn.encodeCommitCompactReplayInPlace(
+                &enc,
+                self.qwen38_kernels,
+                self.weights,
+                &self.gdn_pool,
+                self.pending_gdn_replay_count,
+                self.gdn_cap_slot,
+            );
+        } else {
+            try snap.gdn.encodeReplayPendingInPlace(
+                &enc,
+                self.qwen38_kernels,
+                self.weights,
+                &self.gdn_pool,
+                self.pending_gdn_replay_count,
+            );
+        }
         enc.end();
         _ = try cmd.commitAndWait(null, "qwen38_gdn_flush_replay");
         self.pending_gdn_replay_count = 0;
+        self.pending_gdn_replay_compact = false;
     }
 
     /// Defers the GPU-to-GPU blit snapshot of all GDN states (and coarse prefix K/V + chunk accumulator
     /// in coarse mode) so it is fused at the start of the next forward/verify command buffer with zero extra sync!
     pub fn snapshotState(self: *Qwen38HybridPhotonSession) MetalRuntimeError!void {
+        try self.waitInFlightPrefill();
         self.commitPendingPingPongSwap();
         try self.ensureSpeculativeBuffers();
         const snap = &self.hybrid_snapshot.?;
@@ -2784,7 +2833,7 @@ pub const Qwen38HybridPhotonSession = struct {
 
         // Multi-chunk SWA + batched prefix refresh handles any crossed coarse chunk boundary
         // inside ONE single 64-layer forward pass (no double weight reads on M=4..8 verify!).
-        try self.runChunkInternal(tokens, true, .none, true, false, 0, &snap.gdn, null);
+        try self.runChunkInternal(tokens, true, .none, true, false, 0, &snap.gdn, null, false);
 
         snap.last_verify_m = tokens.len;
         snap.gdn.last_verify_m = tokens.len;
@@ -2823,7 +2872,7 @@ pub const Qwen38HybridPhotonSession = struct {
         }
         @memcpy(snap.verify_tokens[0..tokens.len], tokens);
 
-        try self.runChunkInternal(tokens, true, .argmax, true, true, 0, &snap.gdn, null);
+        try self.runChunkInternal(tokens, true, .argmax, true, true, 0, &snap.gdn, null, false);
 
         snap.last_verify_m = tokens.len;
         snap.gdn.last_verify_m = tokens.len;
@@ -2884,7 +2933,7 @@ pub const Qwen38HybridPhotonSession = struct {
             post_op.topk.freq_penalty = pen.freq_penalty;
         }
 
-        try self.runChunkInternal(tokens, true, post_op, true, false, 0, &snap.gdn, null);
+        try self.runChunkInternal(tokens, true, post_op, true, false, 0, &snap.gdn, null, false);
 
         snap.last_verify_m = tokens.len;
         snap.gdn.last_verify_m = tokens.len;
@@ -2955,7 +3004,7 @@ pub const Qwen38HybridPhotonSession = struct {
             post_op.topk_stats.freq_penalty = pen.freq_penalty;
         }
 
-        try self.runChunkInternal(tokens, true, post_op, true, false, 0, &snap.gdn, null);
+        try self.runChunkInternal(tokens, true, post_op, true, false, 0, &snap.gdn, null, false);
 
         snap.last_verify_m = tokens.len;
         snap.gdn.last_verify_m = tokens.len;
@@ -2975,6 +3024,7 @@ pub const Qwen38HybridPhotonSession = struct {
 
     /// Restores GDN states, SWA position, coarse prefix K/V, and chunk accumulator to `saved_pos + accepted_count`.
     pub fn restoreStateTo(self: *Qwen38HybridPhotonSession, accepted_count: usize) MetalRuntimeError!void {
+        try self.waitInFlightPrefill();
         const snap = &(self.hybrid_snapshot orelse return error.InvalidConfig);
         if (!snap.valid) return error.InvalidConfig;
         if (accepted_count > snap.last_verify_m) return error.ContextLengthExceeded;
@@ -2994,14 +3044,17 @@ pub const Qwen38HybridPhotonSession = struct {
             snap.gdn.valid = false;
             if (accepted_count == snap.last_verify_m and snap.last_verify_m > 0) {
                 self.commitPendingPingPongSwap();
+                self.last_verify_dvsplit = false;
                 return;
             }
             self.last_verify_ping_pong = false;
             if (accepted_count == 0) {
                 self.pos = snap.saved_pos;
+                self.last_verify_dvsplit = false;
                 return;
             }
             self.pending_gdn_replay_count = accepted_count;
+            self.pending_gdn_replay_compact = self.last_verify_dvsplit;
             self.pos = snap.saved_pos + accepted_count;
             return;
         }
@@ -3160,6 +3213,7 @@ pub const Qwen38HybridPhotonSession = struct {
         if (self.prefix_checkpoints[slot] == null) {
             self.prefix_checkpoints[slot] = try metal_mod.GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
         }
+        try self.waitInFlightPrefill();
         self.commitPendingPingPongSwap();
         try self.flushPendingGdnReplay();
         self.freePrefixFullKvAt(slot);
@@ -3244,6 +3298,7 @@ pub const Qwen38HybridPhotonSession = struct {
         if (self.hcfg.recall_mode != .exact or self.num_full_layers == 0) return;
         if (needed_pos > self.max_seq) return error.ContextLengthExceeded;
         if (needed_pos <= self.main_kv_cap) return;
+        try self.waitInFlightPrefill();
 
         const cfg = &self.weights.config;
         const eff_blk = self.hcfg.effectiveBlockSize();
@@ -3304,6 +3359,7 @@ pub const Qwen38HybridPhotonSession = struct {
         slot: usize,
         blit: *metal.BlitEncoder,
     ) MetalRuntimeError!void {
+        try self.waitInFlightPrefill();
         if (!self.canRestorePrefixCheckpointAt(slot)) return error.InvalidConfig;
         const ckpt = &(self.prefix_checkpoints[slot] orelse return error.InvalidConfig);
         if (self.prefix_full_kv[slot] != null) {
@@ -3339,6 +3395,9 @@ pub const Qwen38HybridPhotonSession = struct {
         self.mtp_prefill_rows = 0;
         self.pending_snapshot_capture = false;
         self.pending_gdn_replay_count = 0;
+        self.pending_gdn_replay_compact = false;
+        self.gdn_cap_slot = 0;
+        self.last_verify_dvsplit = false;
         self.last_verify_ping_pong = false;
         self.pending_gdn_zero = false;
         if (self.hybrid_snapshot) |*s| {
@@ -3415,7 +3474,8 @@ pub const Qwen38HybridPhotonSession = struct {
     }
 
     inline fn useSingleReadW8A8Pc(self: *const Qwen38HybridPhotonSession, m: usize, n: usize, k: usize) bool {
-        return m >= 17 and m <= 64 and (m <= 47 or n <= 16384) and (k % 128) == 0 and self.fast_kernels.hasW8A8PcSingleRead();
+        _ = n;
+        return m >= 17 and m <= 64 and (k % 128) == 0 and self.fast_kernels.hasW8A8PcSingleRead();
     }
 
     fn encodeW8A8PcMatmulOrSingleRead(
@@ -3660,32 +3720,55 @@ pub const Qwen38HybridPhotonSession = struct {
         self.chunk_fill = 0;
     }
 
+    /// Submits a single non-final, non-tapped prefill chunk asynchronously (2-deep double-buffered
+    /// command buffer pipeline) so CPU encoding overlaps with GPU execution and consecutive chunks
+    /// execute back-to-back with zero CPU-GPU sync bubbles. Call `waitInFlightPrefill()` (or any
+    /// synchronous decode/prefill/checkpoint method) before inspecting GPU outputs.
+    pub fn prefillChunkAsync(self: *Qwen38HybridPhotonSession, tokens: []const u32) MetalRuntimeError!void {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (tokens.len > self.max_batch_chunk) return error.ContextLengthExceeded;
+        if (self.pos + tokens.len > self.max_seq) return error.ContextLengthExceeded;
+        const can_async = (self.hcfg.recall_mode == .exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens);
+        try self.runChunkInternal(tokens, false, .none, false, false, 0, null, null, can_async);
+    }
+
     /// Macro-chunked multi-token prefill without running `lm_head` (for streaming prompt chunks
-    /// with hidden-state tap ingestion).
+    /// with hidden-state tap ingestion). Uses 2-deep async CB overlap on non-final `.exact` chunks.
     pub fn prefillNoLogits(self: *Qwen38HybridPhotonSession, tokens: []const u32) MetalRuntimeError!void {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (self.pos + tokens.len > self.max_seq) return error.ContextLengthExceeded;
-
-        var offset: usize = 0;
-        while (offset < tokens.len) {
-            const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
-            try self.runChunkInternal(tokens[offset .. offset + take], false, .none, false, false, 0, null, null);
-            offset += take;
+        if (self.hcfg.recall_mode == .exact) {
+            try self.ensureMainKvCapacity(self.pos + tokens.len, true);
         }
-    }
+        errdefer self.waitInFlightPrefill() catch {};
 
-    /// Macro-chunked multi-token prefill (up to `max_batch_chunk = 256` tokens = 16 coarse chunks
-    /// per single pass over the 64 `dec[1]` layers using `64x128` L2-swizzled `i8-nax16` GEMM!).
-    /// Returns borrowed FP32 logits `[vocab_size]` for the final prompt token.
-    pub fn prefill(self: *Qwen38HybridPhotonSession, tokens: []const u32) MetalRuntimeError![]const f32 {
-        if (tokens.len == 0) return error.EmptyPrompt;
-        if (self.pos + tokens.len > self.max_seq) return error.ContextLengthExceeded;
-
+        const can_async = (self.hcfg.recall_mode == .exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens);
         var offset: usize = 0;
         while (offset < tokens.len) {
             const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
             const is_last = (offset + take == tokens.len);
-            try self.runChunkInternal(tokens[offset .. offset + take], is_last, .none, false, false, 0, null, null);
+            try self.runChunkInternal(tokens[offset .. offset + take], false, .none, false, false, 0, null, null, !is_last and can_async);
+            offset += take;
+        }
+    }
+
+    /// Macro-chunked multi-token prefill (up to `max_batch_chunk = 1024` tokens per pass using
+    /// 2-deep double-buffered async CB submission on non-final `.exact` chunks).
+    /// Returns borrowed FP32 logits `[vocab_size]` for the final prompt token.
+    pub fn prefill(self: *Qwen38HybridPhotonSession, tokens: []const u32) MetalRuntimeError![]const f32 {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (self.pos + tokens.len > self.max_seq) return error.ContextLengthExceeded;
+        if (self.hcfg.recall_mode == .exact) {
+            try self.ensureMainKvCapacity(self.pos + tokens.len, true);
+        }
+        errdefer self.waitInFlightPrefill() catch {};
+
+        const can_async = (self.hcfg.recall_mode == .exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens);
+        var offset: usize = 0;
+        while (offset < tokens.len) {
+            const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
+            const is_last = (offset + take == tokens.len);
+            try self.runChunkInternal(tokens[offset .. offset + take], is_last, .none, false, false, 0, null, null, !is_last and can_async);
             offset += take;
         }
         return self.logits_buf.asSliceConst(f32);
@@ -3694,12 +3777,17 @@ pub const Qwen38HybridPhotonSession = struct {
     pub fn prefillGreedy(self: *Qwen38HybridPhotonSession, tokens: []const u32) MetalRuntimeError!u32 {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (self.pos + tokens.len > self.max_seq) return error.ContextLengthExceeded;
+        if (self.hcfg.recall_mode == .exact) {
+            try self.ensureMainKvCapacity(self.pos + tokens.len, true);
+        }
+        errdefer self.waitInFlightPrefill() catch {};
 
+        const can_async = (self.hcfg.recall_mode == .exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens);
         var offset: usize = 0;
         while (offset < tokens.len) {
             const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
             const is_last = (offset + take == tokens.len);
-            try self.runChunkInternal(tokens[offset .. offset + take], is_last, if (is_last) .argmax else .none, false, false, 0, null, null);
+            try self.runChunkInternal(tokens[offset .. offset + take], is_last, if (is_last) .argmax else .none, false, false, 0, null, null, !is_last and can_async);
             offset += take;
         }
         return (try self.argmax_out.asSliceConst(u32))[0];
@@ -3756,6 +3844,7 @@ pub const Qwen38HybridPhotonSession = struct {
                     .chunk_start = chunk_start,
                     .base_rope_pos = base_rope_pos,
                 },
+                false,
             );
             offset += take;
         }
@@ -3800,15 +3889,72 @@ pub const Qwen38HybridPhotonSession = struct {
     pub fn decodeStep(self: *Qwen38HybridPhotonSession, token_id: u32) MetalRuntimeError![]const f32 {
         if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
         const toks = [1]u32{token_id};
-        try self.runChunkInternal(&toks, true, .none, false, false, 0, null, null);
+        try self.runChunkInternal(&toks, true, .none, false, false, 0, null, null, false);
         return self.logits_buf.asSliceConst(f32);
     }
 
     pub fn decodeGreedy(self: *Qwen38HybridPhotonSession, token_id: u32) MetalRuntimeError!u32 {
         if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
         const toks = [1]u32{token_id};
-        try self.runChunkInternal(&toks, true, .argmax, false, true, 0, null, null);
+        try self.runChunkInternal(&toks, true, .argmax, false, true, 0, null, null, false);
         return (try self.argmax_out.asSliceConst(u32))[0];
+    }
+
+    /// Single-token decode with GPU Bitonic Split-V Top-K + full-vocab `sum_exp` (and optional GPU penalties).
+    /// Eliminates ~1 MB/step CPU FP32 logit scans on non-greedy single-stream decode!
+    pub fn decodeTopKWithSumExp(
+        self: *Qwen38HybridPhotonSession,
+        token_id: u32,
+        top_k: usize,
+        temperature: f32,
+        penalty_opt: ?VerifyPenaltySpec,
+    ) MetalRuntimeError!VerifyTopKStatsResult {
+        if (top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
+
+        try self.ensureVerifyTopKBuffersFor(1);
+        const tb = &self.verify_topk_bufs.?;
+        var post_op: metal_mod.PostVerifyOp = .{ .topk_stats = .{
+            .top_k = top_k,
+            .inv_temp = 1.0 / temperature,
+            .apply_penalties = false,
+            .num_base_pen = 0,
+            .num_draft_pen = 0,
+            .rep_penalty = 1.0,
+            .pres_penalty = 0.0,
+            .freq_penalty = 0.0,
+        } };
+        if (penalty_opt) |pen| {
+            if (pen.base_entries.len > MAX_GPU_PENALTY_BASE or pen.draft_entries.len > MAX_GPU_PENALTY_DRAFT) {
+                return error.InvalidConfig;
+            }
+            if (pen.base_entries.len > 0) {
+                const dst = try tb.pen_base.asSliceMut(PenEntry);
+                @memcpy(dst[0..pen.base_entries.len], pen.base_entries);
+            }
+            if (pen.draft_entries.len > 0) {
+                const dst = try tb.pen_draft.asSliceMut(DraftPenEntry);
+                @memcpy(dst[0..pen.draft_entries.len], pen.draft_entries);
+            }
+            post_op.topk_stats.apply_penalties = (pen.base_entries.len > 0 or pen.draft_entries.len > 0);
+            post_op.topk_stats.num_base_pen = pen.base_entries.len;
+            post_op.topk_stats.num_draft_pen = pen.draft_entries.len;
+            post_op.topk_stats.rep_penalty = pen.rep_penalty;
+            post_op.topk_stats.pres_penalty = pen.pres_penalty;
+            post_op.topk_stats.freq_penalty = pen.freq_penalty;
+        }
+
+        const toks = [1]u32{token_id};
+        try self.runChunkInternal(&toks, true, post_op, false, false, 0, null, null, false);
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0..top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0..top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..1],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..1],
+            .logits = try self.logits_buf.asSliceConst(f32),
+            .top_k = top_k,
+        };
     }
 
     fn runChunkInternal(
@@ -3821,14 +3967,19 @@ pub const Qwen38HybridPhotonSession = struct {
         verify_row_offset: usize,
         save_gdn_inputs: ?*const metal_mod.GdnVerifySnapshot,
         mm_input: ?metal_mod.MultimodalChunkInput,
+        async_submit: bool,
     ) MetalRuntimeError!void {
         const cfg = &self.weights.config;
         const seq_len = tokens.len;
         const d = cfg.hidden_size;
+        if (mm_input != null) {
+            try self.waitInFlightPrefill();
+        }
+        const tok_buf = self.curTokBuf();
         var total_ov_rows: usize = 0;
         if (mm_input) |mm| {
             total_ov_rows = try metal_mod.prepareMultimodalChunkHost(
-                try self.tok_buf.asSliceMut(u32),
+                try tok_buf.asSliceMut(u32),
                 try self.mrope_pos_buf.?.asSliceMut(u32),
                 try self.mm_embed_staging.?.asSliceMut(f32),
                 mm,
@@ -3840,7 +3991,7 @@ pub const Qwen38HybridPhotonSession = struct {
             for (tokens) |t| {
                 if (t >= cfg.vocab_size) return error.InvalidTokenId;
             }
-            @memcpy((try self.tok_buf.asSliceMut(u32))[0..seq_len], tokens);
+            @memcpy((try tok_buf.asSliceMut(u32))[0..seq_len], tokens);
         }
 
         const ff = cfg.intermediate_size;
@@ -3892,14 +4043,31 @@ pub const Qwen38HybridPhotonSession = struct {
         // swap its committed alt state into `layer_states` before proceeding.
         self.commitPendingPingPongSwap();
 
-        const use_gdn_ping_pong = (save_gdn_inputs != null and is_exact and d_k <= 128 and d_v <= 128 and seq_len <= 16 and !use_nax_f16);
+        const use_gdn_ping_pong = (save_gdn_inputs != null and is_exact and d_k <= 128 and d_v <= 128 and seq_len <= 17 and !use_nax_f16);
+        const use_dvsplit_pingpong = (use_gdn_ping_pong and d_k == 128 and d_v == 128 and ck == 4 and seq_len >= 2 and seq_len <= 17 and verify_row_offset == 0 and save_gdn_inputs.?.hasCompactReplay());
+        const use_dvsplit_inplace = (!use_gdn_ping_pong and d_k == 128 and d_v == 128 and ck == 4 and (seq_len == 1 or (seq_len <= 17 and !use_nax_f16)));
+        const use_dvsplit_gdn = use_dvsplit_pingpong or use_dvsplit_inplace;
+
         const capture_pending = self.pending_snapshot_capture;
         if (capture_pending and !use_gdn_ping_pong and self.pending_gdn_replay_count > 0) {
             try self.flushPendingGdnReplay();
         }
 
+        const read_cap_slot: u1 = self.gdn_cap_slot;
+        const write_cap_slot: u1 = read_cap_slot ^ 1;
+        const fused_replay_acc: usize = if (self.pending_gdn_replay_count > 0 and
+            self.pending_gdn_replay_compact and
+            self.pending_gdn_replay_count <= 16 and
+            use_dvsplit_gdn and
+            self.hybrid_snapshot != null and
+            self.hybrid_snapshot.?.gdn.hasCompactReplay())
+            self.pending_gdn_replay_count
+        else
+            0;
+
         var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
+        var cmd_owned = true;
+        defer if (cmd_owned) cmd.deinit();
         if (capture_pending and !use_gdn_ping_pong and self.pending_gdn_zero) {
             var zenc = try cmd.beginComputeEncoderConcurrent();
             errdefer zenc.end();
@@ -3938,13 +4106,33 @@ pub const Qwen38HybridPhotonSession = struct {
 
         if (self.pending_gdn_replay_count > 0) {
             if (self.hybrid_snapshot) |*snap| {
-                try snap.gdn.encodeReplayPendingInPlace(
-                    &enc,
-                    self.qwen38_kernels,
-                    self.weights,
-                    &self.gdn_pool,
-                    self.pending_gdn_replay_count,
-                );
+                if (fused_replay_acc > 0) {
+                    // Only commit conv_state before layer 0; SSM replay fuses in-register inside dv-split GDN!
+                    try snap.gdn.encodeConvCommitReplayInPlace(
+                        &enc,
+                        self.qwen38_kernels,
+                        self.weights,
+                        &self.gdn_pool,
+                        fused_replay_acc,
+                    );
+                } else if (self.pending_gdn_replay_compact) {
+                    try snap.gdn.encodeCommitCompactReplayInPlace(
+                        &enc,
+                        self.qwen38_kernels,
+                        self.weights,
+                        &self.gdn_pool,
+                        self.pending_gdn_replay_count,
+                        read_cap_slot,
+                    );
+                } else {
+                    try snap.gdn.encodeReplayPendingInPlace(
+                        &enc,
+                        self.qwen38_kernels,
+                        self.weights,
+                        &self.gdn_pool,
+                        self.pending_gdn_replay_count,
+                    );
+                }
             }
         }
 
@@ -3954,7 +4142,7 @@ pub const Qwen38HybridPhotonSession = struct {
                 self.photon_kernels,
                 self.qwen38_kernels,
                 &enc,
-                &self.tok_buf,
+                tok_buf,
                 self.weights,
                 &self.mm_embed_staging.?,
                 &self.hidden_a,
@@ -3967,7 +4155,7 @@ pub const Qwen38HybridPhotonSession = struct {
                 self.photon_kernels,
                 self.qwen38_kernels,
                 &enc,
-                BufferSlice.whole(&self.tok_buf),
+                BufferSlice.whole(tok_buf),
                 self.weights,
                 BufferSlice.whole(&self.hidden_a),
                 seq_len,
@@ -4148,7 +4336,148 @@ pub const Qwen38HybridPhotonSession = struct {
                     enc.memoryBarrier();
 
                     var gdn_f16: ?BufferSlice = null;
-                    if (use_gdn_ping_pong) {
+                    var gdn_fused_rot: bool = false;
+                    var gdn_fused_i8: bool = false;
+                    if (use_dvsplit_gdn) {
+                        const conv_base = self.gdn_pool.convSlice(st.lin_idx);
+                        const ssm_base = self.gdn_pool.ssmSlice(st.lin_idx);
+                        const rep_sk = if (fused_replay_acc > 0) self.hybrid_snapshot.?.gdn.capSkSlice(read_cap_slot, st.lin_idx) else qkv_dst;
+                        const rep_delta = if (fused_replay_acc > 0) self.hybrid_snapshot.?.gdn.capDeltaSlice(read_cap_slot, st.lin_idx) else qkv_dst;
+                        const rep_decay = if (fused_replay_acc > 0) self.hybrid_snapshot.?.gdn.capDecaySlice(read_cap_slot, st.lin_idx) else qkv_dst;
+
+                        if (use_dvsplit_pingpong) {
+                            const sn = save_gdn_inputs.?;
+                            const lin_k = sn.layer_to_lin_idx[li].?;
+                            try self.qwen38_kernels.encodeGdnConvStepMultiPingPongHd128DvSplit(
+                                &enc,
+                                qkv_dst,
+                                BufferSlice.whole(&w.conv1d),
+                                conv_base,
+                                sn.pool.convSlice(lin_k),
+                                a_dst,
+                                b_dst,
+                                BufferSlice.whole(&w.a_log),
+                                BufferSlice.whole(&w.dt_bias),
+                                ssm_base,
+                                sn.pool.ssmSlice(lin_k),
+                                BufferSlice.whole(&self.gdn_out),
+                                qkv_dst,
+                                sn.capSkSlice(write_cap_slot, lin_k),
+                                sn.capDeltaSlice(write_cap_slot, lin_k),
+                                sn.capDecaySlice(write_cap_slot, lin_k),
+                                rep_sk,
+                                rep_delta,
+                                rep_decay,
+                                seq_len,
+                                hk,
+                                hv,
+                                fused_replay_acc,
+                                1 | 2 | 4, // write_qk_conv | capture_replay | is_pingpong (qkv_dst is already sn.saved_qkv)
+                            );
+                        } else if (seq_len == 1) {
+                            try self.qwen38_kernels.encodeGdnConvStepM1Hd128DvSplit(
+                                &enc,
+                                qkv_dst,
+                                BufferSlice.whole(&w.conv1d),
+                                conv_base,
+                                conv_base,
+                                a_dst,
+                                b_dst,
+                                BufferSlice.whole(&w.a_log),
+                                BufferSlice.whole(&w.dt_bias),
+                                ssm_base,
+                                BufferSlice.whole(&self.gdn_out),
+                                rep_sk,
+                                rep_delta,
+                                rep_decay,
+                                hk,
+                                hv,
+                                fused_replay_acc,
+                                false, // update q/k conv_state concurrently after barrier (zero race!)
+                            );
+                        } else {
+                            try self.qwen38_kernels.encodeGdnConvStepMultiPingPongHd128DvSplit(
+                                &enc,
+                                qkv_dst,
+                                BufferSlice.whole(&w.conv1d),
+                                conv_base,
+                                conv_base,
+                                a_dst,
+                                b_dst,
+                                BufferSlice.whole(&w.a_log),
+                                BufferSlice.whole(&w.dt_bias),
+                                ssm_base,
+                                ssm_base,
+                                BufferSlice.whole(&self.gdn_out),
+                                qkv_dst,
+                                qkv_dst,
+                                qkv_dst,
+                                qkv_dst,
+                                rep_sk,
+                                rep_delta,
+                                rep_decay,
+                                seq_len,
+                                hk,
+                                hv,
+                                fused_replay_acc,
+                                0, // in-place: q/k conv_state committed concurrently after barrier
+                            );
+                        }
+                        enc.memoryBarrier();
+
+                        if (use_dvsplit_inplace) {
+                            try self.qwen38_kernels.encodeGdnConvCommitReplay(&enc, qkv_dst, conv_base, conv_base, seq_len, conv_dim, ck, 2 * hk * 128);
+                        }
+                        if (use_hint8_decode and (val_dim % 256) == 0) {
+                            try self.qwen38_kernels.encodeGdnNormGateFwhtF32(
+                                &enc,
+                                BufferSlice.whole(&self.gdn_out),
+                                BufferSlice.whole(&self.z_buf),
+                                BufferSlice.whole(&w.norm_weight),
+                                BufferSlice.whole(&self.hint8_x_rot.?),
+                                seq_len,
+                                hv,
+                                cfg.rms_norm_eps,
+                                w8_seed,
+                                0,
+                            );
+                            gdn_fused_rot = true;
+                        } else if (use_w8a8 and self.weights.w8a8_prefill.?.layers[li].linear_attention.out_proj.is_per_channel and (val_dim % 256) == 0 and (val_dim / 256) <= 32) {
+                            const w8_o_seed = self.weights.w8a8_prefill.?.layers[li].linear_attention.out_proj.seed;
+                            try self.qwen38_kernels.encodeGdnNormGateFwhtI8Pc(
+                                &enc,
+                                BufferSlice.whole(&self.gdn_out),
+                                BufferSlice.whole(&self.z_buf),
+                                BufferSlice.whole(&w.norm_weight),
+                                BufferSlice.whole(&self.w8a8_x_i8.?),
+                                BufferSlice.whole(&self.w8a8_x_scales.?),
+                                seq_len,
+                                hv,
+                                cfg.rms_norm_eps,
+                                w8_o_seed,
+                                0,
+                            );
+                            gdn_fused_i8 = true;
+                        } else {
+                            try self.qwen38_kernels.encodeGdnNormGateF32(
+                                &enc,
+                                BufferSlice.whole(&self.gdn_out),
+                                BufferSlice.whole(&self.z_buf),
+                                BufferSlice.whole(&w.norm_weight),
+                                BufferSlice.whole(&self.gdn_out),
+                                seq_len,
+                                hv,
+                                cfg.rms_norm_eps,
+                                0,
+                            );
+                        }
+                        enc.memoryBarrier();
+                        if (use_nax_f16 and !gdn_fused_rot and !gdn_fused_i8) {
+                            try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&self.gdn_out), BufferSlice.whole(&self.gdn_out_f16), seq_len * val_dim);
+                            enc.memoryBarrier();
+                            gdn_f16 = BufferSlice.whole(&self.gdn_out_f16);
+                        }
+                    } else if (use_gdn_ping_pong) {
                         const sn = save_gdn_inputs.?;
                         const lin_k = sn.layer_to_lin_idx[li].?;
                         try self.qwen38_kernels.encodeGdnConv1dSiluOut(&enc, qkv_dst, BufferSlice.whole(&w.conv1d), self.gdn_pool.convSlice(st.lin_idx), sn.pool.convSlice(lin_k), BufferSlice.whole(&self.qkv_conv_buf), seq_len, conv_dim, ck);
@@ -4187,8 +4516,10 @@ pub const Qwen38HybridPhotonSession = struct {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.gdn_out), x_rot, seq_len, val_dim, w8_seed);
-                        enc.memoryBarrier();
+                        if (!gdn_fused_rot) {
+                            try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.gdn_out), x_rot, seq_len, val_dim, w8_seed);
+                            enc.memoryBarrier();
+                        }
                         if (bank.out_proj.is_per_channel) {
                             try ik.encodeGemvHint8PcPreRotatedAddResidual(&enc, x_rot, bank.out_proj.weightsSlice(), bank.out_proj.scalesSlice(), null, cur_in, cur_out, seq_len, d, val_dim);
                         } else {
@@ -4213,7 +4544,13 @@ pub const Qwen38HybridPhotonSession = struct {
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        if (w8.out_proj.is_per_channel and self.useSingleReadW8A8Pc(seq_len, d, val_dim)) {
+                        if (gdn_fused_i8) {
+                            if (self.useSingleReadW8A8Pc(seq_len, d, val_dim)) {
+                                try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, val_dim);
+                            } else {
+                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, val_dim);
+                            }
+                        } else if (w8.out_proj.is_per_channel and self.useSingleReadW8A8Pc(seq_len, d, val_dim)) {
                             try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, seq_len, val_dim, w8.out_proj.seed);
                             enc.memoryBarrier();
                             try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, val_dim);
@@ -4430,14 +4767,25 @@ pub const Qwen38HybridPhotonSession = struct {
                     enc.memoryBarrier();
 
                     const fused_exact_i8_prep = (mm_input == null and is_exact and hd <= 256 and self.layer_states[li].full_attention.exact.format == .i8);
-                    // Keep TG-SRAM zero-spill 3-barrier gqa32 NAX SDPA on hot path (gqa64 spills cT_o0/cT_o1).
-                    const use_gqa64_nax_i8 = false;
+                    const kv_len_pre = self.pos + seq_len;
+                    const use_prefill_sdpa_pre = (seq_len >= 8) or (all_logits and seq_len >= 4 and kv_len_pre > 256);
+                    const dense_exact_pre = is_exact and (self.hcfg.recall_top_k >= DEFAULT_RECALL_TOP_K) and
+                        (self.hcfg.exact_dense_max_tokens > 0) and
+                        (kv_len_pre <= self.hcfg.exact_dense_max_tokens);
+                    const gqa_f = if (n_kv > 0) n_heads / n_kv else 0;
+                    const qf16_padded_rows = if (gqa_f > 0) std.mem.alignForward(usize, seq_len * gqa_f, 64) else 0;
+                    const qf16_fits = (n_kv * qf16_padded_rows * hd <= self.max_batch_chunk * q_dim);
+                    const can_bn32_nax_i8 = fused_exact_i8_prep and dense_exact_pre and hd == 256 and gqa_f > 0 and (n_heads % n_kv) == 0 and qf16_fits and self.fast_kernels.hasDenseSdpaHd256Bn32NaxI8();
+                    const use_bn32_m1_nax_i8 = can_bn32_nax_i8 and seq_len == 1 and gqa_f <= 16 and kv_len_pre >= 1024;
+                    const use_bn32_multi_nax_i8 = can_bn32_nax_i8 and seq_len >= 2;
+                    const use_gqa_f16_nax_i8 = use_bn32_m1_nax_i8 or use_bn32_multi_nax_i8;
+                    _ = use_prefill_sdpa_pre;
 
                     if (fused_exact_i8_prep) {
                         const st = &self.layer_states[li].full_attention.exact;
                         const base_pos = cpu_mod.effectiveRopePos(self.pos, self.mrope_pos_offset);
                         const q_src = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
-                        if (use_gqa64_nax_i8) {
+                        if (use_gqa_f16_nax_i8) {
                             try self.qwen38_kernels.encodeFullQPrepGqaF16(
                                 &enc,
                                 q_src,
@@ -4626,6 +4974,8 @@ pub const Qwen38HybridPhotonSession = struct {
                         }
                     }
 
+                    var sdpa_fused_rot_outer = false;
+                    var sdpa_fused_i8_outer = false;
                     if (is_exact) {
                         const st = &self.layer_states[li].full_attention.exact;
                         const kv_len = self.pos + seq_len;
@@ -4738,10 +5088,215 @@ pub const Qwen38HybridPhotonSession = struct {
                         // 3. Exact Dense NAX FlashAttention-2 (lossless) OR Quest Block-Sparse SDPA
                         const splitk_q_cap: usize = @max(self.max_verify_tokens, @as(usize, 7));
                         const splitk_total_q_splits: usize = exactSplitKTotalQSplits(self.max_verify_tokens);
+                        const can_fuse_merge_hint8 = (use_hint8_decode and (q_dim % 256) == 0 and hd == 256);
+                        const can_fuse_merge_w8a8_pc = (use_w8a8 and self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.is_per_channel and (q_dim % 256) == 0 and (q_dim / 256) <= 32 and hd == 256);
                         if (use_dense_exact) {
                             const total_blks = (kv_len + st.block_size - 1) / st.block_size;
-                            if (use_prefill_sdpa) {
-                                const use_prefill_splitk = (seq_len <= 16 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                            if (use_bn32_m1_nax_i8) {
+                                const max_decode_splits: usize = @max(@as(usize, 1), @min(@as(usize, 64), splitk_total_q_splits));
+                                const decode_splits: usize = @min(max_decode_splits, @max(@as(usize, 2), kv_len / 128));
+                                const part_out = BufferSlice.whole(&self.splitk_partial_out.?);
+                                const part_ml = BufferSlice.whole(&self.splitk_partial_ml.?);
+                                try self.fast_kernels.encodeDenseSdpaM1Hd256NaxSplitKI8Stage1(
+                                    &enc,
+                                    BufferSlice.whole(&self.attn_out_f16),
+                                    BufferSlice.whole(&st.k_fine),
+                                    BufferSlice.whole(&st.v_fine),
+                                    BufferSlice.whole(&st.k_scales.?),
+                                    BufferSlice.whole(&st.v_scales.?),
+                                    part_out,
+                                    part_ml,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv,
+                                    hd,
+                                    self.pos,
+                                    st.block_size,
+                                    st.padded_seq,
+                                    decode_splits,
+                                );
+                                enc.memoryBarrier();
+                                if (can_fuse_merge_hint8) {
+                                    try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtF32(
+                                        &enc,
+                                        part_out,
+                                        part_ml,
+                                        BufferSlice.whole(&self.gate_buf),
+                                        BufferSlice.whole(&self.hint8_x_rot.?),
+                                        1,
+                                        n_heads,
+                                        hd,
+                                        decode_splits,
+                                        w8_seed,
+                                        cfg.attn_output_gate,
+                                    );
+                                    sdpa_fused_rot_outer = true;
+                                } else if (can_fuse_merge_w8a8_pc) {
+                                    const w8_o_seed = self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.seed;
+                                    try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtI8Pc(
+                                        &enc,
+                                        part_out,
+                                        part_ml,
+                                        BufferSlice.whole(&self.gate_buf),
+                                        BufferSlice.whole(&self.w8a8_x_i8.?),
+                                        BufferSlice.whole(&self.w8a8_x_scales.?),
+                                        1,
+                                        n_heads,
+                                        hd,
+                                        decode_splits,
+                                        w8_o_seed,
+                                        cfg.attn_output_gate,
+                                    );
+                                    sdpa_fused_i8_outer = true;
+                                } else {
+                                    try self.fast_kernels.encodeSplitKMerge(&enc, part_out, part_ml, BufferSlice.whole(&self.attn_out), 1, n_heads, hd, decode_splits);
+                                }
+                                enc.memoryBarrier();
+                            } else if (use_bn32_multi_nax_i8) {
+                                const part_out = BufferSlice.whole(&self.splitk_partial_out.?);
+                                const part_ml = BufferSlice.whole(&self.splitk_partial_ml.?);
+                                if (seq_len <= 5) {
+                                    const max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
+                                    const splits: usize = if (kv_len < 384) 1 else @min(max_splits, @max(@as(usize, 2), kv_len / 256));
+                                    try self.fast_kernels.encodeDenseSdpaHd256Bm32Bn32SplitKNaxI8Stage1(
+                                        &enc,
+                                        BufferSlice.whole(&self.attn_out_f16),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        part_out,
+                                        part_ml,
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        splits,
+                                    );
+                                    enc.memoryBarrier();
+                                    if (can_fuse_merge_hint8) {
+                                        try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtF32(
+                                            &enc,
+                                            part_out,
+                                            part_ml,
+                                            BufferSlice.whole(&self.gate_buf),
+                                            BufferSlice.whole(&self.hint8_x_rot.?),
+                                            seq_len,
+                                            n_heads,
+                                            hd,
+                                            splits,
+                                            w8_seed,
+                                            cfg.attn_output_gate,
+                                        );
+                                        sdpa_fused_rot_outer = true;
+                                    } else if (can_fuse_merge_w8a8_pc) {
+                                        const w8_o_seed = self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.seed;
+                                        try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtI8Pc(
+                                            &enc,
+                                            part_out,
+                                            part_ml,
+                                            BufferSlice.whole(&self.gate_buf),
+                                            BufferSlice.whole(&self.w8a8_x_i8.?),
+                                            BufferSlice.whole(&self.w8a8_x_scales.?),
+                                            seq_len,
+                                            n_heads,
+                                            hd,
+                                            splits,
+                                            w8_o_seed,
+                                            cfg.attn_output_gate,
+                                        );
+                                        sdpa_fused_i8_outer = true;
+                                    } else {
+                                        try self.fast_kernels.encodeSplitKMerge(&enc, part_out, part_ml, BufferSlice.whole(&self.attn_out), seq_len, n_heads, hd, splits);
+                                    }
+                                    enc.memoryBarrier();
+                                } else {
+                                    const use_prefill_splitk = (seq_len <= 17 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                                    if (use_prefill_splitk) {
+                                        const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
+                                        const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
+                                        try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32SplitKNaxI8Stage1(
+                                            &enc,
+                                            BufferSlice.whole(&self.attn_out_f16),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            BufferSlice.whole(&st.k_scales.?),
+                                            BufferSlice.whole(&st.v_scales.?),
+                                            part_out,
+                                            part_ml,
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            verify_splits,
+                                        );
+                                        enc.memoryBarrier();
+                                        if (can_fuse_merge_hint8) {
+                                            try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtF32(
+                                                &enc,
+                                                part_out,
+                                                part_ml,
+                                                BufferSlice.whole(&self.gate_buf),
+                                                BufferSlice.whole(&self.hint8_x_rot.?),
+                                                seq_len,
+                                                n_heads,
+                                                hd,
+                                                verify_splits,
+                                                w8_seed,
+                                                cfg.attn_output_gate,
+                                            );
+                                            sdpa_fused_rot_outer = true;
+                                        } else if (can_fuse_merge_w8a8_pc) {
+                                            const w8_o_seed = self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.seed;
+                                            try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtI8Pc(
+                                                &enc,
+                                                part_out,
+                                                part_ml,
+                                                BufferSlice.whole(&self.gate_buf),
+                                                BufferSlice.whole(&self.w8a8_x_i8.?),
+                                                BufferSlice.whole(&self.w8a8_x_scales.?),
+                                                seq_len,
+                                                n_heads,
+                                                hd,
+                                                verify_splits,
+                                                w8_o_seed,
+                                                cfg.attn_output_gate,
+                                            );
+                                            sdpa_fused_i8_outer = true;
+                                        } else {
+                                            try self.fast_kernels.encodeSplitKMerge(&enc, part_out, part_ml, BufferSlice.whole(&self.attn_out), seq_len, n_heads, hd, verify_splits);
+                                        }
+                                    } else {
+                                        try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32PrefillNaxI8(
+                                            &enc,
+                                            BufferSlice.whole(&self.attn_out_f16),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            BufferSlice.whole(&st.k_scales.?),
+                                            BufferSlice.whole(&st.v_scales.?),
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                        );
+                                    }
+                                    enc.memoryBarrier();
+                                }
+                            } else if (use_prefill_sdpa) {
+                                const use_prefill_splitk = (seq_len <= 17 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
                                 const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / seq_len));
                                 const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
                                 switch (st.format) {
@@ -4777,48 +5332,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                         st.block_size,
                                         st.padded_seq,
                                     ),
-                                    .i8 => if (use_gqa64_nax_i8) {
-                                        if (use_prefill_splitk) {
-                                            try self.fast_kernels.encodeDenseSdpaVerifyGqa64SplitKNaxI8(
-                                                &enc,
-                                                BufferSlice.whole(&self.attn_out_f16),
-                                                BufferSlice.whole(&st.k_fine),
-                                                BufferSlice.whole(&st.v_fine),
-                                                BufferSlice.whole(&st.k_scales.?),
-                                                BufferSlice.whole(&st.v_scales.?),
-                                                BufferSlice.whole(&self.splitk_partial_out.?),
-                                                BufferSlice.whole(&self.splitk_partial_ml.?),
-                                                BufferSlice.whole(&self.attn_out),
-                                                seq_len,
-                                                kv_len,
-                                                n_heads,
-                                                n_kv,
-                                                hd,
-                                                self.pos,
-                                                st.block_size,
-                                                st.padded_seq,
-                                                verify_splits,
-                                            );
-                                        } else {
-                                            try self.fast_kernels.encodeDenseSdpaPrefillGqa64NaxI8(
-                                                &enc,
-                                                BufferSlice.whole(&self.attn_out_f16),
-                                                BufferSlice.whole(&st.k_fine),
-                                                BufferSlice.whole(&st.v_fine),
-                                                BufferSlice.whole(&st.k_scales.?),
-                                                BufferSlice.whole(&st.v_scales.?),
-                                                BufferSlice.whole(&self.attn_out),
-                                                seq_len,
-                                                kv_len,
-                                                n_heads,
-                                                n_kv,
-                                                hd,
-                                                self.pos,
-                                                st.block_size,
-                                                st.padded_seq,
-                                            );
-                                        }
-                                    } else if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKI8(
+                                    .i8 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKI8(
                                         &enc,
                                         BufferSlice.whole(&self.q_buf),
                                         BufferSlice.whole(&st.k_fine),
@@ -4917,26 +5431,66 @@ pub const Qwen38HybridPhotonSession = struct {
                                         st.padded_seq,
                                         decode_splits,
                                     ),
-                                    .i8 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKI8(
-                                        &enc,
-                                        BufferSlice.whole(&self.q_buf),
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        BufferSlice.whole(&st.k_scales.?),
-                                        BufferSlice.whole(&st.v_scales.?),
-                                        part_out,
-                                        part_ml,
-                                        BufferSlice.whole(&self.attn_out),
-                                        seq_len,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        self.pos,
-                                        st.block_size,
-                                        st.padded_seq,
-                                        decode_splits,
-                                    ),
+                                    .i8 => {
+                                        const needs_merge = try self.fast_kernels.encodeDenseSdpaDecodeSplitKI8Stage1(
+                                            &enc,
+                                            BufferSlice.whole(&self.q_buf),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            BufferSlice.whole(&st.k_scales.?),
+                                            BufferSlice.whole(&st.v_scales.?),
+                                            part_out,
+                                            part_ml,
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            decode_splits,
+                                        );
+                                        if (needs_merge) {
+                                            enc.memoryBarrier();
+                                            if (can_fuse_merge_hint8) {
+                                                try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtF32(
+                                                    &enc,
+                                                    part_out,
+                                                    part_ml,
+                                                    BufferSlice.whole(&self.gate_buf),
+                                                    BufferSlice.whole(&self.hint8_x_rot.?),
+                                                    seq_len,
+                                                    n_heads,
+                                                    hd,
+                                                    decode_splits,
+                                                    w8_seed,
+                                                    cfg.attn_output_gate,
+                                                );
+                                                sdpa_fused_rot_outer = true;
+                                            } else if (can_fuse_merge_w8a8_pc) {
+                                                const w8_o_seed = self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.seed;
+                                                try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtI8Pc(
+                                                    &enc,
+                                                    part_out,
+                                                    part_ml,
+                                                    BufferSlice.whole(&self.gate_buf),
+                                                    BufferSlice.whole(&self.w8a8_x_i8.?),
+                                                    BufferSlice.whole(&self.w8a8_x_scales.?),
+                                                    seq_len,
+                                                    n_heads,
+                                                    hd,
+                                                    decode_splits,
+                                                    w8_o_seed,
+                                                    cfg.attn_output_gate,
+                                                );
+                                                sdpa_fused_i8_outer = true;
+                                            } else {
+                                                try self.fast_kernels.encodeSplitKMerge(&enc, part_out, part_ml, BufferSlice.whole(&self.attn_out), seq_len, n_heads, hd, decode_splits);
+                                            }
+                                        }
+                                    },
                                     .q4 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKQ4(
                                         &enc,
                                         BufferSlice.whole(&self.q_buf),
@@ -5311,35 +5865,39 @@ pub const Qwen38HybridPhotonSession = struct {
                         enc.memoryBarrier();
                     }
 
-                    // Attention output sigmoid gate (fused directly into HINT8 rotate / W8A8-PC quantize / FP16!)
+                    // Attention output sigmoid gate (fused directly into Split-K merge / HINT8 rotate / W8A8-PC quantize / FP16!)
                     var attn_f16: ?BufferSlice = null;
                     const fuse_gate_hint8 = (cfg.attn_output_gate and use_hint8_decode and self.int8_kernels.?.hasSigmoidGateRotateHint8());
                     const fuse_gate_w8a8_pc = (cfg.attn_output_gate and use_w8a8 and self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.is_per_channel and self.int8_kernels.?.hasSigmoidGateFwhtPc());
-                    if (cfg.attn_output_gate and !fuse_gate_hint8 and !fuse_gate_w8a8_pc) {
-                        if (use_nax_f16) {
-                            try self.qwen38_kernels.encodeApplySigmoidGateToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.attn_out_f16), seq_len * q_dim);
+                    if (!sdpa_fused_rot_outer and !sdpa_fused_i8_outer) {
+                        if (cfg.attn_output_gate and !fuse_gate_hint8 and !fuse_gate_w8a8_pc) {
+                            if (use_nax_f16) {
+                                try self.qwen38_kernels.encodeApplySigmoidGateToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.attn_out_f16), seq_len * q_dim);
+                                enc.memoryBarrier();
+                                attn_f16 = BufferSlice.whole(&self.attn_out_f16);
+                            } else {
+                                try self.qwen38_kernels.encodeApplySigmoidGate(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), seq_len * q_dim);
+                                enc.memoryBarrier();
+                            }
+                        } else if (!cfg.attn_output_gate and use_nax_f16) {
+                            try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.attn_out_f16), seq_len * q_dim);
                             enc.memoryBarrier();
                             attn_f16 = BufferSlice.whole(&self.attn_out_f16);
-                        } else {
-                            try self.qwen38_kernels.encodeApplySigmoidGate(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), seq_len * q_dim);
-                            enc.memoryBarrier();
                         }
-                    } else if (!cfg.attn_output_gate and use_nax_f16) {
-                        try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.attn_out_f16), seq_len * q_dim);
-                        enc.memoryBarrier();
-                        attn_f16 = BufferSlice.whole(&self.attn_out_f16);
                     }
 
                     if (use_hint8_decode) {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        if (fuse_gate_hint8) {
-                            try ik.encodeSigmoidGateRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_rot, seq_len, q_dim, w8_seed);
-                        } else {
-                            try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), x_rot, seq_len, q_dim, w8_seed);
+                        if (!sdpa_fused_rot_outer) {
+                            if (fuse_gate_hint8) {
+                                try ik.encodeSigmoidGateRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_rot, seq_len, q_dim, w8_seed);
+                            } else {
+                                try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), x_rot, seq_len, q_dim, w8_seed);
+                            }
+                            enc.memoryBarrier();
                         }
-                        enc.memoryBarrier();
                         if (bank.o_proj.is_per_channel) {
                             try ik.encodeGemvHint8PcPreRotatedAddResidual(&enc, x_rot, bank.o_proj.weightsSlice(), bank.o_proj.scalesSlice(), null, cur_in, cur_out, seq_len, d, q_dim);
                         } else {
@@ -5364,7 +5922,9 @@ pub const Qwen38HybridPhotonSession = struct {
                         const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        if (fuse_gate_w8a8_pc) {
+                        if (sdpa_fused_i8_outer) {
+                            _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, q_dim);
+                        } else if (fuse_gate_w8a8_pc) {
                             try ik.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_i8, x_sc, seq_len, q_dim, w8.o_proj.seed);
                             enc.memoryBarrier();
                             _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, q_dim);
@@ -5680,16 +6240,89 @@ pub const Qwen38HybridPhotonSession = struct {
                     } else {
                         try self.photon_kernels.encodeLinear(&enc, last_normed, BufferSlice.whole(&self.weights.embed_tokens), null, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
                     }
-                    if (post_op == .argmax) {
-                        enc.memoryBarrier();
-                        try self.photon_kernels.encodeArgmax(
-                            &enc,
-                            BufferSlice.whole(&self.logits_buf),
-                            BufferSlice.whole(&self.argmax_vals),
-                            BufferSlice.whole(&self.argmax_idxs),
-                            BufferSlice.whole(&self.argmax_out),
-                            cfg.vocab_size,
-                        );
+                    switch (post_op) {
+                        .none => {},
+                        .argmax => {
+                            enc.memoryBarrier();
+                            try self.photon_kernels.encodeArgmax(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                BufferSlice.whole(&self.argmax_vals),
+                                BufferSlice.whole(&self.argmax_idxs),
+                                BufferSlice.whole(&self.argmax_out),
+                                cfg.vocab_size,
+                            );
+                        },
+                        .topk => |tk| {
+                            const tb = &self.verify_topk_bufs.?;
+                            enc.memoryBarrier();
+                            if (tk.apply_penalties) {
+                                try self.qwen38_kernels.encodeApplyPenaltiesVerifyF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.logits_buf),
+                                    BufferSlice.whole(&tb.pen_base),
+                                    BufferSlice.whole(&tb.pen_draft),
+                                    1,
+                                    cfg.vocab_size,
+                                    tk.num_base_pen,
+                                    tk.num_draft_pen,
+                                    tk.rep_penalty,
+                                    tk.pres_penalty,
+                                    tk.freq_penalty,
+                                );
+                                enc.memoryBarrier();
+                            }
+                            try self.qwen38_kernels.encodeTopkSplitVF32(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                BufferSlice.whole(&tb.part_ids),
+                                BufferSlice.whole(&tb.part_vals),
+                                BufferSlice.whole(&tb.part_flags),
+                                BufferSlice.whole(&tb.out_ids),
+                                BufferSlice.whole(&tb.out_vals),
+                                BufferSlice.whole(&tb.out_flags),
+                                1,
+                                cfg.vocab_size,
+                                tk.top_k,
+                            );
+                        },
+                        .topk_stats => |tks| {
+                            const tb = &self.verify_topk_bufs.?;
+                            enc.memoryBarrier();
+                            if (tks.apply_penalties) {
+                                try self.qwen38_kernels.encodeApplyPenaltiesVerifyF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.logits_buf),
+                                    BufferSlice.whole(&tb.pen_base),
+                                    BufferSlice.whole(&tb.pen_draft),
+                                    1,
+                                    cfg.vocab_size,
+                                    tks.num_base_pen,
+                                    tks.num_draft_pen,
+                                    tks.rep_penalty,
+                                    tks.pres_penalty,
+                                    tks.freq_penalty,
+                                );
+                                enc.memoryBarrier();
+                            }
+                            try self.qwen38_kernels.encodeTopkSplitVStatsF32(
+                                &enc,
+                                BufferSlice.whole(&self.logits_buf),
+                                BufferSlice.whole(&tb.part_ids),
+                                BufferSlice.whole(&tb.part_vals),
+                                BufferSlice.whole(&tb.part_flags),
+                                BufferSlice.whole(&tb.part_max),
+                                BufferSlice.whole(&tb.part_sum_exp),
+                                BufferSlice.whole(&tb.out_ids),
+                                BufferSlice.whole(&tb.out_vals),
+                                BufferSlice.whole(&tb.out_flags),
+                                BufferSlice.whole(&tb.out_sum_exp),
+                                1,
+                                cfg.vocab_size,
+                                tks.top_k,
+                                tks.inv_temp,
+                            );
+                        },
                     }
                 }
             }
@@ -5707,9 +6340,26 @@ pub const Qwen38HybridPhotonSession = struct {
                 @as(u64, @intCast(seq_len * d * @sizeOf(f32))),
             );
         }
-        _ = try cmd.commitAndWait(null, "qwen38_hybrid_step");
+        if (async_submit and !compute_logits and !all_logits and mm_input == null and is_exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens) {
+            try cmd.commit();
+            try self.waitInFlightPrefill();
+            self.in_flight_prefill_cmd = cmd;
+            cmd_owned = false;
+            self.tok_buf_idx ^= 1;
+        } else {
+            try cmd.commit();
+            try self.waitInFlightPrefill();
+            _ = try cmd.wait(null, "qwen38_hybrid_step");
+        }
         self.pending_gdn_replay_count = 0;
+        self.pending_gdn_replay_compact = false;
         self.last_verify_ping_pong = use_gdn_ping_pong;
+        if (use_dvsplit_pingpong) {
+            self.gdn_cap_slot = write_cap_slot;
+            self.last_verify_dvsplit = true;
+        } else {
+            self.last_verify_dvsplit = false;
+        }
         if (capture_pending) {
             self.pending_snapshot_capture = false;
         }
@@ -5792,6 +6442,9 @@ pub const Qwen38HybridPhotonSession = struct {
         sl.pos = 0;
         sl.pending_gdn_zero = true;
         sl.pending_gdn_replay_count = 0;
+        sl.pending_gdn_replay_compact = false;
+        sl.gdn_cap_slot = 0;
+        sl.last_verify_dvsplit = false;
         sl.last_verify_ping_pong = false;
         sl.last_verify_m = 0;
     }
@@ -5803,6 +6456,9 @@ pub const Qwen38HybridPhotonSession = struct {
             sl.pos = 0;
             sl.pending_gdn_zero = true;
             sl.pending_gdn_replay_count = 0;
+            sl.pending_gdn_replay_compact = false;
+            sl.gdn_cap_slot = 0;
+            sl.last_verify_dvsplit = false;
             sl.last_verify_ping_pong = false;
             sl.last_verify_m = 0;
         }
@@ -5961,6 +6617,7 @@ pub const Qwen38HybridPhotonSession = struct {
     /// so an in-progress single-stream request can seamlessly join a continuous batch on peer arrival.
     pub fn handoverMainToBatchSlot(self: *Qwen38HybridPhotonSession, slot_idx: usize) MetalRuntimeError!void {
         if (!self.supportsBatchSlots() or slot_idx >= MAX_BATCH_SLOTS) return error.InvalidConfig;
+        try self.waitInFlightPrefill();
         self.commitPendingPingPongSwap();
         if (self.pending_gdn_replay_count > 0) {
             try self.flushPendingGdnReplay();
@@ -6002,6 +6659,9 @@ pub const Qwen38HybridPhotonSession = struct {
         sl.active = true;
         sl.pending_gdn_zero = false;
         sl.pending_gdn_replay_count = 0;
+        sl.pending_gdn_replay_compact = false;
+        sl.gdn_cap_slot = 0;
+        sl.last_verify_dvsplit = false;
         sl.last_verify_ping_pong = false;
         sl.last_verify_m = 0;
     }
@@ -6047,6 +6707,9 @@ pub const Qwen38HybridPhotonSession = struct {
         sl.active = true;
         sl.pending_gdn_zero = false;
         sl.pending_gdn_replay_count = 0;
+        sl.pending_gdn_replay_compact = false;
+        sl.gdn_cap_slot = 0;
+        sl.last_verify_dvsplit = false;
         sl.last_verify_ping_pong = false;
         sl.last_verify_m = 0;
     }
@@ -6072,17 +6735,29 @@ pub const Qwen38HybridPhotonSession = struct {
                 defer replay_cmd.deinit();
                 var enc = try replay_cmd.beginComputeEncoderConcurrent();
                 errdefer enc.end();
-                try gv.encodeReplayPendingInPlace(
-                    &enc,
-                    self.qwen38_kernels,
-                    self.weights,
-                    &sl.gdn_pool,
-                    sl.pending_gdn_replay_count,
-                );
+                if (sl.pending_gdn_replay_compact) {
+                    try gv.encodeCommitCompactReplayInPlace(
+                        &enc,
+                        self.qwen38_kernels,
+                        self.weights,
+                        &sl.gdn_pool,
+                        sl.pending_gdn_replay_count,
+                        sl.gdn_cap_slot,
+                    );
+                } else {
+                    try gv.encodeReplayPendingInPlace(
+                        &enc,
+                        self.qwen38_kernels,
+                        self.weights,
+                        &sl.gdn_pool,
+                        sl.pending_gdn_replay_count,
+                    );
+                }
                 enc.end();
                 _ = try replay_cmd.commitAndWait(null, "qwen38_batch_slot_flush_replay");
             }
             sl.pending_gdn_replay_count = 0;
+            sl.pending_gdn_replay_compact = false;
         }
 
         if (self.prefix_checkpoints[ckpt_slot] == null) {
@@ -6161,12 +6836,14 @@ pub const Qwen38HybridPhotonSession = struct {
         if (sl.last_verify_ping_pong) {
             if (accepted_count == sl.last_verify_m and sl.last_verify_m > 0) {
                 commitPendingSlotPingPongSwap(sl);
+                sl.last_verify_dvsplit = false;
                 sl.last_verify_m = 0;
                 return;
             }
             sl.last_verify_ping_pong = false;
             const saved_pos = sl.pos - sl.last_verify_m;
             sl.pending_gdn_replay_count = accepted_count;
+            sl.pending_gdn_replay_compact = sl.last_verify_dvsplit and accepted_count > 0;
             sl.pos = saved_pos + accepted_count;
             sl.last_verify_m = 0;
             return;
@@ -6336,6 +7013,7 @@ pub const Qwen38HybridPhotonSession = struct {
         speculative_verify: bool,
     ) MetalRuntimeError!BatchForwardCounts {
         if (!self.supportsBatchSlots()) return error.InvalidConfig;
+        try self.waitInFlightPrefill();
         const b_len = slot_indices.len;
         if (b_len == 0) return error.EmptyPrompt;
         if (b_len > MAX_BATCH_SLOTS or tokens_list.len != b_len) return error.InvalidConfig;
@@ -6433,9 +7111,26 @@ pub const Qwen38HybridPhotonSession = struct {
         var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
 
+        // Check if all slots can use single-dispatch 192-TG dv-split batched GDN!
+        const can_batch_dvsplit_geom = (d_k == 128 and d_v == 128 and ck == 4 and !use_nax_f16);
+        var all_batch_m1: bool = can_batch_dvsplit_geom;
+        var all_batch_pp: bool = can_batch_dvsplit_geom;
+        var max_batch_pp_m: usize = 0;
+        for (slot_indices, 0..) |si, bi| {
+            const sl = &self.batch_slots[si].?;
+            if (lens[bi] != 1 or slot_ping_pong[bi]) all_batch_m1 = false;
+            if (!slot_ping_pong[bi] or lens[bi] < 2 or lens[bi] > 17 or sl.gdn_verify == null or !sl.gdn_verify.?.hasCompactReplay()) {
+                all_batch_pp = false;
+            } else {
+                max_batch_pp_m = @max(max_batch_pp_m, lens[bi]);
+            }
+        }
+        const use_batch_dvsplit = all_batch_m1 or all_batch_pp;
+        var slot_fused_replay: [MAX_BATCH_SLOTS]usize = @splat(0);
+
         // 0. Per-slot deferred GDN zero or deferred partial-accept replay (all in-encoder, zero extra sync)
         var did_prep = false;
-        for (slot_indices) |si| {
+        for (slot_indices, 0..) |si, bi| {
             const sl = &self.batch_slots[si].?;
             if (sl.pending_gdn_zero) {
                 try sl.gdn_pool.encodeZero(&enc, self.qwen38_kernels);
@@ -6443,14 +7138,36 @@ pub const Qwen38HybridPhotonSession = struct {
                 did_prep = true;
             } else if (sl.pending_gdn_replay_count > 0) {
                 if (sl.gdn_verify) |*gv| {
-                    try gv.encodeReplayPendingInPlace(
-                        &enc,
-                        self.qwen38_kernels,
-                        self.weights,
-                        &sl.gdn_pool,
-                        sl.pending_gdn_replay_count,
-                    );
-                    did_prep = true;
+                    if (use_batch_dvsplit and sl.pending_gdn_replay_compact and sl.pending_gdn_replay_count <= 16 and gv.hasCompactReplay()) {
+                        try gv.encodeConvCommitReplayInPlace(
+                            &enc,
+                            self.qwen38_kernels,
+                            self.weights,
+                            &sl.gdn_pool,
+                            sl.pending_gdn_replay_count,
+                        );
+                        slot_fused_replay[bi] = sl.pending_gdn_replay_count;
+                        did_prep = true;
+                    } else if (sl.pending_gdn_replay_compact) {
+                        try gv.encodeCommitCompactReplayInPlace(
+                            &enc,
+                            self.qwen38_kernels,
+                            self.weights,
+                            &sl.gdn_pool,
+                            sl.pending_gdn_replay_count,
+                            sl.gdn_cap_slot,
+                        );
+                        did_prep = true;
+                    } else {
+                        try gv.encodeReplayPendingInPlace(
+                            &enc,
+                            self.qwen38_kernels,
+                            self.weights,
+                            &sl.gdn_pool,
+                            sl.pending_gdn_replay_count,
+                        );
+                        did_prep = true;
+                    }
                 }
             }
         }
@@ -6541,121 +7258,271 @@ pub const Qwen38HybridPhotonSession = struct {
                     }
                     enc.memoryBarrier();
 
-                    // Per-slot conv1d + SiLU (and concurrent save of qkv/a/b for ping-pong verify slots)
-                    for (slot_indices, 0..) |si, bi| {
-                        const sl = &self.batch_slots[si].?;
-                        const m_b = lens[bi];
-                        const ro = row_off[bi];
-                        const qkv_s = BufferSlice.at(&self.qkv_buf, @as(u64, @intCast(ro * conv_dim * @sizeOf(f32))));
-                        const qkv_conv_s = BufferSlice.at(&self.qkv_conv_buf, @as(u64, @intCast(ro * conv_dim * @sizeOf(f32))));
-                        if (slot_ping_pong[bi]) {
-                            const sn = &sl.gdn_verify.?;
+                    var batch_gdn_fused_rot: bool = false;
+                    var batch_gdn_fused_i8: bool = false;
+                    if (use_batch_dvsplit) {
+                        var slot_descs: [MAX_BATCH_SLOTS]metal_mod.GdnBatchSlotDesc = undefined;
+                        for (slot_indices, 0..) |si, bi| {
+                            const sl = &self.batch_slots[si].?;
+                            const conv_base = sl.gdn_pool.convSlice(lin_k);
+                            const ssm_base = sl.gdn_pool.ssmSlice(lin_k);
+                            const rep_acc = slot_fused_replay[bi];
+                            const r_slot: u1 = sl.gdn_cap_slot;
+                            const w_slot: u1 = r_slot ^ 1;
+                            const rep_sk_addr: u64 = if (rep_acc > 0) blk: {
+                                const s = sl.gdn_verify.?.capSkSlice(r_slot, lin_k);
+                                break :blk s.buffer.gpu_address + s.offset;
+                            } else 0;
+                            const rep_delta_addr: u64 = if (rep_acc > 0) blk: {
+                                const s = sl.gdn_verify.?.capDeltaSlice(r_slot, lin_k);
+                                break :blk s.buffer.gpu_address + s.offset;
+                            } else 0;
+                            const rep_decay_addr: u64 = if (rep_acc > 0) blk: {
+                                const s = sl.gdn_verify.?.capDecaySlice(r_slot, lin_k);
+                                break :blk s.buffer.gpu_address + s.offset;
+                            } else 0;
+
+                            if (all_batch_pp) {
+                                const sn = &sl.gdn_verify.?;
+                                const conv_alt = sn.pool.convSlice(lin_k);
+                                const ssm_alt = sn.pool.ssmSlice(lin_k);
+                                const csk = sn.capSkSlice(w_slot, lin_k);
+                                const cdl = sn.capDeltaSlice(w_slot, lin_k);
+                                const cdc = sn.capDecaySlice(w_slot, lin_k);
+                                slot_descs[bi] = .{
+                                    .conv_state_in = conv_base.buffer.gpu_address + conv_base.offset,
+                                    .conv_state_out = conv_alt.buffer.gpu_address + conv_alt.offset,
+                                    .ssm_state_base = ssm_base.buffer.gpu_address + ssm_base.offset,
+                                    .ssm_state_alt = ssm_alt.buffer.gpu_address + ssm_alt.offset,
+                                    .cap_qkv_in = sn.saved_qkv[lin_k].gpu_address,
+                                    .cap_sk = csk.buffer.gpu_address + csk.offset,
+                                    .cap_delta = cdl.buffer.gpu_address + cdl.offset,
+                                    .cap_decay = cdc.buffer.gpu_address + cdc.offset,
+                                    .rep_sk = rep_sk_addr,
+                                    .rep_delta = rep_delta_addr,
+                                    .rep_decay = rep_decay_addr,
+                                    .row_off = @intCast(row_off[bi]),
+                                    .seq_len = @intCast(lens[bi]),
+                                    .replay_acc = @intCast(rep_acc),
+                                    .flags = 1 | 2 | 4 | 8, // write_qk_conv | capture_replay | is_pingpong | write_cap_qkv
+                                };
+                            } else {
+                                slot_descs[bi] = .{
+                                    .conv_state_in = conv_base.buffer.gpu_address + conv_base.offset,
+                                    .conv_state_out = conv_base.buffer.gpu_address + conv_base.offset,
+                                    .ssm_state_base = ssm_base.buffer.gpu_address + ssm_base.offset,
+                                    .ssm_state_alt = ssm_base.buffer.gpu_address + ssm_base.offset,
+                                    .cap_qkv_in = 0,
+                                    .cap_sk = 0,
+                                    .cap_delta = 0,
+                                    .cap_decay = 0,
+                                    .rep_sk = rep_sk_addr,
+                                    .rep_delta = rep_delta_addr,
+                                    .rep_decay = rep_decay_addr,
+                                    .row_off = @intCast(row_off[bi]),
+                                    .seq_len = 1,
+                                    .replay_acc = @intCast(rep_acc),
+                                    .flags = 0, // q/k conv committed in 1 dispatch after barrier
+                                };
+                            }
+                        }
+
+                        if (all_batch_pp) {
+                            try self.qwen38_kernels.encodeGdnConvStepBatchPingPongHd128DvSplit(
+                                &enc,
+                                qkv_all,
+                                BufferSlice.whole(&w.conv1d),
+                                a_all,
+                                b_all,
+                                BufferSlice.whole(&w.a_log),
+                                BufferSlice.whole(&w.dt_bias),
+                                BufferSlice.whole(&self.gdn_out),
+                                slot_descs[0..b_len],
+                                max_batch_pp_m,
+                                hk,
+                                hv,
+                            );
+                        } else {
+                            try self.qwen38_kernels.encodeGdnConvStepBatchM1Hd128DvSplit(
+                                &enc,
+                                qkv_all,
+                                BufferSlice.whole(&w.conv1d),
+                                a_all,
+                                b_all,
+                                BufferSlice.whole(&w.a_log),
+                                BufferSlice.whole(&w.dt_bias),
+                                BufferSlice.whole(&self.gdn_out),
+                                slot_descs[0..b_len],
+                                hk,
+                                hv,
+                            );
+                        }
+                        enc.memoryBarrier();
+
+                        if (all_batch_m1) {
+                            try self.qwen38_kernels.encodeGdnConvCommitBatchM1(&enc, qkv_all, slot_descs[0..b_len], conv_dim, 2 * hk * 128);
+                        }
+                        if (use_hint8_decode and (val_dim % 256) == 0) {
+                            try self.qwen38_kernels.encodeGdnNormGateFwhtF32(
+                                &enc,
+                                BufferSlice.whole(&self.gdn_out),
+                                BufferSlice.whole(&self.z_buf),
+                                BufferSlice.whole(&w.norm_weight),
+                                BufferSlice.whole(&self.hint8_x_rot.?),
+                                total_m,
+                                hv,
+                                cfg.rms_norm_eps,
+                                w8_seed,
+                                0,
+                            );
+                            batch_gdn_fused_rot = true;
+                        } else if (use_w8a8 and self.weights.w8a8_prefill.?.layers[li].linear_attention.out_proj.is_per_channel and (val_dim % 256) == 0 and (val_dim / 256) <= 32) {
+                            const w8_o_seed = self.weights.w8a8_prefill.?.layers[li].linear_attention.out_proj.seed;
+                            try self.qwen38_kernels.encodeGdnNormGateFwhtI8Pc(
+                                &enc,
+                                BufferSlice.whole(&self.gdn_out),
+                                BufferSlice.whole(&self.z_buf),
+                                BufferSlice.whole(&w.norm_weight),
+                                BufferSlice.whole(&self.w8a8_x_i8.?),
+                                BufferSlice.whole(&self.w8a8_x_scales.?),
+                                total_m,
+                                hv,
+                                cfg.rms_norm_eps,
+                                w8_o_seed,
+                                0,
+                            );
+                            batch_gdn_fused_i8 = true;
+                        } else {
+                            try self.qwen38_kernels.encodeGdnNormGateF32(
+                                &enc,
+                                BufferSlice.whole(&self.gdn_out),
+                                BufferSlice.whole(&self.z_buf),
+                                BufferSlice.whole(&w.norm_weight),
+                                BufferSlice.whole(&self.gdn_out),
+                                total_m,
+                                hv,
+                                cfg.rms_norm_eps,
+                                0,
+                            );
+                        }
+                        enc.memoryBarrier();
+                    } else {
+                        // Per-slot conv1d + SiLU (and concurrent save of qkv/a/b for ping-pong verify slots)
+                        for (slot_indices, 0..) |si, bi| {
+                            const sl = &self.batch_slots[si].?;
+                            const m_b = lens[bi];
+                            const ro = row_off[bi];
+                            const qkv_s = BufferSlice.at(&self.qkv_buf, @as(u64, @intCast(ro * conv_dim * @sizeOf(f32))));
+                            const qkv_conv_s = BufferSlice.at(&self.qkv_conv_buf, @as(u64, @intCast(ro * conv_dim * @sizeOf(f32))));
+                            if (slot_ping_pong[bi]) {
+                                const sn = &sl.gdn_verify.?;
+                                const a_s = BufferSlice.at(&self.a_buf, @as(u64, @intCast(ro * hv * @sizeOf(f32))));
+                                const b_s = BufferSlice.at(&self.b_buf, @as(u64, @intCast(ro * hv * @sizeOf(f32))));
+                                try self.qwen38_kernels.encodeCopyF32(&enc, qkv_s, BufferSlice.whole(&sn.saved_qkv[lin_k]), m_b * conv_dim);
+                                try self.qwen38_kernels.encodeCopyF32(&enc, a_s, BufferSlice.whole(&sn.saved_a[lin_k]), m_b * hv);
+                                try self.qwen38_kernels.encodeCopyF32(&enc, b_s, BufferSlice.whole(&sn.saved_b[lin_k]), m_b * hv);
+                                try self.qwen38_kernels.encodeGdnConv1dSiluOut(
+                                    &enc,
+                                    qkv_s,
+                                    BufferSlice.whole(&w.conv1d),
+                                    sl.gdn_pool.convSlice(lin_k),
+                                    sn.pool.convSlice(lin_k),
+                                    qkv_conv_s,
+                                    m_b,
+                                    conv_dim,
+                                    ck,
+                                );
+                            } else {
+                                try self.qwen38_kernels.encodeGdnConv1dSilu(
+                                    &enc,
+                                    qkv_s,
+                                    BufferSlice.whole(&w.conv1d),
+                                    sl.gdn_pool.convSlice(lin_k),
+                                    qkv_conv_s,
+                                    m_b,
+                                    conv_dim,
+                                    ck,
+                                );
+                            }
+                        }
+                        enc.memoryBarrier();
+
+                        // Per-slot GDN recurrence / WY-64 / WY-16 / Ping-Pong (concurrent across all B slots!)
+                        for (slot_indices, 0..) |si, bi| {
+                            const sl = &self.batch_slots[si].?;
+                            const m_b = lens[bi];
+                            const ro = row_off[bi];
+                            const qkv_conv_s = BufferSlice.at(&self.qkv_conv_buf, @as(u64, @intCast(ro * conv_dim * @sizeOf(f32))));
+                            const z_s = BufferSlice.at(&self.z_buf, @as(u64, @intCast(ro * val_dim * @sizeOf(f32))));
                             const a_s = BufferSlice.at(&self.a_buf, @as(u64, @intCast(ro * hv * @sizeOf(f32))));
                             const b_s = BufferSlice.at(&self.b_buf, @as(u64, @intCast(ro * hv * @sizeOf(f32))));
-                            try self.qwen38_kernels.encodeCopyF32(&enc, qkv_s, BufferSlice.whole(&sn.saved_qkv[lin_k]), m_b * conv_dim);
-                            try self.qwen38_kernels.encodeCopyF32(&enc, a_s, BufferSlice.whole(&sn.saved_a[lin_k]), m_b * hv);
-                            try self.qwen38_kernels.encodeCopyF32(&enc, b_s, BufferSlice.whole(&sn.saved_b[lin_k]), m_b * hv);
-                            try self.qwen38_kernels.encodeGdnConv1dSiluOut(
-                                &enc,
-                                qkv_s,
-                                BufferSlice.whole(&w.conv1d),
-                                sl.gdn_pool.convSlice(lin_k),
-                                sn.pool.convSlice(lin_k),
-                                qkv_conv_s,
-                                m_b,
-                                conv_dim,
-                                ck,
-                            );
-                        } else {
-                            try self.qwen38_kernels.encodeGdnConv1dSilu(
-                                &enc,
-                                qkv_s,
-                                BufferSlice.whole(&w.conv1d),
-                                sl.gdn_pool.convSlice(lin_k),
-                                qkv_conv_s,
-                                m_b,
-                                conv_dim,
-                                ck,
-                            );
-                        }
-                    }
-                    enc.memoryBarrier();
+                            const gdn_out_s = BufferSlice.at(&self.gdn_out, @as(u64, @intCast(ro * val_dim * @sizeOf(f32))));
 
-                    // Per-slot GDN recurrence / WY-64 / WY-16 / Ping-Pong (concurrent across all B slots!)
-                    for (slot_indices, 0..) |si, bi| {
-                        const sl = &self.batch_slots[si].?;
-                        const m_b = lens[bi];
-                        const ro = row_off[bi];
-                        const qkv_conv_s = BufferSlice.at(&self.qkv_conv_buf, @as(u64, @intCast(ro * conv_dim * @sizeOf(f32))));
-                        const z_s = BufferSlice.at(&self.z_buf, @as(u64, @intCast(ro * val_dim * @sizeOf(f32))));
-                        const a_s = BufferSlice.at(&self.a_buf, @as(u64, @intCast(ro * hv * @sizeOf(f32))));
-                        const b_s = BufferSlice.at(&self.b_buf, @as(u64, @intCast(ro * hv * @sizeOf(f32))));
-                        const gdn_out_s = BufferSlice.at(&self.gdn_out, @as(u64, @intCast(ro * val_dim * @sizeOf(f32))));
-
-                        if (slot_ping_pong[bi]) {
-                            const sn = &sl.gdn_verify.?;
-                            try self.qwen38_kernels.encodeGdnPrefillWyPingPong(
-                                &enc,
-                                qkv_conv_s,
-                                z_s,
-                                a_s,
-                                b_s,
-                                BufferSlice.whole(&w.a_log),
-                                BufferSlice.whole(&w.dt_bias),
-                                BufferSlice.whole(&w.norm_weight),
-                                sl.gdn_pool.ssmSlice(lin_k),
-                                sn.pool.ssmSlice(lin_k),
-                                gdn_out_s,
-                                m_b,
-                                hk,
-                                hv,
-                                d_k,
-                                d_v,
-                                cfg.rms_norm_eps,
-                            );
-                        } else if (m_b >= 64 and d_k == 128 and d_v == 128) {
-                            try self.fast_kernels.encodeGdnPrefillWy64Hd128F32(
-                                &enc,
-                                qkv_conv_s,
-                                z_s,
-                                a_s,
-                                b_s,
-                                BufferSlice.whole(&w.a_log),
-                                BufferSlice.whole(&w.dt_bias),
-                                BufferSlice.whole(&w.norm_weight),
-                                sl.gdn_pool.ssmSlice(lin_k),
-                                gdn_out_s,
-                                m_b,
-                                hk,
-                                hv,
-                                cfg.rms_norm_eps,
-                            );
-                        } else {
-                            try self.qwen38_kernels.encodeGdnStepOrPrefill(
-                                &enc,
-                                qkv_conv_s,
-                                z_s,
-                                a_s,
-                                b_s,
-                                BufferSlice.whole(&w.a_log),
-                                BufferSlice.whole(&w.dt_bias),
-                                BufferSlice.whole(&w.norm_weight),
-                                sl.gdn_pool.ssmSlice(lin_k),
-                                gdn_out_s,
-                                m_b,
-                                hk,
-                                hv,
-                                d_k,
-                                d_v,
-                                cfg.rms_norm_eps,
-                                m_b >= 5,
-                            );
+                            if (slot_ping_pong[bi]) {
+                                const sn = &sl.gdn_verify.?;
+                                try self.qwen38_kernels.encodeGdnPrefillWyPingPong(
+                                    &enc,
+                                    qkv_conv_s,
+                                    z_s,
+                                    a_s,
+                                    b_s,
+                                    BufferSlice.whole(&w.a_log),
+                                    BufferSlice.whole(&w.dt_bias),
+                                    BufferSlice.whole(&w.norm_weight),
+                                    sl.gdn_pool.ssmSlice(lin_k),
+                                    sn.pool.ssmSlice(lin_k),
+                                    gdn_out_s,
+                                    m_b,
+                                    hk,
+                                    hv,
+                                    d_k,
+                                    d_v,
+                                    cfg.rms_norm_eps,
+                                );
+                            } else if (m_b >= 64 and d_k == 128 and d_v == 128) {
+                                try self.fast_kernels.encodeGdnPrefillWy64Hd128F32(
+                                    &enc,
+                                    qkv_conv_s,
+                                    z_s,
+                                    a_s,
+                                    b_s,
+                                    BufferSlice.whole(&w.a_log),
+                                    BufferSlice.whole(&w.dt_bias),
+                                    BufferSlice.whole(&w.norm_weight),
+                                    sl.gdn_pool.ssmSlice(lin_k),
+                                    gdn_out_s,
+                                    m_b,
+                                    hk,
+                                    hv,
+                                    cfg.rms_norm_eps,
+                                );
+                            } else {
+                                try self.qwen38_kernels.encodeGdnStepOrPrefill(
+                                    &enc,
+                                    qkv_conv_s,
+                                    z_s,
+                                    a_s,
+                                    b_s,
+                                    BufferSlice.whole(&w.a_log),
+                                    BufferSlice.whole(&w.dt_bias),
+                                    BufferSlice.whole(&w.norm_weight),
+                                    sl.gdn_pool.ssmSlice(lin_k),
+                                    gdn_out_s,
+                                    m_b,
+                                    hk,
+                                    hv,
+                                    d_k,
+                                    d_v,
+                                    cfg.rms_norm_eps,
+                                    m_b >= 5,
+                                );
+                            }
                         }
+                        enc.memoryBarrier();
                     }
-                    enc.memoryBarrier();
 
                     var gdn_f16: ?BufferSlice = null;
-                    if (use_nax_f16) {
+                    if (use_nax_f16 and !batch_gdn_fused_rot and !batch_gdn_fused_i8) {
                         try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&self.gdn_out), BufferSlice.whole(&self.gdn_out_f16), total_m * val_dim);
                         enc.memoryBarrier();
                         gdn_f16 = BufferSlice.whole(&self.gdn_out_f16);
@@ -6665,8 +7532,10 @@ pub const Qwen38HybridPhotonSession = struct {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.gdn_out), x_rot, total_m, val_dim, w8_seed);
-                        enc.memoryBarrier();
+                        if (!batch_gdn_fused_rot) {
+                            try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.gdn_out), x_rot, total_m, val_dim, w8_seed);
+                            enc.memoryBarrier();
+                        }
                         if (bank.out_proj.is_per_channel) {
                             try ik.encodeGemvHint8PcPreRotatedAddResidual(&enc, x_rot, bank.out_proj.weightsSlice(), bank.out_proj.scalesSlice(), null, cur_in, cur_out, total_m, d, val_dim);
                         } else {
@@ -6691,7 +7560,13 @@ pub const Qwen38HybridPhotonSession = struct {
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        if (w8.out_proj.is_per_channel and self.useSingleReadW8A8Pc(total_m, d, val_dim)) {
+                        if (batch_gdn_fused_i8) {
+                            if (self.useSingleReadW8A8Pc(total_m, d, val_dim)) {
+                                try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, val_dim);
+                            } else {
+                                try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, val_dim);
+                            }
+                        } else if (w8.out_proj.is_per_channel and self.useSingleReadW8A8Pc(total_m, d, val_dim)) {
                             try ik.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, total_m, val_dim, w8.out_proj.seed);
                             enc.memoryBarrier();
                             try self.fast_kernels.encodeMatmulI8W8A8PcSingleRead(&enc, x_i8, x_sc, w8.out_proj.weightsSlice(), w8.out_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, val_dim);
@@ -6845,9 +7720,29 @@ pub const Qwen38HybridPhotonSession = struct {
                     const fused_exact_i8_prep = (hd <= 256 and self.exact_fine_format == .i8);
                     const gqa_b = if (n_kv > 0) n_heads / n_kv else 0;
                     const q_f16_cap_elems = self.max_batch_chunk * q_dim;
-                    const slot_use_gqa64: [MAX_BATCH_SLOTS]bool = @splat(false);
-                    const slot_qf16_off: [MAX_BATCH_SLOTS]u64 = @splat(0);
-                    _ = .{ gqa_b, q_f16_cap_elems };
+                    const can_bn32_b = fused_exact_i8_prep and hd == 256 and gqa_b > 0 and (n_heads % n_kv) == 0 and self.fast_kernels.hasDenseSdpaHd256Bn32NaxI8();
+                    var slot_use_bn32_m1: [MAX_BATCH_SLOTS]bool = @splat(false);
+                    var slot_use_bn32_multi: [MAX_BATCH_SLOTS]bool = @splat(false);
+                    var slot_qf16_off: [MAX_BATCH_SLOTS]u64 = @splat(0);
+                    if (can_bn32_b) {
+                        var qf16_cursor: usize = 0;
+                        for (0..b_len) |bi| {
+                            const m_b = lens[bi];
+                            const kv_len_b = slot_pos[bi] + m_b;
+                            const want_m1 = (m_b == 1 and gqa_b <= 16 and kv_len_b >= 1024);
+                            const want_multi = (m_b >= 2);
+                            if (want_m1 or want_multi) {
+                                const padded_rows = std.mem.alignForward(usize, m_b * gqa_b, 64);
+                                const need_elems = n_kv * padded_rows * hd;
+                                if (qf16_cursor + need_elems <= q_f16_cap_elems) {
+                                    slot_qf16_off[bi] = @intCast(qf16_cursor * @sizeOf(u16));
+                                    qf16_cursor += need_elems;
+                                    slot_use_bn32_m1[bi] = want_m1;
+                                    slot_use_bn32_multi[bi] = want_multi;
+                                }
+                            }
+                        }
+                    }
 
                     if (fused_exact_i8_prep) {
                         for (slot_indices, 0..) |si, bi| {
@@ -6864,7 +7759,7 @@ pub const Qwen38HybridPhotonSession = struct {
                             const k_s = BufferSlice.at(&self.k_buf, @as(u64, @intCast(ro * kv_dim * @sizeOf(f32))));
                             const v_s = BufferSlice.at(&self.v_buf, @as(u64, @intCast(ro * kv_dim * @sizeOf(f32))));
 
-                            if (slot_use_gqa64[bi]) {
+                            if (slot_use_bn32_m1[bi] or slot_use_bn32_multi[bi]) {
                                 try self.qwen38_kernels.encodeFullQPrepGqaF16(
                                     &enc,
                                     q_src,
@@ -6993,9 +7888,11 @@ pub const Qwen38HybridPhotonSession = struct {
                     }
 
                     // Per-slot Exact Dense SDPA: run Stage 1 across ALL B slots concurrently using
-                    // per-slot Split-K slices, then ONE barrier + concurrent Stage 2 merge!
+                    // per-slot Split-K slices (ZERO barriers inside the slot loop!), then ONE shared
+                    // barrier + concurrent Stage 2 merge (or fused merge + sigmoid gate + FWHT)!
                     var slot_merge_splits: [MAX_BATCH_SLOTS]usize = @splat(0);
                     var any_slot_needs_merge = false;
+                    var all_slots_need_merge = true;
                     for (slot_indices, 0..) |si, bi| {
                         const sl = &self.batch_slots[si].?;
                         const st = &sl.full_kv[fi];
@@ -7009,154 +7906,226 @@ pub const Qwen38HybridPhotonSession = struct {
                         const total_blks = (kv_len + st.block_size - 1) / st.block_size;
                         const use_prefill_sdpa = (m_b >= 8) or (all_logits and m_b >= 4 and kv_len > 256);
 
-                        if (use_prefill_sdpa) {
-                            const use_prefill_splitk = (m_b <= 16 and m_b <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                        if (slot_use_bn32_m1[bi]) {
+                            const max_decode_splits: usize = @max(@as(usize, 1), @min(@as(usize, 64), splitk_total_q_splits));
+                            const decode_splits: usize = @min(max_decode_splits, @max(@as(usize, 2), kv_len / 128));
+                            const qf16_s = BufferSlice.at(&self.attn_out_f16, slot_qf16_off[bi]);
+                            try self.fast_kernels.encodeDenseSdpaM1Hd256NaxSplitKI8Stage1(
+                                &enc,
+                                qf16_s,
+                                BufferSlice.whole(&st.k_fine),
+                                BufferSlice.whole(&st.v_fine),
+                                BufferSlice.whole(&st.k_scales.?),
+                                BufferSlice.whole(&st.v_scales.?),
+                                part_out_b,
+                                part_ml_b,
+                                kv_len,
+                                n_heads,
+                                n_kv,
+                                hd,
+                                slot_pos[bi],
+                                st.block_size,
+                                st.padded_seq,
+                                decode_splits,
+                            );
+                            slot_merge_splits[bi] = decode_splits;
+                            any_slot_needs_merge = true;
+                        } else if (slot_use_bn32_multi[bi]) {
+                            const qf16_s = BufferSlice.at(&self.attn_out_f16, slot_qf16_off[bi]);
+                            if (m_b <= 5) {
+                                const max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / m_b));
+                                const splits: usize = if (kv_len < 384) 1 else @min(max_splits, @max(@as(usize, 2), kv_len / 256));
+                                try self.fast_kernels.encodeDenseSdpaHd256Bm32Bn32SplitKNaxI8Stage1(
+                                    &enc,
+                                    qf16_s,
+                                    BufferSlice.whole(&st.k_fine),
+                                    BufferSlice.whole(&st.v_fine),
+                                    BufferSlice.whole(&st.k_scales.?),
+                                    BufferSlice.whole(&st.v_scales.?),
+                                    part_out_b,
+                                    part_ml_b,
+                                    m_b,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv,
+                                    hd,
+                                    slot_pos[bi],
+                                    st.block_size,
+                                    st.padded_seq,
+                                    splits,
+                                );
+                                slot_merge_splits[bi] = splits;
+                                any_slot_needs_merge = true;
+                            } else {
+                                const use_prefill_splitk = (m_b <= 17 and m_b <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                                if (use_prefill_splitk) {
+                                    const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / m_b));
+                                    const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
+                                    try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32SplitKNaxI8Stage1(
+                                        &enc,
+                                        qf16_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        part_out_b,
+                                        part_ml_b,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                        verify_splits,
+                                    );
+                                    slot_merge_splits[bi] = verify_splits;
+                                    any_slot_needs_merge = true;
+                                } else {
+                                    try self.fast_kernels.encodeDenseSdpaHd256Bm64Bn32PrefillNaxI8(
+                                        &enc,
+                                        qf16_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        attn_s,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                    );
+                                    all_slots_need_merge = false;
+                                }
+                            }
+                        } else if (use_prefill_sdpa) {
+                            const use_prefill_splitk = (m_b <= 17 and m_b <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
                             const verify_max_splits: usize = @max(@as(usize, 1), @min(@as(usize, 32), splitk_total_q_splits / m_b));
                             const verify_splits: usize = @min(verify_max_splits, @max(fast_mod.SPLIT_KV_PREFILL_SPLITS, kv_len / 256));
                             switch (st.format) {
-                                .f32 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKF32(
-                                    &enc,
-                                    q_s,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    part_out_b,
-                                    part_ml_b,
-                                    attn_s,
-                                    m_b,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    slot_pos[bi],
-                                    st.block_size,
-                                    st.padded_seq,
-                                    verify_splits,
-                                ) else try self.fast_kernels.encodeDenseSdpaPrefillFastF32(
-                                    &enc,
-                                    q_s,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    attn_s,
-                                    m_b,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    slot_pos[bi],
-                                    st.block_size,
-                                    st.padded_seq,
-                                ),
-                                .i8 => if (slot_use_gqa64[bi]) {
-                                    const qf16_s = BufferSlice.at(&self.attn_out_f16, slot_qf16_off[bi]);
-                                    if (use_prefill_splitk) {
-                                        try self.fast_kernels.encodeDenseSdpaVerifyGqa64SplitKNaxI8Stage1(
-                                            &enc,
-                                            qf16_s,
-                                            BufferSlice.whole(&st.k_fine),
-                                            BufferSlice.whole(&st.v_fine),
-                                            BufferSlice.whole(&st.k_scales.?),
-                                            BufferSlice.whole(&st.v_scales.?),
-                                            part_out_b,
-                                            part_ml_b,
-                                            m_b,
-                                            kv_len,
-                                            n_heads,
-                                            n_kv,
-                                            hd,
-                                            slot_pos[bi],
-                                            st.block_size,
-                                            st.padded_seq,
-                                            verify_splits,
-                                        );
-                                        slot_merge_splits[bi] = verify_splits;
-                                        any_slot_needs_merge = true;
-                                    } else {
-                                        try self.fast_kernels.encodeDenseSdpaPrefillGqa64NaxI8(
-                                            &enc,
-                                            qf16_s,
-                                            BufferSlice.whole(&st.k_fine),
-                                            BufferSlice.whole(&st.v_fine),
-                                            BufferSlice.whole(&st.k_scales.?),
-                                            BufferSlice.whole(&st.v_scales.?),
-                                            attn_s,
-                                            m_b,
-                                            kv_len,
-                                            n_heads,
-                                            n_kv,
-                                            hd,
-                                            slot_pos[bi],
-                                            st.block_size,
-                                            st.padded_seq,
-                                        );
-                                    }
-                                } else if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKI8(
-                                    &enc,
-                                    q_s,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    BufferSlice.whole(&st.k_scales.?),
-                                    BufferSlice.whole(&st.v_scales.?),
-                                    part_out_b,
-                                    part_ml_b,
-                                    attn_s,
-                                    m_b,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    slot_pos[bi],
-                                    st.block_size,
-                                    st.padded_seq,
-                                    verify_splits,
-                                ) else try self.fast_kernels.encodeDenseSdpaPrefillFastI8(
-                                    &enc,
-                                    q_s,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    BufferSlice.whole(&st.k_scales.?),
-                                    BufferSlice.whole(&st.v_scales.?),
-                                    attn_s,
-                                    m_b,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    slot_pos[bi],
-                                    st.block_size,
-                                    st.padded_seq,
-                                ),
-                                .q4 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKQ4(
-                                    &enc,
-                                    q_s,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    part_out_b,
-                                    part_ml_b,
-                                    attn_s,
-                                    m_b,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    slot_pos[bi],
-                                    st.block_size,
-                                    st.padded_seq,
-                                    verify_splits,
-                                ) else try self.fast_kernels.encodeDenseSdpaPrefillFastQ4(
-                                    &enc,
-                                    q_s,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    attn_s,
-                                    m_b,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    slot_pos[bi],
-                                    st.block_size,
-                                    st.padded_seq,
-                                ),
+                                .f32 => if (use_prefill_splitk) {
+                                    try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKF32Stage1(
+                                        &enc,
+                                        q_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        part_out_b,
+                                        part_ml_b,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                        verify_splits,
+                                    );
+                                    slot_merge_splits[bi] = verify_splits;
+                                    any_slot_needs_merge = true;
+                                } else {
+                                    try self.fast_kernels.encodeDenseSdpaPrefillFastF32(
+                                        &enc,
+                                        q_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        attn_s,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                    );
+                                    all_slots_need_merge = false;
+                                },
+                                .i8 => if (use_prefill_splitk) {
+                                    try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKI8Stage1(
+                                        &enc,
+                                        q_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        part_out_b,
+                                        part_ml_b,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                        verify_splits,
+                                    );
+                                    slot_merge_splits[bi] = verify_splits;
+                                    any_slot_needs_merge = true;
+                                } else {
+                                    try self.fast_kernels.encodeDenseSdpaPrefillFastI8(
+                                        &enc,
+                                        q_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        attn_s,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                    );
+                                    all_slots_need_merge = false;
+                                },
+                                .q4 => if (use_prefill_splitk) {
+                                    try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKQ4Stage1(
+                                        &enc,
+                                        q_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        part_out_b,
+                                        part_ml_b,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                        verify_splits,
+                                    );
+                                    slot_merge_splits[bi] = verify_splits;
+                                    any_slot_needs_merge = true;
+                                } else {
+                                    try self.fast_kernels.encodeDenseSdpaPrefillFastQ4(
+                                        &enc,
+                                        q_s,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        attn_s,
+                                        m_b,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        slot_pos[bi],
+                                        st.block_size,
+                                        st.padded_seq,
+                                    );
+                                    all_slots_need_merge = false;
+                                },
                             }
                         } else {
                             const max_decode_splits: usize = @max(@as(usize, 1), @min(@as(usize, 64), splitk_total_q_splits / m_b));
@@ -7167,21 +8136,67 @@ pub const Qwen38HybridPhotonSession = struct {
                             else
                                 @min(max_decode_splits, @max(@as(usize, 2), kv_len / 256));
                             switch (st.format) {
-                                .f32 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKF32(&enc, q_s, BufferSlice.whole(&st.k_fine), BufferSlice.whole(&st.v_fine), part_out_b, part_ml_b, attn_s, m_b, kv_len, n_heads, n_kv, hd, slot_pos[bi], st.block_size, st.padded_seq, decode_splits),
-                                .i8 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKI8(&enc, q_s, BufferSlice.whole(&st.k_fine), BufferSlice.whole(&st.v_fine), BufferSlice.whole(&st.k_scales.?), BufferSlice.whole(&st.v_scales.?), part_out_b, part_ml_b, attn_s, m_b, kv_len, n_heads, n_kv, hd, slot_pos[bi], st.block_size, st.padded_seq, decode_splits),
-                                .q4 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKQ4(&enc, q_s, BufferSlice.whole(&st.k_fine), BufferSlice.whole(&st.v_fine), part_out_b, part_ml_b, attn_s, m_b, kv_len, n_heads, n_kv, hd, slot_pos[bi], st.block_size, st.padded_seq, decode_splits),
+                                .f32 => {
+                                    try self.fast_kernels.encodeDenseSdpaDecodeSplitKF32Stage1(&enc, q_s, BufferSlice.whole(&st.k_fine), BufferSlice.whole(&st.v_fine), part_out_b, part_ml_b, m_b, kv_len, n_heads, n_kv, hd, slot_pos[bi], st.block_size, st.padded_seq, decode_splits);
+                                    slot_merge_splits[bi] = decode_splits;
+                                    any_slot_needs_merge = true;
+                                },
+                                .i8 => {
+                                    const needs_merge = try self.fast_kernels.encodeDenseSdpaDecodeSplitKI8Stage1(&enc, q_s, BufferSlice.whole(&st.k_fine), BufferSlice.whole(&st.v_fine), BufferSlice.whole(&st.k_scales.?), BufferSlice.whole(&st.v_scales.?), part_out_b, part_ml_b, attn_s, m_b, kv_len, n_heads, n_kv, hd, slot_pos[bi], st.block_size, st.padded_seq, decode_splits);
+                                    if (needs_merge) {
+                                        slot_merge_splits[bi] = decode_splits;
+                                        any_slot_needs_merge = true;
+                                    } else {
+                                        all_slots_need_merge = false;
+                                    }
+                                },
+                                .q4 => {
+                                    try self.fast_kernels.encodeDenseSdpaDecodeSplitKQ4Stage1(&enc, q_s, BufferSlice.whole(&st.k_fine), BufferSlice.whole(&st.v_fine), part_out_b, part_ml_b, m_b, kv_len, n_heads, n_kv, hd, slot_pos[bi], st.block_size, st.padded_seq, decode_splits);
+                                    slot_merge_splits[bi] = decode_splits;
+                                    any_slot_needs_merge = true;
+                                },
                             }
                         }
                     }
+
+                    const can_fuse_batch_merge_hint8 = (all_slots_need_merge and any_slot_needs_merge and use_hint8_decode and (q_dim % 256) == 0 and hd == 256);
+                    const can_fuse_batch_merge_w8a8_pc = (all_slots_need_merge and any_slot_needs_merge and use_w8a8 and self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.is_per_channel and (q_dim % 256) == 0 and (q_dim / 256) <= 32 and hd == 256);
+                    var batch_sdpa_fused_rot = false;
+                    var batch_sdpa_fused_i8 = false;
+
                     if (any_slot_needs_merge) {
                         enc.memoryBarrier();
-                        for (0..b_len) |bi| {
-                            if (slot_merge_splits[bi] == 0) continue;
-                            const ro = row_off[bi];
-                            const attn_s = BufferSlice.at(&self.attn_out, @as(u64, @intCast(ro * q_dim * @sizeOf(f32))));
-                            const part_out_b = BufferSlice.at(&self.batch_splitk_partial_out.?, @as(u64, @intCast(bi)) * slot_part_out_bytes);
-                            const part_ml_b = BufferSlice.at(&self.batch_splitk_partial_ml.?, @as(u64, @intCast(bi)) * slot_part_ml_bytes);
-                            try self.fast_kernels.encodeSplitKMerge(&enc, part_out_b, part_ml_b, attn_s, lens[bi], n_heads, hd, slot_merge_splits[bi]);
+                        if (can_fuse_batch_merge_hint8) {
+                            for (0..b_len) |bi| {
+                                const ro = row_off[bi];
+                                const gate_s = BufferSlice.at(&self.gate_buf, @as(u64, @intCast(ro * q_dim * @sizeOf(f32))));
+                                const rot_s = BufferSlice.at(&self.hint8_x_rot.?, @as(u64, @intCast(ro * q_dim * @sizeOf(f32))));
+                                const part_out_b = BufferSlice.at(&self.batch_splitk_partial_out.?, @as(u64, @intCast(bi)) * slot_part_out_bytes);
+                                const part_ml_b = BufferSlice.at(&self.batch_splitk_partial_ml.?, @as(u64, @intCast(bi)) * slot_part_ml_bytes);
+                                try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtF32(&enc, part_out_b, part_ml_b, gate_s, rot_s, lens[bi], n_heads, hd, slot_merge_splits[bi], w8_seed, cfg.attn_output_gate);
+                            }
+                            batch_sdpa_fused_rot = true;
+                        } else if (can_fuse_batch_merge_w8a8_pc) {
+                            const w8_o_seed = self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.seed;
+                            for (0..b_len) |bi| {
+                                const ro = row_off[bi];
+                                const gate_s = BufferSlice.at(&self.gate_buf, @as(u64, @intCast(ro * q_dim * @sizeOf(f32))));
+                                const xi8_s = BufferSlice.at(&self.w8a8_x_i8.?, @as(u64, @intCast(ro * q_dim * @sizeOf(i8))));
+                                const xsc_s = BufferSlice.at(&self.w8a8_x_scales.?, @as(u64, @intCast(ro * @sizeOf(f32))));
+                                const part_out_b = BufferSlice.at(&self.batch_splitk_partial_out.?, @as(u64, @intCast(bi)) * slot_part_out_bytes);
+                                const part_ml_b = BufferSlice.at(&self.batch_splitk_partial_ml.?, @as(u64, @intCast(bi)) * slot_part_ml_bytes);
+                                try self.fast_kernels.encodeSdpaSplitKMergeGateFwhtI8Pc(&enc, part_out_b, part_ml_b, gate_s, xi8_s, xsc_s, lens[bi], n_heads, hd, slot_merge_splits[bi], w8_o_seed, cfg.attn_output_gate);
+                            }
+                            batch_sdpa_fused_i8 = true;
+                        } else {
+                            for (0..b_len) |bi| {
+                                if (slot_merge_splits[bi] == 0) continue;
+                                const ro = row_off[bi];
+                                const attn_s = BufferSlice.at(&self.attn_out, @as(u64, @intCast(ro * q_dim * @sizeOf(f32))));
+                                const part_out_b = BufferSlice.at(&self.batch_splitk_partial_out.?, @as(u64, @intCast(bi)) * slot_part_out_bytes);
+                                const part_ml_b = BufferSlice.at(&self.batch_splitk_partial_ml.?, @as(u64, @intCast(bi)) * slot_part_ml_bytes);
+                                try self.fast_kernels.encodeSplitKMerge(&enc, part_out_b, part_ml_b, attn_s, lens[bi], n_heads, hd, slot_merge_splits[bi]);
+                            }
                         }
                     }
                     enc.memoryBarrier();
@@ -7189,31 +8204,35 @@ pub const Qwen38HybridPhotonSession = struct {
                     var attn_f16: ?BufferSlice = null;
                     const fuse_gate_hint8 = (cfg.attn_output_gate and use_hint8_decode and self.int8_kernels.?.hasSigmoidGateRotateHint8());
                     const fuse_gate_w8a8_pc = (cfg.attn_output_gate and use_w8a8 and self.weights.w8a8_prefill.?.layers[li].full_attention.o_proj.is_per_channel and self.int8_kernels.?.hasSigmoidGateFwhtPc());
-                    if (cfg.attn_output_gate and !fuse_gate_hint8 and !fuse_gate_w8a8_pc) {
-                        if (use_nax_f16) {
-                            try self.qwen38_kernels.encodeApplySigmoidGateToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.attn_out_f16), total_m * q_dim);
+                    if (!batch_sdpa_fused_rot and !batch_sdpa_fused_i8) {
+                        if (cfg.attn_output_gate and !fuse_gate_hint8 and !fuse_gate_w8a8_pc) {
+                            if (use_nax_f16) {
+                                try self.qwen38_kernels.encodeApplySigmoidGateToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.attn_out_f16), total_m * q_dim);
+                                enc.memoryBarrier();
+                                attn_f16 = BufferSlice.whole(&self.attn_out_f16);
+                            } else {
+                                try self.qwen38_kernels.encodeApplySigmoidGate(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), total_m * q_dim);
+                                enc.memoryBarrier();
+                            }
+                        } else if (!cfg.attn_output_gate and use_nax_f16) {
+                            try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.attn_out_f16), total_m * q_dim);
                             enc.memoryBarrier();
                             attn_f16 = BufferSlice.whole(&self.attn_out_f16);
-                        } else {
-                            try self.qwen38_kernels.encodeApplySigmoidGate(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), total_m * q_dim);
-                            enc.memoryBarrier();
                         }
-                    } else if (!cfg.attn_output_gate and use_nax_f16) {
-                        try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.attn_out_f16), total_m * q_dim);
-                        enc.memoryBarrier();
-                        attn_f16 = BufferSlice.whole(&self.attn_out_f16);
                     }
 
                     if (use_hint8_decode) {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        if (fuse_gate_hint8) {
-                            try ik.encodeSigmoidGateRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_rot, total_m, q_dim, w8_seed);
-                        } else {
-                            try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), x_rot, total_m, q_dim, w8_seed);
+                        if (!batch_sdpa_fused_rot) {
+                            if (fuse_gate_hint8) {
+                                try ik.encodeSigmoidGateRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_rot, total_m, q_dim, w8_seed);
+                            } else {
+                                try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), x_rot, total_m, q_dim, w8_seed);
+                            }
+                            enc.memoryBarrier();
                         }
-                        enc.memoryBarrier();
                         if (bank.o_proj.is_per_channel) {
                             try ik.encodeGemvHint8PcPreRotatedAddResidual(&enc, x_rot, bank.o_proj.weightsSlice(), bank.o_proj.scalesSlice(), null, cur_in, cur_out, total_m, d, q_dim);
                         } else {
@@ -7238,7 +8257,9 @@ pub const Qwen38HybridPhotonSession = struct {
                         const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        if (fuse_gate_w8a8_pc) {
+                        if (batch_sdpa_fused_i8) {
+                            _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, q_dim);
+                        } else if (fuse_gate_w8a8_pc) {
                             try ik.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), x_i8, x_sc, total_m, q_dim, w8.o_proj.seed);
                             enc.memoryBarrier();
                             _ = try self.encodeW8A8PcMatmulOrSingleRead(ik, &enc, x_i8, x_sc, w8.o_proj.weightsSlice(), w8.o_proj.scalesSlice(), null, BufferSlice.whole(&self.sub_out), total_m, d, q_dim);
@@ -7518,11 +8539,229 @@ pub const Qwen38HybridPhotonSession = struct {
             const sl = &self.batch_slots[si].?;
             sl.pos += lens[bi];
             sl.pending_gdn_replay_count = 0;
+            sl.pending_gdn_replay_compact = false;
             sl.last_verify_ping_pong = slot_ping_pong[bi];
             sl.last_verify_m = if (speculative_verify) lens[bi] else 0;
+            if (all_batch_pp) {
+                sl.gdn_cap_slot ^= 1;
+                sl.last_verify_dvsplit = true;
+            } else {
+                sl.last_verify_dvsplit = false;
+            }
         }
         self.tap_last_rows = if (self.num_tap_layers > 0) total_m else 0;
         self.mtp_prefill_rows = if (captured_batch_mtp) total_m else 0;
         return .{ .total_m = total_m, .n_logits = n_logits };
     }
 };
+
+test "QWEN38-WAVE4: dv-split GDN (gva=3, M=1..17, in-reg replay, batch) + async prefill + decodeTopK128" {
+    const allocator = std.testing.allocator;
+    var device = Device.createDefault() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.deinit();
+
+    var photon_k = try PhotonKernelLib.init(&device);
+    defer photon_k.deinit();
+    var q38_k = try Qwen38KernelLib.init(&device);
+    defer q38_k.deinit();
+    var int8_k = try Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+
+    // Real Qwen3.8 geometry invariants: d_k=d_v=128, ck=4, odd gva=3 (hk=2, hv=6 -> val_dim=768), hd=256!
+    const layer_types = try allocator.dupe(config_mod.LayerType, &[_]config_mod.LayerType{
+        .linear_attention,
+        .full_attention,
+    });
+    const cfg = Qwen38Config{
+        .allocator = allocator,
+        .vocab_size = 512,
+        .hidden_size = 512,
+        .intermediate_size = 512,
+        .num_hidden_layers = 2,
+        .rms_norm_eps = 1e-6,
+        .tie_word_embeddings = false,
+        .max_position_embeddings = 1024,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .attn_output_gate = true,
+        .rope_theta = 10_000_000.0,
+        .partial_rotary_factor = 0.25,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 6,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 2,
+        .layer_types = layer_types,
+    };
+    var host_w = try Qwen38HostWeights.initSynthetic(allocator, cfg, 0x38_04_2026);
+    defer host_w.deinit();
+
+    var metal_w = try Qwen38MetalWeights.uploadFromHost(allocator, &device, &host_w, .i8, .private);
+    defer metal_w.deinit();
+    try metal_w.enableW8A8Prefill(&device, &q38_k, &int8_k);
+
+    const hcfg = Qwen38HybridPhotonConfig{
+        .recall_mode = .exact,
+        .fine_kv_format = .i8,
+        .recall_top_k = 64,
+        .recall_local_blocks = 2,
+    };
+    var coarse_host = try HybridCoarseHostWeights.initDeterministic(allocator, cfg.hidden_size, hcfg, 0xC0A5E);
+    defer coarse_host.deinit();
+    var coarse_w = try HybridCoarseMetalWeights.upload(&device, &coarse_host, .private);
+    defer coarse_w.deinit();
+
+    // Session A: multi-chunk async prefill (chunk=16) + dv-split M=1/M=5/M=17 verify + in-register replay + batch!
+    var sess_a = try Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+        allocator,
+        &device,
+        &photon_k,
+        &q38_k,
+        &int8_k,
+        &metal_w,
+        &coarse_w,
+        hcfg,
+        512,
+        17,
+        16,
+    );
+    defer sess_a.deinit();
+
+    // Session B: single-chunk sync reference (chunk=64)
+    var sess_b = try Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+        allocator,
+        &device,
+        &photon_k,
+        &q38_k,
+        &int8_k,
+        &metal_w,
+        &coarse_w,
+        hcfg,
+        512,
+        17,
+        64,
+    );
+    defer sess_b.deinit();
+
+    // 1. Async multi-chunk prefill (3 chunks of 16 = 48 tokens) vs single-chunk sync prefill!
+    var prompt: [48]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 17 + 5) % cfg.vocab_size);
+    const logits_async = try allocator.dupe(f32, try sess_a.prefill(&prompt));
+    defer allocator.free(logits_async);
+    const logits_sync = try allocator.dupe(f32, try sess_b.prefill(&prompt));
+    defer allocator.free(logits_sync);
+
+    var max_diff_prefill: f32 = 0.0;
+    for (logits_async, logits_sync) |a, b| {
+        max_diff_prefill = @max(max_diff_prefill, @abs(a - b));
+    }
+    try std.testing.expect(max_diff_prefill < 5e-2);
+
+    // 1b. Explicit prefillChunkAsync + waitInFlightPrefill parity
+    try sess_a.reset();
+    try sess_a.prefillChunkAsync(prompt[0..16]);
+    try sess_a.prefillChunkAsync(prompt[16..32]);
+    try sess_a.waitInFlightPrefill();
+    const logits_chunk_async = try sess_a.prefill(prompt[32..48]);
+    var max_diff_ca: f32 = 0.0;
+    for (logits_chunk_async, logits_async) |a, b| {
+        max_diff_ca = @max(max_diff_ca, @abs(a - b));
+    }
+    try std.testing.expect(max_diff_ca < 1e-4);
+
+    // 2. M=5 ping-pong dv-split verify -> partial accept (acc=3) -> in-register replay into M=17 verify -> acc=4 -> in-register replay into M=1 decode!
+    const v5 = [_]u32{ 11, 22, 33, 44, 55 };
+    try sess_a.snapshotState();
+    _ = try sess_a.verifyDraftTokens(&v5);
+    try sess_a.restoreStateTo(3);
+
+    // Advance reference sess_b by exact accepted 3 tokens step-by-step (M=1 dv-split!)
+    for (v5[0..3]) |t| _ = try sess_b.decodeStep(t);
+
+    // Next: M=17 dv-split verify with fused in-register replay of acc=3!
+    var v17: [17]u32 = undefined;
+    for (&v17, 0..) |*t, i| t.* = @intCast((i * 23 + 7) % cfg.vocab_size);
+    try sess_a.snapshotState();
+    const v17_logits = try allocator.dupe(f32, try sess_a.verifyDraftTokens(&v17));
+    defer allocator.free(v17_logits);
+    try sess_a.restoreStateTo(4);
+
+    // Verify first 4 rows of v17 match sess_b step-by-step decode!
+    for (0..4) |r| {
+        const ref_l = try sess_b.decodeStep(v17[r]);
+        const got_l = v17_logits[r * cfg.vocab_size .. (r + 1) * cfg.vocab_size];
+        var md: f32 = 0.0;
+        for (got_l, ref_l) |a, b| md = @max(md, @abs(a - b));
+        try std.testing.expect(md < 8e-2);
+    }
+
+    // Follow-up M=1 decode on sess_a triggers in-register replay of acc=4 into M=1 dv-split!
+    const next_tok: u32 = 99;
+    const dec_a = try allocator.dupe(f32, try sess_a.decodeStep(next_tok));
+    defer allocator.free(dec_a);
+    const dec_b = try allocator.dupe(f32, try sess_b.decodeStep(next_tok));
+    defer allocator.free(dec_b);
+    var md_m1: f32 = 0.0;
+    for (dec_a, dec_b) |a, b| md_m1 = @max(md_m1, @abs(a - b));
+    try std.testing.expect(md_m1 < 8e-2);
+
+    // 3. Bitonic decodeTopKWithSumExp (K=128) parity against full FP32 decodeStep!
+    const topk_tok: u32 = 123;
+    const temp: f32 = 0.8;
+    const tk_res = try sess_a.decodeTopKWithSumExp(topk_tok, 128, temp, null);
+    const full_ref = try sess_b.decodeStep(topk_tok);
+    try std.testing.expectEqual(@as(usize, 128), tk_res.top_k);
+    try std.testing.expectEqual(@as(u32, 0), tk_res.flags[0]);
+    for (1..128) |i| {
+        try std.testing.expect(tk_res.vals[i - 1] >= tk_res.vals[i]);
+    }
+    var ref_max: f32 = -std.math.inf(f32);
+    for (full_ref) |v| ref_max = @max(ref_max, v);
+    var ref_se: f64 = 0.0;
+    for (full_ref) |v| ref_se += @exp(@as(f64, (v - ref_max) / temp));
+    const se_rel = @abs(@as(f64, tk_res.sum_exp[0]) - ref_se) / @max(ref_se, 1.0);
+    try std.testing.expect(se_rel < 0.15);
+
+    // 4. Batched multi-slot dv-split M=1 + M=4 ping-pong + partial-accept in-register replay!
+    try sess_a.resetBatchSlot(0);
+    try sess_a.resetBatchSlot(1);
+    const p0 = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    const p1 = [_]u32{ 9, 8, 7, 6, 5, 4 };
+    const batch_slots = [_]usize{ 0, 1 };
+    const batch_toks_p = [_][]const u32{ &p0, &p1 };
+    const batch_cl = [_]bool{ true, true };
+    _ = try sess_a.prefillBatchSlots(&batch_slots, &batch_toks_p, &batch_cl);
+
+    // Single-stream reference for slot 0
+    try sess_b.reset();
+    _ = try sess_b.prefill(&p0);
+
+    // Batched M=1 decode (all_batch_m1 dv-split!)
+    const bm1_out = try sess_a.decodeBatchStep(&batch_slots, &[_]u32{ 41, 42 });
+    const ref_m1_s0 = try sess_b.decodeStep(41);
+    var md_bm1: f32 = 0.0;
+    for (bm1_out[0..cfg.vocab_size], ref_m1_s0) |a, b| md_bm1 = @max(md_bm1, @abs(a - b));
+    try std.testing.expect(md_bm1 < 8e-2);
+
+    // Batched M=4 ping-pong verify (all_batch_pp dv-split!) -> partial accept slot 0 (acc=2), full accept slot 1 (acc=4)
+    const bv0 = [_]u32{ 51, 52, 53, 54 };
+    const bv1 = [_]u32{ 61, 62, 63, 64 };
+    const bv_toks = [_][]const u32{ &bv0, &bv1 };
+    _ = try sess_a.verifyBatchSlots(&batch_slots, &bv_toks);
+    try sess_a.commitBatchSlotVerify(0, 2);
+    try sess_a.commitBatchSlotVerify(1, 4);
+
+    for (bv0[0..2]) |t| _ = try sess_b.decodeStep(t);
+
+    // Follow-up Batched M=1 decode triggers in-register replay of acc=2 on slot 0!
+    const bm1_after = try sess_a.decodeBatchStep(&batch_slots, &[_]u32{ 77, 88 });
+    const ref_after = try sess_b.decodeStep(77);
+    var md_after: f32 = 0.0;
+    for (bm1_after[0..cfg.vocab_size], ref_after) |a, b| md_after = @max(md_after, @abs(a - b));
+    try std.testing.expect(md_after < 8e-2);
+}

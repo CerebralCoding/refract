@@ -106,6 +106,17 @@ pub const MlpFused64x256Params = extern struct {
     _pad2: u32 = 0,
 };
 
+pub const ReduceGateFwhtParams = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    num_splits: u32,
+    q_dim: u32,
+    num_blocks: u32,
+    seed: u32,
+    has_gate: u32,
+};
+
 pub const LM_HEAD_ARGMAX_MAX_BLOCKS: usize = 512;
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -151,6 +162,12 @@ pub const Qwen38FastKernelLib = struct {
     dense_sdpa_prefill_gqa64_nax_i8: ?Pipeline,
     dense_sdpa_verify_gqa64_splitk_nax_f32: ?Pipeline,
     dense_sdpa_verify_gqa64_splitk_nax_i8: ?Pipeline,
+    dense_sdpa_m1_hd256_nax_splitk_i8: ?Pipeline,
+    dense_sdpa_hd256_bm32_bn32_splitk_nax_i8: ?Pipeline,
+    dense_sdpa_hd256_bm64_bn32_prefill_nax_i8: ?Pipeline,
+    dense_sdpa_hd256_bm64_bn32_splitk_nax_i8: ?Pipeline,
+    sdpa_splitk_merge_gate_fwht_f32: Pipeline,
+    sdpa_splitk_merge_gate_fwht_i8_pc: Pipeline,
     matmul_i8_w8a8_pc_swiglu_layouts_f32: ?Pipeline,
     matmul_i8_w8a8_pc_swiglu_narrow_sg4_f32: ?Pipeline,
     lm_head_argmax_nax_f16_stage1: ?Pipeline,
@@ -223,6 +240,12 @@ pub const Qwen38FastKernelLib = struct {
             .{ .fn_name = "qwen38_dense_sdpa_prefill_gqa64_nax_i8", .dst_opt = &lib.dense_sdpa_prefill_gqa64_nax_i8, .enabled = hw_nax },
             .{ .fn_name = "qwen38_dense_sdpa_verify_gqa64_splitk_nax_f32", .dst_opt = &lib.dense_sdpa_verify_gqa64_splitk_nax_f32, .enabled = hw_nax },
             .{ .fn_name = "qwen38_dense_sdpa_verify_gqa64_splitk_nax_i8", .dst_opt = &lib.dense_sdpa_verify_gqa64_splitk_nax_i8, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_m1_hd256_nax_splitk_i8", .dst_opt = &lib.dense_sdpa_m1_hd256_nax_splitk_i8, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_hd256_bm32_bn32_splitk_nax_i8", .dst_opt = &lib.dense_sdpa_hd256_bm32_bn32_splitk_nax_i8, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_hd256_bm64_bn32_prefill_nax_i8", .dst_opt = &lib.dense_sdpa_hd256_bm64_bn32_prefill_nax_i8, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_dense_sdpa_hd256_bm64_bn32_splitk_nax_i8", .dst_opt = &lib.dense_sdpa_hd256_bm64_bn32_splitk_nax_i8, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_sdpa_splitk_merge_gate_fwht_f32", .dst_req = &lib.sdpa_splitk_merge_gate_fwht_f32 },
+            .{ .fn_name = "qwen38_sdpa_splitk_merge_gate_fwht_i8_pc", .dst_req = &lib.sdpa_splitk_merge_gate_fwht_i8_pc },
             .{ .fn_name = "qwen38_matmul_i8_w8a8_pc_swiglu_layouts_f32", .dst_opt = &lib.matmul_i8_w8a8_pc_swiglu_layouts_f32, .enabled = hw_nax },
             .{ .fn_name = "qwen38_matmul_i8_w8a8_pc_swiglu_narrow_sg4_f32", .dst_opt = &lib.matmul_i8_w8a8_pc_swiglu_narrow_sg4_f32, .enabled = hw_nax },
             .{ .fn_name = "qwen38_lm_head_argmax_nax_f16_stage1", .dst_opt = &lib.lm_head_argmax_nax_f16_stage1, .enabled = hw_nax },
@@ -268,6 +291,12 @@ pub const Qwen38FastKernelLib = struct {
         if (self.lm_head_argmax_nax_f16_stage1) |*p| p.deinit();
         if (self.matmul_i8_w8a8_pc_swiglu_narrow_sg4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_pc_swiglu_layouts_f32) |*p| p.deinit();
+        self.sdpa_splitk_merge_gate_fwht_i8_pc.deinit();
+        self.sdpa_splitk_merge_gate_fwht_f32.deinit();
+        if (self.dense_sdpa_hd256_bm64_bn32_splitk_nax_i8) |*p| p.deinit();
+        if (self.dense_sdpa_hd256_bm64_bn32_prefill_nax_i8) |*p| p.deinit();
+        if (self.dense_sdpa_hd256_bm32_bn32_splitk_nax_i8) |*p| p.deinit();
+        if (self.dense_sdpa_m1_hd256_nax_splitk_i8) |*p| p.deinit();
         if (self.dense_sdpa_verify_gqa64_splitk_nax_i8) |*p| p.deinit();
         if (self.dense_sdpa_verify_gqa64_splitk_nax_f32) |*p| p.deinit();
         if (self.dense_sdpa_prefill_gqa64_nax_i8) |*p| p.deinit();
@@ -1952,6 +1981,531 @@ pub const Qwen38FastKernelLib = struct {
         return self.dense_sdpa_prefill_gqa64_nax_i8 != null and self.dense_sdpa_verify_gqa64_splitk_nax_i8 != null;
     }
 
+    pub fn hasDenseSdpaHd256Bn32NaxI8(self: *const Qwen38FastKernelLib) bool {
+        return self.dense_sdpa_m1_hd256_nax_splitk_i8 != null and
+            self.dense_sdpa_hd256_bm32_bn32_splitk_nax_i8 != null and
+            self.dense_sdpa_hd256_bm64_bn32_prefill_nax_i8 != null and
+            self.dense_sdpa_hd256_bm64_bn32_splitk_nax_i8 != null;
+    }
+
+    pub fn encodeDenseSdpaPrefillFastSplitKF32Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const splits = @max(@as(usize, 1), num_splits);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        if (self.dense_sdpa_verify_gqa32_splitk_nax_f32) |*gqa32_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and ((n_heads / n_kv_heads) % 2) == 0) {
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 6 and q_len <= 15) 6 else if ((gqa == 8 or gqa == 4) and q_len <= 8) gqa else 2;
+                const toks_per_tg: usize = 32 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const gqa_q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
+                return enc.dispatchThreadgroups(
+                    gqa32_pipe,
+                    .{ h_groups, @intCast(splits), gqa_q_tiles },
+                    .{ 256, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), partial_out.binding(3), partial_ml.binding(4) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 5)},
+                );
+            }
+        }
+        try enc.dispatchThreadgroups(
+            &self.dense_sdpa_prefill_fast_splitk_f32,
+            .{ @intCast(n_heads), @intCast(splits), q_tiles },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), partial_out.binding(3), partial_ml.binding(4) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeDenseSdpaPrefillFastSplitKI8Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const splits = @max(@as(usize, 1), num_splits);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        if (self.dense_sdpa_verify_gqa32_splitk_nax_i8) |*gqa32_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and ((n_heads / n_kv_heads) % 2) == 0) {
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 6 and q_len <= 15) 6 else if ((gqa == 8 or gqa == 4) and q_len <= 8) gqa else 2;
+                const toks_per_tg: usize = 32 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const gqa_q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
+                return enc.dispatchThreadgroups(
+                    gqa32_pipe,
+                    .{ h_groups, @intCast(splits), gqa_q_tiles },
+                    .{ 256, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_ml.binding(6) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
+                );
+            }
+        }
+        try enc.dispatchThreadgroups(
+            &self.dense_sdpa_prefill_fast_splitk_i8,
+            .{ @intCast(n_heads), @intCast(splits), q_tiles },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_ml.binding(6) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeDenseSdpaPrefillFastSplitKQ4Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const splits = @max(@as(usize, 1), num_splits);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        try enc.dispatchThreadgroups(
+            &self.dense_sdpa_prefill_fast_splitk_q4,
+            .{ @intCast(n_heads), @intCast(splits), q_tiles },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), partial_out.binding(3), partial_ml.binding(4) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeDenseSdpaDecodeSplitKF32Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const splits = @max(@as(usize, 1), num_splits);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        try enc.dispatchThreadgroups(
+            &self.dense_sdpa_decode_splitk_f32,
+            .{ @intCast(n_heads), @intCast(splits), @intCast(q_len) },
+            .{ 256, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), partial_out.binding(3), partial_ml.binding(4) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeDenseSdpaDecodeSplitKQ4Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const splits = @max(@as(usize, 1), num_splits);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        try enc.dispatchThreadgroups(
+            &self.dense_sdpa_decode_splitk_q4,
+            .{ @intCast(n_heads), @intCast(splits), @intCast(q_len) },
+            .{ 256, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), partial_out.binding(3), partial_ml.binding(4) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 5)},
+        );
+    }
+
+    /// 4-SG M=1 NAX Split-K FlashDecode (16x32, BN=32, hd=256, 10.1 KiB SRAM, 1.0x KV reads).
+    pub fn encodeDenseSdpaM1Hd256NaxSplitKI8Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q_f16: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        const pipe = &(self.dense_sdpa_m1_hd256_nax_splitk_i8 orelse return error.PipelineCreationFailed);
+        const splits = @max(@as(usize, 1), num_splits);
+        const params = BlockSparseSdpaParams{
+            .q_len = 1,
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(n_kv_heads), @intCast(splits), 1 },
+            .{ 128, 1, 1 },
+            &.{ q_f16.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_ml.binding(6) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
+        );
+    }
+
+    /// 8-SG BM=32xBN=32 NAX Split-K SDPA (M=2..5 MTP/small verify, 12.1 KiB SRAM, TRUE 1.0x KV reads).
+    pub fn encodeDenseSdpaHd256Bm32Bn32SplitKNaxI8Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q_f16: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const pipe = &(self.dense_sdpa_hd256_bm32_bn32_splitk_nax_i8 orelse return error.PipelineCreationFailed);
+        const splits = @max(@as(usize, 1), num_splits);
+        const gqa = n_heads / n_kv_heads;
+        const q_tiles: u64 = @intCast((q_len * gqa + 31) / 32);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(n_kv_heads), @intCast(splits), q_tiles },
+            .{ 256, 1, 1 },
+            &.{ q_f16.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_ml.binding(6) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
+        );
+    }
+
+    /// 8-SG BM=64xBN=32 d_v-Split NAX Prefill SDPA (12.5 KiB SRAM -> 2 TGs/core, 0 spills!).
+    pub fn encodeDenseSdpaHd256Bm64Bn32PrefillNaxI8(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q_f16: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const pipe = &(self.dense_sdpa_hd256_bm64_bn32_prefill_nax_i8 orelse return error.PipelineCreationFailed);
+        const gqa = n_heads / n_kv_heads;
+        const q_tiles: u64 = @intCast((q_len * gqa + 63) / 64);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(n_kv_heads * 2), q_tiles, 1 },
+            .{ 256, 1, 1 },
+            &.{ q_f16.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 6)},
+        );
+    }
+
+    /// 8-SG BM=64xBN=32 d_v-Split NAX Split-K SDPA Stage 1 (M>=6 verify, 12.5 KiB SRAM -> 2 TGs/core, 0 spills!).
+    pub fn encodeDenseSdpaHd256Bm64Bn32SplitKNaxI8Stage1(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        q_f16: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const pipe = &(self.dense_sdpa_hd256_bm64_bn32_splitk_nax_i8 orelse return error.PipelineCreationFailed);
+        const splits = @max(@as(usize, 1), num_splits);
+        const gqa = n_heads / n_kv_heads;
+        const q_tiles: u64 = @intCast((q_len * gqa + 63) / 64);
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = 0,
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad0 = try checkedU32(splits),
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(n_kv_heads * 2), @intCast(splits), q_tiles },
+            .{ 256, 1, 1 },
+            &.{ q_f16.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_ml.binding(6) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
+        );
+    }
+
+    /// Fused Split-K Merge + Sigmoid Gate + Signed FWHT-256 -> FP32 rotated buffer (for HINT8 M=1..2).
+    pub fn encodeSdpaSplitKMergeGateFwhtF32(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        gate_buf: BufferSlice,
+        out_rot: BufferSlice,
+        q_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        seed: u32,
+        has_gate: bool,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const q_dim = n_heads * head_dim;
+        if ((q_dim % 256) != 0) return error.InvalidThreadgroupSize;
+        const num_blocks = q_dim / 256;
+        const params = ReduceGateFwhtParams{
+            .seq_len = try checkedU32(q_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = try checkedU32(@max(@as(usize, 1), num_splits)),
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+            .has_gate = if (has_gate) 1 else 0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_splitk_merge_gate_fwht_f32,
+            .{ @intCast(num_blocks), @intCast(q_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ partial_out.binding(0), partial_ml.binding(1), gate_buf.binding(2), out_rot.binding(3) },
+            &.{BytesBinding.fromValue(ReduceGateFwhtParams, &params, 4)},
+        );
+    }
+
+    /// Fused Split-K Merge + Sigmoid Gate + Signed FWHT-256 + Per-Row INT8 Quantize (for W8A8-PC M=3..64).
+    pub fn encodeSdpaSplitKMergeGateFwhtI8Pc(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        gate_buf: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        q_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        seed: u32,
+        has_gate: bool,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const q_dim = n_heads * head_dim;
+        if ((q_dim % 256) != 0) return error.InvalidThreadgroupSize;
+        const num_blocks = q_dim / 256;
+        if (num_blocks == 0 or num_blocks > 32) return error.InvalidThreadgroupSize;
+        const params = ReduceGateFwhtParams{
+            .seq_len = try checkedU32(q_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = try checkedU32(@max(@as(usize, 1), num_splits)),
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+            .has_gate = if (has_gate) 1 else 0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_splitk_merge_gate_fwht_i8_pc,
+            .{ @intCast(q_len), 1, 1 },
+            .{ @intCast(num_blocks * 32), 1, 1 },
+            &.{ partial_out.binding(0), partial_ml.binding(1), gate_buf.binding(2), out_i8.binding(3), out_scales.binding(4) },
+            &.{BytesBinding.fromValue(ReduceGateFwhtParams, &params, 5)},
+        );
+    }
+
     pub fn hasW8A8PcSwiGluNax(self: *const Qwen38FastKernelLib) bool {
         return self.matmul_i8_w8a8_pc_swiglu_layouts_f32 != null and self.matmul_i8_w8a8_pc_swiglu_narrow_sg4_f32 != null;
     }
@@ -2233,10 +2787,11 @@ pub const Qwen38FastKernelLib = struct {
             .flags = flags,
         };
         const res_sl = residual orelse out;
+        const tg_threads: u64 = if (use_64) 64 else 128;
         try enc.dispatchThreadgroups(
             pipe,
             .{ (@as(u64, @intCast(n)) + tile_n - 1) / tile_n, (@as(u64, @intCast(m)) + tile_m - 1) / tile_m, 1 },
-            .{ 128, 1, 1 },
+            .{ tg_threads, 1, 1 },
             &.{ x_i8.binding(0), x_scales.binding(1), w_i8.binding(2), w_scales.binding(3), res_sl.binding(4), out.binding(5) },
             &.{BytesBinding.fromValue(W8A8SrParams, &params, 6)},
         );
@@ -2296,10 +2851,11 @@ pub const Qwen38FastKernelLib = struct {
         if (total_tiles == 0) return;
         params.total_rows = try checkedU32(total_rows);
 
+        const tg_threads: u64 = if (use_64) 64 else 128;
         try enc.dispatchThreadgroups(
             pipe,
             .{ @intCast(total_tiles), (@as(u64, @intCast(m)) + tile_m - 1) / tile_m, 1 },
-            .{ 128, 1, 1 },
+            .{ tg_threads, 1, 1 },
             &.{
                 x_i8.binding(0),
                 x_scales.binding(1),
@@ -2399,7 +2955,7 @@ pub const Qwen38FastKernelLib = struct {
             try enc.dispatchThreadgroups(
                 &self.lm_head_argmax_nax_f16_sr_stage1.?,
                 .{ @intCast(num_blocks), 1, 1 },
-                .{ 256, 1, 1 },
+                .{ 64, 1, 1 },
                 &.{ x_f16.binding(0), w_i8.binding(1), w_scales.binding(2), part_vals.binding(3), part_idxs.binding(4) },
                 &.{BytesBinding.fromValue(LmHeadArgmaxParams, &params, 5)},
             );
@@ -2408,7 +2964,7 @@ pub const Qwen38FastKernelLib = struct {
             try enc.dispatchThreadgroups(
                 pipe,
                 .{ @intCast(num_blocks), (@as(u64, @intCast(m)) + 15) / 16, 1 },
-                .{ 256, 1, 1 },
+                .{ 128, 1, 1 },
                 &.{ x_f16.binding(0), w_i8.binding(1), w_scales.binding(2), part_vals.binding(3), part_idxs.binding(4) },
                 &.{BytesBinding.fromValue(LmHeadArgmaxParams, &params, 5)},
             );
