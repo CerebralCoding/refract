@@ -3549,7 +3549,7 @@ pub const Qwen4MetalSession = struct {
             }
         }
 
-        const split_layer: usize = if (cfg.num_hidden_layers > 6 and !self.weights.hasGpuEngram()) 6 else 0;
+        const split_layer: usize = if (cfg.num_hidden_layers > 6) 6 else 0;
         const overlap_ple_cb1: bool = cfg.has_ple and !self.weights.hasGpuEngram() and cfg.ple_layer_idx > 0;
         const cb1_end: usize = if (overlap_ple_cb1) cfg.ple_layer_idx else split_layer;
         const cb2_end: usize = if (overlap_ple_cb1 and split_layer > cfg.ple_layer_idx) split_layer else cb1_end;
@@ -3970,7 +3970,7 @@ pub const Qwen4MetalSession = struct {
         const tok_dst = try tok_buf.asSliceMut(u32);
         @memcpy(tok_dst[0..b_len], tokens);
 
-        const split_layer: usize = if (cfg.num_hidden_layers > 6 and !self.weights.hasGpuEngram()) 6 else 0;
+        const split_layer: usize = if (cfg.num_hidden_layers > 6) 6 else 0;
         const overlap_ple_cb1: bool = cfg.has_ple and !self.weights.hasGpuEngram() and cfg.ple_layer_idx > 0;
         if (cfg.has_ple and !overlap_ple_cb1) {
             const hist_len = cfg.ngram_size - 1;
@@ -4230,7 +4230,7 @@ pub const Qwen4MetalSession = struct {
         tok_dst[0] = token_id;
 
         const main_rope_pos = qwen38.gdn_cpu.effectiveRopePos(self.pos, self.mrope_pos_offset);
-        const split_layer: usize = if (cfg.num_hidden_layers > 6 and !self.weights.hasGpuEngram()) 6 else 0;
+        const split_layer: usize = if (cfg.num_hidden_layers > 6) 6 else 0;
         const overlap_ple_cb1: bool = cfg.has_ple and !self.weights.hasGpuEngram() and cfg.ple_layer_idx > 0;
         if (cfg.has_ple and !overlap_ple_cb1) {
             const hist_len = cfg.ngram_size - 1;
@@ -8065,7 +8065,7 @@ pub const Qwen4MetalSession = struct {
             (self.pos > 0 or seq_len >= 2);
         const save_mtp_hyper = self.mtp_enabled and self.weights.mtp != null and self.last_pre_mixer_hyper != null;
 
-        const split_layer: usize = if (cfg.num_hidden_layers > 6 and seq_len <= MAX_VERIFY_TOKENS and !do_mtp_sync and next_ple_tokens == null and !async_submit and !self.weights.hasGpuEngram())
+        const split_layer: usize = if (cfg.num_hidden_layers > 6 and seq_len <= MAX_VERIFY_TOKENS and !do_mtp_sync and next_ple_tokens == null and !async_submit)
             6
         else
             0;
@@ -8995,20 +8995,15 @@ pub const Qwen4MetalSession = struct {
         }
 
         const min_down_stride: usize = if (hc_w.use_combine) 320 else 256;
-        const can_fuse_hc_down = (seq_len >= 3) and
+        const can_fuse_hc_down = (seq_len >= 9) and
             (cfg.hc_lowrank == HINT8_BLOCK_SIZE) and
             ((hc_w.down.cols % HINT8_BLOCK_SIZE) == 0) and
             ((hc_w.down.rows_per_expert % 64) == 0) and
             (hc_w.down.rows_per_expert >= min_down_stride) and
             (cfg.hc_count <= 64) and
             (self.qwen4_kernels.hc_down_act_fwht_i8_w8a8_nax != null);
-        const use_fused_hc_nax_m3to8 = (seq_len >= 3 and seq_len <= 8) and
-            self.useW8A8Nax(seq_len) and
-            can_fuse_hc_down and
-            ((cfg.hidden_size % 32) == 0) and
-            (self.qwen4_kernels.hc_up_mix_w8a8_nax_narrow != null);
 
-        if (!use_f16_hyper and !use_fused_hc_nax_m3to8 and seq_len >= 2 and seq_len <= 8 and cfg.hc_lowrank == HINT8_BLOCK_SIZE and cfg.hcDim() >= 4096) {
+        if (!use_f16_hyper and seq_len >= 2 and seq_len <= 8 and cfg.hc_lowrank == HINT8_BLOCK_SIZE and cfg.hcDim() >= 4096) {
             // Hybrid Small-M (M = 2..8) HINT8 HC path for speculative verify (`hc_dim >= 4096`, e.g. 8192):
             // - Norm: FP16 x_rot (`group_rmsnorm_rotate_h8_bf16_f16rot`)
             // - Down: 260-TG FP32-accum `hc_down_act_h8_smallm_f16in` (0.55-0.79 ms vs 1.33-1.65 ms f32!)
@@ -15088,37 +15083,8 @@ pub const Qwen4MetalSession = struct {
                 );
                 enc.memoryBarrier();
 
-                const can_inline_down = (cfg.moe_intermediate_size == 2 * HINT8_BLOCK_SIZE) and
-                    (cfg.shared_expert_intermediate_size == 2 * HINT8_BLOCK_SIZE) and
-                    ((cfg.num_experts_per_tok & 1) == 0);
-                if (can_inline_down) {
-                    // Wave 3: Fused TG-SRAM inline FWHT-256 + routed down + shared down + HC inject
-                    // (eliminates 80 standalone rotate dispatches + 40 global barriers/token!)
-                    try self.qwen4_kernels.encodeMoeDownInjectInlineH8(
-                        enc,
-                        BufferSlice.whole(&self.moe_act),
-                        BufferSlice.whole(&self.moe_topk_idx),
-                        BufferSlice.whole(&self.moe_topk_w),
-                        mw.experts_down.weightsSlice(),
-                        mw.experts_down.scalesSlice(),
-                        BufferSlice.whole(&self.moe_sh_act),
-                        BufferSlice.whole(&self.moe_sh_gate),
-                        mw.shared_down.weightsSlice(),
-                        mw.shared_down.scalesSlice(),
-                        BufferSlice.whole(&self.hc_inject),
-                        BufferSlice.whole(&self.hyper_buf),
-                        d,
-                        cfg.moe_intermediate_size,
-                        cfg.shared_expert_intermediate_size,
-                        cfg.num_experts_per_tok,
-                        cfg.num_experts,
-                        hc,
-                    );
-                    enc.memoryBarrier();
-                    return;
-                }
-
                 // Wave 3: 16-TG Routed || 2-TG Shared L2-resident FWHT-256 (concurrent in ONE wave!)
+                // (Beats redundant 256-TG inline FWHT `moe_down_inject_inline_h8` on M=1 decode: 8.69 vs 8.78 ms/tok.)
                 try self.int8_kernels.encodeRotateHint8B256(
                     enc,
                     BufferSlice.whole(&self.moe_act),
