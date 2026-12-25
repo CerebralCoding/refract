@@ -4047,7 +4047,7 @@ pub const RefractServer = struct {
             const has_pref = (batch.nextPrefillingSlot() != null);
             const has_dec_before_pref = batch.hasDecodingSlots();
             var did_interleaved_pref = false;
-            if (initial_burst_prefill and has_pref and !has_dec_before_pref) {
+            if (initial_burst_prefill and has_pref and (!has_dec_before_pref or batch.hasShortPrefillOnly())) {
                 var finished_pref: [muse_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -4065,12 +4065,13 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
-                // Once ANY admitted slot finishes prefill and is ready to decode, exit burst-prefill
-                // immediately and fall through to `stepDecode` so short prompts never HOL-block behind
-                // long 32K-64K prompts!
-                if (batch.hasDecodingSlots()) {
+                // Only exit burst-prefill early when a long prompt (> short cap) is co-scheduled
+                // so short prompts never HOL-block behind 32K-64K prefills, while all-short bursts
+                // finish prefilling every slot before entering decode.
+                const more_pref = (batch.nextPrefillingSlot() != null);
+                if (batch.hasDecodingSlots() and more_pref and !batch.hasShortPrefillOnly()) {
                     initial_burst_prefill = false;
-                } else if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                } else if (more_pref or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
                     continue;
                 } else {
                     initial_burst_prefill = false;
@@ -4189,6 +4190,16 @@ pub const RefractServer = struct {
             error.ImageCountMismatch, error.InvalidImageGrid, error.EmbeddingSizeMismatch => job.markFailedWithStatus(.bad_request, "Invalid multimodal image input"),
             else => job.markFailedWithStatus(.internal_server_error, "Inference failed"),
         }
+    }
+
+    fn qwen4HasShortPrefillOnly(batch: *const q4_backend.Qwen4ContinuousBatch) bool {
+        var found = false;
+        for (batch.slots) |sl| {
+            if (sl.phase != .prefilling) continue;
+            found = true;
+            if (sl.req.prompt.len -| sl.prefill_off > 512) return false;
+        }
+        return found;
     }
 
     fn drainInboxToPending(
@@ -4461,15 +4472,16 @@ pub const RefractServer = struct {
             self.updateHealthEngine(batch.active_count, pending.items.len, total_served.*, engine);
 
             // Prefill phase:
-            // - Initial burst (no slots decoding yet): packed multi-slot prefill (`stepPrefillBatch`)
-            //   concatenates ALL admitted prompts into ONE forward pass; exits immediately once ANY
-            //   admitted slot enters decoding so short prompts never HOL-block behind 32K-64K prompts.
+            // - Initial burst: packed multi-slot prefill (`stepPrefillBatch`) concatenates ALL
+            //   admitted prompts into ONE forward pass; exits early ONLY when a long prompt (>512
+            //   remaining tokens) is co-scheduled so short prompts never HOL-block behind 32K-64K
+            //   prompts, while all-short bursts finish prefilling all slots before decoding.
             // - Mid-batch admission (other slots already decoding): interleave `BATCH_INTERLEAVE_PREFILL_CHUNK`
             //   tokens with multi-step decode so active streams keep crisp ITL/TTFT!
             const has_pref = (batch.nextPrefillingSlot() != null);
             const has_dec_before_pref = batch.hasDecodingSlots();
             var did_interleaved_pref = false;
-            if (initial_burst_prefill and has_pref and !has_dec_before_pref) {
+            if (initial_burst_prefill and has_pref and (!has_dec_before_pref or qwen4HasShortPrefillOnly(&batch))) {
                 var finished_pref: [q4_backend.MAX_BATCH_SLOTS]q4_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -4487,9 +4499,10 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
-                if (batch.hasDecodingSlots()) {
+                const more_pref = (batch.nextPrefillingSlot() != null);
+                if (batch.hasDecodingSlots() and more_pref and !qwen4HasShortPrefillOnly(&batch)) {
                     initial_burst_prefill = false;
-                } else if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                } else if (more_pref or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
                     continue;
                 } else {
                     initial_burst_prefill = false;
@@ -4823,7 +4836,7 @@ pub const RefractServer = struct {
             const has_pref = (batch.nextPrefillingSlot() != null);
             const had_decoders_before_pref = batch.hasDecodingSlots();
             var did_interleaved_prefill = false;
-            if (initial_burst_prefill and has_pref and !had_decoders_before_pref) {
+            if (initial_burst_prefill and has_pref and (!had_decoders_before_pref or batch.hasShortPrefillOnly())) {
                 var finished_pref: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
                 if (batch.stepPrefillBatch(engine.config.prefill_chunk_tokens, &finished_pref)) |n_fin| {
                     for (finished_pref[0..n_fin]) |fin| {
@@ -4841,11 +4854,13 @@ pub const RefractServer = struct {
                     }
                     break;
                 }
-                // Exit burst-prefill as soon as ANY slot is ready to decode so short prompts
-                // never HOL-block behind 32K-64K prompts.
-                if (batch.hasDecodingSlots()) {
+                // Only exit burst-prefill early when a long prompt (> short cap) is co-scheduled
+                // so short prompts never HOL-block behind 32K-64K prefills, while all-short bursts
+                // finish prefilling every slot before entering decode.
+                const more_pref = (batch.nextPrefillingSlot() != null);
+                if (batch.hasDecodingSlots() and more_pref and !batch.hasShortPrefillOnly()) {
                     initial_burst_prefill = false;
-                } else if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                } else if (more_pref or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
                     continue;
                 } else {
                     initial_burst_prefill = false;

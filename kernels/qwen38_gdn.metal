@@ -13700,6 +13700,312 @@ kernel void qwen38_gemv_hint8_pc_f16in_swiglu_stacked_f32(
     }
 }
 
+// 4-SG Split-K Apple10 NAX FP16-input x INT8-weight -> FP32 Verify GEMM (M = 2..16).
+// 160 TGs x 4 SGs = 16 SGs/core on N=5120 (vs 4 SGs/core without Split-K), 8 KiB SRAM, 1 barrier!
+// Grid = (ceil(N/32), 1, 1), TG = (128, 1, 1).
+kernel void qwen38_gemv_hint8_pc_f16in_nax_add_res_f32(
+    device const half* x_f16 [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* residual [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant Q38W8A8SrParams& p [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+#if QWEN38_HAS_MPP_NAX
+    constexpr int TILE_M = 16;
+    constexpr int TILE_N = 32;
+    const uint u_block_n = tg_id * 32u;
+    if (p.m == 0u || p.m > 16u || u_block_n >= p.n || (p.k & 15u) != 0u) return;
+
+    const int M = static_cast<int>(p.m);
+    const int N = static_cast<int>(p.n);
+    const int K = static_cast<int>(p.k);
+    const int block_n = static_cast<int>(u_block_n);
+    const bool add_res = (p.flags & 1u) != 0u;
+
+    // Split K across 4 SGs along 32-element boundaries for 4x MLP/out_proj occupancy on N=5120.
+    const uint k_chunks32 = (p.k + 31u) >> 5;
+    const uint k_per_sg32 = (k_chunks32 + 3u) >> 2;
+    const int k_begin = static_cast<int>(min(p.k, simd_id * k_per_sg32 * 32u));
+    const int k_end = static_cast<int>(min(p.k, (simd_id + 1u) * k_per_sg32 * 32u));
+    const int k_len = k_end - k_begin;
+
+    threadgroup float tg_partials[4u * 16u * 32u];
+    threadgroup float* sg_dst = tg_partials + simd_id * 512u;
+
+    if (k_len > 0) {
+        constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+            TILE_M, TILE_N, static_cast<int>(dynamic_extent), false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+        mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+        auto tTG = tensor<threadgroup float, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
+            sg_dst, extents<int32_t, TILE_N, TILE_M>());
+
+        if (M == TILE_M && block_n + TILE_N <= N) {
+            auto sA_sub = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device half*>(x_f16 + k_begin), dextents<int32_t, 2>(k_len, M), array<int32_t, 2>{1, K});
+            auto sB_sub = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device int8_t*>(w_i8 + (ulong)block_n * (ulong)K + (ulong)k_begin), dextents<int32_t, 2>(k_len, TILE_N), array<int32_t, 2>{1, K});
+            auto sA_k = sA_sub.template slice<dynamic_extent, TILE_M>(0, 0);
+            auto sB_k = sB_sub.template slice<dynamic_extent, TILE_N>(0, 0);
+            auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA_k), decltype(sB_k), float>();
+            op_full.run(sA_k, sB_k, cT);
+            cT.store(tTG);
+        } else {
+            const int n_rem = min(TILE_N, N - block_n);
+            auto mA_sub = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device half*>(x_f16 + k_begin), dextents<int32_t, 2>(k_len, M), array<int32_t, 2>{1, K});
+            auto mB_sub = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device int8_t*>(w_i8 + (ulong)block_n * (ulong)K + (ulong)k_begin), dextents<int32_t, 2>(k_len, n_rem), array<int32_t, 2>{1, K});
+            auto mA = mA_sub.slice(0, 0);
+            auto mB = mB_sub.slice(0, 0);
+            auto cT = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+            op_full.run(mA, mB, cT);
+            for (uint i = simd_lane; i < 512u; i += 32u) sg_dst[i] = 0.0f;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint16_t cap = cT.get_capacity();
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint r = static_cast<uint>(idx[1]);
+                    const uint c = static_cast<uint>(idx[0]);
+                    if (r < 16u && c < 32u) sg_dst[r * 32u + c] = cT[i];
+                }
+            }
+        }
+    } else {
+        for (uint i = simd_lane; i < 512u; i += 32u) sg_dst[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 128 threads reduce 512 elements (4 elements/thread) and write output!
+    const uint c = tid & 31u;
+    const uint gn = u_block_n + c;
+    if (gn < p.n) {
+        const float ws = w_scales[gn];
+        const uint r_base = tid >> 5;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint gm = r_base + k * 4u;
+            if (gm < p.m) {
+                const uint idx = gm * 32u + c;
+                const float acc = (tg_partials[idx] + tg_partials[512u + idx])
+                                + (tg_partials[1024u + idx] + tg_partials[1536u + idx]);
+                const ulong off = (ulong)gm * (ulong)p.n + (ulong)gn;
+                const float y = acc * ws;
+                out[off] = add_res ? (residual[off] + y) : y;
+            }
+        }
+    }
+#endif
+}
+
+// Zero-SRAM Apple10 NAX FP16-input x INT8-weight -> FP32 Stacked4 Verify GEMM (M = 2..16).
+// Grid = (ceil(total_rows/128), 1, 1), TG = (128, 1, 1).
+kernel void qwen38_gemv_hint8_pc_f16in_nax_stacked4_f32(
+    device const half* x_f16 [[buffer(0)]],
+    device const int8_t* w_stacked [[buffer(1)]],
+    device const float* s_stacked [[buffer(2)]],
+    device float* out0 [[buffer(3)]],
+    device float* out1 [[buffer(4)]],
+    device float* out2 [[buffer(5)]],
+    device float* out3 [[buffer(6)]],
+    constant Q38W8A8Stacked4SrParams& p [[buffer(7)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+#if QWEN38_HAS_MPP_NAX
+    constexpr int TILE_M = 16;
+    constexpr int SG_N = 32;
+    const uint u_block_n = tg_id * 128u + simd_id * 32u;
+    if (p.m == 0u || p.m > 16u || u_block_n >= p.total_rows || (p.k & 15u) != 0u) return;
+
+    const int M = static_cast<int>(p.m);
+    const int N_tot = static_cast<int>(p.total_rows);
+    const int K = static_cast<int>(p.k);
+    const int block_n = static_cast<int>(u_block_n);
+
+    const uint lane_gn = u_block_n + simd_lane;
+    float ws_lane = 0.0f;
+    if (lane_gn < p.total_rows) {
+        uint lsi = 0u;
+        for (uint s = 1u; s < p.num_slices; ++s) {
+            if (lane_gn >= p.slice_row_offsets[s]) lsi = s;
+        }
+        ws_lane = s_stacked[p.slice_scale_offsets[lsi] + (lane_gn - p.slice_row_offsets[lsi])];
+    }
+
+    constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M, SG_N, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(x_f16), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_stacked), dextents<int32_t, 2>(K, N_tot));
+
+    if (M == TILE_M && block_n + SG_N <= N_tot) {
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, 0);
+        auto sB = tB.template slice<dynamic_extent, SG_N>(0, block_n);
+        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        op_full.run(sA, sB, cT);
+
+        const uint16_t cap = cT.get_capacity();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cap; ++i) {
+            const bool valid = cT.is_valid_element(i);
+            auto idx = cT.get_multidimensional_index(i);
+            const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+            const float ws_v = simd_shuffle(ws_lane, c);
+            if (valid) {
+                const uint gm = static_cast<uint>(idx[1]);
+                const uint gn = u_block_n + static_cast<uint>(c);
+                uint si = 0u;
+                for (uint s = 1u; s < p.num_slices; ++s) {
+                    if (gn >= p.slice_row_offsets[s]) si = s;
+                }
+                const uint lr = gn - p.slice_row_offsets[si];
+                device float* dst = (si == 0u) ? out0 : ((si == 1u) ? out1 : ((si == 2u) ? out2 : out3));
+                dst[(ulong)gm * (ulong)p.slice_rows[si] + (ulong)lr] = cT[i] * ws_v;
+            }
+        }
+        return;
+    }
+
+    auto mA = tA.slice(0, 0);
+    auto mB = tB.slice(0, block_n);
+    auto cT = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+    op_full.run(mA, mB, cT);
+
+    const uint16_t cap = cT.get_capacity();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cap; ++i) {
+        const bool valid = cT.is_valid_element(i);
+        auto idx = cT.get_multidimensional_index(i);
+        const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+        const float ws_v = simd_shuffle(ws_lane, c);
+        if (valid) {
+            const uint gm = static_cast<uint>(idx[1]);
+            const uint gn = u_block_n + static_cast<uint>(c);
+            if (gm < p.m && gn < p.total_rows) {
+                uint si = 0u;
+                for (uint s = 1u; s < p.num_slices; ++s) {
+                    if (gn >= p.slice_row_offsets[s]) si = s;
+                }
+                const uint lr = gn - p.slice_row_offsets[si];
+                device float* dst = (si == 0u) ? out0 : ((si == 1u) ? out1 : ((si == 2u) ? out2 : out3));
+                dst[(ulong)gm * (ulong)p.slice_rows[si] + (ulong)lr] = cT[i] * ws_v;
+            }
+        }
+    }
+#endif
+}
+
+// Zero-SRAM Apple10 NAX FP16-input x INT8-weight -> FP32 Fused Gate+Up SwiGLU Verify GEMM (M = 2..16).
+// Grid = (ceil(ff/128), 1, 1), TG = (128, 1, 1).
+kernel void qwen38_gemv_hint8_pc_f16in_nax_swiglu_stacked_f32(
+    device const half* x_f16 [[buffer(0)]],
+    device const int8_t* w_stacked [[buffer(1)]],
+    device const float* s_stacked [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant Q38W8A8Stacked4SrParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+#if QWEN38_HAS_MPP_NAX
+    constexpr int TILE_M = 16;
+    constexpr int SG_N = 32;
+    const uint ff = p.slice_rows[0];
+    const uint u_block_n = tg_id * 128u + simd_id * 32u;
+    if (p.m == 0u || p.m > 16u || u_block_n >= ff || (p.k & 15u) != 0u) return;
+
+    const int M = static_cast<int>(p.m);
+    const int FF = static_cast<int>(ff);
+    const int K = static_cast<int>(p.k);
+    const int block_n = static_cast<int>(u_block_n);
+
+    const uint lane_gn = u_block_n + simd_lane;
+    const float sg_lane = (lane_gn < ff) ? s_stacked[p.slice_scale_offsets[0] + lane_gn] : 0.0f;
+    const float su_lane = (lane_gn < ff) ? s_stacked[p.slice_scale_offsets[1] + lane_gn] : 0.0f;
+
+    constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M, SG_N, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(x_f16), dextents<int32_t, 2>(K, M));
+    auto tBg = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_stacked), dextents<int32_t, 2>(K, FF));
+    auto tBu = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_stacked + (ulong)p.slice_row_offsets[1] * (ulong)p.k), dextents<int32_t, 2>(K, FF));
+
+    if (M == TILE_M && block_n + SG_N <= FF) {
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, 0);
+        auto sBg = tBg.template slice<dynamic_extent, SG_N>(0, block_n);
+        auto sBu = tBu.template slice<dynamic_extent, SG_N>(0, block_n);
+        auto cTg = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sBg), float>();
+        auto cTu = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sBu), float>();
+        op_full.run(sA, sBg, cTg);
+        op_full.run(sA, sBu, cTu);
+
+        const uint16_t cap = cTg.get_capacity();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cap; ++i) {
+            const bool valid = cTg.is_valid_element(i);
+            auto idx = cTg.get_multidimensional_index(i);
+            const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+            const float sg_v = simd_shuffle(sg_lane, c);
+            const float su_v = simd_shuffle(su_lane, c);
+            if (valid) {
+                const uint gm = static_cast<uint>(idx[1]);
+                const uint gn = u_block_n + static_cast<uint>(c);
+                const float g = cTg[i] * sg_v;
+                const float u = cTu[i] * su_v;
+                out[(ulong)gm * (ulong)ff + (ulong)gn] = (g / (1.0f + exp(-g))) * u;
+            }
+        }
+        return;
+    }
+
+    auto mA = tA.slice(0, 0);
+    auto mBg = tBg.slice(0, block_n);
+    auto mBu = tBu.slice(0, block_n);
+    auto cTg = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mBg), float>();
+    auto cTu = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mBu), float>();
+    op_full.run(mA, mBg, cTg);
+    op_full.run(mA, mBu, cTu);
+
+    const uint16_t cap = cTg.get_capacity();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cap; ++i) {
+        const bool valid = cTg.is_valid_element(i);
+        auto idx = cTg.get_multidimensional_index(i);
+        const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+        const float sg_v = simd_shuffle(sg_lane, c);
+        const float su_v = simd_shuffle(su_lane, c);
+        if (valid) {
+            const uint gm = static_cast<uint>(idx[1]);
+            const uint gn = u_block_n + static_cast<uint>(c);
+            if (gm < p.m && gn < ff) {
+                const float g = cTg[i] * sg_v;
+                const float u = cTu[i] * su_v;
+                out[(ulong)gm * (ulong)ff + (ulong)gn] = (g / (1.0f + exp(-g))) * u;
+            }
+        }
+    }
+#endif
+}
+
 // Fast per-row quantization from precomputed rotated FP32 + per-block amax -> x_i8 + x_scales.
 // Grid = (M, 1, 1), TG = (256, 1, 1).
 kernel void qwen38_quantize_f32_pc_from_block_amax(

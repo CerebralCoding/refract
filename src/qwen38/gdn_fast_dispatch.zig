@@ -183,6 +183,9 @@ pub const Qwen38FastKernelLib = struct {
     gemv_hint8_pc_f16in_add_res_f32: Pipeline,
     gemv_hint8_pc_f16in_stacked4_f32: Pipeline,
     gemv_hint8_pc_f16in_swiglu_stacked_f32: Pipeline,
+    gemv_hint8_pc_f16in_nax_add_res_f32: ?Pipeline,
+    gemv_hint8_pc_f16in_nax_stacked4_f32: ?Pipeline,
+    gemv_hint8_pc_f16in_nax_swiglu_stacked_f32: ?Pipeline,
     quantize_f32_pc_from_block_amax: Pipeline,
     dense_sdpa_prefill_fast_q4: Pipeline,
     dense_sdpa_prefill_fast_splitk_f32: Pipeline,
@@ -265,6 +268,9 @@ pub const Qwen38FastKernelLib = struct {
             .{ .fn_name = "qwen38_gemv_hint8_pc_f16in_add_res_f32", .dst_req = &lib.gemv_hint8_pc_f16in_add_res_f32 },
             .{ .fn_name = "qwen38_gemv_hint8_pc_f16in_stacked4_f32", .dst_req = &lib.gemv_hint8_pc_f16in_stacked4_f32 },
             .{ .fn_name = "qwen38_gemv_hint8_pc_f16in_swiglu_stacked_f32", .dst_req = &lib.gemv_hint8_pc_f16in_swiglu_stacked_f32 },
+            .{ .fn_name = "qwen38_gemv_hint8_pc_f16in_nax_add_res_f32", .dst_opt = &lib.gemv_hint8_pc_f16in_nax_add_res_f32, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_gemv_hint8_pc_f16in_nax_stacked4_f32", .dst_opt = &lib.gemv_hint8_pc_f16in_nax_stacked4_f32, .enabled = hw_nax },
+            .{ .fn_name = "qwen38_gemv_hint8_pc_f16in_nax_swiglu_stacked_f32", .dst_opt = &lib.gemv_hint8_pc_f16in_nax_swiglu_stacked_f32, .enabled = hw_nax },
             .{ .fn_name = "qwen38_quantize_f32_pc_from_block_amax", .dst_req = &lib.quantize_f32_pc_from_block_amax },
         };
         try Pipeline.initManyParallel(device, &lib.library, &jobs);
@@ -288,6 +294,9 @@ pub const Qwen38FastKernelLib = struct {
 
     pub fn deinit(self: *Qwen38FastKernelLib) void {
         self.quantize_f32_pc_from_block_amax.deinit();
+        if (self.gemv_hint8_pc_f16in_nax_swiglu_stacked_f32) |*p| p.deinit();
+        if (self.gemv_hint8_pc_f16in_nax_stacked4_f32) |*p| p.deinit();
+        if (self.gemv_hint8_pc_f16in_nax_add_res_f32) |*p| p.deinit();
         self.gemv_hint8_pc_f16in_swiglu_stacked_f32.deinit();
         self.gemv_hint8_pc_f16in_stacked4_f32.deinit();
         self.gemv_hint8_pc_f16in_add_res_f32.deinit();
@@ -2985,7 +2994,13 @@ pub const Qwen38FastKernelLib = struct {
         );
     }
 
-    /// FP16-input pre-rotated per-channel HINT8 Small-M GEMV (M = 2..8) + optional residual add.
+    pub fn hasGemvHint8PcF16InNax(self: *const Qwen38FastKernelLib) bool {
+        return self.gemv_hint8_pc_f16in_nax_add_res_f32 != null and
+            self.gemv_hint8_pc_f16in_nax_stacked4_f32 != null and
+            self.gemv_hint8_pc_f16in_nax_swiglu_stacked_f32 != null;
+    }
+
+    /// FP16-input pre-rotated per-channel HINT8 Small-M GEMV/NAX (M = 2..16) + optional residual add.
     pub fn encodeGemvHint8PcF16InAddResidual(
         self: *const Qwen38FastKernelLib,
         enc: *ComputeEncoder,
@@ -2998,7 +3013,7 @@ pub const Qwen38FastKernelLib = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
-        if (m < 2 or m > 8 or n == 0 or (k % 16) != 0) return error.InvalidThreadgroupSize;
+        if (m < 2 or m > 16 or n == 0 or (k % 16) != 0) return error.InvalidThreadgroupSize;
         const params = W8A8SrParams{
             .m = try checkedU32(m),
             .n = try checkedU32(n),
@@ -3007,6 +3022,17 @@ pub const Qwen38FastKernelLib = struct {
             .flags = if (residual != null) 1 else 0,
         };
         const res_sl = residual orelse out;
+        if (m >= 9) {
+            const pipe = &(self.gemv_hint8_pc_f16in_nax_add_res_f32 orelse return error.PipelineCreationFailed);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ (@as(u64, @intCast(n)) + 31) / 32, 1, 1 },
+                .{ 128, 1, 1 },
+                &.{ x_f16.binding(0), w_i8.binding(1), w_scales.binding(2), res_sl.binding(3), out.binding(4) },
+                &.{BytesBinding.fromValue(W8A8SrParams, &params, 5)},
+            );
+            return;
+        }
         const rows_per_tg: u64 = if (m <= 4) 8 else 4;
         try enc.dispatchThreadgroups(
             &self.gemv_hint8_pc_f16in_add_res_f32,
@@ -3017,7 +3043,7 @@ pub const Qwen38FastKernelLib = struct {
         );
     }
 
-    /// FP16-input pre-rotated per-channel HINT8 Small-M Stacked4 GEMV (M = 2..8).
+    /// FP16-input pre-rotated per-channel HINT8 Small-M Stacked4 GEMV/NAX (M = 2..16).
     pub fn encodeGemvHint8PcF16InStacked4(
         self: *const Qwen38FastKernelLib,
         enc: *ComputeEncoder,
@@ -3034,7 +3060,7 @@ pub const Qwen38FastKernelLib = struct {
         slice_rows: [4]usize,
         scale_elem_offsets: [4]usize,
     ) MetalError!void {
-        if (m < 2 or m > 8 or num_slices == 0 or num_slices > 4 or (k % 16) != 0) return error.InvalidThreadgroupSize;
+        if (m < 2 or m > 16 or num_slices == 0 or num_slices > 4 or (k % 16) != 0) return error.InvalidThreadgroupSize;
         var params = W8A8Stacked4SrParams{
             .m = try checkedU32(m),
             .k = try checkedU32(k),
@@ -3053,6 +3079,25 @@ pub const Qwen38FastKernelLib = struct {
         }
         if (total_rows == 0) return;
         params.total_rows = try checkedU32(total_rows);
+        if (m >= 9) {
+            const pipe = &(self.gemv_hint8_pc_f16in_nax_stacked4_f32 orelse return error.PipelineCreationFailed);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ (@as(u64, @intCast(total_rows)) + 127) / 128, 1, 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    x_f16.binding(0),
+                    w_stacked.binding(1),
+                    s_stacked.binding(2),
+                    out0.binding(3),
+                    (out1 orelse out0).binding(4),
+                    (out2 orelse out0).binding(5),
+                    (out3 orelse out0).binding(6),
+                },
+                &.{BytesBinding.fromValue(W8A8Stacked4SrParams, &params, 7)},
+            );
+            return;
+        }
         const rows_per_tg: u64 = if (m <= 4) 8 else 4;
         try enc.dispatchThreadgroups(
             &self.gemv_hint8_pc_f16in_stacked4_f32,
@@ -3071,7 +3116,7 @@ pub const Qwen38FastKernelLib = struct {
         );
     }
 
-    /// FP16-input pre-rotated per-channel HINT8 Small-M Fused Gate+Up SwiGLU GEMV (M = 2..8).
+    /// FP16-input pre-rotated per-channel HINT8 Small-M Fused Gate+Up SwiGLU GEMV/NAX (M = 2..16).
     pub fn encodeGemvHint8PcF16InSwiGluStacked(
         self: *const Qwen38FastKernelLib,
         enc: *ComputeEncoder,
@@ -3085,7 +3130,7 @@ pub const Qwen38FastKernelLib = struct {
         scale_off_gate: usize,
         scale_off_up: usize,
     ) MetalError!void {
-        if (m < 2 or m > 8 or ff == 0 or (k % 16) != 0) return error.InvalidThreadgroupSize;
+        if (m < 2 or m > 16 or ff == 0 or (k % 16) != 0) return error.InvalidThreadgroupSize;
         var params = W8A8Stacked4SrParams{
             .m = try checkedU32(m),
             .k = try checkedU32(k),
@@ -3100,6 +3145,17 @@ pub const Qwen38FastKernelLib = struct {
         params.slice_row_offsets[1] = try checkedU32(ff);
         params.slice_scale_offsets[0] = try checkedU32(scale_off_gate);
         params.slice_scale_offsets[1] = try checkedU32(scale_off_up);
+        if (m >= 9) {
+            const pipe = &(self.gemv_hint8_pc_f16in_nax_swiglu_stacked_f32 orelse return error.PipelineCreationFailed);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ (@as(u64, @intCast(ff)) + 127) / 128, 1, 1 },
+                .{ 128, 1, 1 },
+                &.{ x_f16.binding(0), w_stacked.binding(1), s_stacked.binding(2), out.binding(3) },
+                &.{BytesBinding.fromValue(W8A8Stacked4SrParams, &params, 4)},
+            );
+            return;
+        }
         try enc.dispatchThreadgroups(
             &self.gemv_hint8_pc_f16in_swiglu_stacked_f32,
             .{ (@as(u64, @intCast(ff)) + 3) / 4, 1, 1 },

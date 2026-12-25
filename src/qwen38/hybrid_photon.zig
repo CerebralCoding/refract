@@ -2444,7 +2444,7 @@ pub const Qwen38HybridPhotonSession = struct {
         errdefer ffn_gate.deinit();
         var ffn_up = try device.allocPrivate(max_batch * ff * @sizeOf(f32));
         errdefer ffn_up.deinit();
-        var ffn_f16 = try device.allocPrivate(max_batch * ff * @sizeOf(u16));
+        var ffn_f16 = try device.allocPrivate(@max(max_batch, @as(usize, 16)) * ff * @sizeOf(u16));
         errdefer ffn_f16.deinit();
         var chunk_mean_buf = try device.allocPrivate(d * @sizeOf(f32));
         errdefer chunk_mean_buf.deinit();
@@ -2483,7 +2483,7 @@ pub const Qwen38HybridPhotonSession = struct {
             w8a8_x_i8 = try device.allocPrivate(w8_max_rows * max_k * @sizeOf(i8));
             w8a8_x_scales = try device.allocPrivate(w8_max_rows * max_blocks * @sizeOf(f32));
             w8a8_part_amax = try device.allocPrivate(w8_max_rows * max_blocks * @sizeOf(f32));
-            hint8_x_rot = try device.allocPrivate(Int8KernelLib.hint8_small_m_max * max_k * @sizeOf(f32));
+            hint8_x_rot = try device.allocPrivate(@max(Int8KernelLib.hint8_small_m_max, @as(usize, 16)) * max_k * @sizeOf(f32));
         }
 
         var fast_kernels = try Qwen38FastKernelLib.init(device);
@@ -4037,12 +4037,19 @@ pub const Qwen38HybridPhotonSession = struct {
             })
         else
             false;
-        const hint8_small_m_limit: usize = if (has_w8a8_nax and !has_pc_hint8) Int8KernelLib.hint8_small_m_route_max else Int8KernelLib.hint8_small_m_max;
+        const can_hint8_f16in_dims = has_pc_hint8 and
+            ff >= @max(d, @max(val_dim, q_dim)) and (d % 16) == 0 and (val_dim % 16) == 0 and (q_dim % 16) == 0 and (ff % 16) == 0;
+        const hint8_small_m_limit: usize = if (all_logits and can_hint8_f16in_dims and self.fast_kernels.hasGemvHint8PcF16InNax())
+            16
+        else if (has_w8a8_nax and !has_pc_hint8)
+            Int8KernelLib.hint8_small_m_route_max
+        else
+            Int8KernelLib.hint8_small_m_max;
         const use_hint8_decode = (has_unified_hint8 and self.hint8_x_rot != null and
             ((seq_len == 1 and self.int8_kernels.?.hasHint8Decode()) or
                 (seq_len >= 2 and seq_len <= hint8_small_m_limit and self.int8_kernels.?.hasHint8SmallM())));
-        const use_hint8_f16in = use_hint8_decode and has_pc_hint8 and seq_len >= 2 and seq_len <= 8 and
-            ff >= @max(d, @max(val_dim, q_dim)) and (d % 16) == 0 and (val_dim % 16) == 0 and (q_dim % 16) == 0 and (ff % 16) == 0;
+        const use_hint8_f16in = use_hint8_decode and can_hint8_f16in_dims and
+            seq_len >= 2 and seq_len <= (if (self.fast_kernels.hasGemvHint8PcF16InNax()) @as(usize, 16) else @as(usize, 8));
         const use_w8a8 = (!use_hint8_decode and seq_len >= 2 and has_w8a8_nax);
         const has_nax_f16 = (self.weights.precision == .i8 and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16());
         const auto_nax_verify = all_logits and ((self.use_nax_verify and seq_len >= Int8KernelLib.nax_f16_min_m) or (seq_len >= 5 and d >= 512));
