@@ -3245,6 +3245,7 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .kv_precision = effective_kv_quant,
         .verify_checksum = opts.verify_checksum,
         .load_vision = true,
+        .async_warmup = true,
     });
     defer engine.deinit();
 

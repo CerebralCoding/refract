@@ -3151,22 +3151,58 @@ pub fn loadQ38pToMetal(
         vision_weights = try reader.loadVisionMetalWeightsQueued(allocator, device, opts.storage_mode, queue_ptr);
     }
 
+    // Overlap embedded DFlash-2 loading + quantization on a worker thread with the 8-thread
+    // parallel `pread` of backbone/vision/MTP shared buffers (safe: all positional `pread`s are
+    // read-only on `reader` and backbone buffers are already allocated before `read_queue.execute`).
+    const want_df = opts.load_drafter and reader.header.hasDrafter();
+    const DfLoadErr = dflash2.DFlash2Error || Q38pError || Io.File.ReadPositionalError;
+    const DfLoadRes = DfLoadErr!dflash2.DFlash2MetalWeights;
+    var df_res: ?DfLoadRes = null;
+    const DfLoader = struct {
+        fn run(
+            a: std.mem.Allocator,
+            dev: *Device,
+            rdr: *const Q38pReader,
+            prec: ?gdn_metal.WeightPrecision,
+            mode: StorageMode,
+            out: *?DfLoadRes,
+        ) void {
+            out.* = dflash2.DFlash2MetalWeights.loadFromQ38pReader(a, dev, rdr, prec, mode);
+        }
+    };
+    const t_df = if (want_df and opts.storage_mode == .shared)
+        std.Thread.spawn(.{}, DfLoader.run, .{ allocator, device, &reader, opts.drafter_precision, opts.storage_mode, &df_res }) catch null
+    else
+        null;
+
+    var read_err: ?(Q38pError || Io.File.ReadPositionalError) = null;
     if (opts.storage_mode == .shared) {
-        try read_queue.execute(reader.file, reader.io);
+        read_queue.execute(reader.file, reader.io) catch |err| {
+            read_err = err;
+        };
     }
 
-    // Optional embedded DFlash-2 Drafter weights
+    if (t_df) |t| {
+        t.join();
+    } else if (want_df and read_err == null) {
+        DfLoader.run(allocator, device, &reader, opts.drafter_precision, opts.storage_mode, &df_res);
+    }
+
+    if (read_err) |err| {
+        if (df_res) |r| {
+            if (r) |ok| {
+                var tmp = ok;
+                tmp.deinit();
+            } else |_| {}
+        }
+        return err;
+    }
+
     var dflash2_config: ?dflash2.DFlash2Config = null;
     var dflash2_weights: ?dflash2.DFlash2MetalWeights = null;
     errdefer if (dflash2_weights) |*df| df.deinit();
-    if (opts.load_drafter and reader.header.hasDrafter()) {
-        const df_w = try dflash2.DFlash2MetalWeights.loadFromQ38pReader(
-            allocator,
-            device,
-            &reader,
-            opts.drafter_precision,
-            opts.storage_mode,
-        );
+    if (want_df) {
+        const df_w = try df_res.?;
         dflash2_config = df_w.config;
         dflash2_weights = df_w;
     }

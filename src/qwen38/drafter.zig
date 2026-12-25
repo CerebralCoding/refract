@@ -286,6 +286,7 @@ pub const MtpCpuSession = struct {
 // ============================================================================
 
 pub const MAX_MTP_CHAIN_K: usize = 8;
+pub const MAX_MTP_REFRESH_TOKENS: usize = 16;
 pub const MTP_SPARSE_TOP_K: usize = 32;
 pub const MTP_PREFILL_CHUNK: usize = 256;
 pub const MTP_MAX_PREFIX_CHECKPOINTS: usize = Qwen38HybridPhotonSession.MAX_PREFIX_CHECKPOINTS;
@@ -295,6 +296,25 @@ pub const MtpPendingBridge = struct {
     token_id: u32,
     hidden: BufferSlice,
     rope_pos: usize,
+};
+
+/// Contiguous accepted draft tokens `[d_0 .. d_{count-1}]` paired with Target's exact verified
+/// post-`final_norm` hiddens (`verify_normed_hidden_buf[0..count]`) for zero-drift KV refresh
+/// fused at the start of the next `draftCoarse2ChainZeroDrift` GPU CommandBuffer.
+pub const MtpPendingRefresh = struct {
+    tokens: [MAX_MTP_REFRESH_TOKENS]u32 = @splat(0),
+    count: usize = 0,
+    hiddens: BufferSlice = undefined,
+    base_rope_pos: usize = 0,
+};
+
+/// Per-slot pending exact KV refresh metadata for `draftBatchChainZeroDrift` /
+/// `flushBatchSlotDeferredRefreshAndSeeds`.
+pub const MtpBatchPendingRefresh = struct {
+    tokens: [MAX_MTP_REFRESH_TOKENS]u32 = @splat(0),
+    count: usize = 0,
+    src_row_off: usize = 0,
+    base_rope_pos: usize = 0,
 };
 
 pub const MtpChainDraftResult = struct {
@@ -475,12 +495,14 @@ const MtpPrefixKvCheckpoint = struct {
     valid: bool = false,
     fast_layout: bool = false,
     precision: KvPrecision = .i8,
+    has_seed_hidden: bool = false,
     k_cache: Buffer,
     v_cache: Buffer,
     k_scales: ?Buffer = null,
     v_scales: ?Buffer = null,
+    seed_hidden: ?Buffer = null,
 
-    fn init(device: *Device, cfg: *const Qwen38Config, pos: usize, precision: KvPrecision, fast_layout: bool) MetalError!MtpPrefixKvCheckpoint {
+    fn init(device: *Device, cfg: *const Qwen38Config, pos: usize, precision: KvPrecision, fast_layout: bool, alloc_seed: bool) MetalError!MtpPrefixKvCheckpoint {
         const elem_bytes: usize = if (precision == .i8) @sizeOf(i8) else @sizeOf(f32);
         const kv_bytes = pos * cfg.kvDim() * elem_bytes;
         var k_cache = try device.allocPrivate(kv_bytes);
@@ -491,24 +513,32 @@ const MtpPrefixKvCheckpoint = struct {
         errdefer if (k_scales) |*b| b.deinit();
         var v_scales: ?Buffer = null;
         errdefer if (v_scales) |*b| b.deinit();
+        var seed_hidden: ?Buffer = null;
+        errdefer if (seed_hidden) |*b| b.deinit();
         if (precision == .i8) {
             const sc_bytes = pos * cfg.num_key_value_heads * @sizeOf(f32);
             k_scales = try device.allocPrivate(sc_bytes);
             v_scales = try device.allocPrivate(sc_bytes);
+        }
+        if (alloc_seed) {
+            seed_hidden = try device.allocPrivate(cfg.hidden_size * @sizeOf(f32));
         }
         return .{
             .saved_pos = pos,
             .valid = false,
             .fast_layout = fast_layout,
             .precision = precision,
+            .has_seed_hidden = false,
             .k_cache = k_cache,
             .v_cache = v_cache,
             .k_scales = k_scales,
             .v_scales = v_scales,
+            .seed_hidden = seed_hidden,
         };
     }
 
     fn deinit(self: *MtpPrefixKvCheckpoint) void {
+        if (self.seed_hidden) |*b| b.deinit();
         if (self.v_scales) |*b| b.deinit();
         if (self.k_scales) |*b| b.deinit();
         self.v_cache.deinit();
@@ -857,6 +887,8 @@ pub const MtpMetalSession = struct {
     shared_q4_body: ?*const MtpQ4Body = null,
     q4_body_init_attempted: bool = false,
     prefill_scratch: ?MtpPrefillScratch = null,
+    saved_seed_hidden: ?Buffer = null,
+    has_saved_seed_hidden: bool = false,
     prefix_ckpts: [MTP_MAX_PREFIX_CHECKPOINTS]?MtpPrefixKvCheckpoint = @splat(null),
     batch_state: ?MtpBatchState = null,
 
@@ -961,6 +993,7 @@ pub const MtpMetalSession = struct {
             if (ck.*) |*c| c.deinit();
             ck.* = null;
         }
+        if (self.saved_seed_hidden) |*b| b.deinit();
         if (self.prefill_scratch) |*ps| ps.deinit();
         if (self.q4_body) |*qb| qb.deinit();
         if (self.coarse2) |*c2| c2.deinit();
@@ -1021,8 +1054,15 @@ pub const MtpMetalSession = struct {
         }
     }
 
+    /// Pre-builds Q4-G64 MTP body & 2-bit Coarse-2 `lm_head` weights off the Request-1 critical path.
+    pub fn warmupOptimizedWeights(self: *MtpMetalSession) void {
+        _ = self.ensureQ4Body();
+        _ = self.ensureCoarse2();
+    }
+
     pub fn reset(self: *MtpMetalSession) void {
         self.pos = 0;
+        self.has_saved_seed_hidden = false;
     }
 
     pub fn invalidateAllPrefixCheckpoints(self: *MtpMetalSession) void {
@@ -1030,6 +1070,7 @@ pub const MtpMetalSession = struct {
             if (ck.*) |*c| {
                 c.valid = false;
                 c.saved_pos = 0;
+                c.has_seed_hidden = false;
             }
         }
     }
@@ -1042,7 +1083,51 @@ pub const MtpMetalSession = struct {
         return null;
     }
 
+    pub fn prefixCheckpointHasSeedAt(self: *const MtpMetalSession, slot: usize) bool {
+        if (slot >= MTP_MAX_PREFIX_CHECKPOINTS) return false;
+        if (self.prefix_ckpts[slot]) |*c| {
+            return c.valid and c.has_seed_hidden and c.seed_hidden != null;
+        }
+        return false;
+    }
+
+    pub fn savedSeedHiddenSlice(self: *const MtpMetalSession) ?BufferSlice {
+        if (!self.has_saved_seed_hidden) return null;
+        if (self.saved_seed_hidden) |*b| return BufferSlice.whole(b);
+        return null;
+    }
+
+    fn ensureSavedSeedHidden(self: *MtpMetalSession) MetalError!*Buffer {
+        if (self.saved_seed_hidden == null) {
+            const d_bytes = self.target_weights.config.hidden_size * @sizeOf(f32);
+            self.saved_seed_hidden = try self.device.allocPrivate(d_bytes);
+        }
+        return &self.saved_seed_hidden.?;
+    }
+
+    pub fn saveSeedHiddenFromGpu(self: *MtpMetalSession, src: BufferSlice) MetalError!void {
+        const dst = try self.ensureSavedSeedHidden();
+        const d_bytes: u64 = @intCast(self.target_weights.config.hidden_size * @sizeOf(f32));
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try blit.copy(src.buffer, src.offset, dst, 0, d_bytes);
+        blit.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_save_seed_hidden");
+        self.has_saved_seed_hidden = true;
+    }
+
     pub fn encodeSavePrefixCheckpointAt(self: *MtpMetalSession, slot: usize, blit: *metal.BlitEncoder) MetalError!bool {
+        return self.encodeSavePrefixCheckpointWithSeedAt(slot, blit, null);
+    }
+
+    pub fn encodeSavePrefixCheckpointWithSeedAt(
+        self: *MtpMetalSession,
+        slot: usize,
+        blit: *metal.BlitEncoder,
+        seed_hidden_opt: ?BufferSlice,
+    ) MetalError!bool {
         if (slot >= MTP_MAX_PREFIX_CHECKPOINTS or self.pos == 0) return false;
         if (self.prefix_ckpts[slot]) |*old| {
             old.deinit();
@@ -1050,7 +1135,7 @@ pub const MtpMetalSession = struct {
         }
         const cfg = &self.target_weights.config;
         const fast_layout = (self.fast_kernels != null);
-        var ckpt = try MtpPrefixKvCheckpoint.init(self.device, cfg, self.pos, self.kv.precision, fast_layout);
+        var ckpt = try MtpPrefixKvCheckpoint.init(self.device, cfg, self.pos, self.kv.precision, fast_layout, seed_hidden_opt != null);
         errdefer ckpt.deinit();
 
         const elem_bytes: usize = if (self.kv.precision == .i8) @sizeOf(i8) else @sizeOf(f32);
@@ -1077,6 +1162,11 @@ pub const MtpMetalSession = struct {
                 try blit.copy(&self.kv.v_scales.?, 0, &ckpt.v_scales.?, 0, sc_copy);
             }
         }
+        if (seed_hidden_opt) |sh| {
+            const d_bytes: u64 = @intCast(cfg.hidden_size * @sizeOf(f32));
+            try blit.copy(sh.buffer, sh.offset, &ckpt.seed_hidden.?, 0, d_bytes);
+            ckpt.has_seed_hidden = true;
+        }
         self.prefix_ckpts[slot] = ckpt;
         return true;
     }
@@ -1090,6 +1180,15 @@ pub const MtpMetalSession = struct {
     }
 
     pub fn encodeRestorePrefixCheckpointAt(self: *MtpMetalSession, slot: usize, blit: *metal.BlitEncoder) MetalError!bool {
+        return self.encodeRestorePrefixCheckpointWithSeedAt(slot, blit, false);
+    }
+
+    pub fn encodeRestorePrefixCheckpointWithSeedAt(
+        self: *MtpMetalSession,
+        slot: usize,
+        blit: *metal.BlitEncoder,
+        restore_seed: bool,
+    ) MetalError!bool {
         if (slot >= MTP_MAX_PREFIX_CHECKPOINTS) return false;
         const ckpt = &(self.prefix_ckpts[slot] orelse return false);
         const fast_layout = (self.fast_kernels != null);
@@ -1121,22 +1220,40 @@ pub const MtpMetalSession = struct {
                 try blit.copy(&ckpt.v_scales.?, 0, &self.kv.v_scales.?, 0, sc_copy);
             }
         }
+        if (restore_seed and ckpt.has_seed_hidden) {
+            if (ckpt.seed_hidden) |*sh| {
+                const dst = try self.ensureSavedSeedHidden();
+                const d_bytes: u64 = @intCast(cfg.hidden_size * @sizeOf(f32));
+                try blit.copy(sh, 0, dst, 0, d_bytes);
+            }
+        }
         return true;
     }
 
-    pub fn finishRestorePrefixCheckpointAt(self: *MtpMetalSession, slot: usize) void {
+    pub fn finishRestorePrefixCheckpointWithSeedAt(self: *MtpMetalSession, slot: usize, restore_seed: bool) void {
         if (slot >= MTP_MAX_PREFIX_CHECKPOINTS) return;
         if (self.prefix_ckpts[slot]) |*c| {
-            if (c.valid) self.pos = c.saved_pos;
+            if (c.valid) {
+                self.pos = c.saved_pos;
+                self.has_saved_seed_hidden = restore_seed and c.has_seed_hidden and c.seed_hidden != null and self.saved_seed_hidden != null;
+            }
         }
     }
 
+    pub fn finishRestorePrefixCheckpointAt(self: *MtpMetalSession, slot: usize) void {
+        self.finishRestorePrefixCheckpointWithSeedAt(slot, false);
+    }
+
     pub fn savePrefixCheckpointAt(self: *MtpMetalSession, slot: usize) MetalError!bool {
+        return self.savePrefixCheckpointWithSeedAt(slot, null);
+    }
+
+    pub fn savePrefixCheckpointWithSeedAt(self: *MtpMetalSession, slot: usize, seed_hidden_opt: ?BufferSlice) MetalError!bool {
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var blit = try cmd.beginBlitEncoder();
         errdefer blit.end();
-        const ok = try self.encodeSavePrefixCheckpointAt(slot, &blit);
+        const ok = try self.encodeSavePrefixCheckpointWithSeedAt(slot, &blit, seed_hidden_opt);
         blit.end();
         if (!ok) return false;
         _ = try cmd.commitAndWait(null, "qwen38_mtp_save_prefix_ckpt");
@@ -1145,16 +1262,313 @@ pub const MtpMetalSession = struct {
     }
 
     pub fn restorePrefixCheckpointAt(self: *MtpMetalSession, slot: usize) MetalError!bool {
+        return self.restorePrefixCheckpointWithSeedAt(slot, false);
+    }
+
+    pub fn restorePrefixCheckpointWithSeedAt(self: *MtpMetalSession, slot: usize, restore_seed: bool) MetalError!bool {
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var blit = try cmd.beginBlitEncoder();
         errdefer blit.end();
-        const ok = try self.encodeRestorePrefixCheckpointAt(slot, &blit);
+        const ok = try self.encodeRestorePrefixCheckpointWithSeedAt(slot, &blit, restore_seed);
         blit.end();
         if (!ok) return false;
         _ = try cmd.commitAndWait(null, "qwen38_mtp_restore_prefix_ckpt");
-        self.finishRestorePrefixCheckpointAt(slot);
+        self.finishRestorePrefixCheckpointWithSeedAt(slot, restore_seed);
         return true;
+    }
+
+    fn encodeKvOnlyBatchOnEncoder(
+        self: *const MtpMetalSession,
+        ps: *const MtpPrefillScratch,
+        enc: *metal.ComputeEncoder,
+        tok_slice: BufferSlice,
+        prev_hiddens: BufferSlice,
+        n_tok: usize,
+        kv_pos: usize,
+        rope_pos: usize,
+        q4_opt: ?*const MtpQ4Body,
+    ) MetalRuntimeError!void {
+        if (n_tok == 0) return;
+        const cfg = &self.target_weights.config;
+        const d = cfg.hidden_size;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rdim = cfg.rotaryDim();
+        const kv_dim = cfg.kvDim();
+        const mw = self.mtp_weights;
+        const w = &mw.layer0;
+        const has_nax_f16 = (self.int8_kernels != null and self.int8_kernels.?.hasNaxF16());
+        const use_nax = has_nax_f16 and n_tok >= Int8KernelLib.nax_f16_min_m;
+        const use_fast_kv = (self.fast_kernels != null);
+
+        // 1. Fused embed + RMSNorm(e) + RMSNorm(h) + concat([e, h]) -> ps.concat_buf [n_tok, 2D]
+        try self.qwen38_kernels.encodeMtpPrepCombine(
+            enc,
+            tok_slice,
+            BufferSlice.whole(&self.target_weights.embed_tokens),
+            self.target_weights.embed_is_f16,
+            prev_hiddens,
+            BufferSlice.whole(&mw.pre_fc_norm_embedding),
+            BufferSlice.whole(&mw.pre_fc_norm_hidden),
+            BufferSlice.whole(&ps.concat_buf),
+            n_tok,
+            cfg.vocab_size,
+            d,
+            cfg.rms_norm_eps,
+        );
+        enc.memoryBarrier();
+
+        // 2. mtp.fc + input_layernorm + k_proj + v_proj (uses 4-bit Q4-G64 batch for <=8 tokens!)
+        if (q4_opt != null and n_tok <= 8) {
+            const qb = q4_opt.?;
+            try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&ps.concat_buf), BufferSlice.whole(&qb.fc.w), BufferSlice.whole(&qb.fc.sb), null, BufferSlice.whole(&ps.hidden), n_tok, d, 2 * d);
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.normed), n_tok, d, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&ps.normed), BufferSlice.whole(&qb.k_proj.w), BufferSlice.whole(&qb.k_proj.sb), null, BufferSlice.whole(&ps.k_buf), n_tok, kv_dim, d);
+            try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&ps.normed), BufferSlice.whole(&qb.v_proj.w), BufferSlice.whole(&qb.v_proj.sb), null, BufferSlice.whole(&ps.v_buf), n_tok, kv_dim, d);
+            enc.memoryBarrier();
+        } else {
+            var fc_f16: ?BufferSlice = null;
+            if (use_nax and mw.fc == .i8 and !mw.fc.i8.is_hint8) {
+                try self.int8_kernels.?.encodeCastF32ToF16(enc, BufferSlice.whole(&ps.concat_buf), BufferSlice.whole(&ps.x_f16), n_tok * 2 * d);
+                enc.memoryBarrier();
+                fc_f16 = BufferSlice.whole(&ps.x_f16);
+            }
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&ps.concat_buf), fc_f16, &mw.fc, BufferSlice.whole(&ps.hidden), n_tok, d, 2 * d);
+            enc.memoryBarrier();
+
+            var kv_f16: ?BufferSlice = null;
+            if (use_nax and w.k_proj == .i8 and !w.k_proj.i8.is_hint8) {
+                try self.photon_kernels.encodeRmsNormToF16(enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.x_f16), n_tok, d, cfg.rms_norm_eps);
+                kv_f16 = BufferSlice.whole(&ps.x_f16);
+            } else {
+                try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.normed), n_tok, d, cfg.rms_norm_eps);
+            }
+            enc.memoryBarrier();
+
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&ps.normed), kv_f16, &w.k_proj, BufferSlice.whole(&ps.k_buf), n_tok, kv_dim, d);
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&ps.normed), kv_f16, &w.v_proj, BufferSlice.whole(&ps.v_buf), n_tok, kv_dim, d);
+            enc.memoryBarrier();
+        }
+
+        // 3. k_norm + partial RoPE/YaRN + KV write
+        if (use_fast_kv and self.kv.precision == .i8 and hd <= 256) {
+            try self.qwen38_kernels.encodeFullKvPrepI8(
+                enc,
+                BufferSlice.whole(&ps.k_buf),
+                BufferSlice.whole(&ps.v_buf),
+                BufferSlice.whole(&w.k_norm),
+                BufferSlice.whole(&self.kv.k_cache),
+                BufferSlice.whole(&self.kv.v_cache),
+                BufferSlice.whole(&self.kv.k_scales.?),
+                BufferSlice.whole(&self.kv.v_scales.?),
+                n_tok,
+                n_kv,
+                hd,
+                rdim,
+                kv_pos,
+                rope_pos,
+                self.kv.max_seq,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+        } else {
+            try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&ps.k_buf), BufferSlice.whole(&w.k_norm), BufferSlice.whole(&ps.k_buf), n_tok * n_kv, hd, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try self.qwen38_kernels.encodePartialRopeYarnInPlace(
+                enc,
+                BufferSlice.whole(&ps.k_buf),
+                n_tok,
+                n_kv,
+                hd,
+                rdim,
+                rope_pos,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+            enc.memoryBarrier();
+            if (use_fast_kv) {
+                if (self.kv.precision == .i8) {
+                    try self.qwen38_kernels.encodeKvWriteI8(enc, BufferSlice.whole(&ps.k_buf), BufferSlice.whole(&ps.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), n_tok, n_kv, hd, kv_pos, self.kv.max_seq);
+                } else {
+                    try self.qwen38_kernels.encodeKvWriteF32(enc, BufferSlice.whole(&ps.k_buf), BufferSlice.whole(&ps.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), n_tok, n_kv, hd, kv_pos, self.kv.max_seq);
+                }
+            } else if (self.kv.precision == .i8) {
+                try self.photon_kernels.encodeKvCacheAppendI8(enc, BufferSlice.whole(&ps.k_buf), BufferSlice.whole(&ps.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), n_tok, n_kv, hd, kv_pos, self.kv.max_seq);
+            } else {
+                try self.photon_kernels.encodeKvCacheAppend(enc, BufferSlice.whole(&ps.k_buf), BufferSlice.whole(&ps.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), n_tok, n_kv, hd, kv_pos, self.kv.max_seq);
+            }
+        }
+    }
+
+    /// Synchronous exact KV-only batch ingestion (uses Q4-G64 batch for `<= 8` tokens).
+    pub fn ingestKvOnlyBatch(
+        self: *MtpMetalSession,
+        tokens_shifted: []const u32,
+        prev_hiddens: BufferSlice,
+        base_rope_pos: usize,
+    ) MetalRuntimeError!void {
+        if (tokens_shifted.len == 0) return;
+        const cfg = &self.target_weights.config;
+        if (self.pos + tokens_shifted.len > self.max_seq) return error.ContextLengthExceeded;
+        for (tokens_shifted) |t| {
+            if (t >= cfg.vocab_size) return error.InvalidTokenId;
+        }
+        if (self.prefill_scratch == null) {
+            self.prefill_scratch = try MtpPrefillScratch.init(self.device, cfg);
+        }
+        const ps = &self.prefill_scratch.?;
+        const q4_opt = self.ensureQ4Body();
+        const d = cfg.hidden_size;
+
+        var off: usize = 0;
+        while (off < tokens_shifted.len) {
+            const take: usize = @min(MTP_PREFILL_CHUNK, tokens_shifted.len - off);
+            @memcpy((try ps.tok_buf.asSliceMut(u32))[0..take], tokens_shifted[off .. off + take]);
+            const prev_slice = BufferSlice.at(prev_hiddens.buffer, prev_hiddens.offset + @as(u64, @intCast(off * d * @sizeOf(f32))));
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try self.encodeKvOnlyBatchOnEncoder(ps, &enc, BufferSlice.whole(&ps.tok_buf), prev_slice, take, self.pos + off, base_rope_pos + off, q4_opt);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "qwen38_mtp_kv_refresh");
+            off += take;
+        }
+        self.pos += tokens_shifted.len;
+    }
+
+    /// Non-blocking 1-token KV-only update (`fc + k_proj + v_proj + k_norm + RoPE + KV write` only!).
+    /// Uses dedicated `tok_buf[2]` and submits asynchronously on the shared Metal queue (`cmd.commit()`),
+    /// ordering strictly before the immediately following Target verify/decode CB with zero CPU stall.
+    pub fn stepKvOnlyAsync(
+        self: *MtpMetalSession,
+        token_id: u32,
+        prev_hidden: BufferSlice,
+        rope_pos: usize,
+    ) MetalRuntimeError!void {
+        const cfg = &self.target_weights.config;
+        if (token_id >= cfg.vocab_size) return error.InvalidTokenId;
+        if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
+
+        (try self.tok_buf.asSliceMut(u32))[2] = token_id;
+        const tok_slice = BufferSlice.at(&self.tok_buf, 2 * @sizeOf(u32));
+        const q4_opt = self.ensureQ4Body();
+        const d = cfg.hidden_size;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rdim = cfg.rotaryDim();
+        const kv_dim = cfg.kvDim();
+        const mw = self.mtp_weights;
+        const w = &mw.layer0;
+        const use_fast_kv = (self.fast_kernels != null);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        errdefer enc.end();
+
+        try self.qwen38_kernels.encodeMtpPrepCombine(
+            &enc,
+            tok_slice,
+            BufferSlice.whole(&self.target_weights.embed_tokens),
+            self.target_weights.embed_is_f16,
+            prev_hidden,
+            BufferSlice.whole(&mw.pre_fc_norm_embedding),
+            BufferSlice.whole(&mw.pre_fc_norm_hidden),
+            BufferSlice.whole(&self.concat_buf),
+            1,
+            cfg.vocab_size,
+            d,
+            cfg.rms_norm_eps,
+        );
+        enc.memoryBarrier();
+
+        if (q4_opt) |qb| {
+            try self.qwen38_kernels.encodeGemvQ4G64(&enc, BufferSlice.whole(&self.concat_buf), BufferSlice.whole(&qb.fc.w), BufferSlice.whole(&qb.fc.sb), null, BufferSlice.whole(&self.hidden_a), d, 2 * d);
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.hidden_a), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try self.qwen38_kernels.encodeGemvQ4G64(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&qb.k_proj.w), BufferSlice.whole(&qb.k_proj.sb), null, BufferSlice.whole(&self.k_buf), kv_dim, d);
+            try self.qwen38_kernels.encodeGemvQ4G64(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&qb.v_proj.w), BufferSlice.whole(&qb.v_proj.sb), null, BufferSlice.whole(&self.v_buf), kv_dim, d);
+            enc.memoryBarrier();
+        } else {
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.concat_buf), null, &mw.fc, BufferSlice.whole(&self.hidden_a), 1, d, 2 * d);
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.hidden_a), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, &w.k_proj, BufferSlice.whole(&self.k_buf), 1, kv_dim, d);
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, &w.v_proj, BufferSlice.whole(&self.v_buf), 1, kv_dim, d);
+            enc.memoryBarrier();
+        }
+
+        if (use_fast_kv and self.kv.precision == .i8 and hd <= 256) {
+            try self.qwen38_kernels.encodeFullKvPrepI8(
+                &enc,
+                BufferSlice.whole(&self.k_buf),
+                BufferSlice.whole(&self.v_buf),
+                BufferSlice.whole(&w.k_norm),
+                BufferSlice.whole(&self.kv.k_cache),
+                BufferSlice.whole(&self.kv.v_cache),
+                BufferSlice.whole(&self.kv.k_scales.?),
+                BufferSlice.whole(&self.kv.v_scales.?),
+                1,
+                n_kv,
+                hd,
+                rdim,
+                self.pos,
+                rope_pos,
+                self.kv.max_seq,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+        } else {
+            try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&w.k_norm), BufferSlice.whole(&self.k_buf), n_kv, hd, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try self.qwen38_kernels.encodePartialRopeYarnInPlace(
+                &enc,
+                BufferSlice.whole(&self.k_buf),
+                1,
+                n_kv,
+                hd,
+                rdim,
+                rope_pos,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+            enc.memoryBarrier();
+            if (use_fast_kv) {
+                if (self.kv.precision == .i8) {
+                    try self.qwen38_kernels.encodeKvWriteI8(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), 1, n_kv, hd, self.pos, self.kv.max_seq);
+                } else {
+                    try self.qwen38_kernels.encodeKvWriteF32(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), 1, n_kv, hd, self.pos, self.kv.max_seq);
+                }
+            } else if (self.kv.precision == .i8) {
+                try self.photon_kernels.encodeKvCacheAppendI8(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), 1, n_kv, hd, self.pos, self.kv.max_seq);
+            } else {
+                try self.photon_kernels.encodeKvCacheAppend(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), 1, n_kv, hd, self.pos, self.kv.max_seq);
+            }
+        }
+        enc.end();
+        try cmd.commit();
+        self.pos += 1;
     }
 
     /// Exact KV-only batched MTP prompt prefill (`fc + k_proj + v_proj + k_norm + RoPE + KV write` only!).
@@ -1347,7 +1761,12 @@ pub const MtpMetalSession = struct {
         }
     }
 
-    pub fn restorePrefixCheckpointToBatchSlot(self: *MtpMetalSession, ckpt_slot: usize, batch_slot: usize) MetalError!bool {
+    pub fn encodeRestorePrefixCheckpointToBatchSlot(
+        self: *MtpMetalSession,
+        ckpt_slot: usize,
+        batch_slot: usize,
+        blit: *metal.BlitEncoder,
+    ) MetalError!bool {
         if (ckpt_slot >= MTP_MAX_PREFIX_CHECKPOINTS or batch_slot >= MTP_MAX_BATCH_SLOTS) return false;
         const ck = &(self.prefix_ckpts[ckpt_slot] orelse return false);
         if (!ck.valid or ck.saved_pos == 0 or ck.saved_pos > self.max_seq) return false;
@@ -1356,11 +1775,6 @@ pub const MtpMetalSession = struct {
         const sl = try self.ensureBatchSlot(batch_slot);
         const cfg = &self.target_weights.config;
         const elem_bytes: usize = if (self.kv.precision == .i8) @sizeOf(i8) else @sizeOf(f32);
-
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        var blit = try cmd.beginBlitEncoder();
-        errdefer blit.end();
         if (ck.fast_layout) {
             const n_kv = cfg.num_key_value_heads;
             const rb = cfg.head_dim * elem_bytes;
@@ -1384,13 +1798,44 @@ pub const MtpMetalSession = struct {
                 try blit.copy(&ck.v_scales.?, 0, &sl.kv.v_scales.?, 0, sc_copy);
             }
         }
-        blit.end();
-        _ = try cmd.commitAndWait(null, "qwen38_mtp_restore_ckpt_to_batch");
-        sl.pos = ck.saved_pos;
+        if (ck.has_seed_hidden) {
+            if (ck.seed_hidden) |*sh| {
+                const d_bytes: u64 = @intCast(cfg.hidden_size * @sizeOf(f32));
+                try blit.copy(sh, 0, &sl.seed_hidden, 0, d_bytes);
+            }
+        }
         return true;
     }
 
-    pub fn savePrefixCheckpointFromBatchSlot(self: *MtpMetalSession, batch_slot: usize, ckpt_slot: usize) MetalError!bool {
+    pub fn finishRestorePrefixCheckpointToBatchSlot(self: *MtpMetalSession, ckpt_slot: usize, batch_slot: usize) void {
+        if (ckpt_slot >= MTP_MAX_PREFIX_CHECKPOINTS or batch_slot >= MTP_MAX_BATCH_SLOTS) return;
+        const ck = &(self.prefix_ckpts[ckpt_slot] orelse return);
+        if (!ck.valid) return;
+        if (self.batch_state) |*bs| {
+            if (bs.slots[batch_slot]) |*sl| sl.pos = ck.saved_pos;
+        }
+    }
+
+    pub fn restorePrefixCheckpointToBatchSlot(self: *MtpMetalSession, ckpt_slot: usize, batch_slot: usize) MetalError!bool {
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        const ok = try self.encodeRestorePrefixCheckpointToBatchSlot(ckpt_slot, batch_slot, &blit);
+        blit.end();
+        if (!ok) return false;
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_restore_ckpt_to_batch");
+        self.finishRestorePrefixCheckpointToBatchSlot(ckpt_slot, batch_slot);
+        return true;
+    }
+
+    pub fn encodeSavePrefixCheckpointFromBatchSlot(
+        self: *MtpMetalSession,
+        batch_slot: usize,
+        ckpt_slot: usize,
+        blit: *metal.BlitEncoder,
+        save_seed: bool,
+    ) MetalError!bool {
         if (ckpt_slot >= MTP_MAX_PREFIX_CHECKPOINTS or batch_slot >= MTP_MAX_BATCH_SLOTS) return false;
         const bs = &(self.batch_state orelse return false);
         const sl = &(bs.slots[batch_slot] orelse return false);
@@ -1401,14 +1846,10 @@ pub const MtpMetalSession = struct {
         }
         const cfg = &self.target_weights.config;
         const fast_layout = (self.fast_kernels != null);
-        var ckpt = try MtpPrefixKvCheckpoint.init(self.device, cfg, sl.pos, self.kv.precision, fast_layout);
+        var ckpt = try MtpPrefixKvCheckpoint.init(self.device, cfg, sl.pos, self.kv.precision, fast_layout, save_seed);
         errdefer ckpt.deinit();
 
         const elem_bytes: usize = if (self.kv.precision == .i8) @sizeOf(i8) else @sizeOf(f32);
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        var blit = try cmd.beginBlitEncoder();
-        errdefer blit.end();
         if (fast_layout) {
             const n_kv = cfg.num_key_value_heads;
             const rb = cfg.head_dim * elem_bytes;
@@ -1432,24 +1873,47 @@ pub const MtpMetalSession = struct {
                 try blit.copy(&sl.kv.v_scales.?, 0, &ckpt.v_scales.?, 0, sc_copy);
             }
         }
-        blit.end();
-        _ = try cmd.commitAndWait(null, "qwen38_mtp_save_ckpt_from_batch");
-        ckpt.valid = true;
+        if (save_seed) {
+            const d_bytes: u64 = @intCast(cfg.hidden_size * @sizeOf(f32));
+            try blit.copy(&sl.seed_hidden, 0, &ckpt.seed_hidden.?, 0, d_bytes);
+            ckpt.has_seed_hidden = true;
+        }
         self.prefix_ckpts[ckpt_slot] = ckpt;
         return true;
     }
 
-    pub fn handoverMainToBatchSlot(self: *MtpMetalSession, batch_slot: usize, seed_hidden_src: BufferSlice) MetalError!void {
+    pub fn finishSavePrefixCheckpointFromBatchSlot(self: *MtpMetalSession, ckpt_slot: usize) void {
+        if (ckpt_slot >= MTP_MAX_PREFIX_CHECKPOINTS) return;
+        if (self.prefix_ckpts[ckpt_slot]) |*c| {
+            c.valid = true;
+        }
+    }
+
+    pub fn savePrefixCheckpointFromBatchSlot(self: *MtpMetalSession, batch_slot: usize, ckpt_slot: usize) MetalError!bool {
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        const ok = try self.encodeSavePrefixCheckpointFromBatchSlot(batch_slot, ckpt_slot, &blit, true);
+        blit.end();
+        if (!ok) return false;
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_save_ckpt_from_batch");
+        self.finishSavePrefixCheckpointFromBatchSlot(ckpt_slot);
+        return true;
+    }
+
+    pub fn encodeHandoverMainToBatchSlot(
+        self: *MtpMetalSession,
+        batch_slot: usize,
+        seed_hidden_src: BufferSlice,
+        blit: *metal.BlitEncoder,
+    ) MetalError!void {
         const sl = try self.ensureBatchSlot(batch_slot);
         const cfg = &self.target_weights.config;
         const d_bytes: u64 = @intCast(cfg.hidden_size * @sizeOf(f32));
         const fast_layout = (self.fast_kernels != null);
         const elem_bytes: usize = if (self.kv.precision == .i8) @sizeOf(i8) else @sizeOf(f32);
 
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        var blit = try cmd.beginBlitEncoder();
-        errdefer blit.end();
         try blit.copy(seed_hidden_src.buffer, seed_hidden_src.offset, &sl.seed_hidden, 0, d_bytes);
         if (self.pos > 0) {
             if (fast_layout) {
@@ -1476,9 +1940,24 @@ pub const MtpMetalSession = struct {
                 }
             }
         }
+    }
+
+    pub fn finishHandoverMainToBatchSlot(self: *MtpMetalSession, batch_slot: usize) void {
+        if (batch_slot >= MTP_MAX_BATCH_SLOTS) return;
+        if (self.batch_state) |*bs| {
+            if (bs.slots[batch_slot]) |*sl| sl.pos = self.pos;
+        }
+    }
+
+    pub fn handoverMainToBatchSlot(self: *MtpMetalSession, batch_slot: usize, seed_hidden_src: BufferSlice) MetalError!void {
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try self.encodeHandoverMainToBatchSlot(batch_slot, seed_hidden_src, &blit);
         blit.end();
         _ = try cmd.commitAndWait(null, "qwen38_mtp_handover_to_batch");
-        sl.pos = self.pos;
+        self.finishHandoverMainToBatchSlot(batch_slot);
     }
 
     pub fn saveBatchSlotSeedHiddens(
@@ -2116,6 +2595,487 @@ pub const MtpMetalSession = struct {
         return true;
     }
 
+    /// Packed KV-only refresh helper for multiple batch slots inside an already-open ComputeEncoder.
+    /// `ps.tok_buf[0..total_toks]` and `ps.normed[0..total_toks]` must already be populated.
+    fn encodeBatchSlotsKvRefreshOnEncoder(
+        self: *const MtpMetalSession,
+        bs: *const MtpBatchState,
+        ps: *const MtpPrefillScratch,
+        qb: ?*const MtpQ4Body,
+        enc: *metal.ComputeEncoder,
+        slot_ids: []const usize,
+        slot_pack_off: []const usize,
+        slot_counts: []const usize,
+        slot_rope_bases: []const usize,
+        total_kv_toks: usize,
+    ) MetalRuntimeError!void {
+        if (total_kv_toks == 0) return;
+        const cfg = &self.target_weights.config;
+        const d = cfg.hidden_size;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rdim = cfg.rotaryDim();
+        const kv_dim = cfg.kvDim();
+        const mw = self.mtp_weights;
+        const w = &mw.layer0;
+        const has_nax_f16 = (self.int8_kernels != null and self.int8_kernels.?.hasNaxF16());
+        const use_nax = has_nax_f16 and total_kv_toks >= Int8KernelLib.nax_f16_min_m;
+
+        try self.qwen38_kernels.encodeMtpPrepCombine(
+            enc,
+            BufferSlice.whole(&ps.tok_buf),
+            BufferSlice.whole(&self.target_weights.embed_tokens),
+            self.target_weights.embed_is_f16,
+            BufferSlice.whole(&ps.normed),
+            BufferSlice.whole(&mw.pre_fc_norm_embedding),
+            BufferSlice.whole(&mw.pre_fc_norm_hidden),
+            BufferSlice.whole(&ps.concat_buf),
+            total_kv_toks,
+            cfg.vocab_size,
+            d,
+            cfg.rms_norm_eps,
+        );
+        enc.memoryBarrier();
+
+        if (qb != null and total_kv_toks <= 8) {
+            const q4 = qb.?;
+            try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&ps.concat_buf), BufferSlice.whole(&q4.fc.w), BufferSlice.whole(&q4.fc.sb), null, BufferSlice.whole(&ps.hidden), total_kv_toks, d, 2 * d);
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.normed), total_kv_toks, d, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&ps.normed), BufferSlice.whole(&q4.k_proj.w), BufferSlice.whole(&q4.k_proj.sb), null, BufferSlice.whole(&ps.k_buf), total_kv_toks, kv_dim, d);
+            try self.qwen38_kernels.encodeGemvQ4G64Batch(enc, BufferSlice.whole(&ps.normed), BufferSlice.whole(&q4.v_proj.w), BufferSlice.whole(&q4.v_proj.sb), null, BufferSlice.whole(&ps.v_buf), total_kv_toks, kv_dim, d);
+            enc.memoryBarrier();
+        } else {
+            var fc_f16: ?BufferSlice = null;
+            if (use_nax and mw.fc == .i8 and !mw.fc.i8.is_hint8) {
+                try self.int8_kernels.?.encodeCastF32ToF16(enc, BufferSlice.whole(&ps.concat_buf), BufferSlice.whole(&ps.x_f16), total_kv_toks * 2 * d);
+                enc.memoryBarrier();
+                fc_f16 = BufferSlice.whole(&ps.x_f16);
+            }
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&ps.concat_buf), fc_f16, &mw.fc, BufferSlice.whole(&ps.hidden), total_kv_toks, d, 2 * d);
+            enc.memoryBarrier();
+
+            var kv_f16: ?BufferSlice = null;
+            if (use_nax and w.k_proj == .i8 and !w.k_proj.i8.is_hint8) {
+                try self.photon_kernels.encodeRmsNormToF16(enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.x_f16), total_kv_toks, d, cfg.rms_norm_eps);
+                kv_f16 = BufferSlice.whole(&ps.x_f16);
+            } else {
+                try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&ps.hidden), BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&ps.normed), total_kv_toks, d, cfg.rms_norm_eps);
+            }
+            enc.memoryBarrier();
+
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&ps.normed), kv_f16, &w.k_proj, BufferSlice.whole(&ps.k_buf), total_kv_toks, kv_dim, d);
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&ps.normed), kv_f16, &w.v_proj, BufferSlice.whole(&ps.v_buf), total_kv_toks, kv_dim, d);
+            enc.memoryBarrier();
+        }
+
+        for (slot_ids, 0..) |si, bi| {
+            const n_tok = slot_counts[bi];
+            if (n_tok == 0) continue;
+            const sl = &bs.slots[si].?;
+            const kv_off: u64 = @intCast(slot_pack_off[bi] * kv_dim * @sizeOf(f32));
+            try self.qwen38_kernels.encodeFullKvPrepI8(
+                enc,
+                BufferSlice.at(&ps.k_buf, kv_off),
+                BufferSlice.at(&ps.v_buf, kv_off),
+                BufferSlice.whole(&w.k_norm),
+                BufferSlice.whole(&sl.kv.k_cache),
+                BufferSlice.whole(&sl.kv.v_cache),
+                BufferSlice.whole(&sl.kv.k_scales.?),
+                BufferSlice.whole(&sl.kv.v_scales.?),
+                n_tok,
+                n_kv,
+                hd,
+                rdim,
+                sl.pos,
+                slot_rope_bases[bi],
+                sl.kv.max_seq,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+        }
+    }
+
+    /// Single-CB Zero-Drift Batched Q4-G64 + Windowed Coarse-2 MTP-N Chain across `B = 1..8` slots!
+    /// Folds deferred `seed_hidden` blits (eliminating the post-verify `saveBatchSlotSeedHiddens` CB!)
+    /// AND exact Target-hidden KV refresh of accepted draft tokens into the SAME CommandBuffer, and
+    /// pins each slot's `sl.pos = step_kv_base[bi] + 1` (step 0 exact KV only -> zero drift!).
+    pub fn draftBatchChainZeroDrift(
+        self: *MtpMetalSession,
+        slot_ids: []const usize,
+        anchor_tokens: []const u32,
+        base_rope_poses: []const usize,
+        k: usize,
+        samplings: []const SamplingConfig,
+        rngs: []const *SplitMix64,
+        vocab_window: dflash2.DFlash2DraftVocabWindow,
+        deferred_src_buf: ?*const Buffer,
+        deferred_seed_rows: []const ?usize,
+        refreshes: []const MtpBatchPendingRefresh,
+        out_results: []MtpChainDraftResult,
+    ) DrafterError!bool {
+        const b_len = slot_ids.len;
+        if (b_len == 0 or b_len > MTP_MAX_BATCH_SLOTS or k == 0 or k > MAX_MTP_CHAIN_K) return false;
+        const fk = self.fast_kernels orelse return false;
+        const cfg = &self.target_weights.config;
+        if (self.kv.precision != .i8 or cfg.head_dim > 256) return false;
+        const qb = self.ensureQ4Body() orelse return false;
+        const c2 = self.ensureCoarse2() orelse return false;
+
+        for (slot_ids) |si| _ = try self.ensureBatchSlot(si);
+        const bs = &self.batch_state.?;
+        const d = cfg.hidden_size;
+        const d_bytes: u64 = @intCast(d * @sizeOf(f32));
+        const lm = self.target_weights.lm_head.?.i8;
+        const cand_k: usize = @min(@as(usize, MTP_SPARSE_TOP_K), cfg.vocab_size);
+
+        var total_refresh_toks: usize = 0;
+        var slot_pack_off: [MTP_MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_refresh_cnt: [MTP_MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_refresh_rope: [MTP_MAX_BATCH_SLOTS]usize = @splat(0);
+        var step_kv_base: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+
+        const tok_mem = try bs.tok_buf.asSliceMut(u32);
+        for (slot_ids, 0..) |si, bi| {
+            const sl = &bs.slots[si].?;
+            if (anchor_tokens[bi] >= cfg.vocab_size) return error.InvalidTokenId;
+            tok_mem[bi] = anchor_tokens[bi];
+            const rc = refreshes[bi].count;
+            if (rc > MAX_MTP_REFRESH_TOKENS) return error.InvalidConfig;
+            for (0..rc) |ri| {
+                if (refreshes[bi].tokens[ri] >= cfg.vocab_size) return error.InvalidTokenId;
+            }
+            if (sl.pos + rc + k > self.max_seq) return error.ContextLengthExceeded;
+            slot_pack_off[bi] = total_refresh_toks;
+            slot_refresh_cnt[bi] = rc;
+            slot_refresh_rope[bi] = refreshes[bi].base_rope_pos;
+            total_refresh_toks += rc;
+            step_kv_base[bi] = sl.pos + rc;
+        }
+
+        if (total_refresh_toks > 0) {
+            if (deferred_src_buf == null or total_refresh_toks > MTP_PREFILL_CHUNK) return error.InvalidConfig;
+            if (self.prefill_scratch == null) {
+                self.prefill_scratch = try MtpPrefillScratch.init(self.device, cfg);
+            }
+            const ps = &self.prefill_scratch.?;
+            const rtok_dst = try ps.tok_buf.asSliceMut(u32);
+            for (0..b_len) |bi| {
+                const rc = slot_refresh_cnt[bi];
+                if (rc > 0) {
+                    @memcpy(rtok_dst[slot_pack_off[bi] .. slot_pack_off[bi] + rc], refreshes[bi].tokens[0..rc]);
+                }
+            }
+        }
+
+        const sp_mem = try bs.sample_params.asSliceMut(gdn_metal.MtpBatchSlotSampleParam);
+        for (0..k) |step| {
+            for (0..b_len) |bi| {
+                const sc = samplings[bi];
+                const greedy = (sc.mode == .greedy);
+                const out_tk: usize = if (greedy)
+                    1
+                else if (sc.top_k) |tk|
+                    @max(@as(usize, 1), @min(tk, cand_k))
+                else
+                    cand_k;
+                const inv_t: f32 = if (!greedy and sc.temperature > 0.0 and std.math.isFinite(sc.temperature))
+                    1.0 / sc.temperature
+                else
+                    1.0;
+                sp_mem[step * MTP_MAX_BATCH_SLOTS + bi] = .{
+                    .is_stochastic = if (greedy) 0 else 1,
+                    .top_k_out = @intCast(out_tk),
+                    .inv_temp = inv_t,
+                    .top_p = sc.top_p,
+                    .min_p = sc.min_p,
+                    .u_rand = if (greedy) 0.0 else @floatCast(rngs[bi].nextUnitF64()),
+                };
+            }
+        }
+
+        const win_prefix: usize = if (vocab_window.prefix_len == 0 or vocab_window.prefix_len >= cfg.vocab_size)
+            cfg.vocab_size
+        else
+            vocab_window.prefix_len;
+        const win_tail: usize = if (win_prefix >= cfg.vocab_size)
+            cfg.vocab_size
+        else if (vocab_window.tail_start <= win_prefix)
+            win_prefix
+        else
+            @min(vocab_window.tail_start, cfg.vocab_size);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+
+        // 1. Single BlitEncoder: stage seed hiddens (directly from deferred_src_buf when available,
+        //    also updating sl.seed_hidden) + pack exact refresh hiddens into `ps.normed`!
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            for (slot_ids, 0..) |si, bi| {
+                const sl = &bs.slots[si].?;
+                if (deferred_seed_rows[bi]) |srow| {
+                    const src = deferred_src_buf orelse return error.InvalidConfig;
+                    const src_off = @as(u64, @intCast(srow)) * d_bytes;
+                    try blit.copy(src, src_off, &bs.seed_h_buf, @as(u64, @intCast(bi)) * d_bytes, d_bytes);
+                    try blit.copy(src, src_off, &sl.seed_hidden, 0, d_bytes);
+                } else {
+                    try blit.copy(&sl.seed_hidden, 0, &bs.seed_h_buf, @as(u64, @intCast(bi)) * d_bytes, d_bytes);
+                }
+            }
+            if (total_refresh_toks > 0) {
+                const ps = &self.prefill_scratch.?;
+                const src = deferred_src_buf.?;
+                for (0..b_len) |bi| {
+                    const rc = slot_refresh_cnt[bi];
+                    if (rc == 0) continue;
+                    try blit.copy(
+                        src,
+                        @as(u64, @intCast(refreshes[bi].src_row_off)) * d_bytes,
+                        &ps.normed,
+                        @as(u64, @intCast(slot_pack_off[bi])) * d_bytes,
+                        @as(u64, @intCast(rc)) * d_bytes,
+                    );
+                }
+            }
+            blit.end();
+        }
+
+        // 2. Single ComputeEncoder: packed exact KV refresh -> K chained batched MTP steps!
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        errdefer enc.end();
+
+        if (total_refresh_toks > 0) {
+            const ps = &self.prefill_scratch.?;
+            try self.encodeBatchSlotsKvRefreshOnEncoder(
+                bs,
+                ps,
+                qb,
+                &enc,
+                slot_ids,
+                slot_pack_off[0..b_len],
+                slot_refresh_cnt[0..b_len],
+                slot_refresh_rope[0..b_len],
+                total_refresh_toks,
+            );
+            enc.memoryBarrier();
+        }
+
+        var cur_hid = BufferSlice.whole(&bs.seed_h_buf);
+        var step_ropes: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        var step_kvs: [MTP_MAX_BATCH_SLOTS]usize = undefined;
+        for (0..k) |step| {
+            for (0..b_len) |bi| {
+                step_ropes[bi] = base_rope_poses[bi] + step;
+                step_kvs[bi] = step_kv_base[bi] + step;
+            }
+            try self.encodeBatchBodyOnEncoder(
+                bs,
+                qb,
+                fk,
+                &enc,
+                slot_ids,
+                BufferSlice.whole(&bs.tok_buf),
+                cur_hid,
+                step_ropes[0..b_len],
+                step_kvs[0..b_len],
+            );
+            const sp_slice = BufferSlice.at(&bs.sample_params, @intCast(step * MTP_MAX_BATCH_SLOTS * @sizeOf(gdn_metal.MtpBatchSlotSampleParam)));
+            try self.qwen38_kernels.encodeCoarse2FusedRescoreAndSampleMtpBatch(
+                &enc,
+                BufferSlice.whole(&bs.normed),
+                BufferSlice.whole(&c2.coarse_w),
+                BufferSlice.whole(&c2.coarse_sb),
+                lm.weightsSlice(),
+                lm.scalesSlice(),
+                BufferSlice.whole(&bs.part_ids),
+                BufferSlice.whole(&bs.part_vals),
+                BufferSlice.whole(&bs.cand_ids),
+                BufferSlice.whole(&bs.rescored_vals),
+                sp_slice,
+                BufferSlice.whole(&bs.tok_buf),
+                BufferSlice.whole(&bs.out_tokens),
+                BufferSlice.whole(&bs.out_top1_probs),
+                BufferSlice.whole(&bs.out_topk_ids),
+                BufferSlice.whole(&bs.out_topk_probs),
+                BufferSlice.whole(&bs.out_topk_lens),
+                b_len,
+                cfg.vocab_size,
+                d,
+                cand_k,
+                win_prefix,
+                win_tail,
+                step,
+            );
+            if (step + 1 < k) {
+                enc.memoryBarrier();
+                cur_hid = BufferSlice.whole(&bs.normed);
+            }
+        }
+        enc.end();
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_batch_chain_zero_drift");
+
+        const gpu_toks = try bs.out_tokens.asSliceConst(u32);
+        const gpu_p1 = try bs.out_top1_probs.asSliceConst(f32);
+        const gpu_ids = try bs.out_topk_ids.asSliceConst(u32);
+        const gpu_probs = try bs.out_topk_probs.asSliceConst(f32);
+        const gpu_lens = try bs.out_topk_lens.asSliceConst(u32);
+
+        for (slot_ids, 0..) |si, bi| {
+            // Pin sl.pos strictly to step 0 (exact Target-hidden KV entry only -> zero drift!).
+            bs.slots[si].?.pos = step_kv_base[bi] + 1;
+            var res = MtpChainDraftResult{ .saved_pos = step_kv_base[bi], .len = k };
+            for (0..k) |step| {
+                const slot_idx_flat = bi * MAX_MTP_CHAIN_K + step;
+                res.tokens[step] = gpu_toks[slot_idx_flat];
+                res.top1_probs[step] = gpu_p1[slot_idx_flat];
+                const n_k = @min(@as(usize, @intCast(gpu_lens[slot_idx_flat])), MTP_SPARSE_TOP_K);
+                res.topk_lens[step] = n_k;
+                const base = slot_idx_flat * MTP_SPARSE_TOP_K;
+                @memcpy(res.topk_ids[step][0..n_k], gpu_ids[base .. base + n_k]);
+                for (0..n_k) |ti| {
+                    res.topk_probs[step][ti] = @floatCast(gpu_probs[base + ti]);
+                }
+            }
+            out_results[bi] = res;
+        }
+        return true;
+    }
+
+    /// Flushes deferred `seed_hidden` rows, exact KV refreshes, and optional 1-token SAM/M=1
+    /// `(cur_tok, seed_hidden)` KV updates across batch slots in ONE CommandBuffer before
+    /// `src_buf` is overwritten by prefill, think-close, save, or non-MTP verify.
+    pub fn flushBatchSlotDeferredRefreshAndSeeds(
+        self: *MtpMetalSession,
+        src_buf: ?*const Buffer,
+        slot_ids: []const usize,
+        deferred_seed_rows: []const ?usize,
+        refreshes: []const MtpBatchPendingRefresh,
+        extra_step_tokens: []const ?u32,
+        extra_step_ropes: []const usize,
+    ) MetalRuntimeError!void {
+        const b_len = slot_ids.len;
+        if (b_len == 0) return;
+        const cfg = &self.target_weights.config;
+        const d = cfg.hidden_size;
+        const d_bytes: u64 = @intCast(d * @sizeOf(f32));
+
+        for (slot_ids) |si| _ = try self.ensureBatchSlot(si);
+        const bs = &self.batch_state.?;
+
+        var any_seed_copy = false;
+        var total_kv_toks: usize = 0;
+        var slot_pack_off: [MTP_MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_counts: [MTP_MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_rope_bases: [MTP_MAX_BATCH_SLOTS]usize = @splat(0);
+
+        for (slot_ids, 0..) |si, bi| {
+            const sl = &bs.slots[si].?;
+            if (deferred_seed_rows[bi] != null) any_seed_copy = true;
+            const rc = refreshes[bi].count;
+            const ec: usize = if (extra_step_tokens[bi] != null) 1 else 0;
+            const cnt = rc + ec;
+            if (sl.pos + cnt > self.max_seq) return error.ContextLengthExceeded;
+            for (0..rc) |ri| {
+                if (refreshes[bi].tokens[ri] >= cfg.vocab_size) return error.InvalidTokenId;
+            }
+            if (extra_step_tokens[bi]) |et| {
+                if (et >= cfg.vocab_size) return error.InvalidTokenId;
+            }
+            slot_pack_off[bi] = total_kv_toks;
+            slot_counts[bi] = cnt;
+            slot_rope_bases[bi] = if (rc > 0) refreshes[bi].base_rope_pos else extra_step_ropes[bi];
+            total_kv_toks += cnt;
+        }
+        if (!any_seed_copy and total_kv_toks == 0) return;
+
+        if (total_kv_toks > 0) {
+            if (total_kv_toks > MTP_PREFILL_CHUNK) return error.InvalidConfig;
+            if (self.prefill_scratch == null) {
+                self.prefill_scratch = try MtpPrefillScratch.init(self.device, cfg);
+            }
+            const ps = &self.prefill_scratch.?;
+            const tok_dst = try ps.tok_buf.asSliceMut(u32);
+            for (0..b_len) |bi| {
+                const rc = refreshes[bi].count;
+                const off = slot_pack_off[bi];
+                if (rc > 0) {
+                    @memcpy(tok_dst[off .. off + rc], refreshes[bi].tokens[0..rc]);
+                }
+                if (extra_step_tokens[bi]) |et| {
+                    tok_dst[off + rc] = et;
+                }
+            }
+        }
+
+        const qb = self.ensureQ4Body();
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            for (slot_ids, 0..) |si, bi| {
+                const sl = &bs.slots[si].?;
+                if (deferred_seed_rows[bi]) |srow| {
+                    const src = src_buf orelse return error.InvalidConfig;
+                    try blit.copy(src, @as(u64, @intCast(srow)) * d_bytes, &sl.seed_hidden, 0, d_bytes);
+                }
+                if (total_kv_toks > 0) {
+                    const ps = &self.prefill_scratch.?;
+                    const rc = refreshes[bi].count;
+                    const off = slot_pack_off[bi];
+                    if (rc > 0) {
+                        const src = src_buf orelse return error.InvalidConfig;
+                        try blit.copy(
+                            src,
+                            @as(u64, @intCast(refreshes[bi].src_row_off)) * d_bytes,
+                            &ps.normed,
+                            @as(u64, @intCast(off)) * d_bytes,
+                            @as(u64, @intCast(rc)) * d_bytes,
+                        );
+                    }
+                    if (extra_step_tokens[bi] != null) {
+                        if (deferred_seed_rows[bi]) |srow| {
+                            const src = src_buf orelse return error.InvalidConfig;
+                            try blit.copy(src, @as(u64, @intCast(srow)) * d_bytes, &ps.normed, @as(u64, @intCast(off + rc)) * d_bytes, d_bytes);
+                        } else {
+                            try blit.copy(&sl.seed_hidden, 0, &ps.normed, @as(u64, @intCast(off + rc)) * d_bytes, d_bytes);
+                        }
+                    }
+                }
+            }
+            blit.end();
+        }
+
+        if (total_kv_toks > 0) {
+            if (self.fast_kernels != null and self.kv.precision == .i8 and cfg.head_dim <= 256) {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try self.encodeBatchSlotsKvRefreshOnEncoder(
+                    bs,
+                    &self.prefill_scratch.?,
+                    qb,
+                    &enc,
+                    slot_ids,
+                    slot_pack_off[0..b_len],
+                    slot_counts[0..b_len],
+                    slot_rope_bases[0..b_len],
+                    total_kv_toks,
+                );
+                enc.end();
+            }
+        }
+        _ = try cmd.commitAndWait(null, "qwen38_mtp_flush_batch_deferred");
+        for (slot_ids, 0..) |si, bi| {
+            bs.slots[si].?.pos += slot_counts[bi];
+        }
+    }
     /// O(1) zero-copy MTP KV cache rollback (never advances past written KV slots).
     pub fn rollbackTo(self: *MtpMetalSession, new_pos: usize) void {
         self.pos = @min(self.pos, new_pos);
@@ -2505,22 +3465,102 @@ pub const MtpMetalSession = struct {
         vocab_window: dflash2.DFlash2DraftVocabWindow,
         bridge_opt: ?MtpPendingBridge,
     ) DrafterError!?MtpChainDraftResult {
+        return self.draftCoarse2ChainInternal(
+            seed_token,
+            seed_hidden,
+            base_rope_pos,
+            k,
+            sampling_cfg,
+            rng,
+            min_top1_prob,
+            min_cum_prob,
+            vocab_window,
+            null,
+            bridge_opt,
+            false,
+        );
+    }
+
+    /// Zero-Drift Single-CB Windowed Coarse-2 + Q4-G64 MTP-N Chain:
+    /// - Re-ingests accepted draft tokens `[d_0..d_{a-1}]` paired with Target's exact verified hiddens
+    ///   (`refresh_opt`) via fused KV-only batch at the start of the SAME CommandBuffer.
+    /// - Pins `self.pos = step_kv_base + 1` (step 0 exact Target-hidden KV entry only -> zero drift!).
+    pub fn draftCoarse2ChainZeroDrift(
+        self: *MtpMetalSession,
+        seed_token: u32,
+        seed_hidden: BufferSlice,
+        base_rope_pos: usize,
+        k: usize,
+        sampling_cfg: SamplingConfig,
+        rng: *SplitMix64,
+        min_top1_prob: f32,
+        min_cum_prob: f32,
+        vocab_window: dflash2.DFlash2DraftVocabWindow,
+        refresh_opt: ?MtpPendingRefresh,
+    ) DrafterError!?MtpChainDraftResult {
+        return self.draftCoarse2ChainInternal(
+            seed_token,
+            seed_hidden,
+            base_rope_pos,
+            k,
+            sampling_cfg,
+            rng,
+            min_top1_prob,
+            min_cum_prob,
+            vocab_window,
+            refresh_opt,
+            null,
+            true,
+        );
+    }
+
+    fn draftCoarse2ChainInternal(
+        self: *MtpMetalSession,
+        seed_token: u32,
+        seed_hidden: BufferSlice,
+        base_rope_pos: usize,
+        k: usize,
+        sampling_cfg: SamplingConfig,
+        rng: *SplitMix64,
+        min_top1_prob: f32,
+        min_cum_prob: f32,
+        vocab_window: dflash2.DFlash2DraftVocabWindow,
+        refresh_opt: ?MtpPendingRefresh,
+        bridge_opt: ?MtpPendingBridge,
+        pin_pos_to_step0: bool,
+    ) DrafterError!?MtpChainDraftResult {
         const c2 = self.ensureCoarse2() orelse return null;
         if (k == 0 or k > MAX_MTP_CHAIN_K) return null;
         const cfg = &self.target_weights.config;
         if (seed_token >= cfg.vocab_size) return error.InvalidTokenId;
+        const refresh_slots: usize = if (refresh_opt) |rf| rf.count else 0;
+        if (refresh_slots > MAX_MTP_REFRESH_TOKENS) return error.InvalidConfig;
+        if (refresh_opt) |rf| {
+            for (0..rf.count) |ri| {
+                if (rf.tokens[ri] >= cfg.vocab_size) return error.InvalidTokenId;
+            }
+        }
         const bridge_slots: usize = if (bridge_opt != null) 1 else 0;
-        if (self.pos + bridge_slots >= self.max_seq or k > self.max_seq - (self.pos + bridge_slots)) {
+        const pre_slots = refresh_slots + bridge_slots;
+        if (self.pos + pre_slots >= self.max_seq or k > self.max_seq - (self.pos + pre_slots)) {
             return error.ContextLengthExceeded;
         }
         if (bridge_opt) |br| {
             if (br.token_id >= cfg.vocab_size) return error.InvalidTokenId;
         }
 
+        if (refresh_slots > 0) {
+            if (self.prefill_scratch == null) {
+                self.prefill_scratch = try MtpPrefillScratch.init(self.device, cfg);
+            }
+            const ps = &self.prefill_scratch.?;
+            @memcpy((try ps.tok_buf.asSliceMut(u32))[0..refresh_slots], refresh_opt.?.tokens[0..refresh_slots]);
+        }
+
         const q4_opt = self.ensureQ4Body();
         const lm = self.target_weights.lm_head.?.i8;
         const greedy = (sampling_cfg.mode == .greedy);
-        const step_kv_base = self.pos + bridge_slots;
+        const step_kv_base = self.pos + pre_slots;
         const cand_k: usize = @min(@as(usize, MTP_SPARSE_TOP_K), cfg.vocab_size);
         const out_top_k: usize = if (greedy)
             1
@@ -2562,8 +3602,15 @@ pub const MtpMetalSession = struct {
         var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
 
+        if (refresh_slots > 0) {
+            const rf = refresh_opt.?;
+            const ps = &self.prefill_scratch.?;
+            try self.encodeKvOnlyBatchOnEncoder(ps, &enc, BufferSlice.whole(&ps.tok_buf), rf.hiddens, refresh_slots, self.pos, rf.base_rope_pos, q4_opt);
+            enc.memoryBarrier();
+        }
+
         if (bridge_opt) |br| {
-            try self.encodeBodyOnEncoder(&enc, BufferSlice.at(&self.tok_buf, 0), br.hidden, br.rope_pos, self.pos, q4_opt);
+            try self.encodeBodyOnEncoder(&enc, BufferSlice.at(&self.tok_buf, 0), br.hidden, br.rope_pos, self.pos + refresh_slots, q4_opt);
         }
 
         const tok_slice = BufferSlice.at(&self.tok_buf, @sizeOf(u32));
@@ -2627,7 +3674,7 @@ pub const MtpMetalSession = struct {
 
         const ctrl_out = try c2.ctrl_buf.asSliceConst(u32);
         const steps_done: usize = @max(@as(usize, 1), @min(@as(usize, @intCast(ctrl_out[1])), k));
-        self.pos = step_kv_base + steps_done;
+        self.pos = if (pin_pos_to_step0) (step_kv_base + 1) else (step_kv_base + steps_done);
 
         const gpu_toks = try c2.out_tokens.asSliceConst(u32);
         const gpu_p1 = try c2.out_top1_probs.asSliceConst(f32);
@@ -2655,7 +3702,7 @@ pub const MtpMetalSession = struct {
             cum_p *= p1;
             kept += 1;
         }
-        if (kept < steps_done) {
+        if (!pin_pos_to_step0 and kept < steps_done) {
             self.rollbackTo(step_kv_base + kept);
         }
         res.len = kept;
@@ -3410,18 +4457,29 @@ pub fn generateQwen38(
     var stats = SpeculativeStats{};
 
     const t_start_ns = metal.profiler.hostTimeNs();
+    const mtp_opt: ?*MtpMetalSession = switch (drafter) {
+        .mtp => |m| m,
+        else => null,
+    };
+    const mtp_fast_coarse2: bool = if (mtp_opt) |m| m.canUseCoarse2LmHead() else false;
+    var mtp_capture_enabled = false;
+    if (mtp_fast_coarse2) {
+        try target.setCaptureMtpHiddens(true);
+        mtp_capture_enabled = true;
+    }
+    defer if (mtp_capture_enabled) {
+        target.setCaptureMtpHiddens(false) catch {};
+    };
 
     // Ensure hidden-state tapping is cleanly disabled when generation finishes.
-    if (df_opt != null) {
-        // Defer clear so subsequent non-DFlash2 runs incur zero tap overhead.
-    }
     defer if (df_opt != null) {
         target.setHiddenTapLayers(&.{}) catch {};
     };
 
-    // 1. Prefill target (+ DFlash-2 5-layer tap ingestion / external drafter / suffix index)
+    // 1. Prefill target (+ DFlash-2 5-layer tap ingestion / MTP exact KV prefill / external drafter / suffix index)
     const base_rope_pos = target.effectiveRopePos();
     var cur_tok: u32 = undefined;
+    var mtp_prefilled_kv = false;
     if (df_opt) |df| {
         df.reset();
         const raw_taps = df.weights.config.targetLayers();
@@ -3482,6 +4540,48 @@ pub fn generateQwen38(
             try df.ingestTargetContextGpu(tap_range, take, false);
             offset += take;
         }
+    } else if (mtp_fast_coarse2) {
+        const m = mtp_opt.?;
+        m.reset();
+        const chunk_sz = @max(@as(usize, 1), target.maxPrefillChunk());
+        var offset: usize = 0;
+        while (offset < effective_prompt.len) {
+            const take: usize = @min(chunk_sz, effective_prompt.len - offset);
+            const is_last = (offset + take == effective_prompt.len);
+            if (!is_last) {
+                if (opts.multimodal_prompt) |mm| {
+                    try target.prefillMultimodalRangeNoLogits(mm, opts.multimodal_images, offset, take, base_rope_pos);
+                } else {
+                    try target.prefillNoLogits(effective_prompt[offset .. offset + take]);
+                }
+            } else if (greedy) {
+                cur_tok = if (opts.multimodal_prompt) |mm|
+                    try target.prefillMultimodalRangeGreedy(mm, opts.multimodal_images, offset, take, base_rope_pos)
+                else
+                    try target.prefillGreedy(effective_prompt[offset .. offset + take]);
+            } else {
+                const logits = if (opts.multimodal_prompt) |mm|
+                    try target.prefillMultimodalRangeLogits(mm, opts.multimodal_images, offset, take, base_rope_pos)
+                else
+                    try target.prefill(effective_prompt[offset .. offset + take]);
+                const probs = try allocator.alloc(f64, vocab);
+                defer allocator.free(probs);
+                try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs);
+                cur_tok = sampleFromProbsLocal(probs, rng.nextUnitF64());
+            }
+            const mtp_kv_count: usize = if (is_last) (take -| 1) else take;
+            if (mtp_kv_count > 0) {
+                if (target.mtpPrefillNormedRange(take)) |hiddens| {
+                    try m.prefillChunkGpu(
+                        effective_prompt[offset + 1 .. offset + 1 + mtp_kv_count],
+                        hiddens,
+                        base_rope_pos + offset,
+                    );
+                    mtp_prefilled_kv = true;
+                }
+            }
+            offset += take;
+        }
     } else if (opts.multimodal_prompt) |mm| {
         if (greedy) {
             cur_tok = try target.prefillMultimodalGreedy(mm, opts.multimodal_images);
@@ -3504,7 +4604,7 @@ pub fn generateQwen38(
 
     switch (drafter) {
         .none => {},
-        .mtp => |m| m.reset(),
+        .mtp => |m| if (!mtp_prefilled_kv) m.reset(),
         .external => |e| {
             e.reset();
             try e.prefill(effective_prompt);
@@ -3583,18 +4683,28 @@ pub fn generateQwen38(
 
     // Speculative decode path (MTP, External, Suffix, DFlash-2, or Suffix->DFlash-2 Cascade)
     const target_max_k: usize = if (target.maxVerifyTokens() > 1) target.maxVerifyTokens() - 1 else 0;
-    const max_mtp_ext_k: usize = @max(@as(usize, 1), @min(opts.draft_k, @min(@as(usize, 7), @max(@as(usize, 1), target_max_k))));
+    const max_mtp_ext_k: usize = @max(@as(usize, 1), @min(opts.draft_k, @min(@as(usize, MAX_MTP_CHAIN_K), @max(@as(usize, 1), target_max_k))));
     var draft_toks: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = undefined;
     var verify_batch: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
-    const needs_dense_draft_logits = (!greedy and (drafter == .mtp or drafter == .external));
+    const needs_dense_draft_logits = (!greedy and (drafter == .external or (drafter == .mtp and !mtp_fast_coarse2)));
     const draft_logits_opt: ?[]f32 = if (needs_dense_draft_logits) try allocator.alloc(f32, max_mtp_ext_k * vocab) else null;
     defer if (draft_logits_opt) |b| allocator.free(b);
 
     const target_shared = target.sharedDFlash2Ref();
 
+    var cli_specials: [1]u32 = undefined;
+    const cli_specials_len: usize = if (eos_opt) |eos| blk: {
+        cli_specials[0] = eos;
+        break :blk 1;
+    } else 0;
+    var mtp_vocab_ctrl = dflash2.AdaptiveDraftVocabController.init(vocab, cli_specials[0..cli_specials_len]);
+    mtp_vocab_ctrl.observePromptTail(effective_prompt);
+    mtp_vocab_ctrl.observeToken(cur_tok);
+
     // Track row index in target's last hidden buffer for MTP seeding
     var seed_hidden_row: usize = 0;
     var seed_from_prefill = true;
+    var pending_mtp_refresh: MtpPendingRefresh = .{};
 
     // Defer post-verify DFlash-2 context ingestion so the next DFlash-2 draft fuses
     // `ingest(commit_n)` + `draftStep()` into ONE GPU command buffer (1 fewer sync/step!).
@@ -3651,14 +4761,18 @@ pub fn generateQwen38(
         var step_used_suffix = false;
         var step_df_res: dflash2.DFlash2DraftResult = .{};
         var step_has_df_sparse = false;
+        var step_mtp_res: MtpChainDraftResult = .{};
+        var step_used_mtp_coarse2 = false;
+        var step_has_mtp_sparse = false;
 
         const t_d0 = metal.profiler.hostTimeNs();
         switch (drafter) {
             .none => unreachable,
             .mtp => |m| {
                 k = @min(max_mtp_ext_k, remaining);
-                if (m.pos >= m.max_seq) return error.ContextLengthExceeded;
-                k = @min(k, m.max_seq - m.pos);
+                const avail_mtp_seq = m.max_seq -| (m.pos + pending_mtp_refresh.count);
+                if (avail_mtp_seq == 0) return error.ContextLengthExceeded;
+                k = @min(k, avail_mtp_seq);
                 const hid_row: usize = if (seed_from_prefill)
                     switch (target) {
                         .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
@@ -3669,17 +4783,50 @@ pub fn generateQwen38(
                 const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
                 const eff_pos = target.effectiveRopePos();
                 mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
-                mtp_saved_pos = try m.draftK(
-                    allocator,
-                    cur_tok,
-                    seed_hid,
-                    mtp_rope_base,
-                    k,
-                    opts.sampling,
-                    &rng,
-                    draft_toks[0..k],
-                    draft_logits_opt,
-                );
+                if (mtp_fast_coarse2) {
+                    const rf_opt: ?MtpPendingRefresh = if (pending_mtp_refresh.count > 0) pending_mtp_refresh else null;
+                    if (try m.draftCoarse2ChainZeroDrift(
+                        cur_tok,
+                        seed_hid,
+                        mtp_rope_base,
+                        k,
+                        opts.sampling,
+                        &rng,
+                        if (greedy) 0.15 else 0.08,
+                        if (greedy) 0.06 else 0.03,
+                        mtp_vocab_ctrl.currentWindow(),
+                        rf_opt,
+                    )) |c2_res| {
+                        pending_mtp_refresh.count = 0;
+                        step_mtp_res = c2_res;
+                        k = c2_res.len;
+                        mtp_saved_pos = c2_res.saved_pos;
+                        @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
+                        step_used_mtp_coarse2 = true;
+                        step_has_mtp_sparse = !greedy;
+                    }
+                }
+                if (!step_used_mtp_coarse2) {
+                    if (pending_mtp_refresh.count > 0) {
+                        try m.ingestKvOnlyBatch(
+                            pending_mtp_refresh.tokens[0..pending_mtp_refresh.count],
+                            pending_mtp_refresh.hiddens,
+                            pending_mtp_refresh.base_rope_pos,
+                        );
+                        pending_mtp_refresh.count = 0;
+                    }
+                    mtp_saved_pos = try m.draftK(
+                        allocator,
+                        cur_tok,
+                        seed_hid,
+                        mtp_rope_base,
+                        k,
+                        opts.sampling,
+                        &rng,
+                        draft_toks[0..k],
+                        draft_logits_opt,
+                    );
+                }
             },
             .external => |e| {
                 k = @min(max_mtp_ext_k, remaining);
@@ -3822,48 +4969,128 @@ pub fn generateQwen38(
         // 2. Verify `[cur_tok, d_0, ..., d_{k-1}]` in ONE batched forward pass on Target!
         verify_batch[0] = cur_tok;
         @memcpy(verify_batch[1 .. 1 + k], draft_toks[0..k]);
-
-        const t_v0 = metal.profiler.hostTimeNs();
-        try target.snapshotState();
-        const target_logits = try target.verifyDraftTokens(verify_batch[0 .. 1 + k]);
-        const outcome = if (greedy)
-            try speculative.verifyGreedy(draft_toks[0..k], target_logits, vocab)
-        else if (needs_dense_draft_logits)
-            try speculative.verifyStochastic(
-                allocator,
-                draft_toks[0..k],
-                draft_logits_opt.?[0 .. k * vocab],
-                target_logits,
-                vocab,
-                opts.sampling,
-                &rng,
-            )
-        else if (step_has_df_sparse) blk: {
-            var sparse_dists: [dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+        const step_needs_dense_draft = (!greedy and (drafter == .external or (drafter == .mtp and !step_has_mtp_sparse)));
+        var step_sparse_dists: [dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+        const step_sparse_opt: ?[]const speculative.SparseDraftDist = if (step_has_df_sparse) sblk: {
             for (0..k) |j| {
-                sparse_dists[j] = .{
+                step_sparse_dists[j] = .{
                     .ids = step_df_res.topk_ids[j][0..step_df_res.top_k],
                     .probs = step_df_res.topk_probs[j][0..step_df_res.top_k],
                 };
             }
-            break :blk try speculative.verifySparseStochastic(
+            break :sblk step_sparse_dists[0..k];
+        } else if (step_has_mtp_sparse) mblk: {
+            for (0..k) |j| {
+                const n_k = step_mtp_res.topk_lens[j];
+                step_sparse_dists[j] = .{
+                    .ids = step_mtp_res.topk_ids[j][0..n_k],
+                    .probs = step_mtp_res.topk_probs[j][0..n_k],
+                };
+            }
+            break :mblk step_sparse_dists[0..k];
+        } else null;
+
+        const t_v0 = metal.profiler.hostTimeNs();
+        try target.snapshotState();
+        const outcome: speculative.VerifyOutcome = if (greedy) gblk: {
+            const argmax_toks = try target.verifyDraftTokensGreedy(verify_batch[0 .. 1 + k]);
+            var acc: usize = 0;
+            while (acc < k) : (acc += 1) {
+                if (argmax_toks[acc] == 0xFFFFFFFF) return error.NonFiniteLogits;
+                if (argmax_toks[acc] != draft_toks[acc]) {
+                    break :gblk .{
+                        .accepted_count = acc,
+                        .next_token = argmax_toks[acc],
+                        .all_accepted = false,
+                    };
+                }
+            }
+            if (argmax_toks[k] == 0xFFFFFFFF) return error.NonFiniteLogits;
+            break :gblk .{
+                .accepted_count = k,
+                .next_token = argmax_toks[k],
+                .all_accepted = true,
+            };
+        } else if (!step_needs_dense_draft and comptime Qwen38TargetSession.has_gpu_topk_verify) tkvblk: {
+            const Hyb = Qwen38HybridPhotonSession;
+            const explicit_topk: usize = opts.sampling.top_k orelse 0;
+            const want_sumexp: bool = opts.sampling.top_k == null and
+                (opts.sampling.top_p < 1.0 or opts.sampling.min_p > 0.0) and
+                std.math.isFinite(opts.sampling.temperature) and opts.sampling.temperature > 0.0 and
+                Qwen38TargetSession.has_gpu_topk_stats_verify;
+            const gpu_topk_k: usize = if (explicit_topk >= 2 and explicit_topk <= Hyb.TOPK_SPLITV_MAX_K)
+                explicit_topk
+            else if (want_sumexp)
+                Hyb.TOPK_SPLITV_MAX_K
+            else
+                0;
+            if (gpu_topk_k >= 2) {
+                if (want_sumexp) {
+                    const tks = try target.verifyDraftTokensTopKWithSumExp(verify_batch[0 .. 1 + k], gpu_topk_k, opts.sampling.temperature, null);
+                    break :tkvblk try speculative.verifySparseStochasticFromTopKWithSumExp(
+                        allocator,
+                        draft_toks[0..k],
+                        step_sparse_opt,
+                        tks.ids,
+                        tks.vals,
+                        tks.flags,
+                        tks.sum_exp,
+                        tks.top_k,
+                        tks.logits,
+                        vocab,
+                        opts.sampling,
+                        &rng,
+                    );
+                } else {
+                    const tk_res = try target.verifyDraftTokensTopK(verify_batch[0 .. 1 + k], gpu_topk_k, null);
+                    break :tkvblk try speculative.verifySparseStochasticFromTopK(
+                        allocator,
+                        draft_toks[0..k],
+                        step_sparse_opt,
+                        tk_res.ids,
+                        tk_res.vals,
+                        tk_res.flags,
+                        tk_res.top_k,
+                        tk_res.logits,
+                        vocab,
+                        opts.sampling,
+                        &rng,
+                    );
+                }
+            }
+            const target_logits = try target.verifyDraftTokens(verify_batch[0 .. 1 + k]);
+            break :tkvblk try speculative.verifySparseStochastic(
                 allocator,
                 draft_toks[0..k],
-                sparse_dists[0..k],
+                step_sparse_opt,
                 target_logits,
                 vocab,
                 opts.sampling,
                 &rng,
             );
-        } else try speculative.verifySparseStochastic(
-            allocator,
-            draft_toks[0..k],
-            null,
-            target_logits,
-            vocab,
-            opts.sampling,
-            &rng,
-        );
+        } else blk: {
+            const target_logits = try target.verifyDraftTokens(verify_batch[0 .. 1 + k]);
+            break :blk if (step_needs_dense_draft)
+                try speculative.verifyStochastic(
+                    allocator,
+                    draft_toks[0..k],
+                    draft_logits_opt.?[0 .. k * vocab],
+                    target_logits,
+                    vocab,
+                    opts.sampling,
+                    &rng,
+                )
+            else
+                try speculative.verifySparseStochastic(
+                    allocator,
+                    draft_toks[0..k],
+                    step_sparse_opt,
+                    target_logits,
+                    vocab,
+                    opts.sampling,
+                    &rng,
+                );
+        };
         stats.verify_ns += metal.profiler.hostTimeNs() -| t_v0;
 
         stats.steps += 1;
@@ -3882,7 +5109,14 @@ pub fn generateQwen38(
         switch (drafter) {
             .none => unreachable,
             .mtp => |m| {
-                if (outcome.all_accepted) {
+                if (step_used_mtp_coarse2) {
+                    pending_mtp_refresh.count = outcome.accepted_count;
+                    if (outcome.accepted_count > 0) {
+                        @memcpy(pending_mtp_refresh.tokens[0..outcome.accepted_count], draft_toks[0..outcome.accepted_count]);
+                        pending_mtp_refresh.hiddens = target.lastHiddenSlice(0, m.use_normed_target_hidden);
+                        pending_mtp_refresh.base_rope_pos = mtp_rope_base + 1;
+                    }
+                } else if (outcome.all_accepted) {
                     var will_stop = (emitted.items.len + outcome.accepted_count + 1) >= opts.max_new_tokens;
                     if (!will_stop) {
                         if (eos_opt) |eos| {
@@ -3924,6 +5158,7 @@ pub fn generateQwen38(
         for (0..outcome.accepted_count) |i| {
             const tok = draft_toks[i];
             try emitted.append(allocator, tok);
+            mtp_vocab_ctrl.observeToken(tok);
             if (suf_opt) |s| try s.appendToken(tok);
             stats.total_emitted += 1;
             if (eos_opt) |eos| {
@@ -3938,6 +5173,7 @@ pub fn generateQwen38(
 
         cur_tok = outcome.next_token;
         try emitted.append(allocator, cur_tok);
+        mtp_vocab_ctrl.observeToken(cur_tok);
         if (suf_opt) |s| try s.appendToken(cur_tok);
         stats.total_emitted += 1;
         seed_hidden_row = outcome.accepted_count;

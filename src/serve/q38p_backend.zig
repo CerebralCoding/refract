@@ -29,7 +29,10 @@ pub const MAX_PREFIX_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_PREFIX_
 pub const MAX_BATCH_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_BATCH_SLOTS;
 pub const BATCH_SHORT_PREFILL_FAST_CAP: usize = 640;
 pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 256;
-pub const BATCH_INTERLEAVE_DECODE_STEPS: usize = 10;
+pub const BATCH_INTERLEAVE_DECODE_STEPS: usize = 3;
+pub const MAX_PREFIX_HEADER_STEPS: usize = 8;
+pub const SUFFIX_PROMPT_SEED_CAP_SPEC: usize = 4096;
+pub const SUFFIX_PROMPT_SEED_CAP_ONLY: usize = 32768;
 
 pub const BatchStepFinished = struct {
     slot_idx: usize,
@@ -41,10 +44,19 @@ const PrefixSlot = struct {
     tokens: std.ArrayList(u32) = .empty,
     prefill_logits: []f32 = &.{},
     has_prefill_logits: bool = false,
+    first_argmax: u32 = 0,
+    has_first_argmax: bool = false,
+    header_tokens: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0),
+    header_len: usize = 0,
     valid: bool = false,
     df_valid: bool = false,
     last_used_seq: u64 = 0,
 };
+
+fn seedSuffixPrompt(s: *generation.AdaptiveSuffixDrafter, prompt: []const u32, cap: usize) !void {
+    const start = prompt.len -| cap;
+    try s.appendTokens(prompt[start..]);
+}
 
 /// Measured Apple M5 Max pure-8-bit Qwen3.8-27B (28.88 GiB dense) short-context verify step
 /// latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..15`). Because dense 27B streams
@@ -55,14 +67,14 @@ pub const Q38_VERIFY_STEP_TIME_MS = [16]f64{
 };
 pub const Q38_DRAFT_STEP_OVERHEAD_B8_MS: f64 = 3.6;
 pub const Q38_DRAFT_STEP_OVERHEAD_B16_MS: f64 = 5.0;
-pub const Q38_VERIFY_CTX_COST_MS_PER_1K: f64 = 0.08;
+pub const Q38_VERIFY_CTX_COST_MS_PER_1K: f64 = 0.35;
 
 /// Ex-ante confidence- and latency-aware optimal verify width `K* in 0..min(slot_probs.len, 15)`
 /// for Qwen3.8-27B DFlash-2, maximizing `(1 + E[A(k)]) / (draft_overhead + T_verify(1 + k))`.
 pub fn selectOptimalQ38VerifyKForContext(slot_probs: []const f32, ctx_len: usize, eff_dl: usize) usize {
     const max_k: usize = @min(slot_probs.len, Q38_VERIFY_STEP_TIME_MS.len - 1);
     const draft_ms: f64 = if (eff_dl <= 7) Q38_DRAFT_STEP_OVERHEAD_B8_MS else Q38_DRAFT_STEP_OVERHEAD_B16_MS;
-    const ctx_extra_ms: f64 = @min(6.0, (@as(f64, @floatFromInt(ctx_len)) / 1024.0) * Q38_VERIFY_CTX_COST_MS_PER_1K);
+    const ctx_extra_ms: f64 = @min(12.0, (@as(f64, @floatFromInt(ctx_len)) / 1024.0) * Q38_VERIFY_CTX_COST_MS_PER_1K);
     const base_overhead = draft_ms + ctx_extra_ms;
     var best_k: usize = 0;
     var best_rate: f64 = 1.0 / (base_overhead + Q38_VERIFY_STEP_TIME_MS[0]);
@@ -88,15 +100,19 @@ pub fn selectOptimalQ38VerifyKForContext(slot_probs: []const f32, ctx_len: usize
 /// `MTP-1 + DFlash-2 + Suffix` hybrid router for Qwen3.8-27B.
 pub const Q38DFlash2VerifyKController = struct {
     pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
-    pub const DRAFT_LIMIT_FLOOR: usize = 15;
-    pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 4;
-    pub const NOVEL_SKIP_STEPS: usize = 1;
+    pub const DRAFT_LIMIT_FLOOR: usize = 4;
+    pub const NOVEL_DRAFT_LIMIT_FLOOR: usize = 4;
+    pub const NORMAL_DRAFT_LIMIT_FLOOR: usize = 15;
+    pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 2;
+    pub const NOVEL_SKIP_STEPS: usize = 2;
+    pub const SUSTAINED_NOVEL_SKIP_STEPS: usize = 3;
     pub const MTP_PROBE_INTERVAL: usize = 4;
-    pub const MTP_LONG_CTX_THRESHOLD: usize = 4096;
-    pub const MTP_LONG_CTX_PROBE_INTERVAL: usize = 12;
+    pub const MTP_LONG_CTX_THRESHOLD: usize = 2048;
+    pub const MTP_LONG_CTX_PROBE_INTERVAL: usize = 10;
 
     cur_k: usize = 15,
     ema_df_accepted: f32 = 6.0,
+    ema_df_step_acc: f32 = 0.72,
     consecutive_zeros: usize = 0,
     early_exit_streak: usize = 0,
     novel_miss_streak: usize = 0,
@@ -109,42 +125,68 @@ pub const Q38DFlash2VerifyKController = struct {
 
     pub fn draftLimit(self: Q38DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
-        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
+        if (self.ema_df_accepted >= 1.25 and self.consecutive_zeros < 2) {
+            const floor: usize = @min(max_k, NORMAL_DRAFT_LIMIT_FLOOR);
+            return @min(max_k, @max(floor, self.cur_k));
+        }
+        const floor: usize = @min(max_k, NOVEL_DRAFT_LIMIT_FLOOR);
         return @min(max_k, @max(floor, self.cur_k));
     }
 
     pub fn adaptiveCascadeMinSuffix(self: Q38DFlash2VerifyKController, base_min: usize) usize {
-        if (self.ema_df_accepted < 2.0) return @max(base_min, @as(usize, 4));
+        if (self.ema_df_accepted < 4.0) return @max(base_min, @as(usize, 3));
+        if (self.ema_df_accepted < 7.5) return @max(base_min, @as(usize, 4));
+        return @max(base_min, @as(usize, 6));
+    }
+
+    pub fn adaptiveCascadeMinSuffixForContext(
+        self: Q38DFlash2VerifyKController,
+        base_min: usize,
+        ctx_len: usize,
+        df_ring_cap: usize,
+    ) usize {
+        if (ctx_len > df_ring_cap or self.ema_df_accepted < 4.0) return @max(base_min, @as(usize, 3));
+        if (self.ema_df_accepted < 7.5) return @max(base_min, @as(usize, 4));
         return @max(base_min, @as(usize, 6));
     }
 
     pub fn shouldUseMtp(self: *Q38DFlash2VerifyKController, has_mtp: bool) bool {
+        return self.shouldUseMtpWithPrefill(has_mtp, 0, false);
+    }
+
+    pub fn shouldUseMtpForContext(self: *Q38DFlash2VerifyKController, has_mtp: bool, ctx_len: usize) bool {
+        return self.shouldUseMtpWithPrefill(has_mtp, ctx_len, false);
+    }
+
+    /// Context-aware MTP / DFlash-2 router:
+    /// When `mtp_prefilled` is true at `ctx_len > 2048` (beyond DFlash-2's 2K ring), switches
+    /// to prompt-grounded zero-drift MTP whenever DFlash-2 acceptance drops below `1.5`.
+    /// On shorter contexts, keeps DFlash-2 primary and falls back to MTP only on novel stalls.
+    pub fn shouldUseMtpWithPrefill(
+        self: *Q38DFlash2VerifyKController,
+        has_mtp: bool,
+        ctx_len: usize,
+        mtp_prefilled: bool,
+    ) bool {
         if (!has_mtp) return false;
+        const long_ctx_ready = mtp_prefilled and ctx_len > MTP_LONG_CTX_THRESHOLD;
+        const switch_ema: f32 = if (long_ctx_ready) 1.50 else 0.75;
+        const probe_interval: usize = if (long_ctx_ready) MTP_LONG_CTX_PROBE_INTERVAL else MTP_PROBE_INTERVAL;
         if (!self.mtp_active) {
-            if (self.ema_df_accepted < 0.75 and self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
+            if (self.ema_df_accepted < switch_ema and self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
                 self.mtp_active = true;
                 self.mtp_steps_since_probe = 0;
                 self.mtp_zero_streak = 0;
-                self.mtp_cur_k = 3;
+                self.mtp_cur_k = if (long_ctx_ready) 4 else 3;
                 return true;
             }
             return false;
         }
-        if (self.mtp_steps_since_probe >= MTP_PROBE_INTERVAL) {
+        if (self.mtp_steps_since_probe >= probe_interval) {
             self.mtp_steps_since_probe = 0;
             return false; // periodic DFlash-2 probe
         }
         return true;
-    }
-
-    /// Context-aware MTP / DFlash-2 router:
-    /// Unlike Qwen4 (whose MTP shares the target's full 1M QSA KV cache), Qwen3.8's standalone
-    /// `MtpMetalSession` starts without prompt KV context. Keep DFlash-2 primary whenever its 2K
-    /// window is accepting (`ema >= 0.75`), and switch to single-CB 2-bit-coarse MTP-N (`K=1..5`)
-    /// only on genuine novel stalls (`ema < 0.75 && novel_miss_streak >= 4`).
-    pub fn shouldUseMtpForContext(self: *Q38DFlash2VerifyKController, has_mtp: bool, ctx_len: usize) bool {
-        _ = ctx_len;
-        return self.shouldUseMtp(has_mtp);
     }
 
     pub fn recommendMtpK(self: Q38DFlash2VerifyKController, max_k: usize) usize {
@@ -192,11 +234,59 @@ pub const Q38DFlash2VerifyKController = struct {
         const k_star = @min(avail, selectOptimalQ38VerifyKForContext(slot_probs[0..avail], ctx_len, eff_dl));
         if (k_star > 0) {
             self.early_exit_streak = 0;
-            // On dense 27B (~50 ms base sweep, ~0.5 ms/extra token), avoid prematurely truncating
-            // lucky 8..15-token chains due to uncalibrated per-slot draft probabilities.
             const p0: f32 = if (std.math.isFinite(slot_probs[0])) slot_probs[0] else 0.0;
-            if (p0 >= 0.25) return avail;
-            return @min(avail, @max(k_star, @as(usize, 12)));
+            if (p0 >= 0.35 and self.ema_df_accepted >= 2.0) return avail;
+            return k_star;
+        }
+        if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
+            self.early_exit_streak = 0;
+            return 1;
+        }
+        self.early_exit_streak += 1;
+        return 0;
+    }
+
+    /// Nucleus-concentration-calibrated stochastic verify-K selector for Qwen3.8 DFlash-2.
+    pub fn resolveStochasticVerifyKForContext(
+        self: *Q38DFlash2VerifyKController,
+        df_res: *const qwen38.dflash2.DFlash2DraftResult,
+        max_k: usize,
+        ctx_len: usize,
+        eff_dl: usize,
+    ) usize {
+        const avail = @min(df_res.len, @min(max_k, Q38_VERIFY_STEP_TIME_MS.len - 1));
+        if (avail == 0) return 0;
+        if (df_res.top_k == 0) {
+            return self.resolveVerifyKForContext(df_res.slot_probs[0..avail], avail, ctx_len, eff_dl);
+        }
+        var eff_probs: [Q38_VERIFY_STEP_TIME_MS.len - 1]f32 = undefined;
+        const emp = std.math.clamp(self.ema_df_step_acc, 0.25, 0.92);
+        var chain_decay: f32 = 1.0;
+        for (0..avail) |i| {
+            const raw_p = df_res.slot_probs[i];
+            const raw = if (std.math.isFinite(raw_p)) std.math.clamp(raw_p, 0.0, 1.0) else 0.0;
+            var n_eff: usize = 0;
+            for (0..df_res.top_k) |ti| {
+                if (df_res.topk_probs[i][ti] > 1e-6) n_eff += 1;
+            }
+            const conc_acc: f32 = if (n_eff <= 2)
+                @max(raw, 0.85)
+            else if (n_eff <= 6)
+                @max(raw, 0.75)
+            else if (n_eff <= 12)
+                @max(raw, 0.65)
+            else if (n_eff <= 20)
+                @max(raw, 0.50)
+            else
+                @max(raw, 0.30);
+            eff_probs[i] = std.math.clamp((0.60 * conc_acc + 0.40 * emp) * chain_decay, 0.0, 0.98);
+            chain_decay *= if (n_eff <= 6) @as(f32, 0.95) else if (n_eff <= 16) @as(f32, 0.88) else @as(f32, 0.78);
+        }
+        const k_star = @min(avail, selectOptimalQ38VerifyKForContext(eff_probs[0..avail], ctx_len, eff_dl));
+        if (k_star > 0) {
+            self.early_exit_streak = 0;
+            if (eff_probs[0] >= 0.45 and self.ema_df_accepted >= 2.0) return avail;
+            return @min(avail, @max(k_star, @as(usize, 4)));
         }
         if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
             self.early_exit_streak = 0;
@@ -209,15 +299,16 @@ pub const Q38DFlash2VerifyKController = struct {
     pub fn recordEarlyExit(self: *Q38DFlash2VerifyKController, max_k: usize) void {
         if (max_k == 0) return;
         self.ema_df_accepted = 0.70 * self.ema_df_accepted;
+        self.ema_df_step_acc = 0.85 * self.ema_df_step_acc;
         self.consecutive_zeros += 1;
         self.novel_miss_streak += 1;
-        if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.50) {
-            self.skip_draft_remaining = NOVEL_SKIP_STEPS;
+        if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.65) {
+            self.skip_draft_remaining = if (self.ema_df_accepted < 0.35) SUSTAINED_NOVEL_SKIP_STEPS else NOVEL_SKIP_STEPS;
             self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
         }
-        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, NOVEL_DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
-        self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
+        self.cur_k = @min(max_k, @max(floor, clamped_k -| 3));
     }
 
     pub fn recordVerifiedStep(
@@ -233,6 +324,8 @@ pub const Q38DFlash2VerifyKController = struct {
             return;
         }
         self.ema_df_accepted = 0.70 * self.ema_df_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
+        const step_acc = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(@min(draft_len, accepted + 1)));
+        self.ema_df_step_acc = 0.75 * self.ema_df_step_acc + 0.25 * step_acc;
         if (accepted >= 2) {
             self.mtp_active = false;
             self.long_ctx_df_hot = (accepted >= 3);
@@ -240,21 +333,21 @@ pub const Q38DFlash2VerifyKController = struct {
         } else {
             self.long_ctx_df_hot = false;
         }
-        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, NOVEL_DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
-        if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
+        if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2) or accepted >= 3) {
             self.consecutive_zeros = 0;
             self.novel_miss_streak = 0;
             self.skip_draft_remaining = 0;
-            self.cur_k = @min(max_k, clamped_k + 4);
+            self.cur_k = @min(max_k, @max(clamped_k + 4, accepted + 5));
         } else if (accepted == 0) {
             self.consecutive_zeros += 1;
             self.novel_miss_streak += 1;
-            if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.50) {
-                self.skip_draft_remaining = NOVEL_SKIP_STEPS;
+            if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.65) {
+                self.skip_draft_remaining = if (self.ema_df_accepted < 0.35) SUSTAINED_NOVEL_SKIP_STEPS else NOVEL_SKIP_STEPS;
                 self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
             }
-            self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
+            self.cur_k = @min(max_k, @max(floor, clamped_k -| 3));
         } else {
             self.consecutive_zeros = 0;
             self.novel_miss_streak = 0;
@@ -266,27 +359,113 @@ pub const Q38DFlash2VerifyKController = struct {
     }
 };
 
-/// Dedicated dynamic draft-width controller for native Qwen3.8-27B MTP (`--draft-mode mtp`).
-/// Paired with Q4-G64 MTP body + Windowed Coarse-2 `lm_head` + hardware indirect early-exit:
-/// never enters `K=0` cooldown (since 1-step early-exit costs ~1.4 ms vs ~50 ms target sweep)
-/// and scales smoothly across `K = 3..8` to capture long predictable spans!
+/// Dedicated dynamic draft-width, novel-skip, SAM-threshold & stochastic verify-K controller
+/// for native Qwen3.8-27B MTP (`--draft-mode mtp`).
 pub const Q38MtpController = struct {
+    pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
+    pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 3;
+    pub const NOVEL_SKIP_STEPS: usize = 2;
+
     cur_k: usize = 6,
+    ema_mtp_accepted: f32 = 3.5,
+    ema_mtp_step_acc: f32 = 0.68,
+    novel_zero_streak: usize = 0,
+    skip_remaining: usize = 0,
+    early_exit_streak: usize = 0,
+
+    pub fn shouldSkipMtpDraft(self: *Q38MtpController) bool {
+        if (self.skip_remaining > 0 and self.early_exit_streak < EARLY_EXIT_PROBE_INTERVAL) {
+            self.skip_remaining -= 1;
+            self.early_exit_streak += 1;
+            return true;
+        }
+        self.skip_remaining = 0;
+        return false;
+    }
+
+    pub fn adaptiveMtpMinSuffix(self: Q38MtpController, base_min: usize) usize {
+        const ema_floor: usize = @intFromFloat(@max(0.0, @floor(self.ema_mtp_accepted)));
+        const clamped = std.math.clamp(ema_floor, @as(usize, 3), @as(usize, 5));
+        return @max(base_min, clamped);
+    }
 
     pub fn recommendK(self: Q38MtpController, max_k: usize) usize {
         if (max_k == 0) return 0;
-        const floor = @min(max_k, @as(usize, 3));
+        const raw_floor: usize = if (self.ema_mtp_accepted < 1.0 or self.novel_zero_streak >= 2) 1 else 2;
+        const floor = @min(max_k, raw_floor);
         return @min(max_k, @max(floor, self.cur_k));
+    }
+
+    /// Active-nucleus calibrated verify-K for stochastic MTP chains (`T > 0`).
+    pub fn resolveStochasticVerifyKForContext(
+        self: *Q38MtpController,
+        mtp_res: *const qwen38.drafter.MtpChainDraftResult,
+        max_k: usize,
+        ctx_len: usize,
+    ) usize {
+        const avail = @min(mtp_res.len, @min(max_k, qwen38.drafter.MAX_MTP_CHAIN_K));
+        if (avail == 0) return 0;
+        var eff_probs: [qwen38.drafter.MAX_MTP_CHAIN_K]f32 = undefined;
+        const emp = std.math.clamp(self.ema_mtp_step_acc, 0.25, 0.92);
+        var chain_decay: f32 = 1.0;
+        for (0..avail) |i| {
+            const raw_p = mtp_res.top1_probs[i];
+            const raw = if (std.math.isFinite(raw_p)) std.math.clamp(raw_p, 0.0, 1.0) else 0.0;
+            const nl = mtp_res.topk_lens[i];
+            var n_eff: usize = 0;
+            for (0..nl) |ti| {
+                if (mtp_res.topk_probs[i][ti] > 1e-6) n_eff += 1;
+            }
+            const conc_acc: f32 = if (n_eff <= 2)
+                @max(raw, 0.85)
+            else if (n_eff <= 6)
+                @max(raw, 0.72)
+            else if (n_eff <= 12)
+                @max(raw, 0.60)
+            else if (n_eff <= 20)
+                @max(raw, 0.45)
+            else
+                @max(raw, 0.28);
+            eff_probs[i] = std.math.clamp((0.60 * conc_acc + 0.40 * emp) * chain_decay, 0.0, 0.98);
+            chain_decay *= if (n_eff <= 6) @as(f32, 0.94) else if (n_eff <= 16) @as(f32, 0.86) else @as(f32, 0.76);
+        }
+        const k_star = @min(avail, selectOptimalQ38VerifyKForContext(eff_probs[0..avail], ctx_len, avail));
+        if (k_star > 0) {
+            self.early_exit_streak = 0;
+            if (eff_probs[0] >= 0.45 and self.ema_mtp_accepted >= 1.5) return avail;
+            return k_star;
+        }
+        if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
+            self.early_exit_streak = 0;
+            return 1;
+        }
+        self.early_exit_streak += 1;
+        return 0;
     }
 
     pub fn recordStep(self: *Q38MtpController, proposed: usize, accepted: usize, max_k: usize) void {
         if (max_k == 0 or proposed == 0) return;
-        const floor = @min(max_k, @as(usize, 3));
+        self.ema_mtp_accepted = 0.70 * self.ema_mtp_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
+        const step_acc = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(@min(proposed, accepted + 1)));
+        self.ema_mtp_step_acc = 0.75 * self.ema_mtp_step_acc + 0.25 * step_acc;
+        const raw_floor: usize = if (self.ema_mtp_accepted < 1.0 or self.novel_zero_streak >= 2) 1 else 2;
+        const floor = @min(max_k, raw_floor);
         if (accepted >= proposed) {
+            self.novel_zero_streak = 0;
+            self.skip_remaining = 0;
+            self.early_exit_streak = 0;
             self.cur_k = @min(max_k, @max(floor, self.cur_k + 2));
         } else if (accepted == 0) {
-            self.cur_k = @min(max_k, @max(floor, self.cur_k -| 1));
+            self.novel_zero_streak += 1;
+            if (self.novel_zero_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_mtp_accepted < 0.35) {
+                self.skip_remaining = NOVEL_SKIP_STEPS;
+                self.novel_zero_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
+            }
+            self.cur_k = @min(max_k, @max(floor, self.cur_k -| 2));
         } else {
+            self.novel_zero_streak = 0;
+            self.skip_remaining = 0;
+            self.early_exit_streak = 0;
             self.cur_k = @min(max_k, @max(floor, accepted + 2));
         }
     }
@@ -544,6 +723,7 @@ pub const Q38pServeConfig = struct {
     verify_checksum: bool = true,
     load_vision: bool = true,
     vision_resize: ?qwen38.SmartResizeOptions = null,
+    async_warmup: bool = false,
 };
 
 pub const Q38pStatsSnapshot = struct {
@@ -676,6 +856,12 @@ pub const Q38pServeEngine = struct {
     total_tokens_emitted: u64 = 0,
     guest_requests_served: u64 = 0,
 
+    // Background residency-set & MTP Q4/Coarse-2 pre-quantization warmup worker.
+    warmup_thread: ?std.Thread = null,
+    warmup_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    warmup_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    warmup_err: ?anyerror = null,
+
     pub fn initFromPath(
         allocator: std.mem.Allocator,
         io: Io,
@@ -692,28 +878,101 @@ pub const Q38pServeEngine = struct {
 
         var transferred = false;
 
-        var qwen38_kernels = try qwen38.Qwen38KernelLib.init(device);
-        errdefer if (!transferred) qwen38_kernels.deinit();
-
-        var int8_kernels: ?Int8KernelLib = try Int8KernelLib.init(device);
-        errdefer if (!transferred) {
-            if (int8_kernels) |*ik| ik.deinit();
-        };
-
         const want_embedded_drafter = (config.dflash2_dir == null) and
             (if (config.draft_mode_explicit)
                 (config.draft_mode == .dflash2 or config.draft_mode == .cascade)
             else
                 (config.draft_mode == .none or config.draft_mode == .dflash2 or config.draft_mode == .cascade));
+        const want_dflash2_kernels = (config.dflash2_dir != null) or want_embedded_drafter or
+            (config.draft_mode == .dflash2 or config.draft_mode == .cascade);
 
-        var loaded = try qwen38.loadQ38pToMetal(allocator, io, device, model_path, .{
+        // Compile Metal kernel libraries in parallel with 8-thread weight streaming!
+        const KernelInitResult = struct {
+            q38: ?qwen38.Qwen38KernelLib = null,
+            i8k: ?Int8KernelLib = null,
+            vis: ?qwen38.Qwen38VisionKernelLib = null,
+            dfk: ?qwen38.dflash2.DFlash2KernelLib = null,
+            err: ?anyerror = null,
+
+            fn deinitUnused(r: *@This()) void {
+                if (r.dfk) |*k| k.deinit();
+                if (r.vis) |*k| k.deinit();
+                if (r.i8k) |*k| k.deinit();
+                if (r.q38) |*k| k.deinit();
+                r.* = .{};
+            }
+        };
+        const kernelCompileWorker = struct {
+            fn run(dev: *Device, want_vis: bool, want_df: bool, out: *KernelInitResult) void {
+                out.q38 = qwen38.Qwen38KernelLib.init(dev) catch |e| {
+                    out.err = e;
+                    return;
+                };
+                out.i8k = Int8KernelLib.init(dev) catch |e| {
+                    out.err = e;
+                    return;
+                };
+                if (want_vis) {
+                    out.vis = qwen38.Qwen38VisionKernelLib.init(dev) catch |e| {
+                        out.err = e;
+                        return;
+                    };
+                }
+                if (want_df) {
+                    out.dfk = qwen38.dflash2.DFlash2KernelLib.init(dev) catch |e| {
+                        out.err = e;
+                        return;
+                    };
+                }
+            }
+        }.run;
+
+        var k_res = KernelInitResult{};
+        const k_thread_opt = std.Thread.spawn(.{}, kernelCompileWorker, .{ device, config.load_vision, want_dflash2_kernels, &k_res }) catch null;
+        if (k_thread_opt == null) {
+            kernelCompileWorker(device, config.load_vision, want_dflash2_kernels, &k_res);
+        }
+
+        const loaded_res = qwen38.loadQ38pToMetal(allocator, io, device, model_path, .{
             .verify_checksum = config.verify_checksum,
             .load_hybrid_coarse = (config.mode == .photon),
             .load_mtp = (config.draft_mode == .mtp or want_embedded_drafter or config.draft_mode == .dflash2 or config.draft_mode == .cascade),
             .load_vision = config.load_vision,
             .load_drafter = want_embedded_drafter,
         });
+        if (k_thread_opt) |kt| kt.join();
+
+        var loaded = loaded_res catch |e| {
+            k_res.deinitUnused();
+            return e;
+        };
         errdefer if (!transferred) loaded.deinit();
+
+        if (k_res.err) |ke| {
+            k_res.deinitUnused();
+            return ke;
+        }
+        var qwen38_kernels = k_res.q38.?;
+        k_res.q38 = null;
+        errdefer if (!transferred) qwen38_kernels.deinit();
+
+        var int8_kernels = k_res.i8k;
+        k_res.i8k = null;
+        errdefer if (!transferred) {
+            if (int8_kernels) |*ik| ik.deinit();
+        };
+
+        var precompiled_vis = k_res.vis;
+        k_res.vis = null;
+        errdefer if (!transferred) {
+            if (precompiled_vis) |*vk| vk.deinit();
+        };
+
+        var precompiled_dfk = k_res.dfk;
+        k_res.dfk = null;
+        errdefer if (!transferred) {
+            if (precompiled_dfk) |*dk| dk.deinit();
+        };
 
         var w8a8_active = false;
         const has_w8a8_nax = if (int8_kernels) |*ik| ik.hasW8A8Nax() else false;
@@ -744,6 +1003,15 @@ pub const Q38pServeEngine = struct {
             resolved_cfg.draft_mode = .cascade;
         }
 
+        if (loaded.vision_weights == null) {
+            if (precompiled_vis) |*vk| vk.deinit();
+            precompiled_vis = null;
+        }
+        if (resolved_cfg.draft_mode != .dflash2 and resolved_cfg.draft_mode != .cascade) {
+            if (precompiled_dfk) |*dk| dk.deinit();
+            precompiled_dfk = null;
+        }
+
         self.* = .{
             .allocator = allocator,
             .device = device,
@@ -751,6 +1019,8 @@ pub const Q38pServeEngine = struct {
             .config = resolved_cfg,
             .qwen38_kernels = qwen38_kernels,
             .int8_kernels = int8_kernels,
+            .vision_kernels = precompiled_vis,
+            .dflash2_kernels = precompiled_dfk,
             .loaded = loaded,
             .w8a8_active = w8a8_active,
         };
@@ -759,14 +1029,13 @@ pub const Q38pServeEngine = struct {
 
         self.logits_scratch = try allocator.alloc(f32, self.loaded.weights.config.vocab_size);
 
-        if (self.loaded.vision_weights != null) {
+        if (self.loaded.vision_weights != null and self.vision_kernels == null) {
             self.vision_kernels = try qwen38.Qwen38VisionKernelLib.init(device);
         }
 
         const max_verify: usize = switch (resolved_cfg.draft_mode) {
             .none => 1,
-            .suffix, .dflash2, .cascade => 16,
-            .mtp => 9,
+            .suffix, .dflash2, .cascade, .mtp => 16,
             .external => 8,
         };
         const int8_ptr: ?*const Int8KernelLib = if (self.int8_kernels) |*ik| ik else null;
@@ -810,6 +1079,7 @@ pub const Q38pServeEngine = struct {
         switch (resolved_cfg.draft_mode) {
             .none => {},
             .mtp => {
+                self.suffix_drafter = try generation.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = 15 });
                 const mw = &(self.loaded.mtp_weights orelse return error.InvalidConfig);
                 self.mtp_session = try qwen38.MtpMetalSession.init(
                     device,
@@ -829,7 +1099,9 @@ pub const Q38pServeEngine = struct {
                 self.suffix_drafter = try generation.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = 15 });
             },
             .dflash2 => {
-                self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+                if (self.dflash2_kernels == null) {
+                    self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+                }
                 const df_weights_ptr: *const qwen38.dflash2.DFlash2MetalWeights = if (resolved_cfg.dflash2_dir) |df_dir| blk: {
                     self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
                         allocator,
@@ -875,7 +1147,9 @@ pub const Q38pServeEngine = struct {
             },
             .cascade => {
                 self.suffix_drafter = try generation.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = 15 });
-                self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+                if (self.dflash2_kernels == null) {
+                    self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+                }
                 const df_weights_ptr: *const qwen38.dflash2.DFlash2MetalWeights = if (resolved_cfg.dflash2_dir) |df_dir| blk: {
                     self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
                         allocator,
@@ -922,10 +1196,51 @@ pub const Q38pServeEngine = struct {
             .external => return error.InvalidConfig,
         }
 
+        // Flush Metal residency set & pre-build MTP Q4-G64 / Coarse-2 weights off Request-1 critical path.
+        if (resolved_cfg.async_warmup) {
+            self.warmup_done.store(false, .release);
+            self.warmup_stop.store(false, .release);
+            self.warmup_thread = std.Thread.spawn(.{}, warmupWorker, .{self}) catch null;
+            if (self.warmup_thread == null) {
+                warmupWorker(self);
+                if (self.warmup_err) |e| return e;
+            }
+        }
+
         return self;
     }
 
+    fn warmupWorker(self: *Q38pServeEngine) void {
+        defer self.warmup_done.store(true, .release);
+        if (self.warmup_stop.load(.acquire)) return;
+        if (self.mtp_session) |*ms| {
+            ms.warmupOptimizedWeights();
+            if (self.warmup_stop.load(.acquire)) return;
+        }
+        // Flush Metal 4 residency set so Request 1 hits warm GPU page tables!
+        if (self.device.beginCommandBuffer()) |cb_val| {
+            var cb = cb_val;
+            defer cb.deinit();
+            _ = cb.commitAndWait(null, "q38p_residency_warmup") catch {};
+        } else |_| {}
+    }
+
+    pub fn ensureWarmupReady(self: *Q38pServeEngine) !void {
+        if (!self.warmup_done.load(.acquire) or self.warmup_thread != null) {
+            if (self.warmup_thread) |t| {
+                t.join();
+                self.warmup_thread = null;
+            }
+        }
+        if (self.warmup_err) |e| return e;
+    }
+
     fn deinitInner(self: *Q38pServeEngine) void {
+        self.warmup_stop.store(true, .release);
+        if (self.warmup_thread) |t| {
+            t.join();
+            self.warmup_thread = null;
+        }
         if (self.stoch_residual.len > 0) self.allocator.free(self.stoch_residual);
         if (self.stoch_p_target.len > 0) self.allocator.free(self.stoch_p_target);
         if (self.stoch_p_draft.len > 0) self.allocator.free(self.stoch_p_draft);
@@ -1056,6 +1371,8 @@ pub const Q38pServeEngine = struct {
         for (&self.prefix_slots) |*slot| {
             slot.tokens.clearRetainingCapacity();
             slot.has_prefill_logits = false;
+            slot.has_first_argmax = false;
+            slot.header_len = 0;
             slot.valid = false;
             slot.df_valid = false;
             slot.last_used_seq = 0;
@@ -1068,6 +1385,8 @@ pub const Q38pServeEngine = struct {
             if (slot.valid and slot.tokens.items.len > max_keep_pos and !target.prefixCheckpointHasFullKv(idx)) {
                 slot.tokens.clearRetainingCapacity();
                 slot.has_prefill_logits = false;
+                slot.has_first_argmax = false;
+                slot.header_len = 0;
                 slot.valid = false;
                 slot.df_valid = false;
                 slot.last_used_seq = 0;
@@ -1173,6 +1492,8 @@ pub const Q38pServeEngine = struct {
         df_opt: ?*qwen38.dflash2.DFlash2MetalSession,
         tokens: []const u32,
         logits_opt: ?[]const f32,
+        first_argmax_opt: ?u32,
+        mtp_seed_opt: ?metal.BufferSlice,
         protected_a: ?usize,
         protected_b: ?usize,
     ) !?usize {
@@ -1186,6 +1507,10 @@ pub const Q38pServeEngine = struct {
                 }
                 @memcpy(slot.prefill_logits, lg);
                 slot.has_prefill_logits = true;
+            }
+            if (first_argmax_opt) |fa| {
+                slot.first_argmax = fa;
+                slot.has_first_argmax = true;
             }
             slot.last_used_seq = self.nextPrefixSeq();
             return existing_idx;
@@ -1201,7 +1526,7 @@ pub const Q38pServeEngine = struct {
         var saved_ok = false;
         var df_saved = false;
         var mtp_saved = false;
-        const mtp_save_opt: ?*qwen38.MtpMetalSession = if (self.config.draft_mode == .mtp and self.mtp_session != null and self.mtp_session.?.pos > 0 and self.mtp_session.?.pos <= tokens.len)
+        const mtp_save_opt: ?*qwen38.MtpMetalSession = if (self.mtp_session != null and self.mtp_session.?.pos > 0 and self.mtp_session.?.pos <= tokens.len)
             &self.mtp_session.?
         else
             null;
@@ -1219,7 +1544,7 @@ pub const Q38pServeEngine = struct {
                     }
                 }
                 if (mtp_save_opt) |ms| {
-                    mtp_saved = try ms.encodeSavePrefixCheckpointAt(dst_slot, &blit);
+                    mtp_saved = try ms.encodeSavePrefixCheckpointWithSeedAt(dst_slot, &blit, mtp_seed_opt);
                 }
             }
             blit.end();
@@ -1242,7 +1567,7 @@ pub const Q38pServeEngine = struct {
                     }
                 }
                 if (mtp_save_opt) |ms| {
-                    mtp_saved = try ms.savePrefixCheckpointAt(dst_slot);
+                    mtp_saved = try ms.savePrefixCheckpointWithSeedAt(dst_slot, mtp_seed_opt);
                 }
             }
         }
@@ -1261,6 +1586,13 @@ pub const Q38pServeEngine = struct {
             } else {
                 slot.has_prefill_logits = false;
             }
+            if (first_argmax_opt) |fa| {
+                slot.first_argmax = fa;
+                slot.has_first_argmax = true;
+            } else {
+                slot.has_first_argmax = false;
+            }
+            slot.header_len = 0;
             slot.valid = true;
             slot.df_valid = df_saved;
             slot.last_used_seq = self.nextPrefixSeq();
@@ -1268,6 +1600,8 @@ pub const Q38pServeEngine = struct {
         } else {
             slot.tokens.clearRetainingCapacity();
             slot.has_prefill_logits = false;
+            slot.has_first_argmax = false;
+            slot.header_len = 0;
             slot.valid = false;
             slot.df_valid = false;
             slot.last_used_seq = 0;
@@ -1283,13 +1617,14 @@ pub const Q38pServeEngine = struct {
         expected_len: usize,
     ) !void {
         const restore_df = if (df_opt) |df| (df.prefixCheckpointPosAt(slot_idx) == expected_len) else false;
-        const mtp_restore_opt: ?*qwen38.MtpMetalSession = if (self.config.draft_mode == .mtp and self.mtp_session != null)
+        const mtp_restore_opt: ?*qwen38.MtpMetalSession = if (self.mtp_session != null)
             &self.mtp_session.?
         else
             null;
         const restore_mtp = if (mtp_restore_opt) |ms| blk: {
             if (ms.prefixCheckpointPosAt(slot_idx)) |mp| {
-                break :blk (mp == expected_len);
+                // MTP KV has length `expected_len - 1` after prompt prefill (shifted by 1 token).
+                break :blk (mp == expected_len -| 1 or mp == expected_len);
             }
             break :blk false;
         } else false;
@@ -1304,7 +1639,7 @@ pub const Q38pServeEngine = struct {
                 try df_opt.?.encodeRestorePrefixCheckpointAt(slot_idx, &blit);
             }
             if (restore_mtp) {
-                _ = try mtp_restore_opt.?.encodeRestorePrefixCheckpointAt(slot_idx, &blit);
+                _ = try mtp_restore_opt.?.encodeRestorePrefixCheckpointWithSeedAt(slot_idx, &blit, true);
             }
             blit.end();
             _ = try cmd.commitAndWait(null, "q38p_restore_prefix_ckpt");
@@ -1313,7 +1648,7 @@ pub const Q38pServeEngine = struct {
                 df_opt.?.finishRestorePrefixCheckpointAt(slot_idx);
             }
             if (restore_mtp) {
-                mtp_restore_opt.?.finishRestorePrefixCheckpointAt(slot_idx);
+                mtp_restore_opt.?.finishRestorePrefixCheckpointWithSeedAt(slot_idx, true);
             }
         } else {
             try target.restorePrefixCheckpointAt(slot_idx);
@@ -1321,7 +1656,7 @@ pub const Q38pServeEngine = struct {
                 try df_opt.?.restorePrefixCheckpointAt(slot_idx);
             }
             if (restore_mtp) {
-                _ = try mtp_restore_opt.?.restorePrefixCheckpointAt(slot_idx);
+                _ = try mtp_restore_opt.?.restorePrefixCheckpointWithSeedAt(slot_idx, true);
             }
         }
         if (mtp_restore_opt) |ms| {
@@ -1438,8 +1773,7 @@ pub const Q38pServeEngine = struct {
         );
         const guest_chunk: usize = @min(@min(self.config.prefill_chunk_tokens, @as(usize, 512)), guest_max_seq);
         const guest_max_verify: usize = switch (self.config.draft_mode) {
-            .suffix, .dflash2, .cascade => @min(@as(usize, 16), guest_max_seq),
-            .mtp => @min(@as(usize, 9), guest_max_seq),
+            .suffix, .dflash2, .cascade, .mtp => @min(@as(usize, 16), guest_max_seq),
             else => 1,
         };
         const int8_ptr: ?*const Int8KernelLib = if (self.int8_kernels) |*ik| ik else null;
@@ -1495,6 +1829,9 @@ pub const Q38pServeEngine = struct {
         const int8_ptr: ?*const Int8KernelLib = if (self.int8_kernels) |*ik| ik else null;
         switch (self.config.draft_mode) {
             .mtp => {
+                if (self.guest_suffix_drafter == null) {
+                    self.guest_suffix_drafter = try generation.AdaptiveSuffixDrafter.init(self.allocator, .{ .max_draft = 15 });
+                }
                 if (self.guest_mtp_session == null) {
                     const mw = &(self.loaded.mtp_weights orelse return .none);
                     const g_max_seq = @max(@as(usize, 32), self.guest_session_max_seq);
@@ -1625,6 +1962,7 @@ pub const Q38pServeEngine = struct {
     /// are never evicted or mutated. If a guest response ever outgrows `guest_session_max_seq`,
     /// seamlessly spills over to the main session without dropping or truncating any tokens.
     fn runGuestRequest(self: *Q38pServeEngine, req: Q38pRunRequest) !Q38pRunOutcome {
+        try self.ensureWarmupReady();
         var target = try self.ensureGuestTargetSession();
         var active_max_seq: usize = self.guest_session_max_seq;
         var spilled_to_main = false;
@@ -1667,6 +2005,7 @@ pub const Q38pServeEngine = struct {
         var suf_opt: ?*generation.AdaptiveSuffixDrafter = switch (drafter) {
             .suffix => |s| s,
             .cascade => |c| c.suffix,
+            .mtp => if (self.guest_suffix_drafter) |*s| s else null,
             else => null,
         };
         var mtp_opt: ?*qwen38.MtpMetalSession = switch (drafter) {
@@ -1718,6 +2057,7 @@ pub const Q38pServeEngine = struct {
         var offset: usize = 0;
         var last_chunk_offset: usize = 0;
         var last_chunk_take: usize = 0;
+        var deferred_prefill_df_n: usize = 0;
 
         while (offset < req.prompt.len) {
             if (isCancelled(req)) {
@@ -1766,6 +2106,10 @@ pub const Q38pServeEngine = struct {
             if (df_opt) |df| {
                 if (in_skip) {
                     df.advanceContextLen(take);
+                } else if (is_last) {
+                    // Defer final prefill chunk DFlash-2 tap ingestion past token-0 push so Step 1
+                    // fuses `ingest + draft` into ONE GPU CB and cuts cold TTFT!
+                    deferred_prefill_df_n = take;
                 } else {
                     const tap_range = target.tappedHiddenRange(take) orelse return error.InvalidConfig;
                     try df.ingestTargetContextGpu(tap_range, take, false);
@@ -1774,11 +2118,6 @@ pub const Q38pServeEngine = struct {
             last_chunk_offset = offset;
             last_chunk_take = take;
             offset += take;
-        }
-
-        if (suf_opt) |s| {
-            try s.startNewTurn();
-            try s.appendTokens(req.prompt);
         }
 
         if (req.max_new_tokens == 0) {
@@ -1793,8 +2132,18 @@ pub const Q38pServeEngine = struct {
         tokens_emitted += 1;
         self.total_tokens_emitted += 1;
         if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
-        if (suf_opt) |s| try s.appendToken(cur_tok);
         think_tracker.observeEmitted(cur_tok);
+
+        const guest_suf_cap: usize = if (drafter == .suffix) SUFFIX_PROMPT_SEED_CAP_ONLY else SUFFIX_PROMPT_SEED_CAP_SPEC;
+        var guest_suf_seeded = false;
+        if (suf_opt) |s| {
+            try s.startNewTurn();
+            if (drafter == .suffix) {
+                try seedSuffixPrompt(s, req.prompt, guest_suf_cap);
+                try s.appendToken(cur_tok);
+                guest_suf_seeded = true;
+            }
+        }
 
         // Prefill final chunk into guest MTP KV cache AFTER emitting token 0 (0 ms cold TTFT!).
         if (capture_guest_mtp and last_chunk_take > 1) {
@@ -1816,6 +2165,13 @@ pub const Q38pServeEngine = struct {
             }
         }
         if (think_tracker.shouldForceClose()) {
+            if (deferred_prefill_df_n > 0) {
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(deferred_prefill_df_n) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, deferred_prefill_df_n, false);
+                }
+                deferred_prefill_df_n = 0;
+            }
             try self.injectThinkClose(
                 target,
                 active_max_seq,
@@ -1825,11 +2181,12 @@ pub const Q38pServeEngine = struct {
                 &tokens_emitted,
                 if (track_spill) &guest_emitted else null,
                 df_opt,
-                suf_opt,
+                if (guest_suf_seeded) suf_opt else null,
                 has_penalties,
                 &penalty_state,
                 proc_opt,
             );
+            if (mtp_opt) |m| m.reset();
         }
 
         const guest_target_max_k: usize = if (target.maxVerifyTokens() > 1) target.maxVerifyTokens() - 1 else 0;
@@ -1861,10 +2218,10 @@ pub const Q38pServeEngine = struct {
         var draft_toks: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = undefined;
         var verify_batch: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
         const target_shared = target.sharedDFlash2Ref();
-        var pending_df_ingest_n: usize = 0;
+        var pending_df_ingest_n: usize = deferred_prefill_df_n;
         var guest_seed_hidden_row: usize = 0;
         var guest_seed_from_prefill = true;
-        var guest_pending_mtp_bridge: ?qwen38.drafter.MtpPendingBridge = null;
+        var guest_pending_mtp_refresh: qwen38.drafter.MtpPendingRefresh = .{};
 
         while (tokens_emitted < req.max_new_tokens) {
             if (isCancelled(req)) {
@@ -1888,7 +2245,7 @@ pub const Q38pServeEngine = struct {
                     suf_opt = null;
                     mtp_opt = null;
                     pending_df_ingest_n = 0;
-                    guest_pending_mtp_bridge = null;
+                    guest_pending_mtp_refresh.count = 0;
 
                     try self.resetTarget();
                     if (self.dflash2_session) |*df| df.reset();
@@ -1938,7 +2295,6 @@ pub const Q38pServeEngine = struct {
                 if (rem_think_opt) |rt| step_max_k = @min(step_max_k, rt - 1);
                 var k: usize = 0;
                 var df_eff_dl: usize = 0;
-                var guest_mtp_saved_pos: usize = 0;
                 var guest_mtp_rope_base: usize = 0;
                 var step_used_suffix = false;
                 var step_used_dflash2 = false;
@@ -1950,43 +2306,80 @@ pub const Q38pServeEngine = struct {
 
                 switch (drafter) {
                     .mtp => |m| {
-                        const max_guest_mtp_k = @min(step_max_k, qwen38.drafter.MAX_MTP_CHAIN_K);
-                        const want_k = guest_mtp_ctrl.recommendK(max_guest_mtp_k);
-                        const br_slots: usize = if (guest_pending_mtp_bridge != null) 1 else 0;
-                        if (want_k > 0 and m.pos + br_slots < m.max_seq) {
-                            const req_k = @min(want_k, m.max_seq - (m.pos + br_slots));
-                            if (req_k > 0) {
-                                const hid_row: usize = if (guest_seed_from_prefill)
-                                    switch (target) {
-                                        .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                        .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                    }
-                                else
-                                    guest_seed_hidden_row;
-                                const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
-                                const eff_pos = target.effectiveRopePos();
-                                guest_mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
-                                const br_opt = guest_pending_mtp_bridge;
-                                guest_pending_mtp_bridge = null;
-                                if (try m.draftCoarse2ChainWindowed(
-                                    cur_tok,
-                                    seed_hid,
-                                    guest_mtp_rope_base,
-                                    req_k,
-                                    req.sampling,
-                                    &spec_rng,
-                                    if (greedy) 0.15 else 0.08,
-                                    if (greedy) 0.06 else 0.03,
-                                    df_vocab_ctrl.currentWindow(),
-                                    br_opt,
-                                )) |c2_res| {
-                                    step_mtp_res = c2_res;
-                                    k = c2_res.len;
-                                    guest_mtp_saved_pos = c2_res.saved_pos;
-                                    @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
-                                    step_used_mtp = true;
-                                    step_has_mtp_sparse = (!greedy);
+                        const eff_pos = target.effectiveRopePos();
+                        guest_mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
+                        const hid_row: usize = if (guest_seed_from_prefill)
+                            switch (target) {
+                                .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                            }
+                        else
+                            guest_seed_hidden_row;
+                        const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
+
+                        if (guest_suf_seeded) {
+                            if (suf_opt) |s| {
+                                const suf_cap = @min(step_max_k, s.config.max_draft);
+                                const min_suf = guest_mtp_ctrl.adaptiveMtpMinSuffix(s.config.min_draft);
+                                const prop = if (suf_cap >= min_suf) s.propose(suf_cap) else generation.SuffixProposal{};
+                                if (prop.shouldUse() and prop.len >= min_suf and spec_ctrl.allowSuffixProposal(prop.len)) {
+                                    k = prop.len;
+                                    @memcpy(draft_toks[0..k], prop.slice());
+                                    step_used_suffix = true;
                                 }
+                            }
+                        }
+
+                        if (!step_used_suffix and !guest_mtp_ctrl.shouldSkipMtpDraft()) {
+                            const max_guest_mtp_k = @min(step_max_k, qwen38.drafter.MAX_MTP_CHAIN_K);
+                            const want_k = guest_mtp_ctrl.recommendK(max_guest_mtp_k);
+                            const rf_slots = guest_pending_mtp_refresh.count;
+                            if (want_k > 0 and m.pos + rf_slots < m.max_seq) {
+                                const req_k = @min(want_k, m.max_seq - (m.pos + rf_slots));
+                                if (req_k > 0) {
+                                    const rf_opt: ?qwen38.drafter.MtpPendingRefresh = if (rf_slots > 0) guest_pending_mtp_refresh else null;
+                                    if (try m.draftCoarse2ChainZeroDrift(
+                                        cur_tok,
+                                        seed_hid,
+                                        guest_mtp_rope_base,
+                                        req_k,
+                                        req.sampling,
+                                        &spec_rng,
+                                        if (greedy) 0.15 else 0.08,
+                                        if (greedy) 0.06 else 0.03,
+                                        df_vocab_ctrl.currentWindow(),
+                                        rf_opt,
+                                    )) |c2_res| {
+                                        guest_pending_mtp_refresh.count = 0;
+                                        step_mtp_res = c2_res;
+                                        const k_take = if (greedy)
+                                            c2_res.len
+                                        else
+                                            guest_mtp_ctrl.resolveStochasticVerifyKForContext(&c2_res, c2_res.len, target.pos());
+                                        if (k_take > 0) {
+                                            k = k_take;
+                                            @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
+                                            step_used_mtp = true;
+                                            step_has_mtp_sparse = (!greedy);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Keep guest MTP KV 100% continuous on SAM hits or skipped steps before Target overwrites hiddens!
+                        if (!step_used_mtp) {
+                            if (guest_pending_mtp_refresh.count > 0) {
+                                var batch_toks: [qwen38.drafter.MAX_MTP_REFRESH_TOKENS + 1]u32 = undefined;
+                                const rc = guest_pending_mtp_refresh.count;
+                                @memcpy(batch_toks[0..rc], guest_pending_mtp_refresh.tokens[0..rc]);
+                                batch_toks[rc] = cur_tok;
+                                if (m.pos + rc + 1 <= m.max_seq) {
+                                    try m.ingestKvOnlyBatch(batch_toks[0 .. rc + 1], guest_pending_mtp_refresh.hiddens, guest_pending_mtp_refresh.base_rope_pos);
+                                }
+                                guest_pending_mtp_refresh.count = 0;
+                            } else if (m.pos < m.max_seq) {
+                                try m.stepKvOnlyAsync(cur_tok, seed_hid, guest_mtp_rope_base);
                             }
                         }
                     },
@@ -2030,7 +2423,10 @@ pub const Q38pServeEngine = struct {
                                 );
                             }
                             const avail_df = @min(step_df_res.len, eff_dl);
-                            k = df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, target.pos(), eff_dl);
+                            k = if (greedy)
+                                df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, target.pos(), eff_dl)
+                            else
+                                df_k_ctrl.resolveStochasticVerifyKForContext(&step_df_res, avail_df, target.pos(), eff_dl);
                             if (k > 0) {
                                 @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
                                 step_used_dflash2 = true;
@@ -2041,15 +2437,18 @@ pub const Q38pServeEngine = struct {
                         }
                     },
                     .cascade => |c| {
-                        const suf_cap = @min(step_max_k, c.suffix.config.max_draft);
-                        const cascade_min_suf = df_k_ctrl.adaptiveCascadeMinSuffix(c.min_suffix_draft);
-                        const min_suf = @max(cascade_min_suf, c.suffix.config.min_draft);
-                        const prop = if (suf_cap >= min_suf) c.suffix.propose(suf_cap) else generation.SuffixProposal{};
-                        if (prop.shouldUse() and prop.len >= cascade_min_suf and spec_ctrl.allowSuffixProposal(prop.len)) {
-                            k = prop.len;
-                            @memcpy(draft_toks[0..k], prop.slice());
-                            step_used_suffix = true;
-                        } else if (!df_k_ctrl.shouldSkipDraft()) {
+                        if (guest_suf_seeded) {
+                            const suf_cap = @min(step_max_k, c.suffix.config.max_draft);
+                            const cascade_min_suf = df_k_ctrl.adaptiveCascadeMinSuffixForContext(c.min_suffix_draft, target.pos(), c.dflash2.ring_cap);
+                            const min_suf = @max(cascade_min_suf, c.suffix.config.min_draft);
+                            const prop = if (suf_cap >= min_suf) c.suffix.propose(suf_cap) else generation.SuffixProposal{};
+                            if (prop.shouldUse() and prop.len >= cascade_min_suf and spec_ctrl.allowSuffixProposal(prop.len)) {
+                                k = prop.len;
+                                @memcpy(draft_toks[0..k], prop.slice());
+                                step_used_suffix = true;
+                            }
+                        }
+                        if (!step_used_suffix and !df_k_ctrl.shouldSkipDraft()) {
                             const df_cap = @min(step_max_k, c.dflash2.draftLen());
                             const eff_dl = df_k_ctrl.draftLimit(df_cap);
                             df_eff_dl = eff_dl;
@@ -2079,7 +2478,10 @@ pub const Q38pServeEngine = struct {
                                 );
                             }
                             const avail_df = @min(step_df_res.len, eff_dl);
-                            k = df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, target.pos(), eff_dl);
+                            k = if (greedy)
+                                df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, target.pos(), eff_dl)
+                            else
+                                df_k_ctrl.resolveStochasticVerifyKForContext(&step_df_res, avail_df, target.pos(), eff_dl);
                             if (k > 0) {
                                 @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
                                 step_used_dflash2 = true;
@@ -2295,17 +2697,12 @@ pub const Q38pServeEngine = struct {
 
                     const commit_n = outcome.accepted_count + 1;
                     try target.restoreStateTo(commit_n);
-                    if (step_used_mtp) {
-                        if (mtp_opt) |m| {
-                            if (outcome.all_accepted) {
-                                guest_pending_mtp_bridge = .{
-                                    .token_id = draft_toks[k - 1],
-                                    .hidden = target.lastHiddenSlice(k - 1, m.use_normed_target_hidden),
-                                    .rope_pos = guest_mtp_rope_base + k,
-                                };
-                            } else {
-                                m.rollbackTo(guest_mtp_saved_pos + commit_n);
-                            }
+                    if (mtp_opt) |m| {
+                        guest_pending_mtp_refresh.count = outcome.accepted_count;
+                        if (outcome.accepted_count > 0) {
+                            @memcpy(guest_pending_mtp_refresh.tokens[0..outcome.accepted_count], draft_toks[0..outcome.accepted_count]);
+                            guest_pending_mtp_refresh.hiddens = target.lastHiddenSlice(0, m.use_normed_target_hidden);
+                            guest_pending_mtp_refresh.base_rope_pos = guest_mtp_rope_base + 1;
                         }
                     }
                     guest_seed_hidden_row = outcome.accepted_count;
@@ -2331,7 +2728,9 @@ pub const Q38pServeEngine = struct {
                         tokens_emitted += 1;
                         self.total_tokens_emitted += 1;
                         df_vocab_ctrl.observeToken(tok);
-                        if (suf_opt) |s| try s.appendToken(tok);
+                        if (guest_suf_seeded) {
+                            if (suf_opt) |s| try s.appendToken(tok);
+                        }
                         think_tracker.observeEmitted(tok);
                         if (eos_opt) |eos| {
                             if (tok == eos) {
@@ -2378,8 +2777,18 @@ pub const Q38pServeEngine = struct {
                     self.total_tokens_emitted += 1;
                     df_vocab_ctrl.observeToken(cur_tok);
                     if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
-                    if (suf_opt) |s| try s.appendToken(cur_tok);
+                    if (guest_suf_seeded) {
+                        if (suf_opt) |s| try s.appendToken(cur_tok);
+                    }
                     think_tracker.observeEmitted(cur_tok);
+                    if (!guest_suf_seeded and tokens_emitted < req.max_new_tokens) {
+                        if (suf_opt) |s| {
+                            try seedSuffixPrompt(s, req.prompt, guest_suf_cap);
+                            try s.appendTokens(verify_batch[0..commit_n]);
+                            try s.appendToken(cur_tok);
+                            guest_suf_seeded = true;
+                        }
+                    }
                     if (eos_opt) |eos| {
                         if (cur_tok == eos) {
                             return .{
@@ -2408,11 +2817,13 @@ pub const Q38pServeEngine = struct {
                             &tokens_emitted,
                             if (track_spill) &guest_emitted else null,
                             df_opt,
-                            suf_opt,
+                            if (guest_suf_seeded) suf_opt else null,
                             has_penalties,
                             &penalty_state,
                             proc_opt,
                         );
+                        if (mtp_opt) |m| m.reset();
+                        guest_pending_mtp_refresh.count = 0;
                     }
                     continue;
                 }
@@ -2426,7 +2837,30 @@ pub const Q38pServeEngine = struct {
                 pending_df_ingest_n = 0;
             }
 
-            guest_pending_mtp_bridge = null;
+            if (mtp_opt) |m| {
+                // Ensure guest MTP KV stays synchronized across M=1 direct decode steps.
+                if (guest_pending_mtp_refresh.count > 0) {
+                    var batch_toks: [qwen38.drafter.MAX_MTP_REFRESH_TOKENS + 1]u32 = undefined;
+                    const rc = guest_pending_mtp_refresh.count;
+                    @memcpy(batch_toks[0..rc], guest_pending_mtp_refresh.tokens[0..rc]);
+                    batch_toks[rc] = cur_tok;
+                    if (m.pos + rc + 1 <= m.max_seq) {
+                        try m.ingestKvOnlyBatch(batch_toks[0 .. rc + 1], guest_pending_mtp_refresh.hiddens, guest_pending_mtp_refresh.base_rope_pos);
+                    }
+                    guest_pending_mtp_refresh.count = 0;
+                } else if (m.pos < m.max_seq and target.pos() > 0 and m.pos == target.pos() - 1) {
+                    const hid_row: usize = if (guest_seed_from_prefill)
+                        switch (target) {
+                            .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                            .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                        }
+                    else
+                        guest_seed_hidden_row;
+                    const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
+                    const eff_pos = target.effectiveRopePos();
+                    try m.stepKvOnlyAsync(cur_tok, seed_hid, if (eff_pos > 0) eff_pos - 1 else 0);
+                }
+            }
             var next_tok: u32 = undefined;
             var lp: ?generation.TokenLogprob = null;
             if (can_fast_greedy) {
@@ -2449,7 +2883,9 @@ pub const Q38pServeEngine = struct {
             if (df_opt != null) {
                 pending_df_ingest_n = 1;
             }
-            if (suf_opt) |s| try s.appendToken(next_tok);
+            if (guest_suf_seeded) {
+                if (suf_opt) |s| try s.appendToken(next_tok);
+            }
             cur_tok = next_tok;
             try req.emitter.push(cur_tok, lp);
             tokens_emitted += 1;
@@ -2457,6 +2893,13 @@ pub const Q38pServeEngine = struct {
             df_vocab_ctrl.observeToken(cur_tok);
             if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
             think_tracker.observeEmitted(cur_tok);
+            if (!guest_suf_seeded and tokens_emitted < req.max_new_tokens) {
+                if (suf_opt) |s| {
+                    try seedSuffixPrompt(s, req.prompt, guest_suf_cap);
+                    try s.appendToken(cur_tok);
+                    guest_suf_seeded = true;
+                }
+            }
             if (eos_opt) |eos| {
                 if (cur_tok == eos) {
                     return .{
@@ -2541,6 +2984,7 @@ pub const Q38pServeEngine = struct {
     ) !Q38pRunOrHandover {
         if (req.prompt.len == 0) return error.EmptyPrompt;
         try req.sampling.validate();
+        try self.ensureWarmupReady();
 
         const target = self.targetSession();
         const model_vocab = target.vocabSize();
@@ -2636,6 +3080,7 @@ pub const Q38pServeEngine = struct {
         const suf_opt: ?*generation.AdaptiveSuffixDrafter = switch (drafter) {
             .suffix => |s| s,
             .cascade => |c| c.suffix,
+            .mtp => if (self.suffix_drafter) |*s| s else null,
             else => null,
         };
         const can_fast_greedy = greedy and (req.mask == null) and !has_penalties and !req.return_logprobs;
@@ -2653,6 +3098,9 @@ pub const Q38pServeEngine = struct {
         var cached_prefix: usize = 0;
         var restored_slot: ?usize = null;
         var has_exact_cached_logits = false;
+        var deferred_exact_restore_slot: ?usize = null;
+        var exact_header_tokens: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0);
+        var exact_header_len: usize = 0;
         const can_reuse_base = !has_images and
             self.committed_valid and
             self.committed_tokens.items.len > 0 and
@@ -2693,21 +3141,35 @@ pub const Q38pServeEngine = struct {
         }
 
         if (best_slot_opt) |best_idx| {
-            try self.restorePrefixSlotPair(target, df_opt, best_idx, best_slot_len);
-            self.invalidateDeeperPrefixSlots(best_slot_len, target);
             self.prefix_slots[best_idx].last_used_seq = self.nextPrefixSeq();
             restored_slot = best_idx;
-            if (best_slot_len == eff_prompt.len) {
-                std.debug.assert(self.prefix_slots[best_idx].has_prefill_logits);
-                @memcpy(self.logits_scratch, self.prefix_slots[best_idx].prefill_logits);
-                has_exact_cached_logits = true;
-            }
-            self.committed_tokens.clearRetainingCapacity();
-            try self.committed_tokens.appendSlice(self.allocator, self.prefix_slots[best_idx].tokens.items);
-            self.committed_valid = true;
             cached_prefix = best_slot_len;
             self.prefix_reuse_hits += 1;
             self.total_cached_prompt_tokens += cached_prefix;
+            if (best_slot_len == eff_prompt.len) {
+                std.debug.assert(self.prefix_slots[best_idx].has_prefill_logits);
+                has_exact_cached_logits = true;
+                if (can_fast_greedy and self.prefix_slots[best_idx].header_len > 0) {
+                    exact_header_len = @min(self.prefix_slots[best_idx].header_len, MAX_PREFIX_HEADER_STEPS);
+                    @memcpy(exact_header_tokens[0..exact_header_len], self.prefix_slots[best_idx].header_tokens[0..exact_header_len]);
+                }
+                if (req.max_new_tokens > 0) {
+                    // Defer GPU blit restore until AFTER token 0 is emitted (<0.2 ms warm TTFT!).
+                    deferred_exact_restore_slot = best_idx;
+                } else {
+                    try self.restorePrefixSlotPair(target, df_opt, best_idx, best_slot_len);
+                    self.invalidateDeeperPrefixSlots(best_slot_len, target);
+                    self.committed_tokens.clearRetainingCapacity();
+                    try self.committed_tokens.appendSlice(self.allocator, self.prefix_slots[best_idx].tokens.items);
+                    self.committed_valid = true;
+                }
+            } else {
+                try self.restorePrefixSlotPair(target, df_opt, best_idx, best_slot_len);
+                self.invalidateDeeperPrefixSlots(best_slot_len, target);
+                self.committed_tokens.clearRetainingCapacity();
+                try self.committed_tokens.appendSlice(self.allocator, self.prefix_slots[best_idx].tokens.items);
+                self.committed_valid = true;
+            }
         } else if (can_reuse_committed) {
             cached_prefix = self.committed_tokens.items.len;
             self.prefix_reuse_hits += 1;
@@ -2715,10 +3177,8 @@ pub const Q38pServeEngine = struct {
             if (df_opt == null) {
                 self.committed_dflash2_synced = false;
             }
-            if (drafter == .mtp) {
-                if (self.mtp_session) |*ms| {
-                    if (ms.pos != cached_prefix) ms.reset();
-                }
+            if (self.mtp_session) |*ms| {
+                if (ms.pos != cached_prefix and ms.pos != cached_prefix -| 1) ms.reset();
             }
         } else {
             self.prefix_reuse_misses += 1;
@@ -2734,13 +3194,31 @@ pub const Q38pServeEngine = struct {
         defer if (df_opt != null) {
             target.setHiddenTapLayers(&.{}) catch {};
         };
-        const capture_main_mtp = (drafter == .mtp and !has_images and target == .hybrid);
+        const prefill_hybrid_mtp = (drafter == .dflash2 or drafter == .cascade) and
+            !has_images and target == .hybrid and self.mtp_session != null and eff_prompt.len > 2048;
+        const capture_main_mtp = ((drafter == .mtp) or prefill_hybrid_mtp) and !has_images and target == .hybrid;
+        const prefill_mtp_opt: ?*qwen38.MtpMetalSession = if (capture_main_mtp)
+            (if (drafter == .mtp) drafter.mtp else &self.mtp_session.?)
+        else
+            null;
         if (capture_main_mtp) {
             try target.setCaptureMtpHiddens(true);
         }
         defer if (capture_main_mtp) {
             target.setCaptureMtpHiddens(false) catch {};
         };
+
+        // Bridge strict-prefix MTP boundary token `(eff_prompt[cached_prefix], saved_seed_hidden)`
+        // so warm multi-turn prompts keep MTP KV 100% continuous across turns!
+        if (prefill_mtp_opt) |ms| {
+            if (!has_exact_cached_logits and cached_prefix > 0 and eff_prompt.len > cached_prefix and ms.pos == cached_prefix - 1) {
+                if (ms.savedSeedHiddenSlice()) |sh| {
+                    try ms.stepKvOnlyAsync(eff_prompt[cached_prefix], sh, target.effectiveRopePos() -| 1);
+                } else {
+                    ms.reset();
+                }
+            }
+        }
 
         var sampler = try generation.Sampler.init(req.sampling);
         var spec_rng = generation.SplitMix64.init(req.sampling.seed);
@@ -2767,8 +3245,11 @@ pub const Q38pServeEngine = struct {
         // `< 1024` uncached tokens) so forked side-branches (e.g. composer predictions) never evict
         // the parent turn's checkpoint from the 4-slot table!
         const uncached_len = eff_prompt.len -| cached_prefix;
+        // Never split `<512`-token cold prompts on full 27B into 2x 28.88 GiB passes (~52 ms TTFT win!),
+        // while keeping compact synthetic test models (`hidden_size < 1024`) exercising `<think>` splits.
+        const min_pre_think_uncached: usize = if (self.loaded.weights.config.hidden_size >= 1024) 512 else 0;
         var pre_think_snap_len: ?usize = null;
-        if (!has_images and !has_exact_cached_logits and (cached_prefix == 0 or uncached_len >= 512)) {
+        if (!has_images and !has_exact_cached_logits and uncached_len >= min_pre_think_uncached) {
             const think_tid_opt: ?u32 = req.think_open_token_id orelse if (req.think_budget) |tb| tb.think_open_token_id else null;
             if (think_tid_opt) |think_tid| {
                 const scan_start = eff_prompt.len -| 8;
@@ -2853,27 +3334,28 @@ pub const Q38pServeEngine = struct {
         var offset: usize = cached_prefix;
         var last_chunk_offset: usize = cached_prefix;
         var last_chunk_take: usize = 0;
+        var pending_copy_prefill_logits = false;
+        var deferred_prefill_df_n: usize = 0;
 
         if (has_exact_cached_logits) {
-            if (df_opt != null and !taps_enabled) {
-                try target.setHiddenTapLayers(tap_u16[0..tap_count]);
-                taps_enabled = true;
-            }
-            if (can_fast_greedy) {
-                cur_tok = try generation.sampleGreedy(self.logits_scratch[0..sample_vocab]);
+            const exact_slot_ref = &self.prefix_slots[restored_slot.?];
+            if (can_fast_greedy and exact_slot_ref.has_first_argmax) {
+                cur_tok = exact_slot_ref.first_argmax;
+            } else if (can_fast_greedy) {
+                cur_tok = try generation.sampleGreedy(exact_slot_ref.prefill_logits[0..sample_vocab]);
             } else if (use_speculative and !greedy) {
                 const eff_logits = if (has_penalties) blk: {
-                    @memcpy(pen_row, self.logits_scratch[0..model_vocab]);
+                    @memcpy(pen_row, exact_slot_ref.prefill_logits[0..model_vocab]);
                     penalty_state.applyInPlace(req.sampling, pen_row);
                     break :blk pen_row;
-                } else self.logits_scratch[0..model_vocab];
+                } else exact_slot_ref.prefill_logits[0..model_vocab];
                 cur_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
             } else {
-                cur_tok = try sampler.sampleFull(self.allocator, self.logits_scratch[0..sample_vocab], &penalty_state, proc_opt);
+                cur_tok = try sampler.sampleFull(self.allocator, exact_slot_ref.prefill_logits[0..sample_vocab], &penalty_state, proc_opt);
                 if (proc_opt) |p| p.onToken(cur_tok);
             }
             if (req.return_logprobs) {
-                first_lp = try generation.computeTokenLogprobs(self.logits_scratch[0..model_vocab], cur_tok, req.top_logprobs);
+                first_lp = try generation.computeTokenLogprobs(exact_slot_ref.prefill_logits[0..model_vocab], cur_tok, req.top_logprobs);
             }
         }
 
@@ -2910,13 +3392,10 @@ pub const Q38pServeEngine = struct {
                     try target.prefillMultimodalRangeNoLogits(mm, img_spans.items, offset, take, base_rope_pos);
                 } else {
                     try target.prefillNoLogits(chunk);
-                    if (capture_main_mtp) {
-                        if (drafter == .mtp) {
-                            const m = drafter.mtp;
-                            if (target.mtpPrefillNormedRange(take)) |h_range| {
-                                if (m.pos + take <= m.max_seq) {
-                                    try m.prefillChunkGpu(eff_prompt[offset + 1 .. offset + take + 1], h_range, base_rope_pos + offset);
-                                }
+                    if (prefill_mtp_opt) |m| {
+                        if (target.mtpPrefillNormedRange(take)) |h_range| {
+                            if (m.pos == offset and m.pos + take <= m.max_seq) {
+                                try m.prefillChunkGpu(eff_prompt[offset + 1 .. offset + take + 1], h_range, base_rope_pos + offset);
                             }
                         }
                     }
@@ -2927,8 +3406,7 @@ pub const Q38pServeEngine = struct {
                 else
                     try target.prefillGreedy(chunk);
                 if (!has_images) {
-                    const last_lg = try target.lastLogitsSlice();
-                    @memcpy(self.logits_scratch, last_lg[0..model_vocab]);
+                    pending_copy_prefill_logits = true;
                 }
             } else {
                 const raw_logits = if (mm_expanded) |*mm|
@@ -2936,7 +3414,7 @@ pub const Q38pServeEngine = struct {
                 else
                     try target.prefill(chunk);
                 if (!has_images) {
-                    @memcpy(self.logits_scratch, raw_logits[0..model_vocab]);
+                    pending_copy_prefill_logits = true;
                 }
                 if (use_speculative and !greedy) {
                     const eff_logits = if (has_penalties) blk: {
@@ -2961,6 +3439,9 @@ pub const Q38pServeEngine = struct {
             if (df_opt) |df| {
                 if (in_skip) {
                     df.advanceContextLen(take);
+                } else if (is_last) {
+                    // Defer final prefill chunk DFlash-2 tap ingestion past token-0 push (0 ms cold TTFT!).
+                    deferred_prefill_df_n = take;
                 } else {
                     const tap_range = target.tappedHiddenRange(take) orelse return error.InvalidConfig;
                     try df.ingestTargetContextGpu(tap_range, take, false);
@@ -2973,11 +3454,17 @@ pub const Q38pServeEngine = struct {
 
             if (tail_snap_len) |ts| {
                 if (offset == ts) {
+                    const snap_seed: ?metal.BufferSlice = if (prefill_mtp_opt) |m|
+                        (if (take > 0) target.lastHiddenSlice(take - 1, m.use_normed_target_hidden) else null)
+                    else
+                        null;
                     tail_saved_slot = try self.savePrefixSlotWithOptionalLogits(
                         target,
                         df_opt,
                         eff_prompt[0..ts],
                         null,
+                        null,
+                        snap_seed,
                         restored_slot,
                         null,
                     );
@@ -2985,11 +3472,17 @@ pub const Q38pServeEngine = struct {
             }
 
             if (should_save_snap and offset == snap_target_len) {
+                const snap_seed: ?metal.BufferSlice = if (prefill_mtp_opt) |m|
+                    (if (take > 0) target.lastHiddenSlice(take - 1, m.use_normed_target_hidden) else null)
+                else
+                    null;
                 pre_think_saved_slot = try self.savePrefixSlotWithOptionalLogits(
                     target,
                     df_opt,
                     eff_prompt[0..snap_target_len],
                     null,
+                    null,
+                    snap_seed,
                     tail_saved_slot orelse restored_slot,
                     restored_slot,
                 );
@@ -2997,12 +3490,30 @@ pub const Q38pServeEngine = struct {
         }
 
         if (req.max_new_tokens == 0) {
+            if (deferred_prefill_df_n > 0) {
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(deferred_prefill_df_n) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, deferred_prefill_df_n, false);
+                }
+                deferred_prefill_df_n = 0;
+            }
+            if (pending_copy_prefill_logits) {
+                const last_lg = try target.lastLogitsSlice();
+                @memcpy(self.logits_scratch, last_lg[0..model_vocab]);
+                pending_copy_prefill_logits = false;
+            }
             if (!has_images and !has_exact_cached_logits) {
+                const pf_seed: ?metal.BufferSlice = if (prefill_mtp_opt) |m|
+                    (if (last_chunk_take > 0) target.lastHiddenSlice(last_chunk_take - 1, m.use_normed_target_hidden) else null)
+                else
+                    null;
                 prefill_end_slot = try self.savePrefixSlotWithOptionalLogits(
                     target,
                     df_opt,
                     eff_prompt,
                     self.logits_scratch,
+                    if (can_fast_greedy) cur_tok else null,
+                    pf_seed,
                     restored_slot orelse tail_saved_slot,
                     pre_think_saved_slot orelse tail_saved_slot,
                 );
@@ -3013,8 +3524,8 @@ pub const Q38pServeEngine = struct {
             return .{ .completed = .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 } };
         }
 
-        // Emit token 0 immediately BEFORE MTP final-chunk KV prefill, prefill-end checkpoint blit,
-        // and suffix automaton indexing so cold TTFT incurs 0.00 ms overhead!
+        // Emit token 0 immediately BEFORE exact-hit GPU blit restore, final DFlash-2/MTP KV ingest,
+        // logits memcpy, prefill-end checkpoint blit, and suffix automaton indexing!
         var tokens_emitted: usize = 0;
         try req.emitter.push(cur_tok, first_lp);
         tokens_emitted += 1;
@@ -3022,52 +3533,92 @@ pub const Q38pServeEngine = struct {
         if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
         think_tracker.observeEmitted(cur_tok);
 
+        // Complete deferred exact-hit GPU blit restore AFTER token 0 is already streamed!
+        if (deferred_exact_restore_slot) |best_idx| {
+            try self.restorePrefixSlotPair(target, df_opt, best_idx, eff_prompt.len);
+            self.invalidateDeeperPrefixSlots(eff_prompt.len, target);
+            self.committed_tokens.clearRetainingCapacity();
+            try self.committed_tokens.appendSlice(self.allocator, self.prefix_slots[best_idx].tokens.items);
+            self.committed_valid = true;
+            if (df_opt != null and !taps_enabled) {
+                try target.setHiddenTapLayers(tap_u16[0..tap_count]);
+                taps_enabled = true;
+            }
+        }
+
+        if (pending_copy_prefill_logits) {
+            const last_lg = try target.lastLogitsSlice();
+            @memcpy(self.logits_scratch, last_lg[0..model_vocab]);
+            pending_copy_prefill_logits = false;
+        }
+
         // Prefill final prompt chunk (`take - 1` tokens) into MTP KV cache AFTER emitting token 0.
-        if (capture_main_mtp and !has_exact_cached_logits and last_chunk_take > 1 and drafter == .mtp) {
-            const m = drafter.mtp;
-            if (target.mtpPrefillNormedRange(last_chunk_take)) |h_range| {
-                if (m.pos + (last_chunk_take - 1) <= m.max_seq) {
-                    try m.prefillChunkGpu(
-                        eff_prompt[last_chunk_offset + 1 .. last_chunk_offset + last_chunk_take],
-                        h_range,
-                        base_rope_pos + last_chunk_offset,
-                    );
+        if (prefill_mtp_opt) |m| {
+            if (!has_exact_cached_logits and last_chunk_take > 1) {
+                if (target.mtpPrefillNormedRange(last_chunk_take)) |h_range| {
+                    if (m.pos == last_chunk_offset and m.pos + (last_chunk_take - 1) <= m.max_seq) {
+                        try m.prefillChunkGpu(
+                            eff_prompt[last_chunk_offset + 1 .. last_chunk_offset + last_chunk_take],
+                            h_range,
+                            base_rope_pos + last_chunk_offset,
+                        );
+                    }
                 }
             }
         }
 
         // Save full prefill-end checkpoint + logits while `target.pos() == eff_prompt.len` and
-        // `logits_scratch` is still intact so exact repeats hit 0 prefill tokens (~2 ms TTFT!).
+        // `logits_scratch` is still intact so exact repeats hit 0 prefill tokens (<0.5 ms TTFT!).
         if (!has_images and !has_exact_cached_logits) {
+            if (deferred_prefill_df_n > 0) {
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(deferred_prefill_df_n) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, deferred_prefill_df_n, false);
+                }
+                deferred_prefill_df_n = 0;
+            }
+            const pf_seed: ?metal.BufferSlice = if (prefill_mtp_opt) |m|
+                (if (last_chunk_take > 0) target.lastHiddenSlice(last_chunk_take - 1, m.use_normed_target_hidden) else null)
+            else
+                null;
             prefill_end_slot = try self.savePrefixSlotWithOptionalLogits(
                 target,
                 df_opt,
                 eff_prompt,
                 self.logits_scratch,
+                if (can_fast_greedy) cur_tok else null,
+                pf_seed,
                 restored_slot orelse tail_saved_slot,
                 pre_think_saved_slot orelse tail_saved_slot,
             );
         }
 
-        // Initialize per-request drafter state after emitting token 0.
+        // Initialize per-request drafter state after emitting token 0; defer SAM prompt indexing
+        // past Step 1 in `cascade`/`mtp` modes (capped at 4096 tokens) so Step 1 starts immediately!
+        const main_suf_cap: usize = if (drafter == .suffix) SUFFIX_PROMPT_SEED_CAP_ONLY else SUFFIX_PROMPT_SEED_CAP_SPEC;
+        var main_suf_seeded = false;
         switch (drafter) {
             .none => {},
             .mtp => |m| {
                 if (!capture_main_mtp) m.reset();
+                if (suf_opt) |s| try s.startNewTurn();
             },
             .suffix => |s| {
                 try s.startNewTurn();
-                try s.appendTokens(eff_prompt);
+                try seedSuffixPrompt(s, eff_prompt, main_suf_cap);
                 try s.appendToken(cur_tok);
+                main_suf_seeded = true;
             },
             .dflash2 => {
-                if (self.mtp_session) |*m| m.reset();
+                if (!prefill_hybrid_mtp) {
+                    if (self.mtp_session) |*m| m.reset();
+                }
             },
             .cascade => |c| {
-                if (self.mtp_session) |*m| m.reset();
+                if (!prefill_hybrid_mtp) {
+                    if (self.mtp_session) |*m| m.reset();
+                }
                 try c.suffix.startNewTurn();
-                try c.suffix.appendTokens(eff_prompt);
-                try c.suffix.appendToken(cur_tok);
             },
             .external => {},
         }
@@ -3084,6 +3635,13 @@ pub const Q38pServeEngine = struct {
         }
         var did_inject_post_prefill = false;
         if (think_tracker.shouldForceClose()) {
+            if (deferred_prefill_df_n > 0) {
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(deferred_prefill_df_n) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, deferred_prefill_df_n, false);
+                }
+                deferred_prefill_df_n = 0;
+            }
             try self.injectThinkClose(
                 target,
                 self.config.max_context_tokens,
@@ -3093,12 +3651,13 @@ pub const Q38pServeEngine = struct {
                 &tokens_emitted,
                 if (has_images) null else &self.committed_tokens,
                 df_opt,
-                suf_opt,
+                if (main_suf_seeded) suf_opt else null,
                 has_penalties,
                 &penalty_state,
                 proc_opt,
             );
             if (drafter == .mtp) drafter.mtp.reset();
+            if (self.mtp_session) |*m| m.reset();
             did_inject_post_prefill = true;
         }
 
@@ -3170,6 +3729,8 @@ pub const Q38pServeEngine = struct {
                     null,
                     self.committed_tokens.items,
                     null,
+                    null,
+                    null,
                     restored_slot orelse prefill_end_slot,
                     prefill_end_slot orelse (pre_think_saved_slot orelse tail_saved_slot),
                 );
@@ -3202,7 +3763,7 @@ pub const Q38pServeEngine = struct {
         };
         var df_k_ctrl = Q38DFlash2VerifyKController{};
         var main_mtp_ctrl = Q38MtpController{};
-        var pending_mtp_bridge: ?qwen38.drafter.MtpPendingBridge = null;
+        var pending_mtp_refresh: qwen38.drafter.MtpPendingRefresh = .{};
         var main_df_specials: [3]u32 = undefined;
         var main_df_special_n: usize = 0;
         if (req.eos_token_id) |eos| {
@@ -3223,9 +3784,9 @@ pub const Q38pServeEngine = struct {
         };
         var draft_toks: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = undefined;
         var verify_batch: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
-        const max_dense_draft_k: usize = if (drafter == .mtp)
+        const max_dense_draft_k: usize = if (drafter == .mtp and !drafter.mtp.canUseCoarse2LmHead())
             max_mtp_k
-        else if (hybrid_mtp_opt != null)
+        else if (hybrid_mtp_opt != null and !hybrid_mtp_opt.?.canUseCoarse2LmHead())
             @min(@as(usize, 3), @max(@as(usize, 1), target_max_k))
         else
             0;
@@ -3242,13 +3803,18 @@ pub const Q38pServeEngine = struct {
         const target_shared = target.sharedDFlash2Ref();
         var seed_hidden_row: usize = 0;
         var seed_from_prefill = !did_inject_post_prefill;
-        var have_mtp_seed_hidden = !has_exact_cached_logits or did_inject_post_prefill;
+        var use_saved_mtp_seed: bool = has_exact_cached_logits and !did_inject_post_prefill and
+            (self.mtp_session != null and self.mtp_session.?.savedSeedHiddenSlice() != null);
+        var have_mtp_seed_hidden = !has_exact_cached_logits or did_inject_post_prefill or use_saved_mtp_seed;
+        var hybrid_mtp_prefilled = prefill_hybrid_mtp and !did_inject_post_prefill and
+            (hybrid_mtp_opt != null and hybrid_mtp_opt.?.pos > 0);
         var last_step_used_mtp = false;
+        var step_idx: usize = 0;
 
         // Defer post-verify DFlash-2 context ingestion so the next DFlash-2 draft fuses
         // `ingest(commit_n)` + `draftStepWithLimit()` into ONE GPU command buffer. Declared AFTER
         // `defer target.setHiddenTapLayers(&.{})` so LIFO flushes taps before clearing them!
-        var pending_df_ingest_n: usize = 0;
+        var pending_df_ingest_n: usize = deferred_prefill_df_n;
         defer if (df_opt) |df| {
             if (df.stashed_tap_count > 0) {
                 df.flushStashedTargetContextGpu() catch {
@@ -3292,28 +3858,59 @@ pub const Q38pServeEngine = struct {
                             try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
                             pending_df_ingest_n = 0;
                         }
-                        try df.handoverMainToBatchSlot(0);
                     }
                     var handed_mtp = false;
+                    var handed_mtp_seed: ?metal.BufferSlice = null;
                     if (self.config.draft_mode == .mtp and have_mtp_seed_hidden) {
                         if (self.mtp_session) |*ms| {
-                            if (pending_mtp_bridge) |br| {
-                                try ms.stepKvOnlyFromGpuHidden(br.token_id, br.hidden, br.rope_pos);
-                                pending_mtp_bridge = null;
+                            if (pending_mtp_refresh.count > 0) {
+                                try ms.ingestKvOnlyBatch(
+                                    pending_mtp_refresh.tokens[0..pending_mtp_refresh.count],
+                                    pending_mtp_refresh.hiddens,
+                                    pending_mtp_refresh.base_rope_pos,
+                                );
+                                pending_mtp_refresh.count = 0;
                             }
-                            const hid_row: usize = if (seed_from_prefill)
-                                switch (target) {
-                                    .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                    .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                }
-                            else
-                                seed_hidden_row;
-                            const seed_h = target.lastHiddenSlice(hid_row, ms.use_normed_target_hidden);
-                            try ms.handoverMainToBatchSlot(0, seed_h);
+                            const seed_h: metal.BufferSlice = if (use_saved_mtp_seed)
+                                ms.savedSeedHiddenSlice().?
+                            else blk: {
+                                const hid_row: usize = if (seed_from_prefill)
+                                    switch (target) {
+                                        .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                        .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                    }
+                                else
+                                    seed_hidden_row;
+                                break :blk target.lastHiddenSlice(hid_row, ms.use_normed_target_hidden);
+                            };
+                            handed_mtp_seed = seed_h;
                             handed_mtp = true;
                         }
                     }
-                    try self.hybrid_session.?.handoverMainToBatchSlot(0);
+                    const Hyb = qwen38.Qwen38HybridPhotonSession;
+                    const DfS = qwen38.dflash2.DFlash2MetalSession;
+                    if (comptime @hasDecl(Hyb, "encodeHandoverMainToBatchSlot") and @hasDecl(DfS, "encodeHandoverMainToBatchSlot")) {
+                        var cmd = try self.device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var blit = try cmd.beginBlitEncoder();
+                        errdefer blit.end();
+                        try self.hybrid_session.?.encodeHandoverMainToBatchSlot(0, &blit);
+                        if (df_opt) |df| try df.encodeHandoverMainToBatchSlot(0, &blit);
+                        if (handed_mtp) {
+                            try self.mtp_session.?.encodeHandoverMainToBatchSlot(0, handed_mtp_seed.?, &blit);
+                        }
+                        blit.end();
+                        _ = try cmd.commitAndWait(null, "q38p_handover_to_batch_fused");
+                        self.hybrid_session.?.finishHandoverMainToBatchSlot(0);
+                        if (df_opt) |df| df.finishHandoverMainToBatchSlot(0);
+                        if (handed_mtp) self.mtp_session.?.finishHandoverMainToBatchSlot(0);
+                    } else {
+                        if (df_opt) |df| try df.handoverMainToBatchSlot(0);
+                        if (handed_mtp) {
+                            try self.mtp_session.?.handoverMainToBatchSlot(0, handed_mtp_seed.?);
+                        }
+                        try self.hybrid_session.?.handoverMainToBatchSlot(0);
+                    }
                     const handed_pen = penalty_state;
                     penalty_state = .{};
                     return .{ .handed_over = .{
@@ -3341,7 +3938,37 @@ pub const Q38pServeEngine = struct {
             const force_single_for_think = if (rem_think_opt) |rt| (rt <= 1) else false;
 
             if (remaining == 1 or avail_ctx == 1 or target_max_k == 0 or force_single_for_think) {
-                pending_mtp_bridge = null;
+                if (drafter == .mtp and have_mtp_seed_hidden) {
+                    const m = drafter.mtp;
+                    const eff_pos = target.effectiveRopePos();
+                    const rope_cur = if (eff_pos > 0) eff_pos - 1 else 0;
+                    if (pending_mtp_refresh.count > 0) {
+                        var batch_toks: [qwen38.drafter.MAX_MTP_REFRESH_TOKENS + 1]u32 = undefined;
+                        const rc = pending_mtp_refresh.count;
+                        @memcpy(batch_toks[0..rc], pending_mtp_refresh.tokens[0..rc]);
+                        batch_toks[rc] = cur_tok;
+                        if (m.pos + rc + 1 <= m.max_seq) {
+                            try m.ingestKvOnlyBatch(batch_toks[0 .. rc + 1], pending_mtp_refresh.hiddens, pending_mtp_refresh.base_rope_pos);
+                        }
+                        pending_mtp_refresh.count = 0;
+                    } else if (m.pos < m.max_seq) {
+                        const seed_h: metal.BufferSlice = if (use_saved_mtp_seed)
+                            m.savedSeedHiddenSlice().?
+                        else blk: {
+                            const hid_row: usize = if (seed_from_prefill)
+                                switch (target) {
+                                    .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                    .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                }
+                            else
+                                seed_hidden_row;
+                            break :blk target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
+                        };
+                        try m.stepKvOnlyAsync(cur_tok, seed_h, rope_cur);
+                    }
+                } else {
+                    pending_mtp_refresh.count = 0;
+                }
                 if (pending_df_ingest_n > 0) {
                     if (df_opt) |df| {
                         const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
@@ -3375,7 +4002,9 @@ pub const Q38pServeEngine = struct {
                 if (df_opt != null) {
                     pending_df_ingest_n = 1;
                 }
-                if (suf_opt) |s| try s.appendToken(next_tok);
+                if (main_suf_seeded) {
+                    if (suf_opt) |s| try s.appendToken(next_tok);
+                }
                 cur_tok = next_tok;
                 try req.emitter.push(cur_tok, lp);
                 tokens_emitted += 1;
@@ -3385,8 +4014,17 @@ pub const Q38pServeEngine = struct {
                 think_tracker.observeEmitted(cur_tok);
                 seed_hidden_row = 0;
                 seed_from_prefill = false;
+                use_saved_mtp_seed = false;
                 have_mtp_seed_hidden = true;
                 last_step_used_mtp = false;
+                step_idx += 1;
+                if (!main_suf_seeded and tokens_emitted < req.max_new_tokens) {
+                    if (suf_opt) |s| {
+                        try seedSuffixPrompt(s, eff_prompt, main_suf_cap);
+                        try s.appendToken(cur_tok);
+                        main_suf_seeded = true;
+                    }
+                }
                 if (eos_opt) |eos| {
                     if (cur_tok == eos) {
                         stop_reason = .eos;
@@ -3411,13 +4049,15 @@ pub const Q38pServeEngine = struct {
                         &tokens_emitted,
                         if (has_images) null else &self.committed_tokens,
                         df_opt,
-                        suf_opt,
+                        if (main_suf_seeded) suf_opt else null,
                         has_penalties,
                         &penalty_state,
                         proc_opt,
                     );
                     if (drafter == .mtp) drafter.mtp.reset();
                     if (hybrid_mtp_opt) |hm| hm.reset();
+                    hybrid_mtp_prefilled = false;
+                    pending_mtp_refresh.count = 0;
                 }
                 continue;
             }
@@ -3431,221 +4071,185 @@ pub const Q38pServeEngine = struct {
             var mtp_saved_pos: usize = 0;
             var mtp_rope_base: usize = 0;
             var step_used_suffix = false;
+            var step_used_header_cache = false;
             var step_used_dflash2 = false;
             var step_used_mtp = false;
+            var step_used_mtp_zero_drift = false;
             var step_mtp_ptr: ?*qwen38.MtpMetalSession = null;
             var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
             var step_mtp_res: qwen38.drafter.MtpChainDraftResult = .{};
             var step_has_df_sparse = false;
             var step_has_mtp_sparse = false;
 
+            // Tier-0 Cached `<think>\n` Header Replay on exact greedy repeats (0.00 ms GPU draft!).
+            if (step_idx == 0 and can_fast_greedy and exact_header_len > 0 and step_max_k > 0) {
+                k = @min(exact_header_len, step_max_k);
+                @memcpy(draft_toks[0..k], exact_header_tokens[0..k]);
+                step_used_header_cache = true;
+            }
+
             switch (drafter) {
                 .none, .external => unreachable,
                 .mtp => |m| {
-                    const mtp_cap = main_mtp_ctrl.recommendK(@min(max_mtp_k, step_max_k));
-                    const br_slots: usize = if (pending_mtp_bridge != null) 1 else 0;
-                    if (mtp_cap > 0 and m.pos + br_slots < m.max_seq and have_mtp_seed_hidden) {
-                        const req_k = @min(mtp_cap, m.max_seq - (m.pos + br_slots));
-                        if (req_k > 0) {
-                            const hid_row: usize = if (seed_from_prefill)
-                                switch (target) {
-                                    .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                    .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                }
-                            else
-                                seed_hidden_row;
-                            const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
-                            const eff_pos = target.effectiveRopePos();
-                            mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
-                            const br_opt = pending_mtp_bridge;
-                            pending_mtp_bridge = null;
-                            if (try m.draftCoarse2ChainWindowed(
-                                cur_tok,
-                                seed_hid,
-                                mtp_rope_base,
-                                @min(req_k, qwen38.drafter.MAX_MTP_CHAIN_K),
-                                req.sampling,
-                                &spec_rng,
-                                if (greedy) 0.15 else 0.08,
-                                if (greedy) 0.06 else 0.03,
-                                df_vocab_ctrl.currentWindow(),
-                                br_opt,
-                            )) |c2_res| {
-                                step_mtp_res = c2_res;
-                                k = c2_res.len;
-                                mtp_saved_pos = c2_res.saved_pos;
-                                @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
-                                step_used_mtp = true;
-                                step_mtp_ptr = m;
-                                step_has_mtp_sparse = (!greedy);
-                            } else {
-                                if (br_opt) |br| {
-                                    try m.stepKvOnlyFromGpuHidden(br.token_id, br.hidden, br.rope_pos);
-                                }
-                                k = req_k;
-                                mtp_saved_pos = try m.draftKWithScratch(
-                                    self.allocator,
-                                    cur_tok,
-                                    seed_hid,
-                                    mtp_rope_base,
-                                    k,
-                                    req.sampling,
-                                    &spec_rng,
-                                    draft_toks[0..k],
-                                    draft_logits_opt,
-                                    self.stoch_p_draft,
-                                );
-                                step_used_mtp = true;
-                                step_mtp_ptr = m;
+                    const eff_pos = target.effectiveRopePos();
+                    mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
+                    const seed_hid_opt: ?metal.BufferSlice = if (!have_mtp_seed_hidden)
+                        null
+                    else if (use_saved_mtp_seed)
+                        m.savedSeedHiddenSlice()
+                    else blk: {
+                        const hid_row: usize = if (seed_from_prefill)
+                            switch (target) {
+                                .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
                             }
+                        else
+                            seed_hidden_row;
+                        break :blk target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
+                    };
+
+                    if (!step_used_header_cache and main_suf_seeded) {
+                        if (suf_opt) |s| {
+                            const suf_cap = @min(step_max_k, s.config.max_draft);
+                            const min_suf = main_mtp_ctrl.adaptiveMtpMinSuffix(s.config.min_draft);
+                            const prop = if (suf_cap >= min_suf) s.propose(suf_cap) else generation.SuffixProposal{};
+                            if (prop.shouldUse() and prop.len >= min_suf and spec_ctrl.allowSuffixProposal(prop.len)) {
+                                k = prop.len;
+                                @memcpy(draft_toks[0..k], prop.slice());
+                                step_used_suffix = true;
+                            }
+                        }
+                    }
+
+                    if (!step_used_header_cache and !step_used_suffix and !main_mtp_ctrl.shouldSkipMtpDraft()) {
+                        const mtp_cap = main_mtp_ctrl.recommendK(@min(max_mtp_k, step_max_k));
+                        const rf_slots = pending_mtp_refresh.count;
+                        if (mtp_cap > 0 and m.pos + rf_slots < m.max_seq) {
+                            if (seed_hid_opt) |seed_hid| {
+                                const req_k = @min(mtp_cap, m.max_seq - (m.pos + rf_slots));
+                                if (req_k > 0) {
+                                    const rf_opt: ?qwen38.drafter.MtpPendingRefresh = if (rf_slots > 0) pending_mtp_refresh else null;
+                                    if (try m.draftCoarse2ChainZeroDrift(
+                                        cur_tok,
+                                        seed_hid,
+                                        mtp_rope_base,
+                                        @min(req_k, qwen38.drafter.MAX_MTP_CHAIN_K),
+                                        req.sampling,
+                                        &spec_rng,
+                                        if (greedy) 0.15 else 0.08,
+                                        if (greedy) 0.06 else 0.03,
+                                        df_vocab_ctrl.currentWindow(),
+                                        rf_opt,
+                                    )) |c2_res| {
+                                        pending_mtp_refresh.count = 0;
+                                        step_mtp_res = c2_res;
+                                        mtp_saved_pos = c2_res.saved_pos;
+                                        const k_take = if (greedy)
+                                            c2_res.len
+                                        else
+                                            main_mtp_ctrl.resolveStochasticVerifyKForContext(&c2_res, c2_res.len, cur_pos);
+                                        if (k_take > 0) {
+                                            k = k_take;
+                                            @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
+                                            step_used_mtp = true;
+                                            step_used_mtp_zero_drift = true;
+                                            step_mtp_ptr = m;
+                                            step_has_mtp_sparse = (!greedy);
+                                        }
+                                    } else {
+                                        if (rf_slots > 0) {
+                                            try m.ingestKvOnlyBatch(
+                                                pending_mtp_refresh.tokens[0..rf_slots],
+                                                pending_mtp_refresh.hiddens,
+                                                pending_mtp_refresh.base_rope_pos,
+                                            );
+                                            pending_mtp_refresh.count = 0;
+                                        }
+                                        k = req_k;
+                                        mtp_saved_pos = try m.draftKWithScratch(
+                                            self.allocator,
+                                            cur_tok,
+                                            seed_hid,
+                                            mtp_rope_base,
+                                            k,
+                                            req.sampling,
+                                            &spec_rng,
+                                            draft_toks[0..k],
+                                            draft_logits_opt,
+                                            self.stoch_p_draft,
+                                        );
+                                        step_used_mtp = true;
+                                        step_mtp_ptr = m;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Keep MTP KV 100% synced on Tier-0 header, Tier-1 SAM, or skipped MTP steps!
+                    if (!step_used_mtp and m.canUseCoarse2LmHead()) {
+                        if (seed_hid_opt) |seed_hid| {
+                            if (pending_mtp_refresh.count > 0) {
+                                var batch_toks: [qwen38.drafter.MAX_MTP_REFRESH_TOKENS + 1]u32 = undefined;
+                                const rc = pending_mtp_refresh.count;
+                                @memcpy(batch_toks[0..rc], pending_mtp_refresh.tokens[0..rc]);
+                                batch_toks[rc] = cur_tok;
+                                if (m.pos + rc + 1 <= m.max_seq) {
+                                    try m.ingestKvOnlyBatch(batch_toks[0 .. rc + 1], pending_mtp_refresh.hiddens, pending_mtp_refresh.base_rope_pos);
+                                }
+                                pending_mtp_refresh.count = 0;
+                            } else if (m.pos < m.max_seq) {
+                                try m.stepKvOnlyAsync(cur_tok, seed_hid, mtp_rope_base);
+                            }
+                            step_used_mtp_zero_drift = true;
+                            step_mtp_ptr = m;
                         }
                     }
                 },
                 .suffix => |s| {
-                    const suf_cap = @min(step_max_k, s.config.max_draft);
-                    const prop = if (suf_cap >= s.config.min_draft)
-                        s.propose(suf_cap)
-                    else
-                        generation.SuffixProposal{};
-                    if (prop.shouldUse() and spec_ctrl.allowSuffixProposal(prop.len)) {
-                        k = prop.len;
-                        @memcpy(draft_toks[0..k], prop.slice());
-                        step_used_suffix = true;
+                    if (!step_used_header_cache) {
+                        const suf_cap = @min(step_max_k, s.config.max_draft);
+                        const prop = if (suf_cap >= s.config.min_draft)
+                            s.propose(suf_cap)
+                        else
+                            generation.SuffixProposal{};
+                        if (prop.shouldUse() and spec_ctrl.allowSuffixProposal(prop.len)) {
+                            k = prop.len;
+                            @memcpy(draft_toks[0..k], prop.slice());
+                            step_used_suffix = true;
+                        }
                     }
                 },
                 .dflash2 => |df| {
-                    const can_hybrid_mtp = hybrid_mtp_opt != null and have_mtp_seed_hidden and
-                        hybrid_mtp_opt.?.pos < hybrid_mtp_opt.?.max_seq;
-                    if (df_k_ctrl.shouldUseMtpForContext(can_hybrid_mtp, cur_pos)) {
-                        const hm = hybrid_mtp_opt.?;
-                        if (!last_step_used_mtp) hm.reset();
-                        hm.draft_vocab_window = df_vocab_ctrl.currentWindow().prefix_len;
-                        const mtp_k = @min(df_k_ctrl.recommendMtpK(step_max_k), hm.max_seq - hm.pos);
-                        if (mtp_k > 0) {
-                            const hid_row: usize = if (seed_from_prefill)
-                                switch (target) {
-                                    .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                    .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                }
-                            else
-                                seed_hidden_row;
-                            const seed_hid = target.lastHiddenSlice(hid_row, hm.use_normed_target_hidden);
-                            const eff_pos = target.effectiveRopePos();
-                            mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
-                            if (try hm.draftCoarse2ChainWindowed(
-                                cur_tok,
-                                seed_hid,
-                                mtp_rope_base,
-                                @min(mtp_k, qwen38.drafter.MAX_MTP_CHAIN_K),
-                                req.sampling,
-                                &spec_rng,
-                                if (greedy) 0.15 else 0.08,
-                                if (greedy) 0.06 else 0.03,
-                                df_vocab_ctrl.currentWindow(),
-                                if (last_step_used_mtp) pending_mtp_bridge else null,
-                            )) |c2_res| {
-                                pending_mtp_bridge = null;
-                                step_mtp_res = c2_res;
-                                k = c2_res.len;
-                                mtp_saved_pos = c2_res.saved_pos;
-                                @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
-                                step_used_mtp = true;
-                                step_mtp_ptr = hm;
-                                step_has_mtp_sparse = (!greedy);
-                            } else {
-                                mtp_saved_pos = try hm.draftKWithScratch(
-                                    self.allocator,
-                                    cur_tok,
-                                    seed_hid,
-                                    mtp_rope_base,
-                                    mtp_k,
-                                    req.sampling,
-                                    &spec_rng,
-                                    draft_toks[0..mtp_k],
-                                    draft_logits_opt,
-                                    self.stoch_p_draft,
-                                );
-                                k = mtp_k;
-                                step_used_mtp = true;
-                                step_mtp_ptr = hm;
-                            }
-                        }
-                    } else if (!df_k_ctrl.shouldSkipDraft()) {
-                        const df_cap = @min(step_max_k, df.draftLen());
-                        const eff_dl = df_k_ctrl.draftLimit(df_cap);
-                        df_eff_dl = eff_dl;
-                        df.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
-                        if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) {
-                            const tap_range = if (pending_df_ingest_n > 0)
-                                (target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
-                            else
-                                metal.BufferSlice.whole(&df.ctx_taps_buf);
-                            const df_ctx_before = df.ctx_len;
-                            errdefer if (df.ctx_len != df_ctx_before) {
-                                pending_df_ingest_n = 0;
-                            };
-                            step_df_res = try df.ingestAndDraftStepWithLimit(
-                                tap_range,
-                                pending_df_ingest_n,
-                                cur_tok,
-                                target_shared,
-                                if (greedy) null else req.sampling,
-                                if (greedy) null else &spec_rng,
-                                eff_dl,
-                            );
-                            pending_df_ingest_n = 0;
-                        } else {
-                            step_df_res = try df.draftStepWithLimit(
-                                cur_tok,
-                                target_shared,
-                                if (greedy) null else req.sampling,
-                                if (greedy) null else &spec_rng,
-                                eff_dl,
-                            );
-                        }
-                        const avail_df = @min(step_df_res.len, eff_dl);
-                        k = df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, cur_pos, eff_dl);
-                        if (k > 0) {
-                            @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
-                            step_used_dflash2 = true;
-                            step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
-                        } else {
-                            df_k_ctrl.recordEarlyExit(df_cap);
-                        }
-                    }
-                },
-                .cascade => |c| {
-                    const suf_cap = @min(step_max_k, c.suffix.config.max_draft);
-                    const cascade_min_suf = df_k_ctrl.adaptiveCascadeMinSuffix(c.min_suffix_draft);
-                    const min_suf = @max(cascade_min_suf, c.suffix.config.min_draft);
-                    const prop = if (suf_cap >= min_suf)
-                        c.suffix.propose(suf_cap)
-                    else
-                        generation.SuffixProposal{};
-                    if (prop.shouldUse() and prop.len >= cascade_min_suf and spec_ctrl.allowSuffixProposal(prop.len)) {
-                        k = prop.len;
-                        @memcpy(draft_toks[0..k], prop.slice());
-                        step_used_suffix = true;
-                    } else {
+                    if (!step_used_header_cache) {
                         const can_hybrid_mtp = hybrid_mtp_opt != null and have_mtp_seed_hidden and
-                            hybrid_mtp_opt.?.pos < hybrid_mtp_opt.?.max_seq;
-                        if (df_k_ctrl.shouldUseMtpForContext(can_hybrid_mtp, cur_pos)) {
+                            hybrid_mtp_opt.?.pos + pending_mtp_refresh.count < hybrid_mtp_opt.?.max_seq;
+                        if (df_k_ctrl.shouldUseMtpWithPrefill(can_hybrid_mtp, cur_pos, hybrid_mtp_prefilled)) {
                             const hm = hybrid_mtp_opt.?;
-                            if (!last_step_used_mtp) hm.reset();
+                            if (!last_step_used_mtp and !hybrid_mtp_prefilled) {
+                                hm.reset();
+                                pending_mtp_refresh.count = 0;
+                            }
                             hm.draft_vocab_window = df_vocab_ctrl.currentWindow().prefix_len;
-                            const mtp_k = @min(df_k_ctrl.recommendMtpK(step_max_k), hm.max_seq - hm.pos);
+                            const rf_slots = pending_mtp_refresh.count;
+                            const mtp_k = @min(df_k_ctrl.recommendMtpK(step_max_k), hm.max_seq - (hm.pos + rf_slots));
                             if (mtp_k > 0) {
-                                const hid_row: usize = if (seed_from_prefill)
-                                    switch (target) {
-                                        .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                        .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
-                                    }
-                                else
-                                    seed_hidden_row;
-                                const seed_hid = target.lastHiddenSlice(hid_row, hm.use_normed_target_hidden);
+                                const seed_hid: metal.BufferSlice = if (use_saved_mtp_seed)
+                                    hm.savedSeedHiddenSlice().?
+                                else blk: {
+                                    const hid_row: usize = if (seed_from_prefill)
+                                        switch (target) {
+                                            .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                            .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                        }
+                                    else
+                                        seed_hidden_row;
+                                    break :blk target.lastHiddenSlice(hid_row, hm.use_normed_target_hidden);
+                                };
                                 const eff_pos = target.effectiveRopePos();
                                 mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
-                                if (try hm.draftCoarse2ChainWindowed(
+                                const rf_opt: ?qwen38.drafter.MtpPendingRefresh = if (last_step_used_mtp and rf_slots > 0) pending_mtp_refresh else null;
+                                if (try hm.draftCoarse2ChainZeroDrift(
                                     cur_tok,
                                     seed_hid,
                                     mtp_rope_base,
@@ -3655,17 +4259,150 @@ pub const Q38pServeEngine = struct {
                                     if (greedy) 0.15 else 0.08,
                                     if (greedy) 0.06 else 0.03,
                                     df_vocab_ctrl.currentWindow(),
-                                    if (last_step_used_mtp) pending_mtp_bridge else null,
+                                    rf_opt,
                                 )) |c2_res| {
-                                    pending_mtp_bridge = null;
+                                    pending_mtp_refresh.count = 0;
                                     step_mtp_res = c2_res;
                                     k = c2_res.len;
                                     mtp_saved_pos = c2_res.saved_pos;
                                     @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
                                     step_used_mtp = true;
+                                    step_used_mtp_zero_drift = true;
                                     step_mtp_ptr = hm;
                                     step_has_mtp_sparse = (!greedy);
                                 } else {
+                                    pending_mtp_refresh.count = 0;
+                                    mtp_saved_pos = try hm.draftKWithScratch(
+                                        self.allocator,
+                                        cur_tok,
+                                        seed_hid,
+                                        mtp_rope_base,
+                                        mtp_k,
+                                        req.sampling,
+                                        &spec_rng,
+                                        draft_toks[0..mtp_k],
+                                        draft_logits_opt,
+                                        self.stoch_p_draft,
+                                    );
+                                    k = mtp_k;
+                                    step_used_mtp = true;
+                                    step_mtp_ptr = hm;
+                                }
+                            }
+                        } else if (!df_k_ctrl.shouldSkipDraft()) {
+                            const df_cap = @min(step_max_k, df.draftLen());
+                            const eff_dl = df_k_ctrl.draftLimit(df_cap);
+                            df_eff_dl = eff_dl;
+                            df.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
+                            if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) {
+                                const tap_range = if (pending_df_ingest_n > 0)
+                                    (target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
+                                else
+                                    metal.BufferSlice.whole(&df.ctx_taps_buf);
+                                const df_ctx_before = df.ctx_len;
+                                errdefer if (df.ctx_len != df_ctx_before) {
+                                    pending_df_ingest_n = 0;
+                                };
+                                step_df_res = try df.ingestAndDraftStepWithLimit(
+                                    tap_range,
+                                    pending_df_ingest_n,
+                                    cur_tok,
+                                    target_shared,
+                                    if (greedy) null else req.sampling,
+                                    if (greedy) null else &spec_rng,
+                                    eff_dl,
+                                );
+                                pending_df_ingest_n = 0;
+                            } else {
+                                step_df_res = try df.draftStepWithLimit(
+                                    cur_tok,
+                                    target_shared,
+                                    if (greedy) null else req.sampling,
+                                    if (greedy) null else &spec_rng,
+                                    eff_dl,
+                                );
+                            }
+                            const avail_df = @min(step_df_res.len, eff_dl);
+                            k = if (greedy)
+                                df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, cur_pos, eff_dl)
+                            else
+                                df_k_ctrl.resolveStochasticVerifyKForContext(&step_df_res, avail_df, cur_pos, eff_dl);
+                            if (k > 0) {
+                                @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
+                                step_used_dflash2 = true;
+                                step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
+                            } else {
+                                df_k_ctrl.recordEarlyExit(df_cap);
+                            }
+                        }
+                    }
+                },
+                .cascade => |c| {
+                    if (!step_used_header_cache and main_suf_seeded) {
+                        const suf_cap = @min(step_max_k, c.suffix.config.max_draft);
+                        const cascade_min_suf = df_k_ctrl.adaptiveCascadeMinSuffixForContext(c.min_suffix_draft, cur_pos, c.dflash2.ring_cap);
+                        const min_suf = @max(cascade_min_suf, c.suffix.config.min_draft);
+                        const prop = if (suf_cap >= min_suf)
+                            c.suffix.propose(suf_cap)
+                        else
+                            generation.SuffixProposal{};
+                        if (prop.shouldUse() and prop.len >= cascade_min_suf and spec_ctrl.allowSuffixProposal(prop.len)) {
+                            k = prop.len;
+                            @memcpy(draft_toks[0..k], prop.slice());
+                            step_used_suffix = true;
+                        }
+                    }
+                    if (!step_used_header_cache and !step_used_suffix) {
+                        const can_hybrid_mtp = hybrid_mtp_opt != null and have_mtp_seed_hidden and
+                            hybrid_mtp_opt.?.pos + pending_mtp_refresh.count < hybrid_mtp_opt.?.max_seq;
+                        if (df_k_ctrl.shouldUseMtpWithPrefill(can_hybrid_mtp, cur_pos, hybrid_mtp_prefilled)) {
+                            const hm = hybrid_mtp_opt.?;
+                            if (!last_step_used_mtp and !hybrid_mtp_prefilled) {
+                                hm.reset();
+                                pending_mtp_refresh.count = 0;
+                            }
+                            hm.draft_vocab_window = df_vocab_ctrl.currentWindow().prefix_len;
+                            const rf_slots = pending_mtp_refresh.count;
+                            const mtp_k = @min(df_k_ctrl.recommendMtpK(step_max_k), hm.max_seq - (hm.pos + rf_slots));
+                            if (mtp_k > 0) {
+                                const seed_hid: metal.BufferSlice = if (use_saved_mtp_seed)
+                                    hm.savedSeedHiddenSlice().?
+                                else blk: {
+                                    const hid_row: usize = if (seed_from_prefill)
+                                        switch (target) {
+                                            .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                            .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                        }
+                                    else
+                                        seed_hidden_row;
+                                    break :blk target.lastHiddenSlice(hid_row, hm.use_normed_target_hidden);
+                                };
+                                const eff_pos = target.effectiveRopePos();
+                                mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
+                                const rf_opt: ?qwen38.drafter.MtpPendingRefresh = if (last_step_used_mtp and rf_slots > 0) pending_mtp_refresh else null;
+                                if (try hm.draftCoarse2ChainZeroDrift(
+                                    cur_tok,
+                                    seed_hid,
+                                    mtp_rope_base,
+                                    @min(mtp_k, qwen38.drafter.MAX_MTP_CHAIN_K),
+                                    req.sampling,
+                                    &spec_rng,
+                                    if (greedy) 0.15 else 0.08,
+                                    if (greedy) 0.06 else 0.03,
+                                    df_vocab_ctrl.currentWindow(),
+                                    rf_opt,
+                                )) |c2_res| {
+                                    pending_mtp_refresh.count = 0;
+                                    step_mtp_res = c2_res;
+                                    k = c2_res.len;
+                                    mtp_saved_pos = c2_res.saved_pos;
+                                    @memcpy(draft_toks[0..k], c2_res.tokens[0..k]);
+                                    step_used_mtp = true;
+                                    step_used_mtp_zero_drift = true;
+                                    step_mtp_ptr = hm;
+                                    step_has_mtp_sparse = (!greedy);
+                                } else {
+                                    pending_mtp_refresh.count = 0;
                                     mtp_saved_pos = try hm.draftKWithScratch(
                                         self.allocator,
                                         cur_tok,
@@ -3717,7 +4454,10 @@ pub const Q38pServeEngine = struct {
                                 );
                             }
                             const avail_df = @min(step_df_res.len, eff_dl);
-                            k = df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, cur_pos, eff_dl);
+                            k = if (greedy)
+                                df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, cur_pos, eff_dl)
+                            else
+                                df_k_ctrl.resolveStochasticVerifyKForContext(&step_df_res, avail_df, cur_pos, eff_dl);
                             if (k > 0) {
                                 @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
                                 step_used_dflash2 = true;
@@ -3741,7 +4481,7 @@ pub const Q38pServeEngine = struct {
 
             // Drafter deferred: step target 1 token directly and defer 1-token tap stash to next step.
             if (k == 0) {
-                pending_mtp_bridge = null;
+                pending_mtp_refresh.count = 0;
                 var next_tok: u32 = undefined;
                 var lp: ?generation.TokenLogprob = null;
                 if (can_fast_greedy) {
@@ -3768,7 +4508,9 @@ pub const Q38pServeEngine = struct {
                 if (df_opt != null) {
                     pending_df_ingest_n = 1;
                 }
-                if (suf_opt) |s| try s.appendToken(next_tok);
+                if (main_suf_seeded) {
+                    if (suf_opt) |s| try s.appendToken(next_tok);
+                }
                 cur_tok = next_tok;
                 try req.emitter.push(cur_tok, lp);
                 tokens_emitted += 1;
@@ -3778,8 +4520,17 @@ pub const Q38pServeEngine = struct {
                 think_tracker.observeEmitted(cur_tok);
                 seed_hidden_row = 0;
                 seed_from_prefill = false;
+                use_saved_mtp_seed = false;
                 have_mtp_seed_hidden = true;
                 last_step_used_mtp = false;
+                step_idx += 1;
+                if (!main_suf_seeded and tokens_emitted < req.max_new_tokens) {
+                    if (suf_opt) |s| {
+                        try seedSuffixPrompt(s, eff_prompt, main_suf_cap);
+                        try s.appendToken(cur_tok);
+                        main_suf_seeded = true;
+                    }
+                }
                 if (eos_opt) |eos| {
                     if (cur_tok == eos) {
                         stop_reason = .eos;
@@ -3804,13 +4555,14 @@ pub const Q38pServeEngine = struct {
                         &tokens_emitted,
                         if (has_images) null else &self.committed_tokens,
                         df_opt,
-                        suf_opt,
+                        if (main_suf_seeded) suf_opt else null,
                         has_penalties,
                         &penalty_state,
                         proc_opt,
                     );
                     if (drafter == .mtp) drafter.mtp.reset();
                     if (hybrid_mtp_opt) |hm| hm.reset();
+                    hybrid_mtp_prefilled = false;
                 }
                 continue;
             }
@@ -4023,7 +4775,9 @@ pub const Q38pServeEngine = struct {
                 burst_len += 1;
                 emitted_drafts += 1;
                 df_vocab_ctrl.observeToken(tok);
-                if (suf_opt) |s| try s.appendToken(tok);
+                if (main_suf_seeded) {
+                    if (suf_opt) |s| try s.appendToken(tok);
+                }
                 think_tracker.observeEmitted(tok);
                 if (eos_opt) |eos| {
                     if (tok == eos) {
@@ -4047,7 +4801,14 @@ pub const Q38pServeEngine = struct {
             }
 
             if (step_mtp_ptr) |m| {
-                if (outcome.all_accepted and !stop_in_drafts) {
+                if (step_used_mtp_zero_drift) {
+                    pending_mtp_refresh.count = emitted_drafts;
+                    if (emitted_drafts > 0) {
+                        @memcpy(pending_mtp_refresh.tokens[0..emitted_drafts], draft_toks[0..emitted_drafts]);
+                        pending_mtp_refresh.hiddens = target.lastHiddenSlice(0, m.use_normed_target_hidden);
+                        pending_mtp_refresh.base_rope_pos = mtp_rope_base + 1;
+                    }
+                } else if (outcome.all_accepted and !stop_in_drafts) {
                     var will_stop = (tokens_emitted + commit_n) >= req.max_new_tokens or (m.pos >= m.max_seq);
                     if (!will_stop) {
                         if (eos_opt) |eos| {
@@ -4055,18 +4816,15 @@ pub const Q38pServeEngine = struct {
                         }
                     }
                     if (!will_stop) {
-                        pending_mtp_bridge = .{
-                            .token_id = draft_toks[k - 1],
-                            .hidden = target.lastHiddenSlice(k - 1, m.use_normed_target_hidden),
-                            .rope_pos = mtp_rope_base + k,
-                        };
+                        try m.stepKvOnlyFromGpuHidden(draft_toks[k - 1], target.lastHiddenSlice(k - 1, m.use_normed_target_hidden), mtp_rope_base + k);
                     }
+                    pending_mtp_refresh.count = 0;
                 } else {
-                    pending_mtp_bridge = null;
+                    pending_mtp_refresh.count = 0;
                     m.rollbackTo(mtp_saved_pos + commit_n);
                 }
             } else {
-                pending_mtp_bridge = null;
+                pending_mtp_refresh.count = 0;
             }
             if (df_opt != null) {
                 pending_df_ingest_n = commit_n;
@@ -4087,14 +4845,30 @@ pub const Q38pServeEngine = struct {
                 cur_tok = bonus_tok;
                 df_vocab_ctrl.observeToken(cur_tok);
                 if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
-                if (suf_opt) |s| try s.appendToken(cur_tok);
+                if (main_suf_seeded) {
+                    if (suf_opt) |s| try s.appendToken(cur_tok);
+                }
                 think_tracker.observeEmitted(cur_tok);
                 seed_hidden_row = outcome.accepted_count;
                 seed_from_prefill = false;
+                use_saved_mtp_seed = false;
                 have_mtp_seed_hidden = true;
                 if (eos_opt) |eos| {
                     if (cur_tok == eos) {
                         stop_reason_step = .eos;
+                    }
+                }
+            }
+
+            // Record Step-1 greedy header burst (`<think>\n` + opening tokens) onto `prefill_end_slot`
+            // so warm exact repeats replay those tokens as a 0.00 ms Tier-0 header draft!
+            if (step_idx == 0 and can_fast_greedy and !has_exact_cached_logits and burst_len > 0) {
+                if (prefill_end_slot) |pes| {
+                    const pslot = &self.prefix_slots[pes];
+                    if (pslot.valid) {
+                        const h_len = @min(burst_len, MAX_PREFIX_HEADER_STEPS);
+                        @memcpy(pslot.header_tokens[0..h_len], burst_toks[0..h_len]);
+                        pslot.header_len = h_len;
                     }
                 }
             }
@@ -4106,6 +4880,16 @@ pub const Q38pServeEngine = struct {
             );
             tokens_emitted += burst_len;
             self.total_tokens_emitted += burst_len;
+            step_idx += 1;
+
+            if (!main_suf_seeded and stop_reason_step == null and tokens_emitted < req.max_new_tokens) {
+                if (suf_opt) |s| {
+                    try seedSuffixPrompt(s, eff_prompt, main_suf_cap);
+                    try s.appendTokens(verify_batch[0..commit_n]);
+                    if (!stop_in_drafts) try s.appendToken(cur_tok);
+                    main_suf_seeded = true;
+                }
+            }
 
             if (stop_reason_step) |sr| {
                 stop_reason = sr;
@@ -4138,23 +4922,25 @@ pub const Q38pServeEngine = struct {
                     &tokens_emitted,
                     if (has_images) null else &self.committed_tokens,
                     df_opt,
-                    suf_opt,
+                    if (main_suf_seeded) suf_opt else null,
                     has_penalties,
                     &penalty_state,
                     proc_opt,
                 );
                 if (drafter == .mtp) drafter.mtp.reset();
                 if (hybrid_mtp_opt) |hm| hm.reset();
-                pending_mtp_bridge = null;
+                hybrid_mtp_prefilled = false;
+                pending_mtp_refresh.count = 0;
                 seed_hidden_row = 0;
                 seed_from_prefill = false;
+                use_saved_mtp_seed = false;
                 have_mtp_seed_hidden = true;
                 last_step_used_mtp = false;
             }
         }
 
-        // Explicitly flush stashed + pending DFlash-2 taps before saving the decode-end checkpoint
-        // so next-turn warm TTFT reuses the entire turn-1 answer with zero re-prefill!
+        // Explicitly flush stashed + pending DFlash-2 taps & pending MTP exact KV refresh before
+        // saving the decode-end checkpoint so next-turn warm TTFT reuses turn-1 with zero drift!
         if (df_opt) |df| {
             if (df.stashed_tap_count > 0) {
                 try df.flushStashedTargetContextGpu();
@@ -4164,6 +4950,18 @@ pub const Q38pServeEngine = struct {
                 try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
                 pending_df_ingest_n = 0;
             }
+        }
+        if (pending_mtp_refresh.count > 0) {
+            if (self.mtp_session) |*ms| {
+                if (ms.pos + pending_mtp_refresh.count <= ms.max_seq) {
+                    ms.ingestKvOnlyBatch(
+                        pending_mtp_refresh.tokens[0..pending_mtp_refresh.count],
+                        pending_mtp_refresh.hiddens,
+                        pending_mtp_refresh.base_rope_pos,
+                    ) catch {};
+                }
+            }
+            pending_mtp_refresh.count = 0;
         }
         if (!has_images and stop_reason != .cancelled and self.committed_valid and
             self.committed_tokens.items.len == target.pos() and
@@ -4191,11 +4989,20 @@ pub const Q38pServeEngine = struct {
                 }
                 if (best_shared) |bs| prot_b = bs;
             }
+            const end_mtp_seed: ?metal.BufferSlice = if (self.mtp_session) |*ms|
+                (if (have_mtp_seed_hidden and !use_saved_mtp_seed)
+                    target.lastHiddenSlice(seed_hidden_row, ms.use_normed_target_hidden)
+                else
+                    ms.savedSeedHiddenSlice())
+            else
+                null;
             _ = try self.savePrefixSlotWithOptionalLogits(
                 target,
                 df_opt,
                 self.committed_tokens.items,
                 null,
+                null,
+                end_mtp_seed,
                 prot_a,
                 prot_b,
             );
@@ -4763,8 +5570,9 @@ pub const Q38pContinuousBatch = struct {
         mtp_ctrl: Q38MtpController = .{},
         has_df_state: bool = false,
         has_mtp_state: bool = false,
-        mtp_bridge_tok: ?u32 = null,
-        mtp_bridge_rope: usize = 0,
+        mtp_deferred_seed_row: ?usize = null,
+        mtp_deferred_refresh: qwen38.drafter.MtpBatchPendingRefresh = .{},
+        mtp_needs_boundary_bridge: bool = false,
         exact_hit_slot: ?usize = null,
         cached_tokens: usize = 0,
         prefill_off: usize = 0,
@@ -4787,6 +5595,7 @@ pub const Q38pContinuousBatch = struct {
 
     pub fn init(engine: *Q38pServeEngine) !Q38pContinuousBatch {
         if (!engine.supportsContinuousBatching()) return error.InvalidConfig;
+        try engine.ensureWarmupReady();
         var batch = Q38pContinuousBatch{ .engine = engine };
         if (batch.activeDFlash2()) |df| {
             const raw_taps = df.weights.config.targetLayers();
@@ -4871,7 +5680,9 @@ pub const Q38pContinuousBatch = struct {
     }
 
     fn useSuffix(self: *const Q38pContinuousBatch) bool {
-        return self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .cascade;
+        return self.engine.config.draft_mode == .suffix or
+            self.engine.config.draft_mode == .cascade or
+            self.engine.config.draft_mode == .mtp;
     }
 
     fn releaseSlot(self: *Q38pContinuousBatch, slot_idx: usize) void {
@@ -4883,7 +5694,9 @@ pub const Q38pContinuousBatch = struct {
         sl.committed_tokens = .empty;
         if (sl.suffix) |*suf| suf.deinit();
         sl.suffix = null;
-        sl.mtp_bridge_tok = null;
+        sl.mtp_deferred_seed_row = null;
+        sl.mtp_deferred_refresh.count = 0;
+        sl.mtp_needs_boundary_bridge = false;
         sl.has_mtp_state = false;
         sl.phase = .empty;
         sl.user_ctx = null;
@@ -4934,6 +5747,40 @@ pub const Q38pContinuousBatch = struct {
         }
     }
 
+    fn flushPendingMtpBatch(self: *Q38pContinuousBatch) !void {
+        const ms = self.activeMtp() orelse return;
+        const sess = &self.engine.hybrid_session.?;
+        var f_slots: [MAX_BATCH_SLOTS]usize = undefined;
+        var f_seeds: [MAX_BATCH_SLOTS]?usize = undefined;
+        var f_refs: [MAX_BATCH_SLOTS]qwen38.drafter.MtpBatchPendingRefresh = undefined;
+        var f_extra_toks: [MAX_BATCH_SLOTS]?u32 = @splat(null);
+        var f_extra_ropes: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var n_f: usize = 0;
+        for (0..MAX_BATCH_SLOTS) |si| {
+            const sl = &self.slots[si];
+            if (sl.phase == .empty or !sl.has_mtp_state) continue;
+            if (sl.mtp_deferred_seed_row == null and sl.mtp_deferred_refresh.count == 0) continue;
+            f_slots[n_f] = si;
+            f_seeds[n_f] = sl.mtp_deferred_seed_row;
+            f_refs[n_f] = sl.mtp_deferred_refresh;
+            n_f += 1;
+        }
+        if (n_f == 0) return;
+        try ms.flushBatchSlotDeferredRefreshAndSeeds(
+            sess.batchVerifyNormedBuffer(),
+            f_slots[0..n_f],
+            f_seeds[0..n_f],
+            f_refs[0..n_f],
+            f_extra_toks[0..n_f],
+            f_extra_ropes[0..n_f],
+        );
+        for (0..n_f) |i| {
+            const sl = &self.slots[f_slots[i]];
+            sl.mtp_deferred_seed_row = null;
+            sl.mtp_deferred_refresh.count = 0;
+        }
+    }
+
     /// Adopts a single-stream request handed over mid-decode into `handover.slot_idx`.
     pub fn adoptHandover(
         self: *Q38pContinuousBatch,
@@ -4948,7 +5795,8 @@ pub const Q38pContinuousBatch = struct {
         if (self.useSuffix()) {
             var suf = try generation.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = 15 });
             errdefer suf.deinit();
-            try suf.appendTokens(handover.req.prompt);
+            const suf_cap: usize = if (self.engine.config.draft_mode == .suffix) SUFFIX_PROMPT_SEED_CAP_ONLY else SUFFIX_PROMPT_SEED_CAP_SPEC;
+            try seedSuffixPrompt(&suf, handover.req.prompt, suf_cap);
             try suf.appendToken(handover.next_tok);
             suf_opt = suf;
         }
@@ -4973,8 +5821,9 @@ pub const Q38pContinuousBatch = struct {
             .df_k_ctrl = handover.df_k_ctrl,
             .has_df_state = (self.activeDFlash2() != null),
             .has_mtp_state = handover.has_mtp_state and (self.activeMtp() != null),
-            .mtp_bridge_tok = null,
-            .mtp_bridge_rope = 0,
+            .mtp_deferred_seed_row = null,
+            .mtp_deferred_refresh = .{},
+            .mtp_needs_boundary_bridge = false,
             .exact_hit_slot = null,
             .cached_tokens = handover.cached_tokens,
             .prefill_off = handover.req.prompt.len,
@@ -4990,7 +5839,7 @@ pub const Q38pContinuousBatch = struct {
     }
 
     /// Validates and admits a text-only request into the first free batch slot (phase = `.prefilling`),
-    /// restoring any matching self-contained prefix checkpoint (`GDN + Full-Attn KV + DFlash-2`) via O(1) GPU blit!
+    /// restoring any matching self-contained prefix checkpoint (`GDN + Full-Attn KV + DFlash-2 + MTP`) via O(1) GPU blit!
     pub fn admitRequest(self: *Q38pContinuousBatch, req: Q38pRunRequest, user_ctx: *anyopaque) !usize {
         if (req.prompt.len == 0) return error.EmptyPrompt;
         if (req.preprocessed_images.len > 0) return error.InvalidConfig;
@@ -5021,7 +5870,8 @@ pub const Q38pContinuousBatch = struct {
         if (self.useSuffix()) {
             var suf = try generation.AdaptiveSuffixDrafter.init(self.engine.allocator, .{ .max_draft = 15 });
             errdefer suf.deinit();
-            try suf.appendTokens(req.prompt);
+            const suf_cap: usize = if (self.engine.config.draft_mode == .suffix) SUFFIX_PROMPT_SEED_CAP_ONLY else SUFFIX_PROMPT_SEED_CAP_SPEC;
+            try seedSuffixPrompt(&suf, req.prompt, suf_cap);
             suf_opt = suf;
         }
 
@@ -5070,37 +5920,102 @@ pub const Q38pContinuousBatch = struct {
         var has_df_state = (df_opt != null);
         const mtp_opt = self.activeMtp();
         var has_mtp_state = false;
+        var mtp_needs_bridge = false;
 
         if (best_ck) |ci| {
-            try sess.restorePrefixCheckpointToBatchSlot(si, ci);
+            const want_df_restore = if (df_opt) |df| (df.prefixCheckpointPosAt(ci) == best_len) else false;
+            const want_mtp_restore = if (mtp_opt) |ms| blk: {
+                if (ms.prefixCheckpointPosAt(ci)) |mp| {
+                    break :blk (mp == best_len -| 1 or mp == best_len);
+                }
+                break :blk false;
+            } else false;
+
+            const Hyb = qwen38.Qwen38HybridPhotonSession;
+            const DfS = qwen38.dflash2.DFlash2MetalSession;
+            var restored_m = false;
+            if (comptime @hasDecl(Hyb, "encodeRestorePrefixCheckpointToBatchSlot") and @hasDecl(DfS, "encodeRestorePrefixCheckpointToBatchSlot")) {
+                var cmd = try self.engine.device.beginCommandBuffer();
+                defer cmd.deinit();
+                var blit = try cmd.beginBlitEncoder();
+                errdefer blit.end();
+                try sess.encodeRestorePrefixCheckpointToBatchSlot(si, ci, &blit);
+                var df_enc_ok = false;
+                if (want_df_restore) {
+                    df_enc_ok = df_opt.?.encodeRestorePrefixCheckpointToBatchSlot(ci, si, &blit) catch false;
+                }
+                if (want_mtp_restore) {
+                    restored_m = mtp_opt.?.encodeRestorePrefixCheckpointToBatchSlot(ci, si, &blit) catch false;
+                }
+                blit.end();
+                _ = try cmd.commitAndWait(null, "q38p_admit_restore_fused");
+                sess.finishRestorePrefixCheckpointToBatchSlot(si, ci);
+                if (df_enc_ok) {
+                    df_opt.?.finishRestorePrefixCheckpointToBatchSlot(ci, si);
+                } else if (df_opt) |df| {
+                    if (req.prompt.len - best_len >= df.ring_cap) {
+                        try df.resetBatchSlot(si);
+                        try df.advanceBatchSlotContextLen(si, best_len);
+                    } else {
+                        try df.resetBatchSlot(si);
+                        has_df_state = false;
+                    }
+                }
+                if (restored_m) {
+                    mtp_opt.?.finishRestorePrefixCheckpointToBatchSlot(ci, si);
+                }
+            } else {
+                try sess.restorePrefixCheckpointToBatchSlot(si, ci);
+                if (df_opt) |df| {
+                    if (want_df_restore) {
+                        df.restorePrefixCheckpointToBatchSlot(ci, si) catch {
+                            try df.resetBatchSlot(si);
+                            has_df_state = false;
+                        };
+                    } else if (req.prompt.len - best_len >= df.ring_cap) {
+                        try df.resetBatchSlot(si);
+                        try df.advanceBatchSlotContextLen(si, best_len);
+                    } else {
+                        try df.resetBatchSlot(si);
+                        has_df_state = false;
+                    }
+                }
+                if (mtp_opt) |ms| {
+                    restored_m = if (want_mtp_restore)
+                        (ms.restorePrefixCheckpointToBatchSlot(ci, si) catch false)
+                    else
+                        false;
+                }
+            }
             errdefer sess.releaseBatchSlot(si);
+
             try committed.appendSlice(self.engine.allocator, req.prompt[0..best_len]);
             self.engine.prefix_slots[ci].last_used_seq = self.engine.nextPrefixSeq();
             cached_toks = best_len;
             if (best_exact) exact_slot = ci;
             self.engine.prefix_reuse_hits += 1;
             self.engine.total_cached_prompt_tokens += cached_toks;
-            if (df_opt) |df| {
-                if (df.prefixCheckpointPosAt(ci) == best_len) {
-                    df.restorePrefixCheckpointToBatchSlot(ci, si) catch {
-                        try df.resetBatchSlot(si);
-                        has_df_state = false;
-                    };
-                } else if (req.prompt.len - best_len >= df.ring_cap) {
-                    try df.resetBatchSlot(si);
-                    try df.advanceBatchSlotContextLen(si, best_len);
-                } else {
-                    try df.resetBatchSlot(si);
-                    has_df_state = false;
-                }
-            }
+
             if (mtp_opt) |ms| {
-                const restored_m = if (ms.prefixCheckpointPosAt(ci) == best_len)
-                    (ms.restorePrefixCheckpointToBatchSlot(ci, si) catch false)
-                else
-                    false;
-                if (!restored_m) try ms.resetBatchSlot(si);
-                has_mtp_state = false;
+                if (restored_m) {
+                    const has_seed = ms.prefixCheckpointHasSeedAt(ci);
+                    if (best_exact) {
+                        has_mtp_state = has_seed;
+                    } else if (ms.batchSlotPos(si) == best_len -| 1) {
+                        if (has_seed) {
+                            has_mtp_state = true;
+                            mtp_needs_bridge = true;
+                        } else {
+                            try ms.resetBatchSlot(si);
+                            has_mtp_state = false;
+                        }
+                    } else {
+                        has_mtp_state = true;
+                    }
+                } else {
+                    try ms.resetBatchSlot(si);
+                    has_mtp_state = false;
+                }
             }
         } else {
             try sess.resetBatchSlot(si);
@@ -5128,8 +6043,9 @@ pub const Q38pContinuousBatch = struct {
             .df_vocab_ctrl = df_vctrl,
             .has_df_state = has_df_state,
             .has_mtp_state = has_mtp_state,
-            .mtp_bridge_tok = null,
-            .mtp_bridge_rope = 0,
+            .mtp_deferred_seed_row = null,
+            .mtp_deferred_refresh = .{},
+            .mtp_needs_boundary_bridge = mtp_needs_bridge,
             .exact_hit_slot = exact_slot,
             .cached_tokens = cached_toks,
             .prefill_off = cached_toks,
@@ -5152,6 +6068,23 @@ pub const Q38pContinuousBatch = struct {
         const sess = &self.engine.hybrid_session.?;
         const toks = sl.committed_tokens.items;
         if (toks.len == 0 or toks.len != sess.batchSlotPos(slot_idx)) return;
+
+        if (sl.mtp_deferred_seed_row != null or sl.mtp_deferred_refresh.count > 0) {
+            if (self.activeMtp()) |ms| {
+                const extra_t = [_]?u32{null};
+                const extra_r = [_]usize{0};
+                ms.flushBatchSlotDeferredRefreshAndSeeds(
+                    sess.batchVerifyNormedBuffer(),
+                    &.{slot_idx},
+                    &.{sl.mtp_deferred_seed_row},
+                    &.{sl.mtp_deferred_refresh},
+                    &extra_t,
+                    &extra_r,
+                ) catch {};
+                sl.mtp_deferred_seed_row = null;
+                sl.mtp_deferred_refresh.count = 0;
+            }
+        }
 
         if (self.engine.findExactPrefixSlot(toks)) |existing_idx| {
             const pslot = &self.engine.prefix_slots[existing_idx];
@@ -5189,20 +6122,52 @@ pub const Q38pContinuousBatch = struct {
 
         const protect_idx: ?usize = if (longest_idx != null and toks.len < longest_len) longest_idx else null;
         const dst_slot = self.engine.pickSavePrefixSlot2(protect_idx, null);
-        const saved_ok = try sess.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot);
-        if (!saved_ok) return;
-
+        const Hyb = qwen38.Qwen38HybridPhotonSession;
+        const DfS = qwen38.dflash2.DFlash2MetalSession;
+        var saved_ok = false;
         var df_saved = false;
-        if (self.activeDFlash2()) |df| {
-            if (sl.has_df_state and df.batchSlotCtxLen(slot_idx) == toks.len) {
-                df_saved = df.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot) catch false;
+        if (comptime @hasDecl(Hyb, "encodeSavePrefixCheckpointFromBatchSlot") and @hasDecl(DfS, "encodeSavePrefixCheckpointFromBatchSlot")) {
+            var cmd = try self.engine.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            saved_ok = try sess.encodeSavePrefixCheckpointFromBatchSlot(slot_idx, dst_slot, &blit);
+            var mtp_saved = false;
+            if (saved_ok) {
+                if (self.activeDFlash2()) |df| {
+                    if (sl.has_df_state and df.batchSlotCtxLen(slot_idx) == toks.len) {
+                        df_saved = df.encodeSavePrefixCheckpointFromBatchSlot(slot_idx, dst_slot, &blit) catch false;
+                    }
+                }
+                if (self.activeMtp()) |ms| {
+                    if (ms.batchSlotPos(slot_idx) > 0 and ms.batchSlotPos(slot_idx) <= toks.len) {
+                        mtp_saved = ms.encodeSavePrefixCheckpointFromBatchSlot(slot_idx, dst_slot, &blit, sl.has_mtp_state) catch false;
+                    }
+                }
+            }
+            blit.end();
+            if (saved_ok) {
+                _ = try cmd.commitAndWait(null, "q38p_save_batch_ckpt_fused");
+                sess.finishSavePrefixCheckpointFromBatchSlot(dst_slot);
+                if (df_saved) self.activeDFlash2().?.finishSavePrefixCheckpointFromBatchSlot(dst_slot);
+                if (mtp_saved) self.activeMtp().?.finishSavePrefixCheckpointFromBatchSlot(dst_slot);
+            }
+        } else {
+            saved_ok = try sess.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot);
+            if (saved_ok) {
+                if (self.activeDFlash2()) |df| {
+                    if (sl.has_df_state and df.batchSlotCtxLen(slot_idx) == toks.len) {
+                        df_saved = df.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot) catch false;
+                    }
+                }
+                if (self.activeMtp()) |ms| {
+                    if (ms.batchSlotPos(slot_idx) > 0 and ms.batchSlotPos(slot_idx) <= toks.len) {
+                        _ = ms.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot) catch false;
+                    }
+                }
             }
         }
-        if (self.activeMtp()) |ms| {
-            if (ms.batchSlotPos(slot_idx) > 0 and ms.batchSlotPos(slot_idx) <= toks.len) {
-                _ = ms.savePrefixCheckpointFromBatchSlot(slot_idx, dst_slot) catch false;
-            }
-        }
+        if (!saved_ok) return;
 
         const pslot = &self.engine.prefix_slots[dst_slot];
         pslot.tokens.clearRetainingCapacity();
@@ -5214,9 +6179,13 @@ pub const Q38pContinuousBatch = struct {
             }
             @memcpy(pslot.prefill_logits, lg);
             pslot.has_prefill_logits = true;
+            pslot.first_argmax = argmaxSliceF32(lg);
+            pslot.has_first_argmax = true;
         } else {
             pslot.has_prefill_logits = false;
+            pslot.has_first_argmax = false;
         }
+        pslot.header_len = 0;
         pslot.valid = true;
         pslot.df_valid = df_saved;
         pslot.last_used_seq = self.engine.nextPrefixSeq();
@@ -5361,6 +6330,7 @@ pub const Q38pContinuousBatch = struct {
         }
         if (n_pref == 0) return fin_count;
         try self.flushPendingBatchIngest();
+        try self.flushPendingMtpBatch();
 
         const sess = &self.engine.hybrid_session.?;
         const df_opt = self.activeDFlash2();
@@ -5462,6 +6432,36 @@ pub const Q38pContinuousBatch = struct {
 
         // Packed KV-only MTP prompt prefill + final seed hidden capture (0 extra target passes!)
         if (self.activeMtp()) |ms| {
+            // Bridge any strict-prefix restored slots' boundary token `(prompt[st_off], sl.seed_hidden)`
+            // so `ms.batchSlotPos(si) == st_off` before running `prefillBatchSlotsKv`!
+            var br_sids: [MAX_BATCH_SLOTS]usize = undefined;
+            var br_seeds: [MAX_BATCH_SLOTS]?usize = @splat(null);
+            var br_refs: [MAX_BATCH_SLOTS]qwen38.drafter.MtpBatchPendingRefresh = @splat(.{});
+            var br_etoks: [MAX_BATCH_SLOTS]?u32 = @splat(null);
+            var br_eropes: [MAX_BATCH_SLOTS]usize = @splat(0);
+            var n_br: usize = 0;
+            for (0..n_pref) |bi| {
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                if (sl.mtp_needs_boundary_bridge and start_offs[bi] > 0 and ms.batchSlotPos(si) == start_offs[bi] - 1) {
+                    br_sids[n_br] = si;
+                    br_etoks[n_br] = sl.req.prompt[start_offs[bi]];
+                    br_eropes[n_br] = start_offs[bi] - 1;
+                    n_br += 1;
+                    sl.mtp_needs_boundary_bridge = false;
+                }
+            }
+            if (n_br > 0) {
+                try ms.flushBatchSlotDeferredRefreshAndSeeds(
+                    null,
+                    br_sids[0..n_br],
+                    br_seeds[0..n_br],
+                    br_refs[0..n_br],
+                    br_etoks[0..n_br],
+                    br_eropes[0..n_br],
+                );
+            }
+
             if (sess.mtp_prefill_normed_buf) |*h_buf| {
                 if (sess.mtp_prefill_rows >= used_m) {
                     var mtp_sids: [MAX_BATCH_SLOTS]usize = undefined;
@@ -5484,7 +6484,8 @@ pub const Q38pContinuousBatch = struct {
                             seed_srows[n_seed_save] = row_offs[bi] + take - 1;
                             n_seed_save += 1;
                             sl.has_mtp_state = true;
-                            sl.mtp_bridge_tok = null;
+                            sl.mtp_deferred_seed_row = null;
+                            sl.mtp_deferred_refresh.count = 0;
                         }
                         if (ms.batchSlotPos(si) == st_off) {
                             if (!comp_lg[bi]) {
@@ -5564,9 +6565,11 @@ pub const Q38pContinuousBatch = struct {
             if (sl.req.think_budget) |tb| {
                 if (sl.in_think and sl.think_tokens_emitted >= tb.max_thinking_tokens and tb.close_tokens.len > 0) {
                     try self.flushPendingBatchIngest();
+                    try self.flushPendingMtpBatch();
                     sl.in_think = false;
                     sl.think_forced_close = true;
-                    sl.mtp_bridge_tok = null;
+                    sl.mtp_deferred_seed_row = null;
+                    sl.mtp_deferred_refresh.count = 0;
                     sl.has_mtp_state = false;
                     if (self.activeMtp()) |ms| ms.resetBatchSlot(si) catch {};
                     _ = try sess.prefillSlotChunk(si, &.{sl.next_tok}, false);
@@ -5628,18 +6631,19 @@ pub const Q38pContinuousBatch = struct {
 
         if (b_len == 0) return fin_count;
 
-        // 1. Per-slot draft planning (Tier-1 Suffix + Tier-2 Batched DFlash-2)
-        // Pack all `b_len` slots cleanly into ONE `BM = 64` W8A8 NAX weight sweep:
-        // B=2 -> k<=15 (M=32, Narrow 16x32), B=4 -> k<=15 (M=64, Layout-S),
-        // B=6 -> k<=9 (M=60, Layout-S), B=8 -> k<=7 (M=64, Layout-S + native B=8 DFlash-2).
-        const global_k_cap: usize = @max(
-            @as(usize, 1),
-            @min(qwen38.Qwen38HybridPhotonSession.MAX_BATCH_VERIFY_M - 1, (@as(usize, 64) / b_len) -| 1),
-        );
+        // 1. Per-slot draft planning with dynamic 64-row NAX verify budget allocation
+        //    proportional to each slot's empirical acceptance EMA (`ema_df_accepted` / `ema_mtp_accepted`).
+        const per_slot_hard_k: usize = qwen38.Qwen38HybridPhotonSession.MAX_BATCH_VERIFY_M - 1;
+        const total_draft_budget: usize = @as(usize, 64) -| b_len;
 
         var verify_bufs: [MAX_BATCH_SLOTS][qwen38.Qwen38HybridPhotonSession.MAX_BATCH_VERIFY_M]u32 = undefined;
         var slot_k: [MAX_BATCH_SLOTS]usize = @splat(0);
-        var slot_max_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_want_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_alloc_k: [MAX_BATCH_SLOTS]usize = @splat(0);
+        var slot_weight: [MAX_BATCH_SLOTS]f32 = @splat(1.0);
+        var slot_want_suffix: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_want_df: [MAX_BATCH_SLOTS]bool = @splat(false);
+        var slot_want_mtp: [MAX_BATCH_SLOTS]bool = @splat(false);
         var slot_df_cap: [MAX_BATCH_SLOTS]usize = @splat(0);
         var slot_df_eff_dl: [MAX_BATCH_SLOTS]usize = @splat(0);
         var slot_used_df: [MAX_BATCH_SLOTS]bool = @splat(false);
@@ -5648,6 +6652,126 @@ pub const Q38pContinuousBatch = struct {
         var slot_mtp_cap: [MAX_BATCH_SLOTS]usize = @splat(0);
         var slot_mtp_rope_base: [MAX_BATCH_SLOTS]usize = @splat(0);
         var slot_mtp_res: [MAX_BATCH_SLOTS]qwen38.drafter.MtpChainDraftResult = undefined;
+
+        const mtp_depth_cap: usize = if (b_len == 1)
+            @as(usize, 8)
+        else if (b_len <= 4)
+            @as(usize, 6)
+        else
+            @as(usize, 5);
+
+        var sum_want_k: usize = 0;
+        var sum_weight: f32 = 0.0;
+        for (0..b_len) |bi| {
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
+            verify_bufs[bi][0] = sl.next_tok;
+            slot_mtp_rope_base[bi] = sess.batchSlotPos(si) -| 1;
+
+            const can_spec = (sl.req.mask == null) and !sl.req.return_logprobs and
+                (self.engine.config.draft_mode == .mtp or self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
+            if (!can_spec) continue;
+
+            const rem_gen = sl.req.max_new_tokens - sl.emitted;
+            const rem_ctx = (sess.max_seq - 1) -| sess.batchSlotPos(si);
+            var cap = @min(per_slot_hard_k, @min(rem_gen, rem_ctx) -| 1);
+            if (sl.req.think_budget) |tb| {
+                if (sl.in_think) {
+                    const rem_think = tb.max_thinking_tokens -| sl.think_tokens_emitted;
+                    cap = @min(cap, rem_think);
+                }
+            }
+            if (cap == 0) continue;
+
+            // Tier 1: SuffixDecoding (zero GPU cost)
+            var got_suffix = false;
+            if (sl.suffix) |*suf| {
+                const min_suf: usize = if (df_opt != null and sl.has_df_state)
+                    sl.df_k_ctrl.adaptiveCascadeMinSuffixForContext(3, sess.batchSlotPos(si), df_opt.?.ring_cap)
+                else if (mtp_opt != null and sl.has_mtp_state)
+                    sl.mtp_ctrl.adaptiveMtpMinSuffix(3)
+                else
+                    1;
+                const prop = if (cap >= min_suf) suf.propose(cap) else generation.SuffixProposal{};
+                if (prop.len >= min_suf) {
+                    @memcpy(verify_bufs[bi][1 .. 1 + prop.len], prop.slice());
+                    slot_want_k[bi] = prop.len;
+                    slot_want_suffix[bi] = true;
+                    slot_weight[bi] = @max(@as(f32, 2.0), @as(f32, @floatFromInt(prop.len)));
+                    got_suffix = true;
+                }
+            }
+
+            // Tier 2a: Per-slot adaptive MTP controller (respected for ALL B = 1..8!)
+            if (!got_suffix and mtp_opt != null and sl.has_mtp_state) {
+                if (!sl.mtp_ctrl.shouldSkipMtpDraft()) {
+                    const ms = mtp_opt.?;
+                    const rf_extra = sl.mtp_deferred_refresh.count;
+                    const rem_mtp = ms.max_seq -| (ms.batchSlotPos(si) + rf_extra);
+                    const slot_cap = @min(@min(cap, mtp_depth_cap), @min(qwen38.drafter.MAX_MTP_CHAIN_K, rem_mtp));
+                    if (slot_cap > 0) {
+                        const want_k = sl.mtp_ctrl.recommendK(slot_cap);
+                        if (want_k > 0) {
+                            slot_mtp_cap[bi] = slot_cap;
+                            slot_want_k[bi] = want_k;
+                            slot_want_mtp[bi] = true;
+                            slot_weight[bi] = @max(@as(f32, 0.5), sl.mtp_ctrl.ema_mtp_accepted);
+                        }
+                    }
+                }
+            }
+
+            // Tier 2b: Per-slot adaptive DFlash-2 controller
+            if (!got_suffix and sl.has_df_state) {
+                if (df_opt) |df| {
+                    if (!sl.df_k_ctrl.shouldSkipDraft()) {
+                        const df_cap = @min(cap, df.draftLen());
+                        const eff_dl = sl.df_k_ctrl.draftLimit(df_cap);
+                        if (eff_dl > 0) {
+                            slot_df_cap[bi] = df_cap;
+                            slot_want_k[bi] = eff_dl;
+                            slot_want_df[bi] = true;
+                            slot_weight[bi] = @max(@as(f32, 0.5), sl.df_k_ctrl.ema_df_accepted);
+                        }
+                    }
+                }
+            }
+
+            if (slot_want_k[bi] > 0) {
+                sum_want_k += slot_want_k[bi];
+                sum_weight += slot_weight[bi];
+            }
+        }
+
+        // Dynamically allocate `total_draft_budget = 64 - b_len` rows across active slots
+        // proportional to `slot_weight` (so high-acceptance slots aren't starved by novel slots!).
+        if (sum_want_k <= total_draft_budget) {
+            @memcpy(slot_alloc_k[0..b_len], slot_want_k[0..b_len]);
+        } else if (total_draft_budget > 0 and sum_weight > 0.0) {
+            var used_budget: usize = 0;
+            for (0..b_len) |bi| {
+                if (slot_want_k[bi] == 0) continue;
+                const share_f = (@as(f32, @floatFromInt(total_draft_budget)) * slot_weight[bi]) / sum_weight;
+                const share = std.math.clamp(@as(usize, @intFromFloat(@floor(share_f))), @as(usize, 1), slot_want_k[bi]);
+                const take = @min(share, total_draft_budget -| used_budget);
+                slot_alloc_k[bi] = take;
+                used_budget += take;
+            }
+            // Water-fill leftover budget rows to highest-weight slots that still have headroom.
+            while (used_budget < total_draft_budget) {
+                var best_bi: ?usize = null;
+                var best_w: f32 = -1.0;
+                for (0..b_len) |bi| {
+                    if (slot_alloc_k[bi] < slot_want_k[bi] and slot_weight[bi] > best_w) {
+                        best_w = slot_weight[bi];
+                        best_bi = bi;
+                    }
+                }
+                const target_bi = best_bi orelse break;
+                slot_alloc_k[target_bi] += 1;
+                used_budget += 1;
+            }
+        }
 
         var df_req_slots: [MAX_BATCH_SLOTS]usize = undefined;
         var df_req_bi: [MAX_BATCH_SLOTS]usize = undefined;
@@ -5664,103 +6788,67 @@ pub const Q38pContinuousBatch = struct {
         var mtp_req_ropes: [MAX_BATCH_SLOTS]usize = undefined;
         var mtp_req_samplings: [MAX_BATCH_SLOTS]generation.SamplingConfig = undefined;
         var mtp_req_rngs: [MAX_BATCH_SLOTS]*generation.SplitMix64 = undefined;
-        var mtp_req_br_toks: [MAX_BATCH_SLOTS]?u32 = undefined;
-        var mtp_req_br_ropes: [MAX_BATCH_SLOTS]usize = undefined;
+        var mtp_req_seed_rows: [MAX_BATCH_SLOTS]?usize = undefined;
+        var mtp_req_refreshes: [MAX_BATCH_SLOTS]qwen38.drafter.MtpBatchPendingRefresh = undefined;
         var n_mtp_req: usize = 0;
         var mtp_batch_k: usize = 0;
         var mtp_merged_win: ?qwen38.dflash2.DFlash2DraftVocabWindow = null;
-        const mtp_depth_cap: usize = if (b_len == 1)
-            @as(usize, 8)
-        else if (b_len <= 4)
-            @as(usize, 5)
-        else
-            @as(usize, 4);
+
+        var mtp_non_draft_slots: [MAX_BATCH_SLOTS]usize = undefined;
+        var mtp_non_draft_seeds: [MAX_BATCH_SLOTS]?usize = undefined;
+        var mtp_non_draft_refs: [MAX_BATCH_SLOTS]qwen38.drafter.MtpBatchPendingRefresh = undefined;
+        var mtp_non_draft_etoks: [MAX_BATCH_SLOTS]?u32 = undefined;
+        var mtp_non_draft_eropes: [MAX_BATCH_SLOTS]usize = undefined;
+        var n_mtp_non_draft: usize = 0;
 
         for (0..b_len) |bi| {
             const si = slot_ids[bi];
             const sl = &self.slots[si];
-            verify_bufs[bi][0] = sl.next_tok;
-
-            const can_spec = (sl.req.mask == null) and !sl.req.return_logprobs and
-                (self.engine.config.draft_mode == .mtp or self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
-            if (!can_spec) continue;
-
-            const rem_gen = sl.req.max_new_tokens - sl.emitted;
-            const rem_ctx = (sess.max_seq - 1) -| sess.batchSlotPos(si);
-            var cap = @min(global_k_cap, @min(rem_gen, rem_ctx) -| 1);
-            if (sl.req.think_budget) |tb| {
-                if (sl.in_think) {
-                    const rem_think = tb.max_thinking_tokens -| sl.think_tokens_emitted;
-                    cap = @min(cap, rem_think);
+            const ak = slot_alloc_k[bi];
+            if (slot_want_suffix[bi] and ak > 0) {
+                slot_k[bi] = ak;
+                if (mtp_opt != null and sl.has_mtp_state) {
+                    mtp_non_draft_slots[n_mtp_non_draft] = si;
+                    mtp_non_draft_seeds[n_mtp_non_draft] = sl.mtp_deferred_seed_row;
+                    mtp_non_draft_refs[n_mtp_non_draft] = sl.mtp_deferred_refresh;
+                    mtp_non_draft_etoks[n_mtp_non_draft] = sl.next_tok;
+                    mtp_non_draft_eropes[n_mtp_non_draft] = slot_mtp_rope_base[bi];
+                    n_mtp_non_draft += 1;
                 }
-            }
-            if (cap == 0) continue;
-            slot_max_k[bi] = cap;
-
-            // Tier 1: SuffixDecoding (zero GPU cost) — match solo adaptive cascade threshold so
-            // short 3-token English n-grams never steal k=15 DFlash-2 steps!
-            var got_suffix = false;
-            if (sl.suffix) |*suf| {
-                const min_suf: usize = if (df_opt != null and sl.has_df_state)
-                    sl.df_k_ctrl.adaptiveCascadeMinSuffix(6)
-                else
-                    1;
-                const prop = if (cap >= min_suf) suf.propose(cap) else generation.SuffixProposal{};
-                if (prop.len >= min_suf) {
-                    @memcpy(verify_bufs[bi][1 .. 1 + prop.len], prop.slice());
-                    slot_k[bi] = prop.len;
-                    got_suffix = true;
-                }
-            }
-
-            // Tier 2a: Queue for Single-CB Batched Q4-G64 MTP-N (`--draft-mode mtp`)
-            if (!got_suffix and mtp_opt != null and sl.has_mtp_state) {
-                const ms = mtp_opt.?;
-                const br_extra: usize = if (sl.mtp_bridge_tok != null) 1 else 0;
-                const rem_mtp = ms.max_seq -| (ms.batchSlotPos(si) + br_extra);
-                const slot_cap = @min(@min(cap, mtp_depth_cap), @min(qwen38.drafter.MAX_MTP_CHAIN_K, rem_mtp));
-                if (slot_cap > 0) {
-                    const want_k = if (b_len == 1) sl.mtp_ctrl.recommendK(slot_cap) else slot_cap;
-                    slot_mtp_cap[bi] = slot_cap;
-                    const rope_base = sess.batchSlotPos(si) -| 1;
-                    slot_mtp_rope_base[bi] = rope_base;
-                    mtp_req_slots[n_mtp_req] = si;
-                    mtp_req_bi[n_mtp_req] = bi;
-                    mtp_req_anchors[n_mtp_req] = sl.next_tok;
-                    mtp_req_ropes[n_mtp_req] = rope_base;
-                    mtp_req_samplings[n_mtp_req] = sl.req.sampling;
-                    mtp_req_rngs[n_mtp_req] = &sl.spec_rng;
-                    mtp_req_br_toks[n_mtp_req] = sl.mtp_bridge_tok;
-                    mtp_req_br_ropes[n_mtp_req] = sl.mtp_bridge_rope;
-                    if (want_k > mtp_batch_k) mtp_batch_k = want_k;
-                    const w = sl.df_vocab_ctrl.currentWindow();
-                    mtp_merged_win = if (mtp_merged_win) |mw| mergeVocabWindow(mw, w) else w;
-                    n_mtp_req += 1;
-                }
-            }
-
-            // Tier 2: Queue for single-CB Batched DFlash-2 (with adaptive ex-ante K* controller)
-            if (!got_suffix and sl.has_df_state) {
-                if (df_opt) |df| {
-                    if (!sl.df_k_ctrl.shouldSkipDraft()) {
-                        const df_cap = @min(cap, df.draftLen());
-                        const eff_dl = sl.df_k_ctrl.draftLimit(df_cap);
-                        if (eff_dl > 0) {
-                            slot_df_cap[bi] = df_cap;
-                            slot_df_eff_dl[bi] = eff_dl;
-                            df_req_slots[n_df_req] = si;
-                            df_req_bi[n_df_req] = bi;
-                            df_req_anchors[n_df_req] = sl.next_tok;
-                            const is_g = (sl.req.sampling.mode == .greedy);
-                            df_req_samplings[n_df_req] = if (is_g) null else sl.req.sampling;
-                            df_req_rngs[n_df_req] = if (is_g) null else &sl.spec_rng;
-                            if (eff_dl > df_batch_max_k) df_batch_max_k = eff_dl;
-                            const w = sl.df_vocab_ctrl.currentWindow();
-                            merged_win = if (merged_win) |mw| mergeVocabWindow(mw, w) else w;
-                            n_df_req += 1;
-                        }
-                    }
-                }
+            } else if (slot_want_mtp[bi] and ak > 0) {
+                slot_mtp_cap[bi] = @min(slot_mtp_cap[bi], ak);
+                mtp_req_slots[n_mtp_req] = si;
+                mtp_req_bi[n_mtp_req] = bi;
+                mtp_req_anchors[n_mtp_req] = sl.next_tok;
+                mtp_req_ropes[n_mtp_req] = slot_mtp_rope_base[bi];
+                mtp_req_samplings[n_mtp_req] = sl.req.sampling;
+                mtp_req_rngs[n_mtp_req] = &sl.spec_rng;
+                mtp_req_seed_rows[n_mtp_req] = sl.mtp_deferred_seed_row;
+                mtp_req_refreshes[n_mtp_req] = sl.mtp_deferred_refresh;
+                if (ak > mtp_batch_k) mtp_batch_k = ak;
+                const w = sl.df_vocab_ctrl.currentWindow();
+                mtp_merged_win = if (mtp_merged_win) |mw| mergeVocabWindow(mw, w) else w;
+                n_mtp_req += 1;
+            } else if (slot_want_df[bi] and ak > 0) {
+                slot_df_eff_dl[bi] = ak;
+                df_req_slots[n_df_req] = si;
+                df_req_bi[n_df_req] = bi;
+                df_req_anchors[n_df_req] = sl.next_tok;
+                const is_g = (sl.req.sampling.mode == .greedy);
+                df_req_samplings[n_df_req] = if (is_g) null else sl.req.sampling;
+                df_req_rngs[n_df_req] = if (is_g) null else &sl.spec_rng;
+                if (ak > df_batch_max_k) df_batch_max_k = ak;
+                const w = sl.df_vocab_ctrl.currentWindow();
+                merged_win = if (merged_win) |mw| mergeVocabWindow(mw, w) else w;
+                n_df_req += 1;
+            } else if (mtp_opt != null and sl.has_mtp_state) {
+                // Skipped or M=1 slot: keep its MTP KV 100% continuous before target overwrites hiddens!
+                mtp_non_draft_slots[n_mtp_non_draft] = si;
+                mtp_non_draft_seeds[n_mtp_non_draft] = sl.mtp_deferred_seed_row;
+                mtp_non_draft_refs[n_mtp_non_draft] = sl.mtp_deferred_refresh;
+                mtp_non_draft_etoks[n_mtp_non_draft] = sl.next_tok;
+                mtp_non_draft_eropes[n_mtp_non_draft] = slot_mtp_rope_base[bi];
+                n_mtp_non_draft += 1;
             }
         }
 
@@ -5803,9 +6891,16 @@ pub const Q38pContinuousBatch = struct {
                 const avail = @min(df_out[di].len, slot_df_eff_dl[bi]);
                 const k_take = if (avail == 0)
                     0
-                else
+                else if (sl.req.sampling.mode == .greedy)
                     sl.df_k_ctrl.resolveVerifyKForContext(
                         df_out[di].slot_probs[0..avail],
+                        avail,
+                        sess.batchSlotPos(si),
+                        slot_df_eff_dl[bi],
+                    )
+                else
+                    sl.df_k_ctrl.resolveStochasticVerifyKForContext(
+                        &df_out[di],
                         avail,
                         sess.batchSlotPos(si),
                         slot_df_eff_dl[bi],
@@ -5823,10 +6918,27 @@ pub const Q38pContinuousBatch = struct {
             try self.flushPendingBatchIngest();
         }
 
+        if (n_mtp_non_draft > 0) {
+            const ms = mtp_opt.?;
+            try ms.flushBatchSlotDeferredRefreshAndSeeds(
+                sess.batchVerifyNormedBuffer(),
+                mtp_non_draft_slots[0..n_mtp_non_draft],
+                mtp_non_draft_seeds[0..n_mtp_non_draft],
+                mtp_non_draft_refs[0..n_mtp_non_draft],
+                mtp_non_draft_etoks[0..n_mtp_non_draft],
+                mtp_non_draft_eropes[0..n_mtp_non_draft],
+            );
+            for (0..n_mtp_non_draft) |i| {
+                const sl = &self.slots[mtp_non_draft_slots[i]];
+                sl.mtp_deferred_seed_row = null;
+                sl.mtp_deferred_refresh.count = 0;
+            }
+        }
+
         if (n_mtp_req > 0 and mtp_batch_k > 0) {
             const ms = mtp_opt.?;
             var mtp_out: [MAX_BATCH_SLOTS]qwen38.drafter.MtpChainDraftResult = undefined;
-            const ok = try ms.draftBatchChain(
+            const ok = try ms.draftBatchChainZeroDrift(
                 mtp_req_slots[0..n_mtp_req],
                 mtp_req_anchors[0..n_mtp_req],
                 mtp_req_ropes[0..n_mtp_req],
@@ -5834,8 +6946,9 @@ pub const Q38pContinuousBatch = struct {
                 mtp_req_samplings[0..n_mtp_req],
                 mtp_req_rngs[0..n_mtp_req],
                 mtp_merged_win orelse .full,
-                mtp_req_br_toks[0..n_mtp_req],
-                mtp_req_br_ropes[0..n_mtp_req],
+                sess.batchVerifyNormedBuffer(),
+                mtp_req_seed_rows[0..n_mtp_req],
+                mtp_req_refreshes[0..n_mtp_req],
                 mtp_out[0..n_mtp_req],
             );
             if (ok) {
@@ -5843,22 +6956,23 @@ pub const Q38pContinuousBatch = struct {
                     const bi = mtp_req_bi[mi];
                     const si = mtp_req_slots[mi];
                     const sl = &self.slots[si];
-                    sl.mtp_bridge_tok = null;
+                    sl.mtp_deferred_seed_row = null;
+                    sl.mtp_deferred_refresh.count = 0;
                     const max_take = @min(mtp_out[mi].len, slot_mtp_cap[bi]);
                     const is_g = (sl.req.sampling.mode == .greedy);
-                    const min_p1: f32 = if (is_g) 0.15 else 0.08;
-                    const min_cum: f32 = if (is_g) 0.06 else 0.03;
-                    var cum_p: f32 = 1.0;
-                    var k_take: usize = 0;
-                    for (0..max_take) |step| {
-                        const p1 = mtp_out[mi].top1_probs[step];
-                        if (step > 0 and (p1 < min_p1 or cum_p * p1 < min_cum)) break;
-                        cum_p *= p1;
-                        k_take += 1;
-                    }
-                    if (k_take < mtp_out[mi].len) {
-                        ms.rollbackBatchSlotTo(si, mtp_out[mi].saved_pos + k_take);
-                    }
+                    const k_take: usize = if (is_g) gblk: {
+                        const min_p1: f32 = 0.15;
+                        const min_cum: f32 = 0.06;
+                        var cum_p: f32 = 1.0;
+                        var kt: usize = 0;
+                        for (0..max_take) |step| {
+                            const p1 = mtp_out[mi].top1_probs[step];
+                            if (step > 0 and (p1 < min_p1 or cum_p * p1 < min_cum)) break;
+                            cum_p *= p1;
+                            kt += 1;
+                        }
+                        break :gblk kt;
+                    } else sl.mtp_ctrl.resolveStochasticVerifyKForContext(&mtp_out[mi], max_take, sess.batchSlotPos(si));
                     if (k_take > 0) {
                         @memcpy(verify_bufs[bi][1 .. 1 + k_take], mtp_out[mi].tokens[0..k_take]);
                         slot_k[bi] = k_take;
@@ -5947,17 +7061,11 @@ pub const Q38pContinuousBatch = struct {
             },
         }
 
-        // 3. Per-slot verification, coalesced token emission, target rollback commit, and DFlash-2 tap tracking
+        // 3. Per-slot verification, coalesced token emission, target rollback commit, and deferred tap/MTP tracking
         var ing_slots: [MAX_BATCH_SLOTS]usize = undefined;
         var ing_row_offs: [MAX_BATCH_SLOTS]usize = undefined;
         var ing_counts: [MAX_BATCH_SLOTS]usize = undefined;
         var n_ing: usize = 0;
-        var mtp_seed_slots: [MAX_BATCH_SLOTS]usize = undefined;
-        var mtp_seed_rows: [MAX_BATCH_SLOTS]usize = undefined;
-        var n_mtp_seed: usize = 0;
-        var mtp_br_slots: [MAX_BATCH_SLOTS]usize = undefined;
-        var mtp_br_rows: [MAX_BATCH_SLOTS]usize = undefined;
-        var n_mtp_br: usize = 0;
         var fin_stops: [MAX_BATCH_SLOTS]?generation.StopReason = @splat(null);
         var fin_commits: [MAX_BATCH_SLOTS]usize = @splat(0);
 
@@ -6175,11 +7283,14 @@ pub const Q38pContinuousBatch = struct {
             if (stop_reason_opt) |sr| {
                 fin_stops[bi] = sr;
                 fin_commits[bi] = commit_n;
-                if (mtp_opt) |ms| {
-                    if (slot_used_mtp[bi]) {
-                        ms.rollbackBatchSlotTo(si, slot_mtp_res[bi].saved_pos + commit_n);
+                if (mtp_opt != null and sl.has_mtp_state) {
+                    sl.mtp_deferred_seed_row = ro + accepted;
+                    sl.mtp_deferred_refresh.count = emitted_drafts;
+                    if (emitted_drafts > 0) {
+                        @memcpy(sl.mtp_deferred_refresh.tokens[0..emitted_drafts], verify_bufs[bi][1 .. 1 + emitted_drafts]);
+                        sl.mtp_deferred_refresh.src_row_off = ro;
+                        sl.mtp_deferred_refresh.base_rope_pos = slot_mtp_rope_base[bi] + 1;
                     }
-                    sl.mtp_bridge_tok = null;
                 }
             } else {
                 if (sl.has_df_state) {
@@ -6188,25 +7299,17 @@ pub const Q38pContinuousBatch = struct {
                     ing_counts[n_ing] = commit_n;
                     n_ing += 1;
                 }
-                if (mtp_opt) |ms| {
-                    if (slot_used_mtp[bi]) {
-                        if (accepted == k_b and ms.batchSlotPos(si) < ms.max_seq) {
-                            sl.mtp_bridge_tok = verify_bufs[bi][k_b];
-                            sl.mtp_bridge_rope = slot_mtp_rope_base[bi] + k_b;
-                            mtp_br_slots[n_mtp_br] = si;
-                            mtp_br_rows[n_mtp_br] = ro + k_b - 1;
-                            n_mtp_br += 1;
-                        } else {
-                            sl.mtp_bridge_tok = null;
-                            ms.rollbackBatchSlotTo(si, slot_mtp_res[bi].saved_pos + commit_n);
-                        }
-                    } else {
-                        sl.mtp_bridge_tok = null;
-                        sl.has_mtp_state = true;
+                if (mtp_opt != null) {
+                    // Fold seed hidden + exact accepted KV refresh directly into next step's
+                    // `draftBatchChainZeroDrift` CB -> eliminates the 3rd post-verify Blit CB!
+                    sl.has_mtp_state = true;
+                    sl.mtp_deferred_seed_row = ro + accepted;
+                    sl.mtp_deferred_refresh.count = emitted_drafts;
+                    if (emitted_drafts > 0) {
+                        @memcpy(sl.mtp_deferred_refresh.tokens[0..emitted_drafts], verify_bufs[bi][1 .. 1 + emitted_drafts]);
+                        sl.mtp_deferred_refresh.src_row_off = ro;
+                        sl.mtp_deferred_refresh.base_rope_pos = slot_mtp_rope_base[bi] + 1;
                     }
-                    mtp_seed_slots[n_mtp_seed] = si;
-                    mtp_seed_rows[n_mtp_seed] = ro + accepted;
-                    n_mtp_seed += 1;
                 }
             }
         }
@@ -6231,20 +7334,7 @@ pub const Q38pContinuousBatch = struct {
             fin_count += 1;
         }
 
-        // 4. Save surviving MTP batch slot seed/bridge hiddens in ONE tiny Blit CB
-        if (mtp_opt) |ms| {
-            if (n_mtp_seed > 0 or n_mtp_br > 0) {
-                try ms.saveBatchSlotSeedHiddens(
-                    sess.batchVerifyNormedBuffer(),
-                    mtp_seed_slots[0..n_mtp_seed],
-                    mtp_seed_rows[0..n_mtp_seed],
-                    mtp_br_slots[0..n_mtp_br],
-                    mtp_br_rows[0..n_mtp_br],
-                );
-            }
-        }
-
-        // 5. Defer committed target tap rows so the next step fuses ingest + draft into ONE GPU sync!
+        // 4. Defer committed target tap rows so the next step fuses ingest + draft into ONE GPU sync!
         if (df_opt != null and n_ing > 0) {
             @memcpy(self.pending_ing_slots[0..n_ing], ing_slots[0..n_ing]);
             @memcpy(self.pending_ing_row_offs[0..n_ing], ing_row_offs[0..n_ing]);
