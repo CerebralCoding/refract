@@ -10,8 +10,8 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 - **Canonical Pure 8-Bit `HINT8-PC` + Apple M5 NAX W8A8:** 256-point signed Walsh–Hadamard rotated per-channel `int8` weights with native `int8 × int8 → int32` Apple M5 (`MTLGPUFamilyApple10`) Neural Accelerator (NAX) execution, native Metal 4 command queues & residency sets, and `INT8` KV caches.
 - **`Muse-Glimmer-1.5-30B` (`muse-glimmer`):** 52-layer dense `[Local SWA-2048 × 3, Global NoPE]` transformer (`16:1` GQA, sigmoid output gate, 1M context with selectable `--kv-quant q4|i8|f32`), `BM=64×BN=64` NAX prefill FlashAttention, embedded 50-layer ViT-G/14 Vision tower (`hd=96` NAX FlashAttention), embedded INT8 `DFlash-2` block-16 + SuffixDecoding cascade with `<atem:function_calls>` tool-call drafting, `1 ms` channel-header prefix cache, Bitonic GPU Split-V Top-K / `sum_exp` / penalty verification, zero-SRAM `64×64` NAX, and continuous batched decode (`B = 2..8`).
 - **`Qwen4-35B-A3B` MoE (`qwen4-moe`, native architecture — non-PHOTON):** 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention + 256-expert top-8 MoE + 4-stream Hyper-Connections + 1M context, `20.27 GiB` zero-copy GPU / `0 B` VRAM CPU-mmap Engram N-gram tables, embedded 27-layer Vision tower, dual embedded drafters (default INT8 `DFlash-2` + SuffixDecoding cascade and opt-in continuous-batched Q4-G64 native `MTP-N`), and continuous batched MoE decode (`B = 2..8`).
-- **`Qwen3.8-27B` / `Qwen3.5` (`qwen38-hybrid-photon`, native GDN+Attention default with optional coarse PHOTON):** 48 Gated DeltaNet + 16 full-attention layers running lossless dense NAX attention up to 256K by default (`--recall-mode exact`), with optional `--recall-mode coarse` Hybrid PHOTON KV compression, embedded Vision tower (3D M-RoPE), packed multi-slot prefill + continuous batched speculative decode (`B = 2..8`), and lossless speculative drafting (continuous-batched on-the-fly Q4-G64 `MTP-N` with hardware indirect early-exit, `SuffixDecoding`, batched `DFlash-2`, and `cascade`).
-- **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation (`refract-train`, `refract-convert`).
+- **`Qwen3.8-27B` / `Qwen3.5` (`qwen38-hybrid-photon`, native GDN+Attention default with optional coarse PHOTON):** 48 Gated DeltaNet + 16 full-attention layers running lossless dense NAX attention up to 256K by default (`--recall exact`), with optional `--recall coarse` Hybrid PHOTON KV compression, embedded Vision tower (3D M-RoPE), packed multi-slot prefill + continuous batched speculative decode (`B = 2..8`), and lossless speculative drafting (continuous-batched on-the-fly Q4-G64 `MTP-N` with hardware indirect early-exit, `SuffixDecoding`, batched `DFlash-2`, and `cascade`).
+- **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation (`zig build train`, `zig build convert`).
 
 > [!WARNING]
 > **Experimental / Pre-Release Software (`0.5.10-experimental`)**
@@ -23,9 +23,9 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 
 ## Requirements
 
-- **Hardware / OS:** macOS `26.0+` on Apple Silicon (`aarch64-macos.26.0`, Mach-O `minos 26.0`; verified live on Apple M5 Max, 128 GiB UMA, macOS `27.2.1`)
+- **Hardware / OS:** macOS `26.0+` on Apple Silicon (`aarch64-macos.26.0`, Mach-O `minos 26.0`; verified live on Apple M5 Max, 128 GiB UMA, macOS `27.3.1`)
 - **Compiler:** Zig `0.17.1`
-- **Metal Toolchain:** Xcode `27.2` Metal Toolchain (`-std=metal4.0` / AIR 2.8 default for `macOS 26.0+`; `-std=metal4.1` / AIR 2.9 automatic on `-Dtarget=aarch64-macos.27.0` or explicit `-Dmetal-std=metal4.1`)
+- **Metal Toolchain:** Xcode `27.3` Metal Toolchain (`-std=metal4.0` / AIR 2.8 default for `macOS 26.0+`; `-std=metal4.1` / AIR 2.9 automatic on `-Dtarget=aarch64-macos.27.0` or explicit `-Dmetal-std=metal4.1`)
 - **Runtime Dependencies:** Native Apple frameworks only (`Metal`, `Foundation`, `ImageIO`, `CoreGraphics`, `CoreFoundation`, `libobjc`, `libSystem`) — zero Python, JavaScript, MLX, PyTorch, or llama.cpp dependencies
 
 ## Architecture Highlights
@@ -38,9 +38,9 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 
 | Model | Hugging Face Repo | Size | Architecture & Bundled Components | Recommended Mac |
 |---|---|---:|---|---|
-| **Muse-Glimmer-1.5-30B** | [CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8](https://huggingface.co/CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8) | `30.42 GiB` (`31.05 GiB` GPU) | `muse-glimmer` (`HINT8-PC`), 1M ctx (`q4\|i8\|f32` KV), 50L ViT-G/14 Vision, embedded `DFlash-2` | `>= 48 GiB` UMA |
+| **Muse-Glimmer-1.5-30B** | [CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8](https://huggingface.co/CerebralCoding/Muse-Glimmer-1.5-30B-Refract-HINT8) | `30.42 GiB` (`30.32 GiB` GPU) | `muse-glimmer` (`HINT8-PC`), 1M ctx (`q4\|i8\|f32` KV), 50L ViT-G/14 Vision, embedded `DFlash-2` | `>= 48 GiB` UMA |
 | **Qwen4-35B-A3B** | [CerebralCoding/Qwen4-35B-A3B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen4-35B-A3B-Refract-HINT8) | `55.08 GiB` (`33.93 GiB` GPU) | `qwen4-moe` (`HINT8-PC`), 1M ctx, 20.27 GiB zero-copy GPU / CPU-mmap Engram, 27L Vision, embedded `DFlash-2` + native `MTP` | `>= 64 GiB` UMA |
-| **Qwen3.8-27B** | [CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8) | `32.57 GiB` (`29.27 GiB` GPU) | `qwen38-hybrid-photon` (`HINT8-PC`), 256K ctx, 27L Vision, MTP-1, embedded `DFlash-2` | `>= 48 GiB` UMA |
+| **Qwen3.8-27B** | [CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8) | `32.57 GiB` (`29.27 GiB` GPU) | `qwen38-hybrid-photon` (`HINT8-PC`), 256K ctx, 27L Vision, native `MTP`, embedded `DFlash-2` | `>= 48 GiB` UMA |
 
 ## Verified Apple M5 Max Benchmarks
 
@@ -61,7 +61,7 @@ Head-to-head `llmprobe` benchmark (192-token forced decode, `prefill_chunk = 8,1
 
 ### 2. `Qwen3.8-27B` Pure 8-Bit Showdown (`llmprobe v0.6.21`, Apple M5 Max 128 GiB)
 
-Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, `--max-concurrency 8`, default `--recall-mode exact` lossless dense NAX attention) comparing **Refract `0.5.10-experimental` ([CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8): official [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) in `HINT8-PC` + embedded Vision, 3-barrier `gqa32` NAX SDPA, single-read `M=17..64` NAX + zero-DRAM `lm_head + argmax`) in both `--draft-mode cascade` (`z-lab/Qwen3.8-27B-DFlash2` block-16 + SuffixDecoding, `29.27 GiB` GPU weights / `31.03 GiB` total GPU) and `--draft-mode mtp` (continuous batched Q4-G64 native MTP-N + KV-only MTP prefill + hardware indirect early-exit, `27.60 GiB` GPU weights / `29.06 GiB` total GPU)** against **`mlx-serve 26.12.6` (MLX `0.33.0`, local 64-layer `Qwen3.8-27B-Uncensored-MLX-8bit`: 8-bit Affine-G64 + MTP exact + DFlash-2 + PLD, `kv8`, `--max-concurrent 8`)**:
+Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, `--max-concurrency 8`, default exact dense NAX attention) comparing **Refract `0.5.10-experimental` ([CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8): official [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) in `HINT8-PC` + embedded Vision, 3-barrier `gqa32` NAX SDPA, single-read `M=17..64` NAX + zero-DRAM `lm_head + argmax`) in both `--draft-mode cascade` (`z-lab/Qwen3.8-27B-DFlash2` block-16 + SuffixDecoding, `29.27 GiB` GPU weights / `31.03 GiB` total GPU) and `--draft-mode mtp` (continuous batched Q4-G64 native MTP-N + KV-only MTP prefill + hardware indirect early-exit, `27.60 GiB` GPU weights / `29.06 GiB` total GPU)** against **`mlx-serve 26.12.6` (MLX `0.33.0`, local 64-layer `Qwen3.8-27B-Uncensored-MLX-8bit`: 8-bit Affine-G64 + MTP exact + DFlash-2 + PLD, `kv8`, `--max-concurrent 8`)**:
 
 | Metric | Refract `cascade` (Greedy `t=0`) | Refract `mtp` (Greedy `t=0`) | Refract `mtp` (Creative `t=1.0, top_p=0.95`) | `mlx-serve 26.12.6` (Greedy) | Best Greedy Delta |
 |---|---:|---:|---:|---:|---:|
@@ -116,7 +116,7 @@ zig build test --summary all
 # Pack official BF16 (or 8-bit MLX) Qwen4-35B-A3B into native qwen4-moe HINT8-PC RFRT v1 (+ optional DFlash-2; preserves Qwen4 architecture)
 ./zig-out/bin/refract convert-qwen4 \
   --source /path/to/Qwen4-35B-A3B \
-  --dflash2-dir /path/to/Qwen4-35B-A3B-DFlash2-Agent \
+  --dflash2-dir /path/to/Qwen4-35B-A3B-DFlash2 \
   --output zig-out/models/qwen4-35b-a3b-hint8.rfrt
 
 # Serve any RFRT v1 checkpoint (auto-detects muse-glimmer, qwen4-moe, qwen38-hybrid-photon, or photon-hierarchical)
@@ -165,9 +165,9 @@ zig build test --summary all
 - `src/core/` — Core Tensor ABI (`dtype`, `shape`, `tensor`, `quant` including `HINT8-PC`, `errors`)
 - `src/metal/` — Objective-C/C Metal 4 ABI bridge (`bridge.h`, `bridge.m` with native Metal 4 command queues, residency sets, and chunked `>4 GiB` blits) and kernel/runtime wrappers
 - `src/photon/` — Normative FP32 PHOTON config, parameter accounting, `f64`-accumulated reference ops, and forward/loss passes
-- `src/muse/` — `Muse-Glimmer-1.5-30B` (`muse-glimmer`) CPU oracle, `HINT8-PC` GPU converter, `RFRT v1` I/O, 50-layer ViT-G/14 Vision tower, `DFlash-2` cascade, GPU Top-K/penalty verify, `Q4-G32`/`I8`/`F32` KV cache, and continuous batched Metal 4 runtime
-- `src/qwen4/` — `Qwen4-35B-A3B` MoE (`qwen4-moe`) CPU oracle, `HINT8-PC` GPU converter, `RFRT v1` I/O + CPU-mmap Engram tables, Vision + `DFlash-2` cascade, and continuous batched Metal 4 runtime
-- `src/qwen38/` — `Qwen3.8-27B` / `Qwen3.5` Gated DeltaNet + Hybrid PHOTON (`qwen38-hybrid-photon`) converter, Vision (3D M-RoPE), batched `DFlash-2` / single-CB fused `MTP-1` / `SuffixDecoding` drafters, packed multi-slot prefill, and continuous batched Metal 4 runtime
+- `src/muse/` — `Muse-Glimmer-1.5-30B` (`muse-glimmer`) CPU oracle, `HINT8-PC` GPU converter, `RFRT v1` I/O, 8-thread parallel weight loading, 50-layer ViT-G/14 Vision tower, `DFlash-2` cascade, GPU Top-K/penalty verify, `Q4-G32`/`I8`/`F32` KV cache, and continuous batched Metal 4 runtime
+- `src/qwen4/` — `Qwen4-35B-A3B` MoE (`qwen4-moe`) CPU oracle, `HINT8-PC` GPU converter, `RFRT v1` I/O + zero-copy GPU / CPU-mmap Engram tables, Vision, `DFlash-2` cascade + continuous-batched Q4-G64 native `MTP-N`, and continuous batched Metal 4 runtime
+- `src/qwen38/` — `Qwen3.8-27B` / `Qwen3.5` Gated DeltaNet + Hybrid PHOTON (`qwen38-hybrid-photon`) converter, Vision (3D M-RoPE), batched `DFlash-2` / continuous-batched Q4-G64 `MTP-N` (hardware indirect early-exit) / `SuffixDecoding` drafters, packed multi-slot prefill, and continuous batched Metal 4 runtime
 - `src/model/` — Unified `RFRT v1` schema, validator, zero-copy reader/writer, `SafetensorsFile`, and `ByteTokenizer`/`BpeTokenizer`
 - `src/generation/`, `src/vision/`, `src/scheduler/` — CPU/Metal `HierGen`/`RecGen`, SigLIP ViT + Apple `ImageIO`, memory budgets, and `ConcurrentScheduler`
 - `src/training/`, `src/conversion/` — Pure-Zig autograd, Metal GPU trainer (`mmap` token shards, gradient accumulation, atomic `RFTS v1` crash-resume, `HINT8` export), Streaming WSP compiler, Offline-Teacher LoRA, and BF16-NAX distillation
