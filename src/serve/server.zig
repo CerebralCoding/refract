@@ -4081,7 +4081,13 @@ pub const RefractServer = struct {
                 // solo/all-prefilling batches retain full `prefill_chunk` speed while
                 // concurrent streaming/sidecar slots (e.g. title-fork) never starve!
                 const pref_budget = if (has_dec_before_pref)
-                    @min(engine.config.prefill_chunk, muse_backend.BATCH_INTERLEAVE_PREFILL_CHUNK)
+                    @min(
+                        engine.config.prefill_chunk,
+                        if (batch.hasShortPrefillOnly())
+                            muse_backend.BATCH_SHORT_PREFILL_FAST_CAP
+                        else
+                            muse_backend.BATCH_INTERLEAVE_PREFILL_CHUNK,
+                    )
                 else
                     engine.config.prefill_chunk;
                 did_interleaved_pref = has_dec_before_pref;

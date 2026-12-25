@@ -1480,8 +1480,14 @@ pub const MuseServeEngine = struct {
     fn warmupWorker(self: *MuseServeEngine) void {
         defer self.warmup_done.store(true, .release);
         if (self.warmup_stop.load(.acquire)) return;
+        if (self.df_session) |*df| {
+            df.prewarmQ4() catch {};
+            if (self.warmup_stop.load(.acquire)) return;
+            var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
+            df.prewarmFastLmHead(self.session.sharedDFlash2Ref(&lm_head_view)) catch {};
+            if (self.warmup_stop.load(.acquire)) return;
+        }
         // Flush Metal 4 residency set so Request 1 hits warm GPU page tables!
-        // (Wave 2 integration will also call `df.prewarmFastLmHead()` here once landed.)
         if (self.device.beginCommandBuffer()) |cb_val| {
             var cb = cb_val;
             defer cb.deinit();
@@ -2071,6 +2077,11 @@ pub const MuseServeEngine = struct {
         sl.top64_ready = true;
     }
 
+    inline fn maskIsUnconstrained(mask: anytype, model_vocab: usize) bool {
+        const m = mask orelse return true;
+        return m.isUnconstrained() and m.vocab.vocab_size >= model_vocab;
+    }
+
     fn sampleCachedPrefixRow(
         self: *MuseServeEngine,
         row_logits: []const f32,
@@ -2082,7 +2093,7 @@ pub const MuseServeEngine = struct {
         req: Q38pRunRequest,
         sparse_scratch: *std.ArrayList(speculative.SparseProb),
     ) !struct { tok: u32, logprob: ?generation.TokenLogprob } {
-        const fast_elig = (req.mask == null and !req.return_logprobs and !req.sampling.hasPenalties());
+        const fast_elig = (maskIsUnconstrained(req.mask, self.weights.config.vocab_size) and !req.return_logprobs and !req.sampling.hasPenalties());
         if (fast_elig and req.sampling.mode == .greedy) {
             return .{ .tok = cached_argmax, .logprob = null };
         }
@@ -2388,7 +2399,7 @@ pub const MuseServeEngine = struct {
         const greedy = (req.sampling.mode == .greedy);
         const has_penalties = req.sampling.hasPenalties();
         const seeded_stochastic = (!greedy and req.sampling.seed != 0);
-        const can_spec = (req.mask == null and !req.return_logprobs and !seeded_stochastic and gdf_ptr != null);
+        const can_spec_base = (!req.return_logprobs and !seeded_stochastic and gdf_ptr != null and (req.mask == null or !has_penalties));
         const shared_ref = gs.sharedDFlash2Ref(&self.lm_head_view);
         var pending_df_ingest_n: usize = 0;
 
@@ -2397,7 +2408,7 @@ pub const MuseServeEngine = struct {
         else
             IncrementalVerifyPenaltyCache{};
         defer pen_cache.deinit(self.allocator);
-        const pen_row: []f32 = if (has_penalties and can_spec)
+        const pen_row: []f32 = if (has_penalties and can_spec_base)
             try self.allocator.alloc(f32, mc.vocab_size)
         else
             &.{};
@@ -2413,8 +2424,9 @@ pub const MuseServeEngine = struct {
                 break;
             }
 
+            const step_mask_unconstrained = maskIsUnconstrained(req.mask, mc.vocab_size);
             const rem_ctx: usize = (gs.max_seq - 1) -| gs.pos -| 1;
-            if (can_spec and emitted + 2 <= req.max_new_tokens and rem_ctx >= 1) {
+            if (can_spec_base and step_mask_unconstrained and emitted + 2 <= req.max_new_tokens and rem_ctx >= 1) {
                 const gds = gdf_ptr.?;
                 const df_cap = @min(
                     @min(self.config.draft_k, gs.session_cfg.max_verify_tokens - 1),
@@ -2487,6 +2499,7 @@ pub const MuseServeEngine = struct {
                         var emitted_drafts: usize = 0;
                         var hit_eos = false;
                         var stop_in_drafts = false;
+                        var hit_mask_constrained = false;
                         for (0..accepted) |ai| {
                             const tt = verify_buf[1 + ai];
                             if (self.isStop(req, tt)) {
@@ -2497,6 +2510,7 @@ pub const MuseServeEngine = struct {
                             burst[blen] = tt;
                             blen += 1;
                             emitted_drafts += 1;
+                            if (req.mask) |m| m.advanceToken(tt);
                             if (has_penalties) {
                                 if (!cpu_rec) try pen_state.recordGeneratedToken(self.allocator, tt);
                                 try pen_cache.recordGenerated(self.allocator, tt);
@@ -2506,6 +2520,13 @@ pub const MuseServeEngine = struct {
                                 stop_in_drafts = true;
                                 break;
                             }
+                            if (req.mask) |m| {
+                                if (!m.isUnconstrained()) {
+                                    hit_mask_constrained = true;
+                                    stop_in_drafts = true;
+                                    break;
+                                }
+                            }
                         }
                         if (!stop_in_drafts) {
                             if (self.isStop(req, bonus_tok)) {
@@ -2513,6 +2534,7 @@ pub const MuseServeEngine = struct {
                             } else if (emitted + blen < req.max_new_tokens) {
                                 burst[blen] = bonus_tok;
                                 blen += 1;
+                                if (req.mask) |m| m.advanceToken(bonus_tok);
                                 if (has_penalties) {
                                     try pen_state.recordGeneratedToken(self.allocator, bonus_tok);
                                     try pen_cache.recordGenerated(self.allocator, bonus_tok);
@@ -2526,7 +2548,7 @@ pub const MuseServeEngine = struct {
                             self.total_tokens_emitted += blen;
                         }
                         self.spec_accepted += emitted_drafts;
-                        const kept = 1 + emitted_drafts;
+                        const kept = if (hit_mask_constrained) emitted_drafts else 1 + emitted_drafts;
                         gs.rollbackTo(saved_pos + kept);
                         if (hit_eos) {
                             stop_reason = .eos;
@@ -2544,14 +2566,20 @@ pub const MuseServeEngine = struct {
                 }
                 pending_df_ingest_n = 0;
             }
-            const next_logits = try gs.step(cur_tok);
-            const next = try self.sampleFromLogits(next_logits, &sampler, &pen_state, req);
-            cur_tok = next.tok;
+            const next_lp: ?generation.TokenLogprob = if (step_mask_unconstrained and greedy and !has_penalties and !req.return_logprobs) blk: {
+                cur_tok = try gs.stepGreedy(cur_tok);
+                break :blk null;
+            } else blk: {
+                const next_logits = try gs.step(cur_tok);
+                const next = try self.sampleFromLogits(next_logits, &sampler, &pen_state, req);
+                cur_tok = next.tok;
+                break :blk next.logprob;
+            };
             if (self.isStop(req, cur_tok)) {
                 stop_reason = .eos;
                 break;
             }
-            try req.emitter.push(cur_tok, next.logprob);
+            try req.emitter.push(cur_tok, next_lp);
             if (req.mask) |m| m.advanceToken(cur_tok);
             if (has_penalties) {
                 try pen_state.recordGeneratedToken(self.allocator, cur_tok);
@@ -2597,7 +2625,7 @@ pub const MuseServeEngine = struct {
 
         self.ensureWarmupReady();
         self.total_requests += 1;
-        const fast_greedy_req = (req.sampling.mode == .greedy and !req.sampling.hasPenalties() and req.mask == null and !req.return_logprobs);
+        const fast_greedy_req = (req.sampling.mode == .greedy and !req.sampling.hasPenalties() and maskIsUnconstrained(req.mask, mc.vocab_size) and !req.return_logprobs);
 
         // Isolate short disjoint background requests (e.g. sidecar summaries/probes) in GuestScope
         // so they never clobber live KV or evict the main long-context conversation's prefix slots.
@@ -3206,10 +3234,10 @@ pub const MuseServeEngine = struct {
         const greedy = (req.sampling.mode == .greedy);
         const has_penalties = req.sampling.hasPenalties();
         const seeded_stochastic = (!greedy and req.sampling.seed != 0);
-        const can_fast_greedy = (req.mask == null and !req.return_logprobs and !has_penalties and greedy);
-        const can_greedy_pen_spec = (req.mask == null and !req.return_logprobs and has_penalties and greedy);
-        const can_stoch_spec = (req.mask == null and !req.return_logprobs and !greedy and !seeded_stochastic);
-        const can_spec = ((can_fast_greedy or can_greedy_pen_spec or can_stoch_spec) and (df_ptr != null or use_suffix));
+        const can_fast_greedy_base = (!req.return_logprobs and !has_penalties and greedy);
+        const can_greedy_pen_spec_base = (req.mask == null and !req.return_logprobs and has_penalties and greedy);
+        const can_stoch_spec_base = (!req.return_logprobs and !greedy and !seeded_stochastic and (req.mask == null or !has_penalties));
+        const can_spec_base = ((can_fast_greedy_base or can_greedy_pen_spec_base or can_stoch_spec_base) and (df_ptr != null or use_suffix));
         const shared_ref = self.session.sharedDFlash2Ref(&self.lm_head_view);
         var df_k_ctrl = MuseDFlash2VerifyKController{};
 
@@ -3219,7 +3247,7 @@ pub const MuseServeEngine = struct {
             IncrementalVerifyPenaltyCache{};
         defer pen_cache.deinit(self.allocator);
 
-        const pen_row: []f32 = if (has_penalties and can_spec)
+        const pen_row: []f32 = if (has_penalties and can_spec_base)
             try self.allocator.alloc(f32, mc.vocab_size)
         else
             &.{};
@@ -3234,6 +3262,11 @@ pub const MuseServeEngine = struct {
                 stop_reason = .context_limit;
                 break;
             }
+            const step_mask_unconstrained = maskIsUnconstrained(req.mask, mc.vocab_size);
+            const can_fast_greedy = can_fast_greedy_base and step_mask_unconstrained;
+            const can_greedy_pen_spec = can_greedy_pen_spec_base and step_mask_unconstrained;
+            const can_stoch_spec = can_stoch_spec_base and step_mask_unconstrained;
+            const can_spec = can_spec_base and step_mask_unconstrained;
 
             // Mid-flight peer arrival handover into Continuous Batch Slot 0!
             if (comptime has_muse_batch_slots) {
@@ -3584,6 +3617,7 @@ pub const MuseServeEngine = struct {
                     var emitted_drafts: usize = 0;
                     var hit_eos = false;
                     var stop_in_drafts = false;
+                    var hit_mask_constrained = false;
 
                     for (0..accepted) |ai| {
                         const target_tok = verify_buf[1 + ai];
@@ -3596,6 +3630,7 @@ pub const MuseServeEngine = struct {
                         burst_len += 1;
                         emitted_drafts += 1;
                         df_vocab_ctrl.observeToken(target_tok);
+                        if (req.mask) |m| m.advanceToken(target_tok);
                         if (has_penalties) {
                             if (!cpu_recorded_accepted_pen) try pen_state.recordGeneratedToken(self.allocator, target_tok);
                             try pen_cache.recordGenerated(self.allocator, target_tok);
@@ -3606,6 +3641,13 @@ pub const MuseServeEngine = struct {
                             stop_in_drafts = true;
                             break;
                         }
+                        if (req.mask) |m| {
+                            if (!m.isUnconstrained()) {
+                                hit_mask_constrained = true;
+                                stop_in_drafts = true;
+                                break;
+                            }
+                        }
                     }
 
                     if (!stop_in_drafts) {
@@ -3615,6 +3657,7 @@ pub const MuseServeEngine = struct {
                             burst_toks[burst_len] = bonus_tok;
                             burst_len += 1;
                             df_vocab_ctrl.observeToken(bonus_tok);
+                            if (req.mask) |m| m.advanceToken(bonus_tok);
                             if (has_penalties) {
                                 try pen_state.recordGeneratedToken(self.allocator, bonus_tok);
                                 try pen_cache.recordGenerated(self.allocator, bonus_tok);
@@ -3634,7 +3677,7 @@ pub const MuseServeEngine = struct {
                     if (used_suffix) self.suffix_drafter.recordOutcome(draft_len, accepted);
                     if (used_dflash2) df_k_ctrl.recordVerifiedStep(step_df_eff_dl, draft_len, accepted, step_df_cap);
 
-                    const kept = 1 + emitted_drafts;
+                    const kept = if (hit_mask_constrained) emitted_drafts else 1 + emitted_drafts;
                     self.session.rollbackTo(saved_pos + kept);
                     if (self.committed_valid) {
                         try self.committed_tokens.appendSlice(self.allocator, verify_buf[0..kept]);
@@ -3774,6 +3817,7 @@ pub const MuseServeEngine = struct {
                 } else {
                     try req.emitter.push(cur_tok, null);
                     df_vocab_ctrl.observeToken(cur_tok);
+                    if (req.mask) |m| m.advanceToken(cur_tok);
                     if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
                     emitted += 1;
                     self.total_tokens_emitted += 1;
@@ -3795,6 +3839,7 @@ pub const MuseServeEngine = struct {
                 } else {
                     try req.emitter.push(cur_tok, null);
                     df_vocab_ctrl.observeToken(cur_tok);
+                    if (req.mask) |m| m.advanceToken(cur_tok);
                     try pen_state.recordGeneratedToken(self.allocator, cur_tok);
                     try pen_cache.recordGenerated(self.allocator, cur_tok);
                     if (use_suffix and suffix_seeded) try self.suffix_drafter.appendToken(cur_tok);
@@ -3832,6 +3877,7 @@ pub const MuseServeEngine = struct {
                 } else {
                     try req.emitter.push(cur_tok, null);
                     df_vocab_ctrl.observeToken(cur_tok);
+                    if (req.mask) |m| m.advanceToken(cur_tok);
                     if (has_penalties) {
                         try pen_state.recordGeneratedToken(self.allocator, cur_tok);
                         try pen_cache.recordGenerated(self.allocator, cur_tok);
@@ -4241,7 +4287,7 @@ pub const MuseContinuousBatch = struct {
 
         // Reuse BOTH exact (0 prefill tokens!) and partial cached snapshots directly into this batch slot
         // using ONE fused BlitEncoder CB for target KV + DFlash-2 checkpoint restore!
-        const need_full_logits = (req.sampling.mode != .greedy or req.sampling.hasPenalties() or req.mask != null or req.return_logprobs);
+        const need_full_logits = (req.sampling.mode != .greedy or req.sampling.hasPenalties() or !MuseServeEngine.maskIsUnconstrained(req.mask, mc.vocab_size) or req.return_logprobs);
         if (comptime @hasDecl(muse.MuseMetalSession, "restorePrefixSnapshotToSlot")) {
             if (self.engine.findBestPrefixSlot(req.prompt, need_full_logits)) |hit| {
                 const pslot = &self.engine.prefix_slots[hit.idx];
@@ -4629,7 +4675,7 @@ pub const MuseContinuousBatch = struct {
             }
             if (sl.exact_hit_slot) |ei| {
                 const pslot = &self.engine.prefix_slots[ei];
-                const need_full_lg = (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or sl.req.mask != null or sl.req.return_logprobs);
+                const need_full_lg = (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or !MuseServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) or sl.req.return_logprobs);
                 if (pslot.valid and (pslot.first_logits.len == vocab_size or (!need_full_lg and pslot.has_first_argmax))) {
                     try self.completePrefillSlotWithLogits(si, pslot.first_logits, finished_out, &fin_count);
                     continue;
@@ -4821,7 +4867,7 @@ pub const MuseContinuousBatch = struct {
                 continue;
             }
 
-            if (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or sl.req.return_logprobs or sl.req.mask != null) {
+            if (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or sl.req.return_logprobs or !MuseServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size)) {
                 all_fast_greedy = false;
             }
             slot_ids[b_len] = si;
@@ -4857,7 +4903,7 @@ pub const MuseContinuousBatch = struct {
             verify_bufs[bi][0] = sl.next_tok;
 
             const seeded_stochastic = (sl.req.sampling.mode != .greedy and sl.req.sampling.seed != 0);
-            const can_spec = !seeded_stochastic and (sl.req.mask == null) and !sl.req.return_logprobs and
+            const can_spec = !seeded_stochastic and MuseServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) and (sl.req.mask == null or !sl.req.sampling.hasPenalties()) and !sl.req.return_logprobs and
                 (self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
             if (!can_spec or max_v_per_slot == 0) continue;
 
@@ -5073,7 +5119,7 @@ pub const MuseContinuousBatch = struct {
             for (0..b_len) |bi| {
                 const sl = &self.slots[slot_ids[bi]];
                 const sc = sl.req.sampling;
-                if (sl.req.return_logprobs or sc.mode == .greedy or sc.hasPenalties()) {
+                if (sl.req.return_logprobs or !MuseServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) or sc.mode == .greedy or sc.hasPenalties()) {
                     all_topk_ok = false;
                     all_stats_ok = false;
                     break;
@@ -5289,6 +5335,7 @@ pub const MuseContinuousBatch = struct {
             var burst_len: usize = 0;
             var emitted_drafts: usize = 0;
             var stop_reason_opt: ?generation.StopReason = null;
+            var hit_mask_constrained = false;
 
             for (0..accepted) |j| {
                 const tok = verify_bufs[bi][1 + j];
@@ -5304,16 +5351,22 @@ pub const MuseContinuousBatch = struct {
                     stop_reason_opt = .max_tokens;
                     break;
                 }
+                if (sl.req.mask) |m| {
+                    if (!m.isUnconstrained()) {
+                        hit_mask_constrained = true;
+                        break;
+                    }
+                }
             }
 
-            const commit_n = 1 + emitted_drafts;
+            const commit_n = if (hit_mask_constrained) emitted_drafts else 1 + emitted_drafts;
             sl.notePosAdvance(saved_pos[bi] + m_b, sess.swa_cap);
             sess.rollbackBatchSlot(si, saved_pos[bi] + commit_n);
             if (sl.committed_tokens.items.len == saved_pos[bi]) {
                 try sl.committed_tokens.appendSlice(self.engine.allocator, verify_bufs[bi][0..commit_n]);
             }
 
-            if (stop_reason_opt == null) {
+            if (stop_reason_opt == null and !hit_mask_constrained) {
                 if (self.engine.isStop(sl.req, bonus_tok)) {
                     stop_reason_opt = .eos;
                 } else {

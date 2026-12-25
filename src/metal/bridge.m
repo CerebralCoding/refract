@@ -906,19 +906,23 @@ void *refract_metal_buffer_contents(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return NULL;
     }
-    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    if ([buf storageMode] != MTLStorageModeShared) {
-        return NULL;
+    @autoreleasepool {
+        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        if ([buf storageMode] != MTLStorageModeShared) {
+            return NULL;
+        }
+        return [buf contents];
     }
-    return [buf contents];
 }
 
 uint64_t refract_metal_buffer_length(RefractMetalBuffer buffer) {
     if (buffer == NULL) {
         return 0;
     }
-    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
-    return (uint64_t)[buf length];
+    @autoreleasepool {
+        __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        return (uint64_t)[buf length];
+    }
 }
 
 uint64_t refract_metal_buffer_allocated_size(RefractMetalBuffer buffer) {

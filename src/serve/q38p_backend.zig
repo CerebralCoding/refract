@@ -2130,6 +2130,11 @@ pub const Q38pServeEngine = struct {
         }
     }
 
+    inline fn maskIsUnconstrained(mask: anytype, model_vocab: usize) bool {
+        const m = mask orelse return true;
+        return m.isUnconstrained() and m.vocab.vocab_size >= model_vocab;
+    }
+
     /// Executes a disjoint short-prompt guest request in a reusable compact session sharing
     /// `&self.loaded.weights` so the active long-context main session and its prefix checkpoints
     /// are never evicted or mutated. If a guest response ever outgrows `guest_session_max_seq`,
@@ -2149,7 +2154,9 @@ pub const Q38pServeEngine = struct {
             model_vocab;
         const greedy = (req.sampling.mode == .greedy);
         const has_penalties = req.sampling.hasPenalties();
-        const can_fast_greedy = greedy and (req.mask == null) and !has_penalties and !req.return_logprobs;
+        const prefill_mask_unconstrained = maskIsUnconstrained(req.mask, model_vocab);
+        const can_fast_greedy_base = greedy and !has_penalties and !req.return_logprobs;
+        const can_fast_greedy_prefill = can_fast_greedy_base and prefill_mask_unconstrained;
         const eos_opt: ?u32 = if (req.ignore_eos) null else req.eos_token_id;
         const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
         var think_tracker = ThinkBudgetTracker.init(req.think_budget);
@@ -2167,7 +2174,7 @@ pub const Q38pServeEngine = struct {
         defer guest_emitted.deinit(self.allocator);
 
         const chunk_sz = @max(@as(usize, 1), @min(self.config.prefill_chunk_tokens, target.maxPrefillChunk()));
-        const use_guest_spec = (req.mask == null) and (target.maxVerifyTokens() >= 2) and
+        const use_guest_spec = (req.mask == null or !has_penalties) and (target.maxVerifyTokens() >= 2) and
             (self.config.draft_mode == .mtp or self.config.draft_mode == .suffix or self.config.draft_mode == .dflash2 or self.config.draft_mode == .cascade);
         var drafter: qwen38.Qwen38Drafter = if (use_guest_spec) try self.ensureGuestDrafter(chunk_sz) else .none;
         var df_opt: ?*qwen38.dflash2.DFlash2MetalSession = switch (drafter) {
@@ -2263,17 +2270,19 @@ pub const Q38pServeEngine = struct {
                         }
                     }
                 }
-            } else if (can_fast_greedy) {
+            } else if (can_fast_greedy_prefill) {
                 cur_tok = try target.prefillGreedy(chunk);
+                if (proc_opt) |p| p.onToken(cur_tok);
             } else {
                 const raw_logits = try target.prefill(chunk);
-                if (drafter != .none and !greedy) {
+                if (drafter != .none and !greedy and prefill_mask_unconstrained) {
                     const eff_logits = if (has_penalties) blk: {
                         @memcpy(pen_row, raw_logits[0..model_vocab]);
                         penalty_state.applyInPlace(req.sampling, pen_row);
                         break :blk pen_row;
                     } else raw_logits[0..model_vocab];
                     cur_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
+                    if (proc_opt) |p| p.onToken(cur_tok);
                 } else {
                     cur_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
                     if (proc_opt) |p| p.onToken(cur_tok);
@@ -2468,8 +2477,10 @@ pub const Q38pServeEngine = struct {
             const avail_ctx = active_max_seq - target.pos();
             const rem_think_opt = think_tracker.remainingBeforeClose();
             const force_single_for_think = if (rem_think_opt) |rt| (rt <= 1) else false;
+            const step_mask_unconstrained = maskIsUnconstrained(req.mask, model_vocab);
+            const can_fast_greedy = can_fast_greedy_base and step_mask_unconstrained;
 
-            if (drafter != .none and !spilled_to_main and remaining > 1 and avail_ctx > 1 and guest_target_max_k > 0 and !force_single_for_think) {
+            if (drafter != .none and step_mask_unconstrained and !spilled_to_main and remaining > 1 and avail_ctx > 1 and guest_target_max_k > 0 and !force_single_for_think) {
                 var step_max_k: usize = @min(remaining, @min(guest_target_max_k, avail_ctx - 1));
                 if (rem_think_opt) |rt| step_max_k = @min(step_max_k, rt - 1);
                 var k: usize = 0;
@@ -2877,25 +2888,9 @@ pub const Q38pServeEngine = struct {
                         guest_mtp_ctrl.recordStep(k, outcome.accepted_count, @min(step_max_k, qwen38.drafter.MAX_MTP_CHAIN_K));
                     }
 
-                    const commit_n = outcome.accepted_count + 1;
-                    try target.restoreStateTo(commit_n);
-                    if (mtp_opt) |m| {
-                        guest_pending_mtp_refresh.count = outcome.accepted_count;
-                        if (outcome.accepted_count > 0) {
-                            @memcpy(guest_pending_mtp_refresh.tokens[0..outcome.accepted_count], draft_toks[0..outcome.accepted_count]);
-                            guest_pending_mtp_refresh.hiddens = target.lastHiddenSlice(0, m.use_normed_target_hidden);
-                            guest_pending_mtp_refresh.base_rope_pos = guest_mtp_rope_base + 1;
-                        }
-                    }
-                    guest_seed_hidden_row = outcome.accepted_count;
-                    guest_seed_from_prefill = false;
-                    if (track_spill) {
-                        try guest_emitted.appendSlice(self.allocator, verify_batch[0..commit_n]);
-                    }
-                    if (df_opt != null) {
-                        pending_df_ingest_n = commit_n;
-                    }
-
+                    var guest_emitted_drafts: usize = 0;
+                    var guest_stop_reason: ?generation.StopReason = null;
+                    var guest_hit_mask_constrained = false;
                     for (0..outcome.accepted_count) |i| {
                         const tok = draft_toks[i];
                         const lp: ?generation.TokenLogprob = if (req.return_logprobs)
@@ -2909,40 +2904,75 @@ pub const Q38pServeEngine = struct {
                         try req.emitter.push(tok, lp);
                         tokens_emitted += 1;
                         self.total_tokens_emitted += 1;
+                        guest_emitted_drafts += 1;
                         df_vocab_ctrl.observeToken(tok);
+                        if (proc_opt) |p| p.onToken(tok);
                         if (guest_suf_seeded) {
                             if (suf_opt) |s| try s.appendToken(tok);
                         }
                         think_tracker.observeEmitted(tok);
                         if (eos_opt) |eos| {
                             if (tok == eos) {
-                                return .{
-                                    .stop_reason = .eos,
-                                    .cached_prompt_tokens = 0,
-                                    .tokens_emitted = tokens_emitted,
-                                    .used_guest_scope = true,
-                                    .think_budget_forced_close = think_tracker.forced_closed,
-                                };
+                                guest_stop_reason = .eos;
+                                break;
                             }
                         }
                         if (tokens_emitted >= req.max_new_tokens) {
-                            return .{
-                                .stop_reason = .max_tokens,
-                                .cached_prompt_tokens = 0,
-                                .tokens_emitted = tokens_emitted,
-                                .used_guest_scope = true,
-                                .think_budget_forced_close = think_tracker.forced_closed,
-                            };
+                            guest_stop_reason = .max_tokens;
+                            break;
                         }
                         if (isCancelled(req)) {
-                            return .{
-                                .stop_reason = .cancelled,
-                                .cached_prompt_tokens = 0,
-                                .tokens_emitted = tokens_emitted,
-                                .used_guest_scope = true,
-                                .think_budget_forced_close = think_tracker.forced_closed,
-                            };
+                            guest_stop_reason = .cancelled;
+                            break;
                         }
+                        if (req.mask) |m| {
+                            if (!m.isUnconstrained()) {
+                                guest_hit_mask_constrained = true;
+                                cur_tok = tok;
+                                break;
+                            }
+                        }
+                    }
+
+                    const commit_n = if (guest_hit_mask_constrained) guest_emitted_drafts else guest_emitted_drafts + 1;
+                    try target.restoreStateTo(commit_n);
+                    const guest_mtp_acc = if (commit_n > 0) commit_n - 1 else 0;
+                    if (mtp_opt) |m| {
+                        guest_pending_mtp_refresh.count = guest_mtp_acc;
+                        if (guest_mtp_acc > 0) {
+                            @memcpy(guest_pending_mtp_refresh.tokens[0..guest_mtp_acc], draft_toks[0..guest_mtp_acc]);
+                            guest_pending_mtp_refresh.hiddens = target.lastHiddenSlice(0, m.use_normed_target_hidden);
+                            guest_pending_mtp_refresh.base_rope_pos = guest_mtp_rope_base + 1;
+                        }
+                    }
+                    guest_seed_hidden_row = guest_mtp_acc;
+                    guest_seed_from_prefill = false;
+                    if (track_spill) {
+                        try guest_emitted.appendSlice(self.allocator, verify_batch[0..commit_n]);
+                    }
+                    if (df_opt != null) {
+                        pending_df_ingest_n = commit_n;
+                    }
+
+                    if (guest_stop_reason) |gsr| {
+                        return .{
+                            .stop_reason = gsr,
+                            .cached_prompt_tokens = 0,
+                            .tokens_emitted = tokens_emitted,
+                            .used_guest_scope = true,
+                            .think_budget_forced_close = think_tracker.forced_closed,
+                        };
+                    }
+                    if (guest_hit_mask_constrained) {
+                        if (!guest_suf_seeded and tokens_emitted < req.max_new_tokens) {
+                            if (suf_opt) |s| {
+                                try seedSuffixPrompt(s, req.prompt, guest_suf_cap);
+                                try s.appendTokens(verify_batch[0..commit_n]);
+                                try s.appendToken(cur_tok);
+                                guest_suf_seeded = true;
+                            }
+                        }
+                        continue;
                     }
 
                     const bonus_lp: ?generation.TokenLogprob = if (req.return_logprobs)
@@ -2958,6 +2988,7 @@ pub const Q38pServeEngine = struct {
                     tokens_emitted += 1;
                     self.total_tokens_emitted += 1;
                     df_vocab_ctrl.observeToken(cur_tok);
+                    if (proc_opt) |p| p.onToken(cur_tok);
                     if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
                     if (guest_suf_seeded) {
                         if (suf_opt) |s| try s.appendToken(cur_tok);
@@ -3047,13 +3078,15 @@ pub const Q38pServeEngine = struct {
             var lp: ?generation.TokenLogprob = null;
             if (can_fast_greedy) {
                 next_tok = try target.decodeGreedy(cur_tok);
-            } else if (!greedy and req.mask == null and !req.return_logprobs) {
+                if (proc_opt) |p| p.onToken(next_tok);
+            } else if (!greedy and step_mask_unconstrained and !req.return_logprobs) {
                 if (try self.tryDecodeSingleStochasticGpu(target, cur_tok, model_vocab, req.sampling, has_penalties, &penalty_state, &sampler.rng)) |gpu_tok| {
                     next_tok = gpu_tok;
                 } else {
                     const raw_logits = try target.decodeStep(cur_tok);
                     next_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
                 }
+                if (proc_opt) |p| p.onToken(next_tok);
             } else {
                 const raw_logits = try target.decodeStep(cur_tok);
                 next_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
@@ -3257,8 +3290,9 @@ pub const Q38pServeEngine = struct {
             model_vocab;
         const greedy = (req.sampling.mode == .greedy);
         const has_penalties = req.sampling.hasPenalties();
+        const prefill_mask_unconstrained = maskIsUnconstrained(req.mask, model_vocab);
         const use_speculative = (self.config.draft_mode != .none) and
-            (req.mask == null) and
+            (req.mask == null or !has_penalties) and
             (target.maxVerifyTokens() >= 2);
         const drafter: qwen38.Qwen38Drafter = if (use_speculative) self.activeDrafter() else .none;
         const df_opt: ?*qwen38.dflash2.DFlash2MetalSession = switch (drafter) {
@@ -3272,7 +3306,8 @@ pub const Q38pServeEngine = struct {
             .mtp => if (self.suffix_drafter) |*s| s else null,
             else => null,
         };
-        const can_fast_greedy = greedy and (req.mask == null) and !has_penalties and !req.return_logprobs;
+        const can_fast_greedy_base = greedy and !has_penalties and !req.return_logprobs;
+        const can_fast_greedy = can_fast_greedy_base and prefill_mask_unconstrained;
         const eos_opt: ?u32 = if (req.ignore_eos) null else req.eos_token_id;
         const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
         var think_tracker = ThinkBudgetTracker.init(req.think_budget);
@@ -3530,15 +3565,18 @@ pub const Q38pServeEngine = struct {
             const exact_slot_ref = &self.prefix_slots[restored_slot.?];
             if (can_fast_greedy and exact_slot_ref.has_first_argmax) {
                 cur_tok = exact_slot_ref.first_argmax;
+                if (proc_opt) |p| p.onToken(cur_tok);
             } else if (can_fast_greedy) {
                 cur_tok = try generation.sampleGreedy(exact_slot_ref.prefill_logits[0..sample_vocab]);
-            } else if (use_speculative and !greedy) {
+                if (proc_opt) |p| p.onToken(cur_tok);
+            } else if (use_speculative and !greedy and prefill_mask_unconstrained) {
                 const eff_logits = if (has_penalties) blk: {
                     @memcpy(pen_row, exact_slot_ref.prefill_logits[0..model_vocab]);
                     penalty_state.applyInPlace(req.sampling, pen_row);
                     break :blk pen_row;
                 } else exact_slot_ref.prefill_logits[0..model_vocab];
                 cur_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
+                if (proc_opt) |p| p.onToken(cur_tok);
             } else {
                 cur_tok = try sampler.sampleFull(self.allocator, exact_slot_ref.prefill_logits[0..sample_vocab], &penalty_state, proc_opt);
                 if (proc_opt) |p| p.onToken(cur_tok);
@@ -3603,6 +3641,7 @@ pub const Q38pServeEngine = struct {
                     try target.prefillMultimodalRangeGreedy(mm, img_spans.items, offset, take, base_rope_pos)
                 else
                     try target.prefillGreedy(chunk);
+                if (proc_opt) |p| p.onToken(cur_tok);
                 if (!has_images) {
                     pending_copy_prefill_logits = true;
                 }
@@ -3614,13 +3653,14 @@ pub const Q38pServeEngine = struct {
                 if (!has_images) {
                     pending_copy_prefill_logits = true;
                 }
-                if (use_speculative and !greedy) {
+                if (use_speculative and !greedy and prefill_mask_unconstrained) {
                     const eff_logits = if (has_penalties) blk: {
                         @memcpy(pen_row, raw_logits[0..model_vocab]);
                         penalty_state.applyInPlace(req.sampling, pen_row);
                         break :blk pen_row;
                     } else raw_logits[0..model_vocab];
                     cur_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
+                    if (proc_opt) |p| p.onToken(cur_tok);
                 } else {
                     cur_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
                     if (proc_opt) |p| p.onToken(cur_tok);
@@ -3875,15 +3915,18 @@ pub const Q38pServeEngine = struct {
 
                 var next_tok: u32 = undefined;
                 var lp: ?generation.TokenLogprob = null;
-                if (can_fast_greedy) {
+                const step_mask_unconstrained = maskIsUnconstrained(req.mask, model_vocab);
+                if (can_fast_greedy_base and step_mask_unconstrained) {
                     next_tok = try target.decodeGreedy(cur_tok);
-                } else if (!greedy and req.mask == null and !req.return_logprobs) {
+                    if (proc_opt) |p| p.onToken(next_tok);
+                } else if (!greedy and step_mask_unconstrained and !req.return_logprobs) {
                     if (try self.tryDecodeSingleStochasticGpu(target, cur_tok, model_vocab, req.sampling, has_penalties, &penalty_state, &sampler.rng)) |gpu_tok| {
                         next_tok = gpu_tok;
                     } else {
                         const raw_logits = try target.decodeStep(cur_tok);
                         next_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
                     }
+                    if (proc_opt) |p| p.onToken(next_tok);
                 } else {
                     const raw_logits = try target.decodeStep(cur_tok);
                     next_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
@@ -4142,8 +4185,10 @@ pub const Q38pServeEngine = struct {
             const avail_ctx = self.config.max_context_tokens - cur_pos;
             const rem_think_opt = think_tracker.remainingBeforeClose();
             const force_single_for_think = if (rem_think_opt) |rt| (rt <= 1) else false;
+            const step_mask_unconstrained = maskIsUnconstrained(req.mask, model_vocab);
+            const step_fast_greedy = can_fast_greedy_base and step_mask_unconstrained;
 
-            if (remaining == 1 or avail_ctx == 1 or target_max_k == 0 or force_single_for_think) {
+            if (remaining == 1 or avail_ctx == 1 or target_max_k == 0 or force_single_for_think or !step_mask_unconstrained) {
                 const single_mtp_opt: ?*qwen38.MtpMetalSession = if (drafter == .mtp)
                     drafter.mtp
                 else if (hybrid_mtp_synced)
@@ -4196,8 +4241,16 @@ pub const Q38pServeEngine = struct {
                 }
                 var next_tok: u32 = undefined;
                 var lp: ?generation.TokenLogprob = null;
-                if (can_fast_greedy) {
+                if (!step_mask_unconstrained) {
+                    const raw_logits = try target.decodeStep(cur_tok);
+                    next_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
+                    if (proc_opt) |p| p.onToken(next_tok);
+                    if (req.return_logprobs) {
+                        lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
+                    }
+                } else if (step_fast_greedy) {
                     next_tok = try target.decodeGreedy(cur_tok);
+                    if (proc_opt) |p| p.onToken(next_tok);
                 } else if (!greedy and !req.return_logprobs) {
                     if (try self.tryDecodeSingleStochasticGpu(target, cur_tok, model_vocab, req.sampling, has_penalties, &penalty_state, &spec_rng)) |gpu_tok| {
                         next_tok = gpu_tok;
@@ -4210,6 +4263,7 @@ pub const Q38pServeEngine = struct {
                         } else raw_logits[0..model_vocab];
                         next_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
                     }
+                    if (proc_opt) |p| p.onToken(next_tok);
                 } else {
                     const raw_logits = try target.decodeStep(cur_tok);
                     const eff_logits = if (has_penalties) blk: {
@@ -4222,6 +4276,7 @@ pub const Q38pServeEngine = struct {
                     } else {
                         next_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
                     }
+                    if (proc_opt) |p| p.onToken(next_tok);
                     if (req.return_logprobs) {
                         lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
                     }
@@ -4312,7 +4367,7 @@ pub const Q38pServeEngine = struct {
             var step_has_mtp_sparse = false;
 
             // Tier-0 Cached `<think>\n` Header Replay on exact greedy repeats (0.00 ms GPU draft!).
-            if (step_idx == 0 and can_fast_greedy and exact_header_len > 0 and step_max_k > 0) {
+            if (step_idx == 0 and step_fast_greedy and exact_header_len > 0 and step_max_k > 0) {
                 k = @min(exact_header_len, step_max_k);
                 @memcpy(draft_toks[0..k], exact_header_tokens[0..k]);
                 step_used_header_cache = true;
@@ -4765,8 +4820,9 @@ pub const Q38pServeEngine = struct {
                 pending_mtp_refresh.count = 0;
                 var next_tok: u32 = undefined;
                 var lp: ?generation.TokenLogprob = null;
-                if (can_fast_greedy) {
+                if (step_fast_greedy) {
                     next_tok = try target.decodeGreedy(cur_tok);
+                    if (proc_opt) |p| p.onToken(next_tok);
                 } else if (!greedy and !req.return_logprobs) {
                     if (try self.tryDecodeSingleStochasticGpu(target, cur_tok, model_vocab, req.sampling, has_penalties, &penalty_state, &spec_rng)) |gpu_tok| {
                         next_tok = gpu_tok;
@@ -4779,6 +4835,7 @@ pub const Q38pServeEngine = struct {
                         } else raw_logits[0..model_vocab];
                         next_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
                     }
+                    if (proc_opt) |p| p.onToken(next_tok);
                 } else {
                     const raw_logits = try target.decodeStep(cur_tok);
                     const eff_logits = if (has_penalties) blk: {
@@ -4791,6 +4848,7 @@ pub const Q38pServeEngine = struct {
                     } else {
                         next_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
                     }
+                    if (proc_opt) |p| p.onToken(next_tok);
                     if (req.return_logprobs) {
                         lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
                     }
@@ -4887,7 +4945,7 @@ pub const Q38pServeEngine = struct {
 
             try target.snapshotState();
             var target_logits: []const f32 = &.{};
-            const outcome: speculative.VerifyOutcome = if (can_fast_greedy) blk: {
+            const outcome: speculative.VerifyOutcome = if (step_fast_greedy) blk: {
                 const argmax_toks = try target.verifyDraftTokensGreedy(verify_batch[0 .. 1 + k]);
                 var acc: usize = 0;
                 while (acc < k) : (acc += 1) {
@@ -5052,6 +5110,7 @@ pub const Q38pServeEngine = struct {
             var burst_lps: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]generation.TokenLogprob = undefined;
             var burst_len: usize = 0;
             var stop_in_drafts = false;
+            var hit_mask_constrained = false;
             var stop_reason_step: ?generation.StopReason = null;
             var emitted_drafts: usize = 0;
 
@@ -5068,6 +5127,7 @@ pub const Q38pServeEngine = struct {
                 burst_len += 1;
                 emitted_drafts += 1;
                 df_vocab_ctrl.observeToken(tok);
+                if (proc_opt) |p| p.onToken(tok);
                 if (main_suf_seeded) {
                     if (suf_opt) |s| try s.appendToken(tok);
                 }
@@ -5084,20 +5144,28 @@ pub const Q38pServeEngine = struct {
                     stop_reason_step = .max_tokens;
                     break;
                 }
+                if (req.mask) |m| {
+                    if (!m.isUnconstrained()) {
+                        hit_mask_constrained = true;
+                        stop_in_drafts = true;
+                        break;
+                    }
+                }
             }
 
-            // Roll back target & sync drafter state to exact committed `1 + emitted_drafts`.
-            const commit_n = 1 + emitted_drafts;
+            // Roll back target & sync drafter state to exact committed `commit_n`.
+            const commit_n = if (hit_mask_constrained) emitted_drafts else 1 + emitted_drafts;
             try target.restoreStateTo(commit_n);
             if (!has_images) {
                 try self.committed_tokens.appendSlice(self.allocator, verify_batch[0..commit_n]);
             }
 
+            const mtp_acc = if (commit_n > 0) commit_n - 1 else 0;
             if (step_mtp_ptr) |m| {
                 if (step_used_mtp_zero_drift) {
-                    pending_mtp_refresh.count = emitted_drafts;
-                    if (emitted_drafts > 0) {
-                        @memcpy(pending_mtp_refresh.tokens[0..emitted_drafts], draft_toks[0..emitted_drafts]);
+                    pending_mtp_refresh.count = mtp_acc;
+                    if (mtp_acc > 0) {
+                        @memcpy(pending_mtp_refresh.tokens[0..mtp_acc], draft_toks[0..mtp_acc]);
                         pending_mtp_refresh.hiddens = target.lastHiddenSlice(0, m.use_normed_target_hidden);
                         pending_mtp_refresh.base_rope_pos = mtp_rope_base + 1;
                     }
@@ -5137,6 +5205,7 @@ pub const Q38pServeEngine = struct {
                 burst_len += 1;
                 cur_tok = bonus_tok;
                 df_vocab_ctrl.observeToken(cur_tok);
+                if (proc_opt) |p| p.onToken(cur_tok);
                 if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
                 if (main_suf_seeded) {
                     if (suf_opt) |s| try s.appendToken(cur_tok);
@@ -5151,11 +5220,17 @@ pub const Q38pServeEngine = struct {
                         stop_reason_step = .eos;
                     }
                 }
+            } else if (hit_mask_constrained and emitted_drafts > 0) {
+                cur_tok = draft_toks[emitted_drafts - 1];
+                seed_hidden_row = mtp_acc;
+                seed_from_prefill = false;
+                use_saved_mtp_seed = false;
+                have_mtp_seed_hidden = true;
             }
 
             // Record Step-1 greedy header burst (`<think>\n` + opening tokens) onto `prefill_end_slot`
             // so warm exact repeats replay those tokens as a 0.00 ms Tier-0 header draft!
-            if (step_idx == 0 and can_fast_greedy and !has_exact_cached_logits and burst_len > 0) {
+            if (step_idx == 0 and step_fast_greedy and req.mask == null and !has_exact_cached_logits and burst_len > 0) {
                 if (prefill_end_slot) |pes| {
                     const pslot = &self.prefix_slots[pes];
                     if (pslot.valid) {
@@ -6915,7 +6990,7 @@ pub const Q38pContinuousBatch = struct {
                 }
             }
 
-            if (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or sl.req.return_logprobs or sl.req.mask != null) {
+            if (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or sl.req.return_logprobs or !Q38pServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size)) {
                 all_fast_greedy = false;
             }
             slot_ids[b_len] = si;
@@ -6961,7 +7036,7 @@ pub const Q38pContinuousBatch = struct {
             verify_bufs[bi][0] = sl.next_tok;
             slot_mtp_rope_base[bi] = sess.batchSlotPos(si) -| 1;
 
-            const can_spec = (sl.req.mask == null) and !sl.req.return_logprobs and
+            const can_spec = Q38pServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) and (sl.req.mask == null or !sl.req.sampling.hasPenalties()) and !sl.req.return_logprobs and
                 (self.engine.config.draft_mode == .mtp or self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .dflash2 or self.engine.config.draft_mode == .cascade);
             if (!can_spec) continue;
 
@@ -7303,7 +7378,7 @@ pub const Q38pContinuousBatch = struct {
             for (0..b_len) |bi| {
                 const sl = &self.slots[slot_ids[bi]];
                 const sc = sl.req.sampling;
-                if (sl.req.return_logprobs or sl.req.mask != null or sc.mode == .greedy or sc.hasPenalties()) {
+                if (sl.req.return_logprobs or !Q38pServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) or sc.mode == .greedy or sc.hasPenalties()) {
                     all_topk_ok = false;
                     all_stats_ok = false;
                     break;
@@ -7533,6 +7608,7 @@ pub const Q38pContinuousBatch = struct {
             var burst_len: usize = 0;
             var emitted_drafts: usize = 0;
             var stop_reason_opt: ?generation.StopReason = null;
+            var hit_mask_constrained = false;
 
             for (0..accepted) |j| {
                 const tok = verify_bufs[bi][1 + j];
@@ -7548,13 +7624,19 @@ pub const Q38pContinuousBatch = struct {
                     stop_reason_opt = .max_tokens;
                     break;
                 }
+                if (sl.req.mask) |m| {
+                    if (!m.isUnconstrained()) {
+                        hit_mask_constrained = true;
+                        break;
+                    }
+                }
             }
 
-            const commit_n = 1 + emitted_drafts;
+            const commit_n = if (hit_mask_constrained) emitted_drafts else 1 + emitted_drafts;
             try sess.commitBatchSlotVerify(si, commit_n);
             try sl.committed_tokens.appendSlice(self.engine.allocator, verify_bufs[bi][0..commit_n]);
 
-            if (stop_reason_opt == null) {
+            if (stop_reason_opt == null and !hit_mask_constrained) {
                 burst_toks[burst_len] = bonus_tok;
                 if (bonus_lp) |lp| burst_lps[burst_len] = lp;
                 burst_len += 1;
@@ -7573,14 +7655,15 @@ pub const Q38pContinuousBatch = struct {
             sl.emitted += burst_len;
             self.engine.total_tokens_emitted += burst_len;
 
+            const mtp_acc = if (commit_n > 0) commit_n - 1 else 0;
             if (stop_reason_opt) |sr| {
                 fin_stops[bi] = sr;
                 fin_commits[bi] = commit_n;
                 if (mtp_opt != null and sl.has_mtp_state) {
-                    sl.mtp_deferred_seed_row = ro + accepted;
-                    sl.mtp_deferred_refresh.count = emitted_drafts;
-                    if (emitted_drafts > 0) {
-                        @memcpy(sl.mtp_deferred_refresh.tokens[0..emitted_drafts], verify_bufs[bi][1 .. 1 + emitted_drafts]);
+                    sl.mtp_deferred_seed_row = ro + mtp_acc;
+                    sl.mtp_deferred_refresh.count = mtp_acc;
+                    if (mtp_acc > 0) {
+                        @memcpy(sl.mtp_deferred_refresh.tokens[0..mtp_acc], verify_bufs[bi][1 .. 1 + mtp_acc]);
                         sl.mtp_deferred_refresh.src_row_off = ro;
                         sl.mtp_deferred_refresh.base_rope_pos = slot_mtp_rope_base[bi] + 1;
                     }
@@ -7596,10 +7679,10 @@ pub const Q38pContinuousBatch = struct {
                     // Fold seed hidden + exact accepted KV refresh directly into next step's
                     // `draftBatchChainZeroDrift` CB -> eliminates the 3rd post-verify Blit CB!
                     sl.has_mtp_state = true;
-                    sl.mtp_deferred_seed_row = ro + accepted;
-                    sl.mtp_deferred_refresh.count = emitted_drafts;
-                    if (emitted_drafts > 0) {
-                        @memcpy(sl.mtp_deferred_refresh.tokens[0..emitted_drafts], verify_bufs[bi][1 .. 1 + emitted_drafts]);
+                    sl.mtp_deferred_seed_row = ro + mtp_acc;
+                    sl.mtp_deferred_refresh.count = mtp_acc;
+                    if (mtp_acc > 0) {
+                        @memcpy(sl.mtp_deferred_refresh.tokens[0..mtp_acc], verify_bufs[bi][1 .. 1 + mtp_acc]);
                         sl.mtp_deferred_refresh.src_row_off = ro;
                         sl.mtp_deferred_refresh.base_rope_pos = slot_mtp_rope_base[bi] + 1;
                     }

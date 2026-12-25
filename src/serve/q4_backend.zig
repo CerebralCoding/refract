@@ -880,7 +880,7 @@ pub const Qwen4ContinuousBatch = struct {
             }
 
             const s_cfg = sl.req.sampling;
-            const no_extra = !s_cfg.hasPenalties() and !sl.req.return_logprobs and sl.req.mask == null;
+            const no_extra = !s_cfg.hasPenalties() and !sl.req.return_logprobs and Qwen4ServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size);
             if (!no_extra or s_cfg.mode != .greedy) {
                 all_fast_greedy = false;
             }
@@ -959,7 +959,7 @@ pub const Qwen4ContinuousBatch = struct {
             verify_bufs[bi][0] = sl.next_tok;
 
             const can_spec = (self.engine.config.draft_mode == .cascade or self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .mtp) and
-                sl.req.mask == null and !sl.req.return_logprobs;
+                Qwen4ServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) and (sl.req.mask == null or !sl.req.sampling.hasPenalties()) and !sl.req.return_logprobs;
             if (!can_spec or hard_k_max == 0) continue;
 
             const rem_gen = sl.req.max_new_tokens - sl.emitted;
@@ -1528,6 +1528,7 @@ pub const Qwen4ContinuousBatch = struct {
             var emitted_drafts: usize = 0;
             var stop_idx: ?usize = null;
             var hit_think_limit = false;
+            var hit_mask_constrained = false;
 
             for (0..accepted) |j| {
                 const tok = verify_bufs[bi][1 + j];
@@ -1546,11 +1547,18 @@ pub const Qwen4ContinuousBatch = struct {
                         break;
                     }
                 }
+                if (sl.req.mask) |m| {
+                    if (!m.isUnconstrained()) {
+                        hit_mask_constrained = true;
+                        break;
+                    }
+                }
             }
 
+            const hit_early_stop = hit_think_limit or hit_mask_constrained;
             const commit_n = if (stop_idx) |stp|
                 (1 + stp + 1)
-            else if (hit_think_limit)
+            else if (hit_early_stop)
                 emitted_drafts
             else
                 (1 + emitted_drafts);
@@ -1564,7 +1572,7 @@ pub const Qwen4ContinuousBatch = struct {
             }
 
             const will_emit_bonus = (stop_idx == null) and
-                !hit_think_limit and
+                !hit_early_stop and
                 (sl.emitted + burst_len < sl.req.max_new_tokens) and
                 !self.engine.isStopToken(bonus_tok, sl.req);
             if (will_emit_bonus) {
@@ -1572,7 +1580,7 @@ pub const Qwen4ContinuousBatch = struct {
                 if (bonus_lp) |lp| burst_lps[burst_len] = lp;
                 burst_len += 1;
                 try self.observeEmittedToken(sl, bonus_tok, true);
-            } else if (hit_think_limit and emitted_drafts > 0) {
+            } else if (hit_early_stop and emitted_drafts > 0) {
                 sl.next_tok = burst_toks[emitted_drafts - 1];
             }
 
@@ -1585,7 +1593,7 @@ pub const Qwen4ContinuousBatch = struct {
                 self.engine.total_tokens_emitted += burst_len;
             }
 
-            if (stop_idx != null or (!will_emit_bonus and !hit_think_limit and sl.emitted < sl.req.max_new_tokens)) {
+            if (stop_idx != null or (!will_emit_bonus and !hit_early_stop and sl.emitted < sl.req.max_new_tokens)) {
                 finished_out[fin_count] = self.finishSlot(si, .eos);
                 fin_count += 1;
             } else if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
@@ -2625,9 +2633,24 @@ pub const Qwen4ServeEngine = struct {
         return self;
     }
 
+    inline fn maskIsUnconstrained(mask: anytype, model_vocab: usize) bool {
+        const m = mask orelse return true;
+        return m.isUnconstrained() and m.vocab.vocab_size >= model_vocab;
+    }
+
     fn warmupWorker(self: *Qwen4ServeEngine) void {
         defer self.warmup_done.store(true, .release);
         if (self.weights.zone0_warm_stop.load(.acquire)) return;
+
+        if (self.dflash2_session) |*df| {
+            df.prewarmQ4() catch {};
+            if (self.weights.zone0_warm_stop.load(.acquire)) return;
+            var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
+            if (self.session.sharedDFlash2Ref(&lm_head_view)) |shared_ref| {
+                df.prewarmFastLmHead(shared_ref) catch {};
+            } else |_| {}
+            if (self.weights.zone0_warm_stop.load(.acquire)) return;
+        }
 
         if (self.weights.mtp != null) {
             self.weights.ensureMtpCoarseLmHead(self.device, &self.qwen4_kernels) catch |err| {
@@ -3197,7 +3220,7 @@ pub const Qwen4ServeEngine = struct {
         }
 
         // 2. Find best matching prefix across active session and saved checkpoints (text-only requests)
-        const can_fast_greedy = (req.sampling.mode == .greedy and !req.sampling.hasPenalties() and !req.return_logprobs and req.mask == null);
+        const can_fast_greedy = (req.sampling.mode == .greedy and !req.sampling.hasPenalties() and !req.return_logprobs and maskIsUnconstrained(req.mask, self.weights.config.vocab_size));
         const live_valid = !has_images and
             self.active_tokens.items.len > 0 and
             self.session.pos == self.active_tokens.items.len;
@@ -3325,9 +3348,9 @@ pub const Qwen4ServeEngine = struct {
             sess.setMtpEnabled(false);
         };
 
-        const can_fast_greedy = (req.sampling.mode == .greedy and !has_penalties and !req.return_logprobs and req.mask == null);
+        const can_fast_greedy = (req.sampling.mode == .greedy and !has_penalties and !req.return_logprobs and maskIsUnconstrained(req.mask, vocab_size));
         const use_spec = (keep_dflash2_synced or has_mtp or suf_drafter_opt != null) and
-            req.mask == null and
+            (req.mask == null or !has_penalties) and
             !req.return_logprobs;
         var can_use_dflash2 = use_spec and keep_dflash2_synced;
         const can_use_suffix = use_spec and suf_drafter_opt != null;
@@ -3994,8 +4017,9 @@ pub const Qwen4ServeEngine = struct {
                 raw_max_k;
             const max_k = @min(raw_max_k, think_cap);
 
+            const step_mask_unconstrained = maskIsUnconstrained(req.mask, vocab_size);
             var mtp_step_ingested = false;
-            if (use_spec and max_k >= 1) {
+            if (use_spec and step_mask_unconstrained and max_k >= 1) {
                 var draft_buf: [16]u32 = undefined;
                 var df_sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
                 var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
@@ -4386,6 +4410,7 @@ pub const Qwen4ServeEngine = struct {
                     const final_tok = ver_out.next_token;
                     var stop_idx: ?usize = null;
                     var hit_think_limit = false;
+                    var hit_mask_constrained = false;
                     var emitted_drafts: usize = 0;
                     var burst_toks: [17]u32 = undefined;
                     var burst_len: usize = 0;
@@ -4400,6 +4425,7 @@ pub const Qwen4ServeEngine = struct {
                         burst_len += 1;
                         try generated.append(self.allocator, tok);
                         df_vocab_ctrl.observeToken(tok);
+                        if (req.mask) |mask| mask.advanceToken(tok);
                         if (can_use_suffix) try suf_drafter_opt.?.appendToken(tok);
                         emitted_drafts += 1;
                         if (req.think_budget) |tb| {
@@ -4416,6 +4442,12 @@ pub const Qwen4ServeEngine = struct {
                             }
                         }
                         if (emitted + burst_len >= req.max_new_tokens) break;
+                        if (req.mask) |mask| {
+                            if (!mask.isUnconstrained()) {
+                                hit_mask_constrained = true;
+                                break;
+                            }
+                        }
                     }
 
                     self.total_spec_proposed += draft_len;
@@ -4436,12 +4468,13 @@ pub const Qwen4ServeEngine = struct {
                     // Restore trunk to exact committed count:
                     // - If `draft_buf[stop_idx]` hit a stop token (`<|im_end|>`), commit ONLY up through
                     //   that stop token (`1 + stop_idx + 1`), never any post-stop draft tokens!
-                    // - If `hit_think_limit`, commit `emitted_drafts` so the final emitted draft token
-                    //   becomes `next_tok` and triggers think-budget force-close on the next step!
+                    // - If `hit_think_limit` or `hit_mask_constrained`, commit `emitted_drafts` so the final
+                    //   emitted draft token becomes `next_tok` and triggers think-budget / constrained decode next step!
                     // - Otherwise commit `1 + emitted_drafts` (`next_tok` + emitted accepted drafts).
+                    const hit_early_stop = hit_think_limit or hit_mask_constrained;
                     const consumed = if (stop_idx) |si|
                         (1 + si + 1)
-                    else if (hit_think_limit)
+                    else if (hit_early_stop)
                         emitted_drafts
                     else
                         (1 + emitted_drafts);
@@ -4464,7 +4497,7 @@ pub const Qwen4ServeEngine = struct {
                     }
 
                     const will_emit_bonus = (stop_idx == null) and
-                        !hit_think_limit and
+                        !hit_early_stop and
                         (emitted + burst_len < req.max_new_tokens) and
                         !self.isStopToken(final_tok, req);
                     if (will_emit_bonus) {
@@ -4472,6 +4505,7 @@ pub const Qwen4ServeEngine = struct {
                         burst_len += 1;
                         try generated.append(self.allocator, final_tok);
                         df_vocab_ctrl.observeToken(final_tok);
+                        if (req.mask) |mask| mask.advanceToken(final_tok);
                         if (has_penalties) {
                             try penalty_state.recordGeneratedToken(self.allocator, final_tok);
                             try pen_cache.recordGenerated(self.allocator, final_tok);
@@ -4487,14 +4521,14 @@ pub const Qwen4ServeEngine = struct {
                             }
                             if (in_think) think_tokens_emitted += 1;
                         }
-                    } else if (hit_think_limit and emitted_drafts > 0) {
+                    } else if (hit_early_stop and emitted_drafts > 0) {
                         next_tok = burst_toks[emitted_drafts - 1];
                     }
 
                     if (burst_len > 0) {
                         // Cache Step-0 greedy burst tokens on the prefill checkpoint so exact repeats
                         // replay `<think>\n...` as a 0.00 ms Tier-0 header draft!
-                        if (decode_step_idx == 0 and can_fast_greedy and !is_guest and !has_images) {
+                        if (decode_step_idx == 0 and can_fast_greedy and req.mask == null and !is_guest and !has_images) {
                             if (prefill_slot_idx) |psi| {
                                 const pslot = &self.prefix_slots[psi];
                                 if (pslot.valid and pslot.header_len == 0) {
@@ -4514,7 +4548,7 @@ pub const Qwen4ServeEngine = struct {
                         break;
                     }
                     if (emitted >= req.max_new_tokens) break;
-                    if (!will_emit_bonus and !hit_think_limit) {
+                    if (!will_emit_bonus and !hit_early_stop) {
                         stop_reason = .eos;
                         break;
                     }
@@ -4543,7 +4577,7 @@ pub const Qwen4ServeEngine = struct {
 
             // Standard M=1 decode step (GPU argmax fast path when greedy, GPU Split-V Top-K/Top-P
             // when stochastic without logprobs/mask; defer 1-token DFlash-2 tap ingest to next step).
-            const can_fast_m1_greedy = (req.sampling.mode == .greedy and !has_penalties and !req.return_logprobs and req.mask == null);
+            const can_fast_m1_greedy = (req.sampling.mode == .greedy and !has_penalties and !req.return_logprobs and step_mask_unconstrained);
             const has_m1_topk_decl = comptime @hasDecl(qwen4.Qwen4MetalSession, "decodeStepTopKWithSumExp");
             const m1_topk_valid: bool = if (req.sampling.top_k) |tk|
                 (tk >= 2 and tk <= qwen4.metal_kernels.TOPK_SPLITV_MAX_K)
@@ -4552,7 +4586,7 @@ pub const Qwen4ServeEngine = struct {
             const can_fast_m1_topk = has_m1_topk_decl and
                 req.sampling.mode == .stochastic and
                 !req.return_logprobs and
-                req.mask == null and
+                step_mask_unconstrained and
                 m1_topk_valid and
                 (!has_penalties or (use_spec and pen_cache.entries.items.len <= qwen4.session.MAX_GPU_PENALTY_BASE));
 
@@ -4628,7 +4662,7 @@ pub const Qwen4ServeEngine = struct {
                 stop_reason = .eos;
                 break;
             }
-            if (decode_step_idx == 0 and can_fast_greedy and !is_guest and !has_images) {
+            if (decode_step_idx == 0 and can_fast_greedy and req.mask == null and !is_guest and !has_images) {
                 if (prefill_slot_idx) |psi| {
                     const pslot = &self.prefix_slots[psi];
                     if (pslot.valid and pslot.header_len == 0) {
