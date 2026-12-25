@@ -798,6 +798,7 @@ const BatchedStackCache = struct {
     seq_len: usize,
     pos_offset: usize,
     swa: ?autograd.SwaShape = null,
+    used_gpu_attn: bool = false,
     layers: []BatchedLayerCache,
     h_final_in: SharedView,
     final_inv_rms: SharedView,
@@ -832,7 +833,10 @@ fn sizeStackCacheWithSwa(cursor: *usize, cfg: StackConfig, num_seqs: usize, seq_
     const d = cfg.d_model;
     const q_dim = cfg.n_heads * cfg.head_dim;
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-    const probs_per_seq = if (swa_opt) |sw| cfg.n_heads * seq_len * sw.maxKeys() else cfg.n_heads * (seq_len * (seq_len + 1) / 2);
+    const probs_per_seq = if (swa_opt) |sw|
+        cfg.n_heads * seq_len * (sw.r_1 + sw.swa_window + 1)
+    else
+        cfg.n_heads * (seq_len * (seq_len + 1) / 2);
 
     for (0..cfg.n_layers) |_| {
         SharedArena.sizeFloats(cursor, total_rows * d); // h_in
@@ -936,6 +940,21 @@ pub const MetalPhotonTrainer = struct {
         return self.batchedStackForwardEx(cfg, stack_w, input, num_seqs, seq_len, pos_offset, null, out, sub_out);
     }
 
+    fn canUseGpuAttention(self: *const MetalPhotonTrainer, cfg: StackConfig, swa_opt: ?autograd.SwaShape) bool {
+        if (cfg.n_heads == 0 or cfg.n_kv_heads == 0 or cfg.head_dim == 0 or (cfg.n_heads % cfg.n_kv_heads) != 0) {
+            return false;
+        }
+        if (swa_opt != null) {
+            if ((cfg.head_dim % 2) != 0) return false;
+            return self.train_kernels.batched_swa_prefix_attn_fwd_f32.thread_execution_width == 32 and
+                self.train_kernels.batched_swa_prefix_attn_bwd_dq_f32.thread_execution_width == 32 and
+                self.train_kernels.batched_swa_prefix_attn_bwd_dkv_f32.thread_execution_width == 32;
+        }
+        return self.train_kernels.batched_causal_attn_fwd_f32.thread_execution_width == 32 and
+            self.train_kernels.batched_causal_attn_bwd_dq_f32.thread_execution_width == 32 and
+            self.train_kernels.batched_causal_attn_bwd_dkv_f32.thread_execution_width == 32;
+    }
+
     fn batchedStackForwardEx(
         self: *MetalPhotonTrainer,
         cfg: StackConfig,
@@ -952,10 +971,11 @@ pub const MetalPhotonTrainer = struct {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        const probs_per_seq = if (swa_opt) |sw| cfg.n_heads * seq_len * sw.maxKeys() else cfg.n_heads * (seq_len * (seq_len + 1) / 2);
-        const scores_len = if (swa_opt) |sw| sw.maxKeys() else seq_len;
-
-        try self.ensureScoresScratch(scores_len);
+        const use_gpu_attn = self.canUseGpuAttention(cfg, swa_opt);
+        const probs_per_seq = if (swa_opt) |sw|
+            cfg.n_heads * seq_len * (sw.r_1 + sw.swa_window + 1)
+        else
+            cfg.n_heads * (seq_len * (seq_len + 1) / 2);
 
         const layers = try self.allocLayerCaches(cfg.n_layers);
         for (layers) |*lc| {
@@ -981,6 +1001,118 @@ pub const MetalPhotonTrainer = struct {
 
         @memcpy(h_final_in.data, input.data);
         @memcpy(layers[0].h_in.data, input.data);
+
+        if (use_gpu_attn) {
+            // Fuse the ENTIRE stack forward (all layers + GPU Causal/SWA attention + final RMSNorm)
+            // into ONE CommandBuffer with zero inter-layer CPU-GPU sync stalls!
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+
+            for (0..cfg.n_layers) |li| {
+                const lw = &stack_w.layers[li];
+                const lc = &layers[li];
+
+                try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, lw.attn_norm.slice, lc.attn_normed.slice, lc.attn_inv_rms.slice, total_rows, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_q.slice, null, lc.q_rot.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_k.slice, null, lc.k_rot.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_v.slice, null, lc.v_buf.slice, total_rows, kv_dim, d);
+                enc.memoryBarrier();
+
+                if (swa_opt) |sw| {
+                    if (cfg.layerUsesRope(li)) {
+                        try self.train_kernels.encodeBatchedSwaRope(&enc, lc.q_rot.slice, num_seqs, sw.num_chunks, sw.r_1, sw.c_1, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
+                        try self.train_kernels.encodeBatchedSwaRope(&enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.r_1, sw.c_1, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+                        enc.memoryBarrier();
+                    }
+                    try self.train_kernels.encodeBatchedSwaPrefixAttnFwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        lc.ctx_buf.slice,
+                        lc.attn_probs.slice,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.r_1,
+                        sw.c_1,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                } else {
+                    if (cfg.layerUsesRope(li)) {
+                        if (cfg.rope_stride > 1.0) {
+                            try self.photon_kernels.encodeBatchedRopeStride(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                            try self.photon_kernels.encodeBatchedRopeStride(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                        } else {
+                            try self.train_kernels.encodeBatchedRope(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                            try self.train_kernels.encodeBatchedRope(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                        }
+                        enc.memoryBarrier();
+                    }
+                    try self.train_kernels.encodeBatchedCausalAttnFwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        lc.ctx_buf.slice,
+                        lc.attn_probs.slice,
+                        num_seqs,
+                        seq_len,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                }
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeMatmul(&enc, lc.ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, lc.h_mid.slice, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, lw.ffn_norm.slice, lc.ffn_normed.slice, lc.ffn_inv_rms.slice, total_rows, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
+                enc.memoryBarrier();
+                try self.photon_kernels.encodeSiluMul(&enc, lc.gate.slice, lc.up.slice, lc.ffn_hidden.slice, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmul(&enc, lc.ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+                enc.memoryBarrier();
+
+                if (li + 1 < cfg.n_layers) {
+                    try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, layers[li + 1].h_in.slice, total_rows * d);
+                    enc.memoryBarrier();
+                } else {
+                    try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, null, total_rows * d);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, stack_w.final_norm.slice, out.slice, final_inv_rms.slice, total_rows, d, cfg.norm_eps);
+                }
+            }
+
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "train_fwd_stack");
+
+            return .{
+                .num_seqs = num_seqs,
+                .seq_len = seq_len,
+                .pos_offset = pos_offset,
+                .swa = swa_opt,
+                .used_gpu_attn = true,
+                .layers = layers,
+                .h_final_in = h_final_in,
+                .final_inv_rms = final_inv_rms,
+            };
+        }
+
+        // CPU fallback for unsupported GPU attention edge cases.
+        const scores_len = if (swa_opt) |sw| sw.maxKeys() else seq_len;
+        const cpu_probs_per_seq = if (swa_opt) |sw| cfg.n_heads * seq_len * sw.maxKeys() else probs_per_seq;
+        try self.ensureScoresScratch(scores_len);
 
         // Encode layer 0 pre-attention (RMSNorm -> Q/K/V -> RoPE)
         {
@@ -1020,7 +1152,7 @@ pub const MetalPhotonTrainer = struct {
                     const q_s = lc.q_rot.data[s_idx * q_stride ..][0..q_stride];
                     const k_s = lc.k_rot.data[s_idx * kv_stride ..][0..kv_stride];
                     const v_s = lc.v_buf.data[s_idx * kv_stride ..][0..kv_stride];
-                    const p_s = lc.attn_probs.data[s_idx * probs_per_seq ..][0..probs_per_seq];
+                    const p_s = lc.attn_probs.data[s_idx * cpu_probs_per_seq ..][0..cpu_probs_per_seq];
                     const c_s = lc.ctx_buf.data[s_idx * q_stride ..][0..q_stride];
                     if (cfg.layerUsesRope(li)) {
                         autograd.applySwaRopeForwardInPlace(q_s, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
@@ -1097,6 +1229,7 @@ pub const MetalPhotonTrainer = struct {
             .seq_len = seq_len,
             .pos_offset = pos_offset,
             .swa = swa_opt,
+            .used_gpu_attn = false,
             .layers = layers,
             .h_final_in = h_final_in,
             .final_inv_rms = final_inv_rms,
@@ -1117,6 +1250,7 @@ pub const MetalPhotonTrainer = struct {
         d_up: SharedView,
         d_normed: SharedView,
         d_ctx: SharedView,
+        dot_pd_scratch: SharedView,
         dq: SharedView,
         dk: SharedView,
         dv: SharedView,
@@ -1129,6 +1263,173 @@ pub const MetalPhotonTrainer = struct {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+        if (cache.used_gpu_attn) {
+            // Fuse the ENTIRE stack backward (final RMSNorm bwd + all layers + GPU Causal/SWA attn bwd)
+            // into ONE CommandBuffer with zero inter-layer CPU-GPU sync stalls!
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+
+            var li: usize = cfg.n_layers;
+            while (li > 0) {
+                li -= 1;
+                const lw = &stack_w.layers[li];
+                const lg = &stack_g.layers[li];
+                const lc = &cache.layers[li];
+
+                if (li + 1 == cfg.n_layers) {
+                    try self.train_kernels.encodeRmsNormBwd(
+                        &enc,
+                        cache.h_final_in.slice,
+                        stack_w.final_norm.slice,
+                        cache.final_inv_rms.slice,
+                        d_out.slice,
+                        dh.slice,
+                        stack_g.final_norm.slice,
+                        total_rows,
+                        d,
+                        false,
+                        true,
+                    );
+                    enc.memoryBarrier();
+                }
+
+                // FFN backward: W_down -> SwiGLU -> W_gate + W_up -> ffn_norm -> W_o
+                try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_down.slice, d_ffn_hidden.slice, total_rows, d, cfg.d_ff, false);
+                try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ffn_hidden.slice, lg.w_down.slice, total_rows, d, cfg.d_ff, true);
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeSiluMulBwd(&enc, lc.gate.slice, lc.up.slice, d_ffn_hidden.slice, d_gate.slice, d_up.slice, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeMatmulGradX(&enc, d_gate.slice, lw.w_gate.slice, d_normed.slice, total_rows, cfg.d_ff, d, false);
+                try self.train_kernels.encodeMatmulGradW(&enc, d_gate.slice, lc.ffn_normed.slice, lg.w_gate.slice, total_rows, cfg.d_ff, d, true);
+                try self.train_kernels.encodeMatmulGradW(&enc, d_up.slice, lc.ffn_normed.slice, lg.w_up.slice, total_rows, cfg.d_ff, d, true);
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeMatmulGradX(&enc, d_up.slice, lw.w_up.slice, d_normed.slice, total_rows, cfg.d_ff, d, true);
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeRmsNormBwd(
+                    &enc,
+                    lc.h_mid.slice,
+                    lw.ffn_norm.slice,
+                    lc.ffn_inv_rms.slice,
+                    d_normed.slice,
+                    dh.slice,
+                    lg.ffn_norm.slice,
+                    total_rows,
+                    d,
+                    true,
+                    true,
+                );
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
+                try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ctx_buf.slice, lg.w_o.slice, total_rows, d, q_dim, true);
+                enc.memoryBarrier();
+
+                // GPU Causal / SWA attention backward + inverse RoPE
+                if (cache.swa) |sw| {
+                    try self.train_kernels.encodeBatchedSwaPrefixAttnBwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        lc.attn_probs.slice,
+                        lc.ctx_buf.slice,
+                        d_ctx.slice,
+                        dot_pd_scratch.slice,
+                        dq.slice,
+                        dk.slice,
+                        dv.slice,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.r_1,
+                        sw.c_1,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                    enc.memoryBarrier();
+                    if (cfg.layerUsesRope(li)) {
+                        try self.train_kernels.encodeBatchedSwaRope(&enc, dq.slice, num_seqs, sw.num_chunks, sw.r_1, sw.c_1, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
+                        try self.train_kernels.encodeBatchedSwaRope(&enc, dk.slice, num_seqs, sw.num_chunks, sw.r_1, sw.c_1, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
+                        enc.memoryBarrier();
+                    }
+                } else {
+                    try self.train_kernels.encodeBatchedCausalAttnBwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        lc.attn_probs.slice,
+                        lc.ctx_buf.slice,
+                        d_ctx.slice,
+                        dot_pd_scratch.slice,
+                        dq.slice,
+                        dk.slice,
+                        dv.slice,
+                        num_seqs,
+                        seq_len,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                    enc.memoryBarrier();
+                    if (cfg.layerUsesRope(li)) {
+                        if (cfg.rope_stride > 1.0) {
+                            try self.photon_kernels.encodeBatchedRopeStride(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
+                            try self.photon_kernels.encodeBatchedRopeStride(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
+                        } else {
+                            try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                            try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                        }
+                        enc.memoryBarrier();
+                    }
+                }
+
+                try self.train_kernels.encodeMatmulGradX(&enc, dq.slice, lw.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
+                try self.train_kernels.encodeMatmulGradW(&enc, dq.slice, lc.attn_normed.slice, lg.w_q.slice, total_rows, q_dim, d, true);
+                try self.train_kernels.encodeMatmulGradW(&enc, dk.slice, lc.attn_normed.slice, lg.w_k.slice, total_rows, kv_dim, d, true);
+                try self.train_kernels.encodeMatmulGradW(&enc, dv.slice, lc.attn_normed.slice, lg.w_v.slice, total_rows, kv_dim, d, true);
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeMatmulGradX(&enc, dk.slice, lw.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeMatmulGradX(&enc, dv.slice, lw.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                enc.memoryBarrier();
+
+                try self.train_kernels.encodeRmsNormBwd(
+                    &enc,
+                    lc.h_in.slice,
+                    lw.attn_norm.slice,
+                    lc.attn_inv_rms.slice,
+                    d_normed.slice,
+                    dh.slice,
+                    lg.attn_norm.slice,
+                    total_rows,
+                    d,
+                    true,
+                    true,
+                );
+                enc.memoryBarrier();
+
+                if (li == 0) {
+                    try self.train_kernels.encodeResidualAddSave(&enc, d_input_accum.slice, dh.slice, null, total_rows * d);
+                }
+            }
+
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "train_bwd_stack");
+            return;
+        }
+
+        // CPU fallback for unsupported GPU attention edge cases.
         const scores_len = if (cache.swa) |sw| sw.maxKeys() else seq_len;
         try self.ensureScoresScratch(scores_len);
 
@@ -1415,6 +1716,7 @@ pub const MetalPhotonTrainer = struct {
         SharedArena.sizeFloats(&scr, max_stack_rows * cfg.d_ff); // d_up
         SharedArena.sizeFloats(&scr, max_stack_rows * d_model); // d_normed
         SharedArena.sizeFloats(&scr, max_stack_rows * q_dim); // d_ctx
+        SharedArena.sizeFloats(&scr, max_stack_rows * cfg.n_heads); // dot_pd_scratch
         SharedArena.sizeFloats(&scr, max_stack_rows * q_dim); // dq
         SharedArena.sizeFloats(&scr, max_stack_rows * kv_dim); // dk
         SharedArena.sizeFloats(&scr, max_stack_rows * kv_dim); // dv
@@ -2010,6 +2312,7 @@ pub const MetalPhotonTrainer = struct {
         const d_up = self.scratch_arena.allocFloats(max_stack_rows * cfg.d_ff);
         const d_normed = self.scratch_arena.allocFloats(max_stack_rows * d_model);
         const d_ctx = self.scratch_arena.allocFloats(max_stack_rows * q_dim);
+        const dot_pd_scratch = self.scratch_arena.allocFloats(max_stack_rows * cfg.n_heads);
         const dq = self.scratch_arena.allocFloats(max_stack_rows * q_dim);
         const dk = self.scratch_arena.allocFloats(max_stack_rows * kv_dim);
         const dv = self.scratch_arena.allocFloats(max_stack_rows * kv_dim);
@@ -2145,6 +2448,7 @@ pub const MetalPhotonTrainer = struct {
                     d_up,
                     d_normed,
                     d_ctx,
+                    dot_pd_scratch,
                     dq,
                     dk,
                     dv,
@@ -2194,6 +2498,7 @@ pub const MetalPhotonTrainer = struct {
                         d_up,
                         d_normed,
                         d_ctx,
+                        dot_pd_scratch,
                         dq,
                         dk,
                         dv,
@@ -2244,6 +2549,7 @@ pub const MetalPhotonTrainer = struct {
                         d_up,
                         d_normed,
                         d_ctx,
+                        dot_pd_scratch,
                         dq,
                         dk,
                         dv,
@@ -2356,6 +2662,7 @@ pub const MetalPhotonTrainer = struct {
                 d_up,
                 d_normed,
                 d_ctx,
+                dot_pd_scratch,
                 dq,
                 dk,
                 dv,

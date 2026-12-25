@@ -473,6 +473,340 @@ pub const CheckpointWriter = struct {
     }
 };
 
+fn writeSlicePositionalChunked(
+    file: std.Io.File,
+    io: std.Io,
+    offset: *u64,
+    bytes: []const u8,
+) std.Io.File.WritePositionalError!void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const want: usize = @min(IO_CHUNK_BYTES, bytes.len - off);
+        const written = try file.writePositional(io, &.{bytes[off .. off + want]}, offset.*);
+        if (written == 0) return error.InputOutput;
+        offset.* += @intCast(written);
+        off += written;
+    }
+}
+
+/// Streaming single-pass `RFRT v1` writer that emits header + metadata + tensor table up front,
+/// streams each tensor payload directly to disk with incremental SHA-256 hashing (O(1 tensor) RAM),
+/// and appends the exact canonical whole-file SHA-256 trailer on `finish()`.
+pub const StreamingCheckpointWriter = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    manifest: ExpectedManifest,
+    dtypes: []core.DType,
+    expected_byte_sizes: []u64,
+    hasher: std.crypto.hash.sha2.Sha256,
+    file_offset: u64,
+    next_index: usize,
+    finished: bool,
+
+    pub const Error = CheckpointWriter.Error || WriteFileChunkedError;
+
+    pub const FinishResult = struct {
+        total_bytes: u64,
+        sha256: [schema.SHA256_SIZE]u8,
+    };
+
+    pub fn initWithVision(
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+        io: std.Io,
+        sub_path: []const u8,
+        meta: HierarchyMeta,
+        vision: ?schema.VisionHeader,
+        provenance: Provenance,
+        planned_dtypes: []const core.DType,
+    ) Error!StreamingCheckpointWriter {
+        try meta.validate();
+        _ = try Provenance.init(provenance.is_synthetic_fixture, provenance.seed, provenance.specVersion());
+
+        var manifest = try schema.generateExpectedManifestWithVision(
+            allocator,
+            &meta,
+            if (vision) |*vh| vh else null,
+        );
+        errdefer manifest.deinit();
+
+        const count = manifest.tensors.len;
+        if (planned_dtypes.len != count) return error.MissingTensor;
+
+        const dtypes = try allocator.dupe(core.DType, planned_dtypes);
+        errdefer allocator.free(dtypes);
+        const expected_byte_sizes = try allocator.alloc(u64, count);
+        errdefer allocator.free(expected_byte_sizes);
+        const rel_offsets = try allocator.alloc(u64, count);
+        defer allocator.free(rel_offsets);
+
+        var table_size: u64 = 0;
+        var payload_size: u64 = 0;
+        var has_hint8_weights = false;
+
+        for (manifest.tensors, 0..) |*exp, i| {
+            const dt = dtypes[i];
+            const dtype_ok = if (dt == exp.dtype)
+                true
+            else if (schema.isHint8DType(dt))
+                schema.isHint8EligibleTensor(exp.name(), exp.shape)
+            else
+                false;
+            if (!dtype_ok) return error.TensorDTypeMismatch;
+            if (schema.isHint8DType(dt)) has_hint8_weights = true;
+
+            const byte_len: u64 = @intCast(try dt.tensorByteSize(exp.shape.slice()));
+            expected_byte_sizes[i] = byte_len;
+
+            const rank: u64 = exp.shape.rank;
+            const entry_bytes = blk: {
+                var s: u64 = 8;
+                s = std.math.add(u64, s, rank * 8) catch return error.IntegerOverflow;
+                s = std.math.add(u64, s, 16) catch return error.IntegerOverflow;
+                s = std.math.add(u64, s, exp.name().len) catch return error.IntegerOverflow;
+                break :blk s;
+            };
+            table_size = std.math.add(u64, table_size, entry_bytes) catch return error.IntegerOverflow;
+
+            rel_offsets[i] = payload_size;
+            const end_raw = std.math.add(u64, payload_size, byte_len) catch return error.IntegerOverflow;
+            payload_size = try schema.alignUpU64(end_raw, schema.PAYLOAD_ALIGNMENT);
+        }
+
+        const has_vision = vision != null;
+        const has_nope_mask = meta.hasAnyNopeMask();
+        const has_hetero = meta.isHeterogeneous();
+        const meta_offset: u64 = schema.FIXED_HEADER_SIZE;
+        const lm_meta_size: u64 = schema.META_BASE_SIZE + @as(u64, meta.num_levels) * schema.LEVEL_META_SIZE;
+        const vision_meta_size: u64 = if (has_vision) schema.VISION_HEADER_SIZE else 0;
+        const nope_meta_size: u64 = if (has_nope_mask) @as(u64, meta.num_levels) * schema.NOPE_MASK_PER_LEVEL_BYTES else 0;
+        const hetero_meta_size: u64 = if (has_hetero)
+            schema.HETERO_HEADER_SIZE + @as(u64, meta.num_levels) * schema.GDN_MASK_PER_LEVEL_BYTES
+        else
+            0;
+        const meta_size: u64 = lm_meta_size + vision_meta_size + nope_meta_size + hetero_meta_size;
+        const table_offset = std.math.add(u64, meta_offset, meta_size) catch return error.IntegerOverflow;
+        const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
+        const payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
+        const trailer_offset = std.math.add(u64, payload_offset, payload_size) catch return error.IntegerOverflow;
+        _ = std.math.add(u64, trailer_offset, schema.SHA256_SIZE) catch return error.IntegerOverflow;
+
+        const prefix_len = std.math.cast(usize, payload_offset) orelse return error.IntegerOverflow;
+        const prefix = try allocator.alloc(u8, prefix_len);
+        defer allocator.free(prefix);
+        @memset(prefix, 0);
+
+        // Section A: Fixed File Header
+        @memcpy(prefix[0..4], &schema.MAGIC);
+        writeU32Le(prefix, 4, schema.FORMAT_VERSION);
+        var flags: u32 = 0;
+        if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
+        if (meta.has_qkv_bias) flags |= schema.FLAG_HAS_QKV_BIAS;
+        if (meta.has_qk_norm) flags |= schema.FLAG_HAS_QK_NORM;
+        if (has_nope_mask) flags |= schema.FLAG_HAS_NOPE_MASK;
+        if (meta.use_stride_rope) flags |= schema.FLAG_HAS_STRIDE_ROPE;
+        if (has_hint8_weights) flags |= schema.FLAG_HAS_HINT8_WEIGHTS;
+        if (has_hetero) flags |= schema.FLAG_HAS_HETEROGENEOUS_LAYERS;
+        writeU32Le(prefix, 8, flags);
+        writeU32Le(prefix, 12, schema.FIXED_HEADER_SIZE);
+        @memcpy(prefix[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
+        const spec_ver = provenance.specVersion();
+        @memcpy(prefix[48 .. 48 + spec_ver.len], spec_ver);
+        writeU64Le(prefix, 64, provenance.seed);
+        writeU64Le(prefix, 72, meta_offset);
+        writeU64Le(prefix, 80, meta_size);
+        writeU64Le(prefix, 88, table_offset);
+        writeU64Le(prefix, 96, table_size);
+        writeU64Le(prefix, 104, payload_offset);
+        writeU64Le(prefix, 112, payload_size);
+        writeU32Le(prefix, 120, @intCast(count));
+        writeU32Le(prefix, 124, schema.PAYLOAD_ALIGNMENT);
+
+        // Section B: Hierarchy Metadata
+        const meta_off: usize = @intCast(meta_offset);
+        writeU32Le(prefix, meta_off + 0, meta.num_levels);
+        writeU32Le(prefix, meta_off + 4, meta.vocab_size);
+        writeU32Le(prefix, meta_off + 8, meta.enc_embed_dim);
+        writeU32Le(prefix, meta_off + 12, meta.dec_embed_dim);
+        writeU32Le(prefix, meta_off + 16, meta.max_seq_len);
+        writeU32Le(prefix, meta_off + 20, @bitCast(meta.rope_theta));
+        writeU32Le(prefix, meta_off + 24, @bitCast(meta.norm_eps));
+        prefix[meta_off + 28] = @backingInt(meta.start_latent_mode);
+        prefix[meta_off + 29] = @backingInt(meta.dtype);
+        prefix[meta_off + 30] = if (provenance.is_synthetic_fixture) 1 else 0;
+        prefix[meta_off + 31] = 0;
+        writeU32Le(prefix, meta_off + 32, meta.local_swa_window);
+        writeU32Le(prefix, meta_off + 36, meta.sparse_recall_top_k);
+        writeU32Le(prefix, meta_off + 40, meta.lightning_indexer_dim);
+        writeU32Le(prefix, meta_off + 44, meta.lightning_indexer_heads);
+
+        for (0..meta.num_levels) |lvl| {
+            const lm = meta.levels[lvl];
+            const loff = meta_off + schema.META_BASE_SIZE + lvl * schema.LEVEL_META_SIZE;
+            writeU32Le(prefix, loff + 0, lm.chunk_size);
+            writeU32Le(prefix, loff + 4, lm.prefix_len);
+            writeU32Le(prefix, loff + 8, lm.hidden_dim);
+            writeU32Le(prefix, loff + 12, lm.d_ff);
+            writeU32Le(prefix, loff + 16, lm.n_heads);
+            writeU32Le(prefix, loff + 20, lm.n_kv_heads);
+            writeU32Le(prefix, loff + 24, lm.head_dim);
+            writeU32Le(prefix, loff + 28, lm.enc_layers);
+            writeU32Le(prefix, loff + 32, lm.dec_layers);
+            prefix[loff + 36] = @backingInt(lm.chunker_type);
+        }
+
+        if (vision) |vh| {
+            const voff: usize = meta_off + @as(usize, @intCast(lm_meta_size));
+            writeU32Le(prefix, voff + 0, @backingInt(vh.vision_arch));
+            writeU32Le(prefix, voff + 4, vh.image_size);
+            writeU32Le(prefix, voff + 8, vh.patch_size);
+            writeU32Le(prefix, voff + 12, vh.spatial_merge_size);
+            writeU32Le(prefix, voff + 16, vh.vision_hidden_dim);
+            writeU32Le(prefix, voff + 20, vh.vision_layers);
+            writeU32Le(prefix, voff + 24, vh.vision_heads);
+            writeU32Le(prefix, voff + 28, vh.vision_mlp_dim);
+            writeU32Le(prefix, voff + 32, vh.image_token_id);
+            writeU32Le(prefix, voff + 36, @bitCast(vh.vision_norm_eps));
+            prefix[voff + 40] = @backingInt(vh.projector_type);
+            prefix[voff + 41] = vh.injection_level;
+            prefix[voff + 42] = @backingInt(vh.vision_pos_mode);
+            prefix[voff + 43] = vh.num_channels;
+            writeU32Le(prefix, voff + 44, vh.projector_hidden_dim);
+            writeU32Le(prefix, voff + 48, @bitCast(vh.image_mean[0]));
+            writeU32Le(prefix, voff + 52, @bitCast(vh.image_mean[1]));
+            writeU32Le(prefix, voff + 56, @bitCast(vh.image_mean[2]));
+            writeU32Le(prefix, voff + 60, @bitCast(vh.image_std[0]));
+            writeU32Le(prefix, voff + 64, @bitCast(vh.image_std[1]));
+            writeU32Le(prefix, voff + 68, @bitCast(vh.image_std[2]));
+            writeU32Le(prefix, voff + 72, vh.vision_start_token_id);
+            writeU32Le(prefix, voff + 76, vh.vision_end_token_id);
+        }
+
+        if (has_nope_mask) {
+            const noff_base: usize = meta_off + @as(usize, @intCast(lm_meta_size + vision_meta_size));
+            for (0..meta.num_levels) |lvl| {
+                const noff = noff_base + lvl * schema.NOPE_MASK_PER_LEVEL_BYTES;
+                writeU64Le(prefix, noff + 0, meta.levels[lvl].enc_nope_mask);
+                writeU64Le(prefix, noff + 8, meta.levels[lvl].dec_nope_mask);
+            }
+        }
+
+        if (has_hetero) {
+            const hoff: usize = meta_off + @as(usize, @intCast(lm_meta_size + vision_meta_size + nope_meta_size));
+            prefix[hoff + 0] = if (meta.has_attn_output_gate) 1 else 0;
+            prefix[hoff + 1] = if (meta.has_gdn_layers) 1 else 0;
+            writeU32Le(prefix, hoff + 4, @bitCast(meta.partial_rotary_factor));
+            writeU32Le(prefix, hoff + 8, meta.linear_num_key_heads);
+            writeU32Le(prefix, hoff + 12, meta.linear_num_value_heads);
+            writeU32Le(prefix, hoff + 16, meta.linear_key_head_dim);
+            writeU32Le(prefix, hoff + 20, meta.linear_value_head_dim);
+            writeU32Le(prefix, hoff + 24, meta.linear_conv_kernel_dim);
+            const mask_base = hoff + schema.HETERO_HEADER_SIZE;
+            for (0..meta.num_levels) |lvl| {
+                const moff = mask_base + lvl * schema.GDN_MASK_PER_LEVEL_BYTES;
+                writeU64Le(prefix, moff + 0, meta.levels[lvl].enc_gdn_mask);
+                writeU64Le(prefix, moff + 8, meta.levels[lvl].dec_gdn_mask);
+            }
+        }
+
+        // Section C: Tensor Directory Table
+        var cursor: usize = @intCast(table_offset);
+        for (manifest.tensors, 0..) |*exp, i| {
+            const name = exp.name();
+            writeU16Le(prefix, cursor, @intCast(name.len));
+            prefix[cursor + 2] = @backingInt(dtypes[i]);
+            prefix[cursor + 3] = exp.shape.rank;
+            writeU32Le(prefix, cursor + 4, 0);
+            cursor += 8;
+
+            for (exp.shape.slice()) |d| {
+                writeU64Le(prefix, cursor, @intCast(d));
+                cursor += 8;
+            }
+            writeU64Le(prefix, cursor, rel_offsets[i]);
+            writeU64Le(prefix, cursor + 8, expected_byte_sizes[i]);
+            cursor += 16;
+
+            @memcpy(prefix[cursor .. cursor + name.len], name);
+            cursor += name.len;
+        }
+        std.debug.assert(cursor == @as(usize, @intCast(table_end)));
+
+        var file = try dir.createFile(io, sub_path, .{ .truncate = true });
+        errdefer file.close(io);
+
+        var file_offset: u64 = 0;
+        try writeSlicePositionalChunked(file, io, &file_offset, prefix);
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(prefix);
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .file = file,
+            .manifest = manifest,
+            .dtypes = dtypes,
+            .expected_byte_sizes = expected_byte_sizes,
+            .hasher = hasher,
+            .file_offset = file_offset,
+            .next_index = 0,
+            .finished = false,
+        };
+    }
+
+    pub fn deinit(self: *StreamingCheckpointWriter) void {
+        if (!self.finished) {
+            self.file.close(self.io);
+            self.finished = true;
+        }
+        self.allocator.free(self.expected_byte_sizes);
+        self.allocator.free(self.dtypes);
+        self.manifest.deinit();
+    }
+
+    pub fn writeNextTensorBytes(
+        self: *StreamingCheckpointWriter,
+        name: []const u8,
+        dtype: core.DType,
+        bytes: []const u8,
+    ) Error!void {
+        if (self.next_index >= self.manifest.tensors.len) return error.UnexpectedTensor;
+        const idx = self.next_index;
+        const exp = &self.manifest.tensors[idx];
+        if (!std.mem.eql(u8, name, exp.name())) return error.UnexpectedTensor;
+        if (dtype != self.dtypes[idx]) return error.TensorDTypeMismatch;
+        if (bytes.len != self.expected_byte_sizes[idx]) return error.TensorByteSizeMismatch;
+
+        try writeSlicePositionalChunked(self.file, self.io, &self.file_offset, bytes);
+        self.hasher.update(bytes);
+
+        const rem: usize = @intCast(self.file_offset % schema.PAYLOAD_ALIGNMENT);
+        if (rem != 0) {
+            const pad_len = schema.PAYLOAD_ALIGNMENT - rem;
+            const zeros: [schema.PAYLOAD_ALIGNMENT]u8 = @splat(0);
+            try writeSlicePositionalChunked(self.file, self.io, &self.file_offset, zeros[0..pad_len]);
+            self.hasher.update(zeros[0..pad_len]);
+        }
+
+        self.next_index += 1;
+    }
+
+    pub fn finish(self: *StreamingCheckpointWriter) Error!FinishResult {
+        if (self.next_index != self.manifest.tensors.len) return error.MissingTensor;
+        var digest: [schema.SHA256_SIZE]u8 = undefined;
+        self.hasher.final(&digest);
+        try writeSlicePositionalChunked(self.file, self.io, &self.file_offset, &digest);
+        self.file.close(self.io);
+        self.finished = true;
+        return .{
+            .total_bytes = self.file_offset,
+            .sha256 = digest,
+        };
+    }
+};
+
 fn writeDeterministicElement(dst: []u8, dt: core.DType, val: f32) void {
     switch (dt) {
         .f32 => std.mem.writeInt(u32, dst[0..4], @bitCast(val), .little),
@@ -575,6 +909,14 @@ pub const CheckpointReader = struct {
     pub const Storage = union(enum) {
         borrowed: []const u8,
         owned_aligned: []align(schema.PAYLOAD_ALIGNMENT) u8,
+        mmap: []align(std.heap.page_size_min) u8,
+    };
+
+    pub const OpenFileOptions = struct {
+        /// When `false` (default), performs fast O(header+table) structural/manifest validation
+        /// over a zero-copy `mmap` without scanning gigabytes of payload pages.
+        /// Set `true` to compute and verify whole-file SHA-256.
+        verify_checksum: bool = false,
     };
 
     allocator: std.mem.Allocator,
@@ -584,12 +926,17 @@ pub const CheckpointReader = struct {
 
     pub const OpenError = validate.ValidateError;
 
-    fn initFromStorage(allocator: std.mem.Allocator, storage: Storage) OpenError!CheckpointReader {
+    fn initFromStorage(
+        allocator: std.mem.Allocator,
+        storage: Storage,
+        validate_opts: validate.ValidateOptions,
+    ) OpenError!CheckpointReader {
         const bytes: []const u8 = switch (storage) {
             .borrowed => |b| b,
             .owned_aligned => |o| o,
+            .mmap => |m| m,
         };
-        var validated = try validate.validateBytes(allocator, bytes);
+        var validated = try validate.validateBytesWithOptions(allocator, bytes, validate_opts);
         errdefer validated.deinit();
 
         var index_by_name = std.StringHashMap(usize).init(allocator);
@@ -610,12 +957,12 @@ pub const CheckpointReader = struct {
 
     /// Zero-copy reader over a caller-owned byte buffer (`bytes` must outlive the reader).
     pub fn openBorrowed(allocator: std.mem.Allocator, bytes: []const u8) OpenError!CheckpointReader {
-        return initFromStorage(allocator, .{ .borrowed = bytes });
+        return initFromStorage(allocator, .{ .borrowed = bytes }, .{ .verify_checksum = true });
     }
 
     /// Takes ownership of a 64-byte-aligned checkpoint buffer on success; caller retains ownership on error.
     pub fn openOwnedAligned(allocator: std.mem.Allocator, bytes: []align(schema.PAYLOAD_ALIGNMENT) u8) OpenError!CheckpointReader {
-        return initFromStorage(allocator, .{ .owned_aligned = bytes });
+        return initFromStorage(allocator, .{ .owned_aligned = bytes }, .{ .verify_checksum = true });
     }
 
     /// Copies `bytes` into an owned 64-byte-aligned buffer and validates it.
@@ -623,19 +970,62 @@ pub const CheckpointReader = struct {
         const copy = try allocator.alignedAlloc(u8, .@"64", bytes.len);
         errdefer allocator.free(copy);
         @memcpy(copy, bytes);
-        return initFromStorage(allocator, .{ .owned_aligned = copy });
+        return initFromStorage(allocator, .{ .owned_aligned = copy }, .{ .verify_checksum = true });
     }
 
-    /// Loads a checkpoint file into an owned 64-byte-aligned buffer and strictly validates it.
+    /// Maps a checkpoint file via zero-copy `mmap` (`MAP_PRIVATE`, `MADV_SEQUENTIAL`) and runs
+    /// full structural/header/table/manifest validation (without whole-file payload SHA-256 by default).
     pub fn openFile(
         allocator: std.mem.Allocator,
         dir: std.Io.Dir,
         io: std.Io,
         sub_path: []const u8,
     ) (OpenError || ReadFileChunkedError)!CheckpointReader {
-        const bytes = try readFileAllocChunked(allocator, dir, io, sub_path, .@"64");
-        errdefer allocator.free(bytes);
-        return initFromStorage(allocator, .{ .owned_aligned = bytes });
+        return openFileWithOptions(allocator, dir, io, sub_path, .{});
+    }
+
+    /// Maps a checkpoint file via zero-copy `mmap` with configurable whole-file SHA-256 verification.
+    pub fn openFileWithOptions(
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+        io: std.Io,
+        sub_path: []const u8,
+        opts: OpenFileOptions,
+    ) (OpenError || ReadFileChunkedError)!CheckpointReader {
+        var file = try dir.openFile(io, sub_path, .{});
+        const total_u64 = file.length(io) catch |err| {
+            file.close(io);
+            return err;
+        };
+        if (total_u64 == 0) {
+            file.close(io);
+            return error.TruncatedFile;
+        }
+        const total: usize = std.math.cast(usize, total_u64) orelse {
+            file.close(io);
+            return error.OutOfMemory;
+        };
+
+        if (std.posix.mmap(
+            null,
+            total,
+            .{ .READ = true },
+            .{ .TYPE = .PRIVATE },
+            file.handle,
+            0,
+        )) |mapped| {
+            file.close(io);
+            _ = std.c.madvise(@constCast(mapped.ptr), mapped.len, std.c.MADV.SEQUENTIAL);
+            const willneed_len: usize = if (opts.verify_checksum) mapped.len else @min(mapped.len, 4 * 1024 * 1024);
+            _ = std.c.madvise(@constCast(mapped.ptr), willneed_len, std.c.MADV.WILLNEED);
+            errdefer std.posix.munmap(mapped);
+            return initFromStorage(allocator, .{ .mmap = mapped }, .{ .verify_checksum = opts.verify_checksum });
+        } else |_| {
+            file.close(io);
+            const bytes = try readFileAllocChunked(allocator, dir, io, sub_path, .@"64");
+            errdefer allocator.free(bytes);
+            return initFromStorage(allocator, .{ .owned_aligned = bytes }, .{ .verify_checksum = opts.verify_checksum });
+        }
     }
 
     pub fn deinit(self: *CheckpointReader) void {
@@ -644,6 +1034,7 @@ pub const CheckpointReader = struct {
         switch (self.storage) {
             .borrowed => {},
             .owned_aligned => |o| self.allocator.free(o),
+            .mmap => |m| std.posix.munmap(m),
         }
         self.storage = .{ .borrowed = &.{} };
     }
@@ -652,6 +1043,7 @@ pub const CheckpointReader = struct {
         return switch (self.storage) {
             .borrowed => |b| b,
             .owned_aligned => |o| o,
+            .mmap => |m| m,
         };
     }
 

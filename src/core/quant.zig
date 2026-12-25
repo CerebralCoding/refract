@@ -453,6 +453,97 @@ fn readScaleLe(scale_bytes: []const u8, scale_idx: usize) f32 {
     return @bitCast(std.mem.readInt(u32, scale_bytes[off..][0..4], .little));
 }
 
+const HINT8_RTN_MAX_THREADS: usize = 32;
+const HINT8_RTN_PAR_ROW_THRESHOLD: usize = 32;
+const HINT8_RTN_PAR_ELEM_THRESHOLD: usize = 65_536;
+
+fn blockAmaxSimd(block: *const [HINT8_BLOCK_SIZE]f32) f32 {
+    const V = 8;
+    const VF = @Vector(V, f32);
+    var vmax: VF = @splat(0.0);
+    var j: usize = 0;
+    while (j < HINT8_BLOCK_SIZE) : (j += V) {
+        const av = @abs(@as(VF, block[j..][0..V].*));
+        vmax = @select(f32, av > vmax, av, vmax);
+    }
+    var amax: f32 = 0.0;
+    const lanes: [V]f32 = vmax;
+    for (lanes) |v| {
+        if (v > amax) amax = v;
+    }
+    return amax;
+}
+
+fn packHint8B256RowsRange(
+    weights_f32: []const f32,
+    dst_i8: []u8,
+    dst_scales: []u8,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+    row_start: usize,
+    row_end: usize,
+) void {
+    const num_blocks = cols / HINT8_BLOCK_SIZE;
+    var block: [HINT8_BLOCK_SIZE]f32 = undefined;
+    for (row_start..row_end) |r| {
+        const row_base = r * cols;
+        for (0..num_blocks) |g| {
+            const col_base = g * HINT8_BLOCK_SIZE;
+            const src_ptr: *const [HINT8_BLOCK_SIZE]f32 = weights_f32[row_base + col_base ..][0..HINT8_BLOCK_SIZE];
+            rotateHint8BlockForward(src_ptr, &block, col_base, seed);
+
+            const amax = blockAmaxSimd(&block);
+            const positive = amax > 0.0 and std.math.isFinite(amax);
+            const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
+            const scale: f32 = if (positive) amax / 127.0 else 0.0;
+            const inv_scale: f32 = if (positive) 127.0 / safe_max else 0.0;
+            writeScaleLe(dst_scales, g * rows + r, scale);
+
+            const dst_base = row_base + col_base;
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                const q = roundToNearestEvenI8(block[j] * inv_scale);
+                dst_i8[dst_base + j] = @bitCast(q);
+            }
+        }
+    }
+}
+
+fn packHint8PcRowsRange(
+    weights_f32: []const f32,
+    dst_i8: []u8,
+    dst_scales: []u8,
+    rot_row: []f32,
+    cols: usize,
+    seed: u32,
+    row_start: usize,
+    row_end: usize,
+) void {
+    const num_blocks = cols / HINT8_BLOCK_SIZE;
+    for (row_start..row_end) |r| {
+        const row_base = r * cols;
+        var amax: f32 = 0.0;
+        for (0..num_blocks) |g| {
+            const col_base = g * HINT8_BLOCK_SIZE;
+            const src_ptr: *const [HINT8_BLOCK_SIZE]f32 = weights_f32[row_base + col_base ..][0..HINT8_BLOCK_SIZE];
+            const dst_ptr: *[HINT8_BLOCK_SIZE]f32 = rot_row[col_base..][0..HINT8_BLOCK_SIZE];
+            rotateHint8BlockForward(src_ptr, dst_ptr, col_base, seed);
+            const bmax = blockAmaxSimd(dst_ptr);
+            if (bmax > amax) amax = bmax;
+        }
+        const positive = amax > 0.0 and std.math.isFinite(amax);
+        const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
+        const scale: f32 = if (positive) amax / 127.0 else 0.0;
+        const inv_scale: f32 = if (positive) 127.0 / safe_max else 0.0;
+        writeScaleLe(dst_scales, r, scale);
+
+        for (0..cols) |c| {
+            const q = roundToNearestEvenI8(rot_row[c] * inv_scale);
+            dst_i8[row_base + c] = @bitCast(q);
+        }
+    }
+}
+
 /// Packs an FP32 weight matrix `[rows, cols]` (`cols % 256 == 0`) into canonical `hint8_b256` bytes:
 /// `[rows * cols] i8` row-major rotated weights immediately followed by `[(cols / 256) * rows] f32`
 /// block-major little-endian scales. Bit-identical to `metal.int8_kernels.packWeightsW8A8HadamardB256`
@@ -474,33 +565,66 @@ pub fn packHint8B256Cpu(
 
     const dst_i8 = out[0..w_bytes];
     const dst_scales = out[w_bytes..total_bytes];
-    const num_blocks = cols / HINT8_BLOCK_SIZE;
 
-    var block: [HINT8_BLOCK_SIZE]f32 = undefined;
-    for (0..rows) |r| {
-        const row_base = r * cols;
-        for (0..num_blocks) |g| {
-            const col_base = g * HINT8_BLOCK_SIZE;
-            const src_ptr: *const [HINT8_BLOCK_SIZE]f32 = weights_f32[row_base + col_base ..][0..HINT8_BLOCK_SIZE];
-            rotateHint8BlockForward(src_ptr, &block, col_base, seed);
+    const cpu_count: usize = std.Thread.getCpuCount() catch 1;
+    const num_threads: usize = if (rows >= HINT8_RTN_PAR_ROW_THRESHOLD and w_bytes >= HINT8_RTN_PAR_ELEM_THRESHOLD and cpu_count > 1)
+        @min(cpu_count, @min(HINT8_RTN_MAX_THREADS, (rows + 15) / 16))
+    else
+        1;
 
-            var amax: f32 = 0.0;
-            for (block) |v| {
-                const av = @abs(v);
-                if (av > amax) amax = av;
-            }
-            const positive = amax > 0.0 and std.math.isFinite(amax);
-            const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
-            const scale: f32 = if (positive) amax / 127.0 else 0.0;
-            const inv_scale: f32 = if (positive) 127.0 / safe_max else 0.0;
-            writeScaleLe(dst_scales, g * rows + r, scale);
+    if (num_threads <= 1) {
+        packHint8B256RowsRange(weights_f32, dst_i8, dst_scales, rows, cols, seed, 0, rows);
+        return out;
+    }
 
-            const dst_base = row_base + col_base;
-            for (0..HINT8_BLOCK_SIZE) |j| {
-                const q = roundToNearestEvenI8(block[j] * inv_scale);
-                dst_i8[dst_base + j] = @bitCast(q);
-            }
+    const Worker = struct {
+        weights_f32: []const f32,
+        dst_i8: []u8,
+        dst_scales: []u8,
+        rows: usize,
+        cols: usize,
+        seed: u32,
+        row_start: usize,
+        row_end: usize,
+
+        fn run(ctx: @This()) void {
+            packHint8B256RowsRange(
+                ctx.weights_f32,
+                ctx.dst_i8,
+                ctx.dst_scales,
+                ctx.rows,
+                ctx.cols,
+                ctx.seed,
+                ctx.row_start,
+                ctx.row_end,
+            );
         }
+    };
+
+    var handles: [HINT8_RTN_MAX_THREADS]?std.Thread = @splat(null);
+    const chunk = (rows + num_threads - 1) / num_threads;
+    for (1..num_threads) |t| {
+        const rs = t * chunk;
+        if (rs >= rows) break;
+        const re = @min(rows, rs + chunk);
+        const ctx = Worker{
+            .weights_f32 = weights_f32,
+            .dst_i8 = dst_i8,
+            .dst_scales = dst_scales,
+            .rows = rows,
+            .cols = cols,
+            .seed = seed,
+            .row_start = rs,
+            .row_end = re,
+        };
+        handles[t] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
+            Worker.run(ctx);
+            break :blk null;
+        };
+    }
+    packHint8B256RowsRange(weights_f32, dst_i8, dst_scales, rows, cols, seed, 0, @min(rows, chunk));
+    for (handles[1..num_threads]) |h| {
+        if (h) |th| th.join();
     }
 
     return out;
@@ -526,34 +650,69 @@ pub fn packHint8PcCpu(
 
     const dst_i8 = out[0..w_bytes];
     const dst_scales = out[w_bytes..total_bytes];
-    const num_blocks = cols / HINT8_BLOCK_SIZE;
 
-    const rot_row = try allocator.alloc(f32, cols);
-    defer allocator.free(rot_row);
+    const cpu_count: usize = std.Thread.getCpuCount() catch 1;
+    const num_threads: usize = if (rows >= HINT8_RTN_PAR_ROW_THRESHOLD and w_bytes >= HINT8_RTN_PAR_ELEM_THRESHOLD and cpu_count > 1)
+        @min(cpu_count, @min(HINT8_RTN_MAX_THREADS, (rows + 15) / 16))
+    else
+        1;
 
-    for (0..rows) |r| {
-        const row_base = r * cols;
-        var amax: f32 = 0.0;
-        for (0..num_blocks) |g| {
-            const col_base = g * HINT8_BLOCK_SIZE;
-            const src_ptr: *const [HINT8_BLOCK_SIZE]f32 = weights_f32[row_base + col_base ..][0..HINT8_BLOCK_SIZE];
-            const dst_ptr: *[HINT8_BLOCK_SIZE]f32 = rot_row[col_base..][0..HINT8_BLOCK_SIZE];
-            rotateHint8BlockForward(src_ptr, dst_ptr, col_base, seed);
-            for (dst_ptr) |v| {
-                const av = @abs(v);
-                if (av > amax) amax = av;
-            }
+    const rot_buf = try allocator.alloc(f32, num_threads * cols);
+    defer allocator.free(rot_buf);
+
+    if (num_threads <= 1) {
+        packHint8PcRowsRange(weights_f32, dst_i8, dst_scales, rot_buf[0..cols], cols, seed, 0, rows);
+        return out;
+    }
+
+    const Worker = struct {
+        weights_f32: []const f32,
+        dst_i8: []u8,
+        dst_scales: []u8,
+        rot_row: []f32,
+        cols: usize,
+        seed: u32,
+        row_start: usize,
+        row_end: usize,
+
+        fn run(ctx: @This()) void {
+            packHint8PcRowsRange(
+                ctx.weights_f32,
+                ctx.dst_i8,
+                ctx.dst_scales,
+                ctx.rot_row,
+                ctx.cols,
+                ctx.seed,
+                ctx.row_start,
+                ctx.row_end,
+            );
         }
-        const positive = amax > 0.0 and std.math.isFinite(amax);
-        const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
-        const scale: f32 = if (positive) amax / 127.0 else 0.0;
-        const inv_scale: f32 = if (positive) 127.0 / safe_max else 0.0;
-        writeScaleLe(dst_scales, r, scale);
+    };
 
-        for (0..cols) |c| {
-            const q = roundToNearestEvenI8(rot_row[c] * inv_scale);
-            dst_i8[row_base + c] = @bitCast(q);
-        }
+    var handles: [HINT8_RTN_MAX_THREADS]?std.Thread = @splat(null);
+    const chunk = (rows + num_threads - 1) / num_threads;
+    for (1..num_threads) |t| {
+        const rs = t * chunk;
+        if (rs >= rows) break;
+        const re = @min(rows, rs + chunk);
+        const ctx = Worker{
+            .weights_f32 = weights_f32,
+            .dst_i8 = dst_i8,
+            .dst_scales = dst_scales,
+            .rot_row = rot_buf[t * cols .. (t + 1) * cols],
+            .cols = cols,
+            .seed = seed,
+            .row_start = rs,
+            .row_end = re,
+        };
+        handles[t] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
+            Worker.run(ctx);
+            break :blk null;
+        };
+    }
+    packHint8PcRowsRange(weights_f32, dst_i8, dst_scales, rot_buf[0..cols], cols, seed, 0, @min(rows, chunk));
+    for (handles[1..num_threads]) |h| {
+        if (h) |th| th.join();
     }
 
     return out;

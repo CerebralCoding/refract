@@ -389,9 +389,27 @@ fn validateTensorName(name: []const u8) ModelIoError!void {
     }
 }
 
+pub const ValidateOptions = struct {
+    /// When `true` (default for `validateBytes`), computes and verifies whole-file SHA-256 over
+    /// header + metadata + table + padding + payload. When `false`, performs full structural,
+    /// header, metadata, tensor-table, alignment, overlap, manifest, and parameter-count
+    /// validation without faulting every payload page.
+    verify_checksum: bool = true,
+};
+
 /// Strictly validates a complete unified `RFRT` checkpoint buffer.
 /// All TensorEntry.name slices borrow directly from `bytes`.
 pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateError!ValidatedCheckpoint {
+    return validateBytesWithOptions(allocator, bytes, .{ .verify_checksum = true });
+}
+
+/// Validates a unified `RFRT` checkpoint buffer with configurable whole-file checksum verification.
+/// All TensorEntry.name slices borrow directly from `bytes`.
+pub fn validateBytesWithOptions(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    opts: ValidateOptions,
+) ValidateError!ValidatedCheckpoint {
     var header = try parseFixedHeader(bytes);
     const has_vision = (header.flags & schema.FLAG_HAS_VISION_TOWER) != 0;
     const has_qkv_bias = (header.flags & schema.FLAG_HAS_QKV_BIAS) != 0;
@@ -592,13 +610,16 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
         return error.ParameterCountMismatch;
     }
 
-    // Whole-file SHA-256 verification (Header + Metadata + VisionHeader + Table + Padding + Payload).
+    // Trailer SHA-256 digest: full whole-file verification when requested, otherwise read stored digest.
     const trailer_offset: usize = @intCast(header.payload_offset + header.payload_size);
-    const computed_digest = computeTrailerSha256(bytes[0..trailer_offset]);
     const stored_digest = bytes[trailer_offset .. trailer_offset + schema.SHA256_SIZE];
-    if (!std.crypto.timing_safe.eql([schema.SHA256_SIZE]u8, computed_digest, stored_digest[0..schema.SHA256_SIZE].*)) {
-        return error.ChecksumMismatch;
-    }
+    const sha256: [schema.SHA256_SIZE]u8 = if (opts.verify_checksum) blk: {
+        const computed_digest = computeTrailerSha256(bytes[0..trailer_offset]);
+        if (!std.crypto.timing_safe.eql([schema.SHA256_SIZE]u8, computed_digest, stored_digest[0..schema.SHA256_SIZE].*)) {
+            return error.ChecksumMismatch;
+        }
+        break :blk computed_digest;
+    } else stored_digest[0..schema.SHA256_SIZE].*;
 
     return .{
         .allocator = allocator,
@@ -608,7 +629,7 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
         .entries = entries,
         .payload_offset = @intCast(header.payload_offset),
         .payload_size = @intCast(header.payload_size),
-        .sha256 = computed_digest,
+        .sha256 = sha256,
         .total_parameters = actual_total_params,
     };
 }

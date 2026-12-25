@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const core = @import("core/mod.zig");
 const metal = @import("metal/mod.zig");
@@ -2253,22 +2254,46 @@ fn convertDenseTensorToF32(
 ) ![]f32 {
     const out = try allocator.alloc(f32, numel);
     errdefer allocator.free(out);
+    const is_le = comptime (builtin.cpu.arch.endian() == .little);
     switch (dtype) {
         .f32 => {
-            for (0..numel) |i| {
-                const bits = std.mem.readInt(u32, raw_bytes[i * 4 ..][0..4], .little);
-                out[i] = @bitCast(bits);
+            if (is_le) {
+                @memcpy(std.mem.sliceAsBytes(out), raw_bytes[0 .. numel * 4]);
+            } else {
+                for (0..numel) |i| {
+                    const bits = std.mem.readInt(u32, raw_bytes[i * 4 ..][0..4], .little);
+                    out[i] = @bitCast(bits);
+                }
             }
         },
         .f16 => {
-            for (0..numel) |i| {
+            var i: usize = 0;
+            if (is_le) {
+                const V = 8;
+                const vec_end = numel - (numel % V);
+                while (i < vec_end) : (i += V) {
+                    const vh: @Vector(V, f16) = std.mem.bytesToValue([V]f16, raw_bytes[i * 2 ..][0 .. V * 2]);
+                    out[i..][0..V].* = @as(@Vector(V, f32), @floatCast(vh));
+                }
+            }
+            while (i < numel) : (i += 1) {
                 const bits = std.mem.readInt(u16, raw_bytes[i * 2 ..][0..2], .little);
                 const h: f16 = @bitCast(bits);
                 out[i] = @floatCast(h);
             }
         },
         .bf16 => {
-            for (0..numel) |i| {
+            var i: usize = 0;
+            if (is_le) {
+                const V = 8;
+                const vec_end = numel - (numel % V);
+                while (i < vec_end) : (i += V) {
+                    const v16: @Vector(V, u16) = std.mem.bytesToValue([V]u16, raw_bytes[i * 2 ..][0 .. V * 2]);
+                    const v32: @Vector(V, u32) = @as(@Vector(V, u32), v16) << @as(@Vector(V, u5), @splat(16));
+                    out[i..][0..V].* = @bitCast(v32);
+                }
+            }
+            while (i < numel) : (i += 1) {
                 const bits = std.mem.readInt(u16, raw_bytes[i * 2 ..][0..2], .little);
                 out[i] = (core.Bf16{ .bits = bits }).toF32();
             }
@@ -2280,6 +2305,7 @@ fn convertDenseTensorToF32(
 
 /// Converts any dense `"photon-hierarchical"` `.rfrt` checkpoint into a canonical `RFRT v1`
 /// checkpoint with on-disk `hint8_b256` (`I8-H256-B256F`) linear projection weights and fresh SHA-256.
+/// Streams one tensor at a time from `mmap` input directly to disk with incremental SHA-256 (O(1 tensor) RAM).
 pub fn runQuantizeRfrt(
     allocator: std.mem.Allocator,
     io: Io,
@@ -2293,61 +2319,68 @@ pub fn runQuantizeRfrt(
     defer reader.deinit();
 
     const vision_opt: ?model.VisionHeader = if (reader.visionHeader()) |vh| vh.* else null;
-    var writer = try model.CheckpointWriter.initWithVision(
+    var plan_manifest = try model.generateExpectedManifestWithVision(
         allocator,
+        reader.meta(),
+        if (vision_opt) |*vh| vh else null,
+    );
+    defer plan_manifest.deinit();
+
+    const planned_dtypes = try allocator.alloc(core.DType, plan_manifest.tensors.len);
+    defer allocator.free(planned_dtypes);
+
+    for (plan_manifest.tensors, 0..) |*exp, i| {
+        const entry = reader.findEntry(exp.name()) orelse return error.MissingTensor;
+        if (entry.dtype != .hint8_b256 and model.isHint8EligibleTensor(entry.name, entry.shape)) {
+            planned_dtypes[i] = .hint8_b256;
+        } else {
+            planned_dtypes[i] = entry.dtype;
+        }
+    }
+
+    var stream_writer = try model.checkpoint.StreamingCheckpointWriter.initWithVision(
+        allocator,
+        Io.Dir.cwd(),
+        io,
+        opts.out_path,
         reader.meta().*,
         vision_opt,
         reader.provenance(),
+        planned_dtypes,
     );
-    defer writer.deinit();
-
-    var owned_hint8: std.ArrayList([]u8) = .empty;
-    defer {
-        for (owned_hint8.items) |buf| allocator.free(buf);
-        owned_hint8.deinit(allocator);
-    }
+    defer stream_writer.deinit();
 
     var quantized_tensors: usize = 0;
     var copied_tensors: usize = 0;
 
-    for (reader.entries()) |entry| {
-        if (entry.dtype != .hint8_b256 and model.isHint8EligibleTensor(entry.name, entry.shape)) {
+    for (plan_manifest.tensors, 0..) |*exp, i| {
+        const name = exp.name();
+        const entry = reader.findEntry(name) orelse return error.MissingTensor;
+        const raw = try reader.tensorBytes(name);
+
+        if (planned_dtypes[i] == .hint8_b256 and entry.dtype != .hint8_b256) {
             const rows = entry.shape.dims[0];
             const cols = entry.shape.dims[1];
-            const raw = try reader.tensorBytes(entry.name);
             const f32_buf = try convertDenseTensorToF32(allocator, entry.dtype, raw, rows * cols);
             defer allocator.free(f32_buf);
 
             const packed_h8 = try core.quant.packHint8B256Cpu(allocator, f32_buf, rows, cols, opts.seed);
-            owned_hint8.append(allocator, packed_h8) catch |err| {
-                allocator.free(packed_h8);
-                return err;
-            };
-            const td = try model.TensorData.fromHint8Bytes(entry.name, rows, cols, packed_h8);
-            try writer.addTensor(td);
+            defer allocator.free(packed_h8);
+
+            try stream_writer.writeNextTensorBytes(name, .hint8_b256, packed_h8);
             quantized_tensors += 1;
         } else {
-            const raw = try reader.tensorBytes(entry.name);
-            try writer.addTensor(.{
-                .name = entry.name,
-                .dtype = entry.dtype,
-                .shape = entry.shape,
-                .bytes = raw,
-            });
+            try stream_writer.writeNextTensorBytes(name, entry.dtype, raw);
             copied_tensors += 1;
         }
     }
 
-    const out_bytes = try writer.writeToOwnedBytes(allocator);
-    defer allocator.free(out_bytes);
-    try model.writeFileChunked(Io.Dir.cwd(), io, opts.out_path, out_bytes);
-
-    var sha256: [model.SHA256_SIZE]u8 = undefined;
-    @memcpy(&sha256, out_bytes[out_bytes.len - model.SHA256_SIZE ..]);
+    const fin = try stream_writer.finish();
+    const sha256 = fin.sha256;
     const sha_hex = formatSha256Hex(sha256);
 
     const in_bytes: u64 = @intCast(reader.rawBytes().len);
-    const out_len: u64 = @intCast(out_bytes.len);
+    const out_len: u64 = fin.total_bytes;
     const ratio: f64 = if (out_len > 0)
         @as(f64, @floatFromInt(in_bytes)) / @as(f64, @floatFromInt(out_len))
     else
@@ -3086,6 +3119,60 @@ pub fn resolveChatTemplate(
     return null;
 }
 
+fn peekMuseHeader(allocator: std.mem.Allocator, io: Io, model_path: []const u8) !muse.rfrt_io.MuseHeader {
+    const file = try Io.Dir.cwd().openFile(io, model_path, .{});
+    defer file.close(io);
+    var raw_hdr: [muse.rfrt_io.MG_HEADER_BYTES]u8 = undefined;
+    const n = try file.readPositionalAll(io, &raw_hdr, 0);
+    if (n < raw_hdr.len) return error.TruncatedFile;
+    return muse.rfrt_io.decodeHeaderAndMeta(allocator, &raw_hdr);
+}
+
+const StartupTokTemplateLoader = struct {
+    tok: ?model.Tokenizer = null,
+    chat_tmpl: ?serve.ChatTemplate = null,
+    vocab_mismatch: bool = false,
+    tok_vocab_size: u32 = 0,
+    err: ?anyerror = null,
+
+    fn run(
+        st: *@This(),
+        a: std.mem.Allocator,
+        io_in: Io,
+        tok_path: ?[]const u8,
+        tmpl_path: ?[]const u8,
+        expected_vocab: u32,
+    ) void {
+        var loaded_tok = if (tok_path) |p|
+            model.Tokenizer.bpeFromFile(a, Io.Dir.cwd(), io_in, p) catch |e| {
+                st.err = e;
+                return;
+            }
+        else
+            model.Tokenizer.byteTokenizer();
+        if (!tokenizerVocabCompatible(&loaded_tok, expected_vocab)) {
+            st.tok_vocab_size = loaded_tok.vocabSize();
+            loaded_tok.deinit();
+            st.vocab_mismatch = true;
+            return;
+        }
+        const loaded_tmpl = resolveChatTemplate(a, Io.Dir.cwd(), io_in, tmpl_path, tok_path) catch |e| {
+            loaded_tok.deinit();
+            st.err = e;
+            return;
+        };
+        st.tok = loaded_tok;
+        st.chat_tmpl = loaded_tmpl;
+    }
+
+    fn deinitAll(st: *@This()) void {
+        if (st.chat_tmpl) |*ct| ct.deinit();
+        if (st.tok) |*t| t.deinit();
+        st.chat_tmpl = null;
+        st.tok = null;
+    }
+};
+
 pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     if (isMuseCheckpoint(io, opts.model_path)) {
         return runServeMuse(io, opts, out);
@@ -3100,14 +3187,38 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     // Use thread-safe malloc-backed allocator so per-request memory is reclaimed immediately.
     const alloc = std.heap.c_allocator;
 
-    var reader = try model.CheckpointReader.openFile(alloc, Io.Dir.cwd(), io, opts.model_path);
+    var reader = try model.CheckpointReader.openFileWithOptions(alloc, Io.Dir.cwd(), io, opts.model_path, .{
+        .verify_checksum = opts.verify_checksum,
+    });
     defer reader.deinit();
 
-    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, reader.meta().vocab_size, out);
-    defer tok.deinit();
+    const vocab_size = reader.meta().vocab_size;
+    if (opts.tokenizer_path == null and vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        try out.flush();
+        return error.TokenizerRequired;
+    }
 
-    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
-    defer if (chat_tmpl) |*ct| ct.deinit();
+    // Overlap tokenizer JSON parsing + Jinja template compilation with Metal init & weight upload.
+    var tok_state = StartupTokTemplateLoader{};
+    const t_tok = std.Thread.spawn(.{}, StartupTokTemplateLoader.run, .{
+        &tok_state,
+        alloc,
+        io,
+        opts.tokenizer_path,
+        opts.chat_template_path,
+        vocab_size,
+    }) catch null;
+    var tok_joined = false;
+    errdefer {
+        if (!tok_joined) {
+            if (t_tok) |t| t.join();
+            tok_state.deinitAll();
+        }
+    }
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -3129,6 +3240,27 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     else
         null;
     defer if (int8_lib) |*ik| ik.deinit();
+
+    if (t_tok) |t| t.join() else StartupTokTemplateLoader.run(&tok_state, alloc, io, opts.tokenizer_path, opts.chat_template_path, vocab_size);
+    tok_joined = true;
+    errdefer tok_state.deinitAll();
+
+    if (tok_state.vocab_mismatch) {
+        try out.print(
+            "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
+            .{ tok_state.tok_vocab_size, opts.tokenizer_path orelse "", vocab_size },
+        );
+        try out.flush();
+        return error.TokenizerVocabMismatch;
+    }
+    if (tok_state.err) |e| return e;
+
+    var tok = tok_state.tok.?;
+    tok_state.tok = null;
+    defer tok.deinit();
+    var chat_tmpl = tok_state.chat_tmpl;
+    tok_state.chat_tmpl = null;
+    defer if (chat_tmpl) |*ct| ct.deinit();
 
     const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
     const max_ctx = @max(opts.max_context_tokens, @as(usize, reader.meta().max_seq_len));
@@ -3208,11 +3340,32 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         qwen38.PREFILL_CHUNK_TOKENS;
     const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
 
-    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, hdr.vocab_size, out);
-    defer tok.deinit();
+    if (opts.tokenizer_path == null and hdr.vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ hdr.vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        try out.flush();
+        return error.TokenizerRequired;
+    }
 
-    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
-    defer if (chat_tmpl) |*ct| ct.deinit();
+    // Overlap tokenizer JSON parsing + Jinja template compilation with Metal init & engine load.
+    var tok_state = StartupTokTemplateLoader{};
+    const t_tok = std.Thread.spawn(.{}, StartupTokTemplateLoader.run, .{
+        &tok_state,
+        alloc,
+        io,
+        opts.tokenizer_path,
+        opts.chat_template_path,
+        hdr.vocab_size,
+    }) catch null;
+    var tok_joined = false;
+    errdefer {
+        if (!tok_joined) {
+            if (t_tok) |t| t.join();
+            tok_state.deinitAll();
+        }
+    }
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -3248,6 +3401,27 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .async_warmup = true,
     });
     defer engine.deinit();
+
+    if (t_tok) |t| t.join() else StartupTokTemplateLoader.run(&tok_state, alloc, io, opts.tokenizer_path, opts.chat_template_path, hdr.vocab_size);
+    tok_joined = true;
+    errdefer tok_state.deinitAll();
+
+    if (tok_state.vocab_mismatch) {
+        try out.print(
+            "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
+            .{ tok_state.tok_vocab_size, opts.tokenizer_path orelse "", hdr.vocab_size },
+        );
+        try out.flush();
+        return error.TokenizerVocabMismatch;
+    }
+    if (tok_state.err) |e| return e;
+
+    var tok = tok_state.tok.?;
+    tok_state.tok = null;
+    defer tok.deinit();
+    var chat_tmpl = tok_state.chat_tmpl;
+    tok_state.chat_tmpl = null;
+    defer if (chat_tmpl) |*ct| ct.deinit();
 
     const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
 
@@ -3571,10 +3745,11 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
 
-    var rf = try muse.MuseRfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path, opts.verify_checksum);
-    const vocab_size: u32 = @intCast(rf.header.config.vocab_size);
-    const has_dflash2_in_file = rf.header.hasDFlash2();
-    rf.close();
+    // Peek only the 640-byte fixed+meta header (avoid opening & verifying the full file twice).
+    var muse_hdr = try peekMuseHeader(alloc, io, opts.model_path);
+    const vocab_size: u32 = @intCast(muse_hdr.config.vocab_size);
+    const has_dflash2_in_file = muse_hdr.hasDFlash2();
+    muse_hdr.deinit();
 
     const effective_max_ctx: usize = if (opts.max_context_explicit)
         opts.max_context_tokens
@@ -3599,17 +3774,39 @@ fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     else
         .none;
 
-    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, vocab_size, out);
-    defer tok.deinit();
+    if (opts.tokenizer_path == null and vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        try out.flush();
+        return error.TokenizerRequired;
+    }
 
-    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
-    defer if (chat_tmpl) |*ct| ct.deinit();
+    const t_load0 = metal.profiler.hostTimeNs();
+
+    // Overlap tokenizer JSON parsing + Jinja template compilation with Metal init & Muse engine load.
+    var tok_state = StartupTokTemplateLoader{};
+    const t_tok = std.Thread.spawn(.{}, StartupTokTemplateLoader.run, .{
+        &tok_state,
+        alloc,
+        io,
+        opts.tokenizer_path,
+        opts.chat_template_path,
+        vocab_size,
+    }) catch null;
+    var tok_joined = false;
+    errdefer {
+        if (!tok_joined) {
+            if (t_tok) |t| t.join();
+            tok_state.deinitAll();
+        }
+    }
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
 
     const default_muse_k: usize = 15;
-    const t_load0 = metal.profiler.hostTimeNs();
     var engine = try serve.MuseServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
         .max_context_tokens = effective_max_ctx,
         .prefill_chunk = effective_prefill_chunk,
@@ -3621,6 +3818,28 @@ fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .verify_checksum = opts.verify_checksum,
     });
     defer engine.destroy();
+
+    if (t_tok) |t| t.join() else StartupTokTemplateLoader.run(&tok_state, alloc, io, opts.tokenizer_path, opts.chat_template_path, vocab_size);
+    tok_joined = true;
+    errdefer tok_state.deinitAll();
+
+    if (tok_state.vocab_mismatch) {
+        try out.print(
+            "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
+            .{ tok_state.tok_vocab_size, opts.tokenizer_path orelse "", vocab_size },
+        );
+        try out.flush();
+        return error.TokenizerVocabMismatch;
+    }
+    if (tok_state.err) |e| return e;
+
+    var tok = tok_state.tok.?;
+    tok_state.tok = null;
+    defer tok.deinit();
+    var chat_tmpl = tok_state.chat_tmpl;
+    tok_state.chat_tmpl = null;
+    defer if (chat_tmpl) |*ct| ct.deinit();
+
     const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
 
     const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);

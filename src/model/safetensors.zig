@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("../core/mod.zig");
 const checkpoint = @import("checkpoint.zig");
 
@@ -115,6 +116,7 @@ pub const SafetensorsFile = struct {
     pub const Storage = union(enum) {
         borrowed: []const u8,
         owned: []u8,
+        mmap: []align(std.heap.page_size_min) u8,
     };
 
     pub const OpenError = SafetensorsError || std.mem.Allocator.Error;
@@ -129,6 +131,7 @@ pub const SafetensorsFile = struct {
         const bytes: []const u8 = switch (storage) {
             .borrowed => |b| b,
             .owned => |o| o,
+            .mmap => |m| m,
         };
 
         if (bytes.len < 8) return error.TruncatedHeader;
@@ -294,16 +297,47 @@ pub const SafetensorsFile = struct {
         return initFromStorage(allocator, .{ .owned = copy });
     }
 
-    /// Loads a `.safetensors` file from disk into an owned buffer and strictly validates it.
+    /// Maps a `.safetensors` file via zero-copy `mmap` (`MAP_PRIVATE`, `MADV_SEQUENTIAL`)
+    /// and strictly validates its header and tensor directory without eagerly reading payload pages.
     pub fn openFile(
         allocator: std.mem.Allocator,
         dir: std.Io.Dir,
         io: std.Io,
         sub_path: []const u8,
     ) (OpenError || checkpoint.ReadFileChunkedError)!SafetensorsFile {
-        const bytes = try checkpoint.readFileAllocChunked(allocator, dir, io, sub_path, .@"1");
-        errdefer allocator.free(bytes);
-        return initFromStorage(allocator, .{ .owned = bytes });
+        var file = try dir.openFile(io, sub_path, .{});
+        const total_u64 = file.length(io) catch |err| {
+            file.close(io);
+            return err;
+        };
+        if (total_u64 == 0) {
+            file.close(io);
+            return error.TruncatedHeader;
+        }
+        const total: usize = std.math.cast(usize, total_u64) orelse {
+            file.close(io);
+            return error.OutOfMemory;
+        };
+
+        if (std.posix.mmap(
+            null,
+            total,
+            .{ .READ = true },
+            .{ .TYPE = .PRIVATE },
+            file.handle,
+            0,
+        )) |mapped| {
+            file.close(io);
+            _ = std.c.madvise(@constCast(mapped.ptr), mapped.len, std.c.MADV.SEQUENTIAL);
+            _ = std.c.madvise(@constCast(mapped.ptr), @min(mapped.len, 4 * 1024 * 1024), std.c.MADV.WILLNEED);
+            errdefer std.posix.munmap(mapped);
+            return initFromStorage(allocator, .{ .mmap = mapped });
+        } else |_| {
+            file.close(io);
+            const bytes = try checkpoint.readFileAllocChunked(allocator, dir, io, sub_path, .@"1");
+            errdefer allocator.free(bytes);
+            return initFromStorage(allocator, .{ .owned = bytes });
+        }
     }
 
     pub fn deinit(self: *SafetensorsFile) void {
@@ -316,6 +350,7 @@ pub const SafetensorsFile = struct {
         switch (self.storage) {
             .borrowed => {},
             .owned => |o| self.allocator.free(o),
+            .mmap => |m| std.posix.munmap(m),
         }
         self.entries = &.{};
         self.storage = .{ .borrowed = &.{} };
@@ -325,6 +360,7 @@ pub const SafetensorsFile = struct {
         return switch (self.storage) {
             .borrowed => |b| b,
             .owned => |o| o,
+            .mmap => |m| m,
         };
     }
 
@@ -352,27 +388,56 @@ pub const SafetensorsFile = struct {
         return payload[info.data_start..info.data_end];
     }
 
-    /// Decodes a floating-point tensor (`F32`, `BF16`, or `F16`) into caller-provided `out_f32`.
+    /// Decodes a floating-point tensor (`F32`, `BF16`, or `F16`) into caller-provided `out_f32`
+    /// using SIMD-vectorized decode and direct `memcpy` for little-endian `F32`.
     pub fn copyTensorAsF32(self: *const SafetensorsFile, name: []const u8, out_f32: []f32) SafetensorsError!void {
         const info = self.findTensor(name) orelse return error.TensorNotFound;
         if (out_f32.len != info.num_elements) return error.OutputLengthMismatch;
 
         const raw = self.payloadBytes()[info.data_start..info.data_end];
+        const n = info.num_elements;
+        const is_le = comptime (builtin.cpu.arch.endian() == .little);
         switch (info.dtype) {
             .f32 => {
-                for (0..info.num_elements) |i| {
-                    const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-                    out_f32[i] = @bitCast(bits);
+                if (is_le) {
+                    @memcpy(std.mem.sliceAsBytes(out_f32), raw);
+                } else {
+                    for (0..n) |i| {
+                        const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+                        out_f32[i] = @bitCast(bits);
+                    }
                 }
             },
             .bf16 => {
-                for (0..info.num_elements) |i| {
+                var i: usize = 0;
+                if (is_le) {
+                    const V = 8;
+                    const vec_end = n - (n % V);
+                    while (i < vec_end) : (i += V) {
+                        const raw_arr = std.mem.bytesToValue([V]u16, raw[i * 2 ..][0 .. V * 2]);
+                        const v16: @Vector(V, u16) = raw_arr;
+                        const v32: @Vector(V, u32) = @as(@Vector(V, u32), v16) << @as(@Vector(V, u5), @splat(16));
+                        out_f32[i..][0..V].* = @bitCast(v32);
+                    }
+                }
+                while (i < n) : (i += 1) {
                     const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
                     out_f32[i] = (core.Bf16{ .bits = bits }).toF32();
                 }
             },
             .f16 => {
-                for (0..info.num_elements) |i| {
+                var i: usize = 0;
+                if (is_le) {
+                    const V = 8;
+                    const vec_end = n - (n % V);
+                    while (i < vec_end) : (i += V) {
+                        const raw_arr = std.mem.bytesToValue([V]f16, raw[i * 2 ..][0 .. V * 2]);
+                        const vh: @Vector(V, f16) = raw_arr;
+                        const vf: @Vector(V, f32) = @floatCast(vh);
+                        out_f32[i..][0..V].* = vf;
+                    }
+                }
+                while (i < n) : (i += 1) {
                     const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
                     const h: f16 = @bitCast(bits);
                     out_f32[i] = @floatCast(h);

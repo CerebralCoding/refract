@@ -514,6 +514,282 @@ pub fn formatStructuredRow(
     return false;
 }
 
+const PACK_MAX_WORKERS: usize = 16;
+const PACK_JSONL_PAR_MIN_BYTES: usize = 16 * 1024;
+const PACK_JSON_ROWS_PAR_MIN: usize = 32;
+
+fn packJsonlRange(
+    tok: *const model.BpeTokenizer,
+    chunk: []const u8,
+    eos_token_id: u32,
+    out_alloc: std.mem.Allocator,
+    out_tokens: *std.ArrayList(u32),
+) !void {
+    var line_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer line_arena.deinit();
+    var row_text_buf: std.ArrayList(u8) = .empty;
+    defer row_text_buf.deinit(std.heap.page_allocator);
+
+    var line_it = std.mem.splitScalar(u8, chunk, '\n');
+    while (line_it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \r\t");
+        if (trimmed.len == 0) continue;
+        _ = line_arena.reset(.retain_capacity);
+        const sa = line_arena.allocator();
+        const parsed = std.json.parseFromSlice(std.json.Value, sa, trimmed, .{}) catch continue;
+        if (parsed.value != .object) continue;
+        row_text_buf.clearRetainingCapacity();
+        if (try formatStructuredRow(std.heap.page_allocator, parsed.value.object, &row_text_buf)) {
+            const ids = try tok.encode(sa, row_text_buf.items);
+            try out_tokens.ensureUnusedCapacity(out_alloc, ids.len + 1);
+            out_tokens.appendSliceAssumeCapacity(ids);
+            out_tokens.appendAssumeCapacity(eos_token_id);
+        }
+    }
+}
+
+fn packJsonlParallel(
+    allocator: std.mem.Allocator,
+    tok: *const model.BpeTokenizer,
+    raw: []const u8,
+    eos_token_id: u32,
+    all_tokens: *std.ArrayList(u32),
+) !void {
+    const cpu_count: usize = std.Thread.getCpuCount() catch 1;
+    const max_workers: usize = if (raw.len >= PACK_JSONL_PAR_MIN_BYTES and cpu_count > 1)
+        @min(cpu_count, PACK_MAX_WORKERS)
+    else
+        1;
+
+    if (max_workers <= 1) {
+        try packJsonlRange(tok, raw, eos_token_id, allocator, all_tokens);
+        return;
+    }
+
+    // Split `raw` into up to `max_workers` newline-aligned byte slices.
+    var starts: [PACK_MAX_WORKERS]usize = @splat(0);
+    var ends: [PACK_MAX_WORKERS]usize = @splat(0);
+    var num_chunks: usize = 0;
+    const target_chunk = (raw.len + max_workers - 1) / max_workers;
+    var pos: usize = 0;
+    while (pos < raw.len and num_chunks < max_workers) {
+        starts[num_chunks] = pos;
+        if (num_chunks + 1 == max_workers or pos + target_chunk >= raw.len) {
+            ends[num_chunks] = raw.len;
+            pos = raw.len;
+        } else {
+            const split_at = std.mem.indexOfScalarPos(u8, raw, pos + target_chunk, '\n');
+            if (split_at) |nl| {
+                ends[num_chunks] = nl + 1;
+                pos = nl + 1;
+            } else {
+                ends[num_chunks] = raw.len;
+                pos = raw.len;
+            }
+        }
+        num_chunks += 1;
+    }
+
+    if (num_chunks <= 1) {
+        try packJsonlRange(tok, raw, eos_token_id, allocator, all_tokens);
+        return;
+    }
+
+    const WorkerSlot = struct {
+        tok: *const model.BpeTokenizer,
+        chunk: []const u8,
+        eos_token_id: u32,
+        tokens: std.ArrayList(u32) = .empty,
+        err: ?anyerror = null,
+
+        fn run(slot: *@This()) void {
+            packJsonlRange(slot.tok, slot.chunk, slot.eos_token_id, std.heap.page_allocator, &slot.tokens) catch |e| {
+                slot.err = e;
+            };
+        }
+    };
+
+    var slots: [PACK_MAX_WORKERS]WorkerSlot = undefined;
+    for (0..num_chunks) |i| {
+        slots[i] = .{
+            .tok = tok,
+            .chunk = raw[starts[i]..ends[i]],
+            .eos_token_id = eos_token_id,
+        };
+    }
+    defer {
+        for (0..num_chunks) |i| slots[i].tokens.deinit(std.heap.page_allocator);
+    }
+
+    var handles: [PACK_MAX_WORKERS]?std.Thread = @splat(null);
+    for (1..num_chunks) |i| {
+        handles[i] = std.Thread.spawn(.{}, WorkerSlot.run, .{&slots[i]}) catch blk: {
+            WorkerSlot.run(&slots[i]);
+            break :blk null;
+        };
+    }
+    WorkerSlot.run(&slots[0]);
+    for (handles[1..num_chunks]) |h| {
+        if (h) |th| th.join();
+    }
+
+    var total_new: usize = 0;
+    for (0..num_chunks) |i| {
+        if (slots[i].err) |e| return e;
+        total_new += slots[i].tokens.items.len;
+    }
+    try all_tokens.ensureUnusedCapacity(allocator, total_new);
+    for (0..num_chunks) |i| {
+        all_tokens.appendSliceAssumeCapacity(slots[i].tokens.items);
+    }
+}
+
+fn packJsonRowsRange(
+    tok: *const model.BpeTokenizer,
+    items: []const std.json.Value,
+    eos_token_id: u32,
+    out_alloc: std.mem.Allocator,
+    out_tokens: *std.ArrayList(u32),
+) !void {
+    var row_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer row_arena.deinit();
+    var row_text_buf: std.ArrayList(u8) = .empty;
+    defer row_text_buf.deinit(std.heap.page_allocator);
+
+    for (items) |item| {
+        if (item != .object) continue;
+        const row_v = item.object.get("row") orelse continue;
+        if (row_v != .object) continue;
+        _ = row_arena.reset(.retain_capacity);
+        const sa = row_arena.allocator();
+        row_text_buf.clearRetainingCapacity();
+        if (try formatStructuredRow(std.heap.page_allocator, row_v.object, &row_text_buf)) {
+            const ids = try tok.encode(sa, row_text_buf.items);
+            try out_tokens.ensureUnusedCapacity(out_alloc, ids.len + 1);
+            out_tokens.appendSliceAssumeCapacity(ids);
+            out_tokens.appendAssumeCapacity(eos_token_id);
+        }
+    }
+}
+
+fn packJsonRowsParallel(
+    allocator: std.mem.Allocator,
+    tok: *const model.BpeTokenizer,
+    items: []const std.json.Value,
+    eos_token_id: u32,
+    all_tokens: *std.ArrayList(u32),
+) !void {
+    const cpu_count: usize = std.Thread.getCpuCount() catch 1;
+    const num_workers: usize = if (items.len >= PACK_JSON_ROWS_PAR_MIN and cpu_count > 1)
+        @min(cpu_count, @min(PACK_MAX_WORKERS, (items.len + 7) / 8))
+    else
+        1;
+
+    if (num_workers <= 1) {
+        try packJsonRowsRange(tok, items, eos_token_id, allocator, all_tokens);
+        return;
+    }
+
+    const WorkerSlot = struct {
+        tok: *const model.BpeTokenizer,
+        items: []const std.json.Value,
+        eos_token_id: u32,
+        tokens: std.ArrayList(u32) = .empty,
+        err: ?anyerror = null,
+
+        fn run(slot: *@This()) void {
+            packJsonRowsRange(slot.tok, slot.items, slot.eos_token_id, std.heap.page_allocator, &slot.tokens) catch |e| {
+                slot.err = e;
+            };
+        }
+    };
+
+    var slots: [PACK_MAX_WORKERS]WorkerSlot = undefined;
+    var active: usize = 0;
+    const chunk = (items.len + num_workers - 1) / num_workers;
+    for (0..num_workers) |i| {
+        const s = i * chunk;
+        if (s >= items.len) break;
+        const e = @min(items.len, s + chunk);
+        slots[i] = .{
+            .tok = tok,
+            .items = items[s..e],
+            .eos_token_id = eos_token_id,
+        };
+        active += 1;
+    }
+    defer {
+        for (0..active) |i| slots[i].tokens.deinit(std.heap.page_allocator);
+    }
+
+    var handles: [PACK_MAX_WORKERS]?std.Thread = @splat(null);
+    for (1..active) |i| {
+        handles[i] = std.Thread.spawn(.{}, WorkerSlot.run, .{&slots[i]}) catch blk: {
+            WorkerSlot.run(&slots[i]);
+            break :blk null;
+        };
+    }
+    WorkerSlot.run(&slots[0]);
+    for (handles[1..active]) |h| {
+        if (h) |th| th.join();
+    }
+
+    var total_new: usize = 0;
+    for (0..active) |i| {
+        if (slots[i].err) |e| return e;
+        total_new += slots[i].tokens.items.len;
+    }
+    try all_tokens.ensureUnusedCapacity(allocator, total_new);
+    for (0..active) |i| {
+        all_tokens.appendSliceAssumeCapacity(slots[i].tokens.items);
+    }
+}
+
+fn packSingleFileInto(
+    io: Io,
+    fp: []const u8,
+    tok: *const model.BpeTokenizer,
+    eos_token_id: u32,
+    out_alloc: std.mem.Allocator,
+    out_tokens: *std.ArrayList(u32),
+    parallel_inner: bool,
+) !void {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, fp, out_alloc, .unlimited);
+    defer out_alloc.free(raw);
+
+    if (std.mem.endsWith(u8, fp, ".json")) {
+        var parsed = try std.json.parseFromSlice(std.json.Value, out_alloc, raw, .{});
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("rows")) |rows_v| {
+                if (rows_v == .array) {
+                    if (parallel_inner) {
+                        try packJsonRowsParallel(out_alloc, tok, rows_v.array.items, eos_token_id, out_tokens);
+                    } else {
+                        try packJsonRowsRange(tok, rows_v.array.items, eos_token_id, out_alloc, out_tokens);
+                    }
+                    return;
+                }
+            }
+        }
+    } else if (std.mem.endsWith(u8, fp, ".jsonl")) {
+        if (parallel_inner) {
+            try packJsonlParallel(out_alloc, tok, raw, eos_token_id, out_tokens);
+        } else {
+            try packJsonlRange(tok, raw, eos_token_id, out_alloc, out_tokens);
+        }
+        return;
+    }
+
+    if (raw.len > 0) {
+        const ids = try tok.encode(out_alloc, raw);
+        defer out_alloc.free(ids);
+        try out_tokens.ensureUnusedCapacity(out_alloc, ids.len + 1);
+        out_tokens.appendSliceAssumeCapacity(ids);
+        out_tokens.appendAssumeCapacity(eos_token_id);
+    }
+}
+
 /// Tokenizes plain-text/code files, JSONL records, or Hugging Face JSON rows
 /// (`{"rows":[{"row":{...}}]}` supporting prose `text`/`content`/`code`, QA `query`+`answer` /
 /// `instruction`+`output`, and multi-turn `messages`/`conversations` formatted in Qwen3 ChatML)
@@ -554,57 +830,81 @@ pub fn packInputToTokenShard(
 
     var all_tokens: std.ArrayList(u32) = .empty;
     defer all_tokens.deinit(allocator);
-    var row_text_buf: std.ArrayList(u8) = .empty;
-    defer row_text_buf.deinit(allocator);
 
-    for (paths.items) |fp| {
-        const raw = try Io.Dir.cwd().readFileAlloc(io, fp, allocator, .unlimited);
-        defer allocator.free(raw);
+    const cpu_count: usize = std.Thread.getCpuCount() catch 1;
+    if (paths.items.len == 1 or cpu_count <= 1) {
+        for (paths.items) |fp| {
+            try packSingleFileInto(io, fp, tok, eos_token_id, allocator, &all_tokens, true);
+        }
+    } else {
+        // Process multiple files concurrently with atomic work stealing, preserving sorted file order.
+        const n_files = paths.items.len;
+        const per_file = try allocator.alloc(std.ArrayList(u32), n_files);
+        for (per_file) |*list| list.* = .empty;
+        defer {
+            for (per_file) |*list| list.deinit(std.heap.page_allocator);
+            allocator.free(per_file);
+        }
+        const per_file_err = try allocator.alloc(?anyerror, n_files);
+        @memset(per_file_err, null);
+        defer allocator.free(per_file_err);
 
-        if (std.mem.endsWith(u8, fp, ".json")) {
-            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                if (parsed.value.object.get("rows")) |rows_v| {
-                    if (rows_v == .array) {
-                        for (rows_v.array.items) |item| {
-                            if (item != .object) continue;
-                            const row_v = item.object.get("row") orelse continue;
-                            if (row_v != .object) continue;
-                            if (try formatStructuredRow(allocator, row_v.object, &row_text_buf)) {
-                                const ids = try tok.encode(allocator, row_text_buf.items);
-                                defer allocator.free(ids);
-                                try all_tokens.appendSlice(allocator, ids);
-                                try all_tokens.append(allocator, eos_token_id);
-                            }
-                        }
-                        continue;
-                    }
+        var next_idx = std.atomic.Value(usize).init(0);
+        const FileWorker = struct {
+            io: Io,
+            paths: []const []u8,
+            tok: *const model.BpeTokenizer,
+            eos_token_id: u32,
+            per_file: []std.ArrayList(u32),
+            per_file_err: []?anyerror,
+            next_idx: *std.atomic.Value(usize),
+
+            fn run(ctx: @This()) void {
+                while (true) {
+                    const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.paths.len) break;
+                    packSingleFileInto(
+                        ctx.io,
+                        ctx.paths[idx],
+                        ctx.tok,
+                        ctx.eos_token_id,
+                        std.heap.page_allocator,
+                        &ctx.per_file[idx],
+                        false,
+                    ) catch |e| {
+                        ctx.per_file_err[idx] = e;
+                    };
                 }
             }
-        } else if (std.mem.endsWith(u8, fp, ".jsonl")) {
-            var line_it = std.mem.splitScalar(u8, raw, '\n');
-            while (line_it.next()) |line| {
-                const trimmed = std.mem.trim(u8, line, " \r\t");
-                if (trimmed.len == 0) continue;
-                var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch continue;
-                defer parsed.deinit();
-                if (parsed.value != .object) continue;
-                if (try formatStructuredRow(allocator, parsed.value.object, &row_text_buf)) {
-                    const ids = try tok.encode(allocator, row_text_buf.items);
-                    defer allocator.free(ids);
-                    try all_tokens.appendSlice(allocator, ids);
-                    try all_tokens.append(allocator, eos_token_id);
-                }
-            }
-            continue;
+        };
+
+        const num_workers = @min(cpu_count, @min(PACK_MAX_WORKERS, n_files));
+        const worker_ctx = FileWorker{
+            .io = io,
+            .paths = paths.items,
+            .tok = tok,
+            .eos_token_id = eos_token_id,
+            .per_file = per_file,
+            .per_file_err = per_file_err,
+            .next_idx = &next_idx,
+        };
+        var handles: [PACK_MAX_WORKERS]?std.Thread = @splat(null);
+        for (1..num_workers) |t| {
+            handles[t] = std.Thread.spawn(.{}, FileWorker.run, .{worker_ctx}) catch null;
+        }
+        FileWorker.run(worker_ctx);
+        for (handles[1..num_workers]) |h| {
+            if (h) |th| th.join();
         }
 
-        if (raw.len > 0) {
-            const ids = try tok.encode(allocator, raw);
-            defer allocator.free(ids);
-            try all_tokens.appendSlice(allocator, ids);
-            try all_tokens.append(allocator, eos_token_id);
+        var total_tokens: usize = 0;
+        for (0..n_files) |i| {
+            if (per_file_err[i]) |e| return e;
+            total_tokens += per_file[i].items.len;
+        }
+        try all_tokens.ensureUnusedCapacity(allocator, total_tokens);
+        for (0..n_files) |i| {
+            all_tokens.appendSliceAssumeCapacity(per_file[i].items);
         }
     }
 

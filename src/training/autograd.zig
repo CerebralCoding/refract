@@ -2386,13 +2386,25 @@ pub fn zeroGrads(pairs: []const ParamGradSlice) void {
 }
 
 pub fn gradNormL2(pairs: []const ParamGradSlice) f64 {
+    const V = 4;
+    const VF32 = @Vector(V, f32);
+    const VF64 = @Vector(V, f64);
+    var vacc: VF64 = @splat(0.0);
     var sum_sq: f64 = 0.0;
     for (pairs) |p| {
-        for (p.grad) |g| {
-            const gf: f64 = @floatCast(g);
+        const g = p.grad;
+        const vec_end = g.len - (g.len % V);
+        var i: usize = 0;
+        while (i < vec_end) : (i += V) {
+            const gf: VF64 = @floatCast(@as(VF32, g[i..][0..V].*));
+            vacc = @mulAdd(VF64, gf, gf, vacc);
+        }
+        while (i < g.len) : (i += 1) {
+            const gf: f64 = @floatCast(g[i]);
             sum_sq += gf * gf;
         }
     }
+    sum_sq += @reduce(.Add, vacc);
     return @sqrt(sum_sq);
 }
 
@@ -2400,9 +2412,18 @@ pub fn clipGrads(pairs: []const ParamGradSlice, max_norm: f32) f64 {
     const norm = gradNormL2(pairs);
     if (max_norm > 0.0 and norm > @as(f64, @floatCast(max_norm))) {
         const scale: f32 = @floatCast(@as(f64, @floatCast(max_norm)) / norm);
+        const V = 8;
+        const VF = @Vector(V, f32);
+        const vscale: VF = @splat(scale);
         for (pairs) |p| {
-            for (p.grad) |*g| {
-                g.* *= scale;
+            const g = p.grad;
+            const vec_end = g.len - (g.len % V);
+            var i: usize = 0;
+            while (i < vec_end) : (i += V) {
+                g[i..][0..V].* = @as(VF, g[i..][0..V].*) * vscale;
+            }
+            while (i < g.len) : (i += 1) {
+                g[i] *= scale;
             }
         }
     }

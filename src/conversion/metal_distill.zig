@@ -2205,26 +2205,75 @@ const MetalParamArena = struct {
         }
     }
 
-    fn castHostTensorToBf16(
+    const FrozenCastBatcher = struct {
+        const PendingCast = struct {
+            src: BufferSlice,
+            dst: BufferSlice,
+            len: usize,
+        };
+        const DEFAULT_STAGING_BUDGET: usize = 64 * 1024 * 1024;
+
+        allocator: std.mem.Allocator,
         device: *Device,
         train_kernels: *const TrainKernelLib,
         profiler: ?*Profiler,
-        staging: *SharedArena,
-        src: *const core.HostTensor,
-        dst_bf16: SharedU16View,
-    ) Error!void {
-        const vals = try src.asSliceConst(f32);
-        try staging.ensureCapacity(device, vals.len * @sizeOf(f32) + ALIGN_BYTES);
-        staging.reset();
-        const s_view = staging.allocFloats(vals.len);
-        @memcpy(s_view.data, vals);
-        var cmd = try device.beginCommandBuffer();
-        defer cmd.deinit();
-        var enc = try cmd.beginComputeEncoderConcurrent();
-        try train_kernels.encodeCastF32ToBf16(&enc, s_view.slice, dst_bf16.slice, vals.len);
-        enc.end();
-        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_stream_frozen_bf16");
-    }
+        staging: SharedArena,
+        pending: std.ArrayList(PendingCast) = .empty,
+
+        fn init(
+            allocator: std.mem.Allocator,
+            device: *Device,
+            train_kernels: *const TrainKernelLib,
+            profiler: ?*Profiler,
+        ) @This() {
+            return .{
+                .allocator = allocator,
+                .device = device,
+                .train_kernels = train_kernels,
+                .profiler = profiler,
+                .staging = SharedArena.init(allocator),
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.pending.deinit(self.allocator);
+            self.staging.deinit();
+        }
+
+        fn flush(self: *@This()) Error!void {
+            if (self.pending.items.len == 0) return;
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            for (self.pending.items) |item| {
+                try self.train_kernels.encodeCastF32ToBf16(&enc, item.src, item.dst, item.len);
+            }
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_stream_frozen_bf16");
+            self.pending.clearRetainingCapacity();
+            self.staging.reset();
+        }
+
+        fn enqueue(self: *@This(), src: *const core.HostTensor, dst_bf16: SharedU16View) Error!void {
+            const vals = try src.asSliceConst(f32);
+            if (vals.len == 0) return;
+            const need_bytes = alignUp(vals.len * @sizeOf(f32), ALIGN_BYTES) + ALIGN_BYTES;
+            if (self.staging.capacity < need_bytes) {
+                try self.flush();
+                const target_cap = @max(need_bytes, DEFAULT_STAGING_BUDGET);
+                try self.staging.ensureCapacity(self.device, target_cap);
+            } else if (alignUp(self.staging.cursor, ALIGN_BYTES) + vals.len * @sizeOf(f32) > self.staging.capacity) {
+                try self.flush();
+            }
+            const s_view = self.staging.allocFloats(vals.len);
+            @memcpy(s_view.data, vals);
+            try self.pending.append(self.allocator, .{
+                .src = s_view.slice,
+                .dst = dst_bf16.slice,
+                .len = vals.len,
+            });
+        }
+    };
 
     pub fn uploadWeightsAndSyncBf16(
         self: *MetalParamArena,
@@ -2240,76 +2289,43 @@ const MetalParamArena = struct {
             return;
         }
 
-        // Sync trainable 2D weights from param_arena in 1 CB, and stream frozen 2D weights
-        // directly from host PhotonWeights into bf16_arena via a transient staging arena!
-        var staging = SharedArena.init(self.allocator);
-        defer staging.deinit();
+        // 1. Batch ALL trainable F32->BF16 shadow casts into a single CommandBuffer.
+        try self.syncAllBf16Shadows(device, train_kernels, profiler);
+
+        // 2. Batch all frozen 2D host->BF16 casts into bounded 64 MiB staging CommandBuffers.
+        var batcher = FrozenCastBatcher.init(self.allocator, device, train_kernels, profiler);
+        defer batcher.deinit();
 
         if (wb.dec_embed) |dec_bf16| {
-            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &weights.dec_embed, dec_bf16);
+            try batcher.enqueue(&weights.dec_embed, dec_bf16);
         }
 
-        if (self.w.lm_head.data.len == wb.lm_head.data.len) {
-            var cmd = try device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoderConcurrent();
-            try train_kernels.encodeCastF32ToBf16(&enc, self.w.lm_head.slice, wb.lm_head.slice, wb.lm_head.data.len);
-            enc.end();
-            _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
-        } else {
-            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &weights.lm_head, wb.lm_head);
+        if (self.w.lm_head.data.len != wb.lm_head.data.len) {
+            try batcher.enqueue(&weights.lm_head, wb.lm_head);
         }
 
         for (self.w.levels, wb.levels, weights.levels) |*wl, *bl, *src_l| {
             switch (wl.chunker) {
                 .concat => {},
                 .rmsnorm_linear => |wc| {
-                    if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) {
-                        var cmd = try device.beginCommandBuffer();
-                        defer cmd.deinit();
-                        var enc = try cmd.beginComputeEncoderConcurrent();
-                        try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len);
-                        enc.end();
-                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
-                    } else {
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.chunker.rmsnorm_linear.proj_weight, bl.chunker_proj_weight.?);
+                    if (wc.proj_weight.data.len != bl.chunker_proj_weight.?.data.len) {
+                        try batcher.enqueue(&src_l.chunker.rmsnorm_linear.proj_weight, bl.chunker_proj_weight.?);
                     }
                 },
                 .pos_linear => |wc| {
-                    if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) {
-                        var cmd = try device.beginCommandBuffer();
-                        defer cmd.deinit();
-                        var enc = try cmd.beginComputeEncoderConcurrent();
-                        try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len);
-                        enc.end();
-                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
-                    } else {
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.chunker.pos_linear.proj_weight, bl.chunker_proj_weight.?);
+                    if (wc.proj_weight.data.len != bl.chunker_proj_weight.?.data.len) {
+                        try batcher.enqueue(&src_l.chunker.pos_linear.proj_weight, bl.chunker_proj_weight.?);
                     }
                 },
                 .linear => |wc| {
-                    if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) {
-                        var cmd = try device.beginCommandBuffer();
-                        defer cmd.deinit();
-                        var enc = try cmd.beginComputeEncoderConcurrent();
-                        try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len);
-                        enc.end();
-                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
-                    } else {
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.chunker.linear.proj_weight, bl.chunker_proj_weight.?);
+                    if (wc.proj_weight.data.len != bl.chunker_proj_weight.?.data.len) {
+                        try batcher.enqueue(&src_l.chunker.linear.proj_weight, bl.chunker_proj_weight.?);
                     }
                 },
             }
 
-            if (wl.converter.weight.data.len == bl.converter_weight.data.len) {
-                var cmd = try device.beginCommandBuffer();
-                defer cmd.deinit();
-                var enc = try cmd.beginComputeEncoderConcurrent();
-                try train_kernels.encodeCastF32ToBf16(&enc, wl.converter.weight.slice, bl.converter_weight.slice, wl.converter.weight.data.len);
-                enc.end();
-                _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
-            } else {
-                try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.converter.weight, bl.converter_weight);
+            if (wl.converter.weight.data.len != bl.converter_weight.data.len) {
+                try batcher.enqueue(&src_l.converter.weight, bl.converter_weight);
             }
 
             const stack_pairs = .{
@@ -2319,51 +2335,30 @@ const MetalParamArena = struct {
             inline for (stack_pairs) |sp| {
                 for (sp[0], sp[1], sp[2]) |*lay, *blay, *slay| {
                     const has_f32 = (lay.w_gate.data.len == blay.w_gate.data.len);
-                    if (has_f32) {
-                        var cmd = try device.beginCommandBuffer();
-                        defer cmd.deinit();
-                        var enc = try cmd.beginComputeEncoderConcurrent();
-                        if (lay.layer_kind == .linear_attention) {
-                            const gl = &lay.gdn.?;
-                            const gbl = &blay.gdn.?;
-                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_qkv.slice, gbl.in_proj_qkv.slice, gl.in_proj_qkv.data.len);
-                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_z.slice, gbl.in_proj_z.slice, gl.in_proj_z.data.len);
-                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_b.slice, gbl.in_proj_b.slice, gl.in_proj_b.data.len);
-                            try train_kernels.encodeCastF32ToBf16(&enc, gl.in_proj_a.slice, gbl.in_proj_a.slice, gl.in_proj_a.data.len);
-                            try train_kernels.encodeCastF32ToBf16(&enc, gl.out_proj.slice, gbl.out_proj.slice, gl.out_proj.data.len);
-                        } else {
-                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
-                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
-                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
-                            try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
-                        }
-                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
-                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
-                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
-                        enc.end();
-                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
-                    } else {
+                    if (!has_f32) {
                         if (lay.layer_kind == .linear_attention) {
                             const sg = &slay.gdn.?;
                             const gbl = &blay.gdn.?;
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_qkv, gbl.in_proj_qkv);
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_z, gbl.in_proj_z);
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_b, gbl.in_proj_b);
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.in_proj_a, gbl.in_proj_a);
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &sg.out_proj, gbl.out_proj);
+                            try batcher.enqueue(&sg.in_proj_qkv, gbl.in_proj_qkv);
+                            try batcher.enqueue(&sg.in_proj_z, gbl.in_proj_z);
+                            try batcher.enqueue(&sg.in_proj_b, gbl.in_proj_b);
+                            try batcher.enqueue(&sg.in_proj_a, gbl.in_proj_a);
+                            try batcher.enqueue(&sg.out_proj, gbl.out_proj);
                         } else {
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_q, blay.w_q);
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_k, blay.w_k);
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_v, blay.w_v);
-                            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_o, blay.w_o);
+                            try batcher.enqueue(&slay.w_q, blay.w_q);
+                            try batcher.enqueue(&slay.w_k, blay.w_k);
+                            try batcher.enqueue(&slay.w_v, blay.w_v);
+                            try batcher.enqueue(&slay.w_o, blay.w_o);
                         }
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_gate, blay.w_gate);
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_up, blay.w_up);
-                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_down, blay.w_down);
+                        try batcher.enqueue(&slay.w_gate, blay.w_gate);
+                        try batcher.enqueue(&slay.w_up, blay.w_up);
+                        try batcher.enqueue(&slay.w_down, blay.w_down);
                     }
                 }
             }
         }
+
+        try batcher.flush();
     }
 
     pub fn syncAllBf16Shadows(

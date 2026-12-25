@@ -216,7 +216,126 @@ pub const AdamW = struct {
         self.allocator.free(self.v);
     }
 
-    /// Performs gradient clipping and one decoupled AdamW step. Returns `(lr_used, pre_clip_grad_norm)`.
+    const ADAMW_MAX_THREADS: usize = 16;
+    const ADAMW_PAR_THRESHOLD: usize = 65_536;
+
+    const StepParams = struct {
+        lr: f32,
+        b1: f32,
+        b2: f32,
+        one_minus_b1: f32,
+        one_minus_b2: f32,
+        inv_bc1: f32,
+        inv_bc2: f32,
+        decay_factor: f32,
+        weight_decay: f32,
+        eps: f32,
+    };
+
+    fn updateSliceSimd(
+        param: []f32,
+        grad: []const f32,
+        m_slice: []f32,
+        v_slice: []f32,
+        apply_wd: bool,
+        sp: StepParams,
+    ) void {
+        const V = 8;
+        const VF = @Vector(V, f32);
+        const vb1: VF = @splat(sp.b1);
+        const vb2: VF = @splat(sp.b2);
+        const v1mb1: VF = @splat(sp.one_minus_b1);
+        const v1mb2: VF = @splat(sp.one_minus_b2);
+        const vinv_bc1: VF = @splat(sp.inv_bc1);
+        const vinv_bc2: VF = @splat(sp.inv_bc2);
+        const vdecay: VF = @splat(sp.decay_factor);
+        const vlr: VF = @splat(sp.lr);
+        const veps: VF = @splat(sp.eps);
+
+        const n = param.len;
+        const vec_end = n - (n % V);
+        var i: usize = 0;
+        if (apply_wd) {
+            while (i < vec_end) : (i += V) {
+                const g: VF = grad[i..][0..V].*;
+                const m_old: VF = m_slice[i..][0..V].*;
+                const v_old: VF = v_slice[i..][0..V].*;
+                const m_new = @mulAdd(VF, vb1, m_old, v1mb1 * g);
+                const v_new = @mulAdd(VF, vb2, v_old, v1mb2 * (g * g));
+                m_slice[i..][0..V].* = m_new;
+                v_slice[i..][0..V].* = v_new;
+
+                const m_hat = m_new * vinv_bc1;
+                const v_hat = v_new * vinv_bc2;
+                const w: VF = @as(VF, param[i..][0..V].*) * vdecay;
+                param[i..][0..V].* = w - (vlr * m_hat) / (@sqrt(v_hat) + veps);
+            }
+        } else {
+            while (i < vec_end) : (i += V) {
+                const g: VF = grad[i..][0..V].*;
+                const m_old: VF = m_slice[i..][0..V].*;
+                const v_old: VF = v_slice[i..][0..V].*;
+                const m_new = @mulAdd(VF, vb1, m_old, v1mb1 * g);
+                const v_new = @mulAdd(VF, vb2, v_old, v1mb2 * (g * g));
+                m_slice[i..][0..V].* = m_new;
+                v_slice[i..][0..V].* = v_new;
+
+                const m_hat = m_new * vinv_bc1;
+                const v_hat = v_new * vinv_bc2;
+                const w: VF = param[i..][0..V].*;
+                param[i..][0..V].* = w - (vlr * m_hat) / (@sqrt(v_hat) + veps);
+            }
+        }
+
+        while (i < n) : (i += 1) {
+            const g = grad[i];
+            const m_new = sp.b1 * m_slice[i] + sp.one_minus_b1 * g;
+            const v_new = sp.b2 * v_slice[i] + sp.one_minus_b2 * g * g;
+            m_slice[i] = m_new;
+            v_slice[i] = v_new;
+
+            const m_hat = m_new * sp.inv_bc1;
+            const v_hat = v_new * sp.inv_bc2;
+            var w = param[i];
+            if (apply_wd) w *= sp.decay_factor;
+            param[i] = w - sp.lr * m_hat / (@sqrt(v_hat) + sp.eps);
+        }
+    }
+
+    fn stepFlatRange(
+        pairs: []const ParamGradSlice,
+        m_all: []f32,
+        v_all: []f32,
+        sp: StepParams,
+        range_start: usize,
+        range_end: usize,
+    ) void {
+        var offset: usize = 0;
+        for (pairs) |p| {
+            const next_off = offset + p.param.len;
+            if (next_off <= range_start) {
+                offset = next_off;
+                continue;
+            }
+            if (offset >= range_end) break;
+
+            const lo = if (range_start > offset) range_start - offset else 0;
+            const hi = @min(p.param.len, range_end - offset);
+            const apply_wd = p.decay and sp.weight_decay > 0.0;
+            updateSliceSimd(
+                p.param[lo..hi],
+                p.grad[lo..hi],
+                m_all[offset + lo .. offset + hi],
+                v_all[offset + lo .. offset + hi],
+                apply_wd,
+                sp,
+            );
+            offset = next_off;
+        }
+    }
+
+    /// Performs gradient clipping and one decoupled AdamW step (SIMD-vectorized & multi-threaded).
+    /// Returns `(lr_used, pre_clip_grad_norm)`.
     pub fn step(self: *AdamW, pairs: []const ParamGradSlice) struct { lr: f32, grad_norm: f64 } {
         self.step_count += 1;
         const grad_norm = autograd.clipGrads(pairs, self.config.grad_clip_norm);
@@ -224,34 +343,69 @@ pub const AdamW = struct {
 
         const b1 = self.config.beta1;
         const b2 = self.config.beta2;
-        const one_minus_b1 = 1.0 - b1;
-        const one_minus_b2 = 1.0 - b2;
         const t_f: f64 = @floatFromInt(self.step_count);
-        const inv_bc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @floatCast(b1), t_f)));
-        const inv_bc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @floatCast(b2), t_f)));
-        const decay_factor: f32 = 1.0 - lr * self.config.weight_decay;
-        const eps = self.config.eps;
+        const sp = StepParams{
+            .lr = lr,
+            .b1 = b1,
+            .b2 = b2,
+            .one_minus_b1 = 1.0 - b1,
+            .one_minus_b2 = 1.0 - b2,
+            .inv_bc1 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @floatCast(b1), t_f))),
+            .inv_bc2 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @floatCast(b2), t_f))),
+            .decay_factor = 1.0 - lr * self.config.weight_decay,
+            .weight_decay = self.config.weight_decay,
+            .eps = self.config.eps,
+        };
 
-        var offset: usize = 0;
-        for (pairs) |p| {
-            const m_slice = self.m[offset .. offset + p.param.len];
-            const v_slice = self.v[offset .. offset + p.param.len];
-            const apply_wd = p.decay and self.config.weight_decay > 0.0;
+        const total = self.m.len;
+        const cpu_count: usize = std.Thread.getCpuCount() catch 1;
+        const num_threads: usize = if (total >= ADAMW_PAR_THRESHOLD and cpu_count > 1)
+            @min(cpu_count, @min(ADAMW_MAX_THREADS, total / 16_384))
+        else
+            1;
 
-            for (0..p.param.len) |i| {
-                const g = p.grad[i];
-                const m_new = b1 * m_slice[i] + one_minus_b1 * g;
-                const v_new = b2 * v_slice[i] + one_minus_b2 * g * g;
-                m_slice[i] = m_new;
-                v_slice[i] = v_new;
+        if (num_threads <= 1) {
+            stepFlatRange(pairs, self.m, self.v, sp, 0, total);
+            return .{ .lr = lr, .grad_norm = grad_norm };
+        }
 
-                const m_hat = m_new * inv_bc1;
-                const v_hat = v_new * inv_bc2;
-                var w = p.param[i];
-                if (apply_wd) w *= decay_factor;
-                p.param[i] = w - lr * m_hat / (@sqrt(v_hat) + eps);
+        const Worker = struct {
+            pairs: []const ParamGradSlice,
+            m_all: []f32,
+            v_all: []f32,
+            sp: StepParams,
+            range_start: usize,
+            range_end: usize,
+
+            fn run(ctx: @This()) void {
+                stepFlatRange(ctx.pairs, ctx.m_all, ctx.v_all, ctx.sp, ctx.range_start, ctx.range_end);
             }
-            offset += p.param.len;
+        };
+
+        // Align chunk size to 8 floats for clean SIMD loops on every thread.
+        const raw_chunk = (total + num_threads - 1) / num_threads;
+        const chunk = (raw_chunk + 7) & ~@as(usize, 7);
+        var handles: [ADAMW_MAX_THREADS]?std.Thread = @splat(null);
+        for (1..num_threads) |t| {
+            const rs = t * chunk;
+            if (rs >= total) break;
+            const re = @min(total, rs + chunk);
+            const ctx = Worker{
+                .pairs = pairs,
+                .m_all = self.m,
+                .v_all = self.v,
+                .sp = sp,
+                .range_start = rs,
+                .range_end = re,
+            };
+            handles[t] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
+                Worker.run(ctx);
+                break :blk null;
+            };
+        }
+        stepFlatRange(pairs, self.m, self.v, sp, 0, @min(total, chunk));
+        for (handles[1..num_threads]) |h| {
+            if (h) |th| th.join();
         }
 
         return .{ .lr = lr, .grad_norm = grad_norm };

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("../core/mod.zig");
 const model = @import("../model/mod.zig");
 const photon = @import("../photon/mod.zig");
@@ -95,12 +96,48 @@ pub const StreamTensorLoc = struct {
 /// Reads ONLY JSON headers (< 1 MiB) at open time and streams requested tensors directly from
 /// disk via positional `pread` (`readPositionalAll`), keeping peak host RAM O(1 layer).
 pub const StreamingSafetensors = struct {
+    const SCRATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    const ScratchCell = struct {
+        buf: []u8 = &.{},
+        in_use: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+
+    const ScratchLease = struct {
+        buf: []u8,
+        owned_temp: bool,
+    };
+
     allocator: std.mem.Allocator,
     io: Io,
     dir: Io.Dir,
     shard_files: []Io.File,
     locs: []StreamTensorLoc,
     index_by_name: std.StringHashMap(usize),
+    scratch: *ScratchCell,
+
+    fn acquireScratch(self: *const StreamingSafetensors, want_bytes: usize) std.mem.Allocator.Error!ScratchLease {
+        const capped = @min(want_bytes, SCRATCH_MAX_BYTES);
+        if (self.scratch.in_use.cmpxchgStrong(false, true, .acquire, .monotonic) == null) {
+            errdefer self.scratch.in_use.store(false, .release);
+            if (self.scratch.buf.len < capped) {
+                const new_len = @min(SCRATCH_MAX_BYTES, @max(capped, self.scratch.buf.len * 2));
+                const new_buf = try self.allocator.alloc(u8, new_len);
+                if (self.scratch.buf.len > 0) self.allocator.free(self.scratch.buf);
+                self.scratch.buf = new_buf;
+            }
+            return .{ .buf = self.scratch.buf[0..capped], .owned_temp = false };
+        }
+        return .{ .buf = try self.allocator.alloc(u8, capped), .owned_temp = true };
+    }
+
+    fn releaseScratch(self: *const StreamingSafetensors, lease: ScratchLease) void {
+        if (lease.owned_temp) {
+            self.allocator.free(lease.buf);
+        } else {
+            self.scratch.in_use.store(false, .release);
+        }
+    }
 
     fn isSafeShardName(name: []const u8) bool {
         if (name.len == 0 or name[0] == '/') return false;
@@ -312,6 +349,10 @@ pub const StreamingSafetensors = struct {
             try parseShardHeader(allocator, io, shard_files[si], si, &locs, &index_by_name);
         }
 
+        const scratch = try allocator.create(ScratchCell);
+        errdefer allocator.destroy(scratch);
+        scratch.* = .{};
+
         return .{
             .allocator = allocator,
             .io = io,
@@ -319,10 +360,13 @@ pub const StreamingSafetensors = struct {
             .shard_files = shard_files,
             .locs = try locs.toOwnedSlice(allocator),
             .index_by_name = index_by_name,
+            .scratch = scratch,
         };
     }
 
     pub fn deinit(self: *StreamingSafetensors) void {
+        if (self.scratch.buf.len > 0) self.allocator.free(self.scratch.buf);
+        self.allocator.destroy(self.scratch);
         self.index_by_name.deinit();
         for (self.locs) |l| {
             self.allocator.free(l.name);
@@ -340,7 +384,8 @@ pub const StreamingSafetensors = struct {
     }
 
     /// Streams a contiguous element sub-range `[start_elem .. start_elem + out_f32.len)` of a tensor
-    /// from disk and decodes BF16/F16/F32 into `out_f32` using at most `8 MiB` raw scratch RAM.
+    /// from disk and decodes BF16/F16/F32 into `out_f32` reusing a persistent `<= 8 MiB` scratch buffer
+    /// with SIMD/memcpy decode.
     pub fn readTensorSliceAsF32(
         self: *const StreamingSafetensors,
         name: []const u8,
@@ -353,11 +398,19 @@ pub const StreamingSafetensors = struct {
         if (out_f32.len == 0) return;
 
         const file = self.shard_files[loc.shard_idx];
+        const is_le = comptime (builtin.cpu.arch.endian() == .little);
+        if (loc.dtype == .f32 and is_le) {
+            const file_off = loc.file_offset + @as(u64, @intCast(start_elem * @sizeOf(f32)));
+            try readExactPositional(file, self.io, file_off, std.mem.sliceAsBytes(out_f32));
+            return;
+        }
+
         const elem_bytes = loc.dtype.byteSize();
-        const max_chunk_elems: usize = (8 * 1024 * 1024) / elem_bytes;
+        const max_chunk_elems: usize = SCRATCH_MAX_BYTES / elem_bytes;
         const scratch_len: usize = @min(out_f32.len, max_chunk_elems) * elem_bytes;
-        const raw = try self.allocator.alloc(u8, scratch_len);
-        defer self.allocator.free(raw);
+        const lease = try self.acquireScratch(scratch_len);
+        defer self.releaseScratch(lease);
+        const raw = lease.buf;
 
         var done_elems: usize = 0;
         while (done_elems < out_f32.len) {
@@ -375,13 +428,35 @@ pub const StreamingSafetensors = struct {
                     }
                 },
                 .bf16 => {
-                    for (0..take_elems) |i| {
+                    var i: usize = 0;
+                    if (is_le) {
+                        const V = 8;
+                        const vec_end = take_elems - (take_elems % V);
+                        while (i < vec_end) : (i += V) {
+                            const raw_arr = std.mem.bytesToValue([V]u16, raw[i * 2 ..][0 .. V * 2]);
+                            const v16: @Vector(V, u16) = raw_arr;
+                            const v32: @Vector(V, u32) = @as(@Vector(V, u32), v16) << @as(@Vector(V, u5), @splat(16));
+                            dst[i..][0..V].* = @bitCast(v32);
+                        }
+                    }
+                    while (i < take_elems) : (i += 1) {
                         const b16 = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
                         dst[i] = @bitCast(@as(u32, b16) << 16);
                     }
                 },
                 .f16 => {
-                    for (0..take_elems) |i| {
+                    var i: usize = 0;
+                    if (is_le) {
+                        const V = 8;
+                        const vec_end = take_elems - (take_elems % V);
+                        while (i < vec_end) : (i += V) {
+                            const raw_arr = std.mem.bytesToValue([V]f16, raw[i * 2 ..][0 .. V * 2]);
+                            const vh: @Vector(V, f16) = raw_arr;
+                            const vf: @Vector(V, f32) = @floatCast(vh);
+                            dst[i..][0..V].* = vf;
+                        }
+                    }
+                    while (i < take_elems) : (i += 1) {
                         const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
                         const hf: f16 = @bitCast(bits);
                         dst[i] = @floatCast(hf);
@@ -441,10 +516,12 @@ pub const StreamingSafetensors = struct {
         }
 
         const elem_bytes = loc.dtype.byteSize();
-        const max_chunk_elems: usize = (8 * 1024 * 1024) / elem_bytes;
+        const max_chunk_elems: usize = SCRATCH_MAX_BYTES / elem_bytes;
         const scratch_len: usize = @min(dst_u16.len, max_chunk_elems) * elem_bytes;
-        const raw = try self.allocator.alloc(u8, scratch_len);
-        defer self.allocator.free(raw);
+        const lease = try self.acquireScratch(scratch_len);
+        defer self.releaseScratch(lease);
+        const raw = lease.buf;
+        const is_le = comptime (builtin.cpu.arch.endian() == .little);
 
         var done_elems: usize = 0;
         while (done_elems < dst_u16.len) {
@@ -456,13 +533,46 @@ pub const StreamingSafetensors = struct {
             const dst = dst_u16[done_elems .. done_elems + take_elems];
             switch (loc.dtype) {
                 .f32 => {
-                    for (0..take_elems) |i| {
+                    var i: usize = 0;
+                    if (is_le) {
+                        const V = 8;
+                        const vec_end = take_elems - (take_elems % V);
+                        while (i < vec_end) : (i += V) {
+                            const raw_u32 = std.mem.bytesToValue([V]u32, raw[i * 4 ..][0 .. V * 4]);
+                            const bits: @Vector(V, u32) = raw_u32;
+                            const is_nan = (bits & @as(@Vector(V, u32), @splat(0x7fff_ffff))) > @as(@Vector(V, u32), @splat(0x7f80_0000));
+                            const nan_bf16: @Vector(V, u32) = (bits >> @as(@Vector(V, u5), @splat(16))) | @as(@Vector(V, u32), @splat(0x0040));
+                            const lsb: @Vector(V, u32) = (bits >> @as(@Vector(V, u5), @splat(16))) & @as(@Vector(V, u32), @splat(1));
+                            const rounded: @Vector(V, u32) = (bits +% (@as(@Vector(V, u32), @splat(0x7fff)) +% lsb)) >> @as(@Vector(V, u5), @splat(16));
+                            const sel = @select(u32, is_nan, nan_bf16, rounded);
+                            const out_v: @Vector(V, u16) = @truncate(sel);
+                            dst[i..][0..V].* = out_v;
+                        }
+                    }
+                    while (i < take_elems) : (i += 1) {
                         const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
                         dst[i] = f32ToBf16(@bitCast(bits));
                     }
                 },
                 .f16 => {
-                    for (0..take_elems) |i| {
+                    var i: usize = 0;
+                    if (is_le) {
+                        const V = 8;
+                        const vec_end = take_elems - (take_elems % V);
+                        while (i < vec_end) : (i += V) {
+                            const raw_f16 = std.mem.bytesToValue([V]f16, raw[i * 2 ..][0 .. V * 2]);
+                            const vf: @Vector(V, f32) = @floatCast(@as(@Vector(V, f16), raw_f16));
+                            const bits: @Vector(V, u32) = @bitCast(vf);
+                            const is_nan = (bits & @as(@Vector(V, u32), @splat(0x7fff_ffff))) > @as(@Vector(V, u32), @splat(0x7f80_0000));
+                            const nan_bf16: @Vector(V, u32) = (bits >> @as(@Vector(V, u5), @splat(16))) | @as(@Vector(V, u32), @splat(0x0040));
+                            const lsb: @Vector(V, u32) = (bits >> @as(@Vector(V, u5), @splat(16))) & @as(@Vector(V, u32), @splat(1));
+                            const rounded: @Vector(V, u32) = (bits +% (@as(@Vector(V, u32), @splat(0x7fff)) +% lsb)) >> @as(@Vector(V, u5), @splat(16));
+                            const sel = @select(u32, is_nan, nan_bf16, rounded);
+                            const out_v: @Vector(V, u16) = @truncate(sel);
+                            dst[i..][0..V].* = out_v;
+                        }
+                    }
+                    while (i < take_elems) : (i += 1) {
                         const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
                         const hf: f16 = @bitCast(bits);
                         dst[i] = f32ToBf16(@floatCast(hf));
