@@ -8786,32 +8786,83 @@ pub const DFlash2MetalSession = struct {
         self.batch_slots[slot_idx].?.ctx_len += skip;
     }
 
-    /// Copies the main single-stream DFlash-2 KV ring into `batch_slots[slot_idx]` in ONE blit CB.
-    pub fn handoverMainToBatchSlot(self: *DFlash2MetalSession, slot_idx: usize) DFlash2Error!void {
-        try self.flushStashedTargetContextGpu();
+    pub fn encodeHandoverMainToBatchSlot(
+        self: *DFlash2MetalSession,
+        slot_idx: usize,
+        blit: *metal.BlitEncoder,
+    ) DFlash2Error!void {
         try self.ensureBatchSlot(slot_idx);
         const sl = &self.batch_slots[slot_idx].?;
-        sl.ctx_len = self.ctx_len;
         if (self.ctx_len == 0) return;
 
         const kv_dim = self.weights.config.kvDim();
         const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
         const copy_slots = @min(self.ctx_len, self.ring_cap);
         const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+        for (self.kv_rings, 0..) |*src_r, li| {
+            const dst_r = &sl.kv_rings[li];
+            try blit.copy(&src_r.k_ring, 0, &dst_r.k_ring, 0, copy_bytes);
+            try blit.copy(&src_r.v_ring, 0, &dst_r.v_ring, 0, copy_bytes);
+        }
+    }
 
+    pub fn finishHandoverMainToBatchSlot(self: *DFlash2MetalSession, slot_idx: usize) void {
+        if (slot_idx >= MAX_BATCH_SLOTS) return;
+        if (self.batch_slots[slot_idx]) |*sl| {
+            sl.ctx_len = self.ctx_len;
+        }
+    }
+
+    /// Copies the main single-stream DFlash-2 KV ring into `batch_slots[slot_idx]` in ONE blit CB.
+    pub fn handoverMainToBatchSlot(self: *DFlash2MetalSession, slot_idx: usize) DFlash2Error!void {
+        try self.flushStashedTargetContextGpu();
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-        {
-            var blit = try cmd.beginBlitEncoder();
-            errdefer blit.end();
-            for (self.kv_rings, 0..) |*src_r, li| {
-                const dst_r = &sl.kv_rings[li];
-                try blit.copy(&src_r.k_ring, 0, &dst_r.k_ring, 0, copy_bytes);
-                try blit.copy(&src_r.v_ring, 0, &dst_r.v_ring, 0, copy_bytes);
-            }
-            blit.end();
-        }
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try self.encodeHandoverMainToBatchSlot(slot_idx, &blit);
+        blit.end();
         _ = try cmd.commitAndWait(null, "dflash2_handover_to_batch");
+        self.finishHandoverMainToBatchSlot(slot_idx);
+    }
+
+    pub fn encodeRestorePrefixCheckpointToBatchSlot(
+        self: *DFlash2MetalSession,
+        ckpt_slot: usize,
+        batch_slot: usize,
+        blit: *metal.BlitEncoder,
+    ) DFlash2Error!bool {
+        if (ckpt_slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return false;
+        if (!self.prefix_checkpoints[ckpt_slot].valid or self.prefix_checkpoints[ckpt_slot].saved_ctx_len == 0) {
+            return false;
+        }
+        try self.ensureBatchSlot(batch_slot);
+        const saved_len = self.prefix_checkpoints[ckpt_slot].saved_ctx_len;
+        const sl = &self.batch_slots[batch_slot].?;
+        const kv_dim = self.weights.config.kvDim();
+        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+        const copy_slots = @min(saved_len, self.ring_cap);
+        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+        for (self.kv_rings, 0..) |*ring, li| {
+            const kc = &(ring.k_ckpts[ckpt_slot] orelse return false);
+            const vc = &(ring.v_ckpts[ckpt_slot] orelse return false);
+            const dst_r = &sl.kv_rings[li];
+            try blit.copy(kc, 0, &dst_r.k_ring, 0, copy_bytes);
+            try blit.copy(vc, 0, &dst_r.v_ring, 0, copy_bytes);
+        }
+        return true;
+    }
+
+    pub fn finishRestorePrefixCheckpointToBatchSlot(
+        self: *DFlash2MetalSession,
+        ckpt_slot: usize,
+        batch_slot: usize,
+    ) void {
+        if (ckpt_slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS or batch_slot >= MAX_BATCH_SLOTS) return;
+        if (!self.prefix_checkpoints[ckpt_slot].valid) return;
+        if (self.batch_slots[batch_slot]) |*sl| {
+            sl.ctx_len = self.prefix_checkpoints[ckpt_slot].saved_ctx_len;
+        }
     }
 
     /// Blits a saved prefix checkpoint (`ckpt_slot`) directly into `batch_slots[batch_slot]`
@@ -8821,42 +8872,22 @@ pub const DFlash2MetalSession = struct {
         ckpt_slot: usize,
         batch_slot: usize,
     ) DFlash2Error!void {
-        if (ckpt_slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return error.InvalidConfig;
-        if (!self.prefix_checkpoints[ckpt_slot].valid or self.prefix_checkpoints[ckpt_slot].saved_ctx_len == 0) {
-            return error.InvalidConfig;
-        }
-        try self.ensureBatchSlot(batch_slot);
-        const saved_len = self.prefix_checkpoints[ckpt_slot].saved_ctx_len;
-        const sl = &self.batch_slots[batch_slot].?;
-        const kv_dim = self.weights.config.kvDim();
-        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
-        const copy_slots = @min(saved_len, self.ring_cap);
-        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
-
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-        {
-            var blit = try cmd.beginBlitEncoder();
-            errdefer blit.end();
-            for (self.kv_rings, 0..) |*ring, li| {
-                const kc = &(ring.k_ckpts[ckpt_slot] orelse return error.InvalidConfig);
-                const vc = &(ring.v_ckpts[ckpt_slot] orelse return error.InvalidConfig);
-                const dst_r = &sl.kv_rings[li];
-                try blit.copy(kc, 0, &dst_r.k_ring, 0, copy_bytes);
-                try blit.copy(vc, 0, &dst_r.v_ring, 0, copy_bytes);
-            }
-            blit.end();
-        }
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        const ok = try self.encodeRestorePrefixCheckpointToBatchSlot(ckpt_slot, batch_slot, &blit);
+        blit.end();
+        if (!ok) return error.InvalidConfig;
         _ = try cmd.commitAndWait(null, "dflash2_restore_ckpt_to_batch");
-        sl.ctx_len = saved_len;
+        self.finishRestorePrefixCheckpointToBatchSlot(ckpt_slot, batch_slot);
     }
 
-    /// Blits `batch_slots[batch_slot]`'s live KV rings into `prefix_checkpoints[ckpt_slot]`
-    /// in ONE GPU command buffer without disturbing the main live session.
-    pub fn savePrefixCheckpointFromBatchSlot(
+    pub fn encodeSavePrefixCheckpointFromBatchSlot(
         self: *DFlash2MetalSession,
         batch_slot: usize,
         ckpt_slot: usize,
+        blit: *metal.BlitEncoder,
     ) MetalError!bool {
         if (batch_slot >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return false;
         self.prefix_checkpoints[ckpt_slot].valid = false;
@@ -8879,22 +8910,39 @@ pub const DFlash2MetalSession = struct {
             }
         }
 
+        for (self.kv_rings, 0..) |*ring, li| {
+            const src_r = &sl.kv_rings[li];
+            try blit.copy(&src_r.k_ring, 0, &ring.k_ckpts[ckpt_slot].?, 0, copy_bytes);
+            try blit.copy(&src_r.v_ring, 0, &ring.v_ckpts[ckpt_slot].?, 0, copy_bytes);
+        }
+        self.prefix_checkpoints[ckpt_slot].saved_ctx_len = sl.ctx_len;
+        return true;
+    }
+
+    pub fn finishSavePrefixCheckpointFromBatchSlot(
+        self: *DFlash2MetalSession,
+        ckpt_slot: usize,
+    ) void {
+        if (ckpt_slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return;
+        self.prefix_checkpoints[ckpt_slot].valid = true;
+    }
+
+    /// Blits `batch_slots[batch_slot]`'s live KV rings into `prefix_checkpoints[ckpt_slot]`
+    /// in ONE GPU command buffer without disturbing the main live session.
+    pub fn savePrefixCheckpointFromBatchSlot(
+        self: *DFlash2MetalSession,
+        batch_slot: usize,
+        ckpt_slot: usize,
+    ) MetalError!bool {
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-        {
-            var blit = try cmd.beginBlitEncoder();
-            errdefer blit.end();
-            for (self.kv_rings, 0..) |*ring, li| {
-                const src_r = &sl.kv_rings[li];
-                try blit.copy(&src_r.k_ring, 0, &ring.k_ckpts[ckpt_slot].?, 0, copy_bytes);
-                try blit.copy(&src_r.v_ring, 0, &ring.v_ckpts[ckpt_slot].?, 0, copy_bytes);
-            }
-            blit.end();
-        }
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        const ok = try self.encodeSavePrefixCheckpointFromBatchSlot(batch_slot, ckpt_slot, &blit);
+        blit.end();
+        if (!ok) return false;
         _ = try cmd.commitAndWait(null, "dflash2_save_ckpt_from_batch");
-
-        self.prefix_checkpoints[ckpt_slot].saved_ctx_len = sl.ctx_len;
-        self.prefix_checkpoints[ckpt_slot].valid = true;
+        self.finishSavePrefixCheckpointFromBatchSlot(ckpt_slot);
         return true;
     }
 

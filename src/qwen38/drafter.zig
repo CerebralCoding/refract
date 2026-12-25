@@ -317,6 +317,16 @@ pub const MtpBatchPendingRefresh = struct {
     base_rope_pos: usize = 0,
 };
 
+/// Rate-maximizing + nucleus-calibrated (`n_eff`) GPU Early-Exit V2 parameters for
+/// `draftCoarse2ChainZeroDriftGatedV2` (`qwen38_rescore_sort_sample_mtp_gated_v2_f32`).
+/// When `emp_step_acc <= 0.0`, falls back to classic V1 threshold gating.
+pub const MtpGateV2Config = struct {
+    emp_step_acc: f32 = 0.0,
+    cur_verify_ms: f32 = 50.0,
+    step_draft_ms: f32 = 1.4,
+    next_verify_delta_ms: f32 = 0.6,
+};
+
 pub const MtpChainDraftResult = struct {
     tokens: [MAX_MTP_CHAIN_K]u32 = @splat(0),
     top1_probs: [MAX_MTP_CHAIN_K]f32 = @splat(0.0),
@@ -559,7 +569,7 @@ const MtpCoarse2State = struct {
     out_topk_ids: Buffer, // [8 * 32] u32 shared
     out_topk_probs: Buffer, // [8 * 32] f32 shared
     out_topk_lens: Buffer, // [8] u32 shared
-    ctrl_buf: Buffer, // [4] u32 shared
+    ctrl_buf: Buffer, // [8] u32 shared (V1 uses [0..4], V2 uses [0..6])
     indirect_args: Buffer, // [MAX_MTP_CHAIN_K * MTP_INDIRECT_SLOTS_PER_STEP * 4] u32 shared
 
     fn initScratchOnly(device: *Device, coarse_w: Buffer, coarse_sb: Buffer, owns_weights: bool) MetalError!MtpCoarse2State {
@@ -581,7 +591,7 @@ const MtpCoarse2State = struct {
         errdefer out_topk_probs.deinit();
         var out_topk_lens = try device.allocShared(MAX_MTP_CHAIN_K * @sizeOf(u32));
         errdefer out_topk_lens.deinit();
-        var ctrl_buf = try device.allocShared(4 * @sizeOf(u32));
+        var ctrl_buf = try device.allocShared(8 * @sizeOf(u32));
         errdefer ctrl_buf.deinit();
         const indirect_args = try device.allocShared(MAX_MTP_CHAIN_K * gdn_metal.MTP_INDIRECT_SLOTS_PER_STEP * 4 * @sizeOf(u32));
 
@@ -3478,6 +3488,7 @@ pub const MtpMetalSession = struct {
             null,
             bridge_opt,
             false,
+            .{},
         );
     }
 
@@ -3511,6 +3522,39 @@ pub const MtpMetalSession = struct {
             refresh_opt,
             null,
             true,
+            .{ .emp_step_acc = 0.72 },
+        );
+    }
+
+    /// Zero-Drift MTP-N Chain with explicit Rate-Maximizing + Nucleus-Calibrated (`n_eff`) GPU Early-Exit Gate V2.
+    pub fn draftCoarse2ChainZeroDriftGatedV2(
+        self: *MtpMetalSession,
+        seed_token: u32,
+        seed_hidden: BufferSlice,
+        base_rope_pos: usize,
+        k: usize,
+        sampling_cfg: SamplingConfig,
+        rng: *SplitMix64,
+        min_top1_prob: f32,
+        min_cum_prob: f32,
+        vocab_window: dflash2.DFlash2DraftVocabWindow,
+        refresh_opt: ?MtpPendingRefresh,
+        gate_v2: MtpGateV2Config,
+    ) DrafterError!?MtpChainDraftResult {
+        return self.draftCoarse2ChainInternal(
+            seed_token,
+            seed_hidden,
+            base_rope_pos,
+            k,
+            sampling_cfg,
+            rng,
+            min_top1_prob,
+            min_cum_prob,
+            vocab_window,
+            refresh_opt,
+            null,
+            true,
+            gate_v2,
         );
     }
 
@@ -3528,6 +3572,7 @@ pub const MtpMetalSession = struct {
         refresh_opt: ?MtpPendingRefresh,
         bridge_opt: ?MtpPendingBridge,
         pin_pos_to_step0: bool,
+        gate_v2: MtpGateV2Config,
     ) DrafterError!?MtpChainDraftResult {
         const c2 = self.ensureCoarse2() orelse return null;
         if (k == 0 or k > MAX_MTP_CHAIN_K) return null;
@@ -3594,8 +3639,13 @@ pub const MtpMetalSession = struct {
         ctrl_mem[1] = 0;
         ctrl_mem[2] = @bitCast(@as(f32, 1.0));
         ctrl_mem[3] = 0;
+        ctrl_mem[4] = @bitCast(@as(f32, 0.0));
+        ctrl_mem[5] = @bitCast(@as(f32, 1.0));
+        ctrl_mem[6] = 0;
+        ctrl_mem[7] = 0;
 
-        const use_indirect_gate = (k >= 2) and (min_top1_prob > 0.0 or min_cum_prob > 0.0);
+        const use_v2_gate = (gate_v2.emp_step_acc > 0.0);
+        const use_indirect_gate = (k >= 2) and (min_top1_prob > 0.0 or min_cum_prob > 0.0 or use_v2_gate);
 
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
@@ -3625,42 +3675,85 @@ pub const MtpMetalSession = struct {
             }
             try self.encodeBodyOnEncoder(&enc, tok_slice, cur_hid, base_rope_pos + i, step_kv_base + i, q4_opt);
             const u_rand: f32 = if (greedy) 0.0 else @floatCast(rng.nextUnitF64());
-            try self.qwen38_kernels.encodeCoarse2FusedRescoreAndSampleMtpGated(
-                &enc,
-                BufferSlice.whole(&self.normed),
-                BufferSlice.whole(&c2.coarse_w),
-                BufferSlice.whole(&c2.coarse_sb),
-                lm.weightsSlice(),
-                lm.scalesSlice(),
-                BufferSlice.whole(&c2.part_ids),
-                BufferSlice.whole(&c2.part_vals),
-                BufferSlice.whole(&c2.cand_ids),
-                BufferSlice.whole(&c2.rescored_vals),
-                tok_slice,
-                BufferSlice.whole(&c2.out_tokens),
-                BufferSlice.whole(&c2.out_top1_probs),
-                BufferSlice.whole(&c2.out_topk_ids),
-                BufferSlice.whole(&c2.out_topk_probs),
-                BufferSlice.whole(&c2.out_topk_lens),
-                BufferSlice.whole(&c2.ctrl_buf),
-                BufferSlice.whole(&c2.indirect_args),
-                cfg.vocab_size,
-                cfg.hidden_size,
-                cand_k,
-                out_top_k,
-                win_prefix,
-                win_tail,
-                i,
-                k,
-                gdn_metal.MTP_INDIRECT_SLOTS_PER_STEP,
-                !greedy,
-                inv_temp,
-                sampling_cfg.top_p,
-                sampling_cfg.min_p,
-                u_rand,
-                if (use_indirect_gate) min_top1_prob else 0.0,
-                if (use_indirect_gate) min_cum_prob else 0.0,
-            );
+            if (use_v2_gate) {
+                try self.qwen38_kernels.encodeCoarse2FusedRescoreAndSampleMtpGatedV2(
+                    &enc,
+                    BufferSlice.whole(&self.normed),
+                    BufferSlice.whole(&c2.coarse_w),
+                    BufferSlice.whole(&c2.coarse_sb),
+                    lm.weightsSlice(),
+                    lm.scalesSlice(),
+                    BufferSlice.whole(&c2.part_ids),
+                    BufferSlice.whole(&c2.part_vals),
+                    BufferSlice.whole(&c2.cand_ids),
+                    BufferSlice.whole(&c2.rescored_vals),
+                    tok_slice,
+                    BufferSlice.whole(&c2.out_tokens),
+                    BufferSlice.whole(&c2.out_top1_probs),
+                    BufferSlice.whole(&c2.out_topk_ids),
+                    BufferSlice.whole(&c2.out_topk_probs),
+                    BufferSlice.whole(&c2.out_topk_lens),
+                    BufferSlice.whole(&c2.ctrl_buf),
+                    BufferSlice.whole(&c2.indirect_args),
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    cand_k,
+                    out_top_k,
+                    win_prefix,
+                    win_tail,
+                    i,
+                    k,
+                    gdn_metal.MTP_INDIRECT_SLOTS_PER_STEP,
+                    !greedy,
+                    inv_temp,
+                    sampling_cfg.top_p,
+                    sampling_cfg.min_p,
+                    u_rand,
+                    if (use_indirect_gate) min_top1_prob else 0.0,
+                    if (use_indirect_gate) min_cum_prob else 0.0,
+                    if (use_indirect_gate) gate_v2.emp_step_acc else 0.0,
+                    gate_v2.cur_verify_ms,
+                    gate_v2.step_draft_ms,
+                    gate_v2.next_verify_delta_ms,
+                );
+            } else {
+                try self.qwen38_kernels.encodeCoarse2FusedRescoreAndSampleMtpGated(
+                    &enc,
+                    BufferSlice.whole(&self.normed),
+                    BufferSlice.whole(&c2.coarse_w),
+                    BufferSlice.whole(&c2.coarse_sb),
+                    lm.weightsSlice(),
+                    lm.scalesSlice(),
+                    BufferSlice.whole(&c2.part_ids),
+                    BufferSlice.whole(&c2.part_vals),
+                    BufferSlice.whole(&c2.cand_ids),
+                    BufferSlice.whole(&c2.rescored_vals),
+                    tok_slice,
+                    BufferSlice.whole(&c2.out_tokens),
+                    BufferSlice.whole(&c2.out_top1_probs),
+                    BufferSlice.whole(&c2.out_topk_ids),
+                    BufferSlice.whole(&c2.out_topk_probs),
+                    BufferSlice.whole(&c2.out_topk_lens),
+                    BufferSlice.whole(&c2.ctrl_buf),
+                    BufferSlice.whole(&c2.indirect_args),
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    cand_k,
+                    out_top_k,
+                    win_prefix,
+                    win_tail,
+                    i,
+                    k,
+                    gdn_metal.MTP_INDIRECT_SLOTS_PER_STEP,
+                    !greedy,
+                    inv_temp,
+                    sampling_cfg.top_p,
+                    sampling_cfg.min_p,
+                    u_rand,
+                    if (use_indirect_gate) min_top1_prob else 0.0,
+                    if (use_indirect_gate) min_cum_prob else 0.0,
+                );
+            }
             if (use_indirect_gate and i > 0) {
                 enc.clearIndirectGate();
             }
@@ -4099,6 +4192,36 @@ pub const Qwen38TargetSession = union(enum) {
             .vanilla => |s| s.decodeGreedy(token_id),
             .hybrid => |s| s.decodeGreedy(token_id),
         };
+    }
+
+    pub const has_gpu_decode_topk_stats = @hasDecl(Qwen38HybridPhotonSession, "decodeTopKWithSumExp");
+
+    pub fn decodeTopKWithSumExp(
+        self: Qwen38TargetSession,
+        token_id: u32,
+        top_k: usize,
+        temperature: f32,
+        penalty_opt: ?Qwen38HybridPhotonSession.VerifyPenaltySpec,
+    ) MetalRuntimeError!?Qwen38HybridPhotonSession.VerifyTopKStatsResult {
+        if (comptime !has_gpu_decode_topk_stats) return null;
+        return switch (self) {
+            .vanilla => null,
+            .hybrid => |s| try s.decodeTopKWithSumExp(token_id, top_k, temperature, penalty_opt),
+        };
+    }
+
+    pub fn prefillChunkAsync(self: Qwen38TargetSession, tokens: []const u32) MetalRuntimeError!void {
+        switch (self) {
+            .vanilla => |s| try s.prefillNoLogits(tokens),
+            .hybrid => |s| try s.prefillChunkAsync(tokens),
+        }
+    }
+
+    pub fn waitInFlightPrefill(self: Qwen38TargetSession) MetalRuntimeError!void {
+        switch (self) {
+            .vanilla => {},
+            .hybrid => |s| try s.waitInFlightPrefill(),
+        }
     }
 
     pub fn snapshotState(self: Qwen38TargetSession) MetalRuntimeError!void {

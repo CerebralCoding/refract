@@ -2099,6 +2099,7 @@ pub const Qwen38HybridPhotonSession = struct {
     max_seq: usize,
     main_kv_cap: usize,
     max_batch_chunk: usize,
+    prefill_chunk_cap: usize,
     pos: usize = 0,
     mrope_pos_offset: i64 = 0,
 
@@ -2292,6 +2293,7 @@ pub const Qwen38HybridPhotonSession = struct {
         const min_batch: usize = @max(@max(hcfg.coarse_chunk_size, clamped_verify), @as(usize, 16));
         const capped_req: usize = @min(@max(max_prefill_chunk, min_batch), @max(max_seq, min_batch));
         const max_batch: usize = @max(min_batch, capped_req);
+        const prefill_chunk_cap: usize = @min(max_batch, @max(@as(usize, 1), max_prefill_chunk));
         const max_active_chunks: usize = (max_batch / hcfg.coarse_chunk_size) + 2;
         const max_pref_rows: usize = max_active_chunks * hcfg.prefix_len;
         const norm_rows: usize = @max(max_batch, max_pref_rows);
@@ -2500,6 +2502,7 @@ pub const Qwen38HybridPhotonSession = struct {
             .max_seq = max_seq,
             .main_kv_cap = main_kv_cap,
             .max_batch_chunk = max_batch,
+            .prefill_chunk_cap = prefill_chunk_cap,
             .layer_states = layer_states,
             .gdn_pool = gdn_pool,
             .pending_gdn_zero = true,
@@ -3745,7 +3748,7 @@ pub const Qwen38HybridPhotonSession = struct {
         const can_async = (self.hcfg.recall_mode == .exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens);
         var offset: usize = 0;
         while (offset < tokens.len) {
-            const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
+            const take: usize = @min(self.prefill_chunk_cap, tokens.len - offset);
             const is_last = (offset + take == tokens.len);
             try self.runChunkInternal(tokens[offset .. offset + take], false, .none, false, false, 0, null, null, !is_last and can_async);
             offset += take;
@@ -3766,7 +3769,7 @@ pub const Qwen38HybridPhotonSession = struct {
         const can_async = (self.hcfg.recall_mode == .exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens);
         var offset: usize = 0;
         while (offset < tokens.len) {
-            const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
+            const take: usize = @min(self.prefill_chunk_cap, tokens.len - offset);
             const is_last = (offset + take == tokens.len);
             try self.runChunkInternal(tokens[offset .. offset + take], is_last, .none, false, false, 0, null, null, !is_last and can_async);
             offset += take;
@@ -3785,7 +3788,7 @@ pub const Qwen38HybridPhotonSession = struct {
         const can_async = (self.hcfg.recall_mode == .exact and self.num_tap_layers == 0 and !self.capture_mtp_hiddens);
         var offset: usize = 0;
         while (offset < tokens.len) {
-            const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
+            const take: usize = @min(self.prefill_chunk_cap, tokens.len - offset);
             const is_last = (offset + take == tokens.len);
             try self.runChunkInternal(tokens[offset .. offset + take], is_last, if (is_last) .argmax else .none, false, false, 0, null, null, !is_last and can_async);
             offset += take;
@@ -3827,7 +3830,7 @@ pub const Qwen38HybridPhotonSession = struct {
 
         var offset: usize = 0;
         while (offset < count) {
-            const take: usize = @min(self.max_batch_chunk, count - offset);
+            const take: usize = @min(self.prefill_chunk_cap, count - offset);
             const is_last = (offset + take == count);
             const chunk_start = start_token + offset;
             try self.runChunkInternal(
@@ -6613,9 +6616,13 @@ pub const Qwen38HybridPhotonSession = struct {
         self.batch_splitk_slot_q_splits = slot_q_splits;
     }
 
-    /// Copies the main single-stream session's live GDN + Exact KV state into `batch_slots[slot_idx]`
-    /// so an in-progress single-stream request can seamlessly join a continuous batch on peer arrival.
-    pub fn handoverMainToBatchSlot(self: *Qwen38HybridPhotonSession, slot_idx: usize) MetalRuntimeError!void {
+    /// Encodes main-session GDN + Exact KV handover blits into an already-open `BlitEncoder`
+    /// so target, DFlash-2, and MTP handovers fuse into ONE GPU CommandBuffer + ONE wait.
+    pub fn encodeHandoverMainToBatchSlot(
+        self: *Qwen38HybridPhotonSession,
+        slot_idx: usize,
+        blit: *metal.BlitEncoder,
+    ) MetalRuntimeError!void {
         if (!self.supportsBatchSlots() or slot_idx >= MAX_BATCH_SLOTS) return error.InvalidConfig;
         try self.waitInFlightPrefill();
         self.commitPendingPingPongSwap();
@@ -6627,22 +6634,12 @@ pub const Qwen38HybridPhotonSession = struct {
 
         const sl = &self.batch_slots[slot_idx].?;
         const cfg = &self.weights.config;
-
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        if (self.pending_gdn_zero) {
-            var enc = try cmd.beginComputeEncoderConcurrent();
-            errdefer enc.end();
-            try sl.gdn_pool.encodeZero(&enc, self.qwen38_kernels);
-            enc.end();
-        } else {
-            var blit = try cmd.beginBlitEncoder();
-            errdefer blit.end();
-            try self.gdn_pool.encodeCopyTo(&blit, &sl.gdn_pool);
+        if (!self.pending_gdn_zero) {
+            try self.gdn_pool.encodeCopyTo(blit, &sl.gdn_pool);
             for (self.layer_to_full_idx, 0..) |fi_opt, li| {
                 if (fi_opt) |fi| {
                     try encodeCopyExactFullKv(
-                        &blit,
+                        blit,
                         &self.layer_states[li].full_attention.exact,
                         &sl.full_kv[fi],
                         cfg.num_key_value_heads,
@@ -6651,11 +6648,73 @@ pub const Qwen38HybridPhotonSession = struct {
                     );
                 }
             }
-            blit.end();
         }
-        _ = try cmd.commitAndWait(null, "qwen38_handover_to_batch");
+    }
 
+    pub fn finishHandoverMainToBatchSlot(self: *Qwen38HybridPhotonSession, slot_idx: usize) void {
+        if (slot_idx >= MAX_BATCH_SLOTS) return;
+        const sl = &(self.batch_slots[slot_idx] orelse return);
         sl.pos = self.pos;
+        sl.active = true;
+        sl.pending_gdn_zero = self.pending_gdn_zero;
+        sl.pending_gdn_replay_count = 0;
+        sl.pending_gdn_replay_compact = false;
+        sl.gdn_cap_slot = 0;
+        sl.last_verify_dvsplit = false;
+        sl.last_verify_ping_pong = false;
+        sl.last_verify_m = 0;
+    }
+
+    /// Copies the main single-stream session's live GDN + Exact KV state into `batch_slots[slot_idx]`
+    /// so an in-progress single-stream request can seamlessly join a continuous batch on peer arrival.
+    pub fn handoverMainToBatchSlot(self: *Qwen38HybridPhotonSession, slot_idx: usize) MetalRuntimeError!void {
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try self.encodeHandoverMainToBatchSlot(slot_idx, &blit);
+        blit.end();
+        _ = try cmd.commitAndWait(null, "qwen38_handover_to_batch");
+        self.finishHandoverMainToBatchSlot(slot_idx);
+    }
+
+    pub fn encodeRestorePrefixCheckpointToBatchSlot(
+        self: *Qwen38HybridPhotonSession,
+        slot_idx: usize,
+        ckpt_slot: usize,
+        blit: *metal.BlitEncoder,
+    ) MetalRuntimeError!void {
+        if (!self.supportsBatchSlots() or slot_idx >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_PREFIX_CHECKPOINTS) {
+            return error.InvalidConfig;
+        }
+        if (!self.prefixCheckpointHasFullKv(ckpt_slot)) return error.InvalidConfig;
+        const ckpt = &(self.prefix_checkpoints[ckpt_slot] orelse return error.InvalidConfig);
+        if (ckpt.saved_pos == 0 or ckpt.saved_pos > self.max_seq) return error.InvalidConfig;
+
+        try self.resetBatchSlot(slot_idx);
+        try self.ensureSlotKvCapacity(slot_idx, ckpt.saved_pos);
+
+        const sl = &self.batch_slots[slot_idx].?;
+        const cfg = &self.weights.config;
+        if (ckpt.num_lin_layers > 0) {
+            try ckpt.encodeRestoreBlitsInto(blit, &sl.gdn_pool);
+        }
+        if (self.prefix_full_kv[ckpt_slot]) |snaps| {
+            for (0..self.num_full_layers) |fi| {
+                try snaps[fi].encodeCopyToExactState(blit, &sl.full_kv[fi], cfg.num_key_value_heads, cfg.head_dim);
+            }
+        }
+    }
+
+    pub fn finishRestorePrefixCheckpointToBatchSlot(
+        self: *Qwen38HybridPhotonSession,
+        slot_idx: usize,
+        ckpt_slot: usize,
+    ) void {
+        if (slot_idx >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_PREFIX_CHECKPOINTS) return;
+        const ckpt = &(self.prefix_checkpoints[ckpt_slot] orelse return);
+        const sl = &(self.batch_slots[slot_idx] orelse return);
+        sl.pos = ckpt.saved_pos;
         sl.active = true;
         sl.pending_gdn_zero = false;
         sl.pending_gdn_replay_count = 0;
@@ -6673,54 +6732,21 @@ pub const Qwen38HybridPhotonSession = struct {
         slot_idx: usize,
         ckpt_slot: usize,
     ) MetalRuntimeError!void {
-        if (!self.supportsBatchSlots() or slot_idx >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_PREFIX_CHECKPOINTS) {
-            return error.InvalidConfig;
-        }
-        if (!self.prefixCheckpointHasFullKv(ckpt_slot)) return error.InvalidConfig;
-        const ckpt = &(self.prefix_checkpoints[ckpt_slot] orelse return error.InvalidConfig);
-        if (ckpt.saved_pos == 0 or ckpt.saved_pos > self.max_seq) return error.InvalidConfig;
-
-        try self.resetBatchSlot(slot_idx);
-        try self.ensureSlotKvCapacity(slot_idx, ckpt.saved_pos);
-
-        const sl = &self.batch_slots[slot_idx].?;
-        const cfg = &self.weights.config;
-
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-        {
-            var blit = try cmd.beginBlitEncoder();
-            errdefer blit.end();
-            if (ckpt.num_lin_layers > 0) {
-                try ckpt.encodeRestoreBlitsInto(&blit, &sl.gdn_pool);
-            }
-            if (self.prefix_full_kv[ckpt_slot]) |snaps| {
-                for (0..self.num_full_layers) |fi| {
-                    try snaps[fi].encodeCopyToExactState(&blit, &sl.full_kv[fi], cfg.num_key_value_heads, cfg.head_dim);
-                }
-            }
-            blit.end();
-        }
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try self.encodeRestorePrefixCheckpointToBatchSlot(slot_idx, ckpt_slot, &blit);
+        blit.end();
         _ = try cmd.commitAndWait(null, "qwen38_restore_prefix_to_batch");
-
-        sl.pos = ckpt.saved_pos;
-        sl.active = true;
-        sl.pending_gdn_zero = false;
-        sl.pending_gdn_replay_count = 0;
-        sl.pending_gdn_replay_compact = false;
-        sl.gdn_cap_slot = 0;
-        sl.last_verify_dvsplit = false;
-        sl.last_verify_ping_pong = false;
-        sl.last_verify_m = 0;
+        self.finishRestorePrefixCheckpointToBatchSlot(slot_idx, ckpt_slot);
     }
 
-    /// Captures a self-contained GDN + Full-Attn KV prefix checkpoint from `batch_slots[batch_slot]`
-    /// into `prefix_checkpoints[ckpt_slot]` without disturbing the main session. Returns `false` if
-    /// the slot is inactive/empty or exceeds `prefix_kv_budget_bytes`.
-    pub fn savePrefixCheckpointFromBatchSlot(
+    pub fn encodeSavePrefixCheckpointFromBatchSlot(
         self: *Qwen38HybridPhotonSession,
         batch_slot: usize,
         ckpt_slot: usize,
+        blit: *metal.BlitEncoder,
     ) MetalRuntimeError!bool {
         if (!self.supportsBatchSlots() or batch_slot >= MAX_BATCH_SLOTS or ckpt_slot >= MAX_PREFIX_CHECKPOINTS) {
             return false;
@@ -6795,27 +6821,44 @@ pub const Qwen38HybridPhotonSession = struct {
             self.allocator.free(snaps);
         };
 
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        {
-            var blit = try cmd.beginBlitEncoder();
-            errdefer blit.end();
-            if (ckpt.num_lin_layers > 0) {
-                try ckpt.encodeCaptureBlitsInto(&blit, &sl.gdn_pool);
-            }
-            if (snaps_opt) |snaps| {
-                for (0..self.num_full_layers) |fi| {
-                    try snaps[fi].encodeCopyFromExactState(&blit, &sl.full_kv[fi], cfg.num_key_value_heads, cfg.head_dim);
-                }
-            }
-            blit.end();
+        if (ckpt.num_lin_layers > 0) {
+            try ckpt.encodeCaptureBlitsInto(blit, &sl.gdn_pool);
         }
-        _ = try cmd.commitAndWait(null, "qwen38_save_prefix_from_batch");
-
+        if (snaps_opt) |snaps| {
+            for (0..self.num_full_layers) |fi| {
+                try snaps[fi].encodeCopyFromExactState(blit, &sl.full_kv[fi], cfg.num_key_value_heads, cfg.head_dim);
+            }
+        }
         self.prefix_full_kv[ckpt_slot] = snaps_opt;
         self.prefix_full_kv_bytes[ckpt_slot] = needed_bytes;
         ckpt.saved_pos = sl.pos;
-        ckpt.valid = true;
+        return true;
+    }
+
+    pub fn finishSavePrefixCheckpointFromBatchSlot(self: *Qwen38HybridPhotonSession, ckpt_slot: usize) void {
+        if (ckpt_slot >= MAX_PREFIX_CHECKPOINTS) return;
+        if (self.prefix_checkpoints[ckpt_slot]) |*ckpt| {
+            ckpt.valid = true;
+        }
+    }
+
+    /// Captures a self-contained GDN + Full-Attn KV prefix checkpoint from `batch_slots[batch_slot]`
+    /// into `prefix_checkpoints[ckpt_slot]` without disturbing the main session. Returns `false` if
+    /// the slot is inactive/empty or exceeds `prefix_kv_budget_bytes`.
+    pub fn savePrefixCheckpointFromBatchSlot(
+        self: *Qwen38HybridPhotonSession,
+        batch_slot: usize,
+        ckpt_slot: usize,
+    ) MetalRuntimeError!bool {
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        const ok = try self.encodeSavePrefixCheckpointFromBatchSlot(batch_slot, ckpt_slot, &blit);
+        blit.end();
+        if (!ok) return false;
+        _ = try cmd.commitAndWait(null, "qwen38_save_prefix_from_batch");
+        self.finishSavePrefixCheckpointFromBatchSlot(ckpt_slot);
         return true;
     }
 

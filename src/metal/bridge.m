@@ -112,6 +112,7 @@ struct RefractQueueBox {
     __unsafe_unretained id<MTL4CommandQueue> q4;
     RefractQueueCommitFn commit_fn;
     RefractQueueSignalEventFn signal_event_fn;
+    RefractQueueSignalEventFn wait_q_event_fn;
     void *event_ref;
     __unsafe_unretained id<MTLSharedEvent> event;
     RefractSignaledValueFn signaled_value_fn;
@@ -689,6 +690,8 @@ RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
             methodForSelector:@selector(commit:count:)];
         qbox->signal_event_fn = (RefractQueueSignalEventFn)[(NSObject *)q4
             methodForSelector:@selector(signalEvent:value:)];
+        qbox->wait_q_event_fn = (RefractQueueSignalEventFn)[(NSObject *)q4
+            methodForSelector:@selector(waitForEvent:value:)];
         qbox->event_ref = (void *)CFBridgingRetain(event);
         qbox->event = event;
         qbox->signaled_value_fn = (RefractSignaledValueFn)[(NSObject *)event
@@ -1713,6 +1716,7 @@ static bool slot_commit_internal(RefractMTL4Slot *slot, bool want_timing) {
 
     if (__builtin_expect(!want_timing, 1)) {
         os_unfair_lock_lock(&qbox->lock);
+        uint64_t prev_val = qbox->next_event_val;
         uint64_t sig_val = ++qbox->next_event_val;
         slot->signal_value = sig_val;
         slot->gpu_start_s = 0.0;
@@ -1720,6 +1724,9 @@ static bool slot_commit_internal(RefractMTL4Slot *slot, bool want_timing) {
         slot->has_feedback = false;
         atomic_store_explicit(&slot->feedback_done, true, memory_order_release);
 
+        if (prev_val > 0 && qbox->signaled_value_fn(qbox->event, @selector(signaledValue)) < prev_val) {
+            qbox->wait_q_event_fn(qbox->q4, @selector(waitForEvent:value:), qbox->event, prev_val);
+        }
         __unsafe_unretained id<MTL4CommandBuffer> cb = slot->cb;
         qbox->commit_fn(qbox->q4, @selector(commit:count:), &cb, 1);
         qbox->signal_event_fn(qbox->q4, @selector(signalEvent:value:), qbox->event, sig_val);
@@ -1730,6 +1737,7 @@ static bool slot_commit_internal(RefractMTL4Slot *slot, bool want_timing) {
 
     @autoreleasepool {
         os_unfair_lock_lock(&qbox->lock);
+        uint64_t prev_val = qbox->next_event_val;
         uint64_t sig_val = ++qbox->next_event_val;
         slot->signal_value = sig_val;
         slot->gpu_start_s = 0.0;
@@ -1759,6 +1767,9 @@ static bool slot_commit_internal(RefractMTL4Slot *slot, bool want_timing) {
             pthread_mutex_unlock(&slot->fb_mutex);
         }];
 
+        if (prev_val > 0 && qbox->signaled_value_fn(qbox->event, @selector(signaledValue)) < prev_val) {
+            qbox->wait_q_event_fn(qbox->q4, @selector(waitForEvent:value:), qbox->event, prev_val);
+        }
         __unsafe_unretained id<MTL4CommandBuffer> cb = slot->cb;
         [qbox->q4 commit:&cb count:1 options:opts];
         qbox->signal_event_fn(qbox->q4, @selector(signalEvent:value:), qbox->event, sig_val);
