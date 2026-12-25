@@ -761,6 +761,9 @@ pub const Qwen4KernelLib = struct {
     moe_down_inject_dedup_m2_inline_h8: Pipeline,
     moe_down_inject_dedup_m2_h8_f16: Pipeline,
     moe_bucket_sort: Pipeline,
+    moe_bucket_hist_multi: Pipeline,
+    moe_bucket_prefix_multi: Pipeline,
+    moe_bucket_scatter_multi: Pipeline,
     moe_router_topk_bucket_sort_sparse: Pipeline,
     moe_gather_x_i8: Pipeline,
     moe_grouped_gate_up_silu_w8a8_nax: ?Pipeline,
@@ -1005,6 +1008,9 @@ pub const Qwen4KernelLib = struct {
             .{ .fn_name = "qwen4_moe_down_inject_dedup_m2_inline_h8", .dst_req = &lib.moe_down_inject_dedup_m2_inline_h8 },
             .{ .fn_name = "qwen4_moe_down_inject_dedup_m2_h8_f16", .dst_req = &lib.moe_down_inject_dedup_m2_h8_f16 },
             .{ .fn_name = "qwen4_moe_bucket_sort", .dst_req = &lib.moe_bucket_sort },
+            .{ .fn_name = "qwen4_moe_bucket_hist_multi", .dst_req = &lib.moe_bucket_hist_multi },
+            .{ .fn_name = "qwen4_moe_bucket_prefix_multi", .dst_req = &lib.moe_bucket_prefix_multi },
+            .{ .fn_name = "qwen4_moe_bucket_scatter_multi", .dst_req = &lib.moe_bucket_scatter_multi },
             .{ .fn_name = "qwen4_moe_gather_x_i8", .dst_req = &lib.moe_gather_x_i8 },
             .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_w8a8_nax", .dst_opt = &lib.moe_grouped_gate_up_silu_w8a8_nax, .enabled = supports_nax },
             .{ .fn_name = "qwen4_moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc", .dst_opt = &lib.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc, .enabled = supports_nax },
@@ -1263,6 +1269,9 @@ pub const Qwen4KernelLib = struct {
         if (self.moe_grouped_gate_up_silu_w8a8_nax) |*p| p.deinit();
         self.moe_gather_x_i8.deinit();
         self.moe_router_topk_bucket_sort_sparse.deinit();
+        self.moe_bucket_scatter_multi.deinit();
+        self.moe_bucket_prefix_multi.deinit();
+        self.moe_bucket_hist_multi.deinit();
         self.moe_bucket_sort.deinit();
         self.moe_down_inject_dedup_m2_h8_f16.deinit();
         self.moe_down_inject_dedup_m2_inline_h8.deinit();
@@ -5216,10 +5225,62 @@ pub const Qwen4KernelLib = struct {
         };
         try enc.dispatchThreadgroups(
             &self.shared_swiglu_batch_h8_f16in_f32,
-            .{ @intCast((n + 3) / 4), @intCast((m + 7) / 8), 1 },
+            .{ @intCast((n + 3) / 4), @intCast((m + 15) / 16), 1 },
             .{ 128, 1, 1 },
             &.{ x_rot_f16.binding(0), w_gate.binding(1), s_gate.binding(2), w_up.binding(3), s_up.binding(4), out.binding(5) },
             &.{BytesBinding.fromValue(SharedSwiGluParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeMoeBucketSortMultiWithIndirect(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        topk_idx: BufferSlice,
+        part_counts: BufferSlice,
+        exp_offsets: BufferSlice,
+        sorted_slots: BufferSlice,
+        slot_to_sorted: BufferSlice,
+        worklist: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        num_experts: usize,
+        top_k: usize,
+        use_tile64: bool,
+    ) MetalError!void {
+        const gx_gu_fwht: u32 = 1;
+        const gx_gu: u32 = @intCast((moe_ff + 127) / 128);
+        const gx_down: u32 = if (use_tile64) @intCast((d + 127) / 128) else @intCast((d + 255) / 256);
+        const tile_flag: u32 = if (use_tile64) (@as(u32, 1) << 31) else 0;
+        const packed_gx: u32 = tile_flag | (gx_gu_fwht & 0x3FF) | ((gx_gu & 0x3FF) << 10) | ((gx_down & 0x3FF) << 20);
+        const params = MoeRouterParams{
+            .m = @intCast(m),
+            .d = packed_gx,
+            .num_experts = @intCast(num_experts),
+            .top_k = @intCast(top_k),
+        };
+        try enc.dispatchThreadgroups(
+            &self.moe_bucket_hist_multi,
+            .{ MOE_BUCKET_MULTI_GROUPS, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ topk_idx.binding(0), part_counts.binding(1) },
+            &.{BytesBinding.fromValue(MoeRouterParams, &params, 2)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.moe_bucket_prefix_multi,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_counts.binding(0), exp_offsets.binding(1), worklist.binding(2) },
+            &.{BytesBinding.fromValue(MoeRouterParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.moe_bucket_scatter_multi,
+            .{ MOE_BUCKET_MULTI_GROUPS, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ topk_idx.binding(0), part_counts.binding(1), sorted_slots.binding(2), slot_to_sorted.binding(3) },
+            &.{BytesBinding.fromValue(MoeRouterParams, &params, 4)},
         );
     }
 
@@ -8828,6 +8889,7 @@ pub const Qwen4KernelLib = struct {
     }
 
     pub const COARSE2_STAGE1_CANDS: usize = 512 * 4;
+    pub const MOE_BUCKET_MULTI_GROUPS: usize = 32;
     pub const MTP_INDIRECT_SLOTS_PER_STEP: usize = 96;
     pub const MTP_MAX_GATED_STEPS: usize = 7;
 
@@ -8959,7 +9021,7 @@ pub const Qwen4KernelLib = struct {
         step_draft_ms: f32,
         next_verify_delta_ms: f32,
     ) MetalError!void {
-        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or k_cands == 0 or k_cands > 32) {
+        if (vocab_size == 0 or d == 0 or (d % 64) != 0 or k_cands == 0 or k_cands > 128) {
             return error.InvalidThreadgroupSize;
         }
         const c_params = Coarse2LmHeadParams{
@@ -9075,7 +9137,7 @@ pub const Qwen4KernelLib = struct {
         max_k: usize,
         spec: MtpBatchSampleSpec,
     ) MetalError!void {
-        if (batch_size == 0 or batch_size > 8 or vocab_size == 0 or d == 0 or (d % 64) != 0 or k_cands == 0 or k_cands > 32) {
+        if (batch_size == 0 or batch_size > 8 or vocab_size == 0 or d == 0 or (d % 64) != 0 or k_cands == 0 or k_cands > 128) {
             return error.InvalidThreadgroupSize;
         }
         const c_params = Coarse2BatchParams{

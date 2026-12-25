@@ -8647,12 +8647,12 @@ kernel void qwen4_shared_swiglu_smallm_h8_f16in_f32(
     }
 }
 
-// Single-dispatch 2D-grid FP32-input Shared-Expert SwiGLU for M = 9..64 (`use_sparse_pair_moe`!):
-// Replaces 2-4x sequential `shared_swiglu_smallm` loop with 1 concurrent dispatch sharing L2 weights,
-// keeping direct FP32 `float4` reads from L2-resident `x_rot` (zero FP16 unpack overhead!).
-// Grid: (ceil(N / 4), ceil(M / 8), 1), TG: (128, 1, 1).
+// Single-dispatch 2D-grid FP16-input Shared-Expert SwiGLU for M = 9..64 (`use_sparse_pair_moe`!):
+// Replaces 2-4x sequential `shared_swiglu_smallm` loop with 1 concurrent dispatch reading `w_gate`/`w_up`
+// ONCE per 16 tokens (1x weight read for M=9..16, 2x L2-shared for M=17..32) via `dot_f16x16_u4`!
+// Grid: (ceil(N / 4), ceil(M / 16), 1), TG: (128, 1, 1).
 kernel void qwen4_shared_swiglu_batch_h8_f16in_f32(
-    device const float* x_rot      [[buffer(0)]],
+    device const half* x_rot       [[buffer(0)]],
     device const char* w_gate      [[buffer(1)]],
     device const float* s_gate     [[buffer(2)]],
     device const char* w_up        [[buffer(3)]],
@@ -8663,19 +8663,24 @@ kernel void qwen4_shared_swiglu_batch_h8_f16in_f32(
     uint simd_lane                 [[thread_index_in_simdgroup]],
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
-    const uint m0 = tg_id.y * 8u;
+    const uint m0 = tg_id.y * 16u;
     if (m0 >= p.m) return;
     const uint row = tg_id.x * 4u + simd_id;
     if (row >= p.n) return;
-    const uint chunk = min(8u, p.m - m0);
+    const uint chunk = min(16u, p.m - m0);
 
     device const uint4* gw = reinterpret_cast<device const uint4*>(w_gate + (ulong)row * (ulong)p.k);
     device const uint4* uw = reinterpret_cast<device const uint4*>(w_up   + (ulong)row * (ulong)p.k);
     const float sg = s_gate[row];
     const float su = s_up[row];
 
-    float ag[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    float au[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float ag[16];
+    float au[16];
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 16u; ++t) {
+        ag[t] = 0.0f;
+        au[t] = 0.0f;
+    }
 
     const uint lane_in_blk = simd_lane & 15u;
     const uint blk_half = simd_lane >> 4;
@@ -8683,17 +8688,15 @@ kernel void qwen4_shared_swiglu_batch_h8_f16in_f32(
         const uint bg = g + blk_half;
         if (bg < p.num_blocks) {
             const uint w_idx = (bg << 4) + lane_in_blk;
-            const uint x4_off = w_idx << 2;
+            const uint a_off = w_idx << 1;
             const uint4 wg = gw[w_idx];
             const uint4 wu = uw[w_idx];
             for (uint t = 0u; t < chunk; ++t) {
-                device const float4* xm = reinterpret_cast<device const float4*>(x_rot + (ulong)(m0 + t) * (ulong)p.k);
-                const float4 xv0 = xm[x4_off + 0u];
-                const float4 xv1 = xm[x4_off + 1u];
-                const float4 xv2 = xm[x4_off + 2u];
-                const float4 xv3 = xm[x4_off + 3u];
-                ag[t] += dot_f32x16_u4(xv0, xv1, xv2, xv3, wg);
-                au[t] += dot_f32x16_u4(xv0, xv1, xv2, xv3, wu);
+                device const uint4* xm = reinterpret_cast<device const uint4*>(x_rot + (ulong)(m0 + t) * (ulong)p.k);
+                const uint4 x0 = xm[a_off];
+                const uint4 x1 = xm[a_off + 1u];
+                ag[t] += dot_f16x16_u4(x0, x1, wg);
+                au[t] += dot_f16x16_u4(x0, x1, wu);
             }
         }
     }
@@ -12578,6 +12581,255 @@ kernel void qwen4_moe_bucket_sort(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = tid; i < total; i += tg_size) {
+        const uint e = topk_idx[i];
+        const uint dst = atomic_fetch_add_explicit(&cursors[e], 1u, memory_order_relaxed);
+        sorted_slots[dst] = i;
+        slot_to_sorted[i] = dst;
+    }
+}
+
+// Multi-TG Parallel MoE Bucket Sort (32 TGs x 256t = 8,192 threads, ZERO global device atomics!)
+// Stage 1: Per-TG local TG-SRAM histogram over contiguous [g * chunk .. min(total, (g+1) * chunk)).
+// Grid: (32, 1, 1), TG: (256, 1, 1). Requires num_experts <= 512.
+kernel void qwen4_moe_bucket_hist_multi(
+    device const uint* topk_idx [[buffer(0)]],
+    device uint* part_counts    [[buffer(1)]], // [32 * num_experts]
+    constant MoeRouterParams& p [[buffer(2)]],
+    uint tg_id                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint tg_size                [[threads_per_threadgroup]])
+{
+    threadgroup atomic_uint counts[512];
+    const uint total = p.m * p.top_k;
+    const uint E = p.num_experts;
+    const uint G = 32u;
+    const uint chunk = (total + G - 1u) / G;
+    const uint start = tg_id * chunk;
+    const uint end = min(total, start + chunk);
+
+    for (uint e = tid; e < E; e += tg_size) {
+        atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = start + tid; i < end; i += tg_size) {
+        atomic_fetch_add_explicit(&counts[topk_idx[i]], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device uint* out_g = part_counts + (ulong)tg_id * (ulong)E;
+    for (uint e = tid; e < E; e += tg_size) {
+        out_g[e] = atomic_load_explicit(&counts[e], memory_order_relaxed);
+    }
+}
+
+// Stage 2: Exclusive prefix sums across 32 TGs & E experts, descending active-expert sort,
+// flattened (expert_id, tile_start) worklist, and indirect dispatch args.
+// Grid: (1, 1, 1), TG: (256, 1, 1). Converts `part_counts` in-place into deterministic per-TG `part_offsets`!
+kernel void qwen4_moe_bucket_prefix_multi(
+    device uint* part_counts    [[buffer(0)]], // in: [32 * E] counts, out: [32 * E] global starting cursors
+    device uint* exp_offsets    [[buffer(1)]],
+    device uint2* worklist      [[buffer(2)]],
+    constant MoeRouterParams& p [[buffer(3)]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint tg_size                [[threads_per_threadgroup]],
+    uint simd_lane              [[thread_index_in_simdgroup]],
+    uint simd_id                [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup uint tg_counts[512];
+    threadgroup uint tg_starts[512];
+    threadgroup uint active_e[512];
+    threadgroup uint active_c[512];
+    threadgroup uint sorted_e[512];
+    threadgroup uint sorted_tile_starts[512];
+    threadgroup uint sg_c[8];
+    threadgroup uint sg_a[8];
+    threadgroup uint sg_t[8];
+    threadgroup uint tg_totals[3];
+
+    const uint E = p.num_experts;
+    const uint G = 32u;
+    const bool use_tile64 = (p.d >> 31) != 0u;
+    const uint tile_sz = use_tile64 ? 64u : 32u;
+    const uint tile_shift = use_tile64 ? 6u : 5u;
+    const uint tile_mask = tile_sz - 1u;
+    const uint ind_packed = p.d & 0x7FFFFFFFu;
+
+    for (uint e = tid; e < E; e += tg_size) {
+        uint acc = 0u;
+        for (uint g = 0u; g < G; ++g) {
+            const ulong idx = (ulong)g * (ulong)E + (ulong)e;
+            const uint c = part_counts[idx];
+            part_counts[idx] = acc;
+            acc += c;
+        }
+        tg_counts[e] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint running_c = 0u;
+    uint running_a = 0u;
+    uint running_t = 0u;
+    for (uint base = 0u; base < E; base += 256u) {
+        const uint e = base + tid;
+        const bool in_range = (e < E);
+        const uint c = in_range ? tg_counts[e] : 0u;
+        const uint is_act = (c > 0u) ? 1u : 0u;
+        const uint tiles = (c > 0u) ? ((c + tile_mask) >> tile_shift) : 0u;
+
+        const uint ex_c = simd_prefix_exclusive_sum(c);
+        const uint ex_a = simd_prefix_exclusive_sum(is_act);
+        const uint sum_c = simd_sum(c);
+        const uint sum_a = simd_sum(is_act);
+        const uint sum_t = simd_sum(tiles);
+        if (simd_lane == 0u) {
+            sg_c[simd_id] = sum_c;
+            sg_a[simd_id] = sum_a;
+            sg_t[simd_id] = sum_t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u) {
+            const uint vc = (simd_lane < 8u) ? sg_c[simd_lane] : 0u;
+            const uint va = (simd_lane < 8u) ? sg_a[simd_lane] : 0u;
+            const uint vt = (simd_lane < 8u) ? sg_t[simd_lane] : 0u;
+            const uint sc_ex = simd_prefix_exclusive_sum(vc);
+            const uint sa_ex = simd_prefix_exclusive_sum(va);
+            const uint sc_tot = simd_sum(vc);
+            const uint sa_tot = simd_sum(va);
+            const uint st_tot = simd_sum(vt);
+            if (simd_lane < 8u) {
+                sg_c[simd_lane] = sc_ex;
+                sg_a[simd_lane] = sa_ex;
+            }
+            if (simd_lane == 0u) {
+                tg_totals[0] = sc_tot;
+                tg_totals[1] = sa_tot;
+                tg_totals[2] = st_tot;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (in_range) {
+            const uint off_c = running_c + sg_c[simd_id] + ex_c;
+            exp_offsets[e] = off_c;
+            tg_starts[e] = off_c;
+            if (c > 0u) {
+                const uint a_idx = running_a + sg_a[simd_id] + ex_a;
+                active_e[a_idx] = e;
+                active_c[a_idx] = c;
+            }
+        }
+        running_c += tg_totals[0];
+        running_a += tg_totals[1];
+        running_t += tg_totals[2];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint n_active = running_a;
+    if (tid == 0u) {
+        exp_offsets[E] = running_c;
+        exp_offsets[E + 1u] = running_t;
+        if (ind_packed != 0u) {
+            const uint ind_base = (E + 5u) & ~3u;
+            exp_offsets[ind_base + 0u] = ind_packed & 0x3FFu;
+            exp_offsets[ind_base + 1u] = running_t;
+            exp_offsets[ind_base + 2u] = 1u;
+            exp_offsets[ind_base + 3u] = 0u;
+            exp_offsets[ind_base + 4u] = (ind_packed >> 10) & 0x3FFu;
+            exp_offsets[ind_base + 5u] = running_t;
+            exp_offsets[ind_base + 6u] = 1u;
+            exp_offsets[ind_base + 7u] = 0u;
+            exp_offsets[ind_base + 8u] = (ind_packed >> 20) & 0x3FFu;
+            exp_offsets[ind_base + 9u] = running_t;
+            exp_offsets[ind_base + 10u] = 1u;
+            exp_offsets[ind_base + 11u] = 0u;
+        }
+    }
+
+    // Add global expert base offsets into per-TG `part_counts` -> exact disjoint starting cursors.
+    for (uint e = tid; e < E; e += tg_size) {
+        const uint base_e = tg_starts[e];
+        for (uint g = 0u; g < G; ++g) {
+            part_counts[(ulong)g * (ulong)E + (ulong)e] += base_e;
+        }
+    }
+
+    for (uint idx = tid; idx < n_active; idx += tg_size) {
+        const uint my_c = active_c[idx];
+        uint rank = 0u;
+        for (uint j = 0u; j < n_active; ++j) {
+            const uint cj = active_c[j];
+            if (cj > my_c || (cj == my_c && j < idx)) {
+                ++rank;
+            }
+        }
+        sorted_e[rank] = active_e[idx];
+        sorted_tile_starts[rank] = (my_c + tile_mask) >> tile_shift;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint tile_cursor = 0u;
+    for (uint base = 0u; base < n_active; base += 256u) {
+        const uint r = base + tid;
+        const uint tiles = (r < n_active) ? sorted_tile_starts[r] : 0u;
+        const uint ex_t = simd_prefix_exclusive_sum(tiles);
+        const uint sum_t = simd_sum(tiles);
+        if (simd_lane == 0u) sg_t[simd_id] = sum_t;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const uint vt = (simd_lane < 8u) ? sg_t[simd_lane] : 0u;
+            const uint st_ex = simd_prefix_exclusive_sum(vt);
+            const uint st_tot = simd_sum(vt);
+            if (simd_lane < 8u) sg_t[simd_lane] = st_ex;
+            if (simd_lane == 0u) tg_totals[0] = st_tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (r < n_active) {
+            sorted_tile_starts[r] = tile_cursor + sg_t[simd_id] + ex_t;
+        }
+        tile_cursor += tg_totals[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint r = tid; r < n_active; r += tg_size) {
+        const uint e = sorted_e[r];
+        const uint start = tg_starts[e];
+        const uint end = start + tg_counts[e];
+        uint t_out = sorted_tile_starts[r];
+        for (uint pos = start; pos < end; pos += tile_sz) {
+            worklist[t_out++] = uint2(e, pos);
+        }
+    }
+}
+
+// Stage 3: 32-TG parallel scatter using local TG-SRAM atomics into disjoint per-TG ranges.
+// Grid: (32, 1, 1), TG: (256, 1, 1).
+kernel void qwen4_moe_bucket_scatter_multi(
+    device const uint* topk_idx     [[buffer(0)]],
+    device const uint* part_offsets [[buffer(1)]], // [32 * num_experts]
+    device uint* sorted_slots       [[buffer(2)]],
+    device uint* slot_to_sorted     [[buffer(3)]],
+    constant MoeRouterParams& p     [[buffer(4)]],
+    uint tg_id                      [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]],
+    uint tg_size                    [[threads_per_threadgroup]])
+{
+    threadgroup atomic_uint cursors[512];
+    const uint total = p.m * p.top_k;
+    const uint E = p.num_experts;
+    const uint G = 32u;
+    const uint chunk = (total + G - 1u) / G;
+    const uint start = tg_id * chunk;
+    const uint end = min(total, start + chunk);
+
+    device const uint* in_g = part_offsets + (ulong)tg_id * (ulong)E;
+    for (uint e = tid; e < E; e += tg_size) {
+        atomic_store_explicit(&cursors[e], in_g[e], memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = start + tid; i < end; i += tg_size) {
         const uint e = topk_idx[i];
         const uint dst = atomic_fetch_add_explicit(&cursors[e], 1u, memory_order_relaxed);
         sorted_slots[dst] = i;
@@ -21498,7 +21750,7 @@ kernel void qwen4_coarse2_lm_head_topk_stage1_f32(
     }
 }
 
-// Fast 1-TG Global Top-K (`K <= 32`) reduction over 2048 Stage-1 coarse candidates.
+// Fast 1-TG Global Top-K (`K <= 128`) reduction over 2048 Stage-1 coarse candidates.
 // Grid: (1, 1, 1), TG: (256, 1, 1).
 kernel void qwen4_coarse2_topk_stage2_f32(
     device const uint* part_ids         [[buffer(0)]], // [2048]
@@ -21510,7 +21762,7 @@ kernel void qwen4_coarse2_topk_stage2_f32(
     uint simd_id                        [[simdgroup_index_in_threadgroup]])
 {
     const uint K = p.top_k;
-    if (K == 0u || K > 32u) return;
+    if (K == 0u || K > 128u) return;
 
     float v[8];
     uint id[8];
@@ -21565,6 +21817,8 @@ kernel void qwen4_coarse2_topk_stage2_f32(
 }
 
 // 1-SG Rescore Sort + Exact Greedy/Stochastic Sampler + Next-Token Chaining + GPU Early-Exit Gate!
+// Supports up to `K <= 128` rescored candidates (4 elems/lane) for calibrated `top_p` tail mass
+// and emits up to 64 sparse support tokens (`[8 * 64]` stride) for lossless creative verification!
 // Grid: (1, 1, 1), TG: (32, 1, 1).
 kernel void qwen4_rescore_sort_sample_mtp_f32(
     device const uint* cand_ids         [[buffer(0)]],
@@ -21572,8 +21826,8 @@ kernel void qwen4_rescore_sort_sample_mtp_f32(
     device uint* next_tok_buf           [[buffer(2)]], // writes [0] = chosen_tok for next MTP step!
     device uint* out_tokens             [[buffer(3)]], // [8]
     device float* out_top1_probs        [[buffer(4)]], // [8]
-    device uint* out_topk_ids           [[buffer(5)]], // [8 * 32]
-    device float* out_topk_probs        [[buffer(6)]], // [8 * 32]
+    device uint* out_topk_ids           [[buffer(5)]], // [8 * 64]
+    device float* out_topk_probs        [[buffer(6)]], // [8 * 64]
     device uint* out_topk_lens          [[buffer(7)]], // [8]
     device uint* mtp_ctrl               [[buffer(8)]], // [4]: stop_flag, executed_steps, cum_prob_bits, max_k
     device uint* indirect_args          [[buffer(9)]], // [(max_k - 1) * slots_per_step * 4] u32
@@ -21581,43 +21835,70 @@ kernel void qwen4_rescore_sort_sample_mtp_f32(
     uint simd_lane                      [[thread_index_in_simdgroup]])
 {
     const uint K = p.top_k_cand;
-    if (K == 0u || K > 32u) return;
+    if (K == 0u || K > 128u) return;
 
-    float v = (simd_lane < K) ? rescored_vals[simd_lane] : -INFINITY;
-    uint id = (simd_lane < K) ? cand_ids[simd_lane] : 0xffffffffu;
+    float v[4];
+    uint id[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint idx = simd_lane + j * 32u;
+        v[j] = (idx < K) ? rescored_vals[idx] : -INFINITY;
+        id[j] = (idx < K) ? cand_ids[idx] : 0xffffffffu;
+    }
 
-    threadgroup uint s_id[32];
-    threadgroup float s_val[32];
+    threadgroup uint s_id[128];
+    threadgroup float s_val[128];
 
     for (uint r = 0u; r < K; ++r) {
-        const float gm = simd_max(v);
-        const uint gi = simd_min((v == gm) ? id : 0xffffffffu);
+        float bv = v[0];
+        uint bi = id[0];
+        #pragma clang loop unroll(full)
+        for (uint j = 1u; j < 4u; ++j) {
+            if (v[j] > bv || (v[j] == bv && id[j] < bi)) {
+                bv = v[j];
+                bi = id[j];
+            }
+        }
+        const float gm = simd_max(bv);
+        const uint gi = simd_min((bv == gm) ? bi : 0xffffffffu);
         if (simd_lane == 0u) {
             s_id[r] = gi;
             s_val[r] = gm;
         }
-        if (id == gi) {
-            v = -INFINITY;
-            id = 0xffffffffu;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            if (id[j] == gi) {
+                v[j] = -INFINITY;
+                id[j] = 0xffffffffu;
+            }
         }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint n_in = (p.is_stochastic != 0u) ? min(K, max(1u, p.top_k_out)) : K;
+    // Calibrate softmax denominator across all `K` rescored candidates (up to 128) so `top_p`
+    // truncation matches the true full-vocab tail mass, while capping sparse output to <= 64.
+    const uint n_cal = (p.is_stochastic != 0u) ? K : K;
+    const uint n_in = (p.is_stochastic != 0u) ? min(min(K, 64u), max(1u, p.top_k_out)) : min(K, 64u);
     const float gmax = s_val[0];
     const float inv_t_log2 = ((p.is_stochastic != 0u) ? p.inv_temp : 1.0f) * M_LOG2E_F;
-    const float w_lane = (simd_lane < n_in && isfinite(s_val[simd_lane]))
-        ? exp2((s_val[simd_lane] - gmax) * inv_t_log2)
-        : 0.0f;
-    const float w_sum = simd_sum(w_lane);
 
-    threadgroup float tg_w[32];
-    tg_w[simd_lane] = w_lane;
+    threadgroup float tg_w[128];
+    float w_local = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint idx = simd_lane + j * 32u;
+        const float wi = (idx < n_cal && isfinite(s_val[idx]))
+            ? exp2((s_val[idx] - gmax) * inv_t_log2)
+            : 0.0f;
+        tg_w[idx] = wi;
+        w_local += wi;
+    }
+    const float w_sum = simd_sum(w_local);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     uint stop_now_lane0 = 0u;
     if (simd_lane == 0u) {
-        const uint base_out = p.step_idx * 32u;
+        const uint base_out = p.step_idx * 64u;
         float step_top1_p = 0.0f;
         uint n_eff_step = 1u;
         if (p.is_stochastic == 0u || !(w_sum > 0.0f) || !isfinite(w_sum)) {
@@ -22002,7 +22283,7 @@ kernel void qwen4_coarse2_lm_head_topk_stage1_batch_f32(
     }
 }
 
-// Batched Global Top-K (`K <= 32`) reduction over 2048 Stage-1 coarse candidates per batch slot.
+// Batched Global Top-K (`K <= 128`) reduction over 2048 Stage-1 coarse candidates per batch slot.
 // Grid: (1, B, 1), TG: (256, 1, 1).
 kernel void qwen4_coarse2_topk_stage2_batch_f32(
     device const uint* part_ids         [[buffer(0)]], // [B * 2048]
@@ -22016,7 +22297,7 @@ kernel void qwen4_coarse2_topk_stage2_batch_f32(
 {
     const uint b = tg_id.y;
     const uint K = p.top_k;
-    if (b >= p.batch_size || K == 0u || K > 32u) return;
+    if (b >= p.batch_size || K == 0u || K > 128u) return;
 
     const ulong in_base = (ulong)b * 2048ul;
     const ulong out_base = (ulong)b * (ulong)K;
@@ -22119,6 +22400,7 @@ kernel void qwen4_hint8_rescore_candidates_batch_f32(
 }
 
 // Batched 1-SG-per-slot Rescore Sort + Exact Greedy/Stochastic Sampler + Next-Token Chaining!
+// Supports up to `K <= 128` rescored candidates (4 elems/lane) and emits up to 64 sparse tokens!
 // Grid: (1, B, 1), TG: (32, 1, 1).
 kernel void qwen4_rescore_sort_sample_mtp_batch_f32(
     device const uint* cand_ids             [[buffer(0)]], // [B * K]
@@ -22126,8 +22408,8 @@ kernel void qwen4_rescore_sort_sample_mtp_batch_f32(
     device uint* next_tok_buf               [[buffer(2)]], // [B]: writes [b] = chosen_tok for next step!
     device uint* out_tokens                 [[buffer(3)]], // [B * max_k]
     device float* out_top1_probs            [[buffer(4)]], // [B * max_k]
-    device uint* out_topk_ids               [[buffer(5)]], // [B * max_k * 32]
-    device float* out_topk_probs            [[buffer(6)]], // [B * max_k * 32]
+    device uint* out_topk_ids               [[buffer(5)]], // [B * max_k * 64]
+    device float* out_topk_probs            [[buffer(6)]], // [B * max_k * 64]
     device uint* out_topk_lens              [[buffer(7)]], // [B * max_k]
     constant MtpBatchSampleStepParams& p    [[buffer(8)]],
     uint2 tg_id                             [[threadgroup_position_in_grid]],
@@ -22135,45 +22417,69 @@ kernel void qwen4_rescore_sort_sample_mtp_batch_f32(
 {
     const uint b = tg_id.y;
     const uint K = p.top_k_cand;
-    if (b >= p.batch_size || K == 0u || K > 32u) return;
+    if (b >= p.batch_size || K == 0u || K > 128u) return;
 
     const ulong in_base = (ulong)b * (ulong)K;
-    float v = (simd_lane < K) ? rescored_vals[in_base + simd_lane] : -INFINITY;
-    uint id = (simd_lane < K) ? cand_ids[in_base + simd_lane] : 0xffffffffu;
+    float v[4];
+    uint id[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint idx = simd_lane + j * 32u;
+        v[j] = (idx < K) ? rescored_vals[in_base + idx] : -INFINITY;
+        id[j] = (idx < K) ? cand_ids[in_base + idx] : 0xffffffffu;
+    }
 
-    threadgroup uint s_id[32];
-    threadgroup float s_val[32];
+    threadgroup uint s_id[128];
+    threadgroup float s_val[128];
 
     for (uint r = 0u; r < K; ++r) {
-        const float gm = simd_max(v);
-        const uint gi = simd_min((v == gm) ? id : 0xffffffffu);
+        float bv = v[0];
+        uint bi = id[0];
+        #pragma clang loop unroll(full)
+        for (uint j = 1u; j < 4u; ++j) {
+            if (v[j] > bv || (v[j] == bv && id[j] < bi)) {
+                bv = v[j];
+                bi = id[j];
+            }
+        }
+        const float gm = simd_max(bv);
+        const uint gi = simd_min((bv == gm) ? bi : 0xffffffffu);
         if (simd_lane == 0u) {
             s_id[r] = gi;
             s_val[r] = gm;
         }
-        if (id == gi) {
-            v = -INFINITY;
-            id = 0xffffffffu;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            if (id[j] == gi) {
+                v[j] = -INFINITY;
+                id[j] = 0xffffffffu;
+            }
         }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint is_stoch = p.is_stochastic[b];
-    const uint n_in = (is_stoch != 0u) ? min(K, max(1u, p.top_k_out[b])) : K;
+    const uint n_in = (is_stoch != 0u) ? min(min(K, 64u), max(1u, p.top_k_out[b])) : min(K, 64u);
     const float gmax = s_val[0];
     const float inv_t_log2 = ((is_stoch != 0u) ? p.inv_temp[b] : 1.0f) * M_LOG2E_F;
-    const float w_lane = (simd_lane < n_in && isfinite(s_val[simd_lane]))
-        ? exp2((s_val[simd_lane] - gmax) * inv_t_log2)
-        : 0.0f;
-    const float w_sum = simd_sum(w_lane);
 
-    threadgroup float tg_w[32];
-    tg_w[simd_lane] = w_lane;
+    threadgroup float tg_w[128];
+    float w_local = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint idx = simd_lane + j * 32u;
+        const float wi = (idx < K && isfinite(s_val[idx]))
+            ? exp2((s_val[idx] - gmax) * inv_t_log2)
+            : 0.0f;
+        tg_w[idx] = wi;
+        w_local += wi;
+    }
+    const float w_sum = simd_sum(w_local);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     if (simd_lane == 0u) {
         const uint out_slot = b * p.max_k + p.step_idx;
-        const uint base_out = out_slot * 32u;
+        const uint base_out = out_slot * 64u;
         if (is_stoch == 0u || !(w_sum > 0.0f) || !isfinite(w_sum)) {
             const uint tok = (s_id[0] != 0xffffffffu) ? s_id[0] : 0u;
             const float step_top1_p = (w_sum > 0.0f && isfinite(w_sum)) ? (tg_w[0] / w_sum) : 0.0f;

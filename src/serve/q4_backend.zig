@@ -22,6 +22,7 @@ pub const DEFAULT_QWEN4_MAX_CONTEXT: usize = 32768;
 pub const DEFAULT_QWEN4_PREFILL_CHUNK: usize = 8192;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
+pub const MAX_PREFIX_HEADER_STEPS: usize = 15;
 pub const MAX_BATCH_SLOTS: usize = qwen4.session.MAX_BATCH_SLOTS;
 pub const MAX_BATCH_VERIFY_ROWS: usize = qwen4.session.MAX_BATCH_VERIFY_ROWS;
 pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 2048;
@@ -958,12 +959,16 @@ pub const Qwen4ContinuousBatch = struct {
             verify_bufs[bi][0] = sl.next_tok;
 
             const can_spec = (self.engine.config.draft_mode == .cascade or self.engine.config.draft_mode == .suffix or self.engine.config.draft_mode == .mtp) and
-                sl.req.mask == null and !sl.req.return_logprobs and sl.req.think_budget == null;
+                sl.req.mask == null and !sl.req.return_logprobs;
             if (!can_spec or hard_k_max == 0) continue;
 
             const rem_gen = sl.req.max_new_tokens - sl.emitted;
             const rem_ctx = (sess.scfg.max_seq - 1) -| saved_pos[bi];
-            const slot_cap = @min(hard_k_max, @min(rem_gen, rem_ctx) -| 1);
+            const think_cap: usize = if (sl.req.think_budget) |tb|
+                (if (sl.in_think) (tb.max_thinking_tokens -| sl.think_tokens_emitted) -| 1 else hard_k_max)
+            else
+                hard_k_max;
+            const slot_cap = @min(@min(hard_k_max, think_cap), @min(rem_gen, rem_ctx) -| 1);
             if (slot_cap == 0) continue;
 
             if (sl.suffix) |*suf| {
@@ -1522,6 +1527,7 @@ pub const Qwen4ContinuousBatch = struct {
             var burst_len: usize = 0;
             var emitted_drafts: usize = 0;
             var stop_idx: ?usize = null;
+            var hit_think_limit = false;
 
             for (0..accepted) |j| {
                 const tok = verify_bufs[bi][1 + j];
@@ -1534,9 +1540,20 @@ pub const Qwen4ContinuousBatch = struct {
                 emitted_drafts += 1;
                 try self.observeEmittedToken(sl, tok, !pen_recorded_in_verify);
                 if (sl.emitted + burst_len >= sl.req.max_new_tokens) break;
+                if (sl.req.think_budget) |tb| {
+                    if (sl.in_think and sl.think_tokens_emitted >= tb.max_thinking_tokens) {
+                        hit_think_limit = true;
+                        break;
+                    }
+                }
             }
 
-            const commit_n = if (stop_idx) |stp| (1 + stp + 1) else (1 + emitted_drafts);
+            const commit_n = if (stop_idx) |stp|
+                (1 + stp + 1)
+            else if (hit_think_limit)
+                emitted_drafts
+            else
+                (1 + emitted_drafts);
             try sess.commitBatchSlotVerify(si, commit_n);
             if (batch_use_mtp and sl.has_mtp_state) {
                 const acc_keep = if (commit_n > 0) commit_n - 1 else 0;
@@ -1547,6 +1564,7 @@ pub const Qwen4ContinuousBatch = struct {
             }
 
             const will_emit_bonus = (stop_idx == null) and
+                !hit_think_limit and
                 (sl.emitted + burst_len < sl.req.max_new_tokens) and
                 !self.engine.isStopToken(bonus_tok, sl.req);
             if (will_emit_bonus) {
@@ -1554,6 +1572,8 @@ pub const Qwen4ContinuousBatch = struct {
                 if (bonus_lp) |lp| burst_lps[burst_len] = lp;
                 burst_len += 1;
                 try self.observeEmittedToken(sl, bonus_tok, true);
+            } else if (hit_think_limit and emitted_drafts > 0) {
+                sl.next_tok = burst_toks[emitted_drafts - 1];
             }
 
             if (burst_len > 0) {
@@ -1565,7 +1585,7 @@ pub const Qwen4ContinuousBatch = struct {
                 self.engine.total_tokens_emitted += burst_len;
             }
 
-            if (stop_idx != null or (!will_emit_bonus and sl.emitted < sl.req.max_new_tokens)) {
+            if (stop_idx != null or (!will_emit_bonus and !hit_think_limit and sl.emitted < sl.req.max_new_tokens)) {
                 finished_out[fin_count] = self.finishSlot(si, .eos);
                 fin_count += 1;
             } else if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
@@ -1853,12 +1873,28 @@ pub const DFlash2VerifyKController = struct {
         return true;
     }
 
-    /// Context-aware MTP / DFlash-2 router:
-    /// Keeps DFlash-2 primary across all context lengths (including long-context drafters such as
-    /// `incoai/Qwen4-35B-A3B-DFlash2`) and only falls back to MTP on sustained novel stalls.
+    /// Context-aware hybrid `DFlash-2 <-> 1M-Context QSA MTP-N` router:
+    /// Past DFlash-2's 2048 sliding window (`ctx_len > 2048`), switches rapidly to native
+    /// 1M-context QSA MTP-N whenever DFlash-2 acceptance dips (`ema_df_accepted < 2.5` or
+    /// `novel_miss_streak >= 1`), probing DFlash-2 every `MTP_LONG_CTX_PROBE_INTERVAL` steps
+    /// so locally predictable bursts snap back immediately.
     pub fn shouldUseMtpForContext(self: *DFlash2VerifyKController, has_mtp: bool, ctx_len: usize) bool {
-        _ = ctx_len;
-        return self.shouldUseMtp(has_mtp);
+        if (!has_mtp) return false;
+        if (ctx_len <= 2048) return self.shouldUseMtp(has_mtp);
+        if (!self.mtp_active) {
+            if (self.ema_df_accepted < 2.5 or self.novel_miss_streak >= 1) {
+                self.mtp_active = true;
+                self.mtp_steps_since_probe = 0;
+                self.mtp_zero_streak = 0;
+                return true;
+            }
+            return false;
+        }
+        if (self.mtp_steps_since_probe >= MTP_LONG_CTX_PROBE_INTERVAL) {
+            self.mtp_steps_since_probe = 0;
+            return false;
+        }
+        return true;
     }
 
     /// Consumes one deferred `M=1` skip slot during sustained hard-novel MTP streaks so we pay only
@@ -2284,6 +2320,10 @@ const PrefixSlot = struct {
     tokens: std.ArrayList(u32) = .empty,
     prefill_logits: []f32 = &.{},
     has_prefill_logits: bool = false,
+    first_argmax: u32 = 0,
+    has_first_argmax: bool = false,
+    header_tokens: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0),
+    header_len: usize = 0,
     valid: bool = false,
     last_used_seq: u64 = 0,
 };
@@ -2835,6 +2875,8 @@ pub const Qwen4ServeEngine = struct {
             if (self.session.prefixCheckpointHasQsaKv(si)) continue;
             sl.tokens.clearRetainingCapacity();
             sl.has_prefill_logits = false;
+            sl.has_first_argmax = false;
+            sl.header_len = 0;
             sl.valid = false;
             sl.last_used_seq = 0;
             self.session.invalidatePrefixCheckpoint(si);
@@ -2847,6 +2889,8 @@ pub const Qwen4ServeEngine = struct {
             if (sl.valid and sl.tokens.items.len > max_keep_pos and !self.session.prefixCheckpointHasQsaKv(si)) {
                 sl.tokens.clearRetainingCapacity();
                 sl.has_prefill_logits = false;
+                sl.has_first_argmax = false;
+                sl.header_len = 0;
                 sl.valid = false;
                 sl.last_used_seq = 0;
                 self.session.invalidatePrefixCheckpoint(si);
@@ -2857,7 +2901,7 @@ pub const Qwen4ServeEngine = struct {
     pub fn hasExactPrefixCacheHit(self: *const Qwen4ServeEngine, prompt: []const u32) bool {
         if (prompt.len == 0) return false;
         for (&self.prefix_slots) |*sl| {
-            if (sl.valid and sl.has_prefill_logits and sl.tokens.items.len == prompt.len and std.mem.eql(u32, sl.tokens.items, prompt)) {
+            if (sl.valid and (sl.has_prefill_logits or sl.has_first_argmax) and sl.tokens.items.len == prompt.len and std.mem.eql(u32, sl.tokens.items, prompt)) {
                 return true;
             }
         }
@@ -2914,6 +2958,7 @@ pub const Qwen4ServeEngine = struct {
         protected_a: ?usize,
         protected_b: ?usize,
         logits_opt: ?[]const f32,
+        first_argmax_opt: ?u32,
     ) !?usize {
         if (self.active_tokens.items.len == 0) return null;
         std.debug.assert(self.session.pos == self.active_tokens.items.len);
@@ -2927,18 +2972,44 @@ pub const Qwen4ServeEngine = struct {
                 @memcpy(sl.prefill_logits, lg);
                 sl.has_prefill_logits = true;
             }
+            if (first_argmax_opt) |fa| {
+                sl.first_argmax = fa;
+                sl.has_first_argmax = true;
+            } else if (!sl.has_first_argmax) {
+                if (logits_opt) |lg| {
+                    sl.first_argmax = argmaxSliceF32(lg);
+                    sl.has_first_argmax = true;
+                }
+            }
             self.prefix_use_counter += 1;
             sl.last_used_seq = self.prefix_use_counter;
             self.active_slot_idx = existing_idx;
             return existing_idx;
         }
         const slot_idx = self.selectSlotForSave(protected_a, protected_b);
-        try self.session.savePrefixCheckpoint(slot_idx);
-        if (self.dflash2_session) |*df| {
-            if (self.dflash2_synced and df.ctx_len == self.active_tokens.items.len) {
-                _ = try df.savePrefixCheckpointAt(slot_idx);
+        try self.session.prepareSavePrefixCheckpoint(slot_idx);
+        const want_df_save = if (self.dflash2_session) |*df|
+            (self.dflash2_synced and df.ctx_len == self.active_tokens.items.len)
+        else
+            false;
+        var df_saved = false;
+        {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            try self.session.encodeSavePrefixCheckpoint(slot_idx, &blit);
+            if (want_df_save) {
+                df_saved = try self.dflash2_session.?.encodeSavePrefixCheckpointAt(slot_idx, &blit);
             }
+            blit.end();
+            _ = try cmd.commitAndWait(null, "q4_save_prefix_ckpt");
         }
+        self.session.finishSavePrefixCheckpoint(slot_idx);
+        if (df_saved) {
+            self.dflash2_session.?.finishSavePrefixCheckpointAt(slot_idx);
+        }
+
         const sl = &self.prefix_slots[slot_idx];
         sl.tokens.clearRetainingCapacity();
         try sl.tokens.appendSlice(self.allocator, self.active_tokens.items);
@@ -2952,11 +3023,51 @@ pub const Qwen4ServeEngine = struct {
         } else {
             sl.has_prefill_logits = false;
         }
+        if (first_argmax_opt) |fa| {
+            sl.first_argmax = fa;
+            sl.has_first_argmax = true;
+        } else if (logits_opt) |lg| {
+            sl.first_argmax = argmaxSliceF32(lg);
+            sl.has_first_argmax = true;
+        } else {
+            sl.has_first_argmax = false;
+        }
+        sl.header_len = 0;
         sl.valid = true;
         self.prefix_use_counter += 1;
         sl.last_used_seq = self.prefix_use_counter;
         self.active_slot_idx = slot_idx;
         return slot_idx;
+    }
+
+    fn restorePrefixSlotFused(self: *Qwen4ServeEngine, si: usize, expected_len: usize) !void {
+        try self.session.prepareRestorePrefixCheckpoint(si);
+        const restore_df = if (self.dflash2_session) |*df|
+            (df.prefixCheckpointPosAt(si) == expected_len)
+        else
+            false;
+        {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            try self.session.encodeRestorePrefixCheckpoint(si, &blit);
+            if (restore_df) {
+                try self.dflash2_session.?.encodeRestorePrefixCheckpointAt(si, &blit);
+            }
+            blit.end();
+            _ = try cmd.commitAndWait(null, "q4_restore_prefix_ckpt");
+        }
+        self.session.finishRestorePrefixCheckpoint(si);
+        if (self.dflash2_session) |*df| {
+            if (restore_df) {
+                df.finishRestorePrefixCheckpointAt(si);
+                self.dflash2_synced = true;
+            } else {
+                df.reset();
+                self.dflash2_synced = false;
+            }
+        }
     }
 
     fn shouldUseGuestScope(self: *const Qwen4ServeEngine, req: Q38pRunRequest) bool {
@@ -3080,12 +3191,13 @@ pub const Qwen4ServeEngine = struct {
             self.guest_requests_served += 1;
             var handover: BatchHandoverState = undefined;
             var did_handover = false;
-            const out = try self.runGenerationOnSession(gs, req, 0, true, null, "", waiting_peers, &handover, &did_handover);
+            const out = try self.runGenerationOnSession(gs, req, 0, true, null, null, "", waiting_peers, &handover, &did_handover);
             if (did_handover) return .{ .handed_over = handover };
             return .{ .completed = out };
         }
 
-        // 2. Find best matching prefix across active session and 4 saved checkpoints (text-only requests)
+        // 2. Find best matching prefix across active session and saved checkpoints (text-only requests)
+        const can_fast_greedy = (req.sampling.mode == .greedy and !req.sampling.hasPenalties() and !req.return_logprobs and req.mask == null);
         const live_valid = !has_images and
             self.active_tokens.items.len > 0 and
             self.session.pos == self.active_tokens.items.len;
@@ -3098,7 +3210,7 @@ pub const Qwen4ServeEngine = struct {
                 if (!sl.valid or sl.tokens.items.len == 0) continue;
                 const lcp = longestCommonPrefix(sl.tokens.items, req.prompt);
                 const strict_prefix = (lcp == sl.tokens.items.len and lcp < req.prompt.len);
-                const exact_repeat = (lcp == sl.tokens.items.len and lcp == req.prompt.len and sl.has_prefill_logits);
+                const exact_repeat = (lcp == sl.tokens.items.len and lcp == req.prompt.len and (sl.has_prefill_logits or (can_fast_greedy and sl.has_first_argmax)));
                 if ((strict_prefix or exact_repeat) and lcp > best_len) {
                     best_len = lcp;
                     best_slot = si;
@@ -3106,29 +3218,27 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
-        // 3. Prepare main session (prefix cache hit or fresh reset)
+        // 3. Prepare main session (prefix cache hit or fresh reset).
+        // On exact repeats, defer the fused 1-CB GPU restore until AFTER Token 0 is pushed (<1 ms TTFT!).
         var cached_tokens: usize = 0;
+        var deferred_exact_slot: ?usize = null;
         if (best_len > 0) {
             if (best_slot) |si| {
-                try self.session.restorePrefixCheckpoint(si);
-                self.invalidateDeeperPrefixSlots(best_len);
-                self.active_tokens.clearRetainingCapacity();
-                try self.active_tokens.appendSlice(self.allocator, self.prefix_slots[si].tokens.items);
-                self.prefix_use_counter += 1;
-                self.prefix_slots[si].last_used_seq = self.prefix_use_counter;
-                self.active_slot_idx = si;
                 if (best_len == req.prompt.len) {
-                    std.debug.assert(self.prefix_slots[si].has_prefill_logits);
-                    @memcpy(self.logits_scratch, self.prefix_slots[si].prefill_logits);
-                }
-                if (self.dflash2_session) |*df| {
-                    if (df.prefixCheckpointPosAt(si) == self.prefix_slots[si].tokens.items.len) {
-                        try df.restorePrefixCheckpointAt(si);
-                        self.dflash2_synced = true;
-                    } else {
-                        df.reset();
-                        self.dflash2_synced = false;
+                    deferred_exact_slot = si;
+                    self.prefix_use_counter += 1;
+                    self.prefix_slots[si].last_used_seq = self.prefix_use_counter;
+                    if (self.dflash2_session) |*df| {
+                        self.dflash2_synced = (df.prefixCheckpointPosAt(si) == self.prefix_slots[si].tokens.items.len);
                     }
+                } else {
+                    try self.restorePrefixSlotFused(si, best_len);
+                    self.invalidateDeeperPrefixSlots(best_len);
+                    self.active_tokens.clearRetainingCapacity();
+                    try self.active_tokens.appendSlice(self.allocator, self.prefix_slots[si].tokens.items);
+                    self.prefix_use_counter += 1;
+                    self.prefix_slots[si].last_used_seq = self.prefix_use_counter;
+                    self.active_slot_idx = si;
                 }
             } else {
                 if (self.dflash2_session) |*df| {
@@ -3153,7 +3263,7 @@ pub const Qwen4ServeEngine = struct {
 
         var handover: BatchHandoverState = undefined;
         var did_handover = false;
-        const out = try self.runGenerationOnSession(&self.session, req, cached_tokens, false, shadow_tok, shadow_text, waiting_peers, &handover, &did_handover);
+        const out = try self.runGenerationOnSession(&self.session, req, cached_tokens, false, deferred_exact_slot, shadow_tok, shadow_text, waiting_peers, &handover, &did_handover);
         if (did_handover) return .{ .handed_over = handover };
         return .{ .completed = out };
     }
@@ -3164,6 +3274,7 @@ pub const Qwen4ServeEngine = struct {
         req: Q38pRunRequest,
         cached_tokens: usize,
         is_guest_in: bool,
+        deferred_exact_restore_slot_in: ?usize,
         shadow_tok: ?*const model.Tokenizer,
         shadow_text: []const u8,
         waiting_peers: ?*const std.atomic.Value(usize),
@@ -3172,6 +3283,7 @@ pub const Qwen4ServeEngine = struct {
     ) !Q38pRunOutcome {
         var sess = sess_in;
         var is_guest = is_guest_in;
+        var deferred_exact_restore_slot = deferred_exact_restore_slot_in;
         const vocab_size = self.weights.config.vocab_size;
         const uncached = req.prompt[cached_tokens..];
 
@@ -3203,7 +3315,7 @@ pub const Qwen4ServeEngine = struct {
             }
         }
         var keep_dflash2_synced = df_opt != null and (is_guest or self.dflash2_synced);
-        const allow_mtp = (self.config.draft_mode == .mtp) or (self.config.draft_mode == .cascade and !keep_dflash2_synced);
+        const allow_mtp = (self.config.draft_mode == .mtp) or (self.config.draft_mode == .cascade);
         const has_mtp_decl = comptime @hasDecl(qwen4.Qwen4MetalSession, "hasMtp");
         const has_mtp = if (has_mtp_decl) (allow_mtp and sess.hasMtp()) else false;
         if (has_mtp_decl and has_mtp) {
@@ -3213,10 +3325,10 @@ pub const Qwen4ServeEngine = struct {
             sess.setMtpEnabled(false);
         };
 
+        const can_fast_greedy = (req.sampling.mode == .greedy and !has_penalties and !req.return_logprobs and req.mask == null);
         const use_spec = (keep_dflash2_synced or has_mtp or suf_drafter_opt != null) and
             req.mask == null and
-            !req.return_logprobs and
-            req.think_budget == null;
+            !req.return_logprobs;
         var can_use_dflash2 = use_spec and keep_dflash2_synced;
         const can_use_suffix = use_spec and suf_drafter_opt != null;
 
@@ -3292,9 +3404,23 @@ pub const Qwen4ServeEngine = struct {
             null;
         var tail_slot_idx: ?usize = if (!is_guest and !has_images) self.findDeepestStrictAncestorSlot(cached_tokens) else null;
         var appended_uncached_off: usize = 0;
+        var exact_header_tokens: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0);
+        var exact_header_len: usize = 0;
+        if (deferred_exact_restore_slot) |si| {
+            if (can_fast_greedy and self.prefix_slots[si].header_len > 0) {
+                exact_header_len = @min(self.prefix_slots[si].header_len, MAX_PREFIX_HEADER_STEPS);
+                @memcpy(exact_header_tokens[0..exact_header_len], self.prefix_slots[si].header_tokens[0..exact_header_len]);
+            }
+        }
+        var deferred_prefill_df_n: usize = 0;
+        var deferred_prefill_df_tail: bool = false;
+        var have_greedy_prefill_tok: bool = false;
+        var greedy_prefill_tok: u32 = 0;
+        var pending_copy_prefill_logits: bool = false;
+        var prefill_logits_view: []const f32 = self.logits_scratch;
 
         // Prefill uncached prompt suffix (or multimodal prompt with 3D M-RoPE + ViT embeddings).
-        // Exact repeat hits (`uncached.len == 0`) already restored `logits_scratch` and skip prefill completely.
+        // Exact repeat hits (`uncached.len == 0`) defer GPU restore until after Token 0 and skip prefill completely.
         if (has_images) {
             if (keep_dflash2_synced and !taps_enabled) {
                 try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
@@ -3306,10 +3432,12 @@ pub const Qwen4ServeEngine = struct {
                 if (keep_dflash2_synced) df_opt else null,
             );
             @memcpy(self.logits_scratch, prefill_logits);
+            prefill_logits_view = self.logits_scratch;
         } else if (uncached.len == 0) {
-            if (keep_dflash2_synced and !taps_enabled) {
-                try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
-                taps_enabled = true;
+            if (deferred_exact_restore_slot) |si| {
+                if (self.prefix_slots[si].has_prefill_logits) {
+                    prefill_logits_view = self.prefix_slots[si].prefill_logits;
+                }
             }
         } else {
             try sess.ensureQsaCapacity(sess.pos + uncached.len);
@@ -3374,18 +3502,43 @@ pub const Qwen4ServeEngine = struct {
                     ple_preloaded = (next_tokens != null);
                     if (keep_dflash2_synced) df_opt.?.advanceContextLen(take);
                 } else {
-                    const lg_opt = try sess.prefillChunkOverlapped(
-                        uncached[off..next_off],
-                        is_last,
-                        ple_preloaded,
-                        next_tokens,
-                    );
+                    var lg_opt: ?[]const f32 = null;
+                    if (is_last and can_fast_greedy) {
+                        greedy_prefill_tok = try sess.prefillChunkOverlappedGreedy(
+                            uncached[off..next_off],
+                            ple_preloaded,
+                            next_tokens,
+                        );
+                        have_greedy_prefill_tok = true;
+                        pending_copy_prefill_logits = true;
+                    } else {
+                        lg_opt = try sess.prefillChunkOverlapped(
+                            uncached[off..next_off],
+                            is_last,
+                            ple_preloaded,
+                            next_tokens,
+                        );
+                        if (is_last) {
+                            prefill_logits_view = lg_opt.?;
+                            pending_copy_prefill_logits = true;
+                        }
+                    }
                     ple_preloaded = (next_tokens != null);
 
                     if (keep_dflash2_synced) {
                         const df = df_opt.?;
                         if (overlaps_window) {
-                            if (off < df_win_start) {
+                            if (is_last) {
+                                // Defer final prefill chunk DFlash-2 ingest past Token 0 (-4 to -8 ms cold TTFT!).
+                                if (off < df_win_start) {
+                                    df.advanceContextLen(df_win_start - off);
+                                    deferred_prefill_df_n = next_off - df_win_start;
+                                    deferred_prefill_df_tail = true;
+                                } else {
+                                    deferred_prefill_df_n = take;
+                                    deferred_prefill_df_tail = false;
+                                }
+                            } else if (off < df_win_start) {
                                 const skip_n = df_win_start - off;
                                 const ingest_n = next_off - df_win_start;
                                 df.advanceContextLen(skip_n);
@@ -3403,17 +3556,14 @@ pub const Qwen4ServeEngine = struct {
                         try self.active_tokens.appendSlice(self.allocator, uncached[appended_uncached_off..next_off]);
                         appended_uncached_off = next_off;
                         std.debug.assert(sess.pos == self.active_tokens.items.len);
-                        tail_slot_idx = try self.saveActiveCheckpoint(self.active_slot_idx, null, null);
-                    }
-                    if (is_last) {
-                        @memcpy(self.logits_scratch, lg_opt.?);
+                        tail_slot_idx = try self.saveActiveCheckpoint(self.active_slot_idx, null, null, null);
                     }
                 }
                 off = next_off;
             }
         }
         var prefill_slot_idx: ?usize = null;
-        if (!is_guest and !has_images) {
+        if (!is_guest and !has_images and deferred_exact_restore_slot == null) {
             if (appended_uncached_off < uncached.len) {
                 try self.active_tokens.appendSlice(self.allocator, uncached[appended_uncached_off..]);
             }
@@ -3441,6 +3591,7 @@ pub const Qwen4ServeEngine = struct {
         var in_think = if (req.think_budget) |tb| tb.prompt_opened_think else false;
         var think_tokens_emitted: usize = 0;
 
+        const SampleOut = struct { tok: u32, lp: ?generation.TokenLogprob };
         // Helper to apply mask + penalties + sample from `logits_buf`
         const sampleFrom = struct {
             fn call(
@@ -3451,7 +3602,7 @@ pub const Qwen4ServeEngine = struct {
                 proc: ?generation.LogitProcessor,
                 ret_lp: bool,
                 top_lp: u8,
-            ) !struct { tok: u32, lp: ?generation.TokenLogprob } {
+            ) !SampleOut {
                 const tok = try samp.sampleFull(allocator, logits, pen, proc);
                 const lp: ?generation.TokenLogprob = if (ret_lp)
                     try generation.computeTokenLogprobs(logits, tok, top_lp)
@@ -3464,8 +3615,9 @@ pub const Qwen4ServeEngine = struct {
         var next_tok: u32 = 0;
         var have_next = false;
 
-        // Emit token 0 immediately BEFORE running the 3 shadow BPE re-tokenizations + SAM
-        // prompt indexing so warm/exact-cache TTFT never waits on suffix indexing!
+        // Emit token 0 immediately BEFORE exact-hit GPU blit restore, final DFlash-2 tap ingest,
+        // logits memcpy, prefill-end checkpoint blit, and SAM prompt indexing!
+        var first_tok_was_stop = false;
         if (req.max_new_tokens > 0) {
             if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
                 return .{
@@ -3475,42 +3627,90 @@ pub const Qwen4ServeEngine = struct {
                     .used_guest_scope = is_guest,
                 };
             }
-            const first = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
-            if (self.isStopToken(first.tok, req)) {
-                return .{
-                    .stop_reason = .eos,
-                    .cached_prompt_tokens = cached_tokens,
-                    .tokens_emitted = 0,
-                    .used_guest_scope = is_guest,
-                };
-            }
-            try req.emitter.push(first.tok, first.lp);
-            try generated.append(self.allocator, first.tok);
-            if (has_penalties) {
-                try penalty_state.recordGeneratedToken(self.allocator, first.tok);
-                if (use_spec) try pen_cache.recordGenerated(self.allocator, first.tok);
-            }
-            if (req.mask) |m| m.advanceToken(first.tok);
-            emitted += 1;
-            self.total_tokens_emitted += 1;
-            next_tok = first.tok;
-            have_next = true;
+            const first: SampleOut = if (deferred_exact_restore_slot != null and can_fast_greedy and self.prefix_slots[deferred_exact_restore_slot.?].has_first_argmax)
+                .{ .tok = self.prefix_slots[deferred_exact_restore_slot.?].first_argmax, .lp = null }
+            else if (have_greedy_prefill_tok)
+                .{ .tok = greedy_prefill_tok, .lp = null }
+            else
+                try sampleFrom(self.allocator, &sampler, prefill_logits_view, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
 
-            if (req.think_budget) |tb| {
-                if (tb.think_open_token_id) |oid| {
-                    if (first.tok == oid) in_think = true;
+            if (self.isStopToken(first.tok, req)) {
+                first_tok_was_stop = true;
+            } else {
+                try req.emitter.push(first.tok, first.lp);
+                try generated.append(self.allocator, first.tok);
+                if (has_penalties) {
+                    try penalty_state.recordGeneratedToken(self.allocator, first.tok);
+                    if (use_spec) try pen_cache.recordGenerated(self.allocator, first.tok);
                 }
-                if (tb.think_close_token_id) |cid| {
-                    if (first.tok == cid) in_think = false;
+                if (req.mask) |m| m.advanceToken(first.tok);
+                emitted += 1;
+                self.total_tokens_emitted += 1;
+                next_tok = first.tok;
+                have_next = true;
+
+                if (req.think_budget) |tb| {
+                    if (tb.think_open_token_id) |oid| {
+                        if (first.tok == oid) in_think = true;
+                    }
+                    if (tb.think_close_token_id) |cid| {
+                        if (first.tok == cid) in_think = false;
+                    }
+                    if (in_think) think_tokens_emitted += 1;
                 }
-                if (in_think) think_tokens_emitted += 1;
             }
         }
 
-        // Save prefill boundary checkpoint + logits AFTER emitting Token 0 so cold TTFT
-        // never waits on the checkpoint blit (GPU state is still at exact prefill boundary).
-        if (!is_guest and !has_images) {
-            prefill_slot_idx = try self.saveActiveCheckpoint(tail_slot_idx, self.active_slot_idx, self.logits_scratch);
+        // Complete deferred exact-hit fused 1-CB GPU restore AFTER Token 0 is already streamed!
+        if (deferred_exact_restore_slot) |si| {
+            try self.restorePrefixSlotFused(si, req.prompt.len);
+            self.invalidateDeeperPrefixSlots(req.prompt.len);
+            self.active_tokens.clearRetainingCapacity();
+            try self.active_tokens.appendSlice(self.allocator, self.prefix_slots[si].tokens.items);
+            self.active_slot_idx = si;
+            prefill_slot_idx = si;
+            keep_dflash2_synced = df_opt != null and (is_guest or self.dflash2_synced);
+            can_use_dflash2 = use_spec and keep_dflash2_synced;
+            if (keep_dflash2_synced and !taps_enabled) {
+                try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
+                taps_enabled = true;
+            }
+            deferred_exact_restore_slot = null;
+        }
+
+        // Flush deferred final prefill chunk DFlash-2 tap ingest AFTER Token 0 (keeps `df.ctx_len == active_tokens.len`!).
+        if (deferred_prefill_df_n > 0) {
+            if (keep_dflash2_synced) {
+                const df = df_opt.?;
+                const tap_range = if (deferred_prefill_df_tail)
+                    (sess.tappedHiddenTailRange(deferred_prefill_df_n) orelse return error.InvalidConfig)
+                else
+                    (sess.tappedHiddenRange(deferred_prefill_df_n) orelse return error.InvalidConfig);
+                try df.ingestTargetContextGpu(tap_range, deferred_prefill_df_n, false);
+            }
+            deferred_prefill_df_n = 0;
+        }
+
+        if (pending_copy_prefill_logits) {
+            const last_lg = try sess.lastLogitsSlice();
+            @memcpy(self.logits_scratch, last_lg);
+            pending_copy_prefill_logits = false;
+        }
+
+        // Save prefill boundary checkpoint + logits + cached `first_argmax` AFTER emitting Token 0
+        // so cold TTFT never waits on the checkpoint blit (GPU state is still at exact prefill boundary).
+        if (!is_guest and !has_images and prefill_slot_idx == null) {
+            const fa_opt: ?u32 = if (have_greedy_prefill_tok) greedy_prefill_tok else null;
+            prefill_slot_idx = try self.saveActiveCheckpoint(tail_slot_idx, self.active_slot_idx, self.logits_scratch, fa_opt);
+        }
+
+        if (first_tok_was_stop) {
+            return .{
+                .stop_reason = .eos,
+                .cached_prompt_tokens = cached_tokens,
+                .tokens_emitted = 0,
+                .used_guest_scope = is_guest,
+            };
         }
 
         // Maintain cross-turn suffix history & optional diff/JSON shadow views AFTER emitting token 0.
@@ -3600,7 +3800,9 @@ pub const Qwen4ServeEngine = struct {
             pending_df_ingest_n = 0;
         };
 
+        var decode_step_idx: usize = 0;
         while (have_next and emitted < req.max_new_tokens) {
+            defer decode_step_idx += 1;
             if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
                 stop_reason = .cancelled;
                 break;
@@ -3782,10 +3984,15 @@ pub const Qwen4ServeEngine = struct {
                 }
             }
 
-            // Speculative decoding path: SAM (Suffix Automaton, up to K=15) -> optional MTP-N -> DFlash-2-Agent cascade
+            // Speculative decoding path: Tier-0 Header -> SAM (up to K=15) -> optional MTP-N -> DFlash-2-Agent cascade
             const avail_ctx = sess.scfg.max_seq - sess.pos - 1;
             const avail_out = req.max_new_tokens - emitted;
-            const max_k = @min(@min(avail_ctx, avail_out), sess.scfg.max_verify_tokens - 1);
+            const raw_max_k = @min(@min(avail_ctx, avail_out), sess.scfg.max_verify_tokens - 1);
+            const think_cap: usize = if (req.think_budget) |tb|
+                (if (in_think) (tb.max_thinking_tokens -| think_tokens_emitted) -| 1 else raw_max_k)
+            else
+                raw_max_k;
+            const max_k = @min(raw_max_k, think_cap);
 
             var mtp_step_ingested = false;
             if (use_spec and max_k >= 1) {
@@ -3799,8 +4006,20 @@ pub const Qwen4ServeEngine = struct {
                 var used_dflash2 = false;
                 var used_mtp = false;
 
+                // 0. Tier-0 Cached `<think>\n` Header Replay on exact greedy repeats (0.00 ms GPU draft!).
+                if (decode_step_idx == 0 and can_fast_greedy and exact_header_len > 0) {
+                    const h_k = @min(exact_header_len, max_k);
+                    @memcpy(draft_buf[0..h_k], exact_header_tokens[0..h_k]);
+                    draft_len = h_k;
+                    if (keep_dflash2_synced and pending_df_ingest_n > 0) {
+                        const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                        try df_opt.?.stashTargetContextGpu(tap_range, pending_df_ingest_n);
+                        pending_df_ingest_n = 0;
+                    }
+                }
+
                 // 1. Try fast zero-cost SAM suffix match first (up to `max_verify_tokens - 1`, 15 once merged!)
-                if (can_use_suffix) {
+                if (draft_len == 0 and can_use_suffix) {
                     const max_suf_k: usize = @min(max_k, sess.scfg.max_verify_tokens - 1);
                     const min_suf_len = df_k_ctrl.adaptiveMtpMinSuffix(has_mtp and mtp_synced and !can_use_dflash2);
                     const prop = suf_drafter_opt.?.propose(max_suf_k);
@@ -4166,6 +4385,7 @@ pub const Qwen4ServeEngine = struct {
                     const accepted = ver_out.accepted_count;
                     const final_tok = ver_out.next_token;
                     var stop_idx: ?usize = null;
+                    var hit_think_limit = false;
                     var emitted_drafts: usize = 0;
                     var burst_toks: [17]u32 = undefined;
                     var burst_len: usize = 0;
@@ -4182,6 +4402,19 @@ pub const Qwen4ServeEngine = struct {
                         df_vocab_ctrl.observeToken(tok);
                         if (can_use_suffix) try suf_drafter_opt.?.appendToken(tok);
                         emitted_drafts += 1;
+                        if (req.think_budget) |tb| {
+                            if (tb.think_open_token_id) |oid| {
+                                if (tok == oid) in_think = true;
+                            }
+                            if (tb.think_close_token_id) |cid| {
+                                if (tok == cid) in_think = false;
+                            }
+                            if (in_think) think_tokens_emitted += 1;
+                            if (in_think and think_tokens_emitted >= tb.max_thinking_tokens) {
+                                hit_think_limit = true;
+                                break;
+                            }
+                        }
                         if (emitted + burst_len >= req.max_new_tokens) break;
                     }
 
@@ -4203,8 +4436,15 @@ pub const Qwen4ServeEngine = struct {
                     // Restore trunk to exact committed count:
                     // - If `draft_buf[stop_idx]` hit a stop token (`<|im_end|>`), commit ONLY up through
                     //   that stop token (`1 + stop_idx + 1`), never any post-stop draft tokens!
+                    // - If `hit_think_limit`, commit `emitted_drafts` so the final emitted draft token
+                    //   becomes `next_tok` and triggers think-budget force-close on the next step!
                     // - Otherwise commit `1 + emitted_drafts` (`next_tok` + emitted accepted drafts).
-                    const consumed = if (stop_idx) |si| (1 + si + 1) else (1 + emitted_drafts);
+                    const consumed = if (stop_idx) |si|
+                        (1 + si + 1)
+                    else if (hit_think_limit)
+                        emitted_drafts
+                    else
+                        (1 + emitted_drafts);
                     try sess.restoreStateTo(consumed);
                     if (!is_guest and !has_images) {
                         try self.active_tokens.appendSlice(self.allocator, verify_in[0..consumed]);
@@ -4224,6 +4464,7 @@ pub const Qwen4ServeEngine = struct {
                     }
 
                     const will_emit_bonus = (stop_idx == null) and
+                        !hit_think_limit and
                         (emitted + burst_len < req.max_new_tokens) and
                         !self.isStopToken(final_tok, req);
                     if (will_emit_bonus) {
@@ -4237,9 +4478,32 @@ pub const Qwen4ServeEngine = struct {
                         }
                         if (can_use_suffix) try suf_drafter_opt.?.appendToken(final_tok);
                         next_tok = final_tok;
+                        if (req.think_budget) |tb| {
+                            if (tb.think_open_token_id) |oid| {
+                                if (final_tok == oid) in_think = true;
+                            }
+                            if (tb.think_close_token_id) |cid| {
+                                if (final_tok == cid) in_think = false;
+                            }
+                            if (in_think) think_tokens_emitted += 1;
+                        }
+                    } else if (hit_think_limit and emitted_drafts > 0) {
+                        next_tok = burst_toks[emitted_drafts - 1];
                     }
 
                     if (burst_len > 0) {
+                        // Cache Step-0 greedy burst tokens on the prefill checkpoint so exact repeats
+                        // replay `<think>\n...` as a 0.00 ms Tier-0 header draft!
+                        if (decode_step_idx == 0 and can_fast_greedy and !is_guest and !has_images) {
+                            if (prefill_slot_idx) |psi| {
+                                const pslot = &self.prefix_slots[psi];
+                                if (pslot.valid and pslot.header_len == 0) {
+                                    const h_len = @min(burst_len, MAX_PREFIX_HEADER_STEPS);
+                                    @memcpy(pslot.header_tokens[0..h_len], burst_toks[0..h_len]);
+                                    pslot.header_len = h_len;
+                                }
+                            }
+                        }
                         try req.emitter.pushBatch(burst_toks[0..burst_len], null);
                         emitted += burst_len;
                         self.total_tokens_emitted += burst_len;
@@ -4250,7 +4514,7 @@ pub const Qwen4ServeEngine = struct {
                         break;
                     }
                     if (emitted >= req.max_new_tokens) break;
-                    if (!will_emit_bonus) {
+                    if (!will_emit_bonus and !hit_think_limit) {
                         stop_reason = .eos;
                         break;
                     }
@@ -4364,6 +4628,15 @@ pub const Qwen4ServeEngine = struct {
                 stop_reason = .eos;
                 break;
             }
+            if (decode_step_idx == 0 and can_fast_greedy and !is_guest and !has_images) {
+                if (prefill_slot_idx) |psi| {
+                    const pslot = &self.prefix_slots[psi];
+                    if (pslot.valid and pslot.header_len == 0) {
+                        pslot.header_tokens[0] = step.tok;
+                        pslot.header_len = 1;
+                    }
+                }
+            }
             try req.emitter.push(step.tok, step.lp);
             try generated.append(self.allocator, step.tok);
             df_vocab_ctrl.observeToken(step.tok);
@@ -4409,7 +4682,7 @@ pub const Qwen4ServeEngine = struct {
         if (!is_guest and !has_images and stop_reason != .cancelled and self.active_tokens.items.len > cached_tokens + uncached.len) {
             std.debug.assert(sess.pos == self.active_tokens.items.len);
             // Save decode-end checkpoint without evicting the current turn's prefill-end or tail fallback slots!
-            _ = try self.saveActiveCheckpoint(prefill_slot_idx, tail_slot_idx, null);
+            _ = try self.saveActiveCheckpoint(prefill_slot_idx, tail_slot_idx, null, null);
         }
 
         return .{
