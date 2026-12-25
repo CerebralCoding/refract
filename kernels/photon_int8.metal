@@ -1207,8 +1207,12 @@ static inline void matmul_i8_nax_f16_impl(
     );
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
 
+    const bool has_bias_flag = (params.has_bias & 1u) != 0u;
+    const bool x_padded_flag = (params.has_bias & 2u) != 0u;
+    const int M_eff = x_padded_flag ? ((M + TILE_M - 1) & ~(TILE_M - 1)) : M;
+
     auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-        const_cast<device half*>(x), dextents<int32_t, 2>(K, M));
+        const_cast<device half*>(x), dextents<int32_t, 2>(K, M_eff));
     auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
         const_cast<device int8_t*>(w), dextents<int32_t, 2>(K, N));
     auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
@@ -1228,15 +1232,39 @@ static inline void matmul_i8_nax_f16_impl(
                 auto idx = cT.get_multidimensional_index(i);
                 const uint gn = static_cast<uint>(block_n + idx[0]);
                 float val = cT[i] * scales[gn];
-                if ((params.has_bias & 1u) != 0u) {
+                if (has_bias_flag) {
                     val += bias[gn];
                 }
                 cT[i] = val;
             }
         }
         cT.store(sC);
+    } else if (block_m + TILE_M <= M_eff && block_n + TILE_N <= N) {
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.template slice<dynamic_extent, TILE_N>(0, block_n);
+
+        auto cT = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        op.run(sA, sB, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint gn = static_cast<uint>(block_n + idx[0]);
+                const uint gm = static_cast<uint>(block_m + idx[1]);
+                if (gm < params.m) {
+                    float val = cT[i] * scales[gn];
+                    if (has_bias_flag) {
+                        val += bias[gn];
+                    }
+                    out[(size_t)gm * (size_t)params.n + (size_t)gn] = val;
+                }
+            }
+        }
     } else {
-        auto mA = tA.slice(0, block_m);
+        auto tA_b = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device half*>(x), dextents<int32_t, 2>(K, M));
+        auto mA = tA_b.slice(0, block_m);
         auto mB = tB.slice(0, block_n);
         auto mC = tC.slice(block_n, block_m);
 
@@ -1251,7 +1279,7 @@ static inline void matmul_i8_nax_f16_impl(
                 const uint gm = static_cast<uint>(block_m + idx[1]);
                 if (gn < params.n && gm < params.m) {
                     float val = cT[i] * scales[gn];
-                    if ((params.has_bias & 1u) != 0u) {
+                    if (has_bias_flag) {
                         val += bias[gn];
                     }
                     cT[i] = val;
@@ -2106,7 +2134,80 @@ kernel void fwht_quantize_i8_pc_f16(
     }
 }
 
-// Per-row fused SiLU(gate) * up + signed 256-pt FWHT + symmetric INT8 quantization (HINT8-PC).
+// Single-pass register-resident SiLU(gate) * up + signed 256-pt FWHT + symmetric INT8 quantization (HINT8-PC).
+// Dedicated lean kernel (no 2-pass fallback code) keeps register pressure low so Metal permits >=24 SGs/TG,
+// fitting up to 3 * max_sgs blocks (e.g. Qwen3.8 ff=17408 -> 68 blocks at 23 SGs) in ONE pass!
+kernel void silu_mul_fwht_i8_pc_single3_f32(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device int8_t* out_i8 [[buffer(2)]],
+    device float* out_scales [[buffer(3)]],
+    constant LinearW8A8Params& params [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint row = tg_id;
+    if (row >= params.m) return;
+    const size_t row_base = (size_t)row * (size_t)params.k;
+
+    float v[3][8];
+    float local_amax = 0.0f;
+    uint nb = 0u;
+    for (uint g = simd_id; g < params.num_blocks && nb < 3u; g += simd_groups, ++nb) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const size_t off = row_base + (size_t)col_base;
+        const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+        const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+        const float4 u0 = *reinterpret_cast<device const float4*>(up + off);
+        const float4 u1 = *reinterpret_cast<device const float4*>(up + off + 4u);
+        const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+        const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
+        v[nb][0] = s0.x * hadamard_sign_f32(col_base + 0u, params.seed);
+        v[nb][1] = s0.y * hadamard_sign_f32(col_base + 1u, params.seed);
+        v[nb][2] = s0.z * hadamard_sign_f32(col_base + 2u, params.seed);
+        v[nb][3] = s0.w * hadamard_sign_f32(col_base + 3u, params.seed);
+        v[nb][4] = s1.x * hadamard_sign_f32(col_base + 4u, params.seed);
+        v[nb][5] = s1.y * hadamard_sign_f32(col_base + 5u, params.seed);
+        v[nb][6] = s1.z * hadamard_sign_f32(col_base + 6u, params.seed);
+        v[nb][7] = s1.w * hadamard_sign_f32(col_base + 7u, params.seed);
+        fwht256_in_register(v[nb], simd_lane);
+        const float m0 = max(max(fabs(v[nb][0]), fabs(v[nb][1])), max(fabs(v[nb][2]), fabs(v[nb][3])));
+        const float m1 = max(max(fabs(v[nb][4]), fabs(v[nb][5])), max(fabs(v[nb][6]), fabs(v[nb][7])));
+        local_amax = max(local_amax, max(m0, m1));
+    }
+
+    const float sg_val = simd_max(local_amax);
+    threadgroup float sg_amax[32];
+    if (simd_lane == 0u) sg_amax[simd_id] = sg_val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float lv = (simd_lane < simd_groups) ? sg_amax[simd_lane] : 0.0f;
+        const float gm = simd_max(lv);
+        if (simd_lane == 0u) {
+            out_scales[row] = gm / 127.0f;
+            sg_amax[0] = refract_safe_inv_scale_i8(gm);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_scale = sg_amax[0];
+
+    nb = 0u;
+    for (uint g = simd_id; g < params.num_blocks && nb < 3u; g += simd_groups, ++nb) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const size_t off = row_base + (size_t)col_base;
+        const float4 vf0 = float4(v[nb][0], v[nb][1], v[nb][2], v[nb][3]);
+        const float4 vf1 = float4(v[nb][4], v[nb][5], v[nb][6], v[nb][7]);
+        *reinterpret_cast<device char4*>(out_i8 + off) =
+            char4(clamp(rint(vf0 * inv_scale), float4(-127.0f), float4(127.0f)));
+        *reinterpret_cast<device char4*>(out_i8 + off + 4u) =
+            char4(clamp(rint(vf1 * inv_scale), float4(-127.0f), float4(127.0f)));
+    }
+}
+
+// General 2-pass fallback for K > max_sgs * 768 (e.g. K > 24576).
 kernel void silu_mul_fwht_i8_pc_f32(
     device const float* gate [[buffer(0)]],
     device const float* up [[buffer(1)]],
@@ -2122,79 +2223,16 @@ kernel void silu_mul_fwht_i8_pc_f32(
     if (row >= params.m) return;
 
     threadgroup float sg_amax[32];
-    if (params.num_blocks <= simd_groups * 4u) {
-        float v[4][8];
-        float local_amax = 0.0f;
-        uint nb = 0u;
-        for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
-            const uint col_base = g * 256u + simd_lane * 8u;
-            const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-            const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-            const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-            const float4 u0 = float4(*(device const packed_float4*)(up + off));
-            const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
-            const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
-            const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
-            v[nb][0] = s0.x * hadamard_sign_f32(col_base + 0u, params.seed);
-            v[nb][1] = s0.y * hadamard_sign_f32(col_base + 1u, params.seed);
-            v[nb][2] = s0.z * hadamard_sign_f32(col_base + 2u, params.seed);
-            v[nb][3] = s0.w * hadamard_sign_f32(col_base + 3u, params.seed);
-            v[nb][4] = s1.x * hadamard_sign_f32(col_base + 4u, params.seed);
-            v[nb][5] = s1.y * hadamard_sign_f32(col_base + 5u, params.seed);
-            v[nb][6] = s1.z * hadamard_sign_f32(col_base + 6u, params.seed);
-            v[nb][7] = s1.w * hadamard_sign_f32(col_base + 7u, params.seed);
-            fwht256_in_register(v[nb], simd_lane);
-            const float m0 = max(max(fabs(v[nb][0]), fabs(v[nb][1])), max(fabs(v[nb][2]), fabs(v[nb][3])));
-            const float m1 = max(max(fabs(v[nb][4]), fabs(v[nb][5])), max(fabs(v[nb][6]), fabs(v[nb][7])));
-            local_amax = max(local_amax, max(m0, m1));
-        }
-        local_amax = simd_max(local_amax);
-        if (simd_lane == 0u) sg_amax[simd_id] = local_amax;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (simd_id == 0u) {
-            const float lv = (simd_lane < simd_groups) ? sg_amax[simd_lane] : 0.0f;
-            const float gm = simd_max(lv);
-            if (simd_lane == 0u) sg_amax[0] = gm;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float row_amax = sg_amax[0];
-        const float scale = row_amax / 127.0f;
-        const float inv_scale = refract_safe_inv_scale_i8(row_amax);
-
-        nb = 0u;
-        for (uint g = simd_id; g < params.num_blocks && nb < 4u; g += simd_groups, ++nb) {
-            const uint col_base = g * 256u + simd_lane * 8u;
-            const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-            *(device packed_char4*)(out_i8 + off) = packed_char4(
-                static_cast<int8_t>(clamp(rint(v[nb][0] * inv_scale), -127.0f, 127.0f)),
-                static_cast<int8_t>(clamp(rint(v[nb][1] * inv_scale), -127.0f, 127.0f)),
-                static_cast<int8_t>(clamp(rint(v[nb][2] * inv_scale), -127.0f, 127.0f)),
-                static_cast<int8_t>(clamp(rint(v[nb][3] * inv_scale), -127.0f, 127.0f)));
-            *(device packed_char4*)(out_i8 + off + 4u) = packed_char4(
-                static_cast<int8_t>(clamp(rint(v[nb][4] * inv_scale), -127.0f, 127.0f)),
-                static_cast<int8_t>(clamp(rint(v[nb][5] * inv_scale), -127.0f, 127.0f)),
-                static_cast<int8_t>(clamp(rint(v[nb][6] * inv_scale), -127.0f, 127.0f)),
-                static_cast<int8_t>(clamp(rint(v[nb][7] * inv_scale), -127.0f, 127.0f)));
-        }
-        if (simd_id == 0u && simd_lane == 0u) {
-            out_scales[row] = scale;
-        }
-        return;
-    }
-
-    // General 2-pass fallback for K > 8192 (e.g. Qwen3.8 FF = 17408 -> 68 blocks)
     float local_amax = 0.0f;
     for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
         const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-        const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-        const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-        const float4 u0 = float4(*(device const packed_float4*)(up + off));
-        const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
-        const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
-        const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+        const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+        const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+        const float4 u0 = *reinterpret_cast<device const float4*>(up + off);
+        const float4 u1 = *reinterpret_cast<device const float4*>(up + off + 4u);
+        const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+        const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
         float v[8] = {
             s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
             s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
@@ -2214,20 +2252,26 @@ kernel void silu_mul_fwht_i8_pc_f32(
     if (simd_lane == 0u) sg_amax[simd_id] = local_amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float row_amax = 0.0f;
-    for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
-    const float scale = row_amax / 127.0f;
-    const float inv_scale = refract_safe_inv_scale_i8(row_amax);
+    if (simd_id == 0u) {
+        const float lv = (simd_lane < simd_groups) ? sg_amax[simd_lane] : 0.0f;
+        const float gm = simd_max(lv);
+        if (simd_lane == 0u) {
+            out_scales[row] = gm / 127.0f;
+            sg_amax[0] = refract_safe_inv_scale_i8(gm);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_scale = sg_amax[0];
 
     for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
         const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-        const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-        const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-        const float4 u0 = float4(*(device const packed_float4*)(up + off));
-        const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
-        const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
-        const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+        const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+        const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+        const float4 u0 = *reinterpret_cast<device const float4*>(up + off);
+        const float4 u1 = *reinterpret_cast<device const float4*>(up + off + 4u);
+        const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+        const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
         float v[8] = {
             s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
             s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
@@ -2239,19 +2283,12 @@ kernel void silu_mul_fwht_i8_pc_f32(
             s1.w * hadamard_sign_f32(col_base + 7u, params.seed),
         };
         fwht256_in_register(v, simd_lane);
-        *(device packed_char4*)(out_i8 + off) = packed_char4(
-            static_cast<int8_t>(clamp(rint(v[0] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[1] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[2] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[3] * inv_scale), -127.0f, 127.0f)));
-        *(device packed_char4*)(out_i8 + off + 4u) = packed_char4(
-            static_cast<int8_t>(clamp(rint(v[4] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[5] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[6] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[7] * inv_scale), -127.0f, 127.0f)));
-    }
-    if (simd_id == 0u && simd_lane == 0u) {
-        out_scales[row] = scale;
+        const float4 vf0 = float4(v[0], v[1], v[2], v[3]);
+        const float4 vf1 = float4(v[4], v[5], v[6], v[7]);
+        *reinterpret_cast<device char4*>(out_i8 + off) =
+            char4(clamp(rint(vf0 * inv_scale), float4(-127.0f), float4(127.0f)));
+        *reinterpret_cast<device char4*>(out_i8 + off + 4u) =
+            char4(clamp(rint(vf1 * inv_scale), float4(-127.0f), float4(127.0f)));
     }
 }
 
@@ -7055,12 +7092,208 @@ kernel void matmul_i8_w8a8_nax_pc_layouts_stacked4_f32(
     }
 }
 
-// HINT8-PC Narrow Split-K (`M = 2..63`, `16x32` 4-SG or 8-SG Split-K):
+// High-throughput 128x128 8-SG (4x2 SGs, each 32x64, 0 SRAM, 0 barriers) W8A8-PC NAX Prefill GEMM
+// (+ Stacked4) with 8x8 tile swizzling for 2.0x weight L2 reuse across M >= 128.
+kernel void matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32(
+    device const int8_t* x_i8 [[buffer(0)]],
+    device const float* x_scales [[buffer(1)]],
+    device const int8_t* w_i8 [[buffer(2)]],
+    device const float* w_scales [[buffer(3)]],
+    device const float* bias [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr int TILE_M = 128;
+    constexpr int TILE_N = 128;
+    constexpr int SG_M = 32;
+    constexpr int SG_N = 64;
+
+    const uint tiles_x = (params.n + 127u) >> 7;
+    const uint tiles_y = (params.m + 127u) >> 7;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) return;
+    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+
+    const int block_m = static_cast<int>(tile.y) * TILE_M + static_cast<int>(simd_id >> 1) * SG_M;
+    const int block_n = static_cast<int>(tile.x) * TILE_N + static_cast<int>(simd_id & 1u) * SG_N;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) return;
+
+    const uint has_bias = params.has_bias & 1u;
+    constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+
+    if (block_m + SG_M <= M && block_n + SG_N <= N) {
+        auto sA = tA.template slice<dynamic_extent, SG_M>(0, block_m);
+        auto sB = tB.template slice<dynamic_extent, SG_N>(0, block_n);
+        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
+        op_full.run(sA, sB, cT);
+        nax_store_pc_32x64_interior(cT, x_scales, w_scales + (size_t)block_n, bias, out, params.n, has_bias, block_m, block_n, static_cast<uint>(block_n), simd_lane);
+        return;
+    }
+
+    auto mA = tA.slice(0, block_m);
+    auto mB = tB.slice(0, block_n);
+    auto cT = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+    op_full.run(mA, mB, cT);
+
+    const uint lane_gm = static_cast<uint>(block_m) + simd_lane;
+    const uint lane_gn_lo = static_cast<uint>(block_n) + simd_lane;
+    const uint lane_gn_hi = lane_gn_lo + 32u;
+    const float xs_lane = (lane_gm < params.m) ? x_scales[lane_gm] : 0.0f;
+    const float ws_lo = (lane_gn_lo < params.n) ? w_scales[lane_gn_lo] : 0.0f;
+    const float ws_hi = (lane_gn_hi < params.n) ? w_scales[lane_gn_hi] : 0.0f;
+
+    const uint16_t cap = cT.get_capacity();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cap; ++i) {
+        const bool valid = cT.is_valid_element(i);
+        auto idx = cT.get_multidimensional_index(i);
+        const ushort r = valid ? static_cast<ushort>(idx[1]) : 0u;
+        const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+        const float xs_v = simd_shuffle(xs_lane, r);
+        const float ws_v = (c < 32u) ? simd_shuffle(ws_lo, c & 31u) : simd_shuffle(ws_hi, c & 31u);
+        if (valid) {
+            const uint gn = static_cast<uint>(block_n + idx[0]);
+            const uint gm = static_cast<uint>(block_m + idx[1]);
+            if (gn < params.n && gm < params.m) {
+                float val = float(cT[i]) * (xs_v * ws_v);
+                if (has_bias != 0u) val += bias[gn];
+                out[(size_t)gm * (size_t)params.n + (size_t)gn] = val;
+            }
+        }
+    }
+}
+
+kernel void matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32(
+    device const int8_t* x_i8 [[buffer(0)]],
+    device const float* x_scales [[buffer(1)]],
+    device const int8_t* w_stacked [[buffer(2)]],
+    device const float* s_stacked [[buffer(3)]],
+    device float* out0 [[buffer(4)]],
+    device float* out1 [[buffer(5)]],
+    device float* out2 [[buffer(6)]],
+    device float* out3 [[buffer(7)]],
+    constant StackedHint8Params& params [[buffer(8)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr int TILE_M = 128;
+    constexpr int TILE_N = 128;
+    constexpr int SG_M = 32;
+    constexpr int SG_N = 64;
+
+    const uint n0_lim = params.slice_rows[0];
+    const uint n1_lim = n0_lim + ((params.num_slices > 1u) ? params.slice_rows[1] : 0u);
+    const uint n2_lim = n1_lim + ((params.num_slices > 2u) ? params.slice_rows[2] : 0u);
+    const uint total_n = n2_lim + ((params.num_slices > 3u) ? params.slice_rows[3] : 0u);
+
+    const uint tiles_x = (total_n + 127u) >> 7;
+    const uint tiles_y = (params.m + 127u) >> 7;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) return;
+    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+
+    const int block_m = static_cast<int>(tile.y) * TILE_M + static_cast<int>(simd_id >> 1) * SG_M;
+    const int block_n = static_cast<int>(tile.x) * TILE_N + static_cast<int>(simd_id & 1u) * SG_N;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(total_n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) return;
+
+    const bool contiguous_out = (params.out_mode & 1u) != 0u;
+    constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_stacked), dextents<int32_t, 2>(K, N));
+
+    const uint u_block_n = static_cast<uint>(block_n);
+    uint s_idx = 0u;
+    uint slice_start = 0u;
+    if (u_block_n < n0_lim) { s_idx = 0u; slice_start = 0u; }
+    else if (u_block_n < n1_lim) { s_idx = 1u; slice_start = n0_lim; }
+    else if (u_block_n < n2_lim) { s_idx = 2u; slice_start = n1_lim; }
+    else { s_idx = 3u; slice_start = n2_lim; }
+    const uint slice_n = params.slice_rows[s_idx];
+    const uint local_block_n = u_block_n - slice_start;
+    const bool single_slice_interior = (block_m + SG_M <= M) && (local_block_n + static_cast<uint>(SG_N) <= slice_n);
+
+    if (single_slice_interior) {
+        auto sA = tA.template slice<dynamic_extent, SG_M>(0, block_m);
+        auto sB = tB.template slice<dynamic_extent, SG_N>(0, block_n);
+        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
+        op_full.run(sA, sB, cT);
+
+        device const float* ws_slice = s_stacked + (size_t)params.scale_offsets[s_idx] + (size_t)local_block_n;
+        device float* dst = contiguous_out
+            ? out0
+            : ((s_idx == 0u) ? out0 : ((s_idx == 1u) ? out1 : ((s_idx == 2u) ? out2 : out3)));
+        const uint dst_col_base = contiguous_out ? u_block_n : local_block_n;
+        const uint dst_stride = contiguous_out ? total_n : slice_n;
+        nax_store_pc_32x64_interior(cT, x_scales, ws_slice, out0, dst, dst_stride, 0u, block_m, block_n, dst_col_base, simd_lane);
+        return;
+    }
+
+    const uint lane_gn_lo = u_block_n + simd_lane;
+    const uint lane_gn_hi = lane_gn_lo + 32u;
+    device const float* ws_base_lo = s_stacked;
+    device const float* ws_base_hi = s_stacked;
+    uint ws_stride_lo = 0u;
+    uint ws_stride_hi = 0u;
+    resolve_stacked_scale_lane(s_stacked, params, n0_lim, n1_lim, n2_lim, total_n, lane_gn_lo, ws_base_lo, ws_stride_lo);
+    resolve_stacked_scale_lane(s_stacked, params, n0_lim, n1_lim, n2_lim, total_n, lane_gn_hi, ws_base_hi, ws_stride_hi);
+
+    auto mA = tA.slice(0, block_m);
+    auto mB = tB.slice(0, block_n);
+    auto cT = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+    op_full.run(mA, mB, cT);
+
+    const uint lane_gm = static_cast<uint>(block_m) + simd_lane;
+    const float xs_lane = (lane_gm < params.m) ? x_scales[lane_gm] : 0.0f;
+    const float ws_lo = (lane_gn_lo < total_n) ? ws_base_lo[0] : 0.0f;
+    const float ws_hi = (lane_gn_hi < total_n) ? ws_base_hi[0] : 0.0f;
+
+    const uint16_t cap = cT.get_capacity();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cap; ++i) {
+        const bool valid = cT.is_valid_element(i);
+        auto idx = cT.get_multidimensional_index(i);
+        const ushort r = valid ? static_cast<ushort>(idx[1]) : 0u;
+        const ushort c = valid ? static_cast<ushort>(idx[0]) : 0u;
+        const float xs_v = simd_shuffle(xs_lane, r);
+        const float ws_v = (c < 32u) ? simd_shuffle(ws_lo, c & 31u) : simd_shuffle(ws_hi, c & 31u);
+        if (valid) {
+            const uint gn = static_cast<uint>(block_n + idx[0]);
+            const uint gm = static_cast<uint>(block_m + idx[1]);
+            if (gn < total_n && gm < params.m) {
+                *stacked_out_ptr(out0, out1, out2, out3, params, n0_lim, n1_lim, n2_lim, total_n, gm, gn) = float(cT[i]) * (xs_v * ws_v);
+            }
+        }
+    }
+}
+
+// HINT8-PC Narrow Split-K (`M = 2..63`, `16x32` 4-SG or 8-SG Split-K, BLOCK_K = 256 or 128):
 // Pure `int32_t` Split-K accumulation (`mode::multiply` + `mode::multiply_accumulate`),
 // ZERO K-loop dequant, ZERO `simd_shuffle`s, single epilogue `x_scales[gm] * w_scales[gn]`!
-// NUM_SGS=4 eliminates 33% SG imbalance on K=5120 (20/4=5) and K=17408 (68/4=17) while
-// halving TG SRAM (16 KiB -> 8 KiB) for 2x TG residency on Apple10!
-template <bool ADD_RESIDUAL, uint NUM_SGS>
+// NUM_SGS=4 (8 KiB SRAM = 2x TG residency on Apple10!) covers both K%1024==0&K%2048!=0 (BLOCK_K=256)
+// and K=6144 (24 blocks -> 48 K128 tiles = 12 balanced iters/SG with BLOCK_K=128).
+template <bool ADD_RESIDUAL, uint NUM_SGS, int BLOCK_K = 256>
 static inline void matmul_i8_w8a8_nax_pc_narrow_16x32_impl(
     device const int8_t* x_i8,
     device const float* x_scales,
@@ -7078,7 +7311,6 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_16x32_impl(
 ) {
     constexpr int TILE_M = 16;
     constexpr int TILE_N = 32;
-    constexpr int BLOCK_K = 256;
     constexpr uint TILE_ELEMS = 16u * 32u;
 
     const int block_n = static_cast<int>(tg_id.x) * TILE_N;
@@ -7091,10 +7323,11 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_16x32_impl(
     const bool has_bias_flag = (params.has_bias & 1u) != 0u;
     const bool x_padded_flag = (params.has_bias & 2u) != 0u;
     const int M_eff = x_padded_flag ? ((M + 15) & ~15) : M;
+    const uint num_k_tiles = params.k / static_cast<uint>(BLOCK_K);
 
     threadgroup int32_t* sg_dst = tg_partials + simd_id * TILE_ELEMS;
 
-    if (simd_id < params.num_blocks) {
+    if (simd_id < num_k_tiles) {
         constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
             TILE_M, TILE_N, BLOCK_K, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -7109,12 +7342,12 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_16x32_impl(
                 const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M_eff));
             auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
                 const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
-            auto sA0 = tA.template slice<BLOCK_K, TILE_M>(static_cast<int>(simd_id * 256u), block_m);
-            auto sB0 = tB.template slice<BLOCK_K, TILE_N>(static_cast<int>(simd_id * 256u), block_n);
+            auto sA0 = tA.template slice<BLOCK_K, TILE_M>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), block_m);
+            auto sB0 = tB.template slice<BLOCK_K, TILE_N>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), block_n);
             auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int32_t>();
             op_mul.run(sA0, sB0, cT);
-            for (uint g = simd_id + NUM_SGS; g < params.num_blocks; g += NUM_SGS) {
-                const int k0 = static_cast<int>(g * 256u);
+            for (uint g = simd_id + NUM_SGS; g < num_k_tiles; g += NUM_SGS) {
+                const int k0 = static_cast<int>(g * static_cast<uint>(BLOCK_K));
                 auto sA = tA.template slice<BLOCK_K, TILE_M>(k0, block_m);
                 auto sB = tB.template slice<BLOCK_K, TILE_N>(k0, block_n);
                 op_mac.run(sA, sB, cT);
@@ -7132,7 +7365,7 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_16x32_impl(
             auto mB0 = tB0.slice(0, block_n);
             auto cT = op_mul.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), int32_t>();
             op_mul.run(mA0, mB0, cT);
-            for (uint g = simd_id + NUM_SGS; g < params.num_blocks; g += NUM_SGS) {
+            for (uint g = simd_id + NUM_SGS; g < num_k_tiles; g += NUM_SGS) {
                 const size_t k0 = (size_t)g * (size_t)BLOCK_K;
                 auto tAg = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
                     const_cast<device int8_t*>(x_i8 + k0), dextents<int32_t, 2>(BLOCK_K, M), array<int32_t, 2>{1, K});
@@ -7201,7 +7434,7 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup int32_t tg_partials[8u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<false, 8u>(
+    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<false, 8u, 256>(
         x_i8, x_scales, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -7219,7 +7452,7 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup int32_t tg_partials[4u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<false, 4u>(
+    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<false, 4u, 256>(
         x_i8, x_scales, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -7238,7 +7471,7 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_add_residual_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup int32_t tg_partials[8u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<true, 8u>(
+    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<true, 8u, 256>(
         x_i8, x_scales, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -7257,11 +7490,11 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_add_residual_sg4_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup int32_t tg_partials[4u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<true, 4u>(
+    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<true, 4u, 256>(
         x_i8, x_scales, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
-template <uint NUM_SGS>
+template <uint NUM_SGS, int BLOCK_K = 256>
 static inline void matmul_i8_w8a8_nax_pc_narrow_stacked4_impl(
     device const int8_t* x_i8,
     device const float* x_scales,
@@ -7280,7 +7513,6 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_stacked4_impl(
 ) {
     constexpr int TILE_M = 16;
     constexpr int TILE_N = 32;
-    constexpr int BLOCK_K = 256;
     constexpr uint TILE_ELEMS = 16u * 32u;
 
     const uint n0_lim = params.slice_rows[0];
@@ -7298,10 +7530,11 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_stacked4_impl(
     const bool contiguous_out = (params.out_mode & 1u) != 0u;
     const bool x_padded_flag = (params.out_mode & 2u) != 0u;
     const int M_eff = x_padded_flag ? ((M + 15) & ~15) : M;
+    const uint num_k_tiles = params.k / static_cast<uint>(BLOCK_K);
 
     threadgroup int32_t* sg_dst = tg_partials + simd_id * TILE_ELEMS;
 
-    if (simd_id < params.num_blocks) {
+    if (simd_id < num_k_tiles) {
         constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
             TILE_M, TILE_N, BLOCK_K, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -7316,12 +7549,12 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_stacked4_impl(
                 const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M_eff));
             auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
                 const_cast<device int8_t*>(w_stacked), dextents<int32_t, 2>(K, N));
-            auto sA0 = tA.template slice<BLOCK_K, TILE_M>(static_cast<int>(simd_id * 256u), block_m);
-            auto sB0 = tB.template slice<BLOCK_K, TILE_N>(static_cast<int>(simd_id * 256u), block_n);
+            auto sA0 = tA.template slice<BLOCK_K, TILE_M>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), block_m);
+            auto sB0 = tB.template slice<BLOCK_K, TILE_N>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), block_n);
             auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int32_t>();
             op_mul.run(sA0, sB0, cT);
-            for (uint g = simd_id + NUM_SGS; g < params.num_blocks; g += NUM_SGS) {
-                const int k0 = static_cast<int>(g * 256u);
+            for (uint g = simd_id + NUM_SGS; g < num_k_tiles; g += NUM_SGS) {
+                const int k0 = static_cast<int>(g * static_cast<uint>(BLOCK_K));
                 auto sA = tA.template slice<BLOCK_K, TILE_M>(k0, block_m);
                 auto sB = tB.template slice<BLOCK_K, TILE_N>(k0, block_n);
                 op_mac.run(sA, sB, cT);
@@ -7339,7 +7572,7 @@ static inline void matmul_i8_w8a8_nax_pc_narrow_stacked4_impl(
             auto mB0 = tB0.slice(0, block_n);
             auto cT = op_mul.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), int32_t>();
             op_mul.run(mA0, mB0, cT);
-            for (uint g = simd_id + NUM_SGS; g < params.num_blocks; g += NUM_SGS) {
+            for (uint g = simd_id + NUM_SGS; g < num_k_tiles; g += NUM_SGS) {
                 const size_t k0 = (size_t)g * (size_t)BLOCK_K;
                 auto tAg = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
                     const_cast<device int8_t*>(x_i8 + k0), dextents<int32_t, 2>(BLOCK_K, M), array<int32_t, 2>{1, K});
@@ -7448,7 +7681,7 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_stacked4_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup int32_t tg_partials[8u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_stacked4_impl<8u>(
+    matmul_i8_w8a8_nax_pc_narrow_stacked4_impl<8u, 256>(
         x_i8, x_scales, w_stacked, s_stacked, out0, out1, out2, out3, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -7468,7 +7701,7 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup int32_t tg_partials[4u * 16u * 32u];
-    matmul_i8_w8a8_nax_pc_narrow_stacked4_impl<4u>(
+    matmul_i8_w8a8_nax_pc_narrow_stacked4_impl<4u, 256>(
         x_i8, x_scales, w_stacked, s_stacked, out0, out1, out2, out3, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
