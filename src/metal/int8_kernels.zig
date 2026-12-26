@@ -4153,7 +4153,7 @@ pub const Int8KernelLib = struct {
         contiguous_out: bool,
     ) MetalError!void {
         if (m == 0 or num_slices == 0 or num_slices > 4) return;
-        if (m > dual_fp16_max_m or k == 0 or (k % 128) != 0) return error.InvalidThreadgroupSize;
+        if (m > dual_fp16_max_m or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w != 32) return error.InvalidThreadgroupSize;
 
@@ -4198,7 +4198,7 @@ pub const Int8KernelLib = struct {
         );
     }
 
-    /// Explicit Dual-FP16 `16x32` 8-SG Split-K (`BLOCK_K=128`) NAX matmul (`1 <= m <= 8`).
+    /// Explicit Dual-FP16 `16x32` 8-SG Split-K (`BLOCK_K=64`) NAX matmul (`1 <= m <= 8`).
     pub fn encodeMatmulI8DualFp16PcSplitKSg8(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -4216,7 +4216,7 @@ pub const Int8KernelLib = struct {
         return encodeDualFp16NaxGrid(pipe, 32, 8, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
     }
 
-    /// Explicit Dual-FP16 `16x32` 4-SG Split-K (`BLOCK_K=128`) NAX matmul (`1 <= m <= 8`).
+    /// Explicit Dual-FP16 `16x32` 4-SG Split-K (`BLOCK_K=64`) NAX matmul (`1 <= m <= 8`).
     pub fn encodeMatmulI8DualFp16PcSplitKSg4(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -4255,9 +4255,9 @@ pub const Int8KernelLib = struct {
     /// Auto-routing Dual-FP16 (`hi + lo`) exact `HINT8-PC` / per-row INT8 NAX matmul (`1 <= m <= 8`):
     /// consumes packed `x_dual_f16` (`[2*m, k]` half, padded to `[16, k]`) and existing row-major
     /// `int8` weights `[n, k]` + per-channel `w_scales [n]`, producing FP32-grade outputs `out_f32 [m, n]`.
-    /// Selects `16x32` 4-SG Split-K (`BLOCK_K=128`) when `K / 128` balances cleanly across 4 SGs but
-    /// not 8 (e.g. `K < 1024` or `K = 6656`), and `16x32` 8-SG Split-K (`BLOCK_K=128`) otherwise
-    /// (achieves 430-537 GB/s across all `N, K` shapes on M5 Max).
+    /// Selects `16x32` 4-SG Split-K (`BLOCK_K=64`) when `K / 128` balances cleanly across 4 SGs but
+    /// not 8 (e.g. `K < 1024` or `K = 6656`), and `16x32` 8-SG Split-K (`BLOCK_K=64`) otherwise
+    /// (achieves 450-541 GB/s across all `N, K` shapes on M5 Max).
     pub fn encodeMatmulI8DualFp16Pc(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -4333,7 +4333,7 @@ pub const Int8KernelLib = struct {
         contiguous_out: bool,
     ) MetalError!void {
         if (m == 0 or num_slices == 0 or num_slices > 4) return;
-        if (m > dual_fp16_max_m or k == 0 or (k % 128) != 0) return error.InvalidThreadgroupSize;
+        if (m > dual_fp16_max_m or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         const num_k128 = k / 128;
         const use_sg4 = (num_k128 < 8) or ((num_k128 % 4) == 0 and (num_k128 % 8) != 0);

@@ -8540,7 +8540,7 @@ kernel void matmul_i8_dualfp16_nax_pc_16x32_sg8_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float tg_partials[8u * 16u * 32u];
-    matmul_i8_dualfp16_nax_pc_16x32_impl<false, 8u, 128>(
+    matmul_i8_dualfp16_nax_pc_16x32_impl<false, 8u, 64>(
         x_dual, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -8557,7 +8557,7 @@ kernel void matmul_i8_dualfp16_nax_pc_16x32_sg4_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float tg_partials[4u * 16u * 32u];
-    matmul_i8_dualfp16_nax_pc_16x32_impl<false, 4u, 128>(
+    matmul_i8_dualfp16_nax_pc_16x32_impl<false, 4u, 64>(
         x_dual, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -8575,7 +8575,7 @@ kernel void matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float tg_partials[8u * 16u * 32u];
-    matmul_i8_dualfp16_nax_pc_16x32_impl<true, 8u, 128>(
+    matmul_i8_dualfp16_nax_pc_16x32_impl<true, 8u, 64>(
         x_dual, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -8593,7 +8593,7 @@ kernel void matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float tg_partials[4u * 16u * 32u];
-    matmul_i8_dualfp16_nax_pc_16x32_impl<true, 4u, 128>(
+    matmul_i8_dualfp16_nax_pc_16x32_impl<true, 4u, 64>(
         x_dual, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -8884,7 +8884,7 @@ kernel void matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float tg_partials[8u * 16u * 32u];
-    matmul_i8_dualfp16_nax_pc_stacked4_16x32_impl<8u, 128>(
+    matmul_i8_dualfp16_nax_pc_stacked4_16x32_impl<8u, 64>(
         x_dual, w_stacked, s_stacked, out0, out1, out2, out3, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
@@ -8903,7 +8903,7 @@ kernel void matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float tg_partials[4u * 16u * 32u];
-    matmul_i8_dualfp16_nax_pc_stacked4_16x32_impl<4u, 128>(
+    matmul_i8_dualfp16_nax_pc_stacked4_16x32_impl<4u, 64>(
         x_dual, w_stacked, s_stacked, out0, out1, out2, out3, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 

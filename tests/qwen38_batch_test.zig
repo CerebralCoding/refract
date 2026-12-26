@@ -835,3 +835,201 @@ test "Q38-BATCH-5: Self-contained Full-Attn KV prefix checkpoints restore into b
     try testing.expectEqual(base_live, device.accounting.live_buffer_count);
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }
+
+test "Q38-BATCH-DUAL-FP16: HINT8-PC Dual-FP16 M=3,5,8 verify & batch-slot parity vs M=1 (zero leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const Io = std.Io;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const base_live = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    if (!int8_kernels.hasDualFp16Nax()) return;
+
+    const rfrt_path = ".zig-cache/tmp_q38_dual_fp16_verify.rfrt";
+    defer Io.Dir.cwd().deleteFile(io, rfrt_path) catch {};
+
+    {
+        const layers = try allocator.alloc(qwen38.LayerType, 4);
+        layers[0] = .linear_attention;
+        layers[1] = .linear_attention;
+        layers[2] = .linear_attention;
+        layers[3] = .full_attention;
+        const cfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = 512,
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .max_position_embeddings = 512,
+            .num_attention_heads = 2,
+            .num_key_value_heads = 1,
+            .head_dim = 128,
+            .attn_output_gate = true,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 2,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 4,
+            .mtp_num_hidden_layers = 0,
+            .tie_word_embeddings = false,
+            .layer_types = layers,
+        };
+        var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0xD0A1_F016);
+        defer host.deinit();
+        const hcfg = qwen38.Qwen38HybridPhotonConfig{
+            .recall_mode = .exact,
+            .fine_kv_format = .f32,
+            .swa_window = 32,
+            .coarse_chunk_size = 8,
+            .prefix_len = 2,
+            .coarse_enc_layers = 1,
+            .sparse_recall_top_k = 2,
+            .indexer_dim = 16,
+            .indexer_heads = 2,
+        };
+        var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(allocator, cfg.hidden_size, hcfg, 0xD0A1_C0A5);
+        defer coarse_host.deinit();
+
+        _ = try qwen38.saveHostToQ38p(allocator, io, rfrt_path, &host, &coarse_host, null, hcfg, .{
+            .embed_f16 = true,
+            .is_synthetic_fixture = true,
+            .selected_coarse_layers = &.{3},
+        });
+    }
+
+    {
+        var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, rfrt_path, .{
+            .verify_checksum = true,
+            .load_hybrid_coarse = true,
+            .load_mtp = false,
+        });
+        defer loaded.deinit();
+
+        try testing.expect(loaded.weights.w8a8_prefill != null);
+        try testing.expect(switch (loaded.weights.w8a8_prefill.?.banks[0]) {
+            .linear_attention => |*b| b.in_proj_bank.is_per_channel,
+            .full_attention => |*b| b.qkv_bank.is_per_channel,
+        });
+
+        const vocab = loaded.weights.config.vocab_size;
+        const prompt = [_]u32{ 5, 19, 43, 87, 131, 211, 307, 401, 17, 61, 109, 251 };
+        const verify_toks = [_]u32{ 11, 29, 71, 149, 223, 331, 419, 487 };
+
+        // 1. Hybrid PHOTON: sequential M=1 reference vs Dual-FP16 M=3, 5, 8 (verifyDraftTokens + Greedy + BatchSlots)
+        {
+            var hyb = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+                allocator,
+                &device,
+                &photon_kernels,
+                &qwen38_kernels,
+                &int8_kernels,
+                &loaded.weights,
+                &loaded.coarse_weights.?,
+                loaded.hcfg,
+                128,
+                8,
+                32,
+            );
+            defer hyb.deinit();
+
+            const ref_logits = try allocator.alloc(f32, verify_toks.len * vocab);
+            defer allocator.free(ref_logits);
+            var ref_toks: [verify_toks.len]u32 = undefined;
+
+            _ = try hyb.prefill(&prompt);
+            for (verify_toks, 0..) |tok, i| {
+                const lg = try hyb.decodeStep(tok);
+                @memcpy(ref_logits[i * vocab ..][0..vocab], lg);
+                ref_toks[i] = argmaxF32(lg);
+            }
+
+            for ([_]usize{ 3, 5, 8 }) |m| {
+                try hyb.reset();
+                _ = try hyb.prefill(&prompt);
+                const got_lg = try hyb.verifyDraftTokens(verify_toks[0..m]);
+                const diff = maxAbsDiff(ref_logits[0 .. m * vocab], got_lg);
+                try testing.expect(diff < 5e-4);
+                for (0..m) |r| {
+                    try testing.expectEqual(ref_toks[r], argmaxF32(got_lg[r * vocab ..][0..vocab]));
+                }
+
+                try hyb.reset();
+                _ = try hyb.prefill(&prompt);
+                const got_greedy = try hyb.verifyDraftTokensGreedy(verify_toks[0..m]);
+                try testing.expectEqualSlices(u32, ref_toks[0..m], got_greedy);
+            }
+
+            // Continuous batching with 2 slots (3 + 5 = 8 tokens -> Dual-FP16 NAX + Dual-FP16 lm_head)
+            try hyb.resetBatchSlot(0);
+            try hyb.resetBatchSlot(1);
+            const slots = [_]usize{ 0, 1 };
+            const p_slices = [_][]const u32{ &prompt, &prompt };
+            const p_cl = [_]bool{ false, false };
+            _ = try hyb.prefillBatchSlots(&slots, &p_slices, &p_cl);
+
+            const v_slices = [_][]const u32{ verify_toks[0..3], verify_toks[0..5] };
+            const batch_lg = try hyb.verifyBatchSlots(&slots, &v_slices);
+            try testing.expectEqual(8 * vocab, batch_lg.len);
+            try testing.expect(maxAbsDiff(ref_logits[0 .. 3 * vocab], batch_lg[0 .. 3 * vocab]) < 5e-4);
+            try testing.expect(maxAbsDiff(ref_logits[0 .. 5 * vocab], batch_lg[3 * vocab .. 8 * vocab]) < 5e-4);
+            for (0..3) |r| try testing.expectEqual(ref_toks[r], argmaxF32(batch_lg[r * vocab ..][0..vocab]));
+            for (0..5) |r| try testing.expectEqual(ref_toks[r], argmaxF32(batch_lg[(3 + r) * vocab ..][0..vocab]));
+        }
+
+        // 2. Vanilla Qwen38MetalSession: sequential M=1 reference vs Dual-FP16 M=3, 5, 8
+        {
+            var van = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
+                .max_seq = 128,
+                .max_prefill_chunk = 32,
+                .kv_precision = .f32,
+                .use_wy_prefill = false,
+                .max_verify_tokens = 8,
+            });
+            defer van.deinit();
+
+            const ref_logits = try allocator.alloc(f32, verify_toks.len * vocab);
+            defer allocator.free(ref_logits);
+            var ref_toks: [verify_toks.len]u32 = undefined;
+
+            _ = try van.prefill(&prompt);
+            for (verify_toks, 0..) |tok, i| {
+                const lg = try van.decodeStep(tok);
+                @memcpy(ref_logits[i * vocab ..][0..vocab], lg);
+                ref_toks[i] = argmaxF32(lg);
+            }
+
+            for ([_]usize{ 3, 5, 8 }) |m| {
+                van.reset();
+                _ = try van.prefill(&prompt);
+                const got_lg = try van.verifyDraftTokens(verify_toks[0..m]);
+                const diff = maxAbsDiff(ref_logits[0 .. m * vocab], got_lg);
+                try testing.expect(diff < 5e-4);
+                for (0..m) |r| {
+                    try testing.expectEqual(ref_toks[r], argmaxF32(got_lg[r * vocab ..][0..vocab]));
+                }
+
+                van.reset();
+                _ = try van.prefill(&prompt);
+                const got_greedy = try van.verifyDraftTokensGreedy(verify_toks[0..m]);
+                try testing.expectEqualSlices(u32, ref_toks[0..m], got_greedy);
+            }
+        }
+    }
+
+    try testing.expectEqual(base_live, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}
