@@ -2150,3 +2150,772 @@ test "HINT8-5: Stacked QMV ([gate; up], [q; k; v], [qkv; z; a; b]) bit-exact par
 
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+fn klDivergenceRowsF64(ref_logits: []const f32, got_logits: []const f32, m: usize, n: usize) f64 {
+    var total_kl: f64 = 0.0;
+    for (0..m) |r| {
+        const ref_row = ref_logits[r * n .. (r + 1) * n];
+        const got_row = got_logits[r * n .. (r + 1) * n];
+
+        var max_r: f64 = -std.math.inf(f64);
+        var max_g: f64 = -std.math.inf(f64);
+        for (ref_row, got_row) |rv, gv| {
+            const dr = @as(f64, rv);
+            const dg = @as(f64, gv);
+            if (dr > max_r) max_r = dr;
+            if (dg > max_g) max_g = dg;
+        }
+        var sum_r: f64 = 0.0;
+        var sum_g: f64 = 0.0;
+        for (ref_row, got_row) |rv, gv| {
+            sum_r += @exp(@as(f64, rv) - max_r);
+            sum_g += @exp(@as(f64, gv) - max_g);
+        }
+        const log_zr = max_r + @log(sum_r);
+        const log_zg = max_g + @log(sum_g);
+        var row_kl: f64 = 0.0;
+        for (ref_row, got_row) |rv, gv| {
+            const log_p = @as(f64, rv) - log_zr;
+            const log_q = @as(f64, gv) - log_zg;
+            const p = @exp(log_p);
+            if (p > 1e-30) {
+                row_kl += p * (log_p - log_q);
+            }
+        }
+        total_kl += @max(row_kl, 0.0);
+    }
+    return total_kl / @as(f64, @floatFromInt(m));
+}
+
+fn rotateHint8CpuF64(x: []const f32, out_rot_f64: []f64, m: usize, k: usize, seed: u32) void {
+    const num_blocks = k / 256;
+    var blk: [256]f32 = undefined;
+    for (0..m) |r| {
+        for (0..num_blocks) |g| {
+            const base = g * 256;
+            for (0..256) |j| {
+                blk[j] = x[r * k + base + j] * int8.hadamardSignF32(@intCast(base + j), seed);
+            }
+            int8.fwht256InPlace(&blk);
+            for (0..256) |j| {
+                out_rot_f64[r * k + base + j] = @as(f64, blk[j]);
+            }
+        }
+    }
+}
+
+fn matmulHint8PcOracleF64(
+    rot_x_f64: []const f64,
+    w_i8: []const i8,
+    w_scales: []const f32,
+    bias: ?[]const f32,
+    out: []f32,
+    m: usize,
+    n: usize,
+    k: usize,
+) void {
+    for (0..m) |mi| {
+        const x_row = rot_x_f64[mi * k .. (mi + 1) * k];
+        const out_row = out[mi * n .. (mi + 1) * n];
+        for (0..n) |ni| {
+            const w_row = w_i8[ni * k .. (ni + 1) * k];
+            var acc: f64 = 0.0;
+            for (0..k) |ki| {
+                acc += x_row[ki] * @as(f64, @floatFromInt(w_row[ki]));
+            }
+            var val = acc * @as(f64, w_scales[ni]);
+            if (bias) |b| val += @as(f64, b[ni]);
+            out_row[ni] = @floatCast(val);
+        }
+    }
+}
+
+fn reconstructDualFp16(dual: []const f16, out: []f32, m: usize, k: usize) void {
+    const inv_scale: f64 = 1.0 / 2048.0;
+    for (0..m) |r| {
+        for (0..k) |c| {
+            const hi: f64 = @floatCast(dual[r * k + c]);
+            const lo: f64 = @floatCast(dual[(m + r) * k + c]);
+            out[r * k + c] = @floatCast(hi + lo * inv_scale);
+        }
+    }
+}
+
+test "DUAL-FP16-1: Dual-FP16 (hi+lo) exact small-M NAX prep, matmul, residual, stacked4 parity & precision" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var photon_lib = try metal.PhotonKernelLib.init(&device);
+    defer photon_lib.deinit();
+    var lib = try int8.Int8KernelLib.init(&device);
+    defer lib.deinit();
+
+    if (!lib.hasDualFp16Nax()) return;
+    try testing.expect(lib.hasDualFp16NaxAddResidual());
+    try testing.expect(lib.hasDualFp16NaxStacked4());
+
+    const seed = int8.default_hadamard_seed;
+
+    // Part A: Prep kernel parity (pack, rotate, rmsnorm+rotate, residual+rmsnorm+rotate, silu_mul+rotate, sigmoid_gate+rotate)
+    {
+        const m: usize = 7;
+        const k: usize = 512;
+        const eps: f32 = 1e-6;
+
+        const x = try allocator.alloc(f32, m * k);
+        defer allocator.free(x);
+        const b_aux = try allocator.alloc(f32, m * k);
+        defer allocator.free(b_aux);
+        const norm_w = try allocator.alloc(f32, k);
+        defer allocator.free(norm_w);
+
+        fillDeterministicF32(x, 0xE100, 1.5);
+        fillDeterministicF32(b_aux, 0xE200, 0.9);
+        fillDeterministicF32(norm_w, 0xE300, 0.8);
+        // Exercise zero, subnormal, small normal, near-FP16-max, and >FP16-max clamp.
+        @memset(x[0..k], 0.0);
+        @memset(x[k .. 2 * k], 1e-35);
+        x[2 * k + 0] = 0.00031415926;
+        x[2 * k + 1] = -0.0009765625;
+        x[2 * k + 2] = 1.0001234;
+        x[2 * k + 3] = 65500.0;
+        x[2 * k + 4] = -65504.0;
+        x[2 * k + 5] = 123456.0;
+        @memset(b_aux[0..k], 0.0);
+
+        var x_buf = try allocAndUploadF32(&device, x);
+        defer x_buf.deinit();
+        var b_buf = try allocAndUploadF32(&device, b_aux);
+        defer b_buf.deinit();
+        var nw_buf = try allocAndUploadF32(&device, norm_w);
+        defer nw_buf.deinit();
+
+        var dual_pack = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+        defer dual_pack.deinit();
+        var dual_rot = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+        defer dual_rot.deinit();
+        var dual_rms = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+        defer dual_rms.deinit();
+        var dual_res_rms = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+        defer dual_res_rms.deinit();
+        var dual_silu = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+        defer dual_silu.deinit();
+        var dual_sig = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+        defer dual_sig.deinit();
+
+        var ref_rot = try device.allocShared(m * k * @sizeOf(f32));
+        defer ref_rot.deinit();
+        var ref_rms_rot = try device.allocShared(m * k * @sizeOf(f32));
+        defer ref_rms_rot.deinit();
+        var ref_res_out = try device.allocShared(m * k * @sizeOf(f32));
+        defer ref_res_out.deinit();
+        var got_res_out = try device.allocShared(m * k * @sizeOf(f32));
+        defer got_res_out.deinit();
+        var ref_res_rms_rot = try device.allocShared(m * k * @sizeOf(f32));
+        defer ref_res_rms_rot.deinit();
+        var ref_sig_rot = try device.allocShared(m * k * @sizeOf(f32));
+        defer ref_sig_rot.deinit();
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try lib.encodePackDualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&dual_pack), m, k);
+        try lib.encodeRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&dual_rot), m, k, seed);
+        try lib.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&ref_rot), m, k, seed);
+        try lib.encodeRmsNormRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&dual_rms), m, k, eps, seed);
+        try lib.encodeRmsNormRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&ref_rms_rot), m, k, eps, seed);
+        try lib.encodeResidualAddRmsNormRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&got_res_out), BufferSlice.whole(&dual_res_rms), m, k, eps, seed);
+        try lib.encodeResidualAddRmsNormRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&ref_res_out), BufferSlice.whole(&ref_res_rms_rot), m, k, eps, seed);
+        try lib.encodeSiluMulRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&dual_silu), m, k, seed);
+        try lib.encodeSigmoidGateRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&dual_sig), m, k, seed);
+        try lib.encodeSigmoidGateRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&ref_sig_rot), m, k, seed);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "dualfp16_prep_parity");
+
+        const h_dual = try allocator.alloc(f16, 2 * m * k);
+        defer allocator.free(h_dual);
+        const h_rec = try allocator.alloc(f32, m * k);
+        defer allocator.free(h_rec);
+        const h_ref = try allocator.alloc(f32, m * k);
+        defer allocator.free(h_ref);
+
+        // 1. pack_dualfp16_f32 (verify clamped reconstruction + zero NaN/Inf)
+        try dual_pack.readSlice(f16, h_dual);
+        reconstructDualFp16(h_dual, h_rec, m, k);
+        for (h_rec) |v| try testing.expect(std.math.isFinite(v));
+        for (0..m * k) |idx| {
+            const xc = std.math.clamp(x[idx], -65504.0, 65504.0);
+            const tol = @max(1e-6, @abs(xc) * 1e-6);
+            try testing.expect(@abs(h_rec[idx] - xc) <= tol);
+        }
+
+        // 2. rotate_hint8_dualfp16_f32 vs rotate_hint8_b256_f32
+        try dual_rot.readSlice(f16, h_dual);
+        try ref_rot.readSlice(f32, h_ref);
+        reconstructDualFp16(h_dual, h_rec, m, k);
+        try testing.expect(relRmsError(h_ref, h_rec) < 1e-6);
+
+        // 3. rmsnorm_rotate_hint8_dualfp16_f32 vs rmsnorm_rotate_hint8_b256_f32
+        try dual_rms.readSlice(f16, h_dual);
+        try ref_rms_rot.readSlice(f32, h_ref);
+        reconstructDualFp16(h_dual, h_rec, m, k);
+        try testing.expect(relRmsError(h_ref, h_rec) < 1e-6);
+
+        // 4. residual_add_rmsnorm_rotate_hint8_dualfp16_f32
+        try dual_res_rms.readSlice(f16, h_dual);
+        try ref_res_rms_rot.readSlice(f32, h_ref);
+        reconstructDualFp16(h_dual, h_rec, m, k);
+        try testing.expect(relRmsError(h_ref, h_rec) < 1e-6);
+        const h_res_ref = try ref_res_out.asSliceConst(f32);
+        const h_res_got = try got_res_out.asSliceConst(f32);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_res_ref, h_res_got));
+
+        // 5. silu_mul_rotate_hint8_dualfp16_f32 vs CPU SiLU*up + FWHT
+        const silu_in = try allocator.alloc(f32, m * k);
+        defer allocator.free(silu_in);
+        for (x, b_aux, silu_in) |gv, uv, *dst| {
+            const gc = std.math.clamp(gv, -80.0, 80.0);
+            dst.* = (gc / (1.0 + @exp(-gc))) * uv;
+        }
+        // Only check rows 0..1 and 3..6 cleanly (row 2 has x=123456 where exp(-x)=0 -> silu(x)=x)
+        silu_in[2 * k + 5] = x[2 * k + 5] * b_aux[2 * k + 5];
+        for (0..m * k) |idx| {
+            const gv = x[idx];
+            silu_in[idx] = (gv / (1.0 + @exp(-gv))) * b_aux[idx];
+        }
+        const silu_rot_f64 = try allocator.alloc(f64, m * k);
+        defer allocator.free(silu_rot_f64);
+        rotateHint8CpuF64(silu_in, silu_rot_f64, m, k, seed);
+        for (silu_rot_f64, h_ref) |rv, *dst| dst.* = std.math.clamp(@as(f32, @floatCast(rv)), -65504.0, 65504.0);
+        try dual_silu.readSlice(f16, h_dual);
+        reconstructDualFp16(h_dual, h_rec, m, k);
+        try testing.expect(relRmsError(h_ref, h_rec) < 2e-6);
+
+        // 6. sigmoid_gate_rotate_hint8_dualfp16_f32 vs sigmoid_gate_rotate_hint8_b256_f32
+        try dual_sig.readSlice(f16, h_dual);
+        try ref_sig_rot.readSlice(f32, h_ref);
+        reconstructDualFp16(h_dual, h_rec, m, k);
+        try testing.expect(relRmsError(h_ref, h_rec) < 1e-6);
+        _ = &photon_lib;
+    }
+
+    // Part B: Exhaustive Dual-FP16 matmul parity (all M=1..8, aligned & unaligned N/K, padded & unpadded, bias, residual, stacked4)
+    {
+        const Shape = struct { m: usize, n: usize, k: usize, bias: bool, padded: bool };
+        const shapes = [_]Shape{
+            .{ .m = 1, .n = 128, .k = 256, .bias = true, .padded = true },
+            .{ .m = 2, .n = 259, .k = 512, .bias = false, .padded = true },
+            .{ .m = 3, .n = 384, .k = 768, .bias = true, .padded = false },
+            .{ .m = 4, .n = 512, .k = 1024, .bias = true, .padded = true },
+            .{ .m = 5, .n = 131, .k = 256, .bias = false, .padded = false },
+            .{ .m = 6, .n = 512, .k = 1536, .bias = true, .padded = true },
+            .{ .m = 7, .n = 77, .k = 512, .bias = true, .padded = false },
+            .{ .m = 8, .n = 1024, .k = 2048, .bias = true, .padded = true },
+            // Large N >= 8192 to exercise 16x128 auto-route path!
+            .{ .m = 4, .n = 8224, .k = 512, .bias = true, .padded = true },
+        };
+
+        for (shapes, 0..) |sh, idx| {
+            const x = try allocator.alloc(f32, sh.m * sh.k);
+            defer allocator.free(x);
+            const w = try allocator.alloc(f32, sh.n * sh.k);
+            defer allocator.free(w);
+            const bias = try allocator.alloc(f32, sh.n);
+            defer allocator.free(bias);
+            const residual = try allocator.alloc(f32, sh.m * sh.n);
+            defer allocator.free(residual);
+
+            fillDeterministicF32(x, 0xF100 + idx, 0.45);
+            fillDeterministicF32(w, 0xF200 + idx, 0.35);
+            fillDeterministicF32(bias, 0xF300 + idx, 0.25);
+            fillDeterministicF32(residual, 0xF400 + idx, 0.3);
+
+            var packed_w = try int8.packWeightsHint8Pc(allocator, w, sh.n, sh.k, seed);
+            defer packed_w.deinit();
+            var dev_w = try int8.MetalW8A8HadamardMatrix.upload(&device, &packed_w, .shared);
+            defer dev_w.deinit();
+
+            const rot_x_f64 = try allocator.alloc(f64, sh.m * sh.k);
+            defer allocator.free(rot_x_f64);
+            rotateHint8CpuF64(x, rot_x_f64, sh.m, sh.k, seed);
+
+            const oracle_y = try allocator.alloc(f32, sh.m * sh.n);
+            defer allocator.free(oracle_y);
+            const oracle_res = try allocator.alloc(f32, sh.m * sh.n);
+            defer allocator.free(oracle_res);
+            const b_opt: ?[]const f32 = if (sh.bias) bias else null;
+            matmulHint8PcOracleF64(rot_x_f64, packed_w.data, packed_w.scales, b_opt, oracle_y, sh.m, sh.n, sh.k);
+            for (oracle_y, residual, oracle_res) |yv, rv, *dst| dst.* = yv + rv;
+
+            var x_buf = try allocAndUploadF32(&device, x);
+            defer x_buf.deinit();
+            const dual_bytes = if (sh.padded) int8.Int8KernelLib.dualFp16ScratchBytes(sh.k) else (2 * sh.m * sh.k * @sizeOf(f16));
+            var x_dual_buf = try device.allocShared(dual_bytes);
+            defer x_dual_buf.deinit();
+            var x_rot_buf = try device.allocShared(sh.m * sh.k * @sizeOf(f32));
+            defer x_rot_buf.deinit();
+            var b_buf = try allocAndUploadF32(&device, bias);
+            defer b_buf.deinit();
+            var res_buf = try allocAndUploadF32(&device, residual);
+            defer res_buf.deinit();
+
+            var out_sg8 = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+            defer out_sg8.deinit();
+            var out_sg4 = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+            defer out_sg4.deinit();
+            var out_128 = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+            defer out_128.deinit();
+            var out_auto = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+            defer out_auto.deinit();
+            var out_res = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+            defer out_res.deinit();
+            var out_gemv = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+            defer out_gemv.deinit();
+
+            const b_slice: ?BufferSlice = if (sh.bias) BufferSlice.whole(&b_buf) else null;
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            try lib.encodeRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_dual_buf), sh.m, sh.k, seed);
+            try lib.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_rot_buf), sh.m, sh.k, seed);
+            enc.memoryBarrier();
+            try lib.encodeMatmulI8DualFp16PcSplitKSg8(&enc, BufferSlice.whole(&x_dual_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_sg8), sh.m, sh.n, sh.k);
+            try lib.encodeMatmulI8DualFp16PcSplitKSg4(&enc, BufferSlice.whole(&x_dual_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_sg4), sh.m, sh.n, sh.k);
+            try lib.encodeMatmulI8DualFp16PcNoSram(&enc, BufferSlice.whole(&x_dual_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_128), sh.m, sh.n, sh.k);
+            try lib.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&x_dual_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_auto), sh.m, sh.n, sh.k);
+            try lib.encodeMatmulI8DualFp16PcAddResidual(&enc, BufferSlice.whole(&x_dual_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&res_buf), BufferSlice.whole(&out_res), sh.m, sh.n, sh.k);
+            try lib.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&x_rot_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_gemv), sh.m, sh.n, sh.k);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dualfp16_matmul_parity");
+
+            const got = try allocator.alloc(f32, sh.m * sh.n);
+            defer allocator.free(got);
+            const got_gemv = try allocator.alloc(f32, sh.m * sh.n);
+            defer allocator.free(got_gemv);
+            try out_gemv.readSlice(f32, got_gemv);
+
+            for ([_]*metal.Buffer{ &out_sg8, &out_sg4, &out_128, &out_auto }) |obuf| {
+                try obuf.readSlice(f32, got);
+                try testing.expect(relRmsError(oracle_y, got) < 5e-6);
+                try testing.expect(maxAbsDiff(oracle_y, got) < 2e-4);
+                try testing.expect(relRmsError(got_gemv, got) < 5e-6);
+                try testing.expect(cosineSimilarity(oracle_y, got) > 0.99999999);
+            }
+            try out_res.readSlice(f32, got);
+            try testing.expect(relRmsError(oracle_res, got) < 5e-6);
+            try testing.expect(maxAbsDiff(oracle_res, got) < 2e-4);
+        }
+
+        // Unaligned arbitrary K (non-multiple of 128) via plain per-row pack_dualfp16_f32
+        {
+            const m: usize = 5;
+            const n: usize = 77;
+            const k: usize = 195;
+            const x = try allocator.alloc(f32, m * k);
+            defer allocator.free(x);
+            const w = try allocator.alloc(f32, n * k);
+            defer allocator.free(w);
+            const bias = try allocator.alloc(f32, n);
+            defer allocator.free(bias);
+            const ref_y = try allocator.alloc(f32, m * n);
+            defer allocator.free(ref_y);
+            const got = try allocator.alloc(f32, m * n);
+            defer allocator.free(got);
+
+            fillDeterministicF32(x, 0xF901, 0.4);
+            fillDeterministicF32(w, 0xF902, 0.4);
+            fillDeterministicF32(bias, 0xF903, 0.2);
+
+            var q = try quant.quantizeRowWiseI8(allocator, w, n, k);
+            defer q.deinit();
+            try quant.matmulI8Ref(x, &q, bias, ref_y, m);
+
+            var x_buf = try allocAndUploadF32(&device, x);
+            defer x_buf.deinit();
+            var x_dual_buf = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+            defer x_dual_buf.deinit();
+            var w_dev = try int8.MetalQuantizedMatrixI8.upload(&device, &q, .shared);
+            defer w_dev.deinit();
+            var b_buf = try allocAndUploadF32(&device, bias);
+            defer b_buf.deinit();
+            var out_sg8 = try device.allocShared(m * n * @sizeOf(f32));
+            defer out_sg8.deinit();
+            var out_sg4 = try device.allocShared(m * n * @sizeOf(f32));
+            defer out_sg4.deinit();
+            var out_128 = try device.allocShared(m * n * @sizeOf(f32));
+            defer out_128.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            try lib.encodePackDualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_dual_buf), m, k);
+            enc.memoryBarrier();
+            try lib.encodeMatmulI8DualFp16PcSplitKSg8(&enc, BufferSlice.whole(&x_dual_buf), w_dev.weightsSlice(), w_dev.scalesSlice(), BufferSlice.whole(&b_buf), BufferSlice.whole(&out_sg8), m, n, k);
+            try lib.encodeMatmulI8DualFp16PcSplitKSg4(&enc, BufferSlice.whole(&x_dual_buf), w_dev.weightsSlice(), w_dev.scalesSlice(), BufferSlice.whole(&b_buf), BufferSlice.whole(&out_sg4), m, n, k);
+            try lib.encodeMatmulI8DualFp16PcNoSram(&enc, BufferSlice.whole(&x_dual_buf), w_dev.weightsSlice(), w_dev.scalesSlice(), BufferSlice.whole(&b_buf), BufferSlice.whole(&out_128), m, n, k);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dualfp16_odd_k_parity");
+
+            for ([_]*metal.Buffer{ &out_sg8, &out_sg4, &out_128 }) |obuf| {
+                try obuf.readSlice(f32, got);
+                try testing.expect(relRmsError(ref_y, got) < 5e-6);
+                try testing.expect(maxAbsDiff(ref_y, got) < 2e-4);
+            }
+        }
+
+        // Stacked-4 Dual-FP16 parity (4 slices: separate + contiguous outputs, both <8192 and >=8192)
+        for ([_]struct { m: usize, k: usize, rows: [4]usize }{
+            .{ .m = 6, .k = 512, .rows = .{ 256, 128, 131, 48 } },
+            .{ .m = 4, .k = 512, .rows = .{ 4096, 2048, 2048, 64 } },
+        }) |sc| {
+            const total_n = sc.rows[0] + sc.rows[1] + sc.rows[2] + sc.rows[3];
+            const x = try allocator.alloc(f32, sc.m * sc.k);
+            defer allocator.free(x);
+            fillDeterministicF32(x, 0xF700 + sc.m, 0.4);
+
+            var p: [4]int8.W8A8HadamardMatrix = undefined;
+            for (0..4) |si| {
+                const wf = try allocator.alloc(f32, sc.rows[si] * sc.k);
+                defer allocator.free(wf);
+                fillDeterministicF32(wf, 0xF710 + si, 0.35);
+                p[si] = try int8.packWeightsHint8Pc(allocator, wf, sc.rows[si], sc.k, seed);
+            }
+            defer for (0..4) |si| p[si].deinit();
+
+            var bank = try qwen38.gdn_metal.StackedHint8Bank.uploadFromHostPacked(&device, &.{ &p[0], &p[1], &p[2], &p[3] }, .shared);
+            defer bank.deinit();
+
+            var x_buf = try allocAndUploadF32(&device, x);
+            defer x_buf.deinit();
+            var x_dual = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(sc.k));
+            defer x_dual.deinit();
+            var out_sep: [4]metal.Buffer = undefined;
+            var out_ref: [4]metal.Buffer = undefined;
+            for (0..4) |si| {
+                out_sep[si] = try device.allocShared(sc.m * sc.rows[si] * @sizeOf(f32));
+                out_ref[si] = try device.allocShared(sc.m * sc.rows[si] * @sizeOf(f32));
+            }
+            defer for (0..4) |si| {
+                out_sep[si].deinit();
+                out_ref[si].deinit();
+            };
+            var out_contig = try device.allocShared(sc.m * total_n * @sizeOf(f32));
+            defer out_contig.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            try lib.encodeRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_dual), sc.m, sc.k, seed);
+            enc.memoryBarrier();
+            for (0..4) |si| {
+                const sv = bank.sliceAsW8A8(si);
+                try lib.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&x_dual), sv.weightsSlice(), sv.scalesSlice(), null, BufferSlice.whole(&out_ref[si]), sc.m, sc.rows[si], sc.k);
+            }
+            try lib.encodeMatmulI8DualFp16PcStacked4(
+                &enc,
+                BufferSlice.whole(&x_dual),
+                BufferSlice.whole(&bank.weights),
+                BufferSlice.whole(&bank.scales),
+                BufferSlice.whole(&out_sep[0]),
+                BufferSlice.whole(&out_sep[1]),
+                BufferSlice.whole(&out_sep[2]),
+                BufferSlice.whole(&out_sep[3]),
+                sc.m,
+                sc.k,
+                4,
+                sc.rows,
+                bank.scale_elem_offsets,
+                false,
+            );
+            try lib.encodeMatmulI8DualFp16PcStacked4(
+                &enc,
+                BufferSlice.whole(&x_dual),
+                BufferSlice.whole(&bank.weights),
+                BufferSlice.whole(&bank.scales),
+                BufferSlice.whole(&out_contig),
+                null,
+                null,
+                null,
+                sc.m,
+                sc.k,
+                4,
+                sc.rows,
+                bank.scale_elem_offsets,
+                true,
+            );
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dualfp16_stacked4_parity");
+
+            const h_contig = try out_contig.asSliceConst(f32);
+            var col_off: usize = 0;
+            for (0..4) |si| {
+                const h_ref = try out_ref[si].asSliceConst(f32);
+                const h_sep = try out_sep[si].asSliceConst(f32);
+                try testing.expect(maxAbsDiff(h_ref, h_sep) <= 1e-5);
+                for (0..sc.m) |r| {
+                    const row_ref = h_ref[r * sc.rows[si] .. (r + 1) * sc.rows[si]];
+                    const row_ctg = h_contig[r * total_n + col_off .. r * total_n + col_off + sc.rows[si]];
+                    try testing.expect(maxAbsDiff(row_ref, row_ctg) <= 1e-5);
+                }
+                col_off += sc.rows[si];
+            }
+        }
+    }
+
+    // Part C: Precision Showdown (FP64 oracle vs FP32 GEMV vs Dual-FP16 NAX vs Single-FP16 NAX vs W8A8-PC NAX)
+    // Includes 50x activation outliers + small channels to stress precision & KL drift on speculative verify!
+    {
+        const m: usize = 8;
+        const n: usize = 2048;
+        const k: usize = 2048;
+        const x = try allocator.alloc(f32, m * k);
+        defer allocator.free(x);
+        const w = try allocator.alloc(f32, n * k);
+        defer allocator.free(w);
+
+        fillDeterministicF32(x, 0xA501, 0.3);
+        fillDeterministicF32(w, 0xA502, 0.25);
+        for (0..m) |r| {
+            for (0..(k / 256)) |g| {
+                const base = r * k + g * 256;
+                x[base + 3] = if ((r & 1) == 0) 15.0 else -15.0; // 50x outlier
+                x[base + 91] = if ((r & 2) == 0) -12.0 else 12.0;
+            }
+        }
+
+        var packed_w = try int8.packWeightsHint8Pc(allocator, w, n, k, seed);
+        defer packed_w.deinit();
+        var dev_w = try int8.MetalW8A8HadamardMatrix.upload(&device, &packed_w, .shared);
+        defer dev_w.deinit();
+
+        const rot_x_f64 = try allocator.alloc(f64, m * k);
+        defer allocator.free(rot_x_f64);
+        rotateHint8CpuF64(x, rot_x_f64, m, k, seed);
+
+        const oracle_y = try allocator.alloc(f32, m * n);
+        defer allocator.free(oracle_y);
+        matmulHint8PcOracleF64(rot_x_f64, packed_w.data, packed_w.scales, null, oracle_y, m, n, k);
+
+        var x_buf = try allocAndUploadF32(&device, x);
+        defer x_buf.deinit();
+        var x_rot_buf = try device.allocShared(m * k * @sizeOf(f32));
+        defer x_rot_buf.deinit();
+        var x_f16_buf = try device.allocShared(16 * k * @sizeOf(f16));
+        defer x_f16_buf.deinit();
+        var x_dual_buf = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
+        defer x_dual_buf.deinit();
+        var x_i8_buf = try device.allocShared(16 * k * @sizeOf(i8));
+        defer x_i8_buf.deinit();
+        var x_sc_buf = try device.allocShared(16 * @sizeOf(f32));
+        defer x_sc_buf.deinit();
+
+        var out_gemv = try device.allocShared(m * n * @sizeOf(f32));
+        defer out_gemv.deinit();
+        var out_dual = try device.allocShared(m * n * @sizeOf(f32));
+        defer out_dual.deinit();
+        var out_f16 = try device.allocShared(m * n * @sizeOf(f32));
+        defer out_f16.deinit();
+        var out_w8a8 = try device.allocShared(m * n * @sizeOf(f32));
+        defer out_w8a8.deinit();
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try lib.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_rot_buf), m, k, seed);
+        try lib.encodeRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_dual_buf), m, k, seed);
+        try lib.encodeFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_sc_buf), m, k, seed);
+        enc.memoryBarrier();
+        try lib.encodeCastF32ToF16(&enc, BufferSlice.whole(&x_rot_buf), BufferSlice.whole(&x_f16_buf), m * k);
+        enc.memoryBarrier();
+        try lib.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&x_rot_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), null, BufferSlice.whole(&out_gemv), m, n, k);
+        try lib.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&x_dual_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), null, BufferSlice.whole(&out_dual), m, n, k);
+        try lib.encodeMatmulNaxPerRowF16(&enc, BufferSlice.whole(&x_f16_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), null, BufferSlice.whole(&out_f16), m, n, k);
+        try lib.encodeMatmulI8W8A8Pc(&enc, BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_sc_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), null, BufferSlice.whole(&out_w8a8), m, n, k);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "dualfp16_precision_showdown");
+
+        const h_gemv = try out_gemv.asSliceConst(f32);
+        const h_dual = try out_dual.asSliceConst(f32);
+        const h_f16 = try out_f16.asSliceConst(f32);
+        const h_w8a8 = try out_w8a8.asSliceConst(f32);
+
+        const gemv_max = maxAbsDiff(oracle_y, h_gemv);
+        const gemv_rel = relRmsError(oracle_y, h_gemv);
+        const gemv_cos = cosineSimilarity(oracle_y, h_gemv);
+        const gemv_kl = klDivergenceRowsF64(oracle_y, h_gemv, m, n);
+
+        const dual_max = maxAbsDiff(oracle_y, h_dual);
+        const dual_rel = relRmsError(oracle_y, h_dual);
+        const dual_cos = cosineSimilarity(oracle_y, h_dual);
+        const dual_kl = klDivergenceRowsF64(oracle_y, h_dual, m, n);
+
+        const f16_max = maxAbsDiff(oracle_y, h_f16);
+        const f16_rel = relRmsError(oracle_y, h_f16);
+        const f16_cos = cosineSimilarity(oracle_y, h_f16);
+        const f16_kl = klDivergenceRowsF64(oracle_y, h_f16, m, n);
+
+        const w8a8_max = maxAbsDiff(oracle_y, h_w8a8);
+        const w8a8_rel = relRmsError(oracle_y, h_w8a8);
+        const w8a8_cos = cosineSimilarity(oracle_y, h_w8a8);
+        const w8a8_kl = klDivergenceRowsF64(oracle_y, h_w8a8, m, n);
+
+        std.debug.print(
+            "\n[DUAL-FP16-1 Precision vs FP64 Oracle (M={d}, N={d}, K={d}, 50x outliers)]\n" ++
+                "  FP32-GEMV   : max_abs={e:.3}  rel_rms={e:.3}  cos={d:.10}  KL={e:.3}\n" ++
+                "  Dual-FP16   : max_abs={e:.3}  rel_rms={e:.3}  cos={d:.10}  KL={e:.3}\n" ++
+                "  Single-FP16 : max_abs={e:.3}  rel_rms={e:.3}  cos={d:.10}  KL={e:.3}\n" ++
+                "  W8A8-PC     : max_abs={e:.3}  rel_rms={e:.3}  cos={d:.10}  KL={e:.3}\n",
+            .{
+                m,        n,        k,
+                gemv_max, gemv_rel, gemv_cos, gemv_kl,
+                dual_max, dual_rel, dual_cos, dual_kl,
+                f16_max,  f16_rel,  f16_cos,  f16_kl,
+                w8a8_max, w8a8_rel, w8a8_cos, w8a8_kl,
+            },
+        );
+
+        try testing.expect(dual_rel < 1e-6);
+        try testing.expect(dual_rel < f16_rel * 0.01);
+        try testing.expect(dual_rel < w8a8_rel * 0.001);
+        try testing.expect(dual_kl < 1e-11);
+
+        // Verify end-to-end dispatchMatmulHint8PcDualFp16 matches Dual-FP16 output bit-exactly.
+        var out_e2e = try device.allocShared(m * n * @sizeOf(f32));
+        defer out_e2e.deinit();
+        var cmd2 = try device.beginCommandBuffer();
+        defer cmd2.deinit();
+        var enc2 = try cmd2.beginComputeEncoder();
+        try lib.dispatchMatmulHint8PcDualFp16(&enc2, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_dual_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), null, BufferSlice.whole(&out_e2e), m, n, k, seed);
+        enc2.end();
+        _ = try cmd2.commitAndWait(null, "dualfp16_e2e_dispatch");
+        const h_e2e = try out_e2e.asSliceConst(f32);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_dual, h_e2e));
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "DUAL-FP16-2: Live M5 Max GPU microbenchmark across M=1,2,3,4,6,8 and K,N in {2048,5120,6656,12288,17408}" {
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var lib = try int8.Int8KernelLib.init(&device);
+    defer lib.deinit();
+
+    if (!lib.hasDualFp16Nax() or !lib.hasW8A8PcNax() or !lib.hasNaxF16()) return;
+
+    const Shape = struct { n: usize, k: usize };
+    const shapes = [_]Shape{
+        .{ .n = 2048, .k = 2048 },
+        .{ .n = 5120, .k = 5120 },
+        .{ .n = 6656, .k = 5120 },
+        .{ .n = 5120, .k = 6656 },
+        .{ .n = 12288, .k = 5120 },
+        .{ .n = 17408, .k = 5120 },
+        .{ .n = 5120, .k = 17408 },
+        .{ .n = 151936, .k = 2048 },
+    };
+    const m_vals = [_]usize{ 1, 2, 3, 4, 6, 8 };
+
+    std.debug.print("\n=== DUAL-FP16-2 Live M5 Max Microbenchmark (GPU median us) ===\n", .{});
+    for (shapes) |sh| {
+        var x_f32 = try device.allocPrivate(8 * sh.k * @sizeOf(f32));
+        defer x_f32.deinit();
+        var x_rot = try device.allocPrivate(8 * sh.k * @sizeOf(f32));
+        defer x_rot.deinit();
+        var x_dual = try device.allocPrivate(int8.Int8KernelLib.dualFp16ScratchBytes(sh.k));
+        defer x_dual.deinit();
+        var x_f16 = try device.allocPrivate(16 * sh.k * @sizeOf(f16));
+        defer x_f16.deinit();
+        var x_i8 = try device.allocPrivate(16 * sh.k * @sizeOf(i8));
+        defer x_i8.deinit();
+        var x_sc = try device.allocPrivate(16 * @sizeOf(f32));
+        defer x_sc.deinit();
+        var w_i8 = try device.allocPrivate(sh.n * sh.k * @sizeOf(i8));
+        defer w_i8.deinit();
+        var w_sc = try device.allocPrivate(sh.n * @sizeOf(f32));
+        defer w_sc.deinit();
+        var out_buf = try device.allocPrivate(8 * sh.n * @sizeOf(f32));
+        defer out_buf.deinit();
+
+        std.debug.print("\nShape N={d}, K={d} (W={d:.1} MB):\n", .{ sh.n, sh.k, @as(f64, @floatFromInt(sh.n * sh.k)) / 1e6 });
+        for (m_vals) |m| {
+            const ops: u64 = 2 * @as(u64, m) * @as(u64, sh.n) * @as(u64, sh.k);
+            const bytes: u64 = @as(u64, sh.n) * sh.k + @as(u64, m) * sh.n * 4 + @as(u64, 2 * m) * sh.k * 2;
+
+            const r_sg8 = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeMatmulI8DualFp16PcSplitKSg8(enc, c.xd, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+                }
+            }.f, .{ .lib = &lib, .xd = BufferSlice.whole(&x_dual), .w = BufferSlice.whole(&w_i8), .ws = BufferSlice.whole(&w_sc), .out = BufferSlice.whole(&out_buf), .m = m, .n = sh.n, .k = sh.k }, ops, bytes, 4, 2, 7);
+
+            const r_sg4 = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeMatmulI8DualFp16PcSplitKSg4(enc, c.xd, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+                }
+            }.f, .{ .lib = &lib, .xd = BufferSlice.whole(&x_dual), .w = BufferSlice.whole(&w_i8), .ws = BufferSlice.whole(&w_sc), .out = BufferSlice.whole(&out_buf), .m = m, .n = sh.n, .k = sh.k }, ops, bytes, 4, 2, 7);
+
+            const r_128 = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeMatmulI8DualFp16PcNoSram(enc, c.xd, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+                }
+            }.f, .{ .lib = &lib, .xd = BufferSlice.whole(&x_dual), .w = BufferSlice.whole(&w_i8), .ws = BufferSlice.whole(&w_sc), .out = BufferSlice.whole(&out_buf), .m = m, .n = sh.n, .k = sh.k }, ops, bytes, 4, 2, 7);
+
+            const r_auto = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeMatmulI8DualFp16Pc(enc, c.xd, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+                }
+            }.f, .{ .lib = &lib, .xd = BufferSlice.whole(&x_dual), .w = BufferSlice.whole(&w_i8), .ws = BufferSlice.whole(&w_sc), .out = BufferSlice.whole(&out_buf), .m = m, .n = sh.n, .k = sh.k }, ops, bytes, 4, 2, 7);
+
+            const r_w8a8 = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeMatmulI8W8A8Pc(enc, c.xi, c.xs, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+                }
+            }.f, .{ .lib = &lib, .xi = BufferSlice.whole(&x_i8), .xs = BufferSlice.whole(&x_sc), .w = BufferSlice.whole(&w_i8), .ws = BufferSlice.whole(&w_sc), .out = BufferSlice.whole(&out_buf), .m = m, .n = sh.n, .k = sh.k }, ops, bytes, 4, 2, 7);
+
+            const r_f16 = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeMatmulNaxPerRowF16(enc, c.xf, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+                }
+            }.f, .{ .lib = &lib, .xf = BufferSlice.whole(&x_f16), .w = BufferSlice.whole(&w_i8), .ws = BufferSlice.whole(&w_sc), .out = BufferSlice.whole(&out_buf), .m = m, .n = sh.n, .k = sh.k }, ops, bytes, 4, 2, 7);
+
+            const r_gemv = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeGemvHint8PcPreRotated(enc, c.xr, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+                }
+            }.f, .{ .lib = &lib, .xr = BufferSlice.whole(&x_rot), .w = BufferSlice.whole(&w_i8), .ws = BufferSlice.whole(&w_sc), .out = BufferSlice.whole(&out_buf), .m = m, .n = sh.n, .k = sh.k }, ops, bytes, 4, 2, 7);
+
+            const r_prep = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeRotateHint8DualFp16(enc, c.xf, c.xd, c.m, c.k, int8.default_hadamard_seed);
+                }
+            }.f, .{ .lib = &lib, .xf = BufferSlice.whole(&x_f32), .xd = BufferSlice.whole(&x_dual), .m = m, .k = sh.k }, 1, @as(u64, m) * sh.k * 8, 4, 2, 7);
+
+            const r_qpc = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeFwhtQuantizeI8Pc(enc, c.xf, c.xi, c.xs, c.m, c.k, int8.default_hadamard_seed);
+                }
+            }.f, .{ .lib = &lib, .xf = BufferSlice.whole(&x_f32), .xi = BufferSlice.whole(&x_i8), .xs = BufferSlice.whole(&x_sc), .m = m, .k = sh.k }, 1, @as(u64, m) * sh.k * 5, 4, 2, 7);
+
+            std.debug.print(
+                "  M={d}: DualAuto={d:>6.1}us ({d:>5.1} GB/s) [sg8={d:>5.1} sg4={d:>5.1} 16x128={d:>5.1}] | W8A8-PC={d:>6.1}us | F16-NAX={d:>6.1}us | GEMV-F32={d:>6.1}us | prep={d:>4.1}us (qpc={d:>4.1}us)\n",
+                .{
+                    m,
+                    r_auto.median_us,
+                    r_auto.gb_s,
+                    r_sg8.median_us,
+                    r_sg4.median_us,
+                    r_128.median_us,
+                    r_w8a8.median_us,
+                    r_f16.median_us,
+                    r_gemv.median_us,
+                    r_prep.median_us,
+                    r_qpc.median_us,
+                },
+            );
+            try testing.expect(r_auto.median_us > 0.0);
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}

@@ -1738,6 +1738,347 @@ kernel void residual_add_rmsnorm_rotate_hint8_b256_f32(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7b. Dual-FP16 (hi + lo) Activation-Split Prep Kernels (M = 1..8)
+//     Splits each FP32 value into two IEEE-754 half values (~22-bit mantissa):
+//       x_hi = half(clamp(x, -65504, 65504))
+//       x_lo = half((x_clamped - float(x_hi)) * 2048.0f)
+//     Scaling the residual by 2^11 = 2048 keeps x_lo in the exact same normal
+//     FP16 exponent range as x_hi across [2^-14, 65504], avoiding FP16 subnormal
+//     precision loss and FTZ truncation with zero overflow risk.
+//     Layout: out_dual [2*M, K] (recommended allocation [16, K] for static NAX
+//     slices), with x_hi in rows 0..M-1 and x_lo in rows M..2*M-1.
+// ---------------------------------------------------------------------------
+
+static constant constexpr float DUAL_FP16_LO_SCALE = 2048.0f;
+static constant constexpr float DUAL_FP16_LO_INV_SCALE = 0.00048828125f; // 2^-11 exact
+
+static inline void split_dualfp16_f4(float4 v, thread half4& out_hi, thread half4& out_lo) {
+    const float4 vc = clamp(v, -65504.0f, 65504.0f);
+    const half4 hi = half4(vc);
+    const float4 rem = vc - float4(hi);
+    out_hi = hi;
+    out_lo = half4(rem * DUAL_FP16_LO_SCALE);
+}
+
+static inline void store_dualfp16_v8(
+    thread const float (&v)[8],
+    device half* out_dual,
+    uint row,
+    uint m,
+    uint k,
+    uint col_base
+) {
+    half4 hi0, lo0, hi1, lo1;
+    split_dualfp16_f4(float4(v[0], v[1], v[2], v[3]), hi0, lo0);
+    split_dualfp16_f4(float4(v[4], v[5], v[6], v[7]), hi1, lo1);
+    const size_t hi_off = (size_t)row * (size_t)k + (size_t)col_base;
+    const size_t lo_off = (size_t)(m + row) * (size_t)k + (size_t)col_base;
+    *(device packed_half4*)(out_dual + hi_off) = packed_half4(hi0);
+    *(device packed_half4*)(out_dual + hi_off + 4u) = packed_half4(hi1);
+    *(device packed_half4*)(out_dual + lo_off) = packed_half4(lo0);
+    *(device packed_half4*)(out_dual + lo_off + 4u) = packed_half4(lo1);
+}
+
+// Pack FP32 activations [M, K] (pre-rotated or plain) into Dual-FP16 [2*M, K] (M = 1..8).
+kernel void pack_dualfp16_f32(
+    device const float* x [[buffer(0)]],
+    device half* out_dual [[buffer(1)]],
+    constant LinearW8A8Params& params [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint row = gid.y;
+    if (row >= params.m || params.m > 8u) {
+        return;
+    }
+    const uint col = gid.x * 4u;
+    if (col >= params.k) {
+        return;
+    }
+    const size_t src_off = (size_t)row * (size_t)params.k + (size_t)col;
+    const size_t lo_off = (size_t)(params.m + row) * (size_t)params.k + (size_t)col;
+    if (col + 4u <= params.k) {
+        const float4 xv = float4(*(device const packed_float4*)(x + src_off));
+        half4 hi, lo;
+        split_dualfp16_f4(xv, hi, lo);
+        *(device packed_half4*)(out_dual + src_off) = packed_half4(hi);
+        *(device packed_half4*)(out_dual + lo_off) = packed_half4(lo);
+    } else {
+        for (uint j = 0u; col + j < params.k; ++j) {
+            const float vc = clamp(x[src_off + j], -65504.0f, 65504.0f);
+            const half hi = half(vc);
+            const half lo = half((vc - float(hi)) * DUAL_FP16_LO_SCALE);
+            out_dual[src_off + j] = hi;
+            out_dual[lo_off + j] = lo;
+        }
+    }
+}
+
+// Fused signed 256-pt FWHT rotation + Dual-FP16 packing (FP32 -> [2*M, K] half) in ONE dispatch.
+kernel void rotate_hint8_dualfp16_f32(
+    device const float* x [[buffer(0)]],
+    device half* out_dual [[buffer(1)]],
+    constant LinearW8A8Params& params [[buffer(2)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint g = tg_id.x;
+    const uint row = tg_id.y * simd_groups + simd_id;
+    if (g >= params.num_blocks || row >= params.m || params.m > 8u) {
+        return;
+    }
+
+    const uint col_base = g * 256u + simd_lane * 8u;
+    const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
+    const float4 a4 = float4(*(device const packed_float4*)(x + off));
+    const float4 b4 = float4(*(device const packed_float4*)(x + off + 4u));
+
+    float v[8] = {
+        a4.x * hadamard_sign_f32(col_base + 0u, params.seed),
+        a4.y * hadamard_sign_f32(col_base + 1u, params.seed),
+        a4.z * hadamard_sign_f32(col_base + 2u, params.seed),
+        a4.w * hadamard_sign_f32(col_base + 3u, params.seed),
+        b4.x * hadamard_sign_f32(col_base + 4u, params.seed),
+        b4.y * hadamard_sign_f32(col_base + 5u, params.seed),
+        b4.z * hadamard_sign_f32(col_base + 6u, params.seed),
+        b4.w * hadamard_sign_f32(col_base + 7u, params.seed),
+    };
+
+    fwht256_in_register(v, simd_lane);
+    store_dualfp16_v8(v, out_dual, row, params.m, params.k, col_base);
+}
+
+// Fused RMSNorm + signed 256-pt FWHT + Dual-FP16 packing (FP32 -> [2*M, K] half) in ONE dispatch.
+kernel void rmsnorm_rotate_hint8_dualfp16_f32(
+    device const float* x [[buffer(0)]],
+    device const float* norm_w [[buffer(1)]],
+    device half* out_dual [[buffer(2)]],
+    constant RmsNormFwhtParams& params [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint row = tg_id;
+    if (row >= params.m || params.m > 8u) {
+        return;
+    }
+
+    threadgroup float sg_partials[32];
+    device const float* x_row = x + (size_t)row * (size_t)params.k;
+
+    float sum_sq = 0.0f;
+    const uint k_vec4 = params.k >> 2;
+    device const float4* x4 = reinterpret_cast<device const float4*>(x_row);
+    for (uint i = tid; i < k_vec4; i += tg_size) {
+        const float4 xv = x4[i];
+        sum_sq += dot(xv, xv);
+    }
+    const float sg_sum = simd_sum(sum_sq);
+    if (simd_lane == 0u) {
+        sg_partials[simd_id] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float lane_val = (simd_lane < simd_groups) ? sg_partials[simd_lane] : 0.0f;
+        const float total_sq = simd_sum(lane_val);
+        if (simd_lane == 0u) {
+            const float mean_sq = precise::divide(total_sq, float(params.k));
+            sg_partials[0] = precise::divide(1.0f, sqrt(mean_sq + params.eps));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_rms = sg_partials[0];
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const float4 xa = float4(*(device const packed_float4*)(x_row + col_base));
+        const float4 xb = float4(*(device const packed_float4*)(x_row + col_base + 4u));
+        const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+        const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+        const float4 na = xa * inv_rms * wa;
+        const float4 nb = xb * inv_rms * wb;
+
+        float v[8] = {
+            na.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            na.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            na.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            na.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            nb.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            nb.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            nb.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            nb.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
+        store_dualfp16_v8(v, out_dual, row, params.m, params.k, col_base);
+    }
+}
+
+// Fused Residual-Add + RMSNorm + signed 256-pt FWHT + Dual-FP16 packing in ONE dispatch.
+kernel void residual_add_rmsnorm_rotate_hint8_dualfp16_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* norm_w [[buffer(2)]],
+    device float* residual_out [[buffer(3)]],
+    device half* out_dual [[buffer(4)]],
+    constant RmsNormFwhtParams& params [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint row = tg_id;
+    if (row >= params.m || params.m > 8u) {
+        return;
+    }
+
+    threadgroup float sg_partials[32];
+    const size_t row_off = (size_t)row * (size_t)params.k;
+    device const float* a_row = a + row_off;
+    device const float* b_row = b + row_off;
+    device float* res_row = residual_out + row_off;
+
+    float sum_sq = 0.0f;
+    const uint k_vec4 = params.k >> 2;
+    device const float4* a4 = reinterpret_cast<device const float4*>(a_row);
+    device const float4* b4 = reinterpret_cast<device const float4*>(b_row);
+    device float4* r4 = reinterpret_cast<device float4*>(res_row);
+    for (uint i = tid; i < k_vec4; i += tg_size) {
+        const float4 hv = a4[i] + b4[i];
+        r4[i] = hv;
+        sum_sq += dot(hv, hv);
+    }
+    const float sg_sum = simd_sum(sum_sq);
+    if (simd_lane == 0u) {
+        sg_partials[simd_id] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float lane_val = (simd_lane < simd_groups) ? sg_partials[simd_lane] : 0.0f;
+        const float total_sq = simd_sum(lane_val);
+        if (simd_lane == 0u) {
+            const float mean_sq = precise::divide(total_sq, float(params.k));
+            sg_partials[0] = precise::divide(1.0f, sqrt(mean_sq + params.eps));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    const float inv_rms = sg_partials[0];
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const float4 xa = float4(*(device const packed_float4*)(res_row + col_base));
+        const float4 xb = float4(*(device const packed_float4*)(res_row + col_base + 4u));
+        const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+        const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+        const float4 na = xa * inv_rms * wa;
+        const float4 nb = xb * inv_rms * wb;
+
+        float v[8] = {
+            na.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            na.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            na.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            na.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            nb.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            nb.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            nb.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            nb.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
+        store_dualfp16_v8(v, out_dual, row, params.m, params.k, col_base);
+    }
+}
+
+// Fused SiLU(gate) * up + signed 256-pt FWHT + Dual-FP16 packing in ONE dispatch.
+kernel void silu_mul_rotate_hint8_dualfp16_f32(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device half* out_dual [[buffer(2)]],
+    constant LinearW8A8Params& params [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint g = tg_id.x;
+    const uint row = tg_id.y * simd_groups + simd_id;
+    if (g >= params.num_blocks || row >= params.m || params.m > 8u) {
+        return;
+    }
+
+    const uint col_base = g * 256u + simd_lane * 8u;
+    const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
+    const float4 g0 = float4(*(device const packed_float4*)(gate + off));
+    const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
+    const float4 u0 = float4(*(device const packed_float4*)(up + off));
+    const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
+
+    const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
+    const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+
+    float v[8] = {
+        s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
+        s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
+        s0.z * hadamard_sign_f32(col_base + 2u, params.seed),
+        s0.w * hadamard_sign_f32(col_base + 3u, params.seed),
+        s1.x * hadamard_sign_f32(col_base + 4u, params.seed),
+        s1.y * hadamard_sign_f32(col_base + 5u, params.seed),
+        s1.z * hadamard_sign_f32(col_base + 6u, params.seed),
+        s1.w * hadamard_sign_f32(col_base + 7u, params.seed),
+    };
+
+    fwht256_in_register(v, simd_lane);
+    store_dualfp16_v8(v, out_dual, row, params.m, params.k, col_base);
+}
+
+// Fused x * sigmoid(gate) + signed 256-pt FWHT + Dual-FP16 packing in ONE dispatch.
+kernel void sigmoid_gate_rotate_hint8_dualfp16_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device half* out_dual [[buffer(2)]],
+    constant LinearW8A8Params& params [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint g = tg_id.x;
+    const uint row = tg_id.y * simd_groups + simd_id;
+    if (g >= params.num_blocks || row >= params.m || params.m > 8u) {
+        return;
+    }
+
+    const uint col_base = g * 256u + simd_lane * 8u;
+    const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
+    const float4 x0 = float4(*(device const packed_float4*)(x + off));
+    const float4 x1 = float4(*(device const packed_float4*)(x + off + 4u));
+    const float4 g0 = float4(*(device const packed_float4*)(gate + off));
+    const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
+    const float4 s0 = x0 * precise::divide(1.0f, 1.0f + exp(-g0));
+    const float4 s1 = x1 * precise::divide(1.0f, 1.0f + exp(-g1));
+
+    float v[8] = {
+        s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
+        s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
+        s0.z * hadamard_sign_f32(col_base + 2u, params.seed),
+        s0.w * hadamard_sign_f32(col_base + 3u, params.seed),
+        s1.x * hadamard_sign_f32(col_base + 4u, params.seed),
+        s1.y * hadamard_sign_f32(col_base + 5u, params.seed),
+        s1.z * hadamard_sign_f32(col_base + 6u, params.seed),
+        s1.w * hadamard_sign_f32(col_base + 7u, params.seed),
+    };
+
+    fwht256_in_register(v, simd_lane);
+    store_dualfp16_v8(v, out_dual, row, params.m, params.k, col_base);
+}
+
 // Hardened in-register 256-point signed FWHT + symmetric [-127, 127] block quantization.
 kernel void fwht_quantize_i8_b256_f32(
     device const float* x [[buffer(0)]],
@@ -7995,6 +8336,575 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_f32(
 ) {
     matmul_i8_w8a8_nax_pc_narrow_stacked4_nosram_impl<32>(
         x_i8, x_scales, w_stacked, s_stacked, out0, out1, out2, out3, params, tg_id, simd_lane, simd_id);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Dual-FP16 (hi + lo) Exact Small-M (M = 1..8) HINT8-PC / Per-Row INT8 NAX
+//    Packs x_hi in rows 0..M-1 and scaled x_lo in rows M..2*M-1 inside a single
+//    TILE_M = 16 half x int8 -> float matmul2d tile:
+//      - 0% extra weight DRAM reads (weights read once)
+//      - 0% extra NAX tiles (x_lo rides in unused rows M..15)
+//      - 0% extra VRAM weight duplication (consumes existing HINT8-PC int8)
+//      - FP32-grade (~1e-7 relative error) activation accuracy on M = 1..8
+// ---------------------------------------------------------------------------
+
+template <bool ADD_RESIDUAL, uint NUM_SGS, int BLOCK_K = 128>
+static inline void matmul_i8_dualfp16_nax_pc_16x32_impl(
+    device const half* x_dual,
+    device const int8_t* w_i8,
+    device const float* w_scales,
+    device const float* bias,
+    device const float* residual,
+    device float* out,
+    constant LinearW8A8Params& params,
+    threadgroup float* tg_partials,
+    uint2 tg_id,
+    uint tid,
+    uint simd_lane,
+    uint simd_id
+) {
+    constexpr int TILE_M = 16;
+    constexpr int TILE_N = 32;
+    constexpr uint TILE_ELEMS = 16u * 32u;
+
+    const uint m_u = params.m;
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (m_u == 0u || m_u > 8u || block_n >= N || K <= 0) {
+        return;
+    }
+
+    const bool has_bias_flag = (params.has_bias & 1u) != 0u;
+    const bool x_padded_flag = (params.has_bias & 2u) != 0u;
+    const int M_dual = static_cast<int>(m_u * 2u);
+    const int M_eff = x_padded_flag ? TILE_M : M_dual;
+
+    const uint num_full = params.k / static_cast<uint>(BLOCK_K);
+    const uint k_rem = params.k - num_full * static_cast<uint>(BLOCK_K);
+    const bool sg_has_tail = (k_rem > 0u) && (simd_id == (num_full % NUM_SGS));
+    const bool sg_active = (simd_id < num_full) || sg_has_tail;
+
+    threadgroup float* sg_dst = tg_partials + simd_id * TILE_ELEMS;
+
+    if (sg_active) {
+        constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+            TILE_M, TILE_N, BLOCK_K, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+        constexpr auto desc_mac = mpp::tensor_ops::matmul2d_descriptor(
+            TILE_M, TILE_N, BLOCK_K, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroup> op_mul;
+        mpp::tensor_ops::matmul2d<desc_mac, execution_simdgroup> op_mac;
+
+        if (M_eff == TILE_M && block_n + TILE_N <= N && k_rem == 0u) {
+            auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device half*>(x_dual), dextents<int32_t, 2>(K, TILE_M));
+            auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+            auto sA0 = tA.template slice<BLOCK_K, TILE_M>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), 0);
+            auto sB0 = tB.template slice<BLOCK_K, TILE_N>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), block_n);
+            auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+            op_mul.run(sA0, sB0, cT);
+            for (uint g = simd_id + NUM_SGS; g < num_full; g += NUM_SGS) {
+                const int k0 = static_cast<int>(g * static_cast<uint>(BLOCK_K));
+                auto sA = tA.template slice<BLOCK_K, TILE_M>(k0, 0);
+                auto sB = tB.template slice<BLOCK_K, TILE_N>(k0, block_n);
+                op_mac.run(sA, sB, cT);
+            }
+            auto tPart = tensor<threadgroup float, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
+                sg_dst, extents<int32_t, TILE_N, TILE_M>());
+            cT.store(tPart);
+        } else {
+            constexpr auto desc_dyn_mul = mpp::tensor_ops::matmul2d_descriptor(
+                TILE_M, TILE_N, static_cast<int>(dynamic_extent), false, true, false,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+            constexpr auto desc_dyn_mac = mpp::tensor_ops::matmul2d_descriptor(
+                TILE_M, TILE_N, static_cast<int>(dynamic_extent), false, true, false,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            mpp::tensor_ops::matmul2d<desc_dyn_mul, execution_simdgroup> op_dyn_mul;
+            mpp::tensor_ops::matmul2d<desc_dyn_mac, execution_simdgroup> op_dyn_mac;
+
+            if (simd_id < num_full) {
+                const size_t k0_init = (size_t)simd_id * (size_t)BLOCK_K;
+                auto tA0 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device half*>(x_dual + k0_init), dextents<int32_t, 2>(BLOCK_K, M_dual), array<int32_t, 2>{1, K});
+                auto tB0 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device int8_t*>(w_i8 + k0_init), dextents<int32_t, 2>(BLOCK_K, N), array<int32_t, 2>{1, K});
+                auto mA0 = tA0.slice(0, 0);
+                auto mB0 = tB0.slice(0, block_n);
+                auto cT = op_mul.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+                op_mul.run(mA0, mB0, cT);
+                for (uint g = simd_id + NUM_SGS; g < num_full; g += NUM_SGS) {
+                    const size_t k0 = (size_t)g * (size_t)BLOCK_K;
+                    auto tAg = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                        const_cast<device half*>(x_dual + k0), dextents<int32_t, 2>(BLOCK_K, M_dual), array<int32_t, 2>{1, K});
+                    auto tBg = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                        const_cast<device int8_t*>(w_i8 + k0), dextents<int32_t, 2>(BLOCK_K, N), array<int32_t, 2>{1, K});
+                    auto mA = tAg.slice(0, 0);
+                    auto mB = tBg.slice(0, block_n);
+                    op_mac.run(mA, mB, cT);
+                }
+                if (sg_has_tail) {
+                    const size_t k_tail = (size_t)num_full * (size_t)BLOCK_K;
+                    auto tAt = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                        const_cast<device half*>(x_dual + k_tail), dextents<int32_t, 2>(static_cast<int>(k_rem), M_dual), array<int32_t, 2>{1, K});
+                    auto tBt = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                        const_cast<device int8_t*>(w_i8 + k_tail), dextents<int32_t, 2>(static_cast<int>(k_rem), N), array<int32_t, 2>{1, K});
+                    auto mAt = tAt.slice(0, 0);
+                    auto mBt = tBt.slice(0, block_n);
+                    op_dyn_mac.run(mAt, mBt, cT);
+                }
+                const uint16_t cap = cT.get_capacity();
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const uint r = static_cast<uint>(idx[1]);
+                        const uint c = static_cast<uint>(idx[0]);
+                        if (r < 16u && c < 32u) sg_dst[r * 32u + c] = cT[i];
+                    }
+                }
+            } else {
+                const size_t k_tail = (size_t)num_full * (size_t)BLOCK_K;
+                auto tAt = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device half*>(x_dual + k_tail), dextents<int32_t, 2>(static_cast<int>(k_rem), M_dual), array<int32_t, 2>{1, K});
+                auto tBt = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device int8_t*>(w_i8 + k_tail), dextents<int32_t, 2>(static_cast<int>(k_rem), N), array<int32_t, 2>{1, K});
+                auto mAt = tAt.slice(0, 0);
+                auto mBt = tBt.slice(0, block_n);
+                auto cT = op_dyn_mul.template get_destination_cooperative_tensor<decltype(mAt), decltype(mBt), float>();
+                op_dyn_mul.run(mAt, mBt, cT);
+                const uint16_t cap = cT.get_capacity();
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const uint r = static_cast<uint>(idx[1]);
+                        const uint c = static_cast<uint>(idx[0]);
+                        if (r < 16u && c < 32u) sg_dst[r * 32u + c] = cT[i];
+                    }
+                }
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = simd_lane; i < TILE_ELEMS; i += 32u) {
+            sg_dst[i] = 0.0f;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col = tid & 31u;
+    const uint row0 = tid >> 5;
+    const uint gn = static_cast<uint>(block_n) + col;
+    if (gn < params.n) {
+        const float ws = w_scales[gn];
+        const float b = has_bias_flag ? bias[gn] : 0.0f;
+        constexpr uint ROW_ITERS = (NUM_SGS == 8u) ? 1u : 2u;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < ROW_ITERS; ++it) {
+            const uint r = row0 + it * NUM_SGS;
+            if (r < m_u) {
+                const uint off_hi = r * 32u + col;
+                const uint off_lo = (r + m_u) * 32u + col;
+                float y_hi = (tg_partials[0u * TILE_ELEMS + off_hi] + tg_partials[1u * TILE_ELEMS + off_hi]) +
+                             (tg_partials[2u * TILE_ELEMS + off_hi] + tg_partials[3u * TILE_ELEMS + off_hi]);
+                float y_lo = (tg_partials[0u * TILE_ELEMS + off_lo] + tg_partials[1u * TILE_ELEMS + off_lo]) +
+                             (tg_partials[2u * TILE_ELEMS + off_lo] + tg_partials[3u * TILE_ELEMS + off_lo]);
+                if (NUM_SGS == 8u) {
+                    y_hi += (tg_partials[4u * TILE_ELEMS + off_hi] + tg_partials[5u * TILE_ELEMS + off_hi]) +
+                            (tg_partials[6u * TILE_ELEMS + off_hi] + tg_partials[7u * TILE_ELEMS + off_hi]);
+                    y_lo += (tg_partials[4u * TILE_ELEMS + off_lo] + tg_partials[5u * TILE_ELEMS + off_lo]) +
+                            (tg_partials[6u * TILE_ELEMS + off_lo] + tg_partials[7u * TILE_ELEMS + off_lo]);
+                }
+                const size_t out_idx = (size_t)r * (size_t)params.n + (size_t)gn;
+                const float val = fma(y_lo, DUAL_FP16_LO_INV_SCALE, y_hi) * ws + b;
+                out[out_idx] = ADD_RESIDUAL ? (residual[out_idx] + val) : val;
+            }
+        }
+    }
+}
+
+kernel void matmul_i8_dualfp16_nax_pc_16x32_sg8_f32(
+    device const half* x_dual [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearW8A8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tg_partials[8u * 16u * 32u];
+    matmul_i8_dualfp16_nax_pc_16x32_impl<false, 8u, 128>(
+        x_dual, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
+}
+
+kernel void matmul_i8_dualfp16_nax_pc_16x32_sg4_f32(
+    device const half* x_dual [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearW8A8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tg_partials[4u * 16u * 32u];
+    matmul_i8_dualfp16_nax_pc_16x32_impl<false, 4u, 128>(
+        x_dual, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
+}
+
+kernel void matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32(
+    device const half* x_dual [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* residual [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tg_partials[8u * 16u * 32u];
+    matmul_i8_dualfp16_nax_pc_16x32_impl<true, 8u, 128>(
+        x_dual, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
+}
+
+kernel void matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32(
+    device const half* x_dual [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* residual [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tg_partials[4u * 16u * 32u];
+    matmul_i8_dualfp16_nax_pc_16x32_impl<true, 4u, 128>(
+        x_dual, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
+}
+
+// Per-SG dynamic_extent 16x128 (4 SGs x 16x32) Dual-FP16 NAX with ZERO cross-SG barriers.
+// Each SG pipelines the full K loop natively inside MPP and combines (hi, lo) in its private
+// 2 KiB threadgroup slice using only a local simdgroup_barrier + coalesced 128B float stores.
+kernel void matmul_i8_dualfp16_nax_pc_16x128_f32(
+    device const half* x_dual [[buffer(0)]],
+    device const int8_t* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearW8A8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr int TILE_M = 16;
+    constexpr int TILE_N = 128;
+    constexpr int SG_N = 32;
+    constexpr uint SG_ELEMS = 16u * 32u;
+
+    const uint m_u = params.m;
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N + static_cast<int>(simd_id) * SG_N;
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (m_u == 0u || m_u > 8u || block_n >= N || K <= 0) {
+        return;
+    }
+
+    const bool has_bias_flag = (params.has_bias & 1u) != 0u;
+    const bool x_padded_flag = (params.has_bias & 2u) != 0u;
+    const int M_dual = static_cast<int>(m_u * 2u);
+    const int M_eff = x_padded_flag ? TILE_M : M_dual;
+
+    constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M, SG_N, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+    threadgroup float tg_stage[4u * SG_ELEMS];
+    threadgroup float* sg_dst = tg_stage + simd_id * SG_ELEMS;
+
+    if (M_eff == TILE_M && block_n + SG_N <= N) {
+        auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device half*>(x_dual), dextents<int32_t, 2>(K, TILE_M));
+        auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, 0);
+        auto sB = tB.template slice<dynamic_extent, SG_N>(0, block_n);
+        auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        op_full.run(sA, sB, cT);
+        auto tSG = tensor<threadgroup float, extents<int32_t, SG_N, TILE_M>, tensor_inline>(
+            sg_dst, extents<int32_t, SG_N, TILE_M>());
+        cT.store(tSG);
+    } else {
+        auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device half*>(x_dual), dextents<int32_t, 2>(K, M_dual));
+        auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+        auto mA = tA.slice(0, 0);
+        auto mB = tB.slice(0, block_n);
+        auto cT = op_full.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        op_full.run(mA, mB, cT);
+        const uint16_t cap = cT.get_capacity();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint r = static_cast<uint>(idx[1]);
+                const uint c = static_cast<uint>(idx[0]);
+                if (r < 16u && c < 32u) sg_dst[r * 32u + c] = cT[i];
+            }
+        }
+    }
+
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint gn = static_cast<uint>(block_n) + simd_lane;
+    if (gn < params.n) {
+        const float ws = w_scales[gn];
+        const float b = has_bias_flag ? bias[gn] : 0.0f;
+        for (uint r = 0u; r < m_u; ++r) {
+            const float y_hi = sg_dst[r * 32u + simd_lane];
+            const float y_lo = sg_dst[(r + m_u) * 32u + simd_lane];
+            out[(size_t)r * (size_t)params.n + (size_t)gn] =
+                fma(y_lo, DUAL_FP16_LO_INV_SCALE, y_hi) * ws + b;
+        }
+    }
+}
+
+// Stacked-4 Dual-FP16 NAX (`[q; k; v]`, `[gate; up]`, `[qkv; z; a; b]`): 16x32 Split-K
+template <uint NUM_SGS, int BLOCK_K = 128>
+static inline void matmul_i8_dualfp16_nax_pc_stacked4_16x32_impl(
+    device const half* x_dual,
+    device const int8_t* w_stacked,
+    device const float* s_stacked,
+    device float* out0,
+    device float* out1,
+    device float* out2,
+    device float* out3,
+    constant StackedHint8Params& params,
+    threadgroup float* tg_partials,
+    uint2 tg_id,
+    uint tid,
+    uint simd_lane,
+    uint simd_id
+) {
+    constexpr int TILE_M = 16;
+    constexpr int TILE_N = 32;
+    constexpr uint TILE_ELEMS = 16u * 32u;
+
+    const uint m_u = params.m;
+    const uint n0_lim = params.slice_rows[0];
+    const uint n1_lim = n0_lim + ((params.num_slices > 1u) ? params.slice_rows[1] : 0u);
+    const uint n2_lim = n1_lim + ((params.num_slices > 2u) ? params.slice_rows[2] : 0u);
+    const uint total_n = n2_lim + ((params.num_slices > 3u) ? params.slice_rows[3] : 0u);
+
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
+    const int N = static_cast<int>(total_n);
+    const int K = static_cast<int>(params.k);
+    if (m_u == 0u || m_u > 8u || block_n >= N || K <= 0) {
+        return;
+    }
+
+    const bool contiguous_out = (params.out_mode & 1u) != 0u;
+    const bool x_padded_flag = (params.out_mode & 2u) != 0u;
+    const int M_dual = static_cast<int>(m_u * 2u);
+    const int M_eff = x_padded_flag ? TILE_M : M_dual;
+    const uint num_k_tiles = params.k / static_cast<uint>(BLOCK_K);
+
+    threadgroup float* sg_dst = tg_partials + simd_id * TILE_ELEMS;
+
+    if (simd_id < num_k_tiles) {
+        constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+            TILE_M, TILE_N, BLOCK_K, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+        constexpr auto desc_mac = mpp::tensor_ops::matmul2d_descriptor(
+            TILE_M, TILE_N, BLOCK_K, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroup> op_mul;
+        mpp::tensor_ops::matmul2d<desc_mac, execution_simdgroup> op_mac;
+
+        if (M_eff == TILE_M && block_n + TILE_N <= N) {
+            auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device half*>(x_dual), dextents<int32_t, 2>(K, TILE_M));
+            auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device int8_t*>(w_stacked), dextents<int32_t, 2>(K, N));
+            auto sA0 = tA.template slice<BLOCK_K, TILE_M>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), 0);
+            auto sB0 = tB.template slice<BLOCK_K, TILE_N>(static_cast<int>(simd_id * static_cast<uint>(BLOCK_K)), block_n);
+            auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+            op_mul.run(sA0, sB0, cT);
+            for (uint g = simd_id + NUM_SGS; g < num_k_tiles; g += NUM_SGS) {
+                const int k0 = static_cast<int>(g * static_cast<uint>(BLOCK_K));
+                auto sA = tA.template slice<BLOCK_K, TILE_M>(k0, 0);
+                auto sB = tB.template slice<BLOCK_K, TILE_N>(k0, block_n);
+                op_mac.run(sA, sB, cT);
+            }
+            auto tPart = tensor<threadgroup float, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
+                sg_dst, extents<int32_t, TILE_N, TILE_M>());
+            cT.store(tPart);
+        } else {
+            const size_t k0_init = (size_t)simd_id * (size_t)BLOCK_K;
+            auto tA0 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device half*>(x_dual + k0_init), dextents<int32_t, 2>(BLOCK_K, M_dual), array<int32_t, 2>{1, K});
+            auto tB0 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device int8_t*>(w_stacked + k0_init), dextents<int32_t, 2>(BLOCK_K, N), array<int32_t, 2>{1, K});
+            auto mA0 = tA0.slice(0, 0);
+            auto mB0 = tB0.slice(0, block_n);
+            auto cT = op_mul.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+            op_mul.run(mA0, mB0, cT);
+            for (uint g = simd_id + NUM_SGS; g < num_k_tiles; g += NUM_SGS) {
+                const size_t k0 = (size_t)g * (size_t)BLOCK_K;
+                auto tAg = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device half*>(x_dual + k0), dextents<int32_t, 2>(BLOCK_K, M_dual), array<int32_t, 2>{1, K});
+                auto tBg = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device int8_t*>(w_stacked + k0), dextents<int32_t, 2>(BLOCK_K, N), array<int32_t, 2>{1, K});
+                auto mA = tAg.slice(0, 0);
+                auto mB = tBg.slice(0, block_n);
+                op_mac.run(mA, mB, cT);
+            }
+            const uint16_t cap = cT.get_capacity();
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint r = static_cast<uint>(idx[1]);
+                    const uint c = static_cast<uint>(idx[0]);
+                    if (r < 16u && c < 32u) sg_dst[r * 32u + c] = cT[i];
+                }
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = simd_lane; i < TILE_ELEMS; i += 32u) {
+            sg_dst[i] = 0.0f;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col = tid & 31u;
+    const uint row0 = tid >> 5;
+    const uint u_block_n = static_cast<uint>(block_n);
+    const uint gn = u_block_n + col;
+    constexpr uint ROW_ITERS = (NUM_SGS == 8u) ? 1u : 2u;
+
+    uint s_idx = 0u;
+    uint slice_start = 0u;
+    if (u_block_n < n0_lim) { s_idx = 0u; slice_start = 0u; }
+    else if (u_block_n < n1_lim) { s_idx = 1u; slice_start = n0_lim; }
+    else if (u_block_n < n2_lim) { s_idx = 2u; slice_start = n1_lim; }
+    else { s_idx = 3u; slice_start = n2_lim; }
+    const uint slice_n = params.slice_rows[s_idx];
+    const uint local_block_n = u_block_n - slice_start;
+    const bool single_slice_interior = (local_block_n + static_cast<uint>(TILE_N) <= slice_n);
+
+    if (single_slice_interior) {
+        const float ws = s_stacked[(size_t)params.scale_offsets[s_idx] + (size_t)(local_block_n + col)];
+        device float* dst = contiguous_out
+            ? out0
+            : ((s_idx == 0u) ? out0 : ((s_idx == 1u) ? out1 : ((s_idx == 2u) ? out2 : out3)));
+        const uint dst_col = contiguous_out ? gn : (local_block_n + col);
+        const uint dst_stride = contiguous_out ? total_n : slice_n;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < ROW_ITERS; ++it) {
+            const uint r = row0 + it * NUM_SGS;
+            if (r < m_u) {
+                const uint off_hi = r * 32u + col;
+                const uint off_lo = (r + m_u) * 32u + col;
+                float y_hi = (tg_partials[0u * TILE_ELEMS + off_hi] + tg_partials[1u * TILE_ELEMS + off_hi]) +
+                             (tg_partials[2u * TILE_ELEMS + off_hi] + tg_partials[3u * TILE_ELEMS + off_hi]);
+                float y_lo = (tg_partials[0u * TILE_ELEMS + off_lo] + tg_partials[1u * TILE_ELEMS + off_lo]) +
+                             (tg_partials[2u * TILE_ELEMS + off_lo] + tg_partials[3u * TILE_ELEMS + off_lo]);
+                if (NUM_SGS == 8u) {
+                    y_hi += (tg_partials[4u * TILE_ELEMS + off_hi] + tg_partials[5u * TILE_ELEMS + off_hi]) +
+                            (tg_partials[6u * TILE_ELEMS + off_hi] + tg_partials[7u * TILE_ELEMS + off_hi]);
+                    y_lo += (tg_partials[4u * TILE_ELEMS + off_lo] + tg_partials[5u * TILE_ELEMS + off_lo]) +
+                            (tg_partials[6u * TILE_ELEMS + off_lo] + tg_partials[7u * TILE_ELEMS + off_lo]);
+                }
+                dst[(size_t)r * (size_t)dst_stride + (size_t)dst_col] =
+                    fma(y_lo, DUAL_FP16_LO_INV_SCALE, y_hi) * ws;
+            }
+        }
+        return;
+    }
+
+    if (gn < total_n) {
+        device const float* ws_base = s_stacked;
+        uint ws_stride = 0u;
+        resolve_stacked_scale_lane(s_stacked, params, n0_lim, n1_lim, n2_lim, total_n, gn, ws_base, ws_stride);
+        const float ws = ws_base[0];
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < ROW_ITERS; ++it) {
+            const uint r = row0 + it * NUM_SGS;
+            if (r < m_u) {
+                const uint off_hi = r * 32u + col;
+                const uint off_lo = (r + m_u) * 32u + col;
+                float y_hi = (tg_partials[0u * TILE_ELEMS + off_hi] + tg_partials[1u * TILE_ELEMS + off_hi]) +
+                             (tg_partials[2u * TILE_ELEMS + off_hi] + tg_partials[3u * TILE_ELEMS + off_hi]);
+                float y_lo = (tg_partials[0u * TILE_ELEMS + off_lo] + tg_partials[1u * TILE_ELEMS + off_lo]) +
+                             (tg_partials[2u * TILE_ELEMS + off_lo] + tg_partials[3u * TILE_ELEMS + off_lo]);
+                if (NUM_SGS == 8u) {
+                    y_hi += (tg_partials[4u * TILE_ELEMS + off_hi] + tg_partials[5u * TILE_ELEMS + off_hi]) +
+                            (tg_partials[6u * TILE_ELEMS + off_hi] + tg_partials[7u * TILE_ELEMS + off_hi]);
+                    y_lo += (tg_partials[4u * TILE_ELEMS + off_lo] + tg_partials[5u * TILE_ELEMS + off_lo]) +
+                            (tg_partials[6u * TILE_ELEMS + off_lo] + tg_partials[7u * TILE_ELEMS + off_lo]);
+                }
+                *stacked_out_ptr(out0, out1, out2, out3, params, n0_lim, n1_lim, n2_lim, total_n, r, gn) =
+                    fma(y_lo, DUAL_FP16_LO_INV_SCALE, y_hi) * ws;
+            }
+        }
+    }
+}
+
+kernel void matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32(
+    device const half* x_dual [[buffer(0)]],
+    device const int8_t* w_stacked [[buffer(1)]],
+    device const float* s_stacked [[buffer(2)]],
+    device float* out0 [[buffer(3)]],
+    device float* out1 [[buffer(4)]],
+    device float* out2 [[buffer(5)]],
+    device float* out3 [[buffer(6)]],
+    constant StackedHint8Params& params [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tg_partials[8u * 16u * 32u];
+    matmul_i8_dualfp16_nax_pc_stacked4_16x32_impl<8u, 128>(
+        x_dual, w_stacked, s_stacked, out0, out1, out2, out3, params, tg_partials, tg_id, tid, simd_lane, simd_id);
+}
+
+kernel void matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32(
+    device const half* x_dual [[buffer(0)]],
+    device const int8_t* w_stacked [[buffer(1)]],
+    device const float* s_stacked [[buffer(2)]],
+    device float* out0 [[buffer(3)]],
+    device float* out1 [[buffer(4)]],
+    device float* out2 [[buffer(5)]],
+    device float* out3 [[buffer(6)]],
+    constant StackedHint8Params& params [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tg_partials[4u * 16u * 32u];
+    matmul_i8_dualfp16_nax_pc_stacked4_16x32_impl<4u, 128>(
+        x_dual, w_stacked, s_stacked, out0, out1, out2, out3, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
 #endif // REFRACT_HAS_MPP_NAX

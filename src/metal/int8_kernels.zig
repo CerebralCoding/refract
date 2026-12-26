@@ -537,6 +537,14 @@ pub const Int8KernelLib = struct {
     /// `M >= 3` -> static-slice fused Narrow W8A8 NAX, saving ~0.4-1.0 ms/step on Qwen4 M=3..4 verify).
     /// Non-NAX hardware uses `hint8_small_m_max`.
     pub const hint8_small_m_route_max: usize = 2;
+    /// Maximum batch width `M` supported by Dual-FP16 (`hi + lo`) NAX kernels (`2 * M <= TILE_M = 16`).
+    pub const dual_fp16_max_m: usize = 8;
+
+    /// Recommended scratch size in bytes for a Dual-FP16 activation buffer (`[16, k]` of `f16`).
+    /// Allocating all 16 rows enables the static-slice NAX fast path for `M = 1..8`.
+    pub fn dualFp16ScratchBytes(k: usize) usize {
+        return 16 * k * @sizeOf(f16);
+    }
 
     library: Library,
     matvec_i8_per_row_f32: Pipeline,
@@ -612,6 +620,19 @@ pub const Int8KernelLib = struct {
     matmul_i8_hint8_inline_f16in_f32: ?Pipeline,
     matmul_i8_hint8_pc_inline_f32: ?Pipeline,
     matmul_i8_hint8_pc_inline_f16in_f32: ?Pipeline,
+    pack_dualfp16_f32: ?Pipeline,
+    rotate_hint8_dualfp16_f32: ?Pipeline,
+    rmsnorm_rotate_hint8_dualfp16_f32: ?Pipeline,
+    residual_add_rmsnorm_rotate_hint8_dualfp16_f32: ?Pipeline,
+    silu_mul_rotate_hint8_dualfp16_f32: ?Pipeline,
+    sigmoid_gate_rotate_hint8_dualfp16_f32: ?Pipeline,
+    matmul_i8_dualfp16_nax_pc_16x32_sg8_f32: ?Pipeline,
+    matmul_i8_dualfp16_nax_pc_16x32_sg4_f32: ?Pipeline,
+    matmul_i8_dualfp16_nax_pc_16x128_f32: ?Pipeline,
+    matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32: ?Pipeline,
+    matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32: ?Pipeline,
+    matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32: ?Pipeline,
+    matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32: ?Pipeline,
     device_supports_nax: bool,
 
     pub fn init(device: *Device) MetalError!Int8KernelLib {
@@ -700,12 +721,38 @@ pub const Int8KernelLib = struct {
             .{ .fn_name = "matmul_i8_hint8_inline_f16in_f32", .dst_opt = &self.matmul_i8_hint8_inline_f16in_f32, .enabled = hw_nax },
             .{ .fn_name = "matmul_i8_hint8_pc_inline_f32", .dst_opt = &self.matmul_i8_hint8_pc_inline_f32, .enabled = hw_nax },
             .{ .fn_name = "matmul_i8_hint8_pc_inline_f16in_f32", .dst_opt = &self.matmul_i8_hint8_pc_inline_f16in_f32, .enabled = hw_nax },
+            .{ .fn_name = "pack_dualfp16_f32", .dst_opt = &self.pack_dualfp16_f32 },
+            .{ .fn_name = "rotate_hint8_dualfp16_f32", .dst_opt = &self.rotate_hint8_dualfp16_f32 },
+            .{ .fn_name = "rmsnorm_rotate_hint8_dualfp16_f32", .dst_opt = &self.rmsnorm_rotate_hint8_dualfp16_f32 },
+            .{ .fn_name = "residual_add_rmsnorm_rotate_hint8_dualfp16_f32", .dst_opt = &self.residual_add_rmsnorm_rotate_hint8_dualfp16_f32 },
+            .{ .fn_name = "silu_mul_rotate_hint8_dualfp16_f32", .dst_opt = &self.silu_mul_rotate_hint8_dualfp16_f32 },
+            .{ .fn_name = "sigmoid_gate_rotate_hint8_dualfp16_f32", .dst_opt = &self.sigmoid_gate_rotate_hint8_dualfp16_f32 },
+            .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x32_sg8_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x32_sg4_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x128_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x128_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32, .enabled = hw_nax },
         };
         try Pipeline.initManyParallel(device, &self.library, &jobs);
         return self;
     }
 
     pub fn deinit(self: *Int8KernelLib) void {
+        if (self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32) |*p| p.deinit();
+        if (self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32) |*p| p.deinit();
+        if (self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32) |*p| p.deinit();
+        if (self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32) |*p| p.deinit();
+        if (self.matmul_i8_dualfp16_nax_pc_16x128_f32) |*p| p.deinit();
+        if (self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32) |*p| p.deinit();
+        if (self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32) |*p| p.deinit();
+        if (self.sigmoid_gate_rotate_hint8_dualfp16_f32) |*p| p.deinit();
+        if (self.silu_mul_rotate_hint8_dualfp16_f32) |*p| p.deinit();
+        if (self.residual_add_rmsnorm_rotate_hint8_dualfp16_f32) |*p| p.deinit();
+        if (self.rmsnorm_rotate_hint8_dualfp16_f32) |*p| p.deinit();
+        if (self.rotate_hint8_dualfp16_f32) |*p| p.deinit();
+        if (self.pack_dualfp16_f32) |*p| p.deinit();
         if (self.matmul_i8_hint8_pc_inline_f16in_f32) |*p| p.deinit();
         if (self.matmul_i8_hint8_pc_inline_f32) |*p| p.deinit();
         if (self.matmul_i8_hint8_inline_f16in_f32) |*p| p.deinit();
@@ -865,6 +912,30 @@ pub const Int8KernelLib = struct {
 
     pub fn hasFwhtQuantizeI8PcF16(self: *const Int8KernelLib) bool {
         return self.fwht_quantize_i8_pc_f16 != null;
+    }
+
+    /// Returns true if Dual-FP16 (`hi + lo`) exact small-M (`M = 1..8`) NAX pipelines are available.
+    pub fn hasDualFp16Nax(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and
+            self.pack_dualfp16_f32 != null and
+            self.rotate_hint8_dualfp16_f32 != null and
+            self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32 != null and
+            self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32 != null and
+            self.matmul_i8_dualfp16_nax_pc_16x128_f32 != null;
+    }
+
+    /// Returns true if Dual-FP16 fused residual-add NAX pipelines are available.
+    pub fn hasDualFp16NaxAddResidual(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and
+            self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32 != null and
+            self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32 != null;
+    }
+
+    /// Returns true if Dual-FP16 stacked-4 (`[q;k;v]`, `[gate;up]`, `[qkv;z;a;b]`) NAX pipelines are available.
+    pub fn hasDualFp16NaxStacked4(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and
+            self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32 != null and
+            self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32 != null;
     }
 
     /// Commits a batched `CommandBuffer`, waits for completion, and records timing in `profiler`.
@@ -3780,5 +3851,520 @@ pub const Int8KernelLib = struct {
             w.rows,
             w.cols,
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Dual-FP16 (hi + lo) Exact Small-M (M = 1..8) NAX Prep & Matmul Encoders
+    // -----------------------------------------------------------------------
+
+    /// Packs FP32 activations `[m, k]` (pre-rotated or plain) into Dual-FP16 `[2*m, k]`
+    /// (recommended buffer capacity `dualFp16ScratchBytes(k)` = `16 * k * 2` bytes).
+    pub fn encodePackDualFp16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        out_dual_f16: BufferSlice,
+        m: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or k == 0) return;
+        if (m > dual_fp16_max_m) return error.InvalidThreadgroupSize;
+        const pipe = &(self.pack_dualfp16_f32 orelse return error.Metal4Unavailable);
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = 0,
+            .k = try checkedU32(k),
+            .num_blocks = 0,
+            .has_bias = 0,
+            .seed = 0,
+        };
+        const vec4_count = divCeilU64(@intCast(k), 4);
+        const tg_x: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreads(
+            pipe,
+            .{ vec4_count, @intCast(m), 1 },
+            .{ @min(vec4_count, tg_x), 1, 1 },
+            &.{ x_f32.binding(0), out_dual_f16.binding(1) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 2)},
+        );
+    }
+
+    /// Fused signed 256-pt FWHT rotation + Dual-FP16 packing (`FP32 -> [2*m, k] half`) in ONE dispatch.
+    pub fn encodeRotateHint8DualFp16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        out_dual_f16: BufferSlice,
+        m: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (m > dual_fp16_max_m or k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.rotate_hint8_dualfp16_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = 0,
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = @min(@as(u64, @intCast(m)), 4);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(num_blocks), divCeilU64(@intCast(m), simd_groups), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f32.binding(0), out_dual_f16.binding(1) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 2)},
+        );
+    }
+
+    /// Fused `RMSNorm(x, norm_w, eps)` + signed 256-pt FWHT + Dual-FP16 packing in ONE dispatch.
+    pub fn encodeRmsNormRotateHint8DualFp16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        norm_w: BufferSlice,
+        out_dual_f16: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (m > dual_fp16_max_m or k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.rmsnorm_rotate_hint8_dualfp16_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ x_f32.binding(0), norm_w.binding(1), out_dual_f16.binding(2) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 3)},
+        );
+    }
+
+    /// Fused `residual_out = a + b` + `RMSNorm` + signed 256-pt FWHT + Dual-FP16 packing in ONE dispatch.
+    pub fn encodeResidualAddRmsNormRotateHint8DualFp16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        a_f32: BufferSlice,
+        b_f32: BufferSlice,
+        norm_w: BufferSlice,
+        residual_out: BufferSlice,
+        out_dual_f16: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (m > dual_fp16_max_m or k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.residual_add_rmsnorm_rotate_hint8_dualfp16_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ a_f32.binding(0), b_f32.binding(1), norm_w.binding(2), residual_out.binding(3), out_dual_f16.binding(4) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 5)},
+        );
+    }
+
+    /// Fused `SiLU(gate) * up` + signed 256-pt FWHT + Dual-FP16 packing in ONE dispatch.
+    pub fn encodeSiluMulRotateHint8DualFp16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        gate_f32: BufferSlice,
+        up_f32: BufferSlice,
+        out_dual_f16: BufferSlice,
+        m: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (m > dual_fp16_max_m or k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.silu_mul_rotate_hint8_dualfp16_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = 0,
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = @min(@as(u64, @intCast(m)), 4);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(num_blocks), divCeilU64(@intCast(m), simd_groups), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ gate_f32.binding(0), up_f32.binding(1), out_dual_f16.binding(2) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 3)},
+        );
+    }
+
+    /// Fused `x * sigmoid(gate)` + signed 256-pt FWHT + Dual-FP16 packing in ONE dispatch.
+    pub fn encodeSigmoidGateRotateHint8DualFp16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        gate_f32: BufferSlice,
+        out_dual_f16: BufferSlice,
+        m: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (m > dual_fp16_max_m or k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.sigmoid_gate_rotate_hint8_dualfp16_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = 0,
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = @min(@as(u64, @intCast(m)), 4);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(num_blocks), divCeilU64(@intCast(m), simd_groups), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f32.binding(0), gate_f32.binding(1), out_dual_f16.binding(2) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 3)},
+        );
+    }
+
+    fn encodeDualFp16NaxGrid(
+        pipe: *const Pipeline,
+        tile_n: u64,
+        num_sgs: u64,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        residual: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (m > dual_fp16_max_m or k == 0) return error.InvalidThreadgroupSize;
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const x_avail = if (x_dual_f16.buffer.logical_bytes > x_dual_f16.offset) x_dual_f16.buffer.logical_bytes - x_dual_f16.offset else 0;
+        const x_padded_flag: u32 = if (x_avail >= dualFp16ScratchBytes(k)) 2 else 0;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = (if (bias != null) @as(u32, 1) else 0) | x_padded_flag,
+            .seed = default_hadamard_seed,
+        };
+        const bias_slice = bias orelse out_f32;
+        if (residual) |res| {
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ divCeilU64(@intCast(n), tile_n), 1, 1 },
+                .{ simd_w * num_sgs, 1, 1 },
+                &.{
+                    x_dual_f16.binding(0),
+                    w_i8.binding(1),
+                    w_scales.binding(2),
+                    bias_slice.binding(3),
+                    res.binding(4),
+                    out_f32.binding(5),
+                },
+                &.{BytesBinding.fromValue(LinearW8A8Params, &params, 6)},
+            );
+        } else {
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ divCeilU64(@intCast(n), tile_n), 1, 1 },
+                .{ simd_w * num_sgs, 1, 1 },
+                &.{
+                    x_dual_f16.binding(0),
+                    w_i8.binding(1),
+                    w_scales.binding(2),
+                    bias_slice.binding(3),
+                    out_f32.binding(4),
+                },
+                &.{BytesBinding.fromValue(LinearW8A8Params, &params, 5)},
+            );
+        }
+    }
+
+    fn encodeDualFp16NaxStacked4Grid(
+        pipe: *const Pipeline,
+        tile_n: u64,
+        num_sgs: u64,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        if (m == 0 or num_slices == 0 or num_slices > 4) return;
+        if (m > dual_fp16_max_m or k == 0 or (k % 128) != 0) return error.InvalidThreadgroupSize;
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        var total_n: usize = 0;
+        var sr_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        var so_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..num_slices) |si| {
+            total_n += slice_rows[si];
+            sr_u32[si] = try checkedU32(slice_rows[si]);
+            so_u32[si] = try checkedU32(scale_elem_offsets[si]);
+        }
+        if (total_n == 0) return;
+
+        const x_avail = if (x_dual_f16.buffer.logical_bytes > x_dual_f16.offset) x_dual_f16.buffer.logical_bytes - x_dual_f16.offset else 0;
+        const x_padded_flag: u32 = if (x_avail >= dualFp16ScratchBytes(k)) 2 else 0;
+        const params = StackedHint8Params{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .num_slices = try checkedU32(num_slices),
+            .slice_rows = sr_u32,
+            .scale_offsets = so_u32,
+            .out_mode = (if (contiguous_out) @as(u32, 1) else 0) | x_padded_flag,
+        };
+        const o1 = out1 orelse out0;
+        const o2 = out2 orelse out0;
+        const o3 = out3 orelse out0;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ divCeilU64(@intCast(total_n), tile_n), 1, 1 },
+            .{ simd_w * num_sgs, 1, 1 },
+            &.{
+                x_dual_f16.binding(0),
+                w_stacked.binding(1),
+                s_stacked.binding(2),
+                out0.binding(3),
+                o1.binding(4),
+                o2.binding(5),
+                o3.binding(6),
+            },
+            &.{BytesBinding.fromValue(StackedHint8Params, &params, 7)},
+        );
+    }
+
+    /// Explicit Dual-FP16 `16x32` 8-SG Split-K (`BLOCK_K=128`) NAX matmul (`1 <= m <= 8`).
+    pub fn encodeMatmulI8DualFp16PcSplitKSg8(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxGrid(pipe, 32, 8, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
+    }
+
+    /// Explicit Dual-FP16 `16x32` 4-SG Split-K (`BLOCK_K=128`) NAX matmul (`1 <= m <= 8`).
+    pub fn encodeMatmulI8DualFp16PcSplitKSg4(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxGrid(pipe, 32, 4, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
+    }
+
+    /// Explicit Dual-FP16 `16x128` (4 SGs x `16x32` `dynamic_extent`, zero cross-SG barriers) NAX matmul (`1 <= m <= 8`).
+    pub fn encodeMatmulI8DualFp16PcNoSram(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x128_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxGrid(pipe, 128, 4, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
+    }
+
+    /// Auto-routing Dual-FP16 (`hi + lo`) exact `HINT8-PC` / per-row INT8 NAX matmul (`1 <= m <= 8`):
+    /// consumes packed `x_dual_f16` (`[2*m, k]` half, padded to `[16, k]`) and existing row-major
+    /// `int8` weights `[n, k]` + per-channel `w_scales [n]`, producing FP32-grade outputs `out_f32 [m, n]`.
+    /// Selects `16x32` 4-SG Split-K (`BLOCK_K=128`) when `K / 128` balances cleanly across 4 SGs but
+    /// not 8 (e.g. `K < 1024` or `K = 6656`), and `16x32` 8-SG Split-K (`BLOCK_K=128`) otherwise
+    /// (achieves 430-537 GB/s across all `N, K` shapes on M5 Max).
+    pub fn encodeMatmulI8DualFp16Pc(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (m > dual_fp16_max_m or k == 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const num_k128 = k / 128;
+        const use_sg4 = (num_k128 < 8) or ((num_k128 % 4) == 0 and (num_k128 % 8) != 0);
+        if (use_sg4) {
+            if (self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32) |*pipe_sg4| {
+                return encodeDualFp16NaxGrid(pipe_sg4, 32, 4, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
+            }
+        }
+        const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxGrid(pipe, 32, 8, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
+    }
+
+    /// Auto-routing Dual-FP16 (`hi + lo`) exact NAX matmul + fused residual add (`1 <= m <= 8`):
+    /// `out = residual + (X @ W^T) * w_scale (+ bias)`.
+    pub fn encodeMatmulI8DualFp16PcAddResidual(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        residual: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (m > dual_fp16_max_m or k == 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const num_k128 = k / 128;
+        const use_sg4 = (num_k128 < 8) or ((num_k128 % 4) == 0 and (num_k128 % 8) != 0);
+        if (use_sg4) {
+            if (self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32) |*pipe_sg4| {
+                return encodeDualFp16NaxGrid(pipe_sg4, 32, 4, enc, x_dual_f16, w_i8, w_scales, bias, residual, out_f32, m, n, k);
+            }
+        }
+        const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxGrid(pipe, 32, 8, enc, x_dual_f16, w_i8, w_scales, bias, residual, out_f32, m, n, k);
+    }
+
+    /// Auto-routing Dual-FP16 (`hi + lo`) exact NAX stacked-4 matmul (`1 <= m <= 8`) over a
+    /// `StackedHint8Bank` (`[q;k;v]`, `[gate;up]`, `[qkv;z;a;b]`), sharing `x_dual_f16` reads.
+    pub fn encodeMatmulI8DualFp16PcStacked4(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        if (m == 0 or num_slices == 0 or num_slices > 4) return;
+        if (m > dual_fp16_max_m or k == 0 or (k % 128) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const num_k128 = k / 128;
+        const use_sg4 = (num_k128 < 8) or ((num_k128 % 4) == 0 and (num_k128 % 8) != 0);
+        if (use_sg4) {
+            if (self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32) |*pipe_sg4| {
+                return encodeDualFp16NaxStacked4Grid(pipe_sg4, 32, 4, enc, x_dual_f16, w_stacked, s_stacked, out0, out1, out2, out3, m, k, num_slices, slice_rows, scale_elem_offsets, contiguous_out);
+            }
+        }
+        const pipe = &(self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg8_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxStacked4Grid(pipe, 32, 8, enc, x_dual_f16, w_stacked, s_stacked, out0, out1, out2, out3, m, k, num_slices, slice_rows, scale_elem_offsets, contiguous_out);
+    }
+
+    /// End-to-end Dual-FP16 `HINT8-PC` linear dispatch (`1 <= m <= 8`):
+    /// fused FWHT-256 -> Dual-FP16 pack -> memory barrier -> Dual-FP16 NAX matmul.
+    pub fn dispatchMatmulHint8PcDualFp16(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        x_dual_f16_scratch: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        try self.encodeRotateHint8DualFp16(enc, x_f32, x_dual_f16_scratch, m, k, seed);
+        enc.memoryBarrier();
+        return self.encodeMatmulI8DualFp16Pc(enc, x_dual_f16_scratch, w_i8, w_scales, bias, out_f32, m, n, k);
     }
 };
