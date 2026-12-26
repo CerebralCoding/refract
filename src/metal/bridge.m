@@ -6,9 +6,13 @@
 #import <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #define REFRACT_MTL4_CONST_INIT_CAP (1024ULL * 1024ULL)
 #define REFRACT_RESIDENCY_LONG_LIVED_MIN_BYTES (1024ULL * 1024ULL)
@@ -683,6 +687,19 @@ static void slot_reset_for_reuse(RefractMTL4Slot *slot, bool was_committed, bool
 
 uint64_t refract_metal_host_time_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+size_t refract_metal_os_build_version(char *buf, size_t buf_len) {
+    if (buf == NULL || buf_len == 0) {
+        return 0;
+    }
+    size_t sz = buf_len;
+    if (sysctlbyname("kern.osversion", buf, &sz, NULL, 0) != 0 || sz == 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    buf[buf_len - 1] = '\0';
+    return strlen(buf);
 }
 
 RefractMetalDevice refract_metal_device_create_default(void) {
@@ -1386,6 +1403,101 @@ void refract_metal_library_release(RefractMetalLibrary library) {
     free(lbox);
 }
 
+typedef struct RefractCapturingCompilerBox {
+    void *compiler_ref;
+    __unsafe_unretained id<MTL4Compiler> compiler;
+    void *serializer_ref;
+    __unsafe_unretained id<MTL4PipelineDataSetSerializer> serializer;
+} RefractCapturingCompilerBox;
+
+static _Atomic uint64_t g_archive_tmp_seq = 0;
+
+static RefractMetalPipeline compile_pipeline_with_compiler(
+    id<MTL4Compiler> compiler,
+    id<MTL4Archive> dev_archive,
+    RefractLibraryBox *lbox,
+    const char *function_name,
+    const RefractMetalPipelineOptions *options,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (compiler == nil || lbox == NULL || function_name == NULL) {
+        return NULL;
+    }
+    id<MTLLibrary> lib = lbox->lib;
+    NSString *fn_str = [NSString stringWithUTF8String:function_name];
+    if (fn_str == nil) {
+        return NULL;
+    }
+    // MTL4Compiler asserts internally if MTL4LibraryFunctionDescriptor names a missing symbol;
+    // check the O(1) cached function-name set up front to return FunctionNotFound cleanly.
+    if (lbox->fn_names != nil && ![lbox->fn_names containsObject:fn_str]) {
+        if (err_buf != NULL && err_buf_len > 0) {
+            strlcpy(err_buf, "Metal function not found in library", err_buf_len);
+        }
+        return NULL;
+    }
+
+    MTL4LibraryFunctionDescriptor *fn_desc = [[MTL4LibraryFunctionDescriptor alloc] init];
+    fn_desc.library = lib;
+    fn_desc.name = fn_str;
+
+    MTL4ComputePipelineDescriptor *pipe_desc = [[MTL4ComputePipelineDescriptor alloc] init];
+    pipe_desc.computeFunctionDescriptor = fn_desc;
+    pipe_desc.label = fn_str;
+
+    id<MTL4Archive> explicit_archive = nil;
+    if (options != NULL) {
+        if (options->required_tg_x > 0 && options->required_tg_y > 0 && options->required_tg_z > 0) {
+            pipe_desc.requiredThreadsPerThreadgroup = MTLSizeMake(
+                (NSUInteger)options->required_tg_x,
+                (NSUInteger)options->required_tg_y,
+                (NSUInteger)options->required_tg_z
+            );
+        }
+        if (options->max_total_threads_per_threadgroup > 0) {
+            pipe_desc.maxTotalThreadsPerThreadgroup =
+                (NSUInteger)options->max_total_threads_per_threadgroup;
+        }
+        if (options->tg_size_multiple_of_simd) {
+            pipe_desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        }
+        if (options->lookup_archive != NULL) {
+            explicit_archive = (__bridge id<MTL4Archive>)options->lookup_archive;
+        }
+    }
+
+    MTL4CompilerTaskOptions *task_opts = nil;
+    if (explicit_archive != nil && dev_archive != nil && explicit_archive != dev_archive) {
+        task_opts = [[MTL4CompilerTaskOptions alloc] init];
+        task_opts.lookupArchives = @[ explicit_archive, dev_archive ];
+    } else if (explicit_archive != nil) {
+        task_opts = [[MTL4CompilerTaskOptions alloc] init];
+        task_opts.lookupArchives = @[ explicit_archive ];
+    } else if (dev_archive != nil) {
+        task_opts = [[MTL4CompilerTaskOptions alloc] init];
+        task_opts.lookupArchives = @[ dev_archive ];
+    }
+
+    NSError *err = nil;
+    id<MTLComputePipelineState> pipe =
+        [compiler newComputePipelineStateWithDescriptor:pipe_desc
+                                    compilerTaskOptions:task_opts
+                                                  error:&err];
+    if (pipe == nil) {
+        id<MTLFunction> check_fn = [lib newFunctionWithName:fn_str];
+        if (check_fn == nil) {
+            if (err_buf != NULL && err_buf_len > 0) {
+                strlcpy(err_buf, "Metal function not found in library", err_buf_len);
+            }
+        } else {
+            write_error_string(err, err_buf, err_buf_len);
+        }
+        return NULL;
+    }
+    return (RefractMetalPipeline)CFBridgingRetain(pipe);
+}
+
 RefractMetalPipeline refract_metal_pipeline_create_with_options(
     RefractMetalDevice device,
     RefractMetalLibrary library,
@@ -1400,19 +1512,6 @@ RefractMetalPipeline refract_metal_pipeline_create_with_options(
     @autoreleasepool {
         RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
         RefractLibraryBox *lbox = (RefractLibraryBox *)library;
-        id<MTLLibrary> lib = lbox->lib;
-        NSString *fn_str = [NSString stringWithUTF8String:function_name];
-        if (fn_str == nil) {
-            return NULL;
-        }
-        // MTL4Compiler asserts internally if MTL4LibraryFunctionDescriptor names a missing symbol;
-        // check the O(1) cached function-name set up front to return FunctionNotFound cleanly.
-        if (lbox->fn_names != nil && ![lbox->fn_names containsObject:fn_str]) {
-            if (err_buf != NULL && err_buf_len > 0) {
-                strlcpy(err_buf, "Metal function not found in library", err_buf_len);
-            }
-            return NULL;
-        }
 
         os_unfair_lock_lock(&dev_box->compiler_lock);
         id<MTL4Compiler> compiler = dev_box->compiler;
@@ -1425,65 +1524,15 @@ RefractMetalPipeline refract_metal_pipeline_create_with_options(
             }
             return NULL;
         }
-
-        MTL4LibraryFunctionDescriptor *fn_desc = [[MTL4LibraryFunctionDescriptor alloc] init];
-        fn_desc.library = lib;
-        fn_desc.name = fn_str;
-
-        MTL4ComputePipelineDescriptor *pipe_desc = [[MTL4ComputePipelineDescriptor alloc] init];
-        pipe_desc.computeFunctionDescriptor = fn_desc;
-        pipe_desc.label = fn_str;
-
-        id<MTL4Archive> explicit_archive = nil;
-        if (options != NULL) {
-            if (options->required_tg_x > 0 && options->required_tg_y > 0 && options->required_tg_z > 0) {
-                pipe_desc.requiredThreadsPerThreadgroup = MTLSizeMake(
-                    (NSUInteger)options->required_tg_x,
-                    (NSUInteger)options->required_tg_y,
-                    (NSUInteger)options->required_tg_z
-                );
-            }
-            if (options->max_total_threads_per_threadgroup > 0) {
-                pipe_desc.maxTotalThreadsPerThreadgroup =
-                    (NSUInteger)options->max_total_threads_per_threadgroup;
-            }
-            if (options->tg_size_multiple_of_simd) {
-                pipe_desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-            }
-            if (options->lookup_archive != NULL) {
-                explicit_archive = (__bridge id<MTL4Archive>)options->lookup_archive;
-            }
-        }
-
-        MTL4CompilerTaskOptions *task_opts = nil;
-        if (explicit_archive != nil && dev_archive != nil && explicit_archive != dev_archive) {
-            task_opts = [[MTL4CompilerTaskOptions alloc] init];
-            task_opts.lookupArchives = @[ explicit_archive, dev_archive ];
-        } else if (explicit_archive != nil) {
-            task_opts = [[MTL4CompilerTaskOptions alloc] init];
-            task_opts.lookupArchives = @[ explicit_archive ];
-        } else if (dev_archive != nil) {
-            task_opts = [[MTL4CompilerTaskOptions alloc] init];
-            task_opts.lookupArchives = @[ dev_archive ];
-        }
-
-        NSError *err = nil;
-        id<MTLComputePipelineState> pipe =
-            [compiler newComputePipelineStateWithDescriptor:pipe_desc
-                                        compilerTaskOptions:task_opts
-                                                      error:&err];
-        if (pipe == nil) {
-            id<MTLFunction> check_fn = [lib newFunctionWithName:fn_str];
-            if (check_fn == nil) {
-                if (err_buf != NULL && err_buf_len > 0) {
-                    strlcpy(err_buf, "Metal function not found in library", err_buf_len);
-                }
-            } else {
-                write_error_string(err, err_buf, err_buf_len);
-            }
-            return NULL;
-        }
-        return (RefractMetalPipeline)CFBridgingRetain(pipe);
+        return compile_pipeline_with_compiler(
+            compiler,
+            dev_archive,
+            lbox,
+            function_name,
+            options,
+            err_buf,
+            err_buf_len
+        );
     }
 }
 
@@ -1504,6 +1553,74 @@ RefractMetalPipeline refract_metal_pipeline_create(
     );
 }
 
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t read_le64(const uint8_t *p) {
+    uint64_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// Pre-validate archive container structure before calling -[MTLDevice newArchiveWithURL:error:]
+// because Apple's Metal 4 archive loader can abort/fault on truncated or non-archive files.
+static bool validate_archive_file_header(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 48) {
+        return false;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return false;
+    }
+    uint8_t hdr[8 + 64 * 20];
+    size_t to_read = (file_size < sizeof(hdr)) ? (size_t)file_size : sizeof(hdr);
+    size_t n = fread(hdr, 1, to_read, f);
+    fclose(f);
+    if (n < 32) {
+        return false;
+    }
+
+    // 1. Apple Metal universal binary archive (0xCBFEBABE big-endian fat container).
+    if (hdr[0] == 0xCB && hdr[1] == 0xFE && hdr[2] == 0xBA && hdr[3] == 0xBE) {
+        uint32_t nfat = read_be32(hdr + 4);
+        if (nfat == 0 || nfat > 64) {
+            return false;
+        }
+        uint64_t table_end = 8ULL + (uint64_t)nfat * 20ULL;
+        if (n < table_end || file_size < table_end) {
+            return false;
+        }
+        for (uint32_t i = 0; i < nfat; i++) {
+            const uint8_t *ent = hdr + 8 + (size_t)i * 20;
+            uint64_t off = (uint64_t)read_be32(ent + 8);
+            uint64_t sz = (uint64_t)read_be32(ent + 12);
+            if (sz == 0 || off < table_end || off > file_size || sz > file_size - off) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 2. Standard Metal library container ("MTLB").
+    if (hdr[0] == 'M' && hdr[1] == 'T' && hdr[2] == 'L' && hdr[3] == 'B') {
+        if (file_size < 88 || n < 24) {
+            return false;
+        }
+        uint64_t declared_sz = read_le64(hdr + 16);
+        return (declared_sz == file_size);
+    }
+
+    // 3. 64-bit Mach-O single-slice binary archive (MH_MAGIC_64 = 0xFEEDFACF LE).
+    if (hdr[0] == 0xCF && hdr[1] == 0xFA && hdr[2] == 0xED && hdr[3] == 0xFE) {
+        return (file_size >= 64);
+    }
+
+    return false;
+}
+
 RefractMetalArchive refract_metal_archive_load_from_file(
     RefractMetalDevice device,
     const char *path,
@@ -1513,13 +1630,19 @@ RefractMetalArchive refract_metal_archive_load_from_file(
     if (device == NULL || path == NULL) {
         return NULL;
     }
+    if (!validate_archive_file_header(path)) {
+        if (err_buf != NULL && err_buf_len > 0) {
+            strlcpy(err_buf, "Invalid or corrupt MTL4Archive file", err_buf_len);
+        }
+        return NULL;
+    }
     @autoreleasepool {
         RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
         NSString *ns_path = [NSString stringWithUTF8String:path];
         if (ns_path == nil) {
             return NULL;
         }
-        NSURL *url = [NSURL fileURLWithPath:ns_path];
+        NSURL *url = [[NSURL fileURLWithPath:ns_path] standardizedURL];
         NSError *err = nil;
         id<MTL4Archive> archive = [dev_box->dev newArchiveWithURL:url error:&err];
         if (archive == nil) {
@@ -1653,6 +1776,169 @@ void refract_metal_device_set_lookup_archive(
             id<MTL4Archive> old_a = (id<MTL4Archive>)CFBridgingRelease(old_ref);
             (void)old_a;
         }
+    }
+}
+
+bool refract_metal_device_has_explicit_archive_config(RefractMetalDevice device) {
+    if (device == NULL) {
+        return false;
+    }
+    RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
+    os_unfair_lock_lock(&dev_box->compiler_lock);
+    bool has_explicit = (dev_box->serializer != nil || dev_box->lookup_archive != nil);
+    os_unfair_lock_unlock(&dev_box->compiler_lock);
+    return has_explicit;
+}
+
+RefractMetalCapturingCompiler refract_metal_capturing_compiler_create(
+    RefractMetalDevice device
+) {
+    if (device == NULL) {
+        return NULL;
+    }
+    @autoreleasepool {
+        RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
+        MTL4PipelineDataSetSerializerDescriptor *sdesc =
+            [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+        sdesc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        id<MTL4PipelineDataSetSerializer> serializer =
+            [dev_box->dev newPipelineDataSetSerializerWithDescriptor:sdesc];
+        if (serializer == nil) {
+            return NULL;
+        }
+        MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor alloc] init];
+        cdesc.label = @"refract.mtl4_compiler.batch_cache";
+        cdesc.pipelineDataSetSerializer = serializer;
+        NSError *err = nil;
+        id<MTL4Compiler> compiler = [dev_box->dev newCompilerWithDescriptor:cdesc error:&err];
+        if (compiler == nil || err != nil) {
+            return NULL;
+        }
+        RefractCapturingCompilerBox *cbox =
+            (RefractCapturingCompilerBox *)calloc(1, sizeof(RefractCapturingCompilerBox));
+        if (cbox == NULL) {
+            return NULL;
+        }
+        cbox->serializer_ref = (void *)CFBridgingRetain(serializer);
+        cbox->serializer = serializer;
+        cbox->compiler_ref = (void *)CFBridgingRetain(compiler);
+        cbox->compiler = compiler;
+        return (RefractMetalCapturingCompiler)cbox;
+    }
+}
+
+void refract_metal_capturing_compiler_release(RefractMetalCapturingCompiler compiler) {
+    if (compiler == NULL) {
+        return;
+    }
+    RefractCapturingCompilerBox *cbox = (RefractCapturingCompilerBox *)compiler;
+    @autoreleasepool {
+        if (cbox->compiler_ref != NULL) {
+            id<MTL4Compiler> c = (id<MTL4Compiler>)CFBridgingRelease(cbox->compiler_ref);
+            (void)c;
+            cbox->compiler_ref = NULL;
+            cbox->compiler = nil;
+        }
+        if (cbox->serializer_ref != NULL) {
+            id<MTL4PipelineDataSetSerializer> s =
+                (id<MTL4PipelineDataSetSerializer>)CFBridgingRelease(cbox->serializer_ref);
+            (void)s;
+            cbox->serializer_ref = NULL;
+            cbox->serializer = nil;
+        }
+    }
+    free(cbox);
+}
+
+RefractMetalPipeline refract_metal_capturing_compiler_create_pipeline(
+    RefractMetalCapturingCompiler compiler,
+    RefractMetalLibrary library,
+    const char *function_name,
+    const RefractMetalPipelineOptions *options,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (compiler == NULL || library == NULL || function_name == NULL) {
+        return NULL;
+    }
+    @autoreleasepool {
+        RefractCapturingCompilerBox *cbox = (RefractCapturingCompilerBox *)compiler;
+        RefractLibraryBox *lbox = (RefractLibraryBox *)library;
+        return compile_pipeline_with_compiler(
+            cbox->compiler,
+            nil,
+            lbox,
+            function_name,
+            options,
+            err_buf,
+            err_buf_len
+        );
+    }
+}
+
+bool refract_metal_capturing_compiler_save_archive_atomic(
+    RefractMetalCapturingCompiler compiler,
+    const char *final_path,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (compiler == NULL || final_path == NULL || final_path[0] == '\0') {
+        return false;
+    }
+    @autoreleasepool {
+        RefractCapturingCompilerBox *cbox = (RefractCapturingCompilerBox *)compiler;
+        if (cbox->serializer == nil) {
+            return false;
+        }
+        NSString *ns_final = [NSString stringWithUTF8String:final_path];
+        if (ns_final == nil) {
+            return false;
+        }
+        NSString *parent_dir = [ns_final stringByDeletingLastPathComponent];
+        if (parent_dir != nil && [parent_dir length] > 0) {
+            NSError *dir_err = nil;
+            BOOL dir_ok = [[NSFileManager defaultManager]
+                createDirectoryAtPath:parent_dir
+          withIntermediateDirectories:YES
+                           attributes:nil
+                                error:&dir_err];
+            if (!dir_ok) {
+                write_error_string(dir_err, err_buf, err_buf_len);
+                return false;
+            }
+        }
+
+        uint64_t seq = atomic_fetch_add_explicit(&g_archive_tmp_seq, 1, memory_order_relaxed);
+        NSString *base_name = [ns_final lastPathComponent];
+        NSString *tmp_name = [NSString stringWithFormat:@".%@.%d.%llu.tmp.metallib",
+                                                        base_name,
+                                                        (int)getpid(),
+                                                        (unsigned long long)seq];
+        NSString *tmp_path = (parent_dir != nil && [parent_dir length] > 0)
+            ? [parent_dir stringByAppendingPathComponent:tmp_name]
+            : tmp_name;
+        const char *tmp_cstr = [tmp_path fileSystemRepresentation];
+        const char *final_cstr = [ns_final fileSystemRepresentation];
+        if (tmp_cstr == NULL || final_cstr == NULL) {
+            return false;
+        }
+
+        NSURL *tmp_url = [[NSURL fileURLWithPath:tmp_path] standardizedURL];
+        NSError *ser_err = nil;
+        BOOL ok = [cbox->serializer serializeAsArchiveAndFlushToURL:tmp_url error:&ser_err];
+        if (!ok) {
+            (void)unlink(tmp_cstr);
+            write_error_string(ser_err, err_buf, err_buf_len);
+            return false;
+        }
+        if (rename(tmp_cstr, final_cstr) != 0) {
+            (void)unlink(tmp_cstr);
+            if (err_buf != NULL && err_buf_len > 0) {
+                strlcpy(err_buf, "Atomic rename of MTL4Archive failed", err_buf_len);
+            }
+            return false;
+        }
+        return true;
     }
 }
 

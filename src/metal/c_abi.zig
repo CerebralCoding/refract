@@ -4,6 +4,7 @@ pub const BufferHandle = ?*anyopaque;
 pub const LibraryHandle = ?*anyopaque;
 pub const PipelineHandle = ?*anyopaque;
 pub const ArchiveHandle = ?*anyopaque;
+pub const CapturingCompilerHandle = ?*anyopaque;
 pub const CommandBufferHandle = ?*anyopaque;
 pub const ComputeEncoderHandle = ?*anyopaque;
 pub const BlitEncoderHandle = ?*anyopaque;
@@ -104,6 +105,7 @@ pub const CommandTiming = extern struct {
 };
 
 pub extern "c" fn refract_metal_host_time_ns() u64;
+pub extern "c" fn refract_metal_os_build_version(buf: [*]u8, buf_len: usize) usize;
 
 pub extern "c" fn refract_metal_device_create_default() DeviceHandle;
 pub extern "c" fn refract_metal_device_release(device: DeviceHandle) void;
@@ -198,6 +200,26 @@ pub extern "c" fn refract_metal_device_set_lookup_archive(
     device: DeviceHandle,
     archive: ArchiveHandle,
 ) void;
+pub extern "c" fn refract_metal_device_has_explicit_archive_config(device: DeviceHandle) bool;
+
+pub extern "c" fn refract_metal_capturing_compiler_create(
+    device: DeviceHandle,
+) CapturingCompilerHandle;
+pub extern "c" fn refract_metal_capturing_compiler_release(compiler: CapturingCompilerHandle) void;
+pub extern "c" fn refract_metal_capturing_compiler_create_pipeline(
+    compiler: CapturingCompilerHandle,
+    library: LibraryHandle,
+    function_name: [*:0]const u8,
+    options: ?*const PipelineOptions,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) PipelineHandle;
+pub extern "c" fn refract_metal_capturing_compiler_save_archive_atomic(
+    compiler: CapturingCompilerHandle,
+    final_path: [*:0]const u8,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) bool;
 
 pub extern "c" fn refract_metal_cmd_create(queue: QueueHandle) CommandBufferHandle;
 pub extern "c" fn refract_metal_cmd_release(cmd: CommandBufferHandle) void;

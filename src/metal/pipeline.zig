@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const core = @import("../core/mod.zig");
 const c = @import("c_abi.zig");
 const Device = @import("device.zig").Device;
@@ -8,6 +9,26 @@ const profiler_mod = @import("profiler.zig");
 const MetalError = core.MetalError;
 const Profiler = profiler_mod.Profiler;
 const TimingSample = profiler_mod.TimingSample;
+
+fn hashFileSha256(path: [:0]const u8) ?[32]u8 {
+    const f = std.c.fopen(path.ptr, "rb") orelse return null;
+    defer _ = std.c.fclose(f);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = std.c.fread(&buf, 1, buf.len, f);
+        if (n > 0) hasher.update(buf[0..n]);
+        if (n < buf.len) break;
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+fn envSlice(name: [:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name.ptr) orelse return null;
+    return std.mem.span(raw);
+}
 
 pub const BufferBinding = struct {
     buffer: *const Buffer,
@@ -45,6 +66,8 @@ comptime {
 pub const Library = struct {
     device: *Device,
     handle: c.LibraryHandle,
+    sha256: [32]u8 = @splat(0),
+    has_sha256: bool = false,
 
     pub fn initFromData(device: *Device, data: []const u8) MetalError!Library {
         if (data.len == 0) return error.LibraryLoadFailed;
@@ -56,9 +79,13 @@ pub const Library = struct {
             &err_buf,
             err_buf.len,
         ) orelse return error.LibraryLoadFailed;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
         return .{
             .device = device,
             .handle = handle,
+            .sha256 = digest,
+            .has_sha256 = true,
         };
     }
 
@@ -70,9 +97,12 @@ pub const Library = struct {
             &err_buf,
             err_buf.len,
         ) orelse return error.LibraryLoadFailed;
+        const maybe_digest = hashFileSha256(path);
         return .{
             .device = device,
             .handle = handle,
+            .sha256 = maybe_digest orelse @splat(0),
+            .has_sha256 = maybe_digest != null,
         };
     }
 
@@ -152,41 +182,68 @@ pub const Pipeline = struct {
         return initWithOptions(device, library, fn_name, .{});
     }
 
-    pub fn initWithOptions(
+    fn initWithCompilerAndOptions(
         device: *Device,
         library: *const Library,
         fn_name: [:0]const u8,
         options: PipelineOptions,
+        capturing_compiler: c.CapturingCompilerHandle,
+        override_lookup_archive: c.ArchiveHandle,
     ) MetalError!Pipeline {
         var err_buf: [512]u8 = @splat(0);
         var c_opts = options.toC();
-        const handle = c.refract_metal_pipeline_create_with_options(
-            device.handle,
-            library.handle,
-            fn_name.ptr,
-            if (options.isDefault()) null else &c_opts,
-            &err_buf,
-            err_buf.len,
-        ) orelse {
+        const use_override = override_lookup_archive != null and c_opts.lookup_archive == null;
+        if (use_override) {
+            c_opts.lookup_archive = override_lookup_archive;
+        }
+        const opts_ptr: ?*const c.PipelineOptions = if (options.isDefault() and !use_override) null else &c_opts;
+        const handle = if (capturing_compiler != null)
+            c.refract_metal_capturing_compiler_create_pipeline(
+                capturing_compiler,
+                library.handle,
+                fn_name.ptr,
+                opts_ptr,
+                &err_buf,
+                err_buf.len,
+            )
+        else
+            c.refract_metal_pipeline_create_with_options(
+                device.handle,
+                library.handle,
+                fn_name.ptr,
+                opts_ptr,
+                &err_buf,
+                err_buf.len,
+            );
+        const resolved = handle orelse {
             const msg_len = std.mem.indexOfScalar(u8, &err_buf, 0) orelse err_buf.len;
             if (std.mem.indexOf(u8, err_buf[0..msg_len], "not found") != null) {
                 return error.FunctionNotFound;
             }
             return error.PipelineCreationFailed;
         };
-        errdefer c.refract_metal_pipeline_release(handle);
+        errdefer c.refract_metal_pipeline_release(resolved);
 
         var info: c.PipelineInfo = undefined;
-        if (!c.refract_metal_pipeline_query_info(handle, &info)) {
+        if (!c.refract_metal_pipeline_query_info(resolved, &info)) {
             return error.PipelineCreationFailed;
         }
 
         return .{
-            .handle = handle,
+            .handle = resolved,
             .max_total_threads_per_threadgroup = info.max_total_threads_per_threadgroup,
             .thread_execution_width = info.thread_execution_width,
             .static_threadgroup_memory_length = info.static_threadgroup_memory_length,
         };
+    }
+
+    pub fn initWithOptions(
+        device: *Device,
+        library: *const Library,
+        fn_name: [:0]const u8,
+        options: PipelineOptions,
+    ) MetalError!Pipeline {
+        return initWithCompilerAndOptions(device, library, fn_name, options, null, null);
     }
 
     pub fn deinit(self: *Pipeline) void {
@@ -203,8 +260,74 @@ pub const Pipeline = struct {
         options: PipelineOptions = .{},
     };
 
+    /// Resolves the persistent `MTL4Archive` cache path for a `(device, OS build, metal_std, library, jobs)` batch.
+    /// Returns `null` when caching is disabled (`REFRACT_NO_PSO_CACHE=1`), `library` has no SHA-256,
+    /// or no cache directory is configured.
+    pub fn resolvePersistentCachePath(
+        device: *const Device,
+        library: *const Library,
+        jobs: []const ParallelJob,
+        out_buf: []u8,
+    ) ?[:0]const u8 {
+        if (!library.has_sha256 or jobs.len == 0) return null;
+        if (envSlice("REFRACT_NO_PSO_CACHE")) |no_cache| {
+            if (no_cache.len > 0 and !std.mem.eql(u8, no_cache, "0")) return null;
+        }
+
+        var dir_buf: [768]u8 = undefined;
+        const cache_dir: []const u8 = if (envSlice("REFRACT_PSO_CACHE_DIR")) |explicit_dir| blk: {
+            if (explicit_dir.len == 0) return null;
+            break :blk std.mem.trimEnd(u8, explicit_dir, "/");
+        } else if (envSlice("HOME")) |home_dir| blk: {
+            if (home_dir.len == 0) return null;
+            const trimmed = std.mem.trimEnd(u8, home_dir, "/");
+            break :blk std.fmt.bufPrint(&dir_buf, "{s}/Library/Caches/refract/mtl4-pso", .{trimmed}) catch return null;
+        } else return null;
+        if (cache_dir.len == 0) return null;
+
+        var os_build_buf: [64]u8 = @splat(0);
+        const os_build_len = c.refract_metal_os_build_version(&os_build_buf, os_build_buf.len);
+        const os_build = os_build_buf[0..os_build_len];
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("refract-mtl4-pso-v1\x00");
+        var reg_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &reg_bytes, device.info.registry_id, .little);
+        hasher.update(&reg_bytes);
+        hasher.update(os_build);
+        hasher.update("\x00");
+        hasher.update(build_options.metal_std);
+        hasher.update("\x00");
+        hasher.update(&library.sha256);
+
+        for (jobs) |job| {
+            const en_b = [_]u8{@intFromBool(job.enabled)};
+            hasher.update(&en_b);
+            hasher.update(job.fn_name);
+            hasher.update("\x00");
+            const req = job.options.required_threads_per_threadgroup orelse [3]u64{ 0, 0, 0 };
+            var opt_bytes: [33]u8 = undefined;
+            std.mem.writeInt(u64, opt_bytes[0..8], req[0], .little);
+            std.mem.writeInt(u64, opt_bytes[8..16], req[1], .little);
+            std.mem.writeInt(u64, opt_bytes[16..24], req[2], .little);
+            std.mem.writeInt(u64, opt_bytes[24..32], job.options.max_total_threads_per_threadgroup, .little);
+            opt_bytes[32] = @intFromBool(job.options.tg_size_multiple_of_simd);
+            hasher.update(&opt_bytes);
+        }
+
+        var key_digest: [32]u8 = undefined;
+        hasher.final(&key_digest);
+        const key_hex = std.fmt.bytesToHex(key_digest, .lower);
+
+        if (out_buf.len < 2) return null;
+        const formatted = std.fmt.bufPrint(out_buf[0 .. out_buf.len - 1], "{s}/pso-{s}.metallib", .{ cache_dir, &key_hex }) catch return null;
+        out_buf[formatted.len] = 0;
+        return out_buf[0..formatted.len :0];
+    }
+
     /// Compiles a batch of Metal compute pipelines from `library` concurrently across up to 8
-    /// threads. On failure of any required pipeline, every already-created pipeline is released.
+    /// threads, with automatic persistent `MTL4Archive` binary caching and graceful fallback.
+    /// On failure of any required pipeline, every already-created pipeline is released.
     pub fn initManyParallel(
         device: *Device,
         library: *const Library,
@@ -216,6 +339,37 @@ pub const Pipeline = struct {
         for (jobs) |job| {
             if (job.dst_opt) |opt_ptr| opt_ptr.* = null;
         }
+
+        // Resolve automatic persistent MTL4Archive cache unless caller configured explicit archives.
+        var any_job_archive = false;
+        for (jobs) |job| {
+            if (job.options.lookup_archive != null) {
+                any_job_archive = true;
+                break;
+            }
+        }
+        var path_buf: [1024]u8 = undefined;
+        const cache_path: ?[:0]const u8 = if (!any_job_archive and
+            !c.refract_metal_device_has_explicit_archive_config(device.handle))
+            resolvePersistentCachePath(device, library, jobs, &path_buf)
+        else
+            null;
+
+        var loaded_archive: ?Archive = null;
+        defer if (loaded_archive) |*a| a.deinit();
+        var cap_compiler: c.CapturingCompilerHandle = null;
+        defer if (cap_compiler != null) c.refract_metal_capturing_compiler_release(cap_compiler);
+
+        if (cache_path) |cp| {
+            if (Archive.initFromFile(device, cp)) |arch| {
+                loaded_archive = arch;
+            } else |_| {
+                // Cache miss or corrupt/incompatible archive: compile with a fresh per-batch
+                // capturing compiler and atomically replace the archive on success.
+                cap_compiler = c.refract_metal_capturing_compiler_create(device.handle);
+            }
+        }
+        const lookup_handle: c.ArchiveHandle = if (loaded_archive) |a| a.handle else null;
 
         const MAX_STACK_JOBS = 512;
         if (jobs.len > MAX_STACK_JOBS or jobs.len < 4) {
@@ -234,11 +388,33 @@ pub const Pipeline = struct {
             }
             for (jobs) |job| {
                 if (job.dst_opt) |opt_p| {
-                    opt_p.* = if (job.enabled) Pipeline.initWithOptions(device, library, job.fn_name, job.options) catch null else null;
+                    opt_p.* = if (job.enabled)
+                        Pipeline.initWithCompilerAndOptions(
+                            device,
+                            library,
+                            job.fn_name,
+                            job.options,
+                            cap_compiler,
+                            lookup_handle,
+                        ) catch null
+                    else
+                        null;
                 } else if (job.dst_req) |req_p| {
-                    req_p.* = try Pipeline.initWithOptions(device, library, job.fn_name, job.options);
+                    req_p.* = try Pipeline.initWithCompilerAndOptions(
+                        device,
+                        library,
+                        job.fn_name,
+                        job.options,
+                        cap_compiler,
+                        lookup_handle,
+                    );
                 }
                 built += 1;
+            }
+            if (cap_compiler != null) {
+                if (cache_path) |cp| {
+                    _ = c.refract_metal_capturing_compiler_save_archive_atomic(cap_compiler, cp.ptr, null, 0);
+                }
             }
             return;
         }
@@ -251,6 +427,8 @@ pub const Pipeline = struct {
             library: *const Library,
             jobs: []const ParallelJob,
             created: []std.atomic.Value(bool),
+            cap_compiler: c.CapturingCompilerHandle,
+            lookup_handle: c.ArchiveHandle,
             next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
             failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
             err_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -264,7 +442,14 @@ pub const Pipeline = struct {
                     const job = ctx.jobs[idx];
                     if (job.dst_opt) |opt_p| {
                         if (job.enabled) {
-                            if (Pipeline.initWithOptions(ctx.device, ctx.library, job.fn_name, job.options)) |p| {
+                            if (Pipeline.initWithCompilerAndOptions(
+                                ctx.device,
+                                ctx.library,
+                                job.fn_name,
+                                job.options,
+                                ctx.cap_compiler,
+                                ctx.lookup_handle,
+                            )) |p| {
                                 opt_p.* = p;
                                 ctx.created[idx].store(true, .release);
                             } else |_| {
@@ -274,7 +459,14 @@ pub const Pipeline = struct {
                             opt_p.* = null;
                         }
                     } else if (job.dst_req) |req_p| {
-                        const p = Pipeline.initWithOptions(ctx.device, ctx.library, job.fn_name, job.options) catch |err| {
+                        const p = Pipeline.initWithCompilerAndOptions(
+                            ctx.device,
+                            ctx.library,
+                            job.fn_name,
+                            job.options,
+                            ctx.cap_compiler,
+                            ctx.lookup_handle,
+                        ) catch |err| {
                             while (ctx.err_lock.swap(true, .acquire)) {}
                             if (ctx.first_err == null) ctx.first_err = err;
                             ctx.err_lock.store(false, .release);
@@ -293,6 +485,8 @@ pub const Pipeline = struct {
             .library = library,
             .jobs = jobs,
             .created = created[0..jobs.len],
+            .cap_compiler = cap_compiler,
+            .lookup_handle = lookup_handle,
         };
 
         const n_threads: usize = @min(@as(usize, 8), jobs.len);
@@ -316,6 +510,12 @@ pub const Pipeline = struct {
                 }
             }
             return err;
+        }
+
+        if (cap_compiler != null) {
+            if (cache_path) |cp| {
+                _ = c.refract_metal_capturing_compiler_save_archive_atomic(cap_compiler, cp.ptr, null, 0);
+            }
         }
     }
 };

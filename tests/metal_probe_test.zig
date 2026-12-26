@@ -700,3 +700,350 @@ test "metal bridge: two-tier residency keepalive, MTL4Compiler options, and MTL4
         try testing.expect(driver_after <= driver_before + 2 * 1024 * 1024);
     }
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+fn fileSizeBytes(path: [:0]const u8) ?usize {
+    const f = std.c.fopen(path.ptr, "rb") orelse return null;
+    defer _ = std.c.fclose(f);
+    var total: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.fread(&buf, 1, buf.len, f);
+        total += n;
+        if (n < buf.len) break;
+    }
+    return total;
+}
+
+fn writeRawBytes(path: [:0]const u8, bytes: []const u8) bool {
+    const f = std.c.fopen(path.ptr, "wb") orelse return false;
+    defer _ = std.c.fclose(f);
+    return std.c.fwrite(bytes.ptr, 1, bytes.len, f) == bytes.len;
+}
+
+fn removeDirRecursive(dir_path: [:0]const u8) void {
+    const d = std.c.opendir(dir_path.ptr) orelse return;
+    defer _ = std.c.closedir(d);
+    while (std.c.readdir(d)) |ent| {
+        const name = std.mem.sliceTo(&ent.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        var child_buf: [1024]u8 = undefined;
+        const child = std.fmt.bufPrint(child_buf[0 .. child_buf.len - 1], "{s}/{s}", .{ dir_path, name }) catch continue;
+        child_buf[child.len] = 0;
+        _ = std.c.unlink(child_buf[0..child.len :0].ptr);
+    }
+    _ = std.c.rmdir(dir_path.ptr);
+}
+
+test "metal bridge: persistent MTL4Archive PSO cache hit, corrupt recovery, read-only fallback, and no-cache toggle" {
+    const cache_dir: [:0]const u8 = ".zig-cache/refract_test_pso_cache";
+    const int8_cache_dir: [:0]const u8 = ".zig-cache/refract_test_pso_cache_int8";
+    const disabled_dir: [:0]const u8 = ".zig-cache/refract_test_pso_cache_disabled";
+    removeDirRecursive(cache_dir);
+    removeDirRecursive(int8_cache_dir);
+    removeDirRecursive(disabled_dir);
+    defer {
+        removeDirRecursive(cache_dir);
+        removeDirRecursive(int8_cache_dir);
+        removeDirRecursive(disabled_dir);
+    }
+
+    // Preserve and restore environment variables on exit.
+    const prev_dir_raw = std.c.getenv("REFRACT_PSO_CACHE_DIR");
+    var prev_dir_buf: [512]u8 = @splat(0);
+    var has_prev_dir = false;
+    if (prev_dir_raw) |p| {
+        const s = std.mem.span(p);
+        if (s.len < prev_dir_buf.len) {
+            @memcpy(prev_dir_buf[0..s.len], s);
+            prev_dir_buf[s.len] = 0;
+            has_prev_dir = true;
+        }
+    }
+    const prev_no_raw = std.c.getenv("REFRACT_NO_PSO_CACHE");
+    var prev_no_buf: [64]u8 = @splat(0);
+    var has_prev_no = false;
+    if (prev_no_raw) |p| {
+        const s = std.mem.span(p);
+        if (s.len < prev_no_buf.len) {
+            @memcpy(prev_no_buf[0..s.len], s);
+            prev_no_buf[s.len] = 0;
+            has_prev_no = true;
+        }
+    }
+    defer {
+        if (has_prev_dir) {
+            _ = setenv("REFRACT_PSO_CACHE_DIR", @ptrCast(&prev_dir_buf), 1);
+        } else {
+            _ = unsetenv("REFRACT_PSO_CACHE_DIR");
+        }
+        if (has_prev_no) {
+            _ = setenv("REFRACT_NO_PSO_CACHE", @ptrCast(&prev_no_buf), 1);
+        } else {
+            _ = unsetenv("REFRACT_NO_PSO_CACHE");
+        }
+    }
+
+    _ = unsetenv("REFRACT_NO_PSO_CACHE");
+    _ = setenv("REFRACT_PSO_CACHE_DIR", cache_dir.ptr, 1);
+
+    // Compute exact expected cache path for a 4-job probe batch so we can inspect, corrupt, and unlink it.
+    var probe_cache_path_buf: [1024]u8 = undefined;
+    var probe_cache_path: [:0]const u8 = undefined;
+    {
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+        var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+        defer lib.deinit();
+
+        var p0: refract.metal.Pipeline = undefined;
+        var p1: refract.metal.Pipeline = undefined;
+        var p2: refract.metal.Pipeline = undefined;
+        var p3: ?refract.metal.Pipeline = null;
+        const jobs = [_]refract.metal.Pipeline.ParallelJob{
+            .{ .fn_name = "probe_vec_add_f32", .dst_req = &p0 },
+            .{ .fn_name = "probe_dot_partial_f32", .dst_req = &p1 },
+            .{ .fn_name = "probe_reduce_sum_f32", .dst_req = &p2 },
+            .{ .fn_name = "nonexistent_optional_kernel_xyz", .dst_opt = &p3 },
+        };
+        probe_cache_path = refract.metal.Pipeline.resolvePersistentCachePath(
+            &dev,
+            &lib,
+            &jobs,
+            &probe_cache_path_buf,
+        ) orelse return error.TestUnexpectedResult;
+        _ = std.c.unlink(probe_cache_path.ptr);
+
+        // 1. Cold miss + automatic atomic serialize.
+        try refract.metal.Pipeline.initManyParallel(&dev, &lib, &jobs);
+        defer {
+            p0.deinit();
+            p1.deinit();
+            p2.deinit();
+            if (p3) |*op| op.deinit();
+        }
+        try testing.expect(p3 == null);
+    }
+    defer _ = std.c.unlink(probe_cache_path.ptr);
+
+    const serialized_size = fileSizeBytes(probe_cache_path) orelse return error.TestUnexpectedResult;
+    try testing.expect(serialized_size > 1024);
+
+    // Capture the first 64 bytes of the valid archive so we can also test truncated-header recovery.
+    var trunc_hdr: [64]u8 = @splat(0);
+    {
+        const f = std.c.fopen(probe_cache_path.ptr, "rb") orelse return error.TestUnexpectedResult;
+        defer _ = std.c.fclose(f);
+        try testing.expectEqual(@as(usize, 64), std.c.fread(&trunc_hdr, 1, 64, f));
+    }
+
+    // 2a. Corrupt-archive recovery (arbitrary garbage bytes): verify silent recovery & repair.
+    try testing.expect(writeRawBytes(probe_cache_path, "CORRUPT_MTL4_ARCHIVE_PAYLOAD"));
+    try testing.expectEqual(@as(usize, 28), fileSizeBytes(probe_cache_path).?);
+    {
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+        var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+        defer lib.deinit();
+
+        var p0: refract.metal.Pipeline = undefined;
+        var p1: refract.metal.Pipeline = undefined;
+        var p2: refract.metal.Pipeline = undefined;
+        var p3: ?refract.metal.Pipeline = null;
+        const jobs = [_]refract.metal.Pipeline.ParallelJob{
+            .{ .fn_name = "probe_vec_add_f32", .dst_req = &p0 },
+            .{ .fn_name = "probe_dot_partial_f32", .dst_req = &p1 },
+            .{ .fn_name = "probe_reduce_sum_f32", .dst_req = &p2 },
+            .{ .fn_name = "nonexistent_optional_kernel_xyz", .dst_opt = &p3 },
+        };
+        try refract.metal.Pipeline.initManyParallel(&dev, &lib, &jobs);
+        defer {
+            p0.deinit();
+            p1.deinit();
+            p2.deinit();
+            if (p3) |*op| op.deinit();
+        }
+        try testing.expect(p3 == null);
+        try testing.expect(p0.max_total_threads_per_threadgroup >= 64);
+    }
+    const repaired_size = fileSizeBytes(probe_cache_path) orelse return error.TestUnexpectedResult;
+    try testing.expect(repaired_size > 1024);
+
+    // 2b. Truncated-archive recovery (valid magic header but truncated payload): verify silent recovery & repair.
+    try testing.expect(writeRawBytes(probe_cache_path, &trunc_hdr));
+    try testing.expectEqual(@as(usize, 64), fileSizeBytes(probe_cache_path).?);
+    {
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+        var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+        defer lib.deinit();
+
+        var p0: refract.metal.Pipeline = undefined;
+        var p1: refract.metal.Pipeline = undefined;
+        var p2: refract.metal.Pipeline = undefined;
+        var p3: ?refract.metal.Pipeline = null;
+        const jobs = [_]refract.metal.Pipeline.ParallelJob{
+            .{ .fn_name = "probe_vec_add_f32", .dst_req = &p0 },
+            .{ .fn_name = "probe_dot_partial_f32", .dst_req = &p1 },
+            .{ .fn_name = "probe_reduce_sum_f32", .dst_req = &p2 },
+            .{ .fn_name = "nonexistent_optional_kernel_xyz", .dst_opt = &p3 },
+        };
+        try refract.metal.Pipeline.initManyParallel(&dev, &lib, &jobs);
+        defer {
+            p0.deinit();
+            p1.deinit();
+            p2.deinit();
+            if (p3) |*op| op.deinit();
+        }
+        try testing.expect(p3 == null);
+        try testing.expect(p0.max_total_threads_per_threadgroup >= 64);
+    }
+    try testing.expect((fileSizeBytes(probe_cache_path) orelse 0) > 1024);
+
+    // 2c. Warm hit on the repaired archive + live GPU execution parity check.
+    {
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+        var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+        defer lib.deinit();
+
+        var p0: refract.metal.Pipeline = undefined;
+        var p1: refract.metal.Pipeline = undefined;
+        var p2: refract.metal.Pipeline = undefined;
+        var p3: ?refract.metal.Pipeline = null;
+        const jobs = [_]refract.metal.Pipeline.ParallelJob{
+            .{ .fn_name = "probe_vec_add_f32", .dst_req = &p0 },
+            .{ .fn_name = "probe_dot_partial_f32", .dst_req = &p1 },
+            .{ .fn_name = "probe_reduce_sum_f32", .dst_req = &p2 },
+            .{ .fn_name = "nonexistent_optional_kernel_xyz", .dst_opt = &p3 },
+        };
+        try refract.metal.Pipeline.initManyParallel(&dev, &lib, &jobs);
+        defer {
+            p0.deinit();
+            p1.deinit();
+            p2.deinit();
+            if (p3) |*op| op.deinit();
+        }
+        try testing.expect(p3 == null);
+
+        const Params = extern struct { count: u32 };
+        const n: usize = 128;
+        const bytes: usize = n * @sizeOf(f32);
+        const params = Params{ .count = n };
+        var a = try dev.allocShared(bytes);
+        defer a.deinit();
+        var b = try dev.allocShared(bytes);
+        defer b.deinit();
+        var out = try dev.allocShared(bytes);
+        defer out.deinit();
+        for (try a.asSliceMut(f32), try b.asSliceMut(f32), 0..) |*av, *bv, i| {
+            av.* = @floatFromInt(i);
+            bv.* = 7.5;
+        }
+        var cb = try dev.beginCommandBuffer();
+        defer cb.deinit();
+        {
+            var enc = try cb.beginComputeEncoder();
+            defer enc.end();
+            try enc.dispatchThreads(&p0, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &a, .index = 0 },
+                .{ .buffer = &b, .index = 1 },
+                .{ .buffer = &out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+        _ = try cb.commitAndWait(null, "warm_archive_parity");
+        for (try out.asSliceConst(f32), 0..) |v, i| {
+            try testing.expectEqual(@as(f32, @floatFromInt(i)) + 7.5, v);
+        }
+    }
+
+    // 3. Large real metallib benchmark (Int8KernelLib & Qwen4KernelLib):
+    //    measure cold miss + serialize vs fresh-Device warm MTL4Archive hit, and assert 0 leaks!
+    var int8_cold_ms: f64 = 0;
+    var int8_warm_ms: f64 = 0;
+    var qwen4_cold_ms: f64 = 0;
+    var qwen4_warm_ms: f64 = 0;
+    {
+        _ = setenv("REFRACT_PSO_CACHE_DIR", int8_cache_dir.ptr, 1);
+
+        {
+            var dev_cold = try refract.metal.Device.initDefault();
+            defer dev_cold.deinit();
+            const t0 = refract.metal.profiler.hostTimeNs();
+            var int8_cold = try refract.metal.int8_kernels.Int8KernelLib.init(&dev_cold);
+            const t1 = refract.metal.profiler.hostTimeNs();
+            int8_cold.deinit();
+            int8_cold_ms = @as(f64, @floatFromInt(t1 -| t0)) / 1e6;
+
+            const tq0 = refract.metal.profiler.hostTimeNs();
+            var q4_cold = try refract.qwen4.Qwen4KernelLib.init(&dev_cold);
+            const tq1 = refract.metal.profiler.hostTimeNs();
+            q4_cold.deinit();
+            qwen4_cold_ms = @as(f64, @floatFromInt(tq1 -| tq0)) / 1e6;
+
+            try testing.expectEqual(@as(usize, 0), dev_cold.accounting.live_buffer_count);
+        }
+
+        {
+            var dev_warm = try refract.metal.Device.initDefault();
+            defer dev_warm.deinit();
+            const t2 = refract.metal.profiler.hostTimeNs();
+            var int8_warm = try refract.metal.int8_kernels.Int8KernelLib.init(&dev_warm);
+            const t3 = refract.metal.profiler.hostTimeNs();
+            int8_warm.deinit();
+            int8_warm_ms = @as(f64, @floatFromInt(t3 -| t2)) / 1e6;
+
+            const tq2 = refract.metal.profiler.hostTimeNs();
+            var q4_warm = try refract.qwen4.Qwen4KernelLib.init(&dev_warm);
+            const tq3 = refract.metal.profiler.hostTimeNs();
+            q4_warm.deinit();
+            qwen4_warm_ms = @as(f64, @floatFromInt(tq3 -| tq2)) / 1e6;
+
+            // Verify zero driver allocation growth across repeated warm archive loads (singleton shader heap plateaus).
+            const drv_after_warm1 = dev_warm.driverCurrentAllocatedBytes();
+            var int8_warm2 = try refract.metal.int8_kernels.Int8KernelLib.init(&dev_warm);
+            int8_warm2.deinit();
+            var q4_warm2 = try refract.qwen4.Qwen4KernelLib.init(&dev_warm);
+            q4_warm2.deinit();
+            const drv_after_warm2 = dev_warm.driverCurrentAllocatedBytes();
+
+            try testing.expectEqual(@as(usize, 0), dev_warm.accounting.live_buffer_count);
+            try testing.expect(drv_after_warm2 <= drv_after_warm1 + 256 * 1024);
+        }
+    }
+
+    // 4. Unwritable/read-only cache dir graceful fallback (must succeed with 0 errors).
+    {
+        _ = setenv("REFRACT_PSO_CACHE_DIR", "/dev/null/refract_unwritable_pso_cache", 1);
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+        var photon_lib = try refract.metal.PhotonKernelLib.init(&dev);
+        defer photon_lib.deinit();
+        try testing.expect(photon_lib.rmsnorm_f32.max_total_threads_per_threadgroup >= 64);
+    }
+
+    // 5. REFRACT_NO_PSO_CACHE=1 disables cache path resolution and writes nothing.
+    {
+        _ = setenv("REFRACT_PSO_CACHE_DIR", disabled_dir.ptr, 1);
+        _ = setenv("REFRACT_NO_PSO_CACHE", "1", 1);
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+        var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+        defer lib.deinit();
+        var p0: refract.metal.Pipeline = undefined;
+        const jobs = [_]refract.metal.Pipeline.ParallelJob{
+            .{ .fn_name = "probe_vec_add_f32", .dst_req = &p0 },
+        };
+        var tmp_buf: [1024]u8 = undefined;
+        try testing.expect(refract.metal.Pipeline.resolvePersistentCachePath(&dev, &lib, &jobs, &tmp_buf) == null);
+        try refract.metal.Pipeline.initManyParallel(&dev, &lib, &jobs);
+        p0.deinit();
+    }
+
+    std.debug.print(
+        "\n[metal-bridge-pso-cache] int8_lib: cold_miss_serialize={d:.2}ms -> warm_archive_hit={d:.2}ms | qwen4_lib: cold_miss_serialize={d:.2}ms -> warm_archive_hit={d:.2}ms | probe_archive={d}B repaired={d}B\n",
+        .{ int8_cold_ms, int8_warm_ms, qwen4_cold_ms, qwen4_warm_ms, serialized_size, repaired_size },
+    );
+}

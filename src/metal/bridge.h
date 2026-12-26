@@ -15,6 +15,7 @@ typedef void *RefractMetalBuffer;
 typedef void *RefractMetalLibrary;
 typedef void *RefractMetalPipeline;
 typedef void *RefractMetalArchive;
+typedef void *RefractMetalCapturingCompiler;
 typedef void *RefractMetalCommandBuffer;
 typedef void *RefractMetalComputeEncoder;
 typedef void *RefractMetalBlitEncoder;
@@ -117,6 +118,9 @@ typedef struct RefractMetalCommandTiming {
 /* Monotonic host clock in nanoseconds (CLOCK_UPTIME_RAW, same timebase as Metal GPU timestamps). */
 uint64_t refract_metal_host_time_ns(void);
 
+/* macOS OS build string (sysctl kern.osversion, e.g. "26C91") for binary archive cache keys. */
+size_t refract_metal_os_build_version(char *buf, size_t buf_len);
+
 /* Device discovery & capabilities */
 RefractMetalDevice refract_metal_device_create_default(void);
 void refract_metal_device_release(RefractMetalDevice device);
@@ -214,6 +218,27 @@ bool refract_metal_device_save_pipeline_archive(
 void refract_metal_device_set_lookup_archive(
     RefractMetalDevice device,
     RefractMetalArchive archive
+);
+bool refract_metal_device_has_explicit_archive_config(RefractMetalDevice device);
+
+/* Per-batch capturing MTL4Compiler for atomic persistent MTL4Archive caching */
+RefractMetalCapturingCompiler refract_metal_capturing_compiler_create(
+    RefractMetalDevice device
+);
+void refract_metal_capturing_compiler_release(RefractMetalCapturingCompiler compiler);
+RefractMetalPipeline refract_metal_capturing_compiler_create_pipeline(
+    RefractMetalCapturingCompiler compiler,
+    RefractMetalLibrary library,
+    const char *function_name,
+    const RefractMetalPipelineOptions *options,
+    char *err_buf,
+    size_t err_buf_len
+);
+bool refract_metal_capturing_compiler_save_archive_atomic(
+    RefractMetalCapturingCompiler compiler,
+    const char *final_path,
+    char *err_buf,
+    size_t err_buf_len
 );
 
 /* Command buffers, compute & blit encoders */
