@@ -1305,27 +1305,6 @@ pub const MuseMetalSession = struct {
                 false,
             );
         }
-        // Route M <= 16 wide stacked projections (e.g. mlp_gate_up total_n=39,936) to int8_k's
-        // zero-SRAM, zero-barrier `narrow_stacked4_nosram` (16x128 4-SG)!
-        if (m <= 16 and total_n >= 24576 and (k % HINT8_BLOCK_SIZE) == 0 and self.int8_k.hasW8A8PcNax()) {
-            return self.int8_k.encodeMatmulI8W8A8PcStacked4(
-                enc,
-                x_i8,
-                x_scales,
-                w_stacked,
-                s_stacked,
-                out0,
-                out1,
-                out2,
-                out3,
-                m,
-                k,
-                num_slices,
-                slice_rows,
-                scale_elem_offsets,
-                false,
-            );
-        }
         const use_narrow_m64 = (m <= 64 and (m < 48 or total_n <= 16384) and self.muse_k.hasW8A8NarrowM64());
         if ((m <= 32 or use_narrow_m64) and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(
@@ -1382,7 +1361,7 @@ pub const MuseMetalSession = struct {
         const gqa = mc.num_attention_heads / mc.num_key_value_heads;
         if (use_64x64) {
             const base_tgs = (mc.num_attention_heads / 16) * ((m_q + 3) / 4);
-            const eff_target = if (eff_kv_len <= 2048) @min(target_tgs, @as(usize, 80)) else target_tgs;
+            const eff_target = if (eff_kv_len <= 2048) @min(target_tgs, @as(usize, 128)) else target_tgs;
             const desired_splits = @max(@as(usize, 1), (eff_target + base_tgs - 1) / base_tgs);
             const max_useful_splits: usize = @max(@as(usize, 1), (eff_kv_len + 63) / 64);
             return @min(max_splits_budget, @min(desired_splits, max_useful_splits));
@@ -1630,7 +1609,7 @@ pub const MuseMetalSession = struct {
             const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const eff_kv_len = if (is_sliding) @min(cur_pos + m, mc.sliding_window) else (cur_pos + m);
-            const use_sdpa64x64 = (can_splitk64x64 and m >= 3 and eff_kv_len >= 512);
+            const use_sdpa64x64 = (can_splitk64x64 and m >= 2 and eff_kv_len >= 512);
             const nax_num_splits: usize = if (can_nax_sdpa) self.chooseNaxSdpaSplits(m, m, eff_kv_len, 160, use_sdpa64x64) else 1;
             const use_prefill64x64 = (use_sdpa64x64 or (can_prefill64x64 and m >= 64 and nax_num_splits == 1));
             if (use_prefill64x64) {
@@ -2359,7 +2338,7 @@ pub const MuseMetalSession = struct {
                 var sum_partial_rows: usize = 0;
                 for (0..b_len) |bi| {
                     const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
-                    const u64x64 = (can_splitk64x64 and lens[bi] >= 3 and slot_eff_kv >= 512);
+                    const u64x64 = (can_splitk64x64 and lens[bi] >= 2 and slot_eff_kv >= 512);
                     slot_use_split64x64[bi] = u64x64;
                     const sp = self.chooseNaxSdpaSplits(lens[bi], lens[bi] * b_len, slot_eff_kv, target_per_slot, u64x64);
                     slot_splits[bi] = sp;

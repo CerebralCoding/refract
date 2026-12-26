@@ -2607,3 +2607,208 @@ test "muse: MuseContinuousBatch preserves prefill and decode-end prefix snapshot
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "MUSE-21: M=2..16 mlp_gate_up stacked4 BK64-SG8 parity & SWA-2048 Split-K64x64 tuning" {
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    if (!device.info.supports_apple10 or !device.info.supports_metal4) return error.SkipZigTest;
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+        var muse_k = try muse.metal_kernels.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+
+        const median7 = struct {
+            fn m(arr: *[7]f64) f64 {
+                std.mem.sort(f64, arr, {}, std.sort.asc(f64));
+                return arr[3];
+            }
+        }.m;
+
+        // 1. Exact numerical parity: muse_k stacked4 BK64-SG8 vs int8_k stacked4 on wide 2-slice projection (M=2, 8, 16)
+        {
+            const n_s: usize = 512;
+            const k_p: usize = 1024;
+            var prng = std.Random.DefaultPrng.init(0xA510_2101);
+            const rand = prng.random();
+
+            var x_p = try device.allocShared(16 * k_p);
+            defer x_p.deinit();
+            var xs_p = try device.allocShared(16 * @sizeOf(f32));
+            defer xs_p.deinit();
+            var w_p = try device.allocShared(2 * n_s * k_p);
+            defer w_p.deinit();
+            var ws_p = try device.allocShared(2 * n_s * @sizeOf(f32));
+            defer ws_p.deinit();
+            var g_ref = try device.allocShared(16 * n_s * @sizeOf(f32));
+            defer g_ref.deinit();
+            var u_ref = try device.allocShared(16 * n_s * @sizeOf(f32));
+            defer u_ref.deinit();
+            var g_mk = try device.allocShared(16 * n_s * @sizeOf(f32));
+            defer g_mk.deinit();
+            var u_mk = try device.allocShared(16 * n_s * @sizeOf(f32));
+            defer u_mk.deinit();
+
+            for (try x_p.asSliceMut(i8)) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -80, 80)));
+            for (try xs_p.asSliceMut(f32)) |*v| v.* = 0.01 + rand.float(f32) * 0.04;
+            for (try w_p.asSliceMut(i8)) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -80, 80)));
+            for (try ws_p.asSliceMut(f32)) |*v| v.* = 0.01 + rand.float(f32) * 0.04;
+
+            inline for (.{ 2, 8, 16 }) |mv| {
+                var cb = try device.beginCommandBuffer();
+                defer cb.deinit();
+                var enc = try cb.beginComputeEncoder();
+                try int8_k.encodeMatmulI8W8A8PcStacked4(&enc, metal.BufferSlice.whole(&x_p), metal.BufferSlice.whole(&xs_p), metal.BufferSlice.whole(&w_p), metal.BufferSlice.whole(&ws_p), metal.BufferSlice.whole(&g_ref), metal.BufferSlice.whole(&u_ref), null, null, mv, k_p, 2, .{ n_s, n_s, 0, 0 }, .{ 0, n_s, 0, 0 }, false);
+                try muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(&enc, metal.BufferSlice.whole(&x_p), metal.BufferSlice.whole(&xs_p), metal.BufferSlice.whole(&w_p), metal.BufferSlice.whole(&ws_p), metal.BufferSlice.whole(&g_mk), metal.BufferSlice.whole(&u_mk), null, null, mv, k_p, 2, .{ n_s, n_s, 0, 0 }, .{ 0, n_s, 0, 0 }, false);
+                enc.end();
+                _ = try cb.commitAndWait(null, "muse_21_stacked4_parity");
+
+                const gr = (try g_ref.asSliceConst(f32))[0 .. mv * n_s];
+                const ur = (try u_ref.asSliceConst(f32))[0 .. mv * n_s];
+                const gm = (try g_mk.asSliceConst(f32))[0 .. mv * n_s];
+                const um = (try u_mk.asSliceConst(f32))[0 .. mv * n_s];
+                for (gr, gm) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+                for (ur, um) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+            }
+        }
+
+        // 2. Muse-Glimmer-30B mlp_gate_up ([19968, 19968] x 6656) timing at M = 2, 4, 8, 16
+        var x_i8 = try device.allocPrivate(16 * 6656);
+        defer x_i8.deinit();
+        var x_sc = try device.allocPrivate(16 * @sizeOf(f32));
+        defer x_sc.deinit();
+        var w_gu = try device.allocPrivate(39_936 * 6656);
+        defer w_gu.deinit();
+        var ws_gu = try device.allocPrivate(39_936 * @sizeOf(f32));
+        defer ws_gu.deinit();
+        var out_g = try device.allocPrivate(16 * 19_968 * @sizeOf(f32));
+        defer out_g.deinit();
+        var out_u = try device.allocPrivate(16 * 19_968 * @sizeOf(f32));
+        defer out_u.deinit();
+
+        inline for (.{ 2, 4, 8, 16 }) |mv| {
+            var t_i8: [7]f64 = undefined;
+            var t_mk: [7]f64 = undefined;
+            for (0..9) |it| {
+                const t0 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..4) |_| try int8_k.encodeMatmulI8W8A8PcStacked4(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&ws_gu), metal.BufferSlice.whole(&out_g), metal.BufferSlice.whole(&out_u), null, null, mv, 6656, 2, .{ 19_968, 19_968, 0, 0 }, .{ 0, 19_968, 0, 0 }, false);
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "muse_21_gu_i8");
+                }
+                const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 4000.0;
+
+                const t1 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..4) |_| try muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&ws_gu), metal.BufferSlice.whole(&out_g), metal.BufferSlice.whole(&out_u), null, null, mv, 6656, 2, .{ 19_968, 19_968, 0, 0 }, .{ 0, 19_968, 0, 0 }, false);
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "muse_21_gu_mk");
+                }
+                const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 4000.0;
+                if (it >= 2) {
+                    t_i8[it - 2] = d0;
+                    t_mk[it - 2] = d1;
+                }
+            }
+            const mi8 = median7(&t_i8);
+            const mmk = median7(&t_mk);
+            std.debug.print(
+                "\n[MUSE-21 MLP_GATE_UP M={d}] int8_k={d:.0}us -> muse_k_bk64={d:.0}us ({d:.2}x, 52L save={d:.2}ms)",
+                .{ mv, mi8, mmk, mi8 / mmk, (mi8 - mmk) * 52.0 / 1000.0 },
+            );
+        }
+
+        // 3. SWA-2048 SDPA Split-K64x64 balanced split-count timing at M = 8 (sp20->sp32) and M = 16 (sp10->sp16)
+        {
+            const kv_cap: usize = 2048;
+            const n_heads: usize = 32;
+            const n_kv: usize = 2;
+            const hd: usize = 128;
+            var q_h16 = try device.allocPrivate(16 * n_heads * hd * @sizeOf(f16));
+            defer q_h16.deinit();
+            var k_kv = try device.allocPrivate(n_kv * kv_cap * hd);
+            defer k_kv.deinit();
+            var v_kv = try device.allocPrivate(n_kv * kv_cap * hd);
+            defer v_kv.deinit();
+            var ks_kv = try device.allocPrivate(n_kv * kv_cap * @sizeOf(f16));
+            defer ks_kv.deinit();
+            var vs_kv = try device.allocPrivate(n_kv * kv_cap * @sizeOf(f16));
+            defer vs_kv.deinit();
+            var p_out = try device.allocPrivate(16 * 32 * n_heads * hd * @sizeOf(f32));
+            defer p_out.deinit();
+            var p_m = try device.allocPrivate(16 * 32 * n_heads * @sizeOf(f32));
+            defer p_m.deinit();
+            var p_l = try device.allocPrivate(16 * 32 * n_heads * @sizeOf(f32));
+            defer p_l.deinit();
+            var g_b = try device.allocPrivate(16 * n_heads * hd * @sizeOf(f32));
+            defer g_b.deinit();
+            var rot_b = try device.allocPrivate(16 * n_heads * hd * @sizeOf(f32));
+            defer rot_b.deinit();
+            var pamax_b = try device.allocPrivate(16 * ((n_heads * hd) / muse.config.HINT8_BLOCK_SIZE) * @sizeOf(f32));
+            defer pamax_b.deinit();
+
+            const Case = struct { m: usize, sp_old: usize, sp_new: usize };
+            inline for ([_]Case{
+                .{ .m = 8, .sp_old = 20, .sp_new = 32 },
+                .{ .m = 16, .sp_old = 10, .sp_new = 16 },
+            }) |c| {
+                const start_pos: usize = kv_cap - c.m;
+                var t_old: [7]f64 = undefined;
+                var t_new: [7]f64 = undefined;
+                for (0..9) |it| {
+                    const t0 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..8) |_| {
+                            try muse_k.encodeSdpaNaxHd128SplitK64x64(&enc, metal.BufferSlice.whole(&q_h16), metal.BufferSlice.whole(&k_kv), metal.BufferSlice.whole(&v_kv), metal.BufferSlice.whole(&ks_kv), metal.BufferSlice.whole(&vs_kv), metal.BufferSlice.whole(&p_out), metal.BufferSlice.whole(&p_m), metal.BufferSlice.whole(&p_l), c.m, start_pos, n_heads, n_kv, kv_cap, 2048, .i8, c.sp_old);
+                            enc.memoryBarrier();
+                            try muse_k.encodeSdpaReduceGateFwhtI8PcParallel(&enc, metal.BufferSlice.whole(&p_out), metal.BufferSlice.whole(&p_m), metal.BufferSlice.whole(&p_l), metal.BufferSlice.whole(&g_b), metal.BufferSlice.whole(&rot_b), metal.BufferSlice.whole(&pamax_b), metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), c.m, n_heads, hd, c.sp_old, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_21_sdpa_old");
+                    }
+                    const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 8000.0;
+
+                    const t1 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..8) |_| {
+                            try muse_k.encodeSdpaNaxHd128SplitK64x64(&enc, metal.BufferSlice.whole(&q_h16), metal.BufferSlice.whole(&k_kv), metal.BufferSlice.whole(&v_kv), metal.BufferSlice.whole(&ks_kv), metal.BufferSlice.whole(&vs_kv), metal.BufferSlice.whole(&p_out), metal.BufferSlice.whole(&p_m), metal.BufferSlice.whole(&p_l), c.m, start_pos, n_heads, n_kv, kv_cap, 2048, .i8, c.sp_new);
+                            enc.memoryBarrier();
+                            try muse_k.encodeSdpaReduceGateFwhtI8PcParallel(&enc, metal.BufferSlice.whole(&p_out), metal.BufferSlice.whole(&p_m), metal.BufferSlice.whole(&p_l), metal.BufferSlice.whole(&g_b), metal.BufferSlice.whole(&rot_b), metal.BufferSlice.whole(&pamax_b), metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), c.m, n_heads, hd, c.sp_new, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_21_sdpa_new");
+                    }
+                    const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 8000.0;
+                    if (it >= 2) {
+                        t_old[it - 2] = d0;
+                        t_new[it - 2] = d1;
+                    }
+                }
+                const mo = median7(&t_old);
+                const mn = median7(&t_new);
+                std.debug.print(
+                    "\n[MUSE-21 SWA-2048 SDPA M={d}] sp{d}={d:.1}us -> sp{d}={d:.1}us ({d:.2}x, 42L save={d:.2}ms)",
+                    .{ c.m, c.sp_old, mo, c.sp_new, mn, mo / mn, (mo - mn) * 42.0 / 1000.0 },
+                );
+            }
+        }
+        std.debug.print("\n", .{});
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

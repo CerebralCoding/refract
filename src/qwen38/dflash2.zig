@@ -452,6 +452,13 @@ pub const DFlash2RescoreTopKParams = extern struct {
     _pad2: u32 = 0,
 };
 
+pub const DFlash2RotateDualParams = extern struct {
+    rows: u32,
+    k: u32,
+    num_blocks: u32,
+    seed: u32,
+};
+
 comptime {
     std.debug.assert(@sizeOf(DFlash2DynConv2Params) == 32);
     std.debug.assert(@sizeOf(DFlash2KvRingParams) == 32);
@@ -473,6 +480,7 @@ comptime {
     std.debug.assert(@sizeOf(DFlash2BatchPostConvNormParams) == 48);
     std.debug.assert(@sizeOf(DFlash2QkNormRopeBatchParams) == 64);
     std.debug.assert(@sizeOf(DFlash2RescoreTopKParams) == 32);
+    std.debug.assert(@sizeOf(DFlash2RotateDualParams) == 16);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -501,6 +509,9 @@ pub const DFlash2KernelLib = struct {
     topk_f32: Pipeline,
     topk_splitv_stage1_f32: Pipeline,
     topk_splitv_stage2_f32: Pipeline,
+    topk_f16: Pipeline,
+    topk_splitv_stage1_f16: Pipeline,
+    rotate_hint8_b256_dual_f32_f16: Pipeline,
     concat_taps_f32: Pipeline,
     embed_lookup_a8g64: Pipeline,
     gemv_i8_smallm_f32: Pipeline,
@@ -534,6 +545,12 @@ pub const DFlash2KernelLib = struct {
     nax_f16_q4g64_qkv_64x32_f32: ?Pipeline,
     nax_f16_q4g64_swiglu_64x32_f16: ?Pipeline,
     nax_f16_q2g64_64x32_f32: ?Pipeline,
+    nax_f16_q4g64_16x64_f16: ?Pipeline,
+    nax_f16_q4g64_32x64_f16: ?Pipeline,
+    nax_f16_q4g64_64x32_f16: ?Pipeline,
+    nax_f16_q2g64_16x64_f16: ?Pipeline,
+    nax_f16_q2g64_32x64_f16: ?Pipeline,
+    nax_f16_q2g64_64x32_f16: ?Pipeline,
     device_supports_nax: bool,
 
     pub fn init(device: *Device) MetalError!DFlash2KernelLib {
@@ -569,6 +586,9 @@ pub const DFlash2KernelLib = struct {
             .{ .fn_name = "dflash2_topk_f32", .dst_req = &lib.topk_f32 },
             .{ .fn_name = "dflash2_topk_splitv_stage1_f32", .dst_req = &lib.topk_splitv_stage1_f32 },
             .{ .fn_name = "dflash2_topk_splitv_stage2_f32", .dst_req = &lib.topk_splitv_stage2_f32 },
+            .{ .fn_name = "dflash2_topk_f16", .dst_req = &lib.topk_f16 },
+            .{ .fn_name = "dflash2_topk_splitv_stage1_f16", .dst_req = &lib.topk_splitv_stage1_f16 },
+            .{ .fn_name = "dflash2_rotate_hint8_b256_dual_f32_f16", .dst_req = &lib.rotate_hint8_b256_dual_f32_f16 },
             .{ .fn_name = "dflash2_concat_taps_f32", .dst_req = &lib.concat_taps_f32 },
             .{ .fn_name = "dflash2_embed_lookup_a8g64", .dst_req = &lib.embed_lookup_a8g64 },
             .{ .fn_name = "dflash2_gemv_i8_smallm_f32", .dst_req = &lib.gemv_i8_smallm_f32 },
@@ -602,12 +622,24 @@ pub const DFlash2KernelLib = struct {
             .{ .fn_name = "dflash2_nax_f16_q4g64_qkv_64x32_f32", .dst_opt = &lib.nax_f16_q4g64_qkv_64x32_f32, .enabled = hw_nax },
             .{ .fn_name = "dflash2_nax_f16_q4g64_swiglu_64x32_f16", .dst_opt = &lib.nax_f16_q4g64_swiglu_64x32_f16, .enabled = hw_nax },
             .{ .fn_name = "dflash2_nax_f16_q2g64_64x32_f32", .dst_opt = &lib.nax_f16_q2g64_64x32_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_16x64_f16", .dst_opt = &lib.nax_f16_q4g64_16x64_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_32x64_f16", .dst_opt = &lib.nax_f16_q4g64_32x64_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q4g64_64x32_f16", .dst_opt = &lib.nax_f16_q4g64_64x32_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q2g64_16x64_f16", .dst_opt = &lib.nax_f16_q2g64_16x64_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q2g64_32x64_f16", .dst_opt = &lib.nax_f16_q2g64_32x64_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_f16_q2g64_64x32_f16", .dst_opt = &lib.nax_f16_q2g64_64x32_f16, .enabled = hw_nax },
         };
         try Pipeline.initManyParallel(device, &lib.library, &jobs);
         return lib;
     }
 
     pub fn deinit(self: *DFlash2KernelLib) void {
+        if (self.nax_f16_q2g64_64x32_f16) |*p| p.deinit();
+        if (self.nax_f16_q2g64_32x64_f16) |*p| p.deinit();
+        if (self.nax_f16_q2g64_16x64_f16) |*p| p.deinit();
+        if (self.nax_f16_q4g64_64x32_f16) |*p| p.deinit();
+        if (self.nax_f16_q4g64_32x64_f16) |*p| p.deinit();
+        if (self.nax_f16_q4g64_16x64_f16) |*p| p.deinit();
         if (self.nax_f16_q2g64_64x32_f32) |*p| p.deinit();
         if (self.nax_f16_q4g64_swiglu_64x32_f16) |*p| p.deinit();
         if (self.nax_f16_q4g64_qkv_64x32_f32) |*p| p.deinit();
@@ -641,6 +673,9 @@ pub const DFlash2KernelLib = struct {
         self.gemv_i8_smallm_f32.deinit();
         self.embed_lookup_a8g64.deinit();
         self.concat_taps_f32.deinit();
+        self.rotate_hint8_b256_dual_f32_f16.deinit();
+        self.topk_splitv_stage1_f16.deinit();
+        self.topk_f16.deinit();
         self.topk_splitv_stage2_f32.deinit();
         self.topk_splitv_stage1_f32.deinit();
         self.topk_f32.deinit();
@@ -1097,6 +1132,128 @@ pub const DFlash2KernelLib = struct {
             .{ 256, 1, 1 },
             &.{ x_f16.binding(0), w_q2.binding(1), sb.binding(2), out.binding(3) },
             &.{BytesBinding.fromValue(DFlash2Q4MatmulParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeNaxQ4F16Out(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_q4: BufferSlice,
+        sb: BufferSlice,
+        out_f16: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0 or k == 0) return;
+        const params = DFlash2Q4MatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .groups = try checkedU32(k / 64),
+        };
+        if (m > 32) {
+            if (self.nax_f16_q4g64_64x32_f16) |*pipe64| {
+                try enc.dispatchThreadgroups(
+                    pipe64,
+                    .{ @intCast((n + 31) / 32), @intCast((m + 63) / 64), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x_f16.binding(0), w_q4.binding(1), sb.binding(2), out_f16.binding(3) },
+                    &.{BytesBinding.fromValue(DFlash2Q4MatmulParams, &params, 4)},
+                );
+                return;
+            }
+        }
+        const use_m32 = m > 16 and self.nax_f16_q4g64_32x64_f16 != null;
+        const pipe: *const Pipeline = if (use_m32)
+            &(self.nax_f16_q4g64_32x64_f16.?)
+        else if (self.nax_f16_q4g64_16x64_f16) |*p|
+            p
+        else
+            return error.Metal4Unavailable;
+        const gy: u64 = if (use_m32) @intCast((m + 31) / 32) else @intCast((m + 15) / 16);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast((n + 31) / 32), gy, 1 },
+            .{ 256, 1, 1 },
+            &.{ x_f16.binding(0), w_q4.binding(1), sb.binding(2), out_f16.binding(3) },
+            &.{BytesBinding.fromValue(DFlash2Q4MatmulParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeNaxQ2F16Out(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_q2: BufferSlice,
+        sb: BufferSlice,
+        out_f16: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0 or k == 0) return;
+        const params = DFlash2Q4MatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .groups = try checkedU32(k / 64),
+        };
+        if (m > 32) {
+            if (self.nax_f16_q2g64_64x32_f16) |*pipe64| {
+                try enc.dispatchThreadgroups(
+                    pipe64,
+                    .{ @intCast((n + 31) / 32), @intCast((m + 63) / 64), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x_f16.binding(0), w_q2.binding(1), sb.binding(2), out_f16.binding(3) },
+                    &.{BytesBinding.fromValue(DFlash2Q4MatmulParams, &params, 4)},
+                );
+                return;
+            }
+        }
+        const use_m32 = m > 16 and self.nax_f16_q2g64_32x64_f16 != null;
+        const pipe: *const Pipeline = if (use_m32)
+            &(self.nax_f16_q2g64_32x64_f16.?)
+        else if (self.nax_f16_q2g64_16x64_f16) |*p|
+            p
+        else
+            return error.Metal4Unavailable;
+        const gy: u64 = if (use_m32) @intCast((m + 31) / 32) else @intCast((m + 15) / 16);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast((n + 31) / 32), gy, 1 },
+            .{ 256, 1, 1 },
+            &.{ x_f16.binding(0), w_q2.binding(1), sb.binding(2), out_f16.binding(3) },
+            &.{BytesBinding.fromValue(DFlash2Q4MatmulParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeRotateHint8B256DualF32F16(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        out_f32: BufferSlice,
+        out_f16: BufferSlice,
+        rows: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (rows == 0 or k == 0) return;
+        if ((k % 256) != 0) return error.InvalidThreadgroupSize;
+        const num_blocks = k / 256;
+        const params = DFlash2RotateDualParams{
+            .rows = try checkedU32(rows),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.rotate_hint8_b256_dual_f32_f16,
+            .{ @intCast(num_blocks), @intCast(rows), 1 },
+            .{ 32, 1, 1 },
+            &.{ x_f32.binding(0), out_f32.binding(1), out_f16.binding(2) },
+            &.{BytesBinding.fromValue(DFlash2RotateDualParams, &params, 3)},
         );
     }
 
@@ -2255,7 +2412,7 @@ pub const DFlash2KernelLib = struct {
         tail_vocab_base: usize,
     ) MetalError!void {
         if (rows == 0) return;
-        const num_splits: usize = if (top_k <= 16) MAX_DFLASH2_TOPK_SPLITS else 8;
+        const num_splits: usize = MAX_DFLASH2_TOPK_SPLITS;
         const params = DFlash2TopKParams{
             .rows = try checkedU32(rows),
             .vocab_size = try checkedU32(vocab_size),
@@ -2269,6 +2426,77 @@ pub const DFlash2KernelLib = struct {
             .{ @intCast(num_splits), @intCast(rows), 1 },
             .{ 256, 1, 1 },
             &.{ logits.binding(0), part_ids.binding(1), part_vals.binding(2) },
+            &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage2_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_ids.binding(0), part_vals.binding(1), out_ids.binding(2), out_vals.binding(3) },
+            &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeTopKF16WithTail(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        logits_f16: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+        tail_len: usize,
+        tail_vocab_base: usize,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const params = DFlash2TopKParams{
+            .rows = try checkedU32(rows),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_splits = 1,
+            .tail_len = try checkedU32(tail_len),
+            .tail_vocab_base = try checkedU32(tail_vocab_base),
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_f16,
+            .{ @intCast(rows), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ logits_f16.binding(0), out_ids.binding(1), out_vals.binding(2) },
+            &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeTopKSplitVF16WithTail(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        logits_f16: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+        tail_len: usize,
+        tail_vocab_base: usize,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const num_splits: usize = MAX_DFLASH2_TOPK_SPLITS;
+        const params = DFlash2TopKParams{
+            .rows = try checkedU32(rows),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_splits = @intCast(num_splits),
+            .tail_len = try checkedU32(tail_len),
+            .tail_vocab_base = try checkedU32(tail_vocab_base),
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage1_f16,
+            .{ @intCast(num_splits), @intCast(rows), 1 },
+            .{ 256, 1, 1 },
+            &.{ logits_f16.binding(0), part_ids.binding(1), part_vals.binding(2) },
             &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 3)},
         );
         enc.memoryBarrier();
@@ -6356,7 +6584,7 @@ pub const DFlash2MetalSession = struct {
         return switch (self.fast_lm_head_mode) {
             .disabled => .disabled,
             .auto => blk: {
-                if (d < 1024 or cfg.vocab_size < 65_536 or v_range.prefix < 65_536) break :blk .disabled;
+                if (d < 1024 or cfg.vocab_size < 65_536 or v_range.prefix < 32_768) break :blk .disabled;
                 if (self.dflash2_kernels.hasNaxQ2()) break :blk .q2_rescore;
                 if (self.dflash2_kernels.hasNaxQ4M16()) break :blk .q4_rescore;
                 break :blk .disabled;
@@ -6408,18 +6636,24 @@ pub const DFlash2MetalSession = struct {
     ) MetalError!void {
         const cfg = self.weights.config;
         const d = cfg.hidden_size;
+        const use_f16_screen = (eff_mode != .q4_direct);
         const out_prefix = BufferSlice.whole(logits_b);
-        const out_tail = BufferSlice.at(logits_b, @as(u64, @intCast(rows * v_range.prefix)) * @sizeOf(f32));
+        const out_tail = BufferSlice.at(logits_b, @as(u64, @intCast(rows * v_range.prefix)) * @as(u64, if (use_f16_screen) @sizeOf(u16) else @sizeOf(f32)));
 
         var x_for_rescore = x_f32;
         var x_for_nax: BufferSlice = undefined;
         if (lm_h.i8.is_hint8) {
-            const ik = self.int8_kernels orelse return error.Metal4Unavailable;
             const rot_sl = lm_x_rot orelse return error.Metal4Unavailable;
-            try ik.encodeRotateHint8B256(enc, x_f32, rot_sl, rows, d, lm_h.i8.hint8_seed);
-            enc.memoryBarrier();
-            try ik.encodeCastF32ToF16(enc, rot_sl, BufferSlice.whole(&flm.lm_x_f16), rows * d);
-            enc.memoryBarrier();
+            if ((d % 256) == 0) {
+                try self.dflash2_kernels.encodeRotateHint8B256DualF32F16(enc, x_f32, rot_sl, BufferSlice.whole(&flm.lm_x_f16), rows, d, lm_h.i8.hint8_seed);
+                enc.memoryBarrier();
+            } else {
+                const ik = self.int8_kernels orelse return error.Metal4Unavailable;
+                try ik.encodeRotateHint8B256(enc, x_f32, rot_sl, rows, d, lm_h.i8.hint8_seed);
+                enc.memoryBarrier();
+                try ik.encodeCastF32ToF16(enc, rot_sl, BufferSlice.whole(&flm.lm_x_f16), rows * d);
+                enc.memoryBarrier();
+            }
             x_for_rescore = rot_sl;
             x_for_nax = BufferSlice.whole(&flm.lm_x_f16);
         } else if (x_f16) |xf| {
@@ -6432,11 +6666,27 @@ pub const DFlash2MetalSession = struct {
         }
 
         if (flm.is_q2) {
-            try self.dflash2_kernels.encodeNaxQ2(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+            if (use_f16_screen) {
+                try self.dflash2_kernels.encodeNaxQ2F16Out(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+                if (v_range.tail_len > 0) {
+                    const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 4))));
+                    const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
+                    try self.dflash2_kernels.encodeNaxQ2F16Out(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
+                }
+            } else {
+                try self.dflash2_kernels.encodeNaxQ2(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+                if (v_range.tail_len > 0) {
+                    const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 4))));
+                    const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
+                    try self.dflash2_kernels.encodeNaxQ2(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
+                }
+            }
+        } else if (use_f16_screen) {
+            try self.dflash2_kernels.encodeNaxQ4F16Out(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
             if (v_range.tail_len > 0) {
-                const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 4))));
+                const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 2))));
                 const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
-                try self.dflash2_kernels.encodeNaxQ2(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
+                try self.dflash2_kernels.encodeNaxQ4F16Out(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
             }
         } else {
             if (rows <= 16) {
@@ -6490,7 +6740,7 @@ pub const DFlash2MetalSession = struct {
 
         const cand_k: usize = @min(@max(cfg.selector_top_k, FAST_LM_CAND_K), @min(@as(usize, 32), v_range.prefix));
         if (v_range.prefix >= 4096) {
-            try self.dflash2_kernels.encodeTopKSplitVWithTail(
+            try self.dflash2_kernels.encodeTopKSplitVF16WithTail(
                 enc,
                 out_prefix,
                 BufferSlice.whole(&flm.cand_part_ids),
@@ -6504,7 +6754,7 @@ pub const DFlash2MetalSession = struct {
                 v_range.tail_start,
             );
         } else {
-            try self.dflash2_kernels.encodeTopKWithTail(
+            try self.dflash2_kernels.encodeTopKF16WithTail(
                 enc,
                 out_prefix,
                 BufferSlice.whole(&flm.cand_ids),
@@ -10612,6 +10862,309 @@ test "dflash2 27B M5 Max microbenchmark: Q4-G64 body vs I8 NAX, Q2/Q4 fast lm_he
         try std.testing.expect(q2_top1_hits >= dl - 1);
         try std.testing.expect(core8_q4_ms < core8_i8_ms);
         try std.testing.expect(lm_full_q2_ms < lm_full_i8_ms);
+    }
+    try std.testing.expectEqual(base_bufs, device.accounting.live_buffer_count);
+    try std.testing.expectEqual(base_bytes, device.accounting.totalAllocatedBytes());
+}
+
+test "dflash2 fast lm_head FP16 screening, 16-split Top-K & dual HINT8 rotate parity" {
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    if (!device.info.supports_apple10 or !device.info.supports_metal4) return error.SkipZigTest;
+
+    const base_bufs = device.accounting.live_buffer_count;
+    const base_bytes = device.accounting.totalAllocatedBytes();
+    {
+        var int8_k = try Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+        var df_k = try DFlash2KernelLib.init(&device);
+        defer df_k.deinit();
+
+        const median7 = struct {
+            fn m(arr: *[7]f64) f64 {
+                std.mem.sort(f64, arr, {}, std.sort.asc(f64));
+                return arr[3];
+            }
+        }.m;
+
+        // 1. Parity + timing: rotate_hint8_b256 + cast vs fused rotate_hint8_b256_dual_f32_f16 (Muse K=6656, rows=15)
+        {
+            const rows: usize = 15;
+            const k: usize = 6656;
+            const seed: u32 = 0x51A7_9001;
+            var x_in = try device.allocShared(rows * k * @sizeOf(f32));
+            defer x_in.deinit();
+            var ref_f32 = try device.allocShared(rows * k * @sizeOf(f32));
+            defer ref_f32.deinit();
+            var ref_f16 = try device.allocShared(rows * k * @sizeOf(u16));
+            defer ref_f16.deinit();
+            var dual_f32 = try device.allocShared(rows * k * @sizeOf(f32));
+            defer dual_f32.deinit();
+            var dual_f16 = try device.allocShared(rows * k * @sizeOf(u16));
+            defer dual_f16.deinit();
+            {
+                var rng = SplitMix64.init(0xA1B2_0001);
+                const sl = try x_in.asSliceMut(f32);
+                for (sl) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 1.5);
+            }
+            {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                try int8_k.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_in), BufferSlice.whole(&ref_f32), rows, k, seed);
+                enc.memoryBarrier();
+                try int8_k.encodeCastF32ToF16(&enc, BufferSlice.whole(&ref_f32), BufferSlice.whole(&ref_f16), rows * k);
+                try df_k.encodeRotateHint8B256DualF32F16(&enc, BufferSlice.whole(&x_in), BufferSlice.whole(&dual_f32), BufferSlice.whole(&dual_f16), rows, k, seed);
+                enc.end();
+                _ = try cmd.commitAndWait(null, "parity_rot_dual");
+            }
+            const r32 = try ref_f32.asSliceConst(f32);
+            const d32 = try dual_f32.asSliceConst(f32);
+            const r16 = try ref_f16.asSliceConst(u16);
+            const d16 = try dual_f16.asSliceConst(u16);
+            var max_diff_f32: f32 = 0.0;
+            for (r32, d32) |a, b| max_diff_f32 = @max(max_diff_f32, @abs(a - b));
+            var f16_mismatches: usize = 0;
+            for (r16, d16) |a, b| {
+                if (a != b) f16_mismatches += 1;
+            }
+            try std.testing.expect(max_diff_f32 < 1e-6);
+            try std.testing.expectEqual(@as(usize, 0), f16_mismatches);
+
+            var t_old: [7]f64 = undefined;
+            var t_new: [7]f64 = undefined;
+            for (0..9) |it| {
+                const ta0 = metal.profiler.hostTimeNs();
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    for (0..10) |_| {
+                        try int8_k.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_in), BufferSlice.whole(&ref_f32), rows, k, seed);
+                        enc.memoryBarrier();
+                        try int8_k.encodeCastF32ToF16(&enc, BufferSlice.whole(&ref_f32), BufferSlice.whole(&ref_f16), rows * k);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "bench_rot_old");
+                }
+                const dt_old = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - ta0)) / 10_000.0;
+
+                const tb0 = metal.profiler.hostTimeNs();
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    for (0..10) |_| {
+                        try df_k.encodeRotateHint8B256DualF32F16(&enc, BufferSlice.whole(&x_in), BufferSlice.whole(&dual_f32), BufferSlice.whole(&dual_f16), rows, k, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "bench_rot_new");
+                }
+                const dt_new = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - tb0)) / 10_000.0;
+                if (it >= 2) {
+                    t_old[it - 2] = dt_old;
+                    t_new[it - 2] = dt_new;
+                }
+            }
+            std.debug.print(
+                "\n[AB ROTATE_DUAL 15x6656] old(rot+cast)={d:.1}us vs dual={d:.1}us ({d:.2}x) max_diff={e:.2}\n",
+                .{ median7(&t_old), median7(&t_new), median7(&t_old) / median7(&t_new), max_diff_f32 },
+            );
+        }
+
+        // 2. Fast lm_head A/B: Q2/Q4 F32 vs F16 screening (+ 16-split TopK + tail-slice parity)
+        //    Qwen3.8 (K=5120, V=248320/131072/65536/32768, dl=7 & B=8 dl=56) & Muse (K=6656, V=202048/65536/32768, dl=15)
+        const LmCase = struct { name: []const u8, k: usize, vocab: usize, rows: usize, tail: usize };
+        const lm_cases = [_]LmCase{
+            .{ .name = "Q38-248K-dl7", .k = 5120, .vocab = 248_320, .rows = 7, .tail = 0 },
+            .{ .name = "Q38-131K+tail-dl7", .k = 5120, .vocab = 131_072, .rows = 7, .tail = 512 },
+            .{ .name = "Q38-65K-dl7", .k = 5120, .vocab = 65_536, .rows = 7, .tail = 0 },
+            .{ .name = "Q38-32K-dl7", .k = 5120, .vocab = 32_768, .rows = 7, .tail = 0 },
+            .{ .name = "Q38-248K-B8(dl56)", .k = 5120, .vocab = 248_320, .rows = 56, .tail = 0 },
+            .{ .name = "Muse-202K-dl15", .k = 6656, .vocab = 202_048, .rows = 15, .tail = 0 },
+            .{ .name = "Muse-65K+tail-dl15", .k = 6656, .vocab = 65_536, .rows = 15, .tail = 512 },
+            .{ .name = "Muse-32K-dl15", .k = 6656, .vocab = 32_768, .rows = 15, .tail = 0 },
+        };
+
+        var w_lm_5120 = try makeSyntheticTiledI8(&device, 248_320, 5120, 0xAB03_0001);
+        defer w_lm_5120.deinit();
+        var flm_q2_5120 = try DFlash2FastLmHeadCache.build(&device, &df_k, &w_lm_5120, true, 56);
+        defer flm_q2_5120.deinit();
+
+        var w_lm_6656 = try makeSyntheticTiledI8(&device, 202_048, 6656, 0xAB03_0002);
+        defer w_lm_6656.deinit();
+        var flm_q2_6656 = try DFlash2FastLmHeadCache.build(&device, &df_k, &w_lm_6656, true, 16);
+        defer flm_q2_6656.deinit();
+
+        var lm_x32 = try device.allocShared(56 * 6656 * @sizeOf(f32));
+        defer lm_x32.deinit();
+        var lm_x16 = try device.allocPrivate(56 * 6656 * @sizeOf(u16));
+        defer lm_x16.deinit();
+        var lm_logits = try device.allocPrivate(56 * 248_320 * @sizeOf(f32));
+        defer lm_logits.deinit();
+        var lm_pids = try device.allocPrivate(56 * MAX_DFLASH2_TOPK_SPLITS * 32 * @sizeOf(u32));
+        defer lm_pids.deinit();
+        var lm_pvals = try device.allocPrivate(56 * MAX_DFLASH2_TOPK_SPLITS * 32 * @sizeOf(f32));
+        defer lm_pvals.deinit();
+        var lm_out_ids_a = try device.allocShared(56 * 16 * @sizeOf(u32));
+        defer lm_out_ids_a.deinit();
+        var lm_out_vals_a = try device.allocShared(56 * 16 * @sizeOf(f32));
+        defer lm_out_vals_a.deinit();
+        var lm_out_ids_b = try device.allocShared(56 * 16 * @sizeOf(u32));
+        defer lm_out_ids_b.deinit();
+        var lm_out_vals_b = try device.allocShared(56 * 16 * @sizeOf(f32));
+        defer lm_out_vals_b.deinit();
+
+        {
+            var rng = SplitMix64.init(0xAB04_0001);
+            const sl = try lm_x32.asSliceMut(f32);
+            const w_sl = try w_lm_5120.i8.weights.asSliceConst(i8);
+            for (0..56) |r| {
+                const pr = (r * 3571 + 17) % 32000;
+                for (0..5120) |c| {
+                    sl[r * 5120 + c] = @as(f32, @floatFromInt(w_sl[pr * 5120 + c])) * 0.0025 + @as(f32, @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.15));
+                }
+            }
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            try int8_k.encodeCastF32ToF16(&enc, BufferSlice.whole(&lm_x32), BufferSlice.whole(&lm_x16), 56 * 6656);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "ab_lm_cast");
+        }
+
+        for (lm_cases) |lc| {
+            const w_i8: *const MetalLinearWeight = if (lc.k == 5120) &w_lm_5120 else &w_lm_6656;
+            const flm_q2: *const DFlash2FastLmHeadCache = if (lc.k == 5120) &flm_q2_5120 else &flm_q2_6656;
+            const full_v: usize = if (lc.k == 5120) 248_320 else 202_048;
+            const tail_start: usize = full_v - lc.tail;
+
+            var t_i8: [7]f64 = undefined;
+            var t_f32: [7]f64 = undefined;
+            var t_f16: [7]f64 = undefined;
+            var t_tk32: [7]f64 = undefined;
+            var t_tk16: [7]f64 = undefined;
+
+            for (0..9) |it| {
+                // 0: I8 NAX + F32 TopK
+                const t0 = metal.profiler.hostTimeNs();
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    try int8_k.encodeMatmulNaxPerRowF16(&enc, BufferSlice.whole(&lm_x16), w_i8.i8.weightsSlice(), w_i8.i8.scalesSlice(), null, BufferSlice.whole(&lm_logits), lc.rows, lc.vocab, lc.k);
+                    enc.memoryBarrier();
+                    try df_k.encodeTopKSplitVWithTail(&enc, BufferSlice.whole(&lm_logits), BufferSlice.whole(&lm_pids), BufferSlice.whole(&lm_pvals), BufferSlice.whole(&lm_out_ids_a), BufferSlice.whole(&lm_out_vals_a), lc.rows, lc.vocab, 16, 0, lc.vocab);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "ab_lm_i8");
+                }
+                const dt_i8 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 1e6;
+
+                // 1: Q2 F32 + F32 TopK + rescore
+                const t1 = metal.profiler.hostTimeNs();
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    try df_k.encodeNaxQ2(&enc, BufferSlice.whole(&lm_x16), BufferSlice.whole(&flm_q2.w), BufferSlice.whole(&flm_q2.sb), BufferSlice.whole(&lm_logits), lc.rows, lc.vocab, lc.k);
+                    if (lc.tail > 0) {
+                        const w_tail = BufferSlice.at(&flm_q2.w, @as(u64, @intCast(tail_start * (lc.k / 4))));
+                        const sb_tail = BufferSlice.at(&flm_q2.sb, @as(u64, @intCast(tail_start * (lc.k / 64) * @sizeOf(u32))));
+                        const out_tail = BufferSlice.at(&lm_logits, @as(u64, @intCast(lc.rows * lc.vocab)) * @sizeOf(f32));
+                        try df_k.encodeNaxQ2(&enc, BufferSlice.whole(&lm_x16), w_tail, sb_tail, out_tail, lc.rows, lc.tail, lc.k);
+                    }
+                    enc.memoryBarrier();
+                    try df_k.encodeTopKSplitVWithTail(&enc, BufferSlice.whole(&lm_logits), BufferSlice.whole(&flm_q2.cand_part_ids), BufferSlice.whole(&flm_q2.cand_part_vals), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.vocab, 32, lc.tail, tail_start);
+                    enc.memoryBarrier();
+                    try df_k.encodeI8RescoreBatch(&enc, BufferSlice.whole(&lm_x32), w_i8.i8.weightsSlice(), w_i8.i8.scalesSlice(), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.k, 32, full_v);
+                    enc.memoryBarrier();
+                    try df_k.encodeRescoreSortTopK(&enc, BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), BufferSlice.whole(&lm_out_ids_a), BufferSlice.whole(&lm_out_vals_a), lc.rows, 32, 16);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "ab_lm_q2_f32");
+                }
+                const dt_f32 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 1e6;
+
+                // Isolated TopK F32 timing
+                const tk0 = metal.profiler.hostTimeNs();
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    try df_k.encodeTopKSplitVWithTail(&enc, BufferSlice.whole(&lm_logits), BufferSlice.whole(&flm_q2.cand_part_ids), BufferSlice.whole(&flm_q2.cand_part_vals), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.vocab, 32, lc.tail, tail_start);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "ab_tk_f32");
+                }
+                const dt_tk32 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - tk0)) / 1e3;
+
+                // 2: Q2 F16 + F16 TopK + rescore
+                const t2 = metal.profiler.hostTimeNs();
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    try df_k.encodeNaxQ2F16Out(&enc, BufferSlice.whole(&lm_x16), BufferSlice.whole(&flm_q2.w), BufferSlice.whole(&flm_q2.sb), BufferSlice.whole(&lm_logits), lc.rows, lc.vocab, lc.k);
+                    if (lc.tail > 0) {
+                        const w_tail = BufferSlice.at(&flm_q2.w, @as(u64, @intCast(tail_start * (lc.k / 4))));
+                        const sb_tail = BufferSlice.at(&flm_q2.sb, @as(u64, @intCast(tail_start * (lc.k / 64) * @sizeOf(u32))));
+                        const out_tail = BufferSlice.at(&lm_logits, @as(u64, @intCast(lc.rows * lc.vocab)) * @sizeOf(u16));
+                        try df_k.encodeNaxQ2F16Out(&enc, BufferSlice.whole(&lm_x16), w_tail, sb_tail, out_tail, lc.rows, lc.tail, lc.k);
+                    }
+                    enc.memoryBarrier();
+                    try df_k.encodeTopKSplitVF16WithTail(&enc, BufferSlice.whole(&lm_logits), BufferSlice.whole(&flm_q2.cand_part_ids), BufferSlice.whole(&flm_q2.cand_part_vals), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.vocab, 32, lc.tail, tail_start);
+                    enc.memoryBarrier();
+                    try df_k.encodeI8RescoreBatch(&enc, BufferSlice.whole(&lm_x32), w_i8.i8.weightsSlice(), w_i8.i8.scalesSlice(), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.k, 32, full_v);
+                    enc.memoryBarrier();
+                    try df_k.encodeRescoreSortTopK(&enc, BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), BufferSlice.whole(&lm_out_ids_b), BufferSlice.whole(&lm_out_vals_b), lc.rows, 32, 16);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "ab_lm_q2_f16");
+                }
+                const dt_f16 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t2)) / 1e6;
+
+                // Isolated TopK F16 timing
+                const tk1 = metal.profiler.hostTimeNs();
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    try df_k.encodeTopKSplitVF16WithTail(&enc, BufferSlice.whole(&lm_logits), BufferSlice.whole(&flm_q2.cand_part_ids), BufferSlice.whole(&flm_q2.cand_part_vals), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.vocab, 32, lc.tail, tail_start);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "ab_tk_f16");
+                }
+                const dt_tk16 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - tk1)) / 1e3;
+
+                if (it >= 2) {
+                    t_i8[it - 2] = dt_i8;
+                    t_f32[it - 2] = dt_f32;
+                    t_f16[it - 2] = dt_f16;
+                    t_tk32[it - 2] = dt_tk32;
+                    t_tk16[it - 2] = dt_tk16;
+                }
+            }
+            const ids_a = (try lm_out_ids_a.asSliceConst(u32))[0 .. lc.rows * 16];
+            const ids_b = (try lm_out_ids_b.asSliceConst(u32))[0 .. lc.rows * 16];
+            var top1_eq: usize = 0;
+            for (0..lc.rows) |r| {
+                if (ids_a[r * 16] == ids_b[r * 16]) top1_eq += 1;
+            }
+            std.debug.print(
+                "[AB LM {s}] I8={d:.2}ms | Q2_f32={d:.2}ms (tk={d:.0}us) -> Q2_f16={d:.2}ms (tk={d:.0}us, {d:.2}x total, {d:.2}x tk, top1_eq={d}/{d})\n",
+                .{
+                    lc.name,
+                    median7(&t_i8),
+                    median7(&t_f32),
+                    median7(&t_tk32),
+                    median7(&t_f16),
+                    median7(&t_tk16),
+                    median7(&t_f32) / median7(&t_f16),
+                    median7(&t_tk32) / median7(&t_tk16),
+                    top1_eq,
+                    lc.rows,
+                },
+            );
+            try std.testing.expectEqual(lc.rows, top1_eq);
+        }
     }
     try std.testing.expectEqual(base_bufs, device.accounting.live_buffer_count);
     try std.testing.expectEqual(base_bytes, device.accounting.totalAllocatedBytes());
