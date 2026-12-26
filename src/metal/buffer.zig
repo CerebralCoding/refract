@@ -26,6 +26,20 @@ pub const StorageMode = enum(u8) {
     }
 };
 
+pub const ResidencyTier = enum(u8) {
+    auto = 0,
+    long_lived = 1,
+    transient = 2,
+
+    pub fn toC(self: ResidencyTier) c.ResidencyTier {
+        return switch (self) {
+            .auto => .auto,
+            .long_lived => .long_lived,
+            .transient => .transient,
+        };
+    }
+};
+
 /// Owning wrapper around a Metal `MTLBuffer` with explicit storage-mode enforcement and byte accounting.
 pub const Buffer = struct {
     device: *Device,
@@ -37,14 +51,27 @@ pub const Buffer = struct {
     cpu_ptr: ?[*]u8 = null,
 
     pub fn init(device: *Device, length: usize, storage_mode: StorageMode) MetalError!Buffer {
+        return initWithTier(device, length, storage_mode, .auto);
+    }
+
+    pub fn initWithTier(
+        device: *Device,
+        length: usize,
+        storage_mode: StorageMode,
+        tier: ResidencyTier,
+    ) MetalError!Buffer {
         if (length == 0) return error.BufferAllocationFailed;
         const len_u64: u64 = @intCast(length);
         if (len_u64 > device.info.max_buffer_length) {
             return error.BufferSizeExceedsDeviceMax;
         }
 
-        const handle = c.refract_metal_buffer_create(device.handle, len_u64, storage_mode.toC()) orelse
-            return error.BufferAllocationFailed;
+        const handle = c.refract_metal_buffer_create_with_tier(
+            device.handle,
+            len_u64,
+            storage_mode.toC(),
+            tier.toC(),
+        ) orelse return error.BufferAllocationFailed;
 
         const logical = c.refract_metal_buffer_length(handle);
         const allocated = c.refract_metal_buffer_allocated_size(handle);

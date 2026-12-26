@@ -344,3 +344,359 @@ test "metal bridge stress: 830-dispatch 685-barrier concurrent chain, cross-CB o
     // Allow small internal driver/pool overhead (<= 2 MiB), zero weight/scratch buffer leaks!
     try testing.expect(driver_after <= driver_before + 2 * 1024 * 1024);
 }
+
+test "metal bridge perf: residency commit-path overhead and PSO compile latency" {
+    var device = try refract.metal.Device.initDefault();
+    defer device.deinit();
+
+    // 1. Measure PSO compilation latency across PhotonKernelLib (43 kernels, parallel).
+    const t_pso0 = refract.metal.profiler.hostTimeNs();
+    var photon_lib = try refract.metal.PhotonKernelLib.init(&device);
+    const t_pso1 = refract.metal.profiler.hostTimeNs();
+    photon_lib.deinit();
+    const pso_parallel_ms = @as(f64, @floatFromInt(t_pso1 -| t_pso0)) / 1e6;
+
+    // 2. Measure residency commit-path overhead under a 2 GiB (512 x 4 MiB) weight footprint.
+    var probe_lib = try device.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+    defer probe_lib.deinit();
+    var pipe_add = try probe_lib.createPipeline("probe_vec_add_f32");
+    defer pipe_add.deinit();
+
+    const driver_before = device.driverCurrentAllocatedBytes();
+    const num_weights: usize = 512;
+    const weight_bytes: usize = 4 * 1024 * 1024; // 4 MiB each -> 2 GiB total
+    const Params = extern struct { count: u32 };
+    const n: usize = 256;
+    const scratch_bytes: usize = 64 * 1024;
+    const params = Params{ .count = n };
+    const iters: usize = 60;
+
+    var steady_commit_us: [iters]f64 = undefined;
+    var steady_submit_us: [iters]f64 = undefined;
+    var churn_commit_us: [iters]f64 = undefined;
+    var churn_submit_us: [iters]f64 = undefined;
+    var mono_commit_us: [iters]f64 = undefined;
+    var long_commits_after: u64 = 0;
+    var trans_commits_after: u64 = 0;
+
+    // A. Measure default two-tier residency (512 x 4 MiB = 2 GiB weights in long_rset).
+    {
+        const weights = try testing.allocator.alloc(refract.metal.Buffer, num_weights);
+        defer testing.allocator.free(weights);
+        var init_count: usize = 0;
+        errdefer for (weights[0..init_count]) |*w| w.deinit();
+        for (weights) |*w| {
+            w.* = try device.allocPrivate(weight_bytes);
+            init_count += 1;
+        }
+        defer for (weights) |*w| w.deinit();
+
+        var fixed_in = try device.allocShared(scratch_bytes);
+        defer fixed_in.deinit();
+        var fixed_out = try device.allocShared(scratch_bytes);
+        defer fixed_out.deinit();
+        @memset(try fixed_in.asSliceMut(f32), 1.0);
+
+        // Warm up & populate weight buffers with 3.0 via blit so we also verify non-zero GPU reads!
+        {
+            var w_stage = try device.allocShared(scratch_bytes);
+            defer w_stage.deinit();
+            @memset(try w_stage.asSliceMut(f32), 3.0);
+
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            {
+                var blit = try cb.beginBlitEncoder();
+                defer blit.end();
+                for (weights) |*w| {
+                    try blit.copy(&w_stage, 0, w, 0, n * @sizeOf(f32));
+                }
+            }
+            {
+                var enc = try cb.beginComputeEncoder();
+                defer enc.end();
+                try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                    .{ .buffer = &fixed_in, .index = 0 },
+                    .{ .buffer = &weights[0], .index = 1 },
+                    .{ .buffer = &fixed_out, .index = 2 },
+                }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            }
+            _ = try cb.commitAndWait(null, "warmup");
+            const out_s = try fixed_out.asSliceConst(f32);
+            try testing.expectEqual(@as(f32, 4.0), out_s[0]);
+            try testing.expectEqual(@as(f32, 4.0), out_s[n - 1]);
+        }
+
+        const stats_before_churn = device.queryResidencyStats();
+        try testing.expectEqual(@as(u64, num_weights), stats_before_churn.long_lived_alloc_count);
+
+        // Steady-state iterations (no transient alloc/free).
+        for (0..iters) |it| {
+            var cb = try device.beginCommandBuffer();
+            {
+                var enc = try cb.beginComputeEncoder();
+                defer enc.end();
+                try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                    .{ .buffer = &fixed_in, .index = 0 },
+                    .{ .buffer = &weights[it % num_weights], .index = 1 },
+                    .{ .buffer = &fixed_out, .index = 2 },
+                }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            }
+            const t_sub0 = refract.metal.profiler.hostTimeNs();
+            try cb.commit();
+            const t_com1 = refract.metal.profiler.hostTimeNs();
+            _ = try cb.wait(null, "residency_steady");
+            const t_sub1 = refract.metal.profiler.hostTimeNs();
+            cb.deinit();
+            steady_commit_us[it] = @as(f64, @floatFromInt(t_com1 -| t_sub0)) / 1e3;
+            steady_submit_us[it] = @as(f64, @floatFromInt(t_sub1 -| t_sub0)) / 1e3;
+        }
+
+        // Transient churn iterations (alloc + dispatch + free while 2 GiB weights stay in long_rset).
+        for (0..iters) |it| {
+            var tmp = try device.allocShared(scratch_bytes);
+            @memset(try tmp.asSliceMut(f32), 2.0);
+            var cb = try device.beginCommandBuffer();
+            {
+                var enc = try cb.beginComputeEncoder();
+                defer enc.end();
+                try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                    .{ .buffer = &tmp, .index = 0 },
+                    .{ .buffer = &weights[it % num_weights], .index = 1 },
+                    .{ .buffer = &fixed_out, .index = 2 },
+                }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            }
+            const t_sub0 = refract.metal.profiler.hostTimeNs();
+            try cb.commit();
+            const t_com1 = refract.metal.profiler.hostTimeNs();
+            _ = try cb.wait(null, "residency_churn");
+            const t_sub1 = refract.metal.profiler.hostTimeNs();
+            cb.deinit();
+            tmp.deinit();
+            churn_commit_us[it] = @as(f64, @floatFromInt(t_com1 -| t_sub0)) / 1e3;
+            churn_submit_us[it] = @as(f64, @floatFromInt(t_sub1 -| t_sub0)) / 1e3;
+        }
+        const out_final = try fixed_out.asSliceConst(f32);
+        try testing.expectEqual(@as(f32, 5.0), out_final[0]);
+        try testing.expectEqual(@as(f32, 5.0), out_final[n - 1]);
+
+        const stats_after_churn = device.queryResidencyStats();
+        // Long-lived weight residency set must NEVER be re-committed by transient scratch churn!
+        try testing.expectEqual(stats_before_churn.long_lived_commit_count, stats_after_churn.long_lived_commit_count);
+        try testing.expect(stats_after_churn.transient_commit_count > stats_before_churn.transient_commit_count);
+        long_commits_after = stats_after_churn.long_lived_commit_count;
+        trans_commits_after = stats_after_churn.transient_commit_count;
+    }
+
+    // B. Measure monolithic single-set baseline (weights forced into same transient set as churn)
+    //    separately so peak memory stays strictly 2 GiB.
+    {
+        var fixed_in = try device.allocShared(scratch_bytes);
+        defer fixed_in.deinit();
+        var fixed_out = try device.allocShared(scratch_bytes);
+        defer fixed_out.deinit();
+        @memset(try fixed_in.asSliceMut(f32), 1.0);
+
+        const mono_weights = try testing.allocator.alloc(refract.metal.Buffer, num_weights);
+        defer testing.allocator.free(mono_weights);
+        var m_init: usize = 0;
+        errdefer for (mono_weights[0..m_init]) |*w| w.deinit();
+        for (mono_weights) |*w| {
+            w.* = try device.allocBufferWithTier(weight_bytes, .private, .transient);
+            m_init += 1;
+        }
+        defer for (mono_weights) |*w| w.deinit();
+
+        {
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &fixed_in, .index = 0 },
+                .{ .buffer = &mono_weights[0], .index = 1 },
+                .{ .buffer = &fixed_out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            enc.end();
+            _ = try cb.commitAndWait(null, "mono_warmup");
+        }
+
+        for (0..iters) |it| {
+            var tmp = try device.allocShared(scratch_bytes);
+            var cb = try device.beginCommandBuffer();
+            {
+                var enc = try cb.beginComputeEncoder();
+                defer enc.end();
+                try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                    .{ .buffer = &tmp, .index = 0 },
+                    .{ .buffer = &mono_weights[it % num_weights], .index = 1 },
+                    .{ .buffer = &fixed_out, .index = 2 },
+                }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            }
+            const t_sub0 = refract.metal.profiler.hostTimeNs();
+            try cb.commit();
+            const t_com1 = refract.metal.profiler.hostTimeNs();
+            _ = try cb.wait(null, "mono_churn");
+            cb.deinit();
+            tmp.deinit();
+            mono_commit_us[it] = @as(f64, @floatFromInt(t_com1 -| t_sub0)) / 1e3;
+        }
+    }
+
+    std.mem.sort(f64, &mono_commit_us, {}, std.sort.asc(f64));
+    std.mem.sort(f64, &steady_commit_us, {}, std.sort.asc(f64));
+    std.mem.sort(f64, &steady_submit_us, {}, std.sort.asc(f64));
+    std.mem.sort(f64, &churn_commit_us, {}, std.sort.asc(f64));
+    std.mem.sort(f64, &churn_submit_us, {}, std.sort.asc(f64));
+
+    std.debug.print(
+        "\n[metal-bridge-bench] pso_43_parallel={d:.2}ms | steady_2GiB: commit_p50={d:.1}us wait_p50={d:.1}us | mono_churn_2GiB: commit_p50={d:.1}us commit_p95={d:.1}us max={d:.1}us | twotier_churn_2GiB(N={d}): commit_p50={d:.1}us commit_p95={d:.1}us max={d:.1}us wait_p50={d:.1}us | long_commits={d} trans_commits={d}\n",
+        .{
+            pso_parallel_ms,
+            steady_commit_us[iters / 2],
+            steady_submit_us[iters / 2],
+            mono_commit_us[iters / 2],
+            mono_commit_us[(iters * 95) / 100],
+            mono_commit_us[iters - 1],
+            iters,
+            churn_commit_us[iters / 2],
+            churn_commit_us[(iters * 95) / 100],
+            churn_commit_us[iters - 1],
+            churn_submit_us[iters / 2],
+            long_commits_after,
+            trans_commits_after,
+        },
+    );
+
+    // Verify zero leaks across both accounting and driverCurrentAllocatedBytes()!
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+    try testing.expectEqual(@as(u64, 0), device.accounting.totalAllocatedBytes());
+    const driver_after = device.driverCurrentAllocatedBytes();
+    try testing.expect(driver_after <= driver_before + 2 * 1024 * 1024);
+    const final_stats = device.queryResidencyStats();
+    try testing.expectEqual(@as(u64, 0), final_stats.long_lived_alloc_count);
+}
+
+test "metal bridge: two-tier residency keepalive, MTL4Compiler options, and MTL4Archive round-trip" {
+    const archive_path: [:0]const u8 = ".zig-cache/refract_test_mtl4_archive.metallib";
+
+    // 1. Test MTL4Compiler with requiredThreadsPerThreadgroup + archive capture & serialization.
+    {
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+        try dev.enablePipelineArchiveCapture();
+
+        var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+        defer lib.deinit();
+
+        var pipe_req = try lib.createPipelineWithOptions("probe_vec_add_f32", .{
+            .required_threads_per_threadgroup = .{ 64, 1, 1 },
+            .tg_size_multiple_of_simd = true,
+        });
+        defer pipe_req.deinit();
+        try testing.expect(pipe_req.max_total_threads_per_threadgroup >= 64);
+
+        // Dispatch with exact required threadgroup size (64, 1, 1) and verify exact numerical parity.
+        const Params = extern struct { count: u32 };
+        const n: usize = 256;
+        const bytes: usize = n * @sizeOf(f32);
+        const params = Params{ .count = n };
+
+        var a = try dev.allocShared(bytes);
+        defer a.deinit();
+        var b = try dev.allocShared(bytes);
+        defer b.deinit();
+        var out = try dev.allocShared(bytes);
+        defer out.deinit();
+        const a_s = try a.asSliceMut(f32);
+        const b_s = try b.asSliceMut(f32);
+        for (a_s, b_s, 0..) |*av, *bv, i| {
+            av.* = @floatFromInt(i);
+            bv.* = 10.0;
+        }
+
+        var cb = try dev.beginCommandBuffer();
+        defer cb.deinit();
+        {
+            var enc = try cb.beginComputeEncoder();
+            defer enc.end();
+            try enc.dispatchThreads(&pipe_req, .{ n, 1, 1 }, .{ 64, 1, 1 }, &.{
+                .{ .buffer = &a, .index = 0 },
+                .{ .buffer = &b, .index = 1 },
+                .{ .buffer = &out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+        _ = try cb.commitAndWait(null, "mtl4_required_tg");
+        const out_s = try out.asSliceConst(f32);
+        for (out_s, 0..) |v, i| {
+            try testing.expectEqual(@as(f32, @floatFromInt(i)) + 10.0, v);
+        }
+
+        // Also compile PhotonKernelLib (43 kernels) with archive capture enabled, then save archive.
+        var photon_lib = try refract.metal.PhotonKernelLib.init(&dev);
+        defer photon_lib.deinit();
+
+        try dev.savePipelineArchive(archive_path);
+    }
+    defer _ = std.c.unlink(archive_path.ptr);
+
+    // 2. Load MTL4Archive on a fresh Device, compile from archive, test explicit residency tiers,
+    //    and verify background keepalive thread ticks + shuts down cleanly.
+    {
+        var dev = try refract.metal.Device.initDefault();
+        defer dev.deinit();
+
+        const driver_before = dev.driverCurrentAllocatedBytes();
+
+        var archive = try dev.loadArchiveFromFile(archive_path);
+        defer archive.deinit();
+        dev.setLookupArchive(&archive);
+        defer dev.setLookupArchive(null);
+
+        const t0 = refract.metal.profiler.hostTimeNs();
+        var photon_lib = try refract.metal.PhotonKernelLib.init(&dev);
+        const t1 = refract.metal.profiler.hostTimeNs();
+        photon_lib.deinit();
+        const archive_pso_ms = @as(f64, @floatFromInt(t1 -| t0)) / 1e6;
+
+        // Verify explicit ResidencyTier placement and no-copy long-lived placement.
+        {
+            var long_buf = try dev.allocPrivate(2 * 1024 * 1024);
+            defer long_buf.deinit();
+            var explicit_long = try dev.allocBufferWithTier(4096, .shared, .long_lived);
+            defer explicit_long.deinit();
+            var explicit_trans = try dev.allocBufferWithTier(2 * 1024 * 1024, .private, .transient);
+            defer explicit_trans.deinit();
+            var page_mem: [16384]u8 align(16384) = @splat(0x3C);
+            var nocopy_buf = try dev.allocSharedNoCopy(@ptrCast(&page_mem), page_mem.len);
+            defer nocopy_buf.deinit();
+
+            var stage = try dev.allocShared(4096);
+            defer stage.deinit();
+            @memset(try stage.asBytesMut(), 0x5A);
+            var cb = try dev.beginCommandBuffer();
+            defer cb.deinit();
+            try cb.encodeBlitCopy(&stage, 0, &long_buf, 0, 4096);
+            try cb.encodeBlitCopy(&stage, 0, &explicit_trans, 0, 4096);
+            _ = try cb.commitAndWait(null, "commit_long_tier");
+
+            const s0 = dev.queryResidencyStats();
+            // long_buf + explicit_long + nocopy_buf = 3 long-lived allocations
+            try testing.expectEqual(@as(u64, 3), s0.long_lived_alloc_count);
+            try testing.expect(s0.long_lived_commit_count >= 1);
+
+            const ts = std.c.timespec{ .sec = 1, .nsec = 250 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+
+            const s1 = dev.queryResidencyStats();
+            try testing.expect(s1.keepalive_renew_count >= s0.keepalive_renew_count + 1);
+            std.debug.print(
+                "\n[metal-bridge-archive] archive_pso_43_parallel={d:.2}ms | keepalive_ticks={d}->{d}\n",
+                .{ archive_pso_ms, s0.keepalive_renew_count, s1.keepalive_renew_count },
+            );
+        }
+
+        try testing.expectEqual(@as(usize, 0), dev.accounting.live_buffer_count);
+        const driver_after = dev.driverCurrentAllocatedBytes();
+        try testing.expect(driver_after <= driver_before + 2 * 1024 * 1024);
+    }
+}

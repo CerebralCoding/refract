@@ -3,6 +3,7 @@ pub const QueueHandle = ?*anyopaque;
 pub const BufferHandle = ?*anyopaque;
 pub const LibraryHandle = ?*anyopaque;
 pub const PipelineHandle = ?*anyopaque;
+pub const ArchiveHandle = ?*anyopaque;
 pub const CommandBufferHandle = ?*anyopaque;
 pub const ComputeEncoderHandle = ?*anyopaque;
 pub const BlitEncoderHandle = ?*anyopaque;
@@ -10,6 +11,32 @@ pub const BlitEncoderHandle = ?*anyopaque;
 pub const StorageMode = enum(c_int) {
     shared = 0,
     private = 1,
+};
+
+pub const ResidencyTier = enum(c_int) {
+    auto = 0,
+    long_lived = 1,
+    transient = 2,
+};
+
+pub const ResidencyStats = extern struct {
+    long_lived_alloc_count: u64,
+    long_lived_allocated_bytes: u64,
+    long_lived_commit_count: u64,
+    transient_alloc_count: u64,
+    transient_allocated_bytes: u64,
+    transient_commit_count: u64,
+    keepalive_renew_count: u64,
+};
+
+pub const PipelineOptions = extern struct {
+    required_tg_x: u64 = 0,
+    required_tg_y: u64 = 0,
+    required_tg_z: u64 = 0,
+    max_total_threads_per_threadgroup: u64 = 0,
+    tg_size_multiple_of_simd: bool = false,
+    _pad: [7]u8 = @splat(0),
+    lookup_archive: ArchiveHandle = null,
 };
 
 pub const DeviceInfo = extern struct {
@@ -82,6 +109,10 @@ pub extern "c" fn refract_metal_device_create_default() DeviceHandle;
 pub extern "c" fn refract_metal_device_release(device: DeviceHandle) void;
 pub extern "c" fn refract_metal_device_query_info(device: DeviceHandle, out_info: *DeviceInfo) bool;
 pub extern "c" fn refract_metal_device_current_allocated_size(device: DeviceHandle) u64;
+pub extern "c" fn refract_metal_device_query_residency_stats(
+    device: DeviceHandle,
+    out_stats: *ResidencyStats,
+) bool;
 
 pub extern "c" fn refract_metal_queue_create(device: DeviceHandle) QueueHandle;
 pub extern "c" fn refract_metal_queue_release(queue: QueueHandle) void;
@@ -90,6 +121,12 @@ pub extern "c" fn refract_metal_buffer_create(
     device: DeviceHandle,
     length: u64,
     storage_mode: StorageMode,
+) BufferHandle;
+pub extern "c" fn refract_metal_buffer_create_with_tier(
+    device: DeviceHandle,
+    length: u64,
+    storage_mode: StorageMode,
+    tier: ResidencyTier,
 ) BufferHandle;
 pub extern "c" fn refract_metal_buffer_create_no_copy(
     device: DeviceHandle,
@@ -125,11 +162,42 @@ pub extern "c" fn refract_metal_pipeline_create(
     err_buf: ?[*]u8,
     err_buf_len: usize,
 ) PipelineHandle;
+pub extern "c" fn refract_metal_pipeline_create_with_options(
+    device: DeviceHandle,
+    library: LibraryHandle,
+    function_name: [*:0]const u8,
+    options: ?*const PipelineOptions,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) PipelineHandle;
 pub extern "c" fn refract_metal_pipeline_release(pipeline: PipelineHandle) void;
 pub extern "c" fn refract_metal_pipeline_query_info(
     pipeline: PipelineHandle,
     out_info: *PipelineInfo,
 ) bool;
+
+pub extern "c" fn refract_metal_archive_load_from_file(
+    device: DeviceHandle,
+    path: [*:0]const u8,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) ArchiveHandle;
+pub extern "c" fn refract_metal_archive_release(archive: ArchiveHandle) void;
+pub extern "c" fn refract_metal_device_enable_pipeline_archive_capture(
+    device: DeviceHandle,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) bool;
+pub extern "c" fn refract_metal_device_save_pipeline_archive(
+    device: DeviceHandle,
+    path: [*:0]const u8,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) bool;
+pub extern "c" fn refract_metal_device_set_lookup_archive(
+    device: DeviceHandle,
+    archive: ArchiveHandle,
+) void;
 
 pub extern "c" fn refract_metal_cmd_create(queue: QueueHandle) CommandBufferHandle;
 pub extern "c" fn refract_metal_cmd_release(cmd: CommandBufferHandle) void;

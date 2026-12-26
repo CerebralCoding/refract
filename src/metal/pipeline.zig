@@ -85,6 +85,61 @@ pub const Library = struct {
     pub fn createPipeline(self: *const Library, fn_name: [:0]const u8) MetalError!Pipeline {
         return Pipeline.init(self.device, self, fn_name);
     }
+
+    pub fn createPipelineWithOptions(
+        self: *const Library,
+        fn_name: [:0]const u8,
+        options: PipelineOptions,
+    ) MetalError!Pipeline {
+        return Pipeline.initWithOptions(self.device, self, fn_name, options);
+    }
+};
+
+pub const Archive = struct {
+    handle: c.ArchiveHandle,
+
+    pub fn initFromFile(device: *Device, path: [:0]const u8) MetalError!Archive {
+        var err_buf: [512]u8 = @splat(0);
+        const handle = c.refract_metal_archive_load_from_file(
+            device.handle,
+            path.ptr,
+            &err_buf,
+            err_buf.len,
+        ) orelse return error.LibraryLoadFailed;
+        return .{ .handle = handle };
+    }
+
+    pub fn deinit(self: *Archive) void {
+        if (self.handle == null) return;
+        c.refract_metal_archive_release(self.handle);
+        self.handle = null;
+    }
+};
+
+pub const PipelineOptions = struct {
+    required_threads_per_threadgroup: ?[3]u64 = null,
+    max_total_threads_per_threadgroup: u64 = 0,
+    tg_size_multiple_of_simd: bool = false,
+    lookup_archive: ?*const Archive = null,
+
+    pub fn toC(self: PipelineOptions) c.PipelineOptions {
+        const req = self.required_threads_per_threadgroup orelse [3]u64{ 0, 0, 0 };
+        return .{
+            .required_tg_x = req[0],
+            .required_tg_y = req[1],
+            .required_tg_z = req[2],
+            .max_total_threads_per_threadgroup = self.max_total_threads_per_threadgroup,
+            .tg_size_multiple_of_simd = self.tg_size_multiple_of_simd,
+            .lookup_archive = if (self.lookup_archive) |a| a.handle else null,
+        };
+    }
+
+    pub fn isDefault(self: PipelineOptions) bool {
+        return self.required_threads_per_threadgroup == null and
+            self.max_total_threads_per_threadgroup == 0 and
+            !self.tg_size_multiple_of_simd and
+            self.lookup_archive == null;
+    }
 };
 
 pub const Pipeline = struct {
@@ -94,11 +149,22 @@ pub const Pipeline = struct {
     static_threadgroup_memory_length: u64,
 
     pub fn init(device: *Device, library: *const Library, fn_name: [:0]const u8) MetalError!Pipeline {
+        return initWithOptions(device, library, fn_name, .{});
+    }
+
+    pub fn initWithOptions(
+        device: *Device,
+        library: *const Library,
+        fn_name: [:0]const u8,
+        options: PipelineOptions,
+    ) MetalError!Pipeline {
         var err_buf: [512]u8 = @splat(0);
-        const handle = c.refract_metal_pipeline_create(
+        var c_opts = options.toC();
+        const handle = c.refract_metal_pipeline_create_with_options(
             device.handle,
             library.handle,
             fn_name.ptr,
+            if (options.isDefault()) null else &c_opts,
             &err_buf,
             err_buf.len,
         ) orelse {
@@ -134,6 +200,7 @@ pub const Pipeline = struct {
         dst_req: ?*Pipeline = null,
         dst_opt: ?*?Pipeline = null,
         enabled: bool = true,
+        options: PipelineOptions = .{},
     };
 
     /// Compiles a batch of Metal compute pipelines from `library` concurrently across up to 8
@@ -167,9 +234,9 @@ pub const Pipeline = struct {
             }
             for (jobs) |job| {
                 if (job.dst_opt) |opt_p| {
-                    opt_p.* = if (job.enabled) Pipeline.init(device, library, job.fn_name) catch null else null;
+                    opt_p.* = if (job.enabled) Pipeline.initWithOptions(device, library, job.fn_name, job.options) catch null else null;
                 } else if (job.dst_req) |req_p| {
-                    req_p.* = try Pipeline.init(device, library, job.fn_name);
+                    req_p.* = try Pipeline.initWithOptions(device, library, job.fn_name, job.options);
                 }
                 built += 1;
             }
@@ -197,7 +264,7 @@ pub const Pipeline = struct {
                     const job = ctx.jobs[idx];
                     if (job.dst_opt) |opt_p| {
                         if (job.enabled) {
-                            if (Pipeline.init(ctx.device, ctx.library, job.fn_name)) |p| {
+                            if (Pipeline.initWithOptions(ctx.device, ctx.library, job.fn_name, job.options)) |p| {
                                 opt_p.* = p;
                                 ctx.created[idx].store(true, .release);
                             } else |_| {
@@ -207,7 +274,7 @@ pub const Pipeline = struct {
                             opt_p.* = null;
                         }
                     } else if (job.dst_req) |req_p| {
-                        const p = Pipeline.init(ctx.device, ctx.library, job.fn_name) catch |err| {
+                        const p = Pipeline.initWithOptions(ctx.device, ctx.library, job.fn_name, job.options) catch |err| {
                             while (ctx.err_lock.swap(true, .acquire)) {}
                             if (ctx.first_err == null) ctx.first_err = err;
                             ctx.err_lock.store(false, .release);

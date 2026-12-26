@@ -130,8 +130,23 @@ pub const Device = struct {
         return c.refract_metal_device_current_allocated_size(self.handle);
     }
 
+    pub fn queryResidencyStats(self: *const Device) c.ResidencyStats {
+        var stats: c.ResidencyStats = std.mem.zeroes(c.ResidencyStats);
+        _ = c.refract_metal_device_query_residency_stats(self.handle, &stats);
+        return stats;
+    }
+
     pub fn allocBuffer(self: *Device, length: usize, mode: buffer_mod.StorageMode) MetalError!buffer_mod.Buffer {
         return buffer_mod.Buffer.init(self, length, mode);
+    }
+
+    pub fn allocBufferWithTier(
+        self: *Device,
+        length: usize,
+        mode: buffer_mod.StorageMode,
+        tier: buffer_mod.ResidencyTier,
+    ) MetalError!buffer_mod.Buffer {
+        return buffer_mod.Buffer.initWithTier(self, length, mode, tier);
     }
 
     pub fn allocShared(self: *Device, length: usize) MetalError!buffer_mod.Buffer {
@@ -152,6 +167,31 @@ pub const Device = struct {
 
     pub fn loadLibraryFromFile(self: *Device, path: [:0]const u8) MetalError!pipeline_mod.Library {
         return pipeline_mod.Library.initFromFile(self, path);
+    }
+
+    pub fn loadArchiveFromFile(self: *Device, path: [:0]const u8) MetalError!pipeline_mod.Archive {
+        return pipeline_mod.Archive.initFromFile(self, path);
+    }
+
+    pub fn enablePipelineArchiveCapture(self: *Device) MetalError!void {
+        var err_buf: [512]u8 = @splat(0);
+        if (!c.refract_metal_device_enable_pipeline_archive_capture(self.handle, &err_buf, err_buf.len)) {
+            return error.PipelineCreationFailed;
+        }
+    }
+
+    pub fn savePipelineArchive(self: *Device, path: [:0]const u8) MetalError!void {
+        var err_buf: [512]u8 = @splat(0);
+        if (!c.refract_metal_device_save_pipeline_archive(self.handle, path.ptr, &err_buf, err_buf.len)) {
+            return error.PipelineCreationFailed;
+        }
+    }
+
+    pub fn setLookupArchive(self: *Device, archive: ?*const pipeline_mod.Archive) void {
+        c.refract_metal_device_set_lookup_archive(
+            self.handle,
+            if (archive) |a| a.handle else null,
+        );
     }
 
     pub fn beginCommandBuffer(self: *Device) MetalError!pipeline_mod.CommandBuffer {

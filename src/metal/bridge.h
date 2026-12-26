@@ -14,6 +14,7 @@ typedef void *RefractMetalQueue;
 typedef void *RefractMetalBuffer;
 typedef void *RefractMetalLibrary;
 typedef void *RefractMetalPipeline;
+typedef void *RefractMetalArchive;
 typedef void *RefractMetalCommandBuffer;
 typedef void *RefractMetalComputeEncoder;
 typedef void *RefractMetalBlitEncoder;
@@ -22,6 +23,32 @@ typedef enum RefractMetalStorageMode {
     REFRACT_METAL_STORAGE_SHARED = 0,
     REFRACT_METAL_STORAGE_PRIVATE = 1,
 } RefractMetalStorageMode;
+
+typedef enum RefractMetalResidencyTier {
+    REFRACT_METAL_RESIDENCY_AUTO = 0,
+    REFRACT_METAL_RESIDENCY_LONG_LIVED = 1,
+    REFRACT_METAL_RESIDENCY_TRANSIENT = 2,
+} RefractMetalResidencyTier;
+
+typedef struct RefractMetalResidencyStats {
+    uint64_t long_lived_alloc_count;
+    uint64_t long_lived_allocated_bytes;
+    uint64_t long_lived_commit_count;
+    uint64_t transient_alloc_count;
+    uint64_t transient_allocated_bytes;
+    uint64_t transient_commit_count;
+    uint64_t keepalive_renew_count;
+} RefractMetalResidencyStats;
+
+typedef struct RefractMetalPipelineOptions {
+    uint64_t required_tg_x;
+    uint64_t required_tg_y;
+    uint64_t required_tg_z;
+    uint64_t max_total_threads_per_threadgroup;
+    bool tg_size_multiple_of_simd;
+    uint8_t _pad[7];
+    RefractMetalArchive lookup_archive;
+} RefractMetalPipelineOptions;
 
 typedef struct RefractMetalDeviceInfo {
     char name[256];
@@ -95,6 +122,10 @@ RefractMetalDevice refract_metal_device_create_default(void);
 void refract_metal_device_release(RefractMetalDevice device);
 bool refract_metal_device_query_info(RefractMetalDevice device, RefractMetalDeviceInfo *out_info);
 uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device);
+bool refract_metal_device_query_residency_stats(
+    RefractMetalDevice device,
+    RefractMetalResidencyStats *out_stats
+);
 
 /* Command queue */
 RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device);
@@ -105,6 +136,12 @@ RefractMetalBuffer refract_metal_buffer_create(
     RefractMetalDevice device,
     uint64_t length,
     RefractMetalStorageMode storage_mode
+);
+RefractMetalBuffer refract_metal_buffer_create_with_tier(
+    RefractMetalDevice device,
+    uint64_t length,
+    RefractMetalStorageMode storage_mode,
+    RefractMetalResidencyTier tier
 );
 RefractMetalBuffer refract_metal_buffer_create_no_copy(
     RefractMetalDevice device,
@@ -141,10 +178,42 @@ RefractMetalPipeline refract_metal_pipeline_create(
     char *err_buf,
     size_t err_buf_len
 );
+RefractMetalPipeline refract_metal_pipeline_create_with_options(
+    RefractMetalDevice device,
+    RefractMetalLibrary library,
+    const char *function_name,
+    const RefractMetalPipelineOptions *options,
+    char *err_buf,
+    size_t err_buf_len
+);
 void refract_metal_pipeline_release(RefractMetalPipeline pipeline);
 bool refract_metal_pipeline_query_info(
     RefractMetalPipeline pipeline,
     RefractMetalPipelineInfo *out_info
+);
+
+/* Metal 4 binary archives & compiler capture */
+RefractMetalArchive refract_metal_archive_load_from_file(
+    RefractMetalDevice device,
+    const char *path,
+    char *err_buf,
+    size_t err_buf_len
+);
+void refract_metal_archive_release(RefractMetalArchive archive);
+bool refract_metal_device_enable_pipeline_archive_capture(
+    RefractMetalDevice device,
+    char *err_buf,
+    size_t err_buf_len
+);
+bool refract_metal_device_save_pipeline_archive(
+    RefractMetalDevice device,
+    const char *path,
+    char *err_buf,
+    size_t err_buf_len
+);
+void refract_metal_device_set_lookup_archive(
+    RefractMetalDevice device,
+    RefractMetalArchive archive
 );
 
 /* Command buffers, compute & blit encoders */
