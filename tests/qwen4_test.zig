@@ -8679,3 +8679,627 @@ test "QWEN4-33: Wave 2 M=17..64 single-read NAX, 128x128 SG8, TILE_M=64 MoE, Bit
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-34: M=1..8 Dual-FP16 HC, Shared/Hot MoE NAX, & LM Head Argmax Parity + M5 Max Profile" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+    var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+    defer q4_k.deinit();
+    var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+    defer q38_k.deinit();
+    if (!q4_k.has_nax or !int8_k.hasW8A8Nax()) return error.SkipZigTest;
+
+    const live_before = device.accounting.live_buffer_count;
+    const bs = metal.BufferSlice.whole;
+    const hint8_seed = qwen4.config.HINT8_SEED;
+    var prng = std.Random.DefaultPrng.init(0x2026_0434);
+    const rand = prng.random();
+    var profiler = metal.Profiler.init(true);
+
+    // ------------------------------------------------------------------
+    // Part A: HC up_mix (80x distinct DRAM weights = 160 MiB, D=2048, hc=4)
+    // ------------------------------------------------------------------
+    {
+        const d: usize = 2048;
+        const hc: usize = 4;
+        const lr: usize = 256;
+        const hc_dim = hc * d;
+        const max_m: usize = 8;
+
+        const hc_low_h = try allocator.alloc(f32, max_m * lr);
+        defer allocator.free(hc_low_h);
+        const normed_h = try allocator.alloc(f32, max_m * hc_dim);
+        defer allocator.free(normed_h);
+        const w_up_h = try allocator.alloc(i8, hc_dim * lr);
+        defer allocator.free(w_up_h);
+        const s_up_h = try allocator.alloc(f32, hc_dim);
+        defer allocator.free(s_up_h);
+        for (hc_low_h) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+        for (normed_h) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+        for (w_up_h) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -80, 80));
+        for (s_up_h) |*v| v.* = 0.005 + rand.float(f32) * 0.02;
+
+        var b_low = try device.allocShared(hc_low_h.len * 4);
+        defer b_low.deinit();
+        try b_low.writeSlice(f32, hc_low_h);
+        var b_norm = try device.allocShared(normed_h.len * 4);
+        defer b_norm.deinit();
+        try b_norm.writeSlice(f32, normed_h);
+        var b_w = try device.allocShared(w_up_h.len);
+        defer b_w.deinit();
+        try b_w.writeSlice(i8, w_up_h);
+        var b_s = try device.allocShared(s_up_h.len * 4);
+        defer b_s.deinit();
+        try b_s.writeSlice(f32, s_up_h);
+        var b_xi8 = try device.allocPrivate(16 * lr);
+        defer b_xi8.deinit();
+        var b_xs = try device.allocPrivate(16 * 4);
+        defer b_xs.deinit();
+        var b_out_ref = try device.allocShared(max_m * d * 4);
+        defer b_out_ref.deinit();
+        var b_out_w8 = try device.allocShared(max_m * d * 4);
+        defer b_out_w8.deinit();
+        var b_out_dual = try device.allocShared(max_m * d * 4);
+        defer b_out_dual.deinit();
+
+        const n_hcs: usize = 80;
+        const w_bytes = hc_dim * lr;
+        var b_w_all = try device.allocShared(n_hcs * w_bytes);
+        defer b_w_all.deinit();
+        {
+            const wall = try b_w_all.asSliceMut(i8);
+            for (0..n_hcs) |hi| {
+                @memcpy(wall[hi * w_bytes ..][0..w_bytes], w_up_h);
+            }
+        }
+
+        std.debug.print("\n[QWEN4-34 Part A] HC up_mix (80x DISTINCT DRAM weights = 160 MiB, D=2048, hc=4):\n", .{});
+        const ms = [_]usize{ 3, 4, 5, 6, 8 };
+        for (ms) |m| {
+            {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                try q4_k.encodeHcUpMixH8SmallM(&enc, bs(&b_low), bs(&b_w), bs(&b_s), bs(&b_norm), bs(&b_out_ref), m, d, lr, hc);
+                try q4_k.encodeHcLowFwhtI8B256(&enc, bs(&b_low), bs(&b_xi8), bs(&b_xs), m);
+                enc.memoryBarrier();
+                try q4_k.encodeHcUpMixW8A8NaxNarrow(&enc, bs(&b_xi8), bs(&b_xs), bs(&b_w), bs(&b_s), bs(&b_norm), bs(&b_out_w8), m, d, hc);
+                try q4_k.encodeHcUpMixDualFp16NaxNarrow(&enc, bs(&b_low), bs(&b_w), bs(&b_s), bs(&b_norm), bs(&b_out_dual), m, d, hc, hint8_seed);
+                enc.end();
+                _ = try cmd.commitAndWait(null, "hc_parity");
+            }
+            const ref_sl = (try b_out_ref.asSliceConst(f32))[0 .. m * d];
+            const w8_sl = (try b_out_w8.asSliceConst(f32))[0 .. m * d];
+            const du_sl = (try b_out_dual.asSliceConst(f32))[0 .. m * d];
+            var err_w8: f32 = 0;
+            var err_du: f32 = 0;
+            for (ref_sl, w8_sl, du_sl) |r, w, du| {
+                err_w8 = @max(err_w8, @abs(r - w));
+                err_du = @max(err_du, @abs(r - du));
+            }
+            try testing.expect(err_du < 1e-3);
+
+            var best_ns: [2]u64 = @splat(std.math.maxInt(u64));
+            for (0..4) |_| {
+                for (0..2) |vi| {
+                    var c = try device.beginCommandBuffer();
+                    defer c.deinit();
+                    {
+                        var enc = try c.beginComputeEncoderConcurrent();
+                        for (0..n_hcs) |hi| {
+                            const w_sl = metal.BufferSlice.at(&b_w_all, @intCast(hi * w_bytes));
+                            if (vi == 0) {
+                                try q4_k.encodeHcLowFwhtI8B256(&enc, bs(&b_low), bs(&b_xi8), bs(&b_xs), m);
+                                enc.memoryBarrier();
+                                try q4_k.encodeHcUpMixW8A8NaxNarrow(&enc, bs(&b_xi8), bs(&b_xs), w_sl, bs(&b_s), bs(&b_norm), bs(&b_out_w8), m, d, hc);
+                            } else {
+                                try q4_k.encodeHcUpMixDualFp16NaxNarrow(&enc, bs(&b_low), w_sl, bs(&b_s), bs(&b_norm), bs(&b_out_dual), m, d, hc, hint8_seed);
+                            }
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                    }
+                    const s = try c.commitAndWait(&profiler, "hc_bench");
+                    best_ns[vi] = @min(best_ns[vi], s.gpu_duration_ns);
+                }
+            }
+            const t0 = @as(f64, @floatFromInt(best_ns[0])) / 1000.0;
+            const t1 = @as(f64, @floatFromInt(best_ns[1])) / 1000.0;
+            std.debug.print("  M={d}: base_w8a8={d:.1}us | dualfp16_nax={d:.1}us ({d:.2}x) | max_err: w8={e:.2} dual={e:.2}\n", .{
+                m, t0, t1, t0 / t1, err_w8, err_du,
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Part B: MoE Sublayer (10x layers, D=2048, ff=512, sh_ff=512, E=256, K=8)
+    // ------------------------------------------------------------------
+    {
+        const d: usize = 2048;
+        const ff: usize = 512;
+        const sh_ff: usize = 512;
+        const n_exp: usize = 256;
+        const top_k: usize = 8;
+        const hc: usize = 4;
+        const max_m: usize = 8;
+        const max_pairs = max_m * top_k;
+
+        var b_gate_w = try device.allocShared(n_exp * ff * d);
+        defer b_gate_w.deinit();
+        var b_gate_s = try device.allocShared(n_exp * ff * 4);
+        defer b_gate_s.deinit();
+        var b_up_w = try device.allocShared(n_exp * ff * d);
+        defer b_up_w.deinit();
+        var b_up_s = try device.allocShared(n_exp * ff * 4);
+        defer b_up_s.deinit();
+        var b_down_w = try device.allocShared(n_exp * d * ff);
+        defer b_down_w.deinit();
+        var b_down_s = try device.allocShared(n_exp * d * 4);
+        defer b_down_s.deinit();
+        var b_sh_gw = try device.allocShared(sh_ff * d);
+        defer b_sh_gw.deinit();
+        var b_sh_gs = try device.allocShared(sh_ff * 4);
+        defer b_sh_gs.deinit();
+        var b_sh_uw = try device.allocShared(sh_ff * d);
+        defer b_sh_uw.deinit();
+        var b_sh_us = try device.allocShared(sh_ff * 4);
+        defer b_sh_us.deinit();
+        var b_sh_dw = try device.allocShared(d * sh_ff);
+        defer b_sh_dw.deinit();
+        var b_sh_ds = try device.allocShared(d * 4);
+        defer b_sh_ds.deinit();
+
+        const gw_sl = try b_gate_w.asSliceMut(i8);
+        const uw_sl = try b_up_w.asSliceMut(i8);
+        const dw_sl = try b_down_w.asSliceMut(i8);
+        for (0..gw_sl.len) |i| {
+            gw_sl[i] = @as(i8, @intCast(@as(isize, @intCast((i *% 37 +% 13) & 127)) - 64));
+            uw_sl[i] = @as(i8, @intCast(@as(isize, @intCast((i *% 53 +% 29) & 127)) - 64));
+            dw_sl[i] = @as(i8, @intCast(@as(isize, @intCast((i *% 71 +% 7) & 127)) - 64));
+        }
+        for (try b_gate_s.asSliceMut(f32)) |*v| v.* = 0.004;
+        for (try b_up_s.asSliceMut(f32)) |*v| v.* = 0.004;
+        for (try b_down_s.asSliceMut(f32)) |*v| v.* = 0.004;
+        for (try b_sh_gw.asSliceMut(i8), 0..) |*v, i| v.* = @as(i8, @intCast(@as(isize, @intCast((i *% 41 +% 3) & 127)) - 64));
+        for (try b_sh_uw.asSliceMut(i8), 0..) |*v, i| v.* = @as(i8, @intCast(@as(isize, @intCast((i *% 61 +% 11) & 127)) - 64));
+        for (try b_sh_dw.asSliceMut(i8), 0..) |*v, i| v.* = @as(i8, @intCast(@as(isize, @intCast((i *% 83 +% 19) & 127)) - 64));
+        for (try b_sh_gs.asSliceMut(f32)) |*v| v.* = 0.004;
+        for (try b_sh_us.asSliceMut(f32)) |*v| v.* = 0.004;
+        for (try b_sh_ds.asSliceMut(f32)) |*v| v.* = 0.004;
+
+        var b_mixed = try device.allocShared(max_m * d * 4);
+        defer b_mixed.deinit();
+        for (try b_mixed.asSliceMut(f32)) |*v| v.* = (rand.float(f32) - 0.5) * 1.5;
+        var b_rlogits = try device.allocShared(max_m * n_exp * 4);
+        defer b_rlogits.deinit();
+        var b_sh_gate = try device.allocShared(max_m * 4);
+        defer b_sh_gate.deinit();
+        for (try b_sh_gate.asSliceMut(f32)) |*v| v.* = 0.5 + rand.float(f32) * 0.4;
+        var b_hc_inj = try device.allocShared(max_m * hc * 4);
+        defer b_hc_inj.deinit();
+        for (try b_hc_inj.asSliceMut(f32)) |*v| v.* = 0.8 + rand.float(f32) * 0.4;
+
+        var b_xrot = try device.allocPrivate(16 * d * 4);
+        defer b_xrot.deinit();
+        var b_tk_idx = try device.allocPrivate(max_pairs * 4);
+        defer b_tk_idx.deinit();
+        var b_tk_w = try device.allocPrivate(max_pairs * 4);
+        defer b_tk_w.deinit();
+        var b_meta = try device.allocPrivate(192 * 4);
+        defer b_meta.deinit();
+        var b_masks = try device.allocPrivate(max_pairs * 8);
+        defer b_masks.deinit();
+        var b_moe_act = try device.allocPrivate(max_pairs * ff * 4);
+        defer b_moe_act.deinit();
+        var b_moe_act_rot = try device.allocPrivate(max_pairs * ff * 2);
+        defer b_moe_act_rot.deinit();
+        var b_sh_act = try device.allocPrivate(max_m * sh_ff * 4);
+        defer b_sh_act.deinit();
+        var b_sh_act_rot = try device.allocPrivate(16 * sh_ff * 2);
+        defer b_sh_act_rot.deinit();
+        var b_sorted_down = try device.allocPrivate(max_pairs * d * 2);
+        defer b_sorted_down.deinit();
+        var b_sh_down = try device.allocPrivate(max_m * d * 4);
+        defer b_sh_down.deinit();
+        var b_hyper_base = try device.allocShared(max_m * hc * d * 4);
+        defer b_hyper_base.deinit();
+        var b_hyper_opt = try device.allocShared(max_m * hc * d * 4);
+        defer b_hyper_opt.deinit();
+
+        const regimes = [_]struct { name: []const u8, high_loc: bool }{
+            .{ .name = "high-locality", .high_loc = true },
+            .{ .name = "low-locality", .high_loc = false },
+        };
+        for (regimes) |reg| {
+            const rl = try b_rlogits.asSliceMut(f32);
+            for (0..max_m) |mi| {
+                for (0..n_exp) |ei| rl[mi * n_exp + ei] = -5.0;
+                if (reg.high_loc) {
+                    rl[mi * n_exp + 2] = 6.0;
+                    rl[mi * n_exp + 17] = 5.5;
+                    rl[mi * n_exp + 45] = 5.0;
+                    rl[mi * n_exp + (60 + (mi / 3))] = 4.5;
+                    rl[mi * n_exp + (80 + (mi / 2))] = 4.0;
+                    rl[mi * n_exp + (100 + mi * 3 + 0)] = 3.5;
+                    rl[mi * n_exp + (100 + mi * 3 + 1)] = 3.0;
+                    rl[mi * n_exp + (100 + mi * 3 + 2)] = 2.5;
+                } else {
+                    // Low locality: only 2 pairs of 2-tok experts + 6 unique per-token experts
+                    rl[mi * n_exp + (10 + (mi / 2))] = 6.0;
+                    rl[mi * n_exp + (30 + (mi / 2))] = 5.5;
+                    for (0..6) |k| rl[mi * n_exp + (60 + mi * 6 + k)] = 4.0 - @as(f32, @floatFromInt(k)) * 0.2;
+                }
+            }
+
+            std.debug.print("\n[QWEN4-34 Part B ({s})] MoE Sublayer (10x layers, D=2048, ff=512, E=256, K=8):\n", .{reg.name});
+            const ms = [_]usize{ 3, 4, 5, 6, 8 };
+            for (ms) |m| {
+                @memset(try b_hyper_base.asSliceMut(f32), 0.0);
+                @memset(try b_hyper_opt.asSliceMut(f32), 0.0);
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_mixed), bs(&b_xrot), m, d, hint8_seed);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeRouterTopkDedupSmallMWithDown(&enc, bs(&b_rlogits), bs(&b_tk_idx), bs(&b_tk_w), bs(&b_meta), bs(&b_masks), m, ff, d, n_exp, top_k);
+                    try q4_k.encodeSharedSwiGluSmallMH8F16In(&enc, bs(&b_xrot), bs(&b_sh_gw), bs(&b_sh_gs), bs(&b_sh_uw), bs(&b_sh_us), bs(&b_sh_act), m, sh_ff, d);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGateUpSiluDedupH8F16In(&enc, bs(&b_xrot), bs(&b_meta), bs(&b_masks), bs(&b_gate_w), bs(&b_gate_s), bs(&b_up_w), bs(&b_up_s), bs(&b_moe_act), m, d, ff, top_k, n_exp);
+                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_sh_act), bs(&b_sh_act_rot), m, sh_ff, hint8_seed);
+                    enc.memoryBarrier();
+                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_moe_act), bs(&b_moe_act_rot), m * top_k, ff, hint8_seed);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeDownExpertParallelSmallMH8F16(&enc, bs(&b_moe_act_rot), bs(&b_meta), bs(&b_masks), bs(&b_tk_w), bs(&b_down_w), bs(&b_down_s), bs(&b_sorted_down), bs(&b_sh_act_rot), bs(&b_sh_gate), bs(&b_sh_dw), bs(&b_sh_ds), bs(&b_sh_down), bs(&b_hc_inj), bs(&b_hyper_base), m, d, ff, sh_ff, top_k, n_exp, hc);
+                    enc.memoryBarrier();
+
+                    try q4_k.encodeRotateHint8B256DualFp16(&enc, bs(&b_mixed), bs(&b_xrot), m, d, hint8_seed);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeRouterTopkDedupSmallMHot(&enc, bs(&b_rlogits), bs(&b_tk_idx), bs(&b_tk_w), bs(&b_meta), bs(&b_masks), m, ff, d, n_exp, top_k, 2);
+                    try q4_k.encodeSharedSwiGluDualFp16Nax(&enc, bs(&b_xrot), bs(&b_sh_gw), bs(&b_sh_gs), bs(&b_sh_uw), bs(&b_sh_us), bs(&b_sh_act), m, sh_ff, d);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGateUpSiluSingleAndMultiDualFp16Nax(&enc, bs(&b_xrot), bs(&b_meta), bs(&b_masks), bs(&b_gate_w), bs(&b_gate_s), bs(&b_up_w), bs(&b_up_s), bs(&b_moe_act), m, d, ff, top_k, n_exp);
+                    try q4_k.encodeRotateHint8B256DualFp16(&enc, bs(&b_sh_act), bs(&b_sh_act_rot), m, sh_ff, hint8_seed);
+                    enc.memoryBarrier();
+                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_moe_act), bs(&b_moe_act_rot), m * top_k, ff, hint8_seed);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeDownExpertParallelSmallMNax(&enc, bs(&b_moe_act_rot), bs(&b_meta), bs(&b_masks), bs(&b_tk_w), bs(&b_down_w), bs(&b_down_s), bs(&b_sorted_down), bs(&b_sh_act_rot), bs(&b_sh_gate), bs(&b_sh_dw), bs(&b_sh_ds), bs(&b_sh_down), bs(&b_hc_inj), bs(&b_hyper_opt), m, d, ff, sh_ff, top_k, n_exp, hc);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "moe_parity");
+                }
+                const hb = (try b_hyper_base.asSliceConst(f32))[0 .. m * hc * d];
+                const ho = (try b_hyper_opt.asSliceConst(f32))[0 .. m * hc * d];
+                var dot_v: f64 = 0;
+                var nb: f64 = 0;
+                var no: f64 = 0;
+                var max_e: f32 = 0;
+                for (hb, ho) |a, b| {
+                    dot_v += @as(f64, a) * @as(f64, b);
+                    nb += @as(f64, a) * @as(f64, a);
+                    no += @as(f64, b) * @as(f64, b);
+                    max_e = @max(max_e, @abs(a - b));
+                }
+                const cos_sim = dot_v / (@sqrt(nb) * @sqrt(no));
+                try testing.expect(cos_sim >= 0.99999);
+
+                var best_ns: [2]u64 = @splat(std.math.maxInt(u64));
+                for (0..4) |_| {
+                    for (0..2) |vi| {
+                        var c = try device.beginCommandBuffer();
+                        defer c.deinit();
+                        {
+                            var enc = try c.beginComputeEncoderConcurrent();
+                            for (0..10) |_| {
+                                if (vi == 0) {
+                                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_mixed), bs(&b_xrot), m, d, hint8_seed);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeMoeRouterTopkDedupSmallMWithDown(&enc, bs(&b_rlogits), bs(&b_tk_idx), bs(&b_tk_w), bs(&b_meta), bs(&b_masks), m, ff, d, n_exp, top_k);
+                                    try q4_k.encodeSharedSwiGluSmallMH8F16In(&enc, bs(&b_xrot), bs(&b_sh_gw), bs(&b_sh_gs), bs(&b_sh_uw), bs(&b_sh_us), bs(&b_sh_act), m, sh_ff, d);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeMoeGateUpSiluDedupH8F16In(&enc, bs(&b_xrot), bs(&b_meta), bs(&b_masks), bs(&b_gate_w), bs(&b_gate_s), bs(&b_up_w), bs(&b_up_s), bs(&b_moe_act), m, d, ff, top_k, n_exp);
+                                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_sh_act), bs(&b_sh_act_rot), m, sh_ff, hint8_seed);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_moe_act), bs(&b_moe_act_rot), m * top_k, ff, hint8_seed);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeMoeDownExpertParallelSmallMH8F16(&enc, bs(&b_moe_act_rot), bs(&b_meta), bs(&b_masks), bs(&b_tk_w), bs(&b_down_w), bs(&b_down_s), bs(&b_sorted_down), bs(&b_sh_act_rot), bs(&b_sh_gate), bs(&b_sh_dw), bs(&b_sh_ds), bs(&b_sh_down), bs(&b_hc_inj), bs(&b_hyper_base), m, d, ff, sh_ff, top_k, n_exp, hc);
+                                    enc.memoryBarrier();
+                                } else {
+                                    try q4_k.encodeRotateHint8B256DualFp16(&enc, bs(&b_mixed), bs(&b_xrot), m, d, hint8_seed);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeMoeRouterTopkDedupSmallMHot(&enc, bs(&b_rlogits), bs(&b_tk_idx), bs(&b_tk_w), bs(&b_meta), bs(&b_masks), m, ff, d, n_exp, top_k, 2);
+                                    try q4_k.encodeSharedSwiGluDualFp16Nax(&enc, bs(&b_xrot), bs(&b_sh_gw), bs(&b_sh_gs), bs(&b_sh_uw), bs(&b_sh_us), bs(&b_sh_act), m, sh_ff, d);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeMoeGateUpSiluSingleAndMultiDualFp16Nax(&enc, bs(&b_xrot), bs(&b_meta), bs(&b_masks), bs(&b_gate_w), bs(&b_gate_s), bs(&b_up_w), bs(&b_up_s), bs(&b_moe_act), m, d, ff, top_k, n_exp);
+                                    try q4_k.encodeRotateHint8B256DualFp16(&enc, bs(&b_sh_act), bs(&b_sh_act_rot), m, sh_ff, hint8_seed);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeRotateHint8B256F16(&enc, bs(&b_moe_act), bs(&b_moe_act_rot), m * top_k, ff, hint8_seed);
+                                    enc.memoryBarrier();
+                                    try q4_k.encodeMoeDownExpertParallelSmallMNax(&enc, bs(&b_moe_act_rot), bs(&b_meta), bs(&b_masks), bs(&b_tk_w), bs(&b_down_w), bs(&b_down_s), bs(&b_sorted_down), bs(&b_sh_act_rot), bs(&b_sh_gate), bs(&b_sh_dw), bs(&b_sh_ds), bs(&b_sh_down), bs(&b_hc_inj), bs(&b_hyper_opt), m, d, ff, sh_ff, top_k, n_exp, hc);
+                                    enc.memoryBarrier();
+                                }
+                            }
+                            enc.end();
+                        }
+                        const s = try c.commitAndWait(&profiler, "moe_bench");
+                        best_ns[vi] = @min(best_ns[vi], s.gpu_duration_ns);
+                    }
+                }
+                const t0 = @as(f64, @floatFromInt(best_ns[0])) / 1000.0;
+                const t1 = @as(f64, @floatFromInt(best_ns[1])) / 1000.0;
+                std.debug.print("  M={d} (cos={d:.6}, max_e={e:.2}): base={d:.0}us | nax_opt={d:.0}us ({d:.2}x)\n", .{
+                    m, cos_sim, max_e, t0, t1, t0 / t1,
+                });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Part C: Full-Vocab LM Head Argmax (V=248320, D=2048) at M=1,2,3,4,6,8
+    // ------------------------------------------------------------------
+    {
+        const v_sz: usize = 248320;
+        const d: usize = 2048;
+        const max_m: usize = 8;
+        const num_tiles = (v_sz + 31) / 32;
+
+        var b_lm_w = try device.allocShared(v_sz * d);
+        defer b_lm_w.deinit();
+        var b_lm_s = try device.allocShared(v_sz * 4);
+        defer b_lm_s.deinit();
+        const lmw = try b_lm_w.asSliceMut(i8);
+        for (0..lmw.len) |i| {
+            lmw[i] = @as(i8, @intCast(@as(isize, @intCast((i *% 29 +% 11) & 127)) - 64));
+        }
+        const lms = try b_lm_s.asSliceMut(f32);
+        for (lms) |*v| v.* = 0.005;
+        for (0..max_m) |mi| lms[12345 + mi * 17] = 0.04;
+
+        var b_c2_w = try device.allocPrivate(v_sz * (d / 4));
+        defer b_c2_w.deinit();
+        var b_c2_sb = try device.allocPrivate(v_sz * (d / 64) * 4);
+        defer b_c2_sb.deinit();
+        {
+            var c = try device.beginCommandBuffer();
+            defer c.deinit();
+            var enc = try c.beginComputeEncoder();
+            try q4_k.encodeHint8ToCoarse2G64(&enc, bs(&b_lm_w), bs(&b_lm_s), bs(&b_c2_w), bs(&b_c2_sb), v_sz, d);
+            enc.end();
+            _ = try c.commitAndWait(null, "c2_build");
+        }
+
+        var b_x = try device.allocShared(max_m * d * 4);
+        defer b_x.deinit();
+        for (try b_x.asSliceMut(f32)) |*v| v.* = (rand.float(f32) - 0.5) * 1.0;
+
+        var b_xrot = try device.allocPrivate(16 * d * 4);
+        defer b_xrot.deinit();
+        var b_xc2 = try device.allocPrivate(16 * d * 2);
+        defer b_xc2.deinit();
+        var b_xi8 = try device.allocPrivate(16 * d);
+        defer b_xi8.deinit();
+        var b_xs = try device.allocPrivate(16 * 4);
+        defer b_xs.deinit();
+        var b_logits = try device.allocShared(max_m * v_sz * 4);
+        defer b_logits.deinit();
+        var b_pv = try device.allocPrivate(max_m * num_tiles * 4);
+        defer b_pv.deinit();
+        var b_pi = try device.allocPrivate(max_m * num_tiles * 4);
+        defer b_pi.deinit();
+        var b_c2_pi = try device.allocPrivate(max_m * 2048 * 4);
+        defer b_c2_pi.deinit();
+        var b_c2_pv = try device.allocPrivate(max_m * 2048 * 4);
+        defer b_c2_pv.deinit();
+        var b_cands = try device.allocPrivate(max_m * 64 * 4);
+        defer b_cands.deinit();
+        var b_resc = try device.allocPrivate(max_m * 64 * 4);
+        defer b_resc.deinit();
+        var b_tok_ref = try device.allocShared(max_m * 4);
+        defer b_tok_ref.deinit();
+        var b_tok_opt = try device.allocShared(max_m * 4);
+        defer b_tok_opt.deinit();
+        var b_tok_c2 = try device.allocShared(max_m * 4);
+        defer b_tok_c2.deinit();
+
+        std.debug.print("\n[QWEN4-34 Part C] LM Head Argmax (V=248320, D=2048, 508.5 MB HINT8 vs 159 MB Coarse2):\n", .{});
+        const ms = [_]usize{ 1, 2, 3, 4, 6, 8 };
+        for (ms) |m| {
+            var best_ns: [3]u64 = @splat(std.math.maxInt(u64));
+            for (0..5) |_| {
+                {
+                    var c = try device.beginCommandBuffer();
+                    defer c.deinit();
+                    var enc = try c.beginComputeEncoderConcurrent();
+                    if (m <= 2) {
+                        try int8_k.encodeRotateHint8B256(&enc, bs(&b_x), bs(&b_xrot), m, d, hint8_seed);
+                        enc.memoryBarrier();
+                        try int8_k.encodeGemvHint8PcPreRotated(&enc, bs(&b_xrot), bs(&b_lm_w), bs(&b_lm_s), null, bs(&b_logits), m, v_sz, d);
+                        enc.memoryBarrier();
+                        try q4_k.encodeArgmaxSplitVF32(&enc, bs(&b_logits), bs(&b_pv), bs(&b_pi), bs(&b_tok_ref), v_sz, m);
+                    } else {
+                        try int8_k.encodeFwhtQuantizeI8Pc(&enc, bs(&b_x), bs(&b_xi8), bs(&b_xs), m, d, hint8_seed);
+                        enc.memoryBarrier();
+                        try q4_k.encodeLmHeadArgmaxSplitKW8A8Nax16x32(&enc, bs(&b_xi8), bs(&b_xs), bs(&b_lm_w), bs(&b_lm_s), bs(&b_pv), bs(&b_pi), bs(&b_tok_ref), m, v_sz, d);
+                    }
+                    enc.end();
+                    const s = try c.commitAndWait(&profiler, "lm_base");
+                    best_ns[0] = @min(best_ns[0], s.gpu_duration_ns);
+                }
+                if (m >= 3) {
+                    var c = try device.beginCommandBuffer();
+                    defer c.deinit();
+                    var enc = try c.beginComputeEncoderConcurrent();
+                    try q4_k.encodeRotateHint8B256DualFp16(&enc, bs(&b_x), bs(&b_xrot), m, d, hint8_seed);
+                    enc.memoryBarrier();
+                    try q4_k.encodeLmHeadArgmaxSplitKDualFp16Nax16x32(&enc, bs(&b_xrot), bs(&b_lm_w), bs(&b_lm_s), bs(&b_pv), bs(&b_pi), bs(&b_tok_opt), m, v_sz, d);
+                    enc.end();
+                    const s = try c.commitAndWait(&profiler, "lm_dual");
+                    best_ns[1] = @min(best_ns[1], s.gpu_duration_ns);
+                } else {
+                    best_ns[1] = best_ns[0];
+                }
+                {
+                    var c = try device.beginCommandBuffer();
+                    defer c.deinit();
+                    var enc = try c.beginComputeEncoderConcurrent();
+                    if (m == 1) {
+                        try q4_k.encodeCoarse2LmHeadArgmaxSingle(&enc, bs(&b_x), bs(&b_xrot), bs(&b_c2_w), bs(&b_c2_sb), bs(&b_lm_w), bs(&b_lm_s), bs(&b_c2_pi), bs(&b_c2_pv), bs(&b_cands), bs(&b_resc), bs(&b_tok_c2), v_sz, d, 64, true);
+                    } else {
+                        try q4_k.encodeCoarse2LmHeadArgmaxNaxBatch(&enc, bs(&b_x), bs(&b_xrot), bs(&b_xc2), bs(&b_c2_w), bs(&b_c2_sb), bs(&b_lm_w), bs(&b_lm_s), bs(&b_c2_pi), bs(&b_c2_pv), bs(&b_cands), bs(&b_resc), bs(&b_tok_c2), m, v_sz, d, 64);
+                    }
+                    enc.end();
+                    const s = try c.commitAndWait(&profiler, "lm_c2");
+                    best_ns[2] = @min(best_ns[2], s.gpu_duration_ns);
+                }
+            }
+            {
+                var c = try device.beginCommandBuffer();
+                defer c.deinit();
+                var enc = try c.beginComputeEncoder();
+                try int8_k.encodeRotateHint8B256(&enc, bs(&b_x), bs(&b_xrot), m, d, hint8_seed);
+                enc.memoryBarrier();
+                try int8_k.encodeGemvHint8PcPreRotated(&enc, bs(&b_xrot), bs(&b_lm_w), bs(&b_lm_s), null, bs(&b_logits), m, v_sz, d);
+                enc.memoryBarrier();
+                try q4_k.encodeArgmaxSplitVF32(&enc, bs(&b_logits), bs(&b_pv), bs(&b_pi), bs(&b_tok_ref), v_sz, m);
+                enc.end();
+                _ = try c.commitAndWait(null, "lm_ref");
+            }
+            const t_ref = (try b_tok_ref.asSliceConst(u32))[0..m];
+            const t_opt = if (m >= 3) (try b_tok_opt.asSliceConst(u32))[0..m] else t_ref;
+            const t_c2 = (try b_tok_c2.asSliceConst(u32))[0..m];
+            var match_opt: usize = 0;
+            var match_c2: usize = 0;
+            for (t_ref, t_opt, t_c2) |r, o, c2| {
+                if (r == o) match_opt += 1;
+                if (r == c2) match_c2 += 1;
+            }
+            try testing.expectEqual(m, match_opt);
+            try testing.expectEqual(m, match_c2);
+            const t0 = @as(f64, @floatFromInt(best_ns[0])) / 1000.0;
+            const t1 = @as(f64, @floatFromInt(best_ns[1])) / 1000.0;
+            const t2 = @as(f64, @floatFromInt(best_ns[2])) / 1000.0;
+            std.debug.print("  M={d}: base={d:.1}us | exact_dual={d:.1}us({d:.2}x, {d}/{d}) | coarse2_nax={d:.1}us({d:.2}x, {d}/{d})\n", .{
+                m, t0, t1, t0 / t1, match_opt, m, t2, t0 / t2, match_c2, m,
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Part D: E2E Qwen4MetalSession parity (CPU oracle + exact Dual-FP16 NAX HC/MoE/LMHead vs opt-in coarse2, 0 leaks)
+    // D=1024, hc_count=4 (hcDim=4096), moe_ff=512, sh_ff=512, V=4096 exercises ALL four new paths E2E!
+    // ------------------------------------------------------------------
+    {
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 2, 2);
+        var cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = 4096,
+            .hidden_size = 1024,
+            .num_hidden_layers = 2,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 256,
+            .bos_token_id = 4094,
+            .eos_token_id = 4094,
+            .stop_token_ids = .{ 4095, 4094, 0, 0 },
+            .stop_token_count = 2,
+            .num_attention_heads = 8,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 6, 5, 5 },
+            .indexer_n_heads = 4,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 16,
+            .linear_num_key_heads = 4,
+            .linear_num_value_heads = 8,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 2,
+            .layer_types = lts,
+            .num_experts = 16,
+            .num_experts_per_tok = 4,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = false,
+            .has_vision = false,
+        };
+        defer cfg.deinit();
+
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2026_0435);
+        defer host_w.deinit();
+        var metal_w = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host_w);
+        defer metal_w.deinit();
+
+        var cpu_sess = try qwen4.Qwen4CpuSession.init(allocator, &host_w, 64);
+        defer cpu_sess.deinit();
+
+        var sess_exact = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &metal_w, .{
+            .max_seq = 64,
+            .max_prefill_chunk = 32,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .fast_coarse2_lm_head_argmax = false,
+        });
+        defer sess_exact.deinit();
+
+        var sess_c2 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &metal_w, .{
+            .max_seq = 64,
+            .max_prefill_chunk = 32,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .fast_coarse2_lm_head_argmax = true,
+        });
+        defer sess_c2.deinit();
+
+        const prompt = [_]u32{ 5, 19, 42, 77 };
+        for (prompt) |pt| {
+            _ = try cpu_sess.decodeStep(pt);
+        }
+        _ = try sess_exact.prefill(&prompt);
+        _ = try sess_c2.prefill(&prompt);
+
+        // M=1 greedy decode parity vs CPU oracle
+        const cpu_logits_1 = try cpu_sess.decodeStep(101);
+        const cpu_tok1 = argmaxF32(cpu_logits_1);
+        const tok1_exact = try sess_exact.decodeStepGreedy(101);
+        const tok1_c2 = try sess_c2.decodeStepGreedy(101);
+        try testing.expectEqual(cpu_tok1, tok1_exact);
+        try testing.expect(tok1_c2 < cfg.vocab_size);
+
+        // M=5 speculative verify greedy (exercises Dual-FP16 HC, Shared+Multi-Slot NAX MoE, and Dual-FP16/Coarse2 lm_head!)
+        const draft = [_]u32{ tok1_exact, 12, 34, 56, 78 };
+        var cpu_verify_toks: [5]u32 = undefined;
+        for (draft, 0..) |dt, di| {
+            const cl = try cpu_sess.decodeStep(dt);
+            cpu_verify_toks[di] = argmaxF32(cl);
+        }
+
+        try sess_exact.snapshotState();
+        const v_exact_slice = try sess_exact.verifyDraftTokensGreedy(&draft);
+        try testing.expectEqual(@as(usize, 5), v_exact_slice.len);
+        for (cpu_verify_toks, v_exact_slice) |ct, gt| {
+            try testing.expectEqual(ct, gt);
+        }
+        try sess_exact.restoreStateTo(2);
+
+        try sess_c2.snapshotState();
+        const v_c2_slice = try sess_c2.verifyDraftTokensGreedy(&draft);
+        try testing.expectEqual(@as(usize, 5), v_c2_slice.len);
+        for (v_c2_slice) |gt| {
+            try testing.expect(gt < cfg.vocab_size);
+        }
+        try sess_c2.restoreStateTo(2);
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
