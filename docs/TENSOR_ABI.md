@@ -1,6 +1,6 @@
 # Refract Core Tensor ABI, Metal Ownership Contract & Toolchain Audit
 
-Status: Gate G0 baseline (`0.0.1-g0`, 2026-12-08)  
+Status: Metal 4 ABI contract (`0.5.13-experimental`; G0 hardware/probe baseline captured 2026-12-08)  
 Target: macOS `26.0+` `arm64` / Apple Silicon only (Zig + Metal)
 
 ## 1. Verified Local Toolchain & Hardware Audit
@@ -40,9 +40,8 @@ Live device probing on this Apple M5 Max confirms full Metal 4 runtime availabil
 - `MTL4CommandQueue = true`, `MTL4Compiler = true`, `MTLTensor = true`, `MTLTensorAttachments = true` (macOS 27.0 API)
 - `queryTimestampFrequency = 24,000,000 Hz`, `supports_bfloat16 = true`
 
-**G0 vs G4+ API strategy:**
-- **G0 infrastructure & initial G4 correctness parity:** Use standard Metal 3+ command submission (`MTLCommandQueue` / `MTLCommandBuffer` / `MTLComputeCommandEncoder`) with offline-compiled MSL 4.0 shaders (`-std=metal4.0`, AIR 2.8, `macOS 26.0+`; `-Dmetal-std=metal4.1` / AIR 2.9 also verified on `macOS 27.0+`). This keeps the minimal ObjC bridge small, deterministic, and compatible across Apple Silicon generations (`Apple7..Apple10`), with built-in hazard tracking and direct `GPUStartTime`/`GPUEndTime` timestamps.
-- **G4+ / G6 performance phase:** Evaluate Metal 4 command allocators (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4ArgumentTable`, `MTL4CounterHeap`) and `MTLTensor` selectively once correctness baselines exist and profiling demonstrates command-encoding overhead or residency benefits (especially under concurrent multi-session hierarchical decoding).
+**Metal 4 runtime architecture (`macOS 26.0+`):**
+- Uses native Metal 4 command submission (`MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4CommandAllocator`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`), two-tier `MTLResidencySet` residency tracking with a 1-second background `requestResidency` keepalive, native `MTL4Compiler` PSO compilation, and automatic persistent `MTL4Archive` PSO disk caching with offline-compiled MSL 4.0 shaders (`-std=metal4.0`, AIR 2.8, `macOS 26.0+`; `-Dmetal-std=metal4.1` / AIR 2.9 also verified on `macOS 27.0+`).
 
 ---
 
@@ -102,13 +101,15 @@ Unsupported types, ranks, non-contiguous reshapes, misaligned buffers, out-of-ra
   - `.shared` (`MTLResourceStorageModeShared`): CPU/GPU unified-memory accessible; `asBytesMut`/`asSliceMut`/`writeSlice`/`readSlice` permitted.
   - `.private` (`MTLResourceStorageModePrivate`): GPU-only residency; CPU mapping fails explicitly with `MetalError.PrivateBufferNotCpuAccessible`; host transfers use explicit blit copies (`CommandBuffer.encodeBlitCopy`).
 - Zero-length Metal buffer allocation fails explicitly with `MetalError.BufferAllocationFailed`; allocations exceeding `device.info.max_buffer_length` fail with `MetalError.BufferSizeExceedsDeviceMax`.
-- Every `Buffer` owns its `MTLBuffer` handle and updates `Device.accounting` on `init` and `deinit`:
+- Every `Buffer` owns its `MTLBuffer` handle, is assigned to a two-tier `MTLResidencySet` (`REFRACT_METAL_RESIDENCY_LONG_LIVED` for persistent weights/caches/KV buffers or `REFRACT_METAL_RESIDENCY_TRANSIENT` for short-lived allocations, with `AUTO` routing), and updates `Device.accounting` on `init` and `deinit`:
+  - The long-lived residency set is kept wired by a background 1-second `requestResidency` keepalive loop and is never re-committed by transient allocation churn; live counters are exposed via `refract_metal_device_query_residency_stats`.
   - Tracks `logical_shared_bytes`, `logical_private_bytes`, `allocated_shared_bytes` (`MTLBuffer.allocatedSize`), `allocated_private_bytes`, `peak_allocated_bytes`, and `live_buffer_count`.
   - Exposes live Metal driver residency via `Device.driverCurrentAllocatedBytes()` (`[MTLDevice currentAllocatedSize]`).
 
-### 3.3 Batched Dispatch & Profiling (`src/metal/pipeline.zig`, `src/metal/profiler.zig`)
+### 3.3 Batched Dispatch, Persistent PSO Cache & Profiling (`src/metal/pipeline.zig`, `src/metal/profiler.zig`)
 
-- `Library` loads precompiled `.metallib` bytes (`newLibraryWithData:error:`) or files (`newLibraryWithURL:error:`). `probe.metallib` is compiled at build time and embedded via `@embedFile("probe_metallib")`.
+- `Library` loads precompiled `.metallib` bytes (`newLibraryWithData:error:`) or files (`newLibraryWithURL:error:`), computing the library SHA-256 for pipeline cache keying. `probe.metallib` is compiled at build time and embedded via `@embedFile("probe_metallib")`.
+- `Pipeline` compiles compute pipelines through native `MTL4Compiler` (`MTL4ComputePipelineDescriptor` + optional `MTL4Archive` lookup). `Pipeline.initManyParallel` compiles batches concurrently across up to 8 threads with automatic persistent `MTL4Archive` disk caching (default `~/Library/Caches/refract/mtl4-pso`, configurable via `REFRACT_PSO_CACHE_DIR` or disabled via `REFRACT_NO_PSO_CACHE=1`), keyed by device registry ID, macOS build (`kern.osversion`), `metal_std`, library SHA-256, and job descriptors, using atomic temp-file + rename writes and automatic recovery on corrupt or incompatible archives.
 - `CommandBuffer` + `ComputeEncoder` support encoding multiple compute dispatches sequentially inside one encoder/command buffer without per-primitive CPU/GPU synchronization (demonstrated by the 2-stage dot-product reduction in `kernels/probe.metal`).
 - `ComputeEncoder` validates threadgroup dimensions against both `device.info.max_threads_per_threadgroup` and `pipeline.max_total_threads_per_threadgroup`.
 - `Profiler` records `TimingSample` entries separating:
