@@ -1215,7 +1215,7 @@ pub const ConcurrentScheduler = struct {
             if (sess.config.mode != .rec_gen) return false;
             if (!sess.canUseGpuArgmax()) return false;
             if (req.capture_pre_sample_logits) return false;
-            const can_hit_eos = (!sess.config.ignore_eos) and (sess.config.eos_token_id != null);
+            const can_hit_eos = ((!sess.config.ignore_eos) and (sess.config.eos_token_id != null)) or (sess.config.stop_token_ids.len > 0);
             if (can_hit_eos) return false;
 
             const rem_out = req.max_new_tokens -| req.emitted_tokens.items.len;

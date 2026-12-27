@@ -2124,9 +2124,10 @@ pub const MuseServeEngine = struct {
         return .{ .tok = fallback.tok, .logprob = fallback.logprob };
     }
 
-    fn isStop(self: *const MuseServeEngine, req: Q38pRunRequest, tok: u32) bool {
+    fn isStop(self: *const MuseServeEngine, req: Q38pRunRequest, tok: u32, emitted_before_this: usize) bool {
+        if (emitted_before_this < req.min_tokens) return false;
+        if (req.isStopTokenId(tok, emitted_before_this)) return true;
         if (req.ignore_eos) return false;
-        if (req.eos_token_id) |eos| if (tok == eos) return true;
         return self.weights.config.isStopToken(tok);
     }
 
@@ -2386,7 +2387,7 @@ pub const MuseServeEngine = struct {
         }
         const first = try self.sampleFromLogits(first_logits, &sampler, &pen_state, req);
         var cur_tok = first.tok;
-        if (self.isStop(req, cur_tok)) {
+        if (self.isStop(req, cur_tok, 0)) {
             return .{ .tokens_emitted = 0, .cached_prompt_tokens = 0, .stop_reason = .eos };
         }
         try req.emitter.push(cur_tok, first.logprob);
@@ -2502,7 +2503,7 @@ pub const MuseServeEngine = struct {
                         var hit_mask_constrained = false;
                         for (0..accepted) |ai| {
                             const tt = verify_buf[1 + ai];
-                            if (self.isStop(req, tt)) {
+                            if (self.isStop(req, tt, emitted + blen)) {
                                 hit_eos = true;
                                 stop_in_drafts = true;
                                 break;
@@ -2529,7 +2530,7 @@ pub const MuseServeEngine = struct {
                             }
                         }
                         if (!stop_in_drafts) {
-                            if (self.isStop(req, bonus_tok)) {
+                            if (self.isStop(req, bonus_tok, emitted + blen)) {
                                 hit_eos = true;
                             } else if (emitted + blen < req.max_new_tokens) {
                                 burst[blen] = bonus_tok;
@@ -2575,7 +2576,7 @@ pub const MuseServeEngine = struct {
                 cur_tok = next.tok;
                 break :blk next.logprob;
             };
-            if (self.isStop(req, cur_tok)) {
+            if (self.isStop(req, cur_tok, emitted)) {
                 stop_reason = .eos;
                 break;
             }
@@ -2844,7 +2845,38 @@ pub const MuseServeEngine = struct {
             prefill_argmax_tok = slot.first_argmax;
             break :blk slot.first_logits;
         } else if (muse_images.len > 0) blk: {
-            const lg = try self.session.prefillMultimodal(req.prompt, muse_images, df_ptr);
+            const want_cache_capture = (req.vision_cache != null and req.io != null and req.image_cache_keys.len > 0);
+            var newly_encoded: []?[]f32 = &.{};
+            if (want_cache_capture) {
+                newly_encoded = try self.allocator.alloc(?[]f32, muse_images.len);
+                @memset(newly_encoded, null);
+            }
+            defer {
+                for (newly_encoded) |emb_opt| {
+                    if (emb_opt) |emb| self.allocator.free(emb);
+                }
+                if (newly_encoded.len > 0) self.allocator.free(newly_encoded);
+            }
+            const lg = try self.session.prefillMultimodalWithEmbeddings(
+                req.prompt,
+                muse_images,
+                req.muse_preencoded,
+                if (want_cache_capture) newly_encoded else null,
+                df_ptr,
+            );
+            if (want_cache_capture) {
+                const vc = req.vision_cache.?;
+                const io_val = req.io.?;
+                for (newly_encoded, 0..) |emb_opt, img_i| {
+                    if (emb_opt) |emb| {
+                        if (img_i < req.image_cache_keys.len) {
+                            if (req.image_cache_keys[img_i]) |ck| {
+                                vc.insert(io_val, ck, emb, muse_images[img_i].num_tokens, mc.hidden_size, 1, muse_images[img_i].gh_merged, muse_images[img_i].gw_merged) catch {};
+                            }
+                        }
+                    }
+                }
+            }
             self.noteLivePosAdvance(self.session.pos);
             break :blk lg;
         } else blk: {
@@ -2964,7 +2996,7 @@ pub const MuseServeEngine = struct {
                 break :blk .{ .tok = s.tok, .logprob = s.logprob };
             };
             cur_tok = first.tok;
-            if (self.isStop(req, cur_tok)) {
+            if (self.isStop(req, cur_tok, 0)) {
                 return .{ .completed = .{
                     .tokens_emitted = 0,
                     .cached_prompt_tokens = cached_tokens,
@@ -2995,7 +3027,7 @@ pub const MuseServeEngine = struct {
                     &m1_sparse_scratch,
                 );
                 matched_h += 1;
-                if (self.isStop(req, nxt.tok)) {
+                if (self.isStop(req, nxt.tok, emitted)) {
                     replay_hit_eos = true;
                     break;
                 }
@@ -3127,7 +3159,7 @@ pub const MuseServeEngine = struct {
                 cur_tok = first.tok;
                 first_lp = first.logprob;
             }
-            if (self.isStop(req, cur_tok)) {
+            if (self.isStop(req, cur_tok, emitted)) {
                 if (deferred_df_tail_cnt > 0) {
                     if (df_ptr) |ds| {
                         if (self.session.tappedHiddenTailRange(deferred_df_tail_cnt)) |tr| {
@@ -3621,7 +3653,7 @@ pub const MuseServeEngine = struct {
 
                     for (0..accepted) |ai| {
                         const target_tok = verify_buf[1 + ai];
-                        if (self.isStop(req, target_tok)) {
+                        if (self.isStop(req, target_tok, emitted + burst_len)) {
                             hit_eos = true;
                             stop_in_drafts = true;
                             break;
@@ -3651,7 +3683,7 @@ pub const MuseServeEngine = struct {
                     }
 
                     if (!stop_in_drafts) {
-                        if (self.isStop(req, bonus_tok)) {
+                        if (self.isStop(req, bonus_tok, emitted + burst_len)) {
                             hit_eos = true;
                         } else if (emitted + burst_len < req.max_new_tokens) {
                             burst_toks[burst_len] = bonus_tok;
@@ -3812,7 +3844,7 @@ pub const MuseServeEngine = struct {
                 self.noteLivePosAdvance(self.session.pos);
                 if (self.committed_valid) try self.committed_tokens.append(self.allocator, fed_tok);
                 if (df_ptr != null) pending_df_ingest_n = 1;
-                if (self.isStop(req, cur_tok)) {
+                if (self.isStop(req, cur_tok, emitted)) {
                     step_hit_eos = true;
                 } else {
                     try req.emitter.push(cur_tok, null);
@@ -3834,7 +3866,7 @@ pub const MuseServeEngine = struct {
                 self.noteLivePosAdvance(self.session.pos);
                 if (self.committed_valid) try self.committed_tokens.append(self.allocator, fed_tok);
                 if (df_ptr != null) pending_df_ingest_n = 1;
-                if (self.isStop(req, cur_tok)) {
+                if (self.isStop(req, cur_tok, emitted)) {
                     step_hit_eos = true;
                 } else {
                     try req.emitter.push(cur_tok, null);
@@ -3872,7 +3904,7 @@ pub const MuseServeEngine = struct {
                     &m1_sparse_scratch,
                 );
                 cur_tok = speculative.sampleFromSparse(m1_sparse_scratch.items, spec_rng.nextUnitF64());
-                if (self.isStop(req, cur_tok)) {
+                if (self.isStop(req, cur_tok, emitted)) {
                     step_hit_eos = true;
                 } else {
                     try req.emitter.push(cur_tok, null);
@@ -3893,7 +3925,7 @@ pub const MuseServeEngine = struct {
                 if (df_ptr != null) pending_df_ingest_n = 1;
                 const next = try self.sampleFromLogits(logits, &sampler, &pen_state, req);
                 cur_tok = next.tok;
-                if (self.isStop(req, cur_tok)) {
+                if (self.isStop(req, cur_tok, emitted)) {
                     step_hit_eos = true;
                 } else {
                     try req.emitter.push(cur_tok, next.logprob);
@@ -4519,7 +4551,7 @@ pub const MuseContinuousBatch = struct {
                     sl.req,
                     &scratch,
                 );
-                if (self.engine.isStop(sl.req, first.tok)) {
+                if (self.engine.isStop(sl.req, first.tok, sl.emitted)) {
                     finished_out[fin_count.*] = self.finishSlot(si, .eos);
                     fin_count.* += 1;
                     return;
@@ -4548,7 +4580,7 @@ pub const MuseContinuousBatch = struct {
                         &scratch,
                     );
                     matched_h += 1;
-                    if (self.engine.isStop(sl.req, nxt.tok)) {
+                    if (self.engine.isStop(sl.req, nxt.tok, sl.emitted)) {
                         hit_eos = true;
                         break;
                     }
@@ -4596,7 +4628,7 @@ pub const MuseContinuousBatch = struct {
             const s = try self.sampleSlotFromLogits(sl, row_lg);
             break :blk .{ .tok = s.tok, .lp = s.lp };
         };
-        if (self.engine.isStop(sl.req, first.tok)) {
+        if (self.engine.isStop(sl.req, first.tok, sl.emitted)) {
             if (exact_slot_idx == null and
                 row_lg.len > 0 and
                 sl.req.prompt.len >= 32 and
@@ -5339,7 +5371,7 @@ pub const MuseContinuousBatch = struct {
 
             for (0..accepted) |j| {
                 const tok = verify_bufs[bi][1 + j];
-                if (self.engine.isStop(sl.req, tok)) {
+                if (self.engine.isStop(sl.req, tok, sl.emitted + burst_len)) {
                     stop_reason_opt = .eos;
                     break;
                 }
@@ -5367,7 +5399,7 @@ pub const MuseContinuousBatch = struct {
             }
 
             if (stop_reason_opt == null and !hit_mask_constrained) {
-                if (self.engine.isStop(sl.req, bonus_tok)) {
+                if (self.engine.isStop(sl.req, bonus_tok, sl.emitted + burst_len)) {
                     stop_reason_opt = .eos;
                 } else {
                     burst_toks[burst_len] = bonus_tok;

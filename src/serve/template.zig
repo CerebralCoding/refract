@@ -1280,6 +1280,135 @@ fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+const B64_WHITESPACE: u8 = 0xFD;
+const B64_PADDING: u8 = 0xFE;
+const B64_INVALID: u8 = 0xFF;
+
+const B64_LUT: [256]u8 = blk: {
+    var t: [256]u8 = @splat(B64_INVALID);
+    for ('A'..'Z' + 1) |c| t[c] = @intCast(c - 'A');
+    for ('a'..'z' + 1) |c| t[c] = @intCast(26 + c - 'a');
+    for ('0'..'9' + 1) |c| t[c] = @intCast(52 + c - '0');
+    t['+'] = 62;
+    t['-'] = 62;
+    t['/'] = 63;
+    t['_'] = 63;
+    t['='] = B64_PADDING;
+    t[' '] = B64_WHITESPACE;
+    t['\t'] = B64_WHITESPACE;
+    t['\r'] = B64_WHITESPACE;
+    t['\n'] = B64_WHITESPACE;
+    break :blk t;
+};
+
+/// Single-pass 16-to-12 byte unrolled LUT base64 decoder supporting standard and URL-safe
+/// alphabets with optional ASCII whitespace and zero intermediate whitespace-stripping copies.
+pub fn decodeBase64Fast(allocator: std.mem.Allocator, input: []const u8, max_decoded_bytes: usize) TemplateError![]u8 {
+    var start: usize = 0;
+    var end: usize = input.len;
+    while (start < end and B64_LUT[input[start]] == B64_WHITESPACE) : (start += 1) {}
+    while (end > start and B64_LUT[input[end - 1]] == B64_WHITESPACE) : (end -= 1) {}
+    const src = input[start..end];
+    if (src.len == 0) return try allocator.alloc(u8, 0);
+
+    var pad_trail: usize = 0;
+    if (src.len >= 1 and src[src.len - 1] == '=') pad_trail += 1;
+    if (src.len >= 2 and src[src.len - 2] == '=') pad_trail += 1;
+
+    // Upper-bound decoded length without requiring an extra scan when dense.
+    const max_out = ((src.len + 3) / 4) * 3;
+    const alloc_len = if (src.len % 4 == 0) (src.len / 4) * 3 - pad_trail else max_out;
+    // Defer ImageTooLarge until actual non-whitespace byte count is known if whitespace could be present,
+    // while still bounding single-allocation size against hostile multi-GB whitespace inputs.
+    const cap_bound = @min(alloc_len, max_decoded_bytes + 3);
+    const out = try allocator.alloc(u8, cap_bound);
+    errdefer allocator.free(out);
+
+    var i: usize = 0;
+    var o: usize = 0;
+
+    const fast_limit = if (pad_trail > 0 and src.len >= 4) src.len - 4 else src.len;
+    while (i + 16 <= fast_limit and o + 12 <= out.len) {
+        const s = src[i..][0..16];
+        var v: [16]u8 = undefined;
+        var or_bits: u8 = 0;
+        inline for (0..16) |k| {
+            const d = B64_LUT[s[k]];
+            v[k] = d;
+            or_bits |= d;
+        }
+        if ((or_bits & 0xC0) != 0) break;
+
+        inline for (0..4) |q| {
+            const a: u32 = v[q * 4 + 0];
+            const b: u32 = v[q * 4 + 1];
+            const c: u32 = v[q * 4 + 2];
+            const d: u32 = v[q * 4 + 3];
+            const triple: u32 = (a << 18) | (b << 12) | (c << 6) | d;
+            out[o + q * 3 + 0] = @intCast((triple >> 16) & 0xFF);
+            out[o + q * 3 + 1] = @intCast((triple >> 8) & 0xFF);
+            out[o + q * 3 + 2] = @intCast(triple & 0xFF);
+        }
+        i += 16;
+        o += 12;
+    }
+
+    var quad: [4]u8 = undefined;
+    var q_len: usize = 0;
+    var seen_pad = false;
+    while (i < src.len) : (i += 1) {
+        const d = B64_LUT[src[i]];
+        if (d == B64_WHITESPACE) continue;
+        if (d == B64_INVALID) return error.InvalidBase64Image;
+        if (d == B64_PADDING) {
+            seen_pad = true;
+            if (q_len < 2) return error.InvalidBase64Image;
+            var pad_count: usize = 1;
+            var j = i + 1;
+            while (j < src.len) : (j += 1) {
+                const dj = B64_LUT[src[j]];
+                if (dj == B64_WHITESPACE) continue;
+                if (dj == B64_PADDING) {
+                    pad_count += 1;
+                } else {
+                    return error.InvalidBase64Image;
+                }
+            }
+            if (q_len + pad_count != 4) return error.InvalidBase64Image;
+            break;
+        }
+        if (seen_pad) return error.InvalidBase64Image;
+        quad[q_len] = d;
+        q_len += 1;
+        if (q_len == 4) {
+            if (o + 3 > max_decoded_bytes) return error.ImageTooLarge;
+            const triple: u32 = (@as(u32, quad[0]) << 18) | (@as(u32, quad[1]) << 12) | (@as(u32, quad[2]) << 6) | @as(u32, quad[3]);
+            out[o + 0] = @intCast((triple >> 16) & 0xFF);
+            out[o + 1] = @intCast((triple >> 8) & 0xFF);
+            out[o + 2] = @intCast(triple & 0xFF);
+            o += 3;
+            q_len = 0;
+        }
+    }
+
+    if (q_len == 1) return error.InvalidBase64Image;
+    if (q_len == 2) {
+        if (o + 1 > max_decoded_bytes) return error.ImageTooLarge;
+        out[o] = @intCast((@as(u32, quad[0]) << 2) | (@as(u32, quad[1]) >> 4));
+        o += 1;
+    } else if (q_len == 3) {
+        if (o + 2 > max_decoded_bytes) return error.ImageTooLarge;
+        const v: u32 = (@as(u32, quad[0]) << 12) | (@as(u32, quad[1]) << 6) | @as(u32, quad[2]);
+        out[o + 0] = @intCast((v >> 10) & 0xFF);
+        out[o + 1] = @intCast((v >> 2) & 0xFF);
+        o += 2;
+    }
+
+    if (o > max_decoded_bytes) return error.ImageTooLarge;
+    if (o == out.len) return out;
+    return try allocator.realloc(out, o);
+}
+
 /// Decodes an OpenAI `image_url` base64 data URI (`data:image/png;base64,...`,
 /// `data:image/jpeg;base64,...`, etc.) strictly in memory. Rejects external URLs
 /// (`http://`, `https://`, `file://`) to keep the local server strictly offline.
@@ -1298,24 +1427,11 @@ pub fn decodeBase64DataUri(allocator: std.mem.Allocator, data_uri: []const u8) T
     const raw_b64 = trimmed[comma_idx + 1 ..];
     if (raw_b64.len == 0) return error.InvalidBase64Image;
 
-    // Strip any embedded ASCII whitespace before decoding.
-    var clean: std.ArrayList(u8) = .empty;
-    defer clean.deinit(allocator);
-    try clean.ensureTotalCapacity(allocator, raw_b64.len);
-    for (raw_b64) |ch| {
-        if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') continue;
-        clean.appendAssumeCapacity(ch);
+    const decoded = try decodeBase64Fast(allocator, raw_b64, MAX_IMAGE_DECODED_BYTES);
+    if (decoded.len == 0) {
+        allocator.free(decoded);
+        return error.InvalidBase64Image;
     }
-    if (clean.items.len == 0) return error.InvalidBase64Image;
-
-    const decoder = std.base64.standard.Decoder;
-    const decoded_len = decoder.calcSizeForSlice(clean.items) catch return error.InvalidBase64Image;
-    if (decoded_len == 0) return error.InvalidBase64Image;
-    if (decoded_len > MAX_IMAGE_DECODED_BYTES) return error.ImageTooLarge;
-
-    const decoded = try allocator.alloc(u8, decoded_len);
-    errdefer allocator.free(decoded);
-    decoder.decode(decoded, clean.items) catch return error.InvalidBase64Image;
     return decoded;
 }
 

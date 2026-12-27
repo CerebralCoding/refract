@@ -107,6 +107,10 @@ pub const SessionConfig = struct {
     eos_token_id: ?u32 = null,
     /// If `true`, EOS token is treated as an ordinary token and does not stop generation.
     ignore_eos: bool = false,
+    /// Minimum number of tokens to emit before honoring EOS or `stop_token_ids`.
+    min_tokens: usize = 0,
+    /// Optional explicit caller-supplied stop token IDs.
+    stop_token_ids: []const u32 = &.{},
     /// RecGen multi-turn policy (PHOTON_SPEC §5.6 & §6.2):
     /// - `false` (default): automatically releases lower encoder KV caches `1..L-1` immediately
     ///   after prefill; external `appendTokens` fails explicitly with `error.LowerEncodersReleased`.
@@ -122,6 +126,17 @@ pub const SessionConfig = struct {
     return_logprobs: bool = false,
     /// Number of top logprob alternatives (`0..20`) to record when `return_logprobs == true`.
     top_logprobs: u8 = 0,
+
+    pub inline fn isStopToken(self: SessionConfig, tok: u32, emitted_before_this: usize) bool {
+        if (emitted_before_this < self.min_tokens) return false;
+        if (!self.ignore_eos) {
+            if (self.eos_token_id) |eos| if (tok == eos) return true;
+        }
+        for (self.stop_token_ids) |st| {
+            if (tok == st) return true;
+        }
+        return false;
+    }
 };
 
 pub const SessionReleaseReport = struct {

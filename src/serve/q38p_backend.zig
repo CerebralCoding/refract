@@ -4,6 +4,7 @@ const metal = @import("../metal/mod.zig");
 const generation = @import("../generation/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const json_mask = @import("json_mask.zig");
+const vision_cache_mod = @import("vision_cache.zig");
 
 const Device = metal.Device;
 const PhotonKernelLib = metal.PhotonKernelLib;
@@ -853,10 +854,16 @@ pub const TokenEmitter = struct {
 pub const Q38pRunRequest = struct {
     prompt: []const u32,
     preprocessed_images: []const qwen38.PreprocessedImage = &.{},
+    preencoded_images: []const qwen38.EncodedImageResult = &.{},
+    muse_preencoded: []const ?[]const f32 = &.{},
+    vision_cache: ?*vision_cache_mod.VisionEmbedCache = null,
+    image_cache_keys: []const ?vision_cache_mod.VisionCacheKey = &.{},
     max_new_tokens: usize,
     sampling: generation.SamplingConfig,
     eos_token_id: ?u32 = null,
     ignore_eos: bool = false,
+    min_tokens: usize = 0,
+    stop_token_ids: []const u32 = &.{},
     return_logprobs: bool = false,
     top_logprobs: u8 = 0,
     mask: ?*json_mask.ConstrainedJsonMask = null,
@@ -867,6 +874,17 @@ pub const Q38pRunRequest = struct {
     emitter: TokenEmitter,
     io: ?Io = null,
     test_tick_delay_ms: u64 = 0,
+
+    pub inline fn isStopTokenId(self: Q38pRunRequest, tok: u32, emitted_before_this: usize) bool {
+        if (emitted_before_this < self.min_tokens) return false;
+        if (!self.ignore_eos) {
+            if (self.eos_token_id) |eos| if (tok == eos) return true;
+        }
+        for (self.stop_token_ids) |st| {
+            if (tok == st) return true;
+        }
+        return false;
+    }
 };
 
 pub const Q38pRunOutcome = struct {
@@ -2157,7 +2175,6 @@ pub const Q38pServeEngine = struct {
         const prefill_mask_unconstrained = maskIsUnconstrained(req.mask, model_vocab);
         const can_fast_greedy_base = greedy and !has_penalties and !req.return_logprobs;
         const can_fast_greedy_prefill = can_fast_greedy_base and prefill_mask_unconstrained;
-        const eos_opt: ?u32 = if (req.ignore_eos) null else req.eos_token_id;
         const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
         var think_tracker = ThinkBudgetTracker.init(req.think_budget);
 
@@ -2341,16 +2358,14 @@ pub const Q38pServeEngine = struct {
                 }
             }
         }
-        if (eos_opt) |eos| {
-            if (cur_tok == eos) {
-                return .{
-                    .stop_reason = .eos,
-                    .cached_prompt_tokens = 0,
-                    .tokens_emitted = tokens_emitted,
-                    .used_guest_scope = true,
-                    .think_budget_forced_close = think_tracker.forced_closed,
-                };
-            }
+        if (req.isStopTokenId(cur_tok, tokens_emitted -| 1)) {
+            return .{
+                .stop_reason = .eos,
+                .cached_prompt_tokens = 0,
+                .tokens_emitted = tokens_emitted,
+                .used_guest_scope = true,
+                .think_budget_forced_close = think_tracker.forced_closed,
+            };
         }
         if (think_tracker.shouldForceClose()) {
             if (deferred_prefill_df_n > 0) {
@@ -2911,11 +2926,9 @@ pub const Q38pServeEngine = struct {
                             if (suf_opt) |s| try s.appendToken(tok);
                         }
                         think_tracker.observeEmitted(tok);
-                        if (eos_opt) |eos| {
-                            if (tok == eos) {
-                                guest_stop_reason = .eos;
-                                break;
-                            }
+                        if (req.isStopTokenId(tok, tokens_emitted -| 1)) {
+                            guest_stop_reason = .eos;
+                            break;
                         }
                         if (tokens_emitted >= req.max_new_tokens) {
                             guest_stop_reason = .max_tokens;
@@ -3002,16 +3015,14 @@ pub const Q38pServeEngine = struct {
                             guest_suf_seeded = true;
                         }
                     }
-                    if (eos_opt) |eos| {
-                        if (cur_tok == eos) {
-                            return .{
-                                .stop_reason = .eos,
-                                .cached_prompt_tokens = 0,
-                                .tokens_emitted = tokens_emitted,
-                                .used_guest_scope = true,
-                                .think_budget_forced_close = think_tracker.forced_closed,
-                            };
-                        }
+                    if (req.isStopTokenId(cur_tok, tokens_emitted -| 1)) {
+                        return .{
+                            .stop_reason = .eos,
+                            .cached_prompt_tokens = 0,
+                            .tokens_emitted = tokens_emitted,
+                            .used_guest_scope = true,
+                            .think_budget_forced_close = think_tracker.forced_closed,
+                        };
                     }
                     if (think_tracker.shouldForceClose()) {
                         if (pending_df_ingest_n > 0) {
@@ -3122,16 +3133,14 @@ pub const Q38pServeEngine = struct {
                     guest_suf_seeded = true;
                 }
             }
-            if (eos_opt) |eos| {
-                if (cur_tok == eos) {
-                    return .{
-                        .stop_reason = .eos,
-                        .cached_prompt_tokens = 0,
-                        .tokens_emitted = tokens_emitted,
-                        .used_guest_scope = !spilled_to_main,
-                        .think_budget_forced_close = think_tracker.forced_closed,
-                    };
-                }
+            if (req.isStopTokenId(cur_tok, tokens_emitted -| 1)) {
+                return .{
+                    .stop_reason = .eos,
+                    .cached_prompt_tokens = 0,
+                    .tokens_emitted = tokens_emitted,
+                    .used_guest_scope = !spilled_to_main,
+                    .think_budget_forced_close = think_tracker.forced_closed,
+                };
             }
             if (think_tracker.shouldForceClose()) {
                 try self.injectThinkClose(
@@ -3244,9 +3253,19 @@ pub const Q38pServeEngine = struct {
             if (!self.hasVision()) return error.InvalidConfig;
             try encoded_imgs.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
             try img_spans.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
-            for (req.preprocessed_images) |*pre| {
+            for (req.preprocessed_images, 0..) |*pre, img_i| {
                 if (isCancelled(req)) {
                     return .{ .completed = .{ .stop_reason = .cancelled, .cached_prompt_tokens = 0, .tokens_emitted = 0 } };
+                }
+                if (img_i < req.preencoded_images.len and req.preencoded_images[img_i].embeddings.len > 0) {
+                    const cached = &req.preencoded_images[img_i];
+                    img_spans.appendAssumeCapacity(.{
+                        .embeddings = cached.embeddings,
+                        .grid_t = cached.grid_t,
+                        .grid_h_merged = cached.grid_h_merged,
+                        .grid_w_merged = cached.grid_w_merged,
+                    });
+                    continue;
                 }
                 var enc = try qwen38.encodePatchesMetal(
                     self.allocator,
@@ -3257,6 +3276,15 @@ pub const Q38pServeEngine = struct {
                     pre,
                 );
                 errdefer enc.deinit();
+                if (req.vision_cache) |vc| {
+                    if (req.io) |io_val| {
+                        if (img_i < req.image_cache_keys.len) {
+                            if (req.image_cache_keys[img_i]) |ck| {
+                                vc.insert(io_val, ck, enc.embeddings, enc.num_tokens, enc.out_hidden_size, enc.grid_t, enc.grid_h_merged, enc.grid_w_merged) catch {};
+                            }
+                        }
+                    }
+                }
                 encoded_imgs.appendAssumeCapacity(enc);
                 const stored = &encoded_imgs.items[encoded_imgs.items.len - 1];
                 img_spans.appendAssumeCapacity(.{
@@ -3308,7 +3336,6 @@ pub const Q38pServeEngine = struct {
         };
         const can_fast_greedy_base = greedy and !has_penalties and !req.return_logprobs;
         const can_fast_greedy = can_fast_greedy_base and prefill_mask_unconstrained;
-        const eos_opt: ?u32 = if (req.ignore_eos) null else req.eos_token_id;
         const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
         var think_tracker = ThinkBudgetTracker.init(req.think_budget);
 
@@ -3861,15 +3888,13 @@ pub const Q38pServeEngine = struct {
             .external => {},
         }
 
-        if (eos_opt) |eos| {
-            if (cur_tok == eos) {
-                return .{ .completed = .{
-                    .stop_reason = .eos,
-                    .cached_prompt_tokens = cached_prefix,
-                    .tokens_emitted = tokens_emitted,
-                    .think_budget_forced_close = think_tracker.forced_closed,
-                } };
-            }
+        if (req.isStopTokenId(cur_tok, tokens_emitted -| 1)) {
+            return .{ .completed = .{
+                .stop_reason = .eos,
+                .cached_prompt_tokens = cached_prefix,
+                .tokens_emitted = tokens_emitted,
+                .think_budget_forced_close = think_tracker.forced_closed,
+            } };
         }
         var did_inject_post_prefill = false;
         if (think_tracker.shouldForceClose()) {
@@ -3945,11 +3970,9 @@ pub const Q38pServeEngine = struct {
                 self.total_tokens_emitted += 1;
                 if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
                 think_tracker.observeEmitted(cur_tok);
-                if (eos_opt) |eos| {
-                    if (cur_tok == eos) {
-                        stop_reason = .eos;
-                        break;
-                    }
+                if (req.isStopTokenId(cur_tok, tokens_emitted -| 1)) {
+                    stop_reason = .eos;
+                    break;
                 }
                 if (think_tracker.shouldForceClose()) {
                     try self.injectThinkClose(
@@ -4310,11 +4333,9 @@ pub const Q38pServeEngine = struct {
                         main_suf_seeded = true;
                     }
                 }
-                if (eos_opt) |eos| {
-                    if (cur_tok == eos) {
-                        stop_reason = .eos;
-                        break;
-                    }
+                if (req.isStopTokenId(cur_tok, tokens_emitted -| 1)) {
+                    stop_reason = .eos;
+                    break;
                 }
                 if (think_tracker.shouldForceClose()) {
                     if (pending_df_ingest_n > 0) {
@@ -4882,11 +4903,9 @@ pub const Q38pServeEngine = struct {
                         main_suf_seeded = true;
                     }
                 }
-                if (eos_opt) |eos| {
-                    if (cur_tok == eos) {
-                        stop_reason = .eos;
-                        break;
-                    }
+                if (req.isStopTokenId(cur_tok, tokens_emitted -| 1)) {
+                    stop_reason = .eos;
+                    break;
                 }
                 if (think_tracker.shouldForceClose()) {
                     if (pending_df_ingest_n > 0) {
@@ -5132,12 +5151,10 @@ pub const Q38pServeEngine = struct {
                     if (suf_opt) |s| try s.appendToken(tok);
                 }
                 think_tracker.observeEmitted(tok);
-                if (eos_opt) |eos| {
-                    if (tok == eos) {
-                        stop_in_drafts = true;
-                        stop_reason_step = .eos;
-                        break;
-                    }
+                if (req.isStopTokenId(tok, tokens_emitted + burst_len - 1)) {
+                    stop_in_drafts = true;
+                    stop_reason_step = .eos;
+                    break;
                 }
                 if (tokens_emitted + burst_len >= req.max_new_tokens) {
                     stop_in_drafts = true;
@@ -5171,10 +5188,8 @@ pub const Q38pServeEngine = struct {
                     }
                 } else if (outcome.all_accepted and !stop_in_drafts) {
                     var will_stop = (tokens_emitted + commit_n) >= req.max_new_tokens or (m.pos >= m.max_seq);
-                    if (!will_stop) {
-                        if (eos_opt) |eos| {
-                            if (outcome.next_token == eos) will_stop = true;
-                        }
+                    if (!will_stop and req.isStopTokenId(outcome.next_token, tokens_emitted + commit_n - 1)) {
+                        will_stop = true;
                     }
                     if (!will_stop) {
                         try m.stepKvOnlyFromGpuHidden(draft_toks[k - 1], target.lastHiddenSlice(k - 1, m.use_normed_target_hidden), mtp_rope_base + k);
@@ -5215,10 +5230,8 @@ pub const Q38pServeEngine = struct {
                 seed_from_prefill = false;
                 use_saved_mtp_seed = false;
                 have_mtp_seed_hidden = true;
-                if (eos_opt) |eos| {
-                    if (cur_tok == eos) {
-                        stop_reason_step = .eos;
-                    }
+                if (req.isStopTokenId(cur_tok, tokens_emitted + burst_len - 1)) {
+                    stop_reason_step = .eos;
                 }
             } else if (hit_mask_constrained and emitted_drafts > 0) {
                 cur_tok = draft_toks[emitted_drafts - 1];
@@ -6091,12 +6104,8 @@ pub const Q38pContinuousBatch = struct {
         return n;
     }
 
-    fn isStopToken(req: Q38pRunRequest, tok: u32) bool {
-        if (req.ignore_eos) return false;
-        if (req.eos_token_id) |eos| {
-            if (tok == eos) return true;
-        }
-        return false;
+    fn isStopToken(req: Q38pRunRequest, tok: u32, emitted_before_this: usize) bool {
+        return req.isStopTokenId(tok, emitted_before_this);
     }
 
     fn flushPendingBatchIngest(self: *Q38pContinuousBatch) !void {
@@ -6647,7 +6656,7 @@ pub const Q38pContinuousBatch = struct {
         if (!was_exact and sl.req.prompt.len >= 512) {
             self.saveBatchSlotPrefixCheckpoint(si, row_lg) catch {};
         }
-        if (isStopToken(sl.req, first.tok)) {
+        if (isStopToken(sl.req, first.tok, sl.emitted -| 1)) {
             finished_out[fin_count.*] = self.finishSlot(si, .eos);
             fin_count.* += 1;
             return;
@@ -6977,7 +6986,7 @@ pub const Q38pContinuousBatch = struct {
                     }
                     const post = try self.sampleSlotFromLogits(sl, self.engine.logits_scratch);
                     try self.recordEmittedToken(sl, post.tok, post.lp);
-                    if (isStopToken(sl.req, post.tok)) {
+                    if (isStopToken(sl.req, post.tok, sl.emitted -| 1)) {
                         finished_out[fin_count] = self.finishSlot(si, .eos);
                         fin_count += 1;
                         continue;
@@ -7616,7 +7625,7 @@ pub const Q38pContinuousBatch = struct {
                 burst_len += 1;
                 emitted_drafts += 1;
                 try self.observeEmittedToken(sl, tok, !penalties_already_recorded_drafts);
-                if (isStopToken(sl.req, tok)) {
+                if (isStopToken(sl.req, tok, sl.emitted + burst_len - 1)) {
                     stop_reason_opt = .eos;
                     break;
                 }
@@ -7641,7 +7650,7 @@ pub const Q38pContinuousBatch = struct {
                 if (bonus_lp) |lp| burst_lps[burst_len] = lp;
                 burst_len += 1;
                 try self.observeEmittedToken(sl, bonus_tok, true);
-                if (isStopToken(sl.req, bonus_tok)) {
+                if (isStopToken(sl.req, bonus_tok, sl.emitted + burst_len - 1)) {
                     stop_reason_opt = .eos;
                 } else if (sl.emitted + burst_len >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.max_seq) {
                     stop_reason_opt = .max_tokens;

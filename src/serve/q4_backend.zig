@@ -560,7 +560,7 @@ pub const Qwen4ContinuousBatch = struct {
             return;
         }
         const first = try self.sampleSlotFromLogits(sl, row_lg);
-        if (self.engine.isStopToken(first.tok, sl.req)) {
+        if (self.engine.isStopToken(first.tok, sl.req, sl.emitted)) {
             finished_out[fin_count.*] = self.finishSlot(si, .eos);
             fin_count.* += 1;
             return;
@@ -865,7 +865,7 @@ pub const Qwen4ContinuousBatch = struct {
                         continue;
                     }
                     const post = try self.sampleSlotFromLogits(sl, self.engine.logits_scratch);
-                    if (self.engine.isStopToken(post.tok, sl.req)) {
+                    if (self.engine.isStopToken(post.tok, sl.req, sl.emitted)) {
                         finished_out[fin_count] = self.finishSlot(si, .eos);
                         fin_count += 1;
                         continue;
@@ -1304,7 +1304,7 @@ pub const Qwen4ContinuousBatch = struct {
                 const si = slot_ids[bi];
                 const sl = &self.slots[si];
                 const tok = argmax_toks[bi];
-                if (self.engine.isStopToken(tok, sl.req)) {
+                if (self.engine.isStopToken(tok, sl.req, sl.emitted)) {
                     finished_out[fin_count] = self.finishSlot(si, .eos);
                     fin_count += 1;
                     continue;
@@ -1532,7 +1532,7 @@ pub const Qwen4ContinuousBatch = struct {
 
             for (0..accepted) |j| {
                 const tok = verify_bufs[bi][1 + j];
-                if (self.engine.isStopToken(tok, sl.req)) {
+                if (self.engine.isStopToken(tok, sl.req, sl.emitted + burst_len)) {
                     stop_idx = j;
                     break;
                 }
@@ -1574,7 +1574,7 @@ pub const Qwen4ContinuousBatch = struct {
             const will_emit_bonus = (stop_idx == null) and
                 !hit_early_stop and
                 (sl.emitted + burst_len < sl.req.max_new_tokens) and
-                !self.engine.isStopToken(bonus_tok, sl.req);
+                !self.engine.isStopToken(bonus_tok, sl.req, sl.emitted + burst_len);
             if (will_emit_bonus) {
                 burst_toks[burst_len] = bonus_tok;
                 if (bonus_lp) |lp| burst_lps[burst_len] = lp;
@@ -3157,11 +3157,10 @@ pub const Qwen4ServeEngine = struct {
         return &self.guest_session.?;
     }
 
-    fn isStopToken(self: *const Qwen4ServeEngine, tok: u32, req: Q38pRunRequest) bool {
+    fn isStopToken(self: *const Qwen4ServeEngine, tok: u32, req: Q38pRunRequest, emitted_before_this: usize) bool {
+        if (emitted_before_this < req.min_tokens) return false;
+        if (req.isStopTokenId(tok, emitted_before_this)) return true;
         if (req.ignore_eos) return false;
-        if (req.eos_token_id) |eos| {
-            if (tok == eos) return true;
-        }
         const cfg = &self.weights.config;
         for (cfg.stop_token_ids[0..cfg.stop_token_count]) |st| {
             if (tok == st) return true;
@@ -3384,7 +3383,7 @@ pub const Qwen4ServeEngine = struct {
             try self.ensureVisionKernels();
             try encoded_imgs.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
             try img_spans.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
-            for (req.preprocessed_images) |*pre| {
+            for (req.preprocessed_images, 0..) |*pre, img_i| {
                 if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
                     return .{
                         .stop_reason = .cancelled,
@@ -3392,6 +3391,16 @@ pub const Qwen4ServeEngine = struct {
                         .tokens_emitted = 0,
                         .used_guest_scope = is_guest,
                     };
+                }
+                if (img_i < req.preencoded_images.len and req.preencoded_images[img_i].embeddings.len > 0) {
+                    const cached = &req.preencoded_images[img_i];
+                    img_spans.appendAssumeCapacity(.{
+                        .embeddings = cached.embeddings,
+                        .grid_t = cached.grid_t,
+                        .grid_h_merged = cached.grid_h_merged,
+                        .grid_w_merged = cached.grid_w_merged,
+                    });
+                    continue;
                 }
                 var enc = try qwen38.encodePatchesMetal(
                     self.allocator,
@@ -3402,6 +3411,15 @@ pub const Qwen4ServeEngine = struct {
                     pre,
                 );
                 errdefer enc.deinit();
+                if (req.vision_cache) |vc| {
+                    if (req.io) |io_val| {
+                        if (img_i < req.image_cache_keys.len) {
+                            if (req.image_cache_keys[img_i]) |ck| {
+                                vc.insert(io_val, ck, enc.embeddings, enc.num_tokens, enc.out_hidden_size, enc.grid_t, enc.grid_h_merged, enc.grid_w_merged) catch {};
+                            }
+                        }
+                    }
+                }
                 encoded_imgs.appendAssumeCapacity(enc);
                 const stored = &encoded_imgs.items[encoded_imgs.items.len - 1];
                 img_spans.appendAssumeCapacity(.{
@@ -3657,7 +3675,7 @@ pub const Qwen4ServeEngine = struct {
             else
                 try sampleFrom(self.allocator, &sampler, prefill_logits_view, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
 
-            if (self.isStopToken(first.tok, req)) {
+            if (self.isStopToken(first.tok, req, emitted)) {
                 first_tok_was_stop = true;
             } else {
                 try req.emitter.push(first.tok, first.lp);
@@ -3992,7 +4010,7 @@ pub const Qwen4ServeEngine = struct {
                         @memcpy(self.logits_scratch, lg);
                     }
                     const post = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
-                    if (self.isStopToken(post.tok, req)) {
+                    if (self.isStopToken(post.tok, req, emitted)) {
                         stop_reason = .eos;
                         break;
                     }
@@ -4417,7 +4435,7 @@ pub const Qwen4ServeEngine = struct {
 
                     for (0..accepted) |di| {
                         const tok = draft_buf[di];
-                        if (self.isStopToken(tok, req)) {
+                        if (self.isStopToken(tok, req, emitted + burst_len)) {
                             stop_idx = di;
                             break;
                         }
@@ -4499,7 +4517,7 @@ pub const Qwen4ServeEngine = struct {
                     const will_emit_bonus = (stop_idx == null) and
                         !hit_early_stop and
                         (emitted + burst_len < req.max_new_tokens) and
-                        !self.isStopToken(final_tok, req);
+                        !self.isStopToken(final_tok, req, emitted + burst_len);
                     if (will_emit_bonus) {
                         burst_toks[burst_len] = final_tok;
                         burst_len += 1;
@@ -4658,7 +4676,7 @@ pub const Qwen4ServeEngine = struct {
                 const s = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
                 break :blk .{ .tok = s.tok, .lp = s.lp };
             };
-            if (self.isStopToken(step.tok, req)) {
+            if (self.isStopToken(step.tok, req, emitted)) {
                 stop_reason = .eos;
                 break;
             }

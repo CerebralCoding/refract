@@ -3309,6 +3309,20 @@ pub const MuseMetalSession = struct {
         images: []const MusePreprocessedImage,
         df_opt: ?*qwen38.dflash2.DFlash2MetalSession,
     ) ![]const f32 {
+        return self.prefillMultimodalWithEmbeddings(prompt_tokens, images, &.{}, null, df_opt);
+    }
+
+    /// Multimodal prefill supporting optional pre-encoded ViT embeddings (`preencoded[i] != null`
+    /// skips Metal ViT encoding for image `i`) and optional readback of newly encoded embeddings
+    /// into `out_newly_encoded` for caller-managed LRU caching.
+    pub fn prefillMultimodalWithEmbeddings(
+        self: *MuseMetalSession,
+        prompt_tokens: []const u32,
+        images: []const MusePreprocessedImage,
+        preencoded: []const ?[]const f32,
+        out_newly_encoded: ?[]?[]f32,
+        df_opt: ?*qwen38.dflash2.DFlash2MetalSession,
+    ) ![]const f32 {
         if (prompt_tokens.len == 0) return error.EmptyPrompt;
         if (images.len == 0) {
             return self.prefillWithDFlash2(prompt_tokens, df_opt);
@@ -3317,32 +3331,21 @@ pub const MuseMetalSession = struct {
         var total_img_tokens: usize = 0;
         for (images) |*img| total_img_tokens += img.num_tokens;
 
-        // Reuse persistent per-session ViT scratch buffers (zero per-image alloc/dealloc churn & zero CPU memcpy!).
+        // Reuse persistent per-session ViT scratch buffers (zero per-image alloc/dealloc churn!).
         var multi_img_embeds: ?Buffer = null;
         defer if (multi_img_embeds) |*b| b.deinit();
         var img_buf_ptr: *const Buffer = undefined;
 
         if (images.len == 1) {
             const img = &images[0];
-            try self.vision_scratch.ensureCapacity(self.device, mc, img.num_patches, img.num_tokens, img.patch_in);
-            try vision_mod.encodeImageMetalInto(
-                self.device,
-                self.muse_k,
-                self.int8_k,
-                self.weights,
-                img,
-                &self.vision_scratch,
-                BufferSlice.whole(&self.vision_scratch.out_buf.?),
-            );
-            img_buf_ptr = &self.vision_scratch.out_buf.?;
-        } else {
-            multi_img_embeds = try self.device.allocPrivate(total_img_tokens * mc.hidden_size * @sizeOf(f32));
-            var img_cursor: usize = 0;
-            for (images) |*img| {
-                const dst_slice = BufferSlice.at(
-                    &multi_img_embeds.?,
-                    @as(u64, @intCast(img_cursor * mc.hidden_size * @sizeOf(f32))),
-                );
+            const cached_opt: ?[]const f32 = if (preencoded.len > 0) preencoded[0] else null;
+            if (cached_opt) |cached| {
+                multi_img_embeds = try self.device.allocShared(cached.len * @sizeOf(f32));
+                const dst = try multi_img_embeds.?.asSliceMut(f32);
+                @memcpy(dst[0..cached.len], cached);
+                img_buf_ptr = &multi_img_embeds.?;
+            } else {
+                try self.vision_scratch.ensureCapacity(self.device, mc, img.num_patches, img.num_tokens, img.patch_in);
                 try vision_mod.encodeImageMetalInto(
                     self.device,
                     self.muse_k,
@@ -3350,8 +3353,47 @@ pub const MuseMetalSession = struct {
                     self.weights,
                     img,
                     &self.vision_scratch,
-                    dst_slice,
+                    BufferSlice.whole(&self.vision_scratch.out_buf.?),
                 );
+                img_buf_ptr = &self.vision_scratch.out_buf.?;
+                if (out_newly_encoded) |out_arr| {
+                    if (out_arr.len > 0) {
+                        const n_elems = img.num_tokens * mc.hidden_size;
+                        const src = try self.vision_scratch.out_buf.?.asSliceConst(f32);
+                        out_arr[0] = try self.allocator.dupe(f32, src[0..n_elems]);
+                    }
+                }
+            }
+        } else {
+            multi_img_embeds = try self.device.allocShared(total_img_tokens * mc.hidden_size * @sizeOf(f32));
+            const dst_all = try multi_img_embeds.?.asSliceMut(f32);
+            var img_cursor: usize = 0;
+            for (images, 0..) |*img, idx| {
+                const n_elems = img.num_tokens * mc.hidden_size;
+                const elem_off = img_cursor * mc.hidden_size;
+                const cached_opt: ?[]const f32 = if (idx < preencoded.len) preencoded[idx] else null;
+                if (cached_opt) |cached| {
+                    @memcpy(dst_all[elem_off .. elem_off + cached.len], cached);
+                } else {
+                    const dst_slice = BufferSlice.at(
+                        &multi_img_embeds.?,
+                        @as(u64, @intCast(elem_off * @sizeOf(f32))),
+                    );
+                    try vision_mod.encodeImageMetalInto(
+                        self.device,
+                        self.muse_k,
+                        self.int8_k,
+                        self.weights,
+                        img,
+                        &self.vision_scratch,
+                        dst_slice,
+                    );
+                    if (out_newly_encoded) |out_arr| {
+                        if (idx < out_arr.len) {
+                            out_arr[idx] = try self.allocator.dupe(f32, dst_all[elem_off .. elem_off + n_elems]);
+                        }
+                    }
+                }
                 img_cursor += img.num_tokens;
             }
             img_buf_ptr = &multi_img_embeds.?;

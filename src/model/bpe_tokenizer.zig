@@ -123,17 +123,143 @@ inline fn hashWord(word: []const u8) u64 {
     return std.hash.Wyhash.hash(0, word);
 }
 
-const PairHashContext = struct {
-    pub inline fn hash(_: PairHashContext, key: u64) u64 {
+/// Compact 8-byte slot for flat power-of-2 piece->ID lookup table (<=50% load, 4 MB for 200K vocab).
+/// `hash_hi` rejects 99.99999998% of collisions without touching `pieces[]` or `piece_slab`.
+const PieceSlot = struct {
+    hash_hi: u32 = 0,
+    id: u32 = EMPTY_ID,
+
+    const EMPTY_ID: u32 = std.math.maxInt(u32);
+};
+
+const PieceIndexTable = struct {
+    slots: []PieceSlot = &.{},
+    mask: usize = 0,
+
+    fn initCapacity(allocator: std.mem.Allocator, expected: usize) std.mem.Allocator.Error!PieceIndexTable {
+        if (expected == 0) return .{};
+        var cap: usize = 16;
+        const target = expected * 2;
+        while (cap < target) : (cap *= 2) {}
+        const slots = try allocator.alloc(PieceSlot, cap);
+        @memset(slots, .{});
+        return .{
+            .slots = slots,
+            .mask = cap - 1,
+        };
+    }
+
+    fn deinit(self: *PieceIndexTable, allocator: std.mem.Allocator) void {
+        if (self.slots.len > 0) allocator.free(self.slots);
+        self.* = .{};
+    }
+
+    pub inline fn get(self: *const PieceIndexTable, pieces: []const []u8, key: []const u8) ?u32 {
+        if (self.slots.len == 0) return null;
+        const h = hashWord(key);
+        const hi: u32 = @truncate(h >> 32);
+        const mask = self.mask;
+        var idx: usize = @truncate(h & mask);
+        while (true) {
+            const slot = self.slots[idx];
+            if (slot.id == PieceSlot.EMPTY_ID) return null;
+            if (slot.hash_hi == hi and std.mem.eql(u8, pieces[slot.id], key)) return slot.id;
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    inline fn putCheckDuplicate(self: *PieceIndexTable, pieces: []const []u8, piece: []const u8, id: u32) ?u32 {
+        const h = hashWord(piece);
+        const hi: u32 = @truncate(h >> 32);
+        const mask = self.mask;
+        var idx: usize = @truncate(h & mask);
+        while (true) {
+            const slot = &self.slots[idx];
+            if (slot.id == PieceSlot.EMPTY_ID) {
+                slot.* = .{ .hash_hi = hi, .id = id };
+                return null;
+            }
+            if (slot.hash_hi == hi and std.mem.eql(u8, pieces[slot.id], piece)) return slot.id;
+            idx = (idx + 1) & mask;
+        }
+    }
+};
+
+/// Compact 16-byte slot for flat power-of-2 open-addressed BPE merge lookup table.
+/// Uses `rank == EMPTY_RANK` as the empty sentinel so all 64-bit `(left_id, right_id)` keys are valid.
+const MergeSlot = struct {
+    key: u64 = 0,
+    rank: u32 = EMPTY_RANK,
+    merged_id: u32 = 0,
+
+    const EMPTY_RANK: u32 = std.math.maxInt(u32);
+};
+
+/// Power-of-2 open-addressed BPE merge table (<=50% load factor, 8 slots per 128B cache line).
+const MergeTable = struct {
+    slots: []MergeSlot = &.{},
+    mask: usize = 0,
+    len: usize = 0,
+
+    fn initCapacity(allocator: std.mem.Allocator, expected: usize) std.mem.Allocator.Error!MergeTable {
+        if (expected == 0) return .{};
+        var cap: usize = 16;
+        const target = expected * 2;
+        while (cap < target) : (cap *= 2) {}
+        const slots = try allocator.alloc(MergeSlot, cap);
+        @memset(slots, .{});
+        return .{
+            .slots = slots,
+            .mask = cap - 1,
+            .len = 0,
+        };
+    }
+
+    fn deinit(self: *MergeTable, allocator: std.mem.Allocator) void {
+        if (self.slots.len > 0) allocator.free(self.slots);
+        self.* = .{};
+    }
+
+    inline fn hashKey(key: u64) usize {
         var x = key;
         x ^= x >> 33;
         x *%= 0xFF51AFD7ED558CCD;
         x ^= x >> 33;
-        return x;
+        x *%= 0xC4CEB9FE1A85EC53;
+        x ^= x >> 33;
+        return @truncate(x);
     }
 
-    pub inline fn eql(_: PairHashContext, a: u64, b: u64) bool {
-        return a == b;
+    pub inline fn count(self: *const MergeTable) usize {
+        return self.len;
+    }
+
+    pub inline fn get(self: *const MergeTable, key: u64) ?MergeTarget {
+        if (self.slots.len == 0) return null;
+        const mask = self.mask;
+        var idx = hashKey(key) & mask;
+        while (true) {
+            const slot = self.slots[idx];
+            if (slot.rank == MergeSlot.EMPTY_RANK) return null;
+            if (slot.key == key) return .{ .rank = slot.rank, .merged_id = slot.merged_id };
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    inline fn putIfAbsentAssumeCapacity(self: *MergeTable, key: u64, rank: u32, merged_id: u32) void {
+        std.debug.assert(self.slots.len > 0 and self.len < self.slots.len);
+        const mask = self.mask;
+        var idx = hashKey(key) & mask;
+        while (true) {
+            const slot = &self.slots[idx];
+            if (slot.rank == MergeSlot.EMPTY_RANK) {
+                slot.* = .{ .key = key, .rank = rank, .merged_id = merged_id };
+                self.len += 1;
+                return;
+            }
+            if (slot.key == key) return;
+            idx = (idx + 1) & mask;
+        }
     }
 };
 
@@ -185,13 +311,11 @@ const PrehashedSliceAdapter = struct {
 };
 
 /// Stack-allocated, lock-free per-call L1 direct-mapped word cache (16 bytes/entry).
-/// Word slices are stored as offsets from `base_ptr` (the caller's immutable input buffer)
-/// and multi-token outputs reference already-emitted spans in the append-only `out_ids` buffer,
-/// eliminating shared spinlock traffic and atomics on repeated words within a prompt.
+/// Supports a 256-slot (4 KiB) slice for medium strings (`64..1023 B`) and a 2048-slot
+/// (32 KiB) slice for longer inputs (`>= 1024 B`), eliminating shared spinlock traffic.
 const LocalWordCache = struct {
-    const BITS = 11;
-    const SIZE: usize = 1 << BITS; // 2048 * 16 B = 32 KiB (L1D-resident)
-    const MASK: usize = SIZE - 1;
+    const SMALL_SIZE: usize = 256; // 4 KiB
+    const LARGE_SIZE: usize = 2048; // 32 KiB (L1D-resident)
 
     const Entry = struct {
         hash_hi: u32,
@@ -202,11 +326,17 @@ const LocalWordCache = struct {
     };
 
     base_ptr: [*]const u8,
-    entries: [SIZE]Entry,
+    entries: []Entry,
+    mask: usize,
 
-    inline fn initInto(self: *LocalWordCache, base: []const u8) void {
-        self.base_ptr = base.ptr;
-        @memset(std.mem.asBytes(&self.entries), 0);
+    inline fn initSlice(base: []const u8, backing: []Entry) LocalWordCache {
+        std.debug.assert(backing.len > 0 and std.math.isPowerOfTwo(backing.len));
+        @memset(std.mem.sliceAsBytes(backing), 0);
+        return .{
+            .base_ptr = base.ptr,
+            .entries = backing,
+            .mask = backing.len - 1,
+        };
     }
 
     inline fn lookupAndAppend(
@@ -216,7 +346,7 @@ const LocalWordCache = struct {
         out_allocator: std.mem.Allocator,
         out_ids: *std.ArrayList(u32),
     ) std.mem.Allocator.Error!bool {
-        const idx: usize = @intCast(h & MASK);
+        const idx: usize = @intCast(h & self.mask);
         const e = self.entries[idx];
         const tlen = e.tok_len;
         if (tlen == 0) return false;
@@ -248,7 +378,7 @@ const LocalWordCache = struct {
         const off = @intFromPtr(word.ptr) - @intFromPtr(self.base_ptr);
         if (off > std.math.maxInt(u32)) return;
         if (tokens.len > 1 and tok_start > std.math.maxInt(u32)) return;
-        const idx: usize = @intCast(h & MASK);
+        const idx: usize = @intCast(h & self.mask);
         self.entries[idx] = .{
             .hash_hi = @truncate(h >> 32),
             .word_offset = @intCast(off),
@@ -510,13 +640,6 @@ fn packPair(left: u32, right: u32) u64 {
     return (@as(u64, left) << 32) | @as(u64, right);
 }
 
-fn jsonIntToU32(val: std.json.Value) ?u32 {
-    return switch (val) {
-        .integer => |n| if (n < 0) null else std.math.cast(u32, n),
-        else => null,
-    };
-}
-
 fn addedTokenBucketOrder(_: void, a: AddedToken, b: AddedToken) bool {
     const ab = a.content[0];
     const bb = b.content[0];
@@ -525,60 +648,584 @@ fn addedTokenBucketOrder(_: void, a: AddedToken, b: AddedToken) bool {
     return a.id < b.id;
 }
 
-fn inspectPreTokenizer(val: std.json.Value, cfg: *PreTokenizerConfig) void {
-    const obj = switch (val) {
-        .object => |o| o,
-        else => return,
-    };
-    const type_val = obj.get("type") orelse return;
-    const type_str = switch (type_val) {
-        .string => |s| s,
-        else => return,
-    };
+/// Zero-DOM streaming RFC 8259 JSON cursor used to parse large Hugging Face `tokenizer.json`
+/// files directly into flat slabs without building a ~200 MB `std.json.Value` DOM tree.
+const JsonCursor = struct {
+    src: []const u8,
+    pos: usize = 0,
 
-    if (std.mem.eql(u8, type_str, "Sequence")) {
-        const list_val = obj.get("pretokenizers") orelse return;
-        const arr = switch (list_val) {
-            .array => |a| a,
-            else => return,
-        };
-        for (arr.items) |child| inspectPreTokenizer(child, cfg);
-    } else if (std.mem.eql(u8, type_str, "Digits")) {
-        if (obj.get("individual_digits")) |ind_val| {
-            switch (ind_val) {
-                .bool => |b| if (b) {
-                    cfg.individual_digits = true;
-                },
-                else => {},
+    const ParseError = BpeLoadError || std.mem.Allocator.Error;
+
+    inline fn skipWs(self: *JsonCursor) void {
+        const s = self.src;
+        var p = self.pos;
+        while (p < s.len) : (p += 1) {
+            switch (s[p]) {
+                ' ', '\t', '\r', '\n' => {},
+                else => break,
             }
         }
-    } else if (std.mem.eql(u8, type_str, "Split")) {
-        if (obj.get("pattern")) |pat_val| {
-            switch (pat_val) {
-                .object => |pat_obj| {
-                    if (pat_obj.get("Regex")) |rx_val| {
-                        switch (rx_val) {
-                            .string => |rx| {
-                                if (std.mem.indexOf(u8, rx, "[^\\r\\n\\p{L}\\p{N}]?") != null) {
-                                    cfg.cl100k_regex = true;
-                                }
-                                if (std.mem.indexOf(u8, rx, "\\p{M}") != null) {
-                                    cfg.include_marks = true;
-                                }
-                                if (std.mem.indexOf(u8, rx, "\\p{N}{1,3}") != null) {
-                                    cfg.max_digit_run = 3;
-                                } else if (std.mem.indexOf(u8, rx, "\\p{N}") != null and
-                                    std.mem.indexOf(u8, rx, "\\p{N}+") == null and
-                                    std.mem.indexOf(u8, rx, "\\p{N}{") == null)
-                                {
-                                    cfg.individual_digits = true;
-                                }
-                            },
-                            else => {},
+        self.pos = p;
+    }
+
+    inline fn peek(self: *JsonCursor) ?u8 {
+        self.skipWs();
+        if (self.pos >= self.src.len) return null;
+        return self.src[self.pos];
+    }
+
+    inline fn expectByte(self: *JsonCursor, ch: u8) BpeLoadError!void {
+        self.skipWs();
+        if (self.pos >= self.src.len or self.src[self.pos] != ch) return error.InvalidJson;
+        self.pos += 1;
+    }
+
+    fn parseHex4(self: *JsonCursor) BpeLoadError!u16 {
+        if (self.pos + 4 > self.src.len) return error.InvalidJson;
+        var val: u16 = 0;
+        for (self.src[self.pos .. self.pos + 4]) |ch| {
+            const d: u16 = switch (ch) {
+                '0'...'9' => ch - '0',
+                'a'...'f' => ch - 'a' + 10,
+                'A'...'F' => ch - 'A' + 10,
+                else => return error.InvalidJson,
+            };
+            val = (val << 4) | d;
+        }
+        self.pos += 4;
+        return val;
+    }
+
+    fn appendEscapedTail(
+        self: *JsonCursor,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+    ) ParseError!void {
+        const s = self.src;
+        var seg_start = self.pos;
+        while (self.pos < s.len) {
+            const c = s[self.pos];
+            if (c == '"') {
+                if (self.pos > seg_start) try out.appendSlice(allocator, s[seg_start..self.pos]);
+                self.pos += 1;
+                return;
+            }
+            if (c < 0x20) return error.InvalidJson;
+            if (c == '\\') {
+                if (self.pos > seg_start) try out.appendSlice(allocator, s[seg_start..self.pos]);
+                self.pos += 1;
+                if (self.pos >= s.len) return error.InvalidJson;
+                const esc = s[self.pos];
+                self.pos += 1;
+                switch (esc) {
+                    '"' => try out.append(allocator, '"'),
+                    '\\' => try out.append(allocator, '\\'),
+                    '/' => try out.append(allocator, '/'),
+                    'b' => try out.append(allocator, 0x08),
+                    'f' => try out.append(allocator, 0x0C),
+                    'n' => try out.append(allocator, '\n'),
+                    'r' => try out.append(allocator, '\r'),
+                    't' => try out.append(allocator, '\t'),
+                    'u' => {
+                        const cu1 = try self.parseHex4();
+                        var cp: u21 = cu1;
+                        if (cu1 >= 0xD800 and cu1 <= 0xDBFF) {
+                            if (self.pos + 2 > s.len or s[self.pos] != '\\' or s[self.pos + 1] != 'u') {
+                                return error.InvalidJson;
+                            }
+                            self.pos += 2;
+                            const cu2 = try self.parseHex4();
+                            if (cu2 < 0xDC00 or cu2 > 0xDFFF) return error.InvalidJson;
+                            cp = 0x10000 + ((@as(u21, cu1 - 0xD800) << 10) | @as(u21, cu2 - 0xDC00));
+                        } else if (cu1 >= 0xDC00 and cu1 <= 0xDFFF) {
+                            return error.InvalidJson;
                         }
+                        var ubuf: [4]u8 = undefined;
+                        const ulen = std.unicode.utf8Encode(cp, &ubuf) catch return error.InvalidJson;
+                        try out.appendSlice(allocator, ubuf[0..ulen]);
+                    },
+                    else => return error.InvalidJson,
+                }
+                seg_start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        return error.InvalidJson;
+    }
+
+    /// Appends the decoded UTF-8 bytes of the next JSON string directly into `out`.
+    fn parseStringAppend(
+        self: *JsonCursor,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+    ) ParseError!void {
+        self.skipWs();
+        if (self.pos >= self.src.len or self.src[self.pos] != '"') return error.InvalidJson;
+        self.pos += 1;
+        return self.appendEscapedTail(allocator, out);
+    }
+
+    /// Returns a zero-copy slice into `self.src` when the string has no escape sequences;
+    /// otherwise decodes into `scratch` and returns `scratch.items`.
+    fn parseStringSlice(
+        self: *JsonCursor,
+        allocator: std.mem.Allocator,
+        scratch: *std.ArrayList(u8),
+    ) ParseError![]const u8 {
+        self.skipWs();
+        const s = self.src;
+        if (self.pos >= s.len or s[self.pos] != '"') return error.InvalidJson;
+        self.pos += 1;
+        const start = self.pos;
+        while (self.pos < s.len) {
+            const c = s[self.pos];
+            if (c == '"') {
+                const slice = s[start..self.pos];
+                self.pos += 1;
+                return slice;
+            }
+            if (c < 0x20) return error.InvalidJson;
+            if (c == '\\') {
+                scratch.clearRetainingCapacity();
+                if (self.pos > start) try scratch.appendSlice(allocator, s[start..self.pos]);
+                try self.appendEscapedTail(allocator, scratch);
+                return scratch.items;
+            }
+            self.pos += 1;
+        }
+        return error.InvalidJson;
+    }
+
+    /// Parses a JSON value expecting a non-negative `u32` integer; returns `null` if it is a valid
+    /// non-u32 JSON number (negative, float, overflow) or non-number, or `error.InvalidJson` if malformed.
+    fn parseNonNegU32Value(self: *JsonCursor) BpeLoadError!?u32 {
+        self.skipWs();
+        const s = self.src;
+        if (self.pos >= s.len) return error.InvalidJson;
+        const start = self.pos;
+        const c0 = s[self.pos];
+        if (c0 < '0' or c0 > '9') {
+            try self.skipValue();
+            return null;
+        }
+        var val: u64 = 0;
+        if (c0 == '0') {
+            self.pos += 1;
+            if (self.pos < s.len and s[self.pos] >= '0' and s[self.pos] <= '9') return error.InvalidJson;
+        } else {
+            while (self.pos < s.len and s[self.pos] >= '0' and s[self.pos] <= '9') : (self.pos += 1) {
+                if (val <= std.math.maxInt(u32)) {
+                    val = val * 10 + (s[self.pos] - '0');
+                }
+            }
+        }
+        if (self.pos < s.len and (s[self.pos] == '.' or s[self.pos] == 'e' or s[self.pos] == 'E')) {
+            self.pos = start;
+            try self.skipNumber();
+            return null;
+        }
+        if (val > std.math.maxInt(u32)) return null;
+        return @intCast(val);
+    }
+
+    fn skipString(self: *JsonCursor) BpeLoadError!void {
+        self.skipWs();
+        const s = self.src;
+        if (self.pos >= s.len or s[self.pos] != '"') return error.InvalidJson;
+        self.pos += 1;
+        while (self.pos < s.len) {
+            const c = s[self.pos];
+            if (c == '"') {
+                self.pos += 1;
+                return;
+            }
+            if (c < 0x20) return error.InvalidJson;
+            if (c == '\\') {
+                self.pos += 1;
+                if (self.pos >= s.len) return error.InvalidJson;
+                const esc = s[self.pos];
+                self.pos += 1;
+                switch (esc) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
+                    'u' => {
+                        _ = try self.parseHex4();
+                    },
+                    else => return error.InvalidJson,
+                }
+            } else {
+                self.pos += 1;
+            }
+        }
+        return error.InvalidJson;
+    }
+
+    fn skipNumber(self: *JsonCursor) BpeLoadError!void {
+        const s = self.src;
+        if (self.pos < s.len and s[self.pos] == '-') self.pos += 1;
+        if (self.pos >= s.len) return error.InvalidJson;
+        if (s[self.pos] == '0') {
+            self.pos += 1;
+        } else if (s[self.pos] >= '1' and s[self.pos] <= '9') {
+            while (self.pos < s.len and s[self.pos] >= '0' and s[self.pos] <= '9') : (self.pos += 1) {}
+        } else {
+            return error.InvalidJson;
+        }
+        if (self.pos < s.len and s[self.pos] == '.') {
+            self.pos += 1;
+            const frac_start = self.pos;
+            while (self.pos < s.len and s[self.pos] >= '0' and s[self.pos] <= '9') : (self.pos += 1) {}
+            if (self.pos == frac_start) return error.InvalidJson;
+        }
+        if (self.pos < s.len and (s[self.pos] == 'e' or s[self.pos] == 'E')) {
+            self.pos += 1;
+            if (self.pos < s.len and (s[self.pos] == '+' or s[self.pos] == '-')) self.pos += 1;
+            const exp_start = self.pos;
+            while (self.pos < s.len and s[self.pos] >= '0' and s[self.pos] <= '9') : (self.pos += 1) {}
+            if (self.pos == exp_start) return error.InvalidJson;
+        }
+    }
+
+    fn skipValue(self: *JsonCursor) BpeLoadError!void {
+        self.skipWs();
+        if (self.pos >= self.src.len) return error.InvalidJson;
+        switch (self.src[self.pos]) {
+            '"' => try self.skipString(),
+            '{' => {
+                self.pos += 1;
+                if (self.peek() == '}') {
+                    self.pos += 1;
+                    return;
+                }
+                while (true) {
+                    try self.skipString();
+                    try self.expectByte(':');
+                    try self.skipValue();
+                    const next = self.peek() orelse return error.InvalidJson;
+                    if (next == '}') {
+                        self.pos += 1;
+                        return;
                     }
-                },
-                else => {},
+                    if (next != ',') return error.InvalidJson;
+                    self.pos += 1;
+                }
+            },
+            '[' => {
+                self.pos += 1;
+                if (self.peek() == ']') {
+                    self.pos += 1;
+                    return;
+                }
+                while (true) {
+                    try self.skipValue();
+                    const next = self.peek() orelse return error.InvalidJson;
+                    if (next == ']') {
+                        self.pos += 1;
+                        return;
+                    }
+                    if (next != ',') return error.InvalidJson;
+                    self.pos += 1;
+                }
+            },
+            't' => {
+                if (self.pos + 4 > self.src.len or !std.mem.eql(u8, self.src[self.pos .. self.pos + 4], "true")) {
+                    return error.InvalidJson;
+                }
+                self.pos += 4;
+            },
+            'f' => {
+                if (self.pos + 5 > self.src.len or !std.mem.eql(u8, self.src[self.pos .. self.pos + 5], "false")) {
+                    return error.InvalidJson;
+                }
+                self.pos += 5;
+            },
+            'n' => {
+                if (self.pos + 4 > self.src.len or !std.mem.eql(u8, self.src[self.pos .. self.pos + 4], "null")) {
+                    return error.InvalidJson;
+                }
+                self.pos += 4;
+            },
+            '-', '0'...'9' => try self.skipNumber(),
+            else => return error.InvalidJson,
+        }
+    }
+
+    const MergeSplitMark = struct {
+        byte_off: usize, // offset inside `merges_raw[1 .. len - 1]` right after `,`
+        rank: u32,
+    };
+
+    const MergeCapture = struct {
+        raw: []const u8,
+        marks: [256]MergeSplitMark = undefined,
+        mark_count: usize = 0,
+    };
+
+    /// Single-pass 16-byte SIMD scan of a JSON `"merges": [...]` array, capturing exact slice
+    /// AND recording top-level element `,` checkpoints every ~128 KiB so parallel workers start
+    /// in O(1) without scanning the array a second time.
+    fn captureMergesArray(self: *JsonCursor) BpeLoadError!MergeCapture {
+        self.skipWs();
+        const s = self.src;
+        if (self.pos >= s.len or s[self.pos] != '[') return error.InvalidMerge;
+        const start = self.pos;
+        const inner_start = start + 1;
+        var out = MergeCapture{ .raw = &.{} };
+
+        var depth: usize = 0;
+        var in_str = false;
+        var elem_idx: u32 = 0;
+        const MARK_STRIDE: usize = 128 * 1024;
+        var next_mark_pos: usize = inner_start + MARK_STRIDE;
+
+        const V16 = @Vector(16, u8);
+        const v_quote: V16 = @splat('"');
+        const v_bslash: V16 = @splat('\\');
+        const v_ctrl: V16 = @splat(0x20);
+        const v_comma: V16 = @splat(',');
+        const v_lbr: V16 = @splat('[');
+        const v_rbr: V16 = @splat(']');
+        const v_lbrc: V16 = @splat('{');
+        const v_rbrc: V16 = @splat('}');
+
+        var p = self.pos;
+        while (p < s.len) {
+            if (in_str) {
+                while (p + 16 <= s.len) {
+                    const chunk: V16 = s[p..][0..16].*;
+                    const special = (chunk == v_quote) | (chunk == v_bslash) | (chunk < v_ctrl);
+                    const mask: u16 = @bitCast(special);
+                    if (mask != 0) {
+                        p += @ctz(mask);
+                        break;
+                    }
+                    p += 16;
+                }
+                if (p >= s.len) return error.InvalidJson;
+                const c = s[p];
+                if (c == '\\') {
+                    p += 2;
+                    if (p > s.len) return error.InvalidJson;
+                    continue;
+                }
+                if (c == '"') {
+                    in_str = false;
+                } else if (c < 0x20) {
+                    return error.InvalidJson;
+                }
+                p += 1;
+            } else {
+                while (p + 16 <= s.len) {
+                    const chunk: V16 = s[p..][0..16].*;
+                    const special = (chunk == v_quote) | (chunk == v_comma) |
+                        (chunk == v_lbr) | (chunk == v_rbr) | (chunk == v_lbrc) | (chunk == v_rbrc);
+                    const mask: u16 = @bitCast(special);
+                    if (mask != 0) {
+                        p += @ctz(mask);
+                        break;
+                    }
+                    p += 16;
+                }
+                if (p >= s.len) return error.InvalidJson;
+                const c = s[p];
+                if (c == '"') {
+                    in_str = true;
+                } else if (c == ',' and depth == 1) {
+                    elem_idx += 1;
+                    if (p >= next_mark_pos and out.mark_count < out.marks.len) {
+                        out.marks[out.mark_count] = .{
+                            .byte_off = (p + 1) - inner_start,
+                            .rank = elem_idx,
+                        };
+                        out.mark_count += 1;
+                        next_mark_pos = p + MARK_STRIDE;
+                    }
+                } else if (c == '[' or c == '{') {
+                    depth += 1;
+                } else if (c == ']' or c == '}') {
+                    if (depth == 0) return error.InvalidJson;
+                    depth -= 1;
+                    if (depth == 0) {
+                        if (c != ']') return error.InvalidJson;
+                        p += 1;
+                        self.pos = p;
+                        out.raw = s[start..p];
+                        return out;
+                    }
+                }
+                p += 1;
+            }
+        }
+        return error.InvalidJson;
+    }
+
+    /// Scans a JSON array `[...]` quickly and returns the exact raw slice `[start..end]`
+    /// (validating quotes/escapes/brackets).
+    fn captureArraySlice(self: *JsonCursor) BpeLoadError![]const u8 {
+        self.skipWs();
+        const s = self.src;
+        if (self.pos >= s.len or s[self.pos] != '[') return error.InvalidMerge;
+        const start = self.pos;
+        var depth: usize = 0;
+        var in_str = false;
+        var p = self.pos;
+        while (p < s.len) {
+            const c = s[p];
+            if (in_str) {
+                if (c == '\\') {
+                    p += 2;
+                    if (p > s.len) return error.InvalidJson;
+                    continue;
+                }
+                if (c == '"') {
+                    in_str = false;
+                } else if (c < 0x20) {
+                    return error.InvalidJson;
+                }
+                p += 1;
+            } else {
+                if (c == '"') {
+                    in_str = true;
+                } else if (c == '[' or c == '{') {
+                    depth += 1;
+                } else if (c == ']' or c == '}') {
+                    if (depth == 0) return error.InvalidJson;
+                    depth -= 1;
+                    if (depth == 0) {
+                        if (c != ']') return error.InvalidJson;
+                        p += 1;
+                        self.pos = p;
+                        return s[start..p];
+                    }
+                }
+                p += 1;
+            }
+        }
+        return error.InvalidJson;
+    }
+};
+
+fn streamInspectPreTokenizer(
+    cur: *JsonCursor,
+    allocator: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    cfg: *PreTokenizerConfig,
+) JsonCursor.ParseError!void {
+    const ch = cur.peek() orelse return error.InvalidJson;
+    if (ch != '{') {
+        try cur.skipValue();
+        return;
+    }
+    cur.pos += 1;
+    if (cur.peek() == '}') {
+        cur.pos += 1;
+        return;
+    }
+
+    var is_sequence = false;
+    var is_digits = false;
+    var is_split = false;
+    var saw_ind_digits = false;
+    var seq_slice: ?[]const u8 = null;
+    var regex_buf: std.ArrayList(u8) = .empty;
+    defer regex_buf.deinit(allocator);
+
+    while (true) {
+        const key = try cur.parseStringSlice(allocator, scratch);
+        try cur.expectByte(':');
+        if (std.mem.eql(u8, key, "type")) {
+            if (cur.peek() == '"') {
+                const ts = try cur.parseStringSlice(allocator, scratch);
+                if (std.mem.eql(u8, ts, "Sequence")) is_sequence = true;
+                if (std.mem.eql(u8, ts, "Digits")) is_digits = true;
+                if (std.mem.eql(u8, ts, "Split")) is_split = true;
+            } else {
+                try cur.skipValue();
+            }
+        } else if (std.mem.eql(u8, key, "pretokenizers")) {
+            if (cur.peek() == '[') {
+                seq_slice = try cur.captureArraySlice();
+            } else {
+                try cur.skipValue();
+            }
+        } else if (std.mem.eql(u8, key, "individual_digits")) {
+            const vc = cur.peek() orelse return error.InvalidJson;
+            if (vc == 't') {
+                try cur.skipValue();
+                saw_ind_digits = true;
+            } else {
+                try cur.skipValue();
+            }
+        } else if (std.mem.eql(u8, key, "pattern")) {
+            if (cur.peek() == '{') {
+                cur.pos += 1;
+                if (cur.peek() != '}') {
+                    while (true) {
+                        const pk = try cur.parseStringSlice(allocator, scratch);
+                        try cur.expectByte(':');
+                        if (std.mem.eql(u8, pk, "Regex") and cur.peek() == '"') {
+                            regex_buf.clearRetainingCapacity();
+                            try cur.parseStringAppend(allocator, &regex_buf);
+                        } else {
+                            try cur.skipValue();
+                        }
+                        const nx = cur.peek() orelse return error.InvalidJson;
+                        if (nx == '}') {
+                            cur.pos += 1;
+                            break;
+                        }
+                        if (nx != ',') return error.InvalidJson;
+                        cur.pos += 1;
+                    }
+                } else {
+                    cur.pos += 1;
+                }
+            } else {
+                try cur.skipValue();
+            }
+        } else {
+            try cur.skipValue();
+        }
+
+        const next = cur.peek() orelse return error.InvalidJson;
+        if (next == '}') {
+            cur.pos += 1;
+            break;
+        }
+        if (next != ',') return error.InvalidJson;
+        cur.pos += 1;
+    }
+
+    if (is_digits and saw_ind_digits) {
+        cfg.individual_digits = true;
+    }
+    if (is_split and regex_buf.items.len > 0) {
+        const rx = regex_buf.items;
+        if (std.mem.indexOf(u8, rx, "[^\\r\\n\\p{L}\\p{N}]?") != null) {
+            cfg.cl100k_regex = true;
+        }
+        if (std.mem.indexOf(u8, rx, "\\p{M}") != null) {
+            cfg.include_marks = true;
+        }
+        if (std.mem.indexOf(u8, rx, "\\p{N}{1,3}") != null) {
+            cfg.max_digit_run = 3;
+        } else if (std.mem.indexOf(u8, rx, "\\p{N}") != null and
+            std.mem.indexOf(u8, rx, "\\p{N}+") == null and
+            std.mem.indexOf(u8, rx, "\\p{N}{") == null)
+        {
+            cfg.individual_digits = true;
+        }
+    }
+    if (is_sequence) {
+        if (seq_slice) |raw_arr| {
+            var sub = JsonCursor{ .src = raw_arr[1 .. raw_arr.len - 1] };
+            if (sub.peek() != null) {
+                while (true) {
+                    try streamInspectPreTokenizer(&sub, allocator, scratch, cfg);
+                    const nx = sub.peek() orelse break;
+                    if (nx != ',') return error.InvalidJson;
+                    sub.pos += 1;
+                }
             }
         }
     }
@@ -1069,11 +1716,13 @@ pub const BpeTokenizer = struct {
     allocator: std.mem.Allocator,
     piece_slab: []u8,
     pieces: [][]u8,
-    piece_to_id: std.StringHashMapUnmanaged(u32),
+    decoded_slab: []u8,
+    decoded_offsets: []u32,
+    piece_to_id: PieceIndexTable,
     is_special: []bool,
     is_added: []bool,
     byte_token_ids: [256]?u32,
-    merges: std.HashMapUnmanaged(u64, MergeTarget, PairHashContext, std.hash_map.default_max_load_percentage),
+    merges: MergeTable,
     added_tokens: []AddedToken,
     added_buckets: [256]AddedBucket,
     added_first_byte_lut: [256]u8,
@@ -1084,6 +1733,312 @@ pub const BpeTokenizer = struct {
     shared_cache: *EncodeWordCache,
 
     pub const LoadError = BpeLoadError || std.mem.Allocator.Error;
+
+    const PieceSpan = struct {
+        start: u32 = 0,
+        len: u32 = 0,
+    };
+
+    const ParsedAdded = struct {
+        id: u32,
+        start: u32,
+        len: u32,
+        special: bool,
+    };
+
+    const ParsedSpecialSpec = union(enum) {
+        none,
+        invalid_id,
+        id: u32,
+        name: []u8,
+
+        fn deinit(self: *ParsedSpecialSpec, allocator: std.mem.Allocator) void {
+            switch (self.*) {
+                .name => |s| allocator.free(s),
+                else => {},
+            }
+            self.* = .none;
+        }
+    };
+
+    const ResolvedMerge = struct {
+        key: u64,
+        rank: u32,
+        merged_id: u32,
+    };
+
+    const MergeChunkTask = struct {
+        allocator: std.mem.Allocator,
+        piece_to_id: *const PieceIndexTable,
+        pieces: []const []u8,
+        slice: []const u8,
+        base_rank: u32,
+        out: std.ArrayList(ResolvedMerge) = .empty,
+        err: ?LoadError = null,
+
+        fn run(self: *MergeChunkTask) void {
+            parseMergeChunk(self.allocator, self.piece_to_id, self.pieces, self.slice, self.base_rank, &self.out) catch |e| {
+                self.err = e;
+            };
+        }
+    };
+
+    fn parseMergeChunk(
+        allocator: std.mem.Allocator,
+        piece_to_id: *const PieceIndexTable,
+        pieces: []const []u8,
+        slice: []const u8,
+        base_rank: u32,
+        out: *std.ArrayList(ResolvedMerge),
+    ) LoadError!void {
+        if (slice.len >= 256) {
+            try out.ensureTotalCapacity(allocator, slice.len / 12 + 64);
+        }
+        var cur = JsonCursor{ .src = slice };
+        var left_scratch: std.ArrayList(u8) = .empty;
+        defer left_scratch.deinit(allocator);
+        var right_scratch: std.ArrayList(u8) = .empty;
+        defer right_scratch.deinit(allocator);
+        var concat_buf: std.ArrayList(u8) = .empty;
+        defer concat_buf.deinit(allocator);
+        var stack_concat: [256]u8 = undefined;
+
+        var rank: u32 = base_rank;
+        if (cur.peek() == null) return;
+
+        while (true) {
+            const c = cur.peek() orelse return error.InvalidJson;
+            var left_str: []const u8 = undefined;
+            var right_str: []const u8 = undefined;
+
+            if (c == '"') {
+                const line = try cur.parseStringSlice(allocator, &left_scratch);
+                const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.InvalidMerge;
+                if (sp == 0 or sp + 1 >= line.len) return error.InvalidMerge;
+                if (std.mem.indexOfScalarPos(u8, line, sp + 1, ' ') != null) return error.InvalidMerge;
+                left_str = line[0..sp];
+                right_str = line[sp + 1 ..];
+            } else if (c == '[') {
+                cur.pos += 1;
+                if (cur.peek() != '"') return error.InvalidMerge;
+                left_str = try cur.parseStringSlice(allocator, &left_scratch);
+                try cur.expectByte(',');
+                if (cur.peek() != '"') return error.InvalidMerge;
+                right_str = try cur.parseStringSlice(allocator, &right_scratch);
+                const close = cur.peek() orelse return error.InvalidJson;
+                if (close != ']') return error.InvalidMerge;
+                cur.pos += 1;
+                if (left_str.len == 0 or right_str.len == 0) return error.InvalidMerge;
+            } else {
+                return error.InvalidMerge;
+            }
+
+            if (piece_to_id.get(pieces, left_str)) |left_id| {
+                if (piece_to_id.get(pieces, right_str)) |right_id| {
+                    const total_len = left_str.len + right_str.len;
+                    const merged_key: []const u8 = if (total_len <= stack_concat.len) blk: {
+                        @memcpy(stack_concat[0..left_str.len], left_str);
+                        @memcpy(stack_concat[left_str.len..total_len], right_str);
+                        break :blk stack_concat[0..total_len];
+                    } else blk: {
+                        concat_buf.clearRetainingCapacity();
+                        try concat_buf.appendSlice(allocator, left_str);
+                        try concat_buf.appendSlice(allocator, right_str);
+                        break :blk concat_buf.items;
+                    };
+                    if (piece_to_id.get(pieces, merged_key)) |merged_id| {
+                        try out.append(allocator, .{
+                            .key = packPair(left_id, right_id),
+                            .rank = rank,
+                            .merged_id = merged_id,
+                        });
+                    }
+                }
+            }
+
+            rank += 1;
+            const next = cur.peek() orelse break;
+            if (next != ',') return error.InvalidJson;
+            cur.pos += 1;
+            if (cur.peek() == null) return error.InvalidJson;
+        }
+    }
+
+    fn parseMergesParallel(
+        allocator: std.mem.Allocator,
+        piece_to_id: *const PieceIndexTable,
+        pieces: []const []u8,
+        capture: *const JsonCursor.MergeCapture,
+    ) LoadError!MergeTable {
+        const merges_raw = capture.raw;
+        std.debug.assert(merges_raw.len >= 2 and merges_raw[0] == '[' and merges_raw[merges_raw.len - 1] == ']');
+        const inner = merges_raw[1 .. merges_raw.len - 1];
+        var check_cur = JsonCursor{ .src = inner };
+        if (check_cur.peek() == null) return .{};
+
+        const MAX_WORKERS: usize = 12;
+        const cpu_count = std.Thread.getCpuCount() catch 6;
+        const desired_chunks: usize = if (inner.len >= 32 * 1024 and capture.mark_count >= 2)
+            @min(MAX_WORKERS, @min(cpu_count, capture.mark_count + 1))
+        else
+            1;
+
+        if (desired_chunks == 1) {
+            var resolved: std.ArrayList(ResolvedMerge) = .empty;
+            defer resolved.deinit(allocator);
+            try parseMergeChunk(allocator, piece_to_id, pieces, inner, 0, &resolved);
+            var table = try MergeTable.initCapacity(allocator, resolved.items.len);
+            for (resolved.items) |m| {
+                table.putIfAbsentAssumeCapacity(m.key, m.rank, m.merged_id);
+            }
+            return table;
+        }
+
+        // O(1) partitioning using checkpoints captured during the initial SIMD scan (zero second scan!).
+        var chunk_starts: [MAX_WORKERS]usize = undefined;
+        var chunk_ends: [MAX_WORKERS]usize = undefined;
+        var chunk_ranks: [MAX_WORKERS]u32 = undefined;
+        var num_chunks: usize = 0;
+
+        var cur_start: usize = 0;
+        var cur_base_rank: u32 = 0;
+        for (1..desired_chunks) |ci| {
+            const mi = (ci * capture.mark_count) / desired_chunks;
+            const mark = capture.marks[mi];
+            if (mark.byte_off > cur_start + 1 and mark.byte_off < inner.len) {
+                chunk_starts[num_chunks] = cur_start;
+                chunk_ends[num_chunks] = mark.byte_off - 1; // exclude trailing `,`
+                chunk_ranks[num_chunks] = cur_base_rank;
+                num_chunks += 1;
+                cur_start = mark.byte_off;
+                cur_base_rank = mark.rank;
+            }
+        }
+        chunk_starts[num_chunks] = cur_start;
+        chunk_ends[num_chunks] = inner.len;
+        chunk_ranks[num_chunks] = cur_base_rank;
+        num_chunks += 1;
+
+        var tasks: [MAX_WORKERS]MergeChunkTask = undefined;
+        var threads: [MAX_WORKERS]?std.Thread = @splat(null);
+        for (0..num_chunks) |i| {
+            tasks[i] = .{
+                .allocator = allocator,
+                .piece_to_id = piece_to_id,
+                .pieces = pieces,
+                .slice = inner[chunk_starts[i]..chunk_ends[i]],
+                .base_rank = chunk_ranks[i],
+            };
+        }
+        defer {
+            for (0..num_chunks) |i| {
+                if (threads[i]) |t| {
+                    t.join();
+                    threads[i] = null;
+                }
+            }
+            for (0..num_chunks) |i| {
+                tasks[i].out.deinit(allocator);
+            }
+        }
+
+        for (1..num_chunks) |i| {
+            threads[i] = std.Thread.spawn(.{}, MergeChunkTask.run, .{&tasks[i]}) catch null;
+        }
+        tasks[0].run();
+        for (1..num_chunks) |i| {
+            if (threads[i] == null) tasks[i].run();
+        }
+        for (1..num_chunks) |i| {
+            if (threads[i]) |t| {
+                t.join();
+                threads[i] = null;
+            }
+        }
+
+        var total_resolved: usize = 0;
+        for (0..num_chunks) |i| {
+            if (tasks[i].err) |e| return e;
+            total_resolved += tasks[i].out.items.len;
+        }
+
+        var table = try MergeTable.initCapacity(allocator, total_resolved);
+        const slots = table.slots;
+        const mask = table.mask;
+        for (0..num_chunks) |i| {
+            const items = tasks[i].out.items;
+            const n = items.len;
+            for (items, 0..) |m, idx| {
+                if (idx + 16 < n) {
+                    const ahead = items[idx + 16];
+                    @prefetch(&slots[MergeTable.hashKey(ahead.key) & mask], .{ .rw = .write, .locality = 1, .cache = .data });
+                }
+                table.putIfAbsentAssumeCapacity(m.key, m.rank, m.merged_id);
+            }
+        }
+        return table;
+    }
+
+    fn parseSpecialFieldStream(
+        cur: *JsonCursor,
+        allocator: std.mem.Allocator,
+        scratch: *std.ArrayList(u8),
+        is_id_field: bool,
+        dest: *ParsedSpecialSpec,
+    ) LoadError!void {
+        const ch = cur.peek() orelse return error.InvalidJson;
+        if (ch == 'n') {
+            try cur.skipValue();
+            return;
+        }
+        if (is_id_field) {
+            dest.deinit(allocator);
+            const id_opt = try cur.parseNonNegU32Value();
+            dest.* = if (id_opt) |id| .{ .id = id } else .invalid_id;
+            return;
+        }
+        if (ch == '"') {
+            const s = try cur.parseStringSlice(allocator, scratch);
+            dest.deinit(allocator);
+            dest.* = .{ .name = try allocator.dupe(u8, s) };
+        } else if ((ch >= '0' and ch <= '9') or ch == '-') {
+            const id_opt = try cur.parseNonNegU32Value();
+            dest.deinit(allocator);
+            dest.* = if (id_opt) |id| .{ .id = id } else .invalid_id;
+        } else if (ch == '{') {
+            cur.pos += 1;
+            var content_copy: ?[]u8 = null;
+            errdefer if (content_copy) |cc| allocator.free(cc);
+            if (cur.peek() != '}') {
+                while (true) {
+                    const k = try cur.parseStringSlice(allocator, scratch);
+                    try cur.expectByte(':');
+                    if (std.mem.eql(u8, k, "content") and cur.peek() == '"') {
+                        const cs = try cur.parseStringSlice(allocator, scratch);
+                        if (content_copy) |old| allocator.free(old);
+                        content_copy = try allocator.dupe(u8, cs);
+                    } else {
+                        try cur.skipValue();
+                    }
+                    const nx = cur.peek() orelse return error.InvalidJson;
+                    if (nx == '}') {
+                        cur.pos += 1;
+                        break;
+                    }
+                    if (nx != ',') return error.InvalidJson;
+                    cur.pos += 1;
+                }
+            } else {
+                cur.pos += 1;
+            }
+            if (content_copy) |cc| {
+                dest.deinit(allocator);
+                dest.* = .{ .name = cc };
+            }
+        } else {
+            try cur.skipValue();
+        }
+    }
 
     pub fn initFromJsonBytes(
         allocator: std.mem.Allocator,
@@ -1097,92 +2052,303 @@ pub const BpeTokenizer = struct {
         json_bytes: []const u8,
         special_override: SpecialTokens,
     ) LoadError!BpeTokenizer {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidJson,
-        };
-        defer parsed.deinit();
+        var cur = JsonCursor{ .src = json_bytes };
+        const root_first = cur.peek() orelse return error.InvalidJson;
+        if (root_first != '{') {
+            try cur.skipValue();
+            cur.skipWs();
+            if (cur.pos != json_bytes.len) return error.InvalidJson;
+            return error.InvalidFormat;
+        }
+        cur.pos += 1;
 
-        const root = switch (parsed.value) {
-            .object => |o| o,
-            else => return error.InvalidFormat,
-        };
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(allocator);
 
-        const model_val = root.get("model") orelse return error.InvalidFormat;
-        const model_obj = switch (model_val) {
-            .object => |o| o,
-            else => return error.InvalidFormat,
-        };
+        var slab_list: std.ArrayList(u8) = .empty;
+        errdefer slab_list.deinit(allocator);
 
-        // Strictly require model.type == "BPE".
-        const type_val = model_obj.get("type") orelse return error.UnsupportedTokenizerModel;
-        const type_str = switch (type_val) {
-            .string => |s| s,
-            else => return error.UnsupportedTokenizerModel,
-        };
-        if (!std.mem.eql(u8, type_str, "BPE")) return error.UnsupportedTokenizerModel;
+        var vocab_spans: std.ArrayList(PieceSpan) = .empty;
+        defer vocab_spans.deinit(allocator);
 
-        const vocab_val = model_obj.get("vocab") orelse return error.InvalidVocabulary;
-        const vocab_obj = switch (vocab_val) {
-            .object => |o| o,
-            else => return error.InvalidVocabulary,
-        };
-        if (vocab_obj.count() == 0) return error.EmptyVocabulary;
+        var added_slab: std.ArrayList(u8) = .empty;
+        defer added_slab.deinit(allocator);
 
-        // First pass: determine vocabulary size and total piece byte slab size.
+        var added_raw: std.ArrayList(ParsedAdded) = .empty;
+        defer added_raw.deinit(allocator);
+
+        var seen_model = false;
+        var seen_model_type = false;
+        var model_type_bpe = false;
+        var seen_vocab = false;
+        var vocab_count: usize = 0;
         var max_id: u32 = 0;
         var has_any_id = false;
-        var total_piece_bytes: usize = 0;
-        {
-            var vit = vocab_obj.iterator();
-            while (vit.next()) |kv| {
-                if (kv.key_ptr.*.len == 0) return error.EmptyTokenPiece;
-                const id = jsonIntToU32(kv.value_ptr.*) orelse return error.InvalidVocabulary;
-                if (!has_any_id or id > max_id) max_id = id;
-                has_any_id = true;
-                total_piece_bytes += kv.key_ptr.*.len;
+        var merges_capture: ?JsonCursor.MergeCapture = null;
+        var pre_cfg = PreTokenizerConfig{};
+
+        var bos_id_spec: ParsedSpecialSpec = .none;
+        defer bos_id_spec.deinit(allocator);
+        var bos_tok_spec: ParsedSpecialSpec = .none;
+        defer bos_tok_spec.deinit(allocator);
+        var eos_id_spec: ParsedSpecialSpec = .none;
+        defer eos_id_spec.deinit(allocator);
+        var eos_tok_spec: ParsedSpecialSpec = .none;
+        defer eos_tok_spec.deinit(allocator);
+        var pad_id_spec: ParsedSpecialSpec = .none;
+        defer pad_id_spec.deinit(allocator);
+        var pad_tok_spec: ParsedSpecialSpec = .none;
+        defer pad_tok_spec.deinit(allocator);
+
+        if (cur.peek() != '}') {
+            while (true) {
+                const top_key = try cur.parseStringSlice(allocator, &scratch);
+                try cur.expectByte(':');
+
+                if (std.mem.eql(u8, top_key, "model")) {
+                    seen_model = true;
+                    if (cur.peek() != '{') {
+                        try cur.skipValue();
+                        return error.InvalidFormat;
+                    }
+                    cur.pos += 1;
+                    if (cur.peek() != '}') {
+                        while (true) {
+                            const mk = try cur.parseStringSlice(allocator, &scratch);
+                            try cur.expectByte(':');
+
+                            if (std.mem.eql(u8, mk, "type")) {
+                                seen_model_type = true;
+                                if (cur.peek() == '"') {
+                                    const ts = try cur.parseStringSlice(allocator, &scratch);
+                                    model_type_bpe = std.mem.eql(u8, ts, "BPE");
+                                } else {
+                                    try cur.skipValue();
+                                    model_type_bpe = false;
+                                }
+                            } else if (std.mem.eql(u8, mk, "vocab")) {
+                                if (cur.peek() != '{') {
+                                    try cur.skipValue();
+                                    return error.InvalidVocabulary;
+                                }
+                                seen_vocab = true;
+                                cur.pos += 1;
+
+                                if (json_bytes.len >= 65536) {
+                                    try slab_list.ensureTotalCapacity(allocator, @min(json_bytes.len / 3, 4 * 1024 * 1024));
+                                    try vocab_spans.ensureTotalCapacity(allocator, @min(json_bytes.len / 64, 262_144));
+                                }
+
+                                if (cur.peek() != '}') {
+                                    while (true) {
+                                        const p_start: u32 = @intCast(slab_list.items.len);
+                                        try cur.parseStringAppend(allocator, &slab_list);
+                                        const p_len: u32 = @intCast(slab_list.items.len - p_start);
+                                        if (p_len == 0) return error.EmptyTokenPiece;
+
+                                        try cur.expectByte(':');
+                                        const id = (try cur.parseNonNegU32Value()) orelse return error.InvalidVocabulary;
+                                        const id_usize: usize = id;
+                                        if (id_usize == vocab_spans.items.len) {
+                                            try vocab_spans.append(allocator, .{ .start = p_start, .len = p_len });
+                                        } else {
+                                            if (id_usize > vocab_spans.items.len) {
+                                                const old_len = vocab_spans.items.len;
+                                                try vocab_spans.resize(allocator, id_usize + 1);
+                                                @memset(vocab_spans.items[old_len..], .{});
+                                            }
+                                            if (vocab_spans.items[id_usize].len != 0) return error.DuplicateToken;
+                                            vocab_spans.items[id_usize] = .{ .start = p_start, .len = p_len };
+                                        }
+                                        vocab_count += 1;
+                                        if (!has_any_id or id > max_id) max_id = id;
+                                        has_any_id = true;
+
+                                        const vn = cur.peek() orelse return error.InvalidJson;
+                                        if (vn == '}') {
+                                            cur.pos += 1;
+                                            break;
+                                        }
+                                        if (vn != ',') return error.InvalidJson;
+                                        cur.pos += 1;
+                                    }
+                                } else {
+                                    cur.pos += 1;
+                                }
+                            } else if (std.mem.eql(u8, mk, "merges")) {
+                                const mc = cur.peek() orelse return error.InvalidJson;
+                                if (mc == 'n') {
+                                    try cur.skipValue();
+                                    merges_capture = null;
+                                } else if (mc == '[') {
+                                    merges_capture = try cur.captureMergesArray();
+                                } else {
+                                    try cur.skipValue();
+                                    return error.InvalidMerge;
+                                }
+                            } else {
+                                try cur.skipValue();
+                            }
+
+                            const mn = cur.peek() orelse return error.InvalidJson;
+                            if (mn == '}') {
+                                cur.pos += 1;
+                                break;
+                            }
+                            if (mn != ',') return error.InvalidJson;
+                            cur.pos += 1;
+                        }
+                    } else {
+                        cur.pos += 1;
+                    }
+                } else if (std.mem.eql(u8, top_key, "added_tokens")) {
+                    const ac = cur.peek() orelse return error.InvalidJson;
+                    if (ac == 'n') {
+                        try cur.skipValue();
+                    } else if (ac == '[') {
+                        cur.pos += 1;
+                        if (cur.peek() != ']') {
+                            while (true) {
+                                if (cur.peek() != '{') return error.InvalidAddedToken;
+                                cur.pos += 1;
+                                var a_id: ?u32 = null;
+                                var a_start: u32 = 0;
+                                var a_len: u32 = 0;
+                                var has_content = false;
+                                var a_special = false;
+                                if (cur.peek() != '}') {
+                                    while (true) {
+                                        const ak = try cur.parseStringSlice(allocator, &scratch);
+                                        try cur.expectByte(':');
+                                        if (std.mem.eql(u8, ak, "id")) {
+                                            a_id = (try cur.parseNonNegU32Value()) orelse return error.InvalidAddedToken;
+                                        } else if (std.mem.eql(u8, ak, "content")) {
+                                            if (cur.peek() != '"') return error.InvalidAddedToken;
+                                            a_start = @intCast(added_slab.items.len);
+                                            try cur.parseStringAppend(allocator, &added_slab);
+                                            a_len = @intCast(added_slab.items.len - a_start);
+                                            has_content = true;
+                                        } else if (std.mem.eql(u8, ak, "special")) {
+                                            const sc = cur.peek() orelse return error.InvalidJson;
+                                            if (sc == 't') {
+                                                try cur.skipValue();
+                                                a_special = true;
+                                            } else if (sc == 'f') {
+                                                try cur.skipValue();
+                                                a_special = false;
+                                            } else {
+                                                try cur.skipValue();
+                                                return error.InvalidAddedToken;
+                                            }
+                                        } else {
+                                            try cur.skipValue();
+                                        }
+                                        const an = cur.peek() orelse return error.InvalidJson;
+                                        if (an == '}') {
+                                            cur.pos += 1;
+                                            break;
+                                        }
+                                        if (an != ',') return error.InvalidJson;
+                                        cur.pos += 1;
+                                    }
+                                } else {
+                                    cur.pos += 1;
+                                }
+                                const id = a_id orelse return error.InvalidAddedToken;
+                                if (!has_content) return error.InvalidAddedToken;
+                                if (a_len == 0) return error.EmptyTokenPiece;
+                                if (!has_any_id or id > max_id) max_id = id;
+                                has_any_id = true;
+                                try added_raw.append(allocator, .{
+                                    .id = id,
+                                    .start = a_start,
+                                    .len = a_len,
+                                    .special = a_special,
+                                });
+                                const next_item = cur.peek() orelse return error.InvalidJson;
+                                if (next_item == ']') {
+                                    cur.pos += 1;
+                                    break;
+                                }
+                                if (next_item != ',') return error.InvalidJson;
+                                cur.pos += 1;
+                            }
+                        } else {
+                            cur.pos += 1;
+                        }
+                    } else {
+                        try cur.skipValue();
+                        return error.InvalidAddedToken;
+                    }
+                } else if (std.mem.eql(u8, top_key, "pre_tokenizer")) {
+                    try streamInspectPreTokenizer(&cur, allocator, &scratch, &pre_cfg);
+                } else if (std.mem.eql(u8, top_key, "bos_token_id")) {
+                    try parseSpecialFieldStream(&cur, allocator, &scratch, true, &bos_id_spec);
+                } else if (std.mem.eql(u8, top_key, "bos_token")) {
+                    try parseSpecialFieldStream(&cur, allocator, &scratch, false, &bos_tok_spec);
+                } else if (std.mem.eql(u8, top_key, "eos_token_id")) {
+                    try parseSpecialFieldStream(&cur, allocator, &scratch, true, &eos_id_spec);
+                } else if (std.mem.eql(u8, top_key, "eos_token")) {
+                    try parseSpecialFieldStream(&cur, allocator, &scratch, false, &eos_tok_spec);
+                } else if (std.mem.eql(u8, top_key, "pad_token_id")) {
+                    try parseSpecialFieldStream(&cur, allocator, &scratch, true, &pad_id_spec);
+                } else if (std.mem.eql(u8, top_key, "pad_token")) {
+                    try parseSpecialFieldStream(&cur, allocator, &scratch, false, &pad_tok_spec);
+                } else {
+                    try cur.skipValue();
+                }
+
+                const tn = cur.peek() orelse return error.InvalidJson;
+                if (tn == '}') {
+                    cur.pos += 1;
+                    break;
+                }
+                if (tn != ',') return error.InvalidJson;
+                cur.pos += 1;
             }
+        } else {
+            cur.pos += 1;
         }
+        cur.skipWs();
+        if (cur.pos != json_bytes.len) return error.InvalidJson;
 
-        const added_arr_opt: ?[]const std.json.Value = blk: {
-            const added_val = root.get("added_tokens") orelse break :blk null;
-            break :blk switch (added_val) {
-                .array => |a| a.items,
-                .null => null,
-                else => return error.InvalidAddedToken,
-            };
-        };
+        if (!seen_model) return error.InvalidFormat;
+        if (!seen_model_type or !model_type_bpe) return error.UnsupportedTokenizerModel;
+        if (!seen_vocab) return error.InvalidVocabulary;
+        if (vocab_count == 0 or !has_any_id) return error.EmptyVocabulary;
 
-        if (added_arr_opt) |added_items| {
-            for (added_items) |item| {
-                const aobj = switch (item) {
-                    .object => |o| o,
-                    else => return error.InvalidAddedToken,
-                };
-                const id = jsonIntToU32(aobj.get("id") orelse return error.InvalidAddedToken) orelse return error.InvalidAddedToken;
-                const content_val = aobj.get("content") orelse return error.InvalidAddedToken;
-                const content = switch (content_val) {
-                    .string => |s| s,
-                    else => return error.InvalidAddedToken,
-                };
-                if (content.len == 0) return error.EmptyTokenPiece;
-                if (!has_any_id or id > max_id) max_id = id;
-                has_any_id = true;
-                total_piece_bytes += content.len;
-            }
-        }
-
-        if (!has_any_id) return error.EmptyVocabulary;
         const vocab_size_u64 = @as(u64, max_id) + 1;
         const vocab_size = std.math.cast(usize, vocab_size_u64) orelse return error.InvalidVocabulary;
 
-        const piece_slab = try allocator.alloc(u8, total_piece_bytes);
+        // Append any added tokens missing from base vocab directly into `slab_list` before freezing `piece_slab`.
+        if (vocab_spans.items.len < vocab_size) {
+            const old_len = vocab_spans.items.len;
+            try vocab_spans.resize(allocator, vocab_size);
+            @memset(vocab_spans.items[old_len..], .{});
+        }
+        for (added_raw.items) |item| {
+            const content = added_slab.items[item.start .. item.start + item.len];
+            const existing = vocab_spans.items[item.id];
+            if (existing.len != 0) {
+                const prev = slab_list.items[existing.start .. existing.start + existing.len];
+                if (!std.mem.eql(u8, prev, content)) return error.DuplicateToken;
+            } else {
+                const new_start: u32 = @intCast(slab_list.items.len);
+                try slab_list.appendSlice(allocator, content);
+                vocab_spans.items[item.id] = .{ .start = new_start, .len = item.len };
+            }
+        }
+
+        // Verify contiguous 0..vocab_size-1 vocabulary with no missing IDs.
+        for (vocab_spans.items[0..vocab_size]) |sp| {
+            if (sp.len == 0) return error.InvalidVocabulary;
+        }
+
+        const piece_slab = try slab_list.toOwnedSlice(allocator);
         errdefer allocator.free(piece_slab);
-        var slab_cursor: usize = 0;
 
         const pieces = try allocator.alloc([]u8, vocab_size);
         errdefer allocator.free(pieces);
-        @memset(pieces, &.{});
 
         const is_special = try allocator.alloc(bool, vocab_size);
         errdefer allocator.free(is_special);
@@ -1192,68 +2358,30 @@ pub const BpeTokenizer = struct {
         errdefer allocator.free(is_added);
         @memset(is_added, false);
 
-        var piece_to_id: std.StringHashMapUnmanaged(u32) = .empty;
+        var piece_to_id = try PieceIndexTable.initCapacity(allocator, vocab_size);
         errdefer piece_to_id.deinit(allocator);
-        try piece_to_id.ensureTotalCapacity(allocator, @intCast(vocab_size));
 
-        // Populate base vocab into the single contiguous `piece_slab` (1 alloc vs 248K allocs).
-        {
-            var vit = vocab_obj.iterator();
-            while (vit.next()) |kv| {
-                const piece = kv.key_ptr.*;
-                const id = jsonIntToU32(kv.value_ptr.*).?;
-                if (pieces[id].len != 0) return error.DuplicateToken;
-                const dst = piece_slab[slab_cursor .. slab_cursor + piece.len];
-                @memcpy(dst, piece);
-                slab_cursor += piece.len;
-                pieces[id] = dst;
-                const gop = piece_to_id.getOrPutAssumeCapacity(dst);
-                if (gop.found_existing) return error.DuplicateToken;
-                gop.value_ptr.* = id;
+        for (0..vocab_size) |id| {
+            const sp = vocab_spans.items[id];
+            const piece = piece_slab[sp.start .. sp.start + sp.len];
+            pieces[id] = piece;
+            if (piece_to_id.putCheckDuplicate(pieces, piece, @intCast(id))) |prev_id| {
+                if (prev_id != @as(u32, @intCast(id))) return error.DuplicateToken;
             }
         }
 
-        // Populate added_tokens.
         var added_list: std.ArrayList(AddedToken) = .empty;
         errdefer added_list.deinit(allocator);
-
-        if (added_arr_opt) |added_items| {
-            for (added_items) |item| {
-                const aobj = item.object;
-                const id = jsonIntToU32(aobj.get("id").?).?;
-                const content = aobj.get("content").?.string;
-                const special: bool = if (aobj.get("special")) |sv| switch (sv) {
-                    .bool => |b| b,
-                    else => return error.InvalidAddedToken,
-                } else false;
-
-                if (pieces[id].len != 0) {
-                    if (!std.mem.eql(u8, pieces[id], content)) return error.DuplicateToken;
-                } else {
-                    const dst = piece_slab[slab_cursor .. slab_cursor + content.len];
-                    @memcpy(dst, content);
-                    slab_cursor += content.len;
-                    pieces[id] = dst;
-                    const gop = try piece_to_id.getOrPut(allocator, dst);
-                    if (gop.found_existing and gop.value_ptr.* != id) return error.DuplicateToken;
-                    gop.value_ptr.* = id;
-                }
-
-                if (special) is_special[id] = true;
-                if (!is_added[id]) {
-                    is_added[id] = true;
-                    try added_list.append(allocator, .{
-                        .id = id,
-                        .content = pieces[id],
-                        .special = special,
-                    });
-                }
+        for (added_raw.items) |item| {
+            if (item.special) is_special[item.id] = true;
+            if (!is_added[item.id]) {
+                is_added[item.id] = true;
+                try added_list.append(allocator, .{
+                    .id = item.id,
+                    .content = pieces[item.id],
+                    .special = item.special,
+                });
             }
-        }
-
-        // Verify contiguous 0..vocab_size-1 vocabulary with no missing IDs.
-        for (pieces) |p| {
-            if (p.len == 0) return error.InvalidVocabulary;
         }
 
         // Sort added tokens by first byte then longest-first and build 256-entry dispatch buckets.
@@ -1288,88 +2416,28 @@ pub const BpeTokenizer = struct {
         for (0..256) |b| {
             var utf8_buf: [4]u8 = undefined;
             const s = byteToUtf8(@intCast(b), &utf8_buf);
-            byte_token_ids[b] = piece_to_id.get(s);
+            byte_token_ids[b] = piece_to_id.get(pieces, s);
         }
 
-        // Parse BPE merges (supporting both "a b" string format and ["a", "b"] array format).
-        var merges: std.HashMapUnmanaged(u64, MergeTarget, PairHashContext, std.hash_map.default_max_load_percentage) = .empty;
+        // Parse & resolve BPE merges in parallel into the compact flat power-of-2 MergeTable.
+        var merges: MergeTable = if (merges_capture) |*mcap|
+            try parseMergesParallel(allocator, &piece_to_id, pieces, mcap)
+        else
+            .{};
         errdefer merges.deinit(allocator);
 
-        if (model_obj.get("merges")) |merges_val| {
-            const merges_arr = switch (merges_val) {
-                .array => |a| a,
-                .null => null,
-                else => return error.InvalidMerge,
-            };
-            if (merges_arr) |arr| {
-                try merges.ensureTotalCapacity(allocator, @intCast(arr.items.len));
-                var concat_buf: std.ArrayList(u8) = .empty;
-                defer concat_buf.deinit(allocator);
-                var stack_concat: [256]u8 = undefined;
-
-                for (arr.items, 0..) |entry, rank_usize| {
-                    var left_str: []const u8 = undefined;
-                    var right_str: []const u8 = undefined;
-
-                    switch (entry) {
-                        .string => |line| {
-                            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return error.InvalidMerge;
-                            if (sp == 0 or sp + 1 >= line.len) return error.InvalidMerge;
-                            if (std.mem.indexOfScalarPos(u8, line, sp + 1, ' ') != null) return error.InvalidMerge;
-                            left_str = line[0..sp];
-                            right_str = line[sp + 1 ..];
-                        },
-                        .array => |pair| {
-                            if (pair.items.len != 2) return error.InvalidMerge;
-                            left_str = switch (pair.items[0]) {
-                                .string => |s| s,
-                                else => return error.InvalidMerge,
-                            };
-                            right_str = switch (pair.items[1]) {
-                                .string => |s| s,
-                                else => return error.InvalidMerge,
-                            };
-                            if (left_str.len == 0 or right_str.len == 0) return error.InvalidMerge;
-                        },
-                        else => return error.InvalidMerge,
-                    }
-
-                    const left_id = piece_to_id.get(left_str) orelse continue;
-                    const right_id = piece_to_id.get(right_str) orelse continue;
-
-                    const total_len = left_str.len + right_str.len;
-                    const merged_key: []const u8 = if (total_len <= stack_concat.len) blk: {
-                        @memcpy(stack_concat[0..left_str.len], left_str);
-                        @memcpy(stack_concat[left_str.len..total_len], right_str);
-                        break :blk stack_concat[0..total_len];
-                    } else blk: {
-                        concat_buf.clearRetainingCapacity();
-                        try concat_buf.appendSlice(allocator, left_str);
-                        try concat_buf.appendSlice(allocator, right_str);
-                        break :blk concat_buf.items;
-                    };
-                    const merged_id = piece_to_id.get(merged_key) orelse continue;
-
-                    const key = packPair(left_id, right_id);
-                    const gop = merges.getOrPutAssumeCapacity(key);
-                    if (!gop.found_existing) {
-                        gop.value_ptr.* = .{
-                            .rank = @intCast(rank_usize),
-                            .merged_id = merged_id,
-                        };
-                    }
-                }
-            }
-        }
-
-        // Inspect pre_tokenizer metadata if present.
-        var pre_cfg = PreTokenizerConfig{};
-        if (root.get("pre_tokenizer")) |pt_val| {
-            inspectPreTokenizer(pt_val, &pre_cfg);
-        }
-
-        // Detect bos/eos/pad special tokens and apply explicit overrides.
-        var specials = try detectSpecialTokens(root, &piece_to_id, vocab_size);
+        // Resolve bos/eos/pad special tokens and apply explicit overrides.
+        var specials = try resolveSpecialsFromSpecs(
+            bos_id_spec,
+            bos_tok_spec,
+            eos_id_spec,
+            eos_tok_spec,
+            pad_id_spec,
+            pad_tok_spec,
+            &piece_to_id,
+            pieces,
+            vocab_size,
+        );
         if (special_override.bos_id) |id| {
             if (id >= vocab_size) return error.InvalidSpecialTokenId;
             specials.bos_id = id;
@@ -1387,6 +2455,26 @@ pub const BpeTokenizer = struct {
         if (specials.eos_id) |id| is_special[id] = true;
         if (specials.pad_id) |id| is_special[id] = true;
 
+        // Pre-decode all token pieces into a compact contiguous byte slab for O(1) zero-alloc detokenization.
+        const decoded_offsets = try allocator.alloc(u32, vocab_size + 1);
+        errdefer allocator.free(decoded_offsets);
+        var decoded_list: std.ArrayList(u8) = .empty;
+        errdefer decoded_list.deinit(allocator);
+        try decoded_list.ensureTotalCapacity(allocator, piece_slab.len);
+
+        for (0..vocab_size) |id| {
+            decoded_offsets[id] = @intCast(decoded_list.items.len);
+            const piece = pieces[id];
+            if (is_added[id] or is_special[id]) {
+                decoded_list.appendSliceAssumeCapacity(piece);
+            } else {
+                appendDecodedPieceAssumeCapacity(&decoded_list, piece);
+            }
+        }
+        decoded_offsets[vocab_size] = @intCast(decoded_list.items.len);
+        const decoded_slab = try decoded_list.toOwnedSlice(allocator);
+        errdefer allocator.free(decoded_slab);
+
         const shared_cache = try allocator.create(EncodeWordCache);
         errdefer allocator.destroy(shared_cache);
         shared_cache.* = .{};
@@ -1395,6 +2483,8 @@ pub const BpeTokenizer = struct {
             .allocator = allocator,
             .piece_slab = piece_slab,
             .pieces = pieces,
+            .decoded_slab = decoded_slab,
+            .decoded_offsets = decoded_offsets,
             .piece_to_id = piece_to_id,
             .is_special = is_special,
             .is_added = is_added,
@@ -1409,6 +2499,98 @@ pub const BpeTokenizer = struct {
             .pre_tokenizer = pre_cfg,
             .shared_cache = shared_cache,
         };
+    }
+
+    fn resolveSingleSpecialSpec(
+        id_spec: ParsedSpecialSpec,
+        tok_spec: ParsedSpecialSpec,
+        piece_to_id: *const PieceIndexTable,
+        pieces: []const []u8,
+        vocab_size: usize,
+    ) BpeLoadError!?u32 {
+        switch (id_spec) {
+            .invalid_id => return error.InvalidSpecialTokenId,
+            .id => |id| {
+                if (id >= vocab_size) return error.InvalidSpecialTokenId;
+                return id;
+            },
+            .none, .name => {},
+        }
+        return switch (tok_spec) {
+            .none => null,
+            .invalid_id => error.InvalidSpecialTokenId,
+            .id => |id| if (id >= vocab_size) error.InvalidSpecialTokenId else id,
+            .name => |s| piece_to_id.get(pieces, s),
+        };
+    }
+
+    fn resolveSpecialsFromSpecs(
+        bos_id_spec: ParsedSpecialSpec,
+        bos_tok_spec: ParsedSpecialSpec,
+        eos_id_spec: ParsedSpecialSpec,
+        eos_tok_spec: ParsedSpecialSpec,
+        pad_id_spec: ParsedSpecialSpec,
+        pad_tok_spec: ParsedSpecialSpec,
+        piece_to_id: *const PieceIndexTable,
+        pieces: []const []u8,
+        vocab_size: usize,
+    ) BpeLoadError!SpecialTokens {
+        var specials = SpecialTokens{
+            .bos_id = try resolveSingleSpecialSpec(bos_id_spec, bos_tok_spec, piece_to_id, pieces, vocab_size),
+            .eos_id = try resolveSingleSpecialSpec(eos_id_spec, eos_tok_spec, piece_to_id, pieces, vocab_size),
+            .pad_id = try resolveSingleSpecialSpec(pad_id_spec, pad_tok_spec, piece_to_id, pieces, vocab_size),
+        };
+
+        const bos_candidates = [_][]const u8{
+            "<|begin_of_text|>",
+            "<s>",
+            "<bos>",
+            "<|bos|>",
+            "<|startoftext|>",
+            "<|endoftext|>",
+            "<|im_start|>",
+        };
+        const eos_candidates = [_][]const u8{
+            "<|end_of_text|>",
+            "<|eot_id|>",
+            "</s>",
+            "<eos>",
+            "<|eos|>",
+            "<|endoftext|>",
+            "<|im_end|>",
+        };
+        const pad_candidates = [_][]const u8{
+            "<|pad|>",
+            "<pad>",
+            "[PAD]",
+            "<|finetune_right_pad_id|>",
+        };
+
+        if (specials.bos_id == null) {
+            for (bos_candidates) |name| {
+                if (piece_to_id.get(pieces, name)) |id| {
+                    specials.bos_id = id;
+                    break;
+                }
+            }
+        }
+        if (specials.eos_id == null) {
+            for (eos_candidates) |name| {
+                if (piece_to_id.get(pieces, name)) |id| {
+                    specials.eos_id = id;
+                    break;
+                }
+            }
+        }
+        if (specials.pad_id == null) {
+            for (pad_candidates) |name| {
+                if (piece_to_id.get(pieces, name)) |id| {
+                    specials.pad_id = id;
+                    break;
+                }
+            }
+        }
+        return specials;
     }
 
     pub fn openFile(
@@ -1440,10 +2622,14 @@ pub const BpeTokenizer = struct {
         self.allocator.free(self.added_tokens);
         self.allocator.free(self.is_added);
         self.allocator.free(self.is_special);
+        self.allocator.free(self.decoded_offsets);
+        self.allocator.free(self.decoded_slab);
         self.allocator.free(self.pieces);
         self.allocator.free(self.piece_slab);
         self.piece_slab = &.{};
         self.pieces = &.{};
+        self.decoded_slab = &.{};
+        self.decoded_offsets = &.{};
         self.is_special = &.{};
         self.is_added = &.{};
         self.added_tokens = &.{};
@@ -1486,7 +2672,7 @@ pub const BpeTokenizer = struct {
                 if (std.mem.eql(u8, tok.content, text)) return tok.id;
             }
         }
-        return self.piece_to_id.get(text);
+        return self.piece_to_id.get(self.pieces, text);
     }
 
     pub fn tokenPiece(self: *const BpeTokenizer, id: u32) TokenizerError![]const u8 {
@@ -1538,9 +2724,13 @@ pub const BpeTokenizer = struct {
         var scratch: EncodeScratch = .{};
         defer scratch.deinit(allocator);
 
+        var local_entries: [LocalWordCache.LARGE_SIZE]LocalWordCache.Entry = undefined;
         var local_cache_storage: LocalWordCache = undefined;
-        const local_cache: ?*LocalWordCache = if (text.len >= 256) blk: {
-            local_cache_storage.initInto(text);
+        const local_cache: ?*LocalWordCache = if (text.len >= 1024) blk: {
+            local_cache_storage = LocalWordCache.initSlice(text, &local_entries);
+            break :blk &local_cache_storage;
+        } else if (text.len >= 64) blk: {
+            local_cache_storage = LocalWordCache.initSlice(text, local_entries[0..LocalWordCache.SMALL_SIZE]);
             break :blk &local_cache_storage;
         } else null;
 
@@ -1591,9 +2781,13 @@ pub const BpeTokenizer = struct {
         var scratch: EncodeScratch = .{};
         defer scratch.deinit(allocator);
 
+        var local_entries: [LocalWordCache.LARGE_SIZE]LocalWordCache.Entry = undefined;
         var local_cache_storage: LocalWordCache = undefined;
-        const local_cache: ?*LocalWordCache = if (text.len >= 256) blk: {
-            local_cache_storage.initInto(text);
+        const local_cache: ?*LocalWordCache = if (text.len >= 1024) blk: {
+            local_cache_storage = LocalWordCache.initSlice(text, &local_entries);
+            break :blk &local_cache_storage;
+        } else if (text.len >= 64) blk: {
+            local_cache_storage = LocalWordCache.initSlice(text, local_entries[0..LocalWordCache.SMALL_SIZE]);
             break :blk &local_cache_storage;
         } else null;
 
@@ -1627,9 +2821,13 @@ pub const BpeTokenizer = struct {
         var scratch: EncodeScratch = .{};
         defer scratch.deinit(allocator);
 
+        var local_entries: [LocalWordCache.LARGE_SIZE]LocalWordCache.Entry = undefined;
         var local_cache_storage: LocalWordCache = undefined;
-        const local_cache: ?*LocalWordCache = if (text.len >= 256) blk: {
-            local_cache_storage.initInto(text);
+        const local_cache: ?*LocalWordCache = if (text.len >= 1024) blk: {
+            local_cache_storage = LocalWordCache.initSlice(text, &local_entries);
+            break :blk &local_cache_storage;
+        } else if (text.len >= 64) blk: {
+            local_cache_storage = LocalWordCache.initSlice(text, local_entries[0..LocalWordCache.SMALL_SIZE]);
             break :blk &local_cache_storage;
         } else null;
 
@@ -1827,7 +3025,7 @@ pub const BpeTokenizer = struct {
         }
     }
 
-    const PARALLEL_ENCODE_MIN_BYTES: usize = 16 * 1024;
+    const PARALLEL_ENCODE_MIN_BYTES: usize = 64 * 1024;
     const PARALLEL_ENCODE_MAX_THREADS: usize = 6;
 
     /// Returns true iff splitting a plain BPE segment at `cut` (`0 < cut < segment.len`) is
@@ -1890,8 +3088,8 @@ pub const BpeTokenizer = struct {
             }
             var scratch: EncodeScratch = .{};
             defer scratch.deinit(alloc);
-            var local_cache_storage: LocalWordCache = undefined;
-            local_cache_storage.initInto(self.segment);
+            var local_entries: [LocalWordCache.LARGE_SIZE]LocalWordCache.Entry = undefined;
+            var local_cache_storage = LocalWordCache.initSlice(self.segment, &local_entries);
             self.tok.encodePlainSegmentSerial(
                 alloc,
                 self.segment,
@@ -2388,6 +3586,17 @@ pub const BpeTokenizer = struct {
         }
     }
 
+    /// O(1) zero-allocation lookup of the pre-decoded UTF-8/raw byte slice for a single token ID.
+    pub inline fn decodeTokenSlice(
+        self: *const BpeTokenizer,
+        id: u32,
+        skip_special: bool,
+    ) TokenizerError![]const u8 {
+        if (id >= self.pieces.len) return error.TokenIdOutOfRange;
+        if (skip_special and self.is_special[id]) return &.{};
+        return self.decoded_slab[self.decoded_offsets[id]..self.decoded_offsets[id + 1]];
+    }
+
     /// Zero-allocation helper decoding a single token ID into a caller-reusable buffer
     /// (preserves special/added token bytes; used by `VocabByteTable.init`).
     pub fn decodeSingleTokenInto(
@@ -2396,16 +3605,37 @@ pub const BpeTokenizer = struct {
         allocator: std.mem.Allocator,
         out: *std.ArrayList(u8),
     ) (TokenizerError || std.mem.Allocator.Error)![]const u8 {
-        if (id >= self.pieces.len) return error.TokenIdOutOfRange;
+        const bytes = try self.decodeTokenSlice(id, false);
         out.clearRetainingCapacity();
-        const piece = self.pieces[id];
-        try out.ensureTotalCapacity(allocator, piece.len);
-        if (self.is_added[id] or self.is_special[id]) {
-            out.appendSliceAssumeCapacity(piece);
-            return out.items;
-        }
-        appendDecodedPieceAssumeCapacity(out, piece);
+        try out.ensureTotalCapacity(allocator, bytes.len);
+        out.appendSliceAssumeCapacity(bytes);
         return out.items;
+    }
+
+    /// Appends decoded bytes for `ids` into caller-owned `out` using exact-size pre-allocation
+    /// over the pre-decoded byte slab (zero per-token UTF-8/byte-level unmapping).
+    pub fn decodeInto(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        ids: []const u32,
+        opts: DecodeOptions,
+        out: *std.ArrayList(u8),
+    ) (TokenizerError || std.mem.Allocator.Error)!void {
+        var total_bytes: usize = 0;
+        const vocab_len = self.pieces.len;
+        const offsets = self.decoded_offsets;
+        for (ids) |id| {
+            if (id >= vocab_len) return error.TokenIdOutOfRange;
+            if (opts.skip_special_tokens and self.is_special[id]) continue;
+            total_bytes += offsets[id + 1] - offsets[id];
+        }
+
+        try out.ensureUnusedCapacity(allocator, total_bytes);
+        const slab = self.decoded_slab;
+        for (ids) |id| {
+            if (opts.skip_special_tokens and self.is_special[id]) continue;
+            out.appendSliceAssumeCapacity(slab[offsets[id]..offsets[id + 1]]);
+        }
     }
 
     pub fn decode(
@@ -2422,130 +3652,14 @@ pub const BpeTokenizer = struct {
         ids: []const u32,
         opts: DecodeOptions,
     ) (TokenizerError || std.mem.Allocator.Error)![]u8 {
-        var max_out: usize = 0;
-        const vocab_len = self.pieces.len;
-        for (ids) |id| {
-            if (id >= vocab_len) return error.TokenIdOutOfRange;
-            if (opts.skip_special_tokens and self.is_special[id]) continue;
-            max_out += self.pieces[id].len;
-        }
-
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.ensureTotalCapacity(allocator, max_out);
-
-        for (ids) |id| {
-            if (opts.skip_special_tokens and self.is_special[id]) continue;
-            const piece = self.pieces[id];
-            if (self.is_added[id] or self.is_special[id]) {
-                out.appendSliceAssumeCapacity(piece);
-                continue;
-            }
-            appendDecodedPieceAssumeCapacity(&out, piece);
-        }
-
+        try self.decodeInto(allocator, ids, opts, &out);
         return out.toOwnedSlice(allocator);
     }
 };
 
-fn resolveSpecialField(
-    root: std.json.ObjectMap,
-    field_name: []const u8,
-    id_field_name: []const u8,
-    piece_to_id: *const std.StringHashMapUnmanaged(u32),
-    vocab_size: usize,
-) BpeLoadError!?u32 {
-    if (root.get(id_field_name)) |val| {
-        if (val != .null) {
-            const id = jsonIntToU32(val) orelse return error.InvalidSpecialTokenId;
-            if (id >= vocab_size) return error.InvalidSpecialTokenId;
-            return id;
-        }
-    }
-    const val = root.get(field_name) orelse return null;
-    return switch (val) {
-        .null => null,
-        .string => |s| piece_to_id.get(s),
-        .integer => blk: {
-            const id = jsonIntToU32(val) orelse return error.InvalidSpecialTokenId;
-            if (id >= vocab_size) return error.InvalidSpecialTokenId;
-            break :blk id;
-        },
-        .object => |obj| blk: {
-            if (obj.get("content")) |cv| {
-                if (cv == .string) break :blk piece_to_id.get(cv.string);
-            }
-            break :blk null;
-        },
-        else => null,
-    };
-}
-
-fn detectSpecialTokens(
-    root: std.json.ObjectMap,
-    piece_to_id: *const std.StringHashMapUnmanaged(u32),
-    vocab_size: usize,
-) BpeLoadError!SpecialTokens {
-    var specials = SpecialTokens{
-        .bos_id = try resolveSpecialField(root, "bos_token", "bos_token_id", piece_to_id, vocab_size),
-        .eos_id = try resolveSpecialField(root, "eos_token", "eos_token_id", piece_to_id, vocab_size),
-        .pad_id = try resolveSpecialField(root, "pad_token", "pad_token_id", piece_to_id, vocab_size),
-    };
-
-    const bos_candidates = [_][]const u8{
-        "<|begin_of_text|>",
-        "<s>",
-        "<bos>",
-        "<|bos|>",
-        "<|startoftext|>",
-        "<|endoftext|>",
-        "<|im_start|>",
-    };
-    const eos_candidates = [_][]const u8{
-        "<|end_of_text|>",
-        "<|eot_id|>",
-        "</s>",
-        "<eos>",
-        "<|eos|>",
-        "<|endoftext|>",
-        "<|im_end|>",
-    };
-    const pad_candidates = [_][]const u8{
-        "<|pad|>",
-        "<pad>",
-        "[PAD]",
-        "<|finetune_right_pad_id|>",
-    };
-
-    if (specials.bos_id == null) {
-        for (bos_candidates) |name| {
-            if (piece_to_id.get(name)) |id| {
-                specials.bos_id = id;
-                break;
-            }
-        }
-    }
-    if (specials.eos_id == null) {
-        for (eos_candidates) |name| {
-            if (piece_to_id.get(name)) |id| {
-                specials.eos_id = id;
-                break;
-            }
-        }
-    }
-    if (specials.pad_id == null) {
-        for (pad_candidates) |name| {
-            if (piece_to_id.get(name)) |id| {
-                specials.pad_id = id;
-                break;
-            }
-        }
-    }
-
-    return specials;
-}
-
-test "bpe_tokenizer: parallel >=16KiB encode parity, >4 added first-bytes & clock partial eviction" {
+test "bpe_tokenizer: streaming zero-DOM load, flat merge table, pre-decoded slab, parallel >=64KiB encode" {
     const allocator = std.testing.allocator;
 
     // Build a valid byte-level BPE tokenizer JSON with all 256 single-byte tokens,
@@ -2590,22 +3704,33 @@ test "bpe_tokenizer: parallel >=16KiB encode parity, >4 added first-bytes & cloc
     var bpe = try BpeTokenizer.initFromJsonBytes(allocator, json_buf.items);
     defer bpe.deinit();
     try std.testing.expect(bpe.added_first_byte_count > 8);
+    try std.testing.expectEqualStrings("hello", try bpe.decodeTokenSlice(259, true));
+    try std.testing.expectEqualStrings("", try bpe.decodeTokenSlice(266, true));
+    try std.testing.expectEqualStrings("<|im_start|>", try bpe.decodeTokenSlice(266, false));
 
-    // Construct a >24 KiB prompt with prose, contractions, JSON, newlines, and added tokens.
+    // Construct a >68 KiB prompt with prose, contractions, JSON, newlines, and added tokens.
     var prompt: std.ArrayList(u8) = .empty;
     defer prompt.deinit(allocator);
-    for (0..320) |i| {
+    for (0..1100) |i| {
         if (i % 40 == 0) try prompt.appendSlice(allocator, "<|im_start|>user\n");
         if (i % 53 == 0) try prompt.appendSlice(allocator, "[INST]{SYS}|SEP|#TAG#@USR@$END$%BOS%~EOS~");
         try prompt.appendSlice(allocator, "hello world! it's the quick brown fox 123456 {\"key\":\"value\",\"n\":42}\n");
     }
-    try std.testing.expect(prompt.items.len >= 24 * 1024);
+    try std.testing.expect(prompt.items.len >= 68 * 1024);
 
     const par_ids = try bpe.encode(allocator, prompt.items);
     defer allocator.free(par_ids);
     const ref_ids = try bpe.encodeUncached(allocator, prompt.items);
     defer allocator.free(ref_ids);
     try std.testing.expectEqualSlices(u32, ref_ids, par_ids);
+
+    // Verify decodeInto parity with decodeWithOptions.
+    const dec_owned = try bpe.decodeWithOptions(allocator, par_ids[0..64], .{ .skip_special_tokens = true });
+    defer allocator.free(dec_owned);
+    var dec_buf: std.ArrayList(u8) = .empty;
+    defer dec_buf.deinit(allocator);
+    try bpe.decodeInto(allocator, par_ids[0..64], .{ .skip_special_tokens = true }, &dec_buf);
+    try std.testing.expectEqualStrings(dec_owned, dec_buf.items);
 
     // Exercise clock partial eviction in `EncodeWordCache` directly.
     var shard_cache = EncodeWordCache{};
@@ -2617,7 +3742,6 @@ test "bpe_tokenizer: parallel >=16KiB encode parity, >4 added first-bytes & cloc
 
     var tmp_ids: std.ArrayList(u32) = .empty;
     defer tmp_ids.deinit(allocator);
-    // Mark `hot_word` and 150 warm words referenced so clock eviction retains them while dropping cold 1-shot words.
     var inserted: usize = 0;
     var n: usize = 0;
     const target_shard = (hot_h >> 16) & (WORD_CACHE_SHARDS - 1);
@@ -2632,17 +3756,59 @@ test "bpe_tokenizer: parallel >=16KiB encode parity, >4 added first-bytes & cloc
             tmp_ids.clearRetainingCapacity();
             try std.testing.expect(try shard_cache.lookupAndAppend(w, wh, allocator, &tmp_ids));
         }
-        if (inserted == WORD_CACHE_SHARD_MAX_ENTRIES - 1) {
+        if (inserted == WORD_CACHE_SHARD_MAX_ENTRIES - 2) {
             tmp_ids.clearRetainingCapacity();
             try std.testing.expect(try shard_cache.lookupAndAppend(hot_word, hot_h, allocator, &tmp_ids));
         }
         inserted += 1;
     }
-    // Verify the shard retained surviving hot entries instead of wiping all 2048 entries!
-    const shard = shard_cache.shardForHash(hot_h);
-    try std.testing.expect(shard.slots.items.len >= 151);
-    try std.testing.expect(shard.slots.items.len < WORD_CACHE_SHARD_MAX_ENTRIES);
+    try std.testing.expect(shard_cache.shardForHash(hot_h).slots.items.len >= 151);
+    try std.testing.expect(shard_cache.shardForHash(hot_h).slots.items.len < WORD_CACHE_SHARD_MAX_ENTRIES);
     tmp_ids.clearRetainingCapacity();
     try std.testing.expect(try shard_cache.lookupAndAppend(hot_word, hot_h, allocator, &tmp_ids));
     try std.testing.expectEqualSlices(u32, &hot_toks, tmp_ids.items);
+}
+
+test "bpe_tokenizer: PieceIndexTable, pair-array merges, and JSON unicode escapes" {
+    const allocator = std.testing.allocator;
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(allocator);
+    try json_buf.appendSlice(allocator, "{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    for (0..256) |b| {
+        var ubuf: [4]u8 = undefined;
+        const enc_b = byteToUtf8(@intCast(b), &ubuf);
+        if (b > 0) try json_buf.append(allocator, ',');
+        try json_buf.append(allocator, '"');
+        for (enc_b) |ch| {
+            switch (ch) {
+                '"' => try json_buf.appendSlice(allocator, "\\\""),
+                '\\' => try json_buf.appendSlice(allocator, "\\\\"),
+                else => try json_buf.append(allocator, ch),
+            }
+        }
+        var id_buf: [16]u8 = undefined;
+        try json_buf.appendSlice(allocator, std.fmt.bufPrint(&id_buf, "\":{d}", .{b}) catch unreachable);
+    }
+    // Include \u0120 (Ġ = GPT-2 encoded space) and surrogate-pair emoji in vocab, plus ["a","b"] array merges.
+    try json_buf.appendSlice(allocator,
+        \\,"\u0120hi":256,"\u0120h":257,"hi":258,"\uD83D\uDE00":259
+        \\},"merges":[
+        \\["\u0120","h"],
+        \\["\u0120h","i"],
+        \\["h","i"]
+        \\]}}
+    );
+
+    var bpe = try BpeTokenizer.initFromJsonBytes(allocator, json_buf.items);
+    defer bpe.deinit();
+
+    try std.testing.expectEqual(@as(usize, 260), bpe.vocabSize());
+    try std.testing.expectEqual(@as(usize, 3), bpe.mergeCount());
+    try std.testing.expectEqual(@as(?u32, 256), bpe.piece_to_id.get(bpe.pieces, "\xC4\xA0hi"));
+    try std.testing.expectEqual(@as(?u32, 259), bpe.piece_to_id.get(bpe.pieces, "\xF0\x9F\x98\x80"));
+
+    const ids = try bpe.encode(allocator, " hi");
+    defer allocator.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{256}, ids);
+    try std.testing.expectEqualStrings(" hi", try bpe.decodeTokenSlice(256, true));
 }

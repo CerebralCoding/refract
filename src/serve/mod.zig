@@ -3,6 +3,7 @@ pub const template = @import("template.zig");
 pub const tool_parser = @import("tool_parser.zig");
 pub const json_mask = @import("json_mask.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
+pub const vision_cache = @import("vision_cache.zig");
 pub const auth = @import("auth.zig");
 pub const metrics = @import("metrics.zig");
 pub const q38p_backend = @import("q38p_backend.zig");
@@ -48,6 +49,10 @@ pub const PrefixCacheConfig = prefix_cache.PrefixCacheConfig;
 pub const PrefixCacheStats = prefix_cache.PrefixCacheStats;
 pub const PrefixMatch = prefix_cache.PrefixMatch;
 pub const CoarsePrefixCache = prefix_cache.CoarsePrefixCache;
+
+pub const VisionCacheKey = vision_cache.VisionCacheKey;
+pub const CachedVisionEmbed = vision_cache.CachedVisionEmbed;
+pub const VisionEmbedCache = vision_cache.VisionEmbedCache;
 
 pub const AuthConfig = auth.AuthConfig;
 pub const AuthState = auth.AuthState;

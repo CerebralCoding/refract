@@ -14,6 +14,7 @@ const jinja = @import("jinja.zig");
 const tool_parser = @import("tool_parser.zig");
 const json_mask = @import("json_mask.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
+const vision_cache_mod = @import("vision_cache.zig");
 const auth_mod = @import("auth.zig");
 const metrics_mod = @import("metrics.zig");
 const q38p_backend = @import("q38p_backend.zig");
@@ -28,6 +29,7 @@ pub const MAX_ALLOWED_MAX_TOKENS: usize = 131_072;
 pub const MAX_JSON_BODY_DEPTH: usize = 4096;
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 pub const DEFAULT_STALL_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_CLIENT_RECV_TIMEOUT_SEC: i64 = 300;
 pub const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 5_000;
 pub const DEFAULT_EOF_DRAIN_TIMEOUT_MS: u64 = 50;
 
@@ -125,12 +127,17 @@ const GenerationJob = struct {
     think_budget: ?q38p_backend.ThinkBudgetConfig = null,
     think_open_token_id: ?u32 = null,
     think_close_tokens: []u32 = &.{},
+    stop_token_ids: []u32 = &.{},
 
     // Optional decoded multimodal image tensors + segments owned by this job.
     image_tensors: []core.HostTensor = &.{},
     multimodal_segments: []vision.PromptSegment = &.{},
     q38p_images: []qwen38.PreprocessedImage = &.{},
+    q38p_preencoded: []qwen38.EncodedImageResult = &.{},
     muse_images: []muse.MusePreprocessedImage = &.{},
+    muse_preencoded: []?[]f32 = &.{},
+    muse_preencoded_views: []?[]const f32 = &.{},
+    image_cache_keys: []?vision_cache_mod.VisionCacheKey = &.{},
     // Optional prompt text tail for Qwen4 suffix diff/JSON shadow indexing.
     shadow_prompt_tail: []u8 = &.{},
 
@@ -162,14 +169,23 @@ const GenerationJob = struct {
     fn deinit(self: *GenerationJob) void {
         if (self.mask) |*m| m.deinit();
         if (self.think_close_tokens.len > 0) self.allocator.free(self.think_close_tokens);
+        if (self.stop_token_ids.len > 0) self.allocator.free(self.stop_token_ids);
         if (self.captured_snapshot) |*snap| snap.deinit();
         if (self.multimodal_segments.len > 0) self.allocator.free(self.multimodal_segments);
         for (self.image_tensors) |*t| t.deinit();
         if (self.image_tensors.len > 0) self.allocator.free(self.image_tensors);
         for (self.q38p_images) |*qi| qi.deinit();
         if (self.q38p_images.len > 0) self.allocator.free(self.q38p_images);
+        for (self.q38p_preencoded) |*qe| qe.deinit();
+        if (self.q38p_preencoded.len > 0) self.allocator.free(self.q38p_preencoded);
         for (self.muse_images) |*mi| mi.deinit();
         if (self.muse_images.len > 0) self.allocator.free(self.muse_images);
+        for (self.muse_preencoded) |me_opt| {
+            if (me_opt) |me| self.allocator.free(me);
+        }
+        if (self.muse_preencoded.len > 0) self.allocator.free(self.muse_preencoded);
+        if (self.muse_preencoded_views.len > 0) self.allocator.free(self.muse_preencoded_views);
+        if (self.image_cache_keys.len > 0) self.allocator.free(self.image_cache_keys);
         if (self.shadow_prompt_tail.len > 0) self.allocator.free(self.shadow_prompt_tail);
         if (self.prompt.len > 0) self.allocator.free(self.prompt);
         self.tokens.deinit(self.allocator);
@@ -384,6 +400,7 @@ pub const RefractServer = struct {
     tokenizer: *const model.Tokenizer,
     vocab_table: json_mask.VocabByteTable,
     schema_cache: json_mask.CompiledSchemaCache,
+    vision_cache: vision_cache_mod.VisionEmbedCache,
     specials: template.SpecialTokenIds,
     think_open_token_id: ?u32,
     think_close_token_id: ?u32,
@@ -459,6 +476,7 @@ pub const RefractServer = struct {
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
+            .vision_cache = vision_cache_mod.VisionEmbedCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -501,6 +519,7 @@ pub const RefractServer = struct {
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
+            .vision_cache = vision_cache_mod.VisionEmbedCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -555,6 +574,7 @@ pub const RefractServer = struct {
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
+            .vision_cache = vision_cache_mod.VisionEmbedCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -597,6 +617,7 @@ pub const RefractServer = struct {
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
+            .vision_cache = vision_cache_mod.VisionEmbedCache.init(allocator),
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .think_open_token_id = tokenizer.lookupTokenId("<think>"),
             .think_close_token_id = tokenizer.lookupTokenId("</think>"),
@@ -610,6 +631,7 @@ pub const RefractServer = struct {
     pub fn deinit(self: *RefractServer) void {
         self.stop();
         self.auth.deinit();
+        self.vision_cache.deinit();
         self.schema_cache.deinit();
         self.vocab_table.deinit();
         self.inbox.deinit(self.allocator);
@@ -734,6 +756,14 @@ pub const RefractServer = struct {
                     @sizeOf(c_int),
                 );
             }
+            const rcv_tv = std.c.timeval{ .sec = DEFAULT_CLIENT_RECV_TIMEOUT_SEC, .usec = 0 };
+            _ = std.c.setsockopt(
+                stream.socket.handle,
+                std.posix.SOL.SOCKET,
+                std.posix.SO.RCVTIMEO,
+                &rcv_tv,
+                @sizeOf(std.c.timeval),
+            );
 
             const max_conns = self.config.effectiveMaxConnections();
             self.conn_mutex.lockUncancelable(self.io);
@@ -1105,6 +1135,13 @@ pub const RefractServer = struct {
             return self.handleModels(request);
         }
 
+        if (std.mem.startsWith(u8, path, "/v1/models/")) {
+            if (method != .GET) {
+                return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use GET /v1/models/<id>");
+            }
+            return self.handleModelById(request, path["/v1/models/".len..]);
+        }
+
         if (std.mem.eql(u8, path, "/v1/tokenize") or std.mem.eql(u8, path, "/tokenize")) {
             if (method != .POST) {
                 return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/tokenize");
@@ -1223,6 +1260,25 @@ pub const RefractServer = struct {
         const tail = std.fmt.bufPrint(
             &num_buf,
             ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"refract\",\"context_length\":{d},\"max_model_len\":{d}}}]}}",
+            .{ self.created_ts, self.config.max_context_tokens, self.config.max_context_tokens },
+        ) catch return false;
+        out.appendSlice(self.allocator, tail) catch return false;
+        return self.sendJsonResponse(request, .ok, out.items, true, &.{});
+    }
+
+    fn handleModelById(self: *RefractServer, request: *http.Server.Request, requested_id: []const u8) bool {
+        if (!std.mem.eql(u8, requested_id, self.config.model_id)) {
+            return self.sendErrorJson(request, .not_found, "invalid_request_error", "Model not found");
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+
+        out.appendSlice(self.allocator, "{\"id\":") catch return false;
+        template.appendJsonQuotedString(&out, self.allocator, self.config.model_id) catch return false;
+        var num_buf: [192]u8 = undefined;
+        const tail = std.fmt.bufPrint(
+            &num_buf,
+            ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"refract\",\"context_length\":{d},\"max_model_len\":{d}}}",
             .{ self.created_ts, self.config.max_context_tokens, self.config.max_context_tokens },
         ) catch return false;
         out.appendSlice(self.allocator, tail) catch return false;
@@ -1473,6 +1529,21 @@ pub const RefractServer = struct {
         try flushSse(bw);
     }
 
+    fn normalizeEffortValue(val: std.json.Value) !?[]const u8 {
+        return switch (val) {
+            .null => null,
+            .string => |s| blk: {
+                const trimmed = std.mem.trim(u8, s, " \t\r\n");
+                if (trimmed.len == 0) break :blk null;
+                if (std.ascii.eqlIgnoreCase(trimmed, "disabled")) break :blk "off";
+                break :blk trimmed;
+            },
+            .integer => |n| if (n <= 0) "off" else null,
+            .float => |f| if (f <= 0.0) "off" else null,
+            else => return error.InvalidTemplateOption,
+        };
+    }
+
     pub fn parseTemplateOptions(obj: std.json.ObjectMap) !ParsedTemplateOpts {
         var opts = ParsedTemplateOpts{};
         if (obj.get("enable_thinking")) |v| {
@@ -1483,9 +1554,42 @@ pub const RefractServer = struct {
             }
         }
         if (obj.get("reasoning_effort")) |v| {
-            switch (v) {
+            if (try normalizeEffortValue(v)) |eff| opts.reasoning_effort = eff;
+        }
+        if (opts.reasoning_effort == null) {
+            if (obj.get("reasoning")) |rv| {
+                switch (rv) {
+                    .null => {},
+                    .object => |ro| {
+                        if (ro.get("effort")) |ev| {
+                            if (try normalizeEffortValue(ev)) |eff| opts.reasoning_effort = eff;
+                        }
+                    },
+                    else => return error.InvalidTemplateOption,
+                }
+            }
+        }
+        if (obj.get("thinking")) |tv| {
+            switch (tv) {
                 .null => {},
-                .string => |s| opts.reasoning_effort = s,
+                .object => |to| {
+                    if (to.get("type")) |type_v| {
+                        switch (type_v) {
+                            .null => {},
+                            .string => |s| {
+                                if (std.ascii.eqlIgnoreCase(s, "disabled")) {
+                                    if (opts.enable_thinking == null) opts.enable_thinking = false;
+                                    if (opts.reasoning_effort == null) opts.reasoning_effort = "off";
+                                } else if (std.ascii.eqlIgnoreCase(s, "enabled")) {
+                                    if (opts.enable_thinking == null) opts.enable_thinking = true;
+                                } else {
+                                    return error.InvalidTemplateOption;
+                                }
+                            },
+                            else => return error.InvalidTemplateOption,
+                        }
+                    }
+                },
                 else => return error.InvalidTemplateOption,
             }
         }
@@ -1511,11 +1615,7 @@ pub const RefractServer = struct {
                     }
                     if (opts.reasoning_effort == null) {
                         if (ko.get("reasoning_effort")) |v| {
-                            switch (v) {
-                                .null => {},
-                                .string => |s| opts.reasoning_effort = s,
-                                else => return error.InvalidTemplateOption,
-                            }
+                            if (try normalizeEffortValue(v)) |eff| opts.reasoning_effort = eff;
                         }
                     }
                     if (opts.preserve_thinking == null) {
@@ -1560,6 +1660,8 @@ pub const RefractServer = struct {
     ) !struct {
         sampling: generation.SamplingConfig,
         max_tokens: usize,
+        min_tokens: usize,
+        ignore_eos: bool,
         stream: bool,
         logprobs: bool,
         top_logprobs: u8,
@@ -1705,6 +1807,27 @@ pub const RefractServer = struct {
             }
         }
 
+        var min_tokens: usize = 0;
+        if (obj.get("min_tokens")) |mtv| {
+            switch (mtv) {
+                .null => {},
+                .integer => |n| {
+                    if (n < 0 or n > MAX_ALLOWED_MAX_TOKENS) return error.InvalidSamplingParam;
+                    min_tokens = @intCast(n);
+                },
+                else => return error.InvalidSamplingParam,
+            }
+        }
+
+        var ignore_eos = false;
+        if (obj.get("ignore_eos")) |iev| {
+            switch (iev) {
+                .null => {},
+                .bool => |b| ignore_eos = b,
+                else => return error.InvalidSamplingParam,
+            }
+        }
+
         var stream = false;
         if (obj.get("stream")) |stv| {
             switch (stv) {
@@ -1739,10 +1862,55 @@ pub const RefractServer = struct {
         return .{
             .sampling = sampling,
             .max_tokens = max_tokens,
+            .min_tokens = min_tokens,
+            .ignore_eos = ignore_eos,
             .stream = stream,
             .logprobs = logprobs,
             .top_logprobs = top_logprobs,
         };
+    }
+
+    pub fn parseStopTokenIds(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![]u32 {
+        const val = obj.get("stop_token_ids") orelse return &.{};
+        switch (val) {
+            .null => return &.{},
+            .array => |arr| {
+                var list: std.ArrayList(u32) = .empty;
+                errdefer list.deinit(allocator);
+                for (arr.items) |item| {
+                    switch (item) {
+                        .integer => |n| {
+                            if (n < 0 or n > std.math.maxInt(u32)) return error.InvalidStopTokenIds;
+                            try list.append(allocator, @intCast(n));
+                        },
+                        else => return error.InvalidStopTokenIds,
+                    }
+                }
+                return list.toOwnedSlice(allocator);
+            },
+            else => return error.InvalidStopTokenIds,
+        }
+    }
+
+    fn shouldStopOnToken(
+        self: *const RefractServer,
+        job: *const GenerationJob,
+        tok: u32,
+        seen_before: usize,
+        is_chat: bool,
+    ) bool {
+        if (seen_before < job.session_config.min_tokens) return false;
+        for (job.session_config.stop_token_ids) |st| {
+            if (tok == st) return true;
+        }
+        if (job.session_config.ignore_eos) return false;
+        if (is_chat) {
+            return self.specials.isStopTokenId(tok);
+        }
+        if (self.tokenizer.eosId()) |eos| {
+            if (tok == eos) return true;
+        }
+        return false;
     }
 
     fn parseStopSequences(allocator: std.mem.Allocator, obj: std.json.ObjectMap) ![][]const u8 {
@@ -1863,6 +2031,12 @@ pub const RefractServer = struct {
         };
         defer if (user_stops.len > 0) self.allocator.free(user_stops);
 
+        const stop_token_ids = parseStopTokenIds(self.allocator, obj) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stop_token_ids' parameter");
+        };
+        var stop_ids_transferred = false;
+        defer if (!stop_ids_transferred and stop_token_ids.len > 0) self.allocator.free(stop_token_ids);
+
         const prompt_ids = self.tokenizer.encode(self.allocator, prompt_text) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize prompt");
         };
@@ -1896,11 +2070,14 @@ pub const RefractServer = struct {
             .prompt = prompt_ids,
             .max_new_tokens = params.max_tokens,
             .prompt_tokens = prompt_ids.len,
+            .stop_token_ids = stop_token_ids,
             .session_config = .{
                 .mode = mode,
                 .max_context_tokens = req_ctx,
                 .eos_token_id = self.tokenizer.eosId(),
-                .ignore_eos = false,
+                .ignore_eos = params.ignore_eos,
+                .min_tokens = params.min_tokens,
+                .stop_token_ids = stop_token_ids,
                 .retain_encoder_for_multiturn = self.config.retain_encoder_for_multiturn,
                 .sparse_recall_top_k_override = self.config.sparse_recall_top_k_override,
                 .sampling = params.sampling,
@@ -1908,6 +2085,7 @@ pub const RefractServer = struct {
                 .top_logprobs = params.top_logprobs,
             },
         };
+        stop_ids_transferred = true;
         var submitted = false;
         defer {
             if (submitted) {
@@ -1961,6 +2139,7 @@ pub const RefractServer = struct {
         defer pending_lps.deinit(self.allocator);
 
         var hit_stop_token = false;
+        var seen_tokens: usize = 0;
         var timed_out = false;
         var last_token_ns = self.monotonicNs();
         const stall_limit_ms = self.config.stall_timeout_ms;
@@ -1984,14 +2163,13 @@ pub const RefractServer = struct {
                     var stop_loop = false;
                     for (ev_buf[0..count]) |ev| {
                         const tok = ev.token;
-                        if (self.tokenizer.eosId()) |eos| {
-                            if (tok == eos) {
-                                hit_stop_token = true;
-                                self.notifyCancel(job);
-                                stop_loop = true;
-                                break;
-                            }
+                        if (self.shouldStopOnToken(job, tok, seen_tokens, false)) {
+                            hit_stop_token = true;
+                            self.notifyCancel(job);
+                            stop_loop = true;
+                            break;
                         }
+                        seen_tokens += 1;
                         const raw = self.completionTokenBytes(tok) orelse continue;
 
                         const delta = parser.pushTokenBytesBorrowed(raw) catch {
@@ -2092,8 +2270,9 @@ pub const RefractServer = struct {
     ) bool {
         const keep_alive = request.head.keep_alive;
         const headers = [_]http.Header{
-            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
             .{ .name = "cache-control", .value = "no-cache" },
+            .{ .name = "x-accel-buffering", .value = "no" },
             .{ .name = "access-control-allow-origin", .value = "*" },
         };
         var body_buf: [16384]u8 = undefined;
@@ -2108,6 +2287,11 @@ pub const RefractServer = struct {
             return false;
         };
         self.metrics.recordHttpStatus(200);
+        bw.flush() catch {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        };
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
@@ -2123,6 +2307,7 @@ pub const RefractServer = struct {
         const sse_prefix = sse_prefix_buf.items;
 
         var hit_stop_token = false;
+        var seen_tokens: usize = 0;
         var now_ns = self.monotonicNs();
         var last_write_ns = now_ns;
         var last_token_ns = now_ns;
@@ -2175,14 +2360,13 @@ pub const RefractServer = struct {
 
                     for (ev_buf[0..count]) |ev| {
                         const tok = ev.token;
-                        if (self.tokenizer.eosId()) |eos| {
-                            if (tok == eos) {
-                                hit_stop_token = true;
-                                cancel_on_stop = true;
-                                stop_loop = true;
-                                break;
-                            }
+                        if (self.shouldStopOnToken(job, tok, seen_tokens, false)) {
+                            hit_stop_token = true;
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
                         }
+                        seen_tokens += 1;
                         const raw = self.completionTokenBytes(tok) orelse continue;
 
                         const delta = parser.pushTokenBytesBorrowed(raw) catch {
@@ -2586,6 +2770,11 @@ pub const RefractServer = struct {
         const user_stops = parseStopSequences(req_arena, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stop' parameter");
         };
+        const stop_token_ids = parseStopTokenIds(self.allocator, obj) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stop_token_ids' parameter");
+        };
+        var stop_ids_transferred = false;
+        defer if (!stop_ids_transferred and stop_token_ids.len > 0) self.allocator.free(stop_token_ids);
 
         // Render via real Jinja2 ChatTemplate when available (fallback cleanly to ChatML).
         var diag: jinja.Diagnostic = .{};
@@ -2624,11 +2813,27 @@ pub const RefractServer = struct {
             for (q38p_imgs.items) |*qi| qi.deinit();
             q38p_imgs.deinit(self.allocator);
         }
+        var q38p_preencoded: std.ArrayList(qwen38.EncodedImageResult) = .empty;
+        defer {
+            for (q38p_preencoded.items) |*qe| qe.deinit();
+            q38p_preencoded.deinit(self.allocator);
+        }
         var muse_imgs: std.ArrayList(muse.MusePreprocessedImage) = .empty;
         defer {
             for (muse_imgs.items) |*mi| mi.deinit();
             muse_imgs.deinit(self.allocator);
         }
+        var muse_preencoded: std.ArrayList(?[]f32) = .empty;
+        defer {
+            for (muse_preencoded.items) |me_opt| {
+                if (me_opt) |me| self.allocator.free(me);
+            }
+            muse_preencoded.deinit(self.allocator);
+        }
+        var muse_preencoded_views: std.ArrayList(?[]const f32) = .empty;
+        defer muse_preencoded_views.deinit(self.allocator);
+        var img_cache_keys: std.ArrayList(?vision_cache_mod.VisionCacheKey) = .empty;
+        defer img_cache_keys.deinit(self.allocator);
         var extra_visual_ctx: usize = 0;
 
         if (formatted.image_data_uris.len > 0) {
@@ -2684,6 +2889,47 @@ pub const RefractServer = struct {
                     var total_vis_tokens: usize = 0;
                     for (formatted.image_data_uris) |uri| {
                         const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+                        const key_opt = vision_cache_mod.VisionCacheKey.fromUri(self.io, trimmed);
+                        if (key_opt) |ck| {
+                            if (self.vision_cache.lookup(self.io, self.allocator, ck) catch null) |hit| {
+                                const sentinel = qwen38.PreprocessedImage{
+                                    .allocator = self.allocator,
+                                    .patches = &.{},
+                                    .resized_height = 0,
+                                    .resized_width = 0,
+                                    .grid_t = hit.grid_t,
+                                    .grid_h = hit.grid_h_merged,
+                                    .grid_w = hit.grid_w_merged,
+                                    .grid_h_merged = hit.grid_h_merged,
+                                    .grid_w_merged = hit.grid_w_merged,
+                                    .num_patches = 0,
+                                    .num_tokens = hit.num_tokens,
+                                    .patch_dim = 0,
+                                };
+                                const enc = qwen38.EncodedImageResult{
+                                    .allocator = self.allocator,
+                                    .embeddings = hit.embeddings,
+                                    .grid_t = hit.grid_t,
+                                    .grid_h_merged = hit.grid_h_merged,
+                                    .grid_w_merged = hit.grid_w_merged,
+                                    .num_tokens = hit.num_tokens,
+                                    .out_hidden_size = hit.out_hidden_size,
+                                };
+                                q38p_imgs.append(self.allocator, sentinel) catch {
+                                    self.allocator.free(hit.embeddings);
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                q38p_preencoded.append(self.allocator, enc) catch {
+                                    self.allocator.free(hit.embeddings);
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                img_cache_keys.append(self.allocator, null) catch {
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                total_vis_tokens += hit.num_tokens;
+                                continue;
+                            }
+                        }
                         var pre: qwen38.PreprocessedImage = undefined;
                         if (trimmed.len >= 5 and std.ascii.startsWithIgnoreCase(trimmed, "data:")) {
                             const raw_img = template.decodeBase64DataUri(self.allocator, trimmed) catch {
@@ -2703,6 +2949,20 @@ pub const RefractServer = struct {
                         total_vis_tokens += pre.num_tokens;
                         q38p_imgs.append(self.allocator, pre) catch {
                             pre.deinit();
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        q38p_preencoded.append(self.allocator, .{
+                            .allocator = self.allocator,
+                            .embeddings = &.{},
+                            .grid_t = 0,
+                            .grid_h_merged = 0,
+                            .grid_w_merged = 0,
+                            .num_tokens = 0,
+                            .out_hidden_size = 0,
+                        }) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        img_cache_keys.append(self.allocator, key_opt) catch {
                             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
                         };
                     }
@@ -2754,6 +3014,47 @@ pub const RefractServer = struct {
                     var total_vis_tokens: usize = 0;
                     for (formatted.image_data_uris) |uri| {
                         const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+                        const key_opt = vision_cache_mod.VisionCacheKey.fromUri(self.io, trimmed);
+                        if (key_opt) |ck| {
+                            if (self.vision_cache.lookup(self.io, self.allocator, ck) catch null) |hit| {
+                                const sentinel = qwen38.PreprocessedImage{
+                                    .allocator = self.allocator,
+                                    .patches = &.{},
+                                    .resized_height = 0,
+                                    .resized_width = 0,
+                                    .grid_t = hit.grid_t,
+                                    .grid_h = hit.grid_h_merged,
+                                    .grid_w = hit.grid_w_merged,
+                                    .grid_h_merged = hit.grid_h_merged,
+                                    .grid_w_merged = hit.grid_w_merged,
+                                    .num_patches = 0,
+                                    .num_tokens = hit.num_tokens,
+                                    .patch_dim = 0,
+                                };
+                                const enc = qwen38.EncodedImageResult{
+                                    .allocator = self.allocator,
+                                    .embeddings = hit.embeddings,
+                                    .grid_t = hit.grid_t,
+                                    .grid_h_merged = hit.grid_h_merged,
+                                    .grid_w_merged = hit.grid_w_merged,
+                                    .num_tokens = hit.num_tokens,
+                                    .out_hidden_size = hit.out_hidden_size,
+                                };
+                                q38p_imgs.append(self.allocator, sentinel) catch {
+                                    self.allocator.free(hit.embeddings);
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                q38p_preencoded.append(self.allocator, enc) catch {
+                                    self.allocator.free(hit.embeddings);
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                img_cache_keys.append(self.allocator, null) catch {
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                total_vis_tokens += hit.num_tokens;
+                                continue;
+                            }
+                        }
                         var pre: qwen38.PreprocessedImage = undefined;
                         if (trimmed.len >= 5 and std.ascii.startsWithIgnoreCase(trimmed, "data:")) {
                             const raw_img = template.decodeBase64DataUri(self.allocator, trimmed) catch {
@@ -2773,6 +3074,20 @@ pub const RefractServer = struct {
                         total_vis_tokens += pre.num_tokens;
                         q38p_imgs.append(self.allocator, pre) catch {
                             pre.deinit();
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        q38p_preencoded.append(self.allocator, .{
+                            .allocator = self.allocator,
+                            .embeddings = &.{},
+                            .grid_t = 0,
+                            .grid_h_merged = 0,
+                            .grid_w_merged = 0,
+                            .num_tokens = 0,
+                            .out_hidden_size = 0,
+                        }) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        img_cache_keys.append(self.allocator, key_opt) catch {
                             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
                         };
                     }
@@ -2818,6 +3133,39 @@ pub const RefractServer = struct {
                     const cfg = eng.modelConfig();
                     for (formatted.image_data_uris) |uri| {
                         const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+                        const key_opt = vision_cache_mod.VisionCacheKey.fromUri(self.io, trimmed);
+                        if (key_opt) |ck| {
+                            if (self.vision_cache.lookup(self.io, self.allocator, ck) catch null) |hit| {
+                                const sentinel = muse.MusePreprocessedImage{
+                                    .allocator = self.allocator,
+                                    .patches = &.{},
+                                    .resized_height = 0,
+                                    .resized_width = 0,
+                                    .gh = hit.grid_h_merged,
+                                    .gw = hit.grid_w_merged,
+                                    .gh_merged = hit.grid_h_merged,
+                                    .gw_merged = hit.grid_w_merged,
+                                    .num_patches = 0,
+                                    .num_tokens = hit.num_tokens,
+                                    .patch_in = 0,
+                                };
+                                muse_imgs.append(self.allocator, sentinel) catch {
+                                    self.allocator.free(hit.embeddings);
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                muse_preencoded.append(self.allocator, hit.embeddings) catch {
+                                    self.allocator.free(hit.embeddings);
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                muse_preencoded_views.append(self.allocator, hit.embeddings) catch {
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                img_cache_keys.append(self.allocator, null) catch {
+                                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                                };
+                                continue;
+                            }
+                        }
                         var pre: muse.MusePreprocessedImage = undefined;
                         if (trimmed.len >= 5 and std.ascii.startsWithIgnoreCase(trimmed, "data:")) {
                             const raw_img = template.decodeBase64DataUri(self.allocator, trimmed) catch {
@@ -2836,6 +3184,15 @@ pub const RefractServer = struct {
                         }
                         muse_imgs.append(self.allocator, pre) catch {
                             pre.deinit();
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        muse_preencoded.append(self.allocator, null) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        muse_preencoded_views.append(self.allocator, null) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        img_cache_keys.append(self.allocator, key_opt) catch {
                             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
                         };
                     }
@@ -2922,6 +3279,15 @@ pub const RefractServer = struct {
             if (owned_q38p_imgs.len > 0) self.allocator.free(owned_q38p_imgs);
         };
 
+        const owned_q38p_preencoded = q38p_preencoded.toOwnedSlice(self.allocator) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        var q38p_preencoded_transferred = false;
+        defer if (!q38p_preencoded_transferred) {
+            for (owned_q38p_preencoded) |*qe| qe.deinit();
+            if (owned_q38p_preencoded.len > 0) self.allocator.free(owned_q38p_preencoded);
+        };
+
         const owned_muse_imgs = muse_imgs.toOwnedSlice(self.allocator) catch {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
         };
@@ -2930,6 +3296,29 @@ pub const RefractServer = struct {
             for (owned_muse_imgs) |*mi| mi.deinit();
             if (owned_muse_imgs.len > 0) self.allocator.free(owned_muse_imgs);
         };
+
+        const owned_muse_preencoded = muse_preencoded.toOwnedSlice(self.allocator) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        var muse_preencoded_transferred = false;
+        defer if (!muse_preencoded_transferred) {
+            for (owned_muse_preencoded) |me_opt| {
+                if (me_opt) |me| self.allocator.free(me);
+            }
+            if (owned_muse_preencoded.len > 0) self.allocator.free(owned_muse_preencoded);
+        };
+
+        const owned_muse_preencoded_views = muse_preencoded_views.toOwnedSlice(self.allocator) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        var muse_preencoded_views_transferred = false;
+        defer if (!muse_preencoded_views_transferred and owned_muse_preencoded_views.len > 0) self.allocator.free(owned_muse_preencoded_views);
+
+        const owned_img_cache_keys = img_cache_keys.toOwnedSlice(self.allocator) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        var img_cache_keys_transferred = false;
+        defer if (!img_cache_keys_transferred and owned_img_cache_keys.len > 0) self.allocator.free(owned_img_cache_keys);
 
         // Configure optional constrained JSON / JSON Schema / tool-call logit mask.
         const parse_tools_enabled = tools.len > 0 and tool_choice != .none;
@@ -3164,16 +3553,23 @@ pub const RefractServer = struct {
             .think_budget = maybe_think_budget,
             .think_open_token_id = self.think_open_token_id,
             .think_close_tokens = think_close_tokens,
+            .stop_token_ids = stop_token_ids,
             .image_tensors = owned_img_tensors,
             .multimodal_segments = owned_segments,
             .q38p_images = owned_q38p_imgs,
+            .q38p_preencoded = owned_q38p_preencoded,
             .muse_images = owned_muse_imgs,
+            .muse_preencoded = owned_muse_preencoded,
+            .muse_preencoded_views = owned_muse_preencoded_views,
+            .image_cache_keys = owned_img_cache_keys,
             .shadow_prompt_tail = shadow_prompt_tail,
             .session_config = .{
                 .mode = mode,
                 .max_context_tokens = req_ctx,
                 .eos_token_id = self.specials.primaryStopTokenId(),
-                .ignore_eos = false,
+                .ignore_eos = params.ignore_eos,
+                .min_tokens = params.min_tokens,
+                .stop_token_ids = stop_token_ids,
                 .retain_encoder_for_multiturn = self.config.retain_encoder_for_multiturn,
                 .sparse_recall_top_k_override = self.config.sparse_recall_top_k_override,
                 .sampling = params.sampling,
@@ -3185,10 +3581,15 @@ pub const RefractServer = struct {
         imgs_transferred = true;
         segs_transferred = true;
         q38p_imgs_transferred = true;
+        q38p_preencoded_transferred = true;
         muse_imgs_transferred = true;
+        muse_preencoded_transferred = true;
+        muse_preencoded_views_transferred = true;
+        img_cache_keys_transferred = true;
         mask_transferred = true;
         think_close_transferred = true;
         shadow_tail_transferred = true;
+        stop_ids_transferred = true;
 
         var submitted = false;
         defer {
@@ -3257,6 +3658,7 @@ pub const RefractServer = struct {
         defer pending_lps.deinit(self.allocator);
 
         var hit_stop_token = false;
+        var seen_tokens: usize = 0;
         var timed_out = false;
         var last_token_ns = self.monotonicNs();
         const stall_limit_ms = self.config.stall_timeout_ms;
@@ -3280,12 +3682,13 @@ pub const RefractServer = struct {
                     var stop_loop = false;
                     for (ev_buf[0..count]) |ev| {
                         const tok = ev.token;
-                        if (self.specials.isStopTokenId(tok)) {
+                        if (self.shouldStopOnToken(job, tok, seen_tokens, true)) {
                             hit_stop_token = true;
                             self.notifyCancel(job);
                             stop_loop = true;
                             break;
                         }
+                        seen_tokens += 1;
                         const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
                             self.vocab_table.tokenBytes(tok)
                         else
@@ -3433,8 +3836,9 @@ pub const RefractServer = struct {
     ) bool {
         const keep_alive = request.head.keep_alive;
         const headers = [_]http.Header{
-            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
             .{ .name = "cache-control", .value = "no-cache" },
+            .{ .name = "x-accel-buffering", .value = "no" },
             .{ .name = "access-control-allow-origin", .value = "*" },
         };
         var body_buf: [16384]u8 = undefined;
@@ -3449,6 +3853,11 @@ pub const RefractServer = struct {
             return false;
         };
         self.metrics.recordHttpStatus(200);
+        bw.flush() catch {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        };
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
@@ -3473,6 +3882,7 @@ pub const RefractServer = struct {
 
         var emitted_tool_idx: usize = 0;
         var hit_stop_token = false;
+        var seen_tokens: usize = 0;
         var now_ns = self.monotonicNs();
         var last_write_ns = now_ns;
         var last_token_ns = now_ns;
@@ -3525,12 +3935,13 @@ pub const RefractServer = struct {
 
                     for (ev_buf[0..count]) |ev| {
                         const tok = ev.token;
-                        if (self.specials.isStopTokenId(tok)) {
+                        if (self.shouldStopOnToken(job, tok, seen_tokens, true)) {
                             hit_stop_token = true;
                             cancel_on_stop = true;
                             stop_loop = true;
                             break;
                         }
+                        seen_tokens += 1;
                         const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
                             self.vocab_table.tokenBytes(tok)
                         else
@@ -4203,10 +4614,16 @@ pub const RefractServer = struct {
         return .{
             .prompt = job.prompt,
             .preprocessed_images = job.q38p_images,
+            .preencoded_images = job.q38p_preencoded,
+            .muse_preencoded = job.muse_preencoded_views,
+            .vision_cache = &self.vision_cache,
+            .image_cache_keys = job.image_cache_keys,
             .max_new_tokens = job.max_new_tokens,
             .sampling = job.session_config.sampling,
             .eos_token_id = job.session_config.eos_token_id,
             .ignore_eos = job.session_config.ignore_eos,
+            .min_tokens = job.session_config.min_tokens,
+            .stop_token_ids = job.session_config.stop_token_ids,
             .return_logprobs = job.session_config.return_logprobs,
             .top_logprobs = job.session_config.top_logprobs,
             .mask = if (job.mask) |*m| m else null,
@@ -5497,19 +5914,23 @@ pub fn parseChatMessages(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]t
                 .array => |carr| {
                     var plist: std.ArrayList(template.ContentPart) = .empty;
                     for (carr.items) |part_v| {
+                        if (part_v == .string) {
+                            try plist.append(arena, .{ .text = part_v.string });
+                            continue;
+                        }
                         const pobj = switch (part_v) {
                             .object => |o| o,
                             else => return error.InvalidMessages,
                         };
-                        const ptype = switch (pobj.get("type") orelse return error.InvalidMessages) {
+                        const ptype: []const u8 = if (pobj.get("type")) |tv| switch (tv) {
                             .string => |s| s,
                             else => return error.InvalidMessages,
-                        };
-                        if (std.mem.eql(u8, ptype, "text")) {
+                        } else "";
+                        if (std.mem.eql(u8, ptype, "text") or std.mem.eql(u8, ptype, "input_text") or ptype.len == 0) {
                             const tv = pobj.get("text") orelse return error.InvalidMessages;
                             if (tv != .string) return error.InvalidMessages;
                             try plist.append(arena, .{ .text = tv.string });
-                        } else if (std.mem.eql(u8, ptype, "image_url")) {
+                        } else if (std.mem.eql(u8, ptype, "image_url") or std.mem.eql(u8, ptype, "image") or std.mem.eql(u8, ptype, "input_image")) {
                             const iv = pobj.get("image_url") orelse return error.InvalidMessages;
                             const uri: []const u8 = switch (iv) {
                                 .string => |s| s,

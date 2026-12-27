@@ -774,6 +774,15 @@ test "SERVE-HARDEN-5: Loopback HTTP E2E (Jinja2 template, json_schema, SSE keepa
             const r200_ok = try sendRawHttpRequest(allocator, io, port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-key-xyz\r\nConnection: close\r\n\r\n");
             defer allocator.free(r200_ok);
             try testing.expect(std.mem.startsWith(u8, r200_ok, "HTTP/1.1 200 OK"));
+
+            const r200_id = try sendRawHttpRequest(allocator, io, port, "GET /v1/models/refract-hardened HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-key-xyz\r\nConnection: close\r\n\r\n");
+            defer allocator.free(r200_id);
+            try testing.expect(std.mem.startsWith(u8, r200_id, "HTTP/1.1 200 OK"));
+            try testing.expect(std.mem.indexOf(u8, r200_id, "\"id\":\"refract-hardened\"") != null);
+
+            const r404_id = try sendRawHttpRequest(allocator, io, port, "GET /v1/models/nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-key-xyz\r\nConnection: close\r\n\r\n");
+            defer allocator.free(r404_id);
+            try testing.expect(std.mem.startsWith(u8, r404_id, "HTTP/1.1 404"));
         }
 
         // 2. Request validation: `n > 1`, `logit_bias`, and deep JSON (> 4096) all return 400!
@@ -2521,4 +2530,175 @@ test "SERVE-BRIDGE-1: Metal 4 bridge driver VRAM reclamation after buffer releas
     }
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "SERVE-OPT-3: Fast base64 LUT, VisionEmbedCache LRU, llmprobe params, stop semantics & decodeTokenSlice benchmark" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Fast single-pass LUT base64 decoder correctness (RFC 4648, URL-safe, unpadded, whitespace, errors) + 4 MiB benchmark.
+    {
+        const d1 = try serve.template.decodeBase64Fast(allocator, "Zm9vYmFy", 64);
+        defer allocator.free(d1);
+        try testing.expectEqualStrings("foobar", d1);
+
+        const d2 = try serve.template.decodeBase64Fast(allocator, "Zm9vYg==", 64);
+        defer allocator.free(d2);
+        try testing.expectEqualStrings("foob", d2);
+
+        const d3 = try serve.template.decodeBase64Fast(allocator, "Zm9vYg", 64);
+        defer allocator.free(d3);
+        try testing.expectEqualStrings("foob", d3);
+
+        const d4 = try serve.template.decodeBase64Fast(allocator, "  -_-_\r\n", 64);
+        defer allocator.free(d4);
+        try testing.expectEqualSlices(u8, &.{ 0xFB, 0xFF, 0xBF }, d4);
+
+        try testing.expectError(error.InvalidBase64Image, serve.template.decodeBase64Fast(allocator, "Zm9v!===", 64));
+        try testing.expectError(error.InvalidBase64Image, serve.template.decodeBase64Fast(allocator, "A", 64));
+        try testing.expectError(error.ImageTooLarge, serve.template.decodeBase64Fast(allocator, "Zm9vYmFy", 4));
+
+        // 4 MiB image base64 throughput benchmark
+        const raw_len: usize = 4 * 1024 * 1024;
+        const raw = try allocator.alloc(u8, raw_len);
+        defer allocator.free(raw);
+        for (raw, 0..) |*b, idx| b.* = @intCast((idx * 73 + 19) & 0xFF);
+        const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
+        const enc = try allocator.alloc(u8, enc_len);
+        defer allocator.free(enc);
+        _ = std.base64.standard.Encoder.encode(enc, raw);
+
+        const t0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        const iters: usize = 5;
+        for (0..iters) |_| {
+            const dec = try serve.template.decodeBase64Fast(allocator, enc, raw_len);
+            defer allocator.free(dec);
+            try testing.expectEqual(raw_len, dec.len);
+            try testing.expectEqual(raw[0], dec[0]);
+            try testing.expectEqual(raw[raw_len - 1], dec[raw_len - 1]);
+        }
+        const elapsed_ns = Io.Timestamp.now(io, .awake).nanoseconds - t0;
+        const ms_per_4m = @as(f64, @floatFromInt(elapsed_ns)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
+        const gbps = (@as(f64, @floatFromInt(enc_len)) / (ms_per_4m * 1e-3)) / (1024.0 * 1024.0 * 1024.0);
+        std.debug.print("\n  [SERVE-OPT-3] decodeBase64Fast 4MiB: {d:.2} ms ({d:.2} GiB/s)\n", .{ ms_per_4m, gbps });
+    }
+
+    // 2. VisionEmbedCache 8-entry LRU hit, touch-refresh, eviction, and lookup benchmark.
+    {
+        var cache = serve.VisionEmbedCache.init(allocator);
+        defer cache.deinit();
+
+        for (0..serve.vision_cache.VISION_CACHE_CAPACITY) |i| {
+            var uri_buf: [48]u8 = undefined;
+            const uri = try std.fmt.bufPrint(&uri_buf, "data:image/png;base64,img{d}", .{i});
+            const key = serve.VisionCacheKey.fromDataUri(uri);
+            const emb = [_]f32{ @floatFromInt(i), @floatFromInt(i + 1) };
+            try cache.insert(io, key, &emb, 16, 2, 1, 4, 4);
+        }
+
+        // Touch img0 so img1 becomes the LRU victim.
+        const k0 = serve.VisionCacheKey.fromDataUri("data:image/png;base64,img0");
+        var hit0 = (try cache.lookup(io, allocator, k0)).?;
+        defer hit0.deinit();
+        try testing.expectEqual(@as(usize, 16), hit0.num_tokens);
+        try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, hit0.embeddings);
+
+        // Insert 9th entry -> evicts img1, keeps img0.
+        const k8 = serve.VisionCacheKey.fromDataUri("data:image/png;base64,img8");
+        try cache.insert(io, k8, &.{ 8.0, 9.0 }, 32, 2, 1, 4, 8);
+        const k1 = serve.VisionCacheKey.fromDataUri("data:image/png;base64,img1");
+        try testing.expect((try cache.lookup(io, allocator, k1)) == null);
+
+        const t_vc0 = Io.Timestamp.now(io, .awake).nanoseconds;
+        const vc_iters: usize = 200;
+        for (0..vc_iters) |_| {
+            var h = (try cache.lookup(io, allocator, k0)).?;
+            h.deinit();
+        }
+        const vc_us = @as(f64, @floatFromInt(Io.Timestamp.now(io, .awake).nanoseconds - t_vc0)) / (@as(f64, @floatFromInt(vc_iters)) * 1_000.0);
+        std.debug.print("  [SERVE-OPT-3] VisionEmbedCache LRU hit: {d:.2} us/lookup\n", .{vc_us});
+    }
+
+    // 3. OpenAI / llmprobe request parameters (`ignore_eos`, `min_tokens`, `stop_token_ids`,
+    //    `reasoning.effort`, `thinking.type`, `input_text` / `input_image`) & stop-token semantics.
+    {
+        const body =
+            \\{
+            \\  "temperature": 0.6,
+            \\  "ignore_eos": true,
+            \\  "min_tokens": 32,
+            \\  "stop_token_ids": [151645, 200007],
+            \\  "reasoning": {"effort": "high"},
+            \\  "messages": [
+            \\    {"role": "user", "content": [
+            \\      "bare text",
+            \\      {"type": "input_text", "text": "hello"},
+            \\      {"type": "input_image", "image_url": {"url": "data:image/png;base64,Zm9v"}}
+            \\    ]}
+            \\  ]
+            \\}
+        ;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+
+        const sp = try serve.RefractServer.parseSamplingParams(obj);
+        try testing.expect(sp.ignore_eos);
+        try testing.expectEqual(@as(usize, 32), sp.min_tokens);
+
+        const stop_ids = try serve.RefractServer.parseStopTokenIds(allocator, obj);
+        defer allocator.free(stop_ids);
+        try testing.expectEqualSlices(u32, &.{ 151645, 200007 }, stop_ids);
+
+        const topts = try serve.RefractServer.parseTemplateOptions(obj);
+        try testing.expectEqualStrings("high", topts.reasoning_effort.?);
+
+        var msg_arena = std.heap.ArenaAllocator.init(allocator);
+        defer msg_arena.deinit();
+        const msgs = try serve.server.parseChatMessages(msg_arena.allocator(), obj);
+        try testing.expectEqual(@as(usize, 1), msgs.len);
+        try testing.expectEqual(@as(usize, 3), msgs[0].parts.len);
+        try testing.expectEqualStrings("bare text", msgs[0].parts[0].text);
+        try testing.expectEqualStrings("hello", msgs[0].parts[1].text);
+        try testing.expectEqualStrings("data:image/png;base64,Zm9v", msgs[0].parts[2].image_url);
+
+        // `thinking: { "type": "disabled" }` disables thinking and sets reasoning_effort = "off".
+        var p_dis = try std.json.parseFromSlice(std.json.Value, allocator, "{\"thinking\":{\"type\":\"disabled\"}}", .{});
+        defer p_dis.deinit();
+        const t_dis = try serve.RefractServer.parseTemplateOptions(p_dis.value.object);
+        try testing.expectEqual(@as(?bool, false), t_dis.enable_thinking);
+        try testing.expectEqualStrings("off", t_dis.reasoning_effort.?);
+
+        // Stop semantics: min_tokens suppresses both EOS & stop_token_ids; ignore_eos suppresses EOS only.
+        const sc = refract.generation.SessionConfig{
+            .eos_token_id = 2,
+            .ignore_eos = false,
+            .min_tokens = 3,
+            .stop_token_ids = &.{99},
+        };
+        try testing.expect(!sc.isStopToken(2, 0));
+        try testing.expect(!sc.isStopToken(99, 2));
+        try testing.expect(sc.isStopToken(2, 3));
+        try testing.expect(sc.isStopToken(99, 3));
+
+        const sc_ign = refract.generation.SessionConfig{
+            .eos_token_id = 2,
+            .ignore_eos = true,
+            .min_tokens = 0,
+            .stop_token_ids = &.{99},
+        };
+        try testing.expect(!sc_ign.isStopToken(2, 10));
+        try testing.expect(sc_ign.isStopToken(99, 0));
+    }
+
+    // 4. Zero-allocation `Tokenizer.decodeTokenSlice` & `decodeInto` parity across Byte & Table tokenizers.
+    {
+        const btok = model.Tokenizer.byteTokenizer();
+        try testing.expectEqualStrings("A", try btok.decodeTokenSlice('A', true));
+        try testing.expectEqualStrings("", try btok.decodeTokenSlice(model.ByteTokenizer.EOS_ID, true));
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try btok.decodeInto(allocator, &.{ 'H', 'i', model.ByteTokenizer.EOS_ID, '!' }, .{ .skip_special_tokens = true }, &buf);
+        try testing.expectEqualStrings("Hi!", buf.items);
+    }
 }

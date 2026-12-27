@@ -151,6 +151,37 @@ pub const ByteTokenizer = struct {
         return out;
     }
 
+    const BYTE_TABLE: [256]u8 = blk: {
+        var t: [256]u8 = undefined;
+        for (0..256) |i| t[i] = @intCast(i);
+        break :blk t;
+    };
+
+    pub fn decodeTokenSlice(_: ByteTokenizer, id: u32, skip_special: bool) TokenizerError![]const u8 {
+        if (id >= VOCAB_SIZE) return error.TokenIdOutOfRange;
+        if (id < 256) return BYTE_TABLE[id .. id + 1];
+        if (skip_special) return &.{};
+        return specialTag(id);
+    }
+
+    pub fn decodeInto(
+        self: ByteTokenizer,
+        allocator: std.mem.Allocator,
+        ids: []const u32,
+        opts: DecodeOptions,
+        out: *std.ArrayList(u8),
+    ) (TokenizerError || std.mem.Allocator.Error)!void {
+        var total: usize = 0;
+        for (ids) |id| {
+            total += (try self.decodeTokenSlice(id, opts.skip_special_tokens)).len;
+        }
+        try out.ensureUnusedCapacity(allocator, total);
+        for (ids) |id| {
+            const s = try self.decodeTokenSlice(id, opts.skip_special_tokens);
+            out.appendSliceAssumeCapacity(s);
+        }
+    }
+
     fn specialTag(id: u32) []const u8 {
         return switch (id) {
             PAD_ID => "<pad>",
@@ -311,6 +342,30 @@ pub const TableTokenizer = struct {
         }
 
         return ids.toOwnedSlice(allocator);
+    }
+
+    pub fn decodeTokenSlice(self: *const TableTokenizer, id: u32, skip_special: bool) TokenizerError![]const u8 {
+        if (id >= self.pieces.len) return error.TokenIdOutOfRange;
+        if (skip_special and self.isSpecialId(id)) return &.{};
+        return self.pieces[id];
+    }
+
+    pub fn decodeInto(
+        self: *const TableTokenizer,
+        allocator: std.mem.Allocator,
+        ids: []const u32,
+        opts: DecodeOptions,
+        out: *std.ArrayList(u8),
+    ) (TokenizerError || std.mem.Allocator.Error)!void {
+        var total: usize = 0;
+        for (ids) |id| {
+            total += (try self.decodeTokenSlice(id, opts.skip_special_tokens)).len;
+        }
+        try out.ensureUnusedCapacity(allocator, total);
+        for (ids) |id| {
+            const s = try self.decodeTokenSlice(id, opts.skip_special_tokens);
+            out.appendSliceAssumeCapacity(s);
+        }
     }
 
     pub fn decode(
@@ -489,6 +544,34 @@ pub const Tokenizer = union(enum) {
             .byte => |b| b.encodeWithOptions(allocator, text, opts),
             .table => |*t| t.encodeWithOptions(allocator, text, opts),
             .bpe => |*b| b.encodeWithSpans(allocator, text, spans, opts),
+        };
+    }
+
+    /// O(1) zero-allocation lookup of the decoded byte slice for a single token ID.
+    pub fn decodeTokenSlice(
+        self: *const Tokenizer,
+        id: u32,
+        skip_special: bool,
+    ) TokenizerError![]const u8 {
+        return switch (self.*) {
+            .byte => |b| b.decodeTokenSlice(id, skip_special),
+            .table => |*t| t.decodeTokenSlice(id, skip_special),
+            .bpe => |*b| b.decodeTokenSlice(id, skip_special),
+        };
+    }
+
+    /// Appends decoded bytes for `ids` into a caller-reusable buffer with exact pre-allocation.
+    pub fn decodeInto(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        ids: []const u32,
+        opts: DecodeOptions,
+        out: *std.ArrayList(u8),
+    ) (TokenizerError || std.mem.Allocator.Error)!void {
+        return switch (self.*) {
+            .byte => |b| b.decodeInto(allocator, ids, opts, out),
+            .table => |*t| t.decodeInto(allocator, ids, opts, out),
+            .bpe => |*b| b.decodeInto(allocator, ids, opts, out),
         };
     }
 

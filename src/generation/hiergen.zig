@@ -449,10 +449,10 @@ pub fn stepToken(session: *GenerationSession) Error!StepResult {
         null;
     try session.penalty_state.recordGeneratedToken(session.allocator, tok);
     const pos: usize = @intCast(session.counters.tokens_ingested);
+    const emitted_before: usize = @intCast(session.counters.tokens_emitted);
     session.counters.tokens_emitted += 1;
 
-    const is_eos = (!session.config.ignore_eos) and
-        (if (session.config.eos_token_id) |eos| tok == eos else false);
+    const is_eos = session.config.isStopToken(tok, emitted_before);
 
     if (is_eos) {
         session.counters.eos_hit = true;
