@@ -1,7 +1,7 @@
 # Refract Provenance, Clean-Room Attestation & Licensing Status
 
-Version: `0.5.13-experimental` (Experimental Pre-Release)  
-Snapshot Date: `2026-12-26`
+Version: `0.5.14-experimental` (Experimental Pre-Release)  
+Snapshot Date: `2026-12-27`
 
 ## 1. Independent Authorship & Clean-Room Attestation
 
