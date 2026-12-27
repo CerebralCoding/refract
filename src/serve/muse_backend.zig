@@ -1713,7 +1713,7 @@ pub const MuseServeEngine = struct {
         protected_a: ?usize,
         protected_b: ?usize,
     ) ?usize {
-        return self.savePrefixSlotWithHeaderAndArgmax(prompt_prefix, first_logits_opt, null, &.{}, &.{}, false, protected_a, protected_b);
+        return self.savePrefixSlotWithHeaderAndArgmax(prompt_prefix, first_logits_opt, null, &.{}, &.{}, null, false, protected_a, protected_b);
     }
 
     fn savePrefixSlotWithArgmax(
@@ -1723,7 +1723,7 @@ pub const MuseServeEngine = struct {
         protected_a: ?usize,
         protected_b: ?usize,
     ) ?usize {
-        return self.savePrefixSlotWithHeaderAndArgmax(prompt_prefix, null, first_argmax_opt, &.{}, &.{}, false, protected_a, protected_b);
+        return self.savePrefixSlotWithHeaderAndArgmax(prompt_prefix, null, first_argmax_opt, &.{}, &.{}, null, false, protected_a, protected_b);
     }
 
     fn savePrefixSlotWithHeader(
@@ -1742,6 +1742,7 @@ pub const MuseServeEngine = struct {
             null,
             header_tokens,
             header_raw_logits,
+            null,
             header_raw_unscaled,
             protected_a,
             protected_b,
@@ -1755,6 +1756,7 @@ pub const MuseServeEngine = struct {
         first_argmax_opt: ?u32,
         header_tokens: []const u32,
         header_raw_logits: []const f32,
+        header_argmax_opt: ?[]const u32,
         header_raw_unscaled: bool,
         protected_a: ?usize,
         protected_b: ?usize,
@@ -1765,10 +1767,11 @@ pub const MuseServeEngine = struct {
         const h_len: usize = @min(header_tokens.len, MAX_PREFIX_HEADER_STEPS);
         const snap_pos = prompt_prefix.len + h_len;
 
-        // Update existing exact slot in-place if already cached (unless upgrading h_len == 0 -> > 0)
+        // Update existing exact slot in-place if already cached (unless upgrading header length or argmax->logits)
         if (self.findExactPrefixSlot(prompt_prefix)) |existing| {
             const sl = &self.prefix_slots[existing];
-            if (h_len == 0 or sl.header_len >= h_len) {
+            const hdr_upgrade = (h_len > 0) and (sl.header_len < h_len or (header_raw_logits.len >= h_len * vocab and sl.header_logits.len < h_len * vocab));
+            if (!hdr_upgrade) {
                 if (first_logits_opt) |lg| {
                     if (sl.first_logits.len != lg.len) {
                         if (sl.first_logits.len > 0) self.allocator.free(sl.first_logits);
@@ -1884,6 +1887,13 @@ pub const MuseServeEngine = struct {
                     hdr_am[hi] = argmaxSliceF32(hdr_lg[hi * vocab .. (hi + 1) * vocab]);
                 }
             } else |_| {}
+        } else if (h_len > 0 and header_argmax_opt != null and header_argmax_opt.?.len >= h_len and snap.pos == snap_pos) {
+            const ha = header_argmax_opt.?;
+            eff_h_len = h_len;
+            for (0..h_len) |hi| {
+                hdr_toks[hi] = header_tokens[hi];
+                hdr_am[hi] = ha[hi];
+            }
         }
 
         const first_am: u32 = if (lg_copy.len == vocab)
@@ -3015,17 +3025,23 @@ pub const MuseServeEngine = struct {
             const vocab = mc.vocab_size;
             while (matched_h < slot.header_len and emitted < req.max_new_tokens) {
                 if (cur_tok != slot.header_tokens[matched_h]) break;
-                const row_lg = slot.header_logits[matched_h * vocab .. (matched_h + 1) * vocab];
-                const nxt = try self.sampleCachedPrefixRow(
-                    row_lg,
-                    slot.header_argmax[matched_h],
-                    &slot.header_top64[matched_h],
-                    &sampler,
-                    &spec_rng,
-                    &pen_state,
-                    req,
-                    &m1_sparse_scratch,
-                );
+                const nxt: struct { tok: u32, logprob: ?generation.TokenLogprob } = if (slot.header_logits.len < (matched_h + 1) * vocab) blk: {
+                    if (!fast_greedy_req) break;
+                    break :blk .{ .tok = slot.header_argmax[matched_h], .logprob = null };
+                } else blk: {
+                    const row_lg = slot.header_logits[matched_h * vocab .. (matched_h + 1) * vocab];
+                    const s = try self.sampleCachedPrefixRow(
+                        row_lg,
+                        slot.header_argmax[matched_h],
+                        &slot.header_top64[matched_h],
+                        &sampler,
+                        &spec_rng,
+                        &pen_state,
+                        req,
+                        &m1_sparse_scratch,
+                    );
+                    break :blk .{ .tok = s.tok, .logprob = s.logprob };
+                };
                 matched_h += 1;
                 if (self.isStop(req, nxt.tok, emitted)) {
                     replay_hit_eos = true;
@@ -3469,9 +3485,16 @@ pub const MuseServeEngine = struct {
                     var bonus_tok: u32 = 0;
                     var cpu_recorded_accepted_pen = false;
                     var step1_hdr_logits: []const f32 = &.{};
+                    var step1_hdr_argmax: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0);
+                    var step1_hdr_argmax_len: usize = 0;
                     var step1_hdr_unscaled = false;
                     if (can_fast_greedy) {
                         const target_toks = try self.session.verifyTokensGreedy(verify_buf[0..verify_n]);
+                        if (pending_save_prefill_end) {
+                            const n_copy = @min(MAX_PREFIX_HEADER_STEPS, target_toks.len);
+                            @memcpy(step1_hdr_argmax[0..n_copy], target_toks[0..n_copy]);
+                            step1_hdr_argmax_len = n_copy;
+                        }
                         while (accepted < draft_len and target_toks[accepted] == verify_buf[1 + accepted]) : (accepted += 1) {}
                         bonus_tok = target_toks[accepted];
                     } else if (greedy) {
@@ -3725,10 +3748,15 @@ pub const MuseServeEngine = struct {
                     // Otherwise keep streaming with ZERO snapshot stall and save cleanly after completion!
                     const swa_slack = self.session.swa_cap -| mc.sliding_window;
                     const near_swa_wrap = (self.session.pos + self.session.session_cfg.max_verify_tokens > req.prompt.len + swa_slack);
-                    const has_step1_hdr = (pending_save_has_logits and
+                    const has_step1_hdr_logits = (pending_save_has_logits and
                         req.prompt.len >= MIN_HEADER_CACHE_PROMPT_TOKENS and
                         !has_penalties and
                         step1_hdr_logits.len >= kept * mc.vocab_size);
+                    const has_step1_hdr_argmax = (!pending_save_has_logits and
+                        fast_greedy_req and
+                        req.prompt.len >= MIN_HEADER_CACHE_PROMPT_TOKENS and
+                        step1_hdr_argmax_len >= kept);
+                    const has_step1_hdr = has_step1_hdr_logits or has_step1_hdr_argmax;
                     if (pending_save_prefill_end and (has_step1_hdr or near_swa_wrap)) {
                         const post_step1_pos = self.session.pos;
                         const h_save: usize = if (has_step1_hdr)
@@ -3737,17 +3765,23 @@ pub const MuseServeEngine = struct {
                             0;
                         const target_save_pos = req.prompt.len + h_save;
                         if (h_save > 0 and self.canLiveRollbackTo(target_save_pos)) {
+                            const first_lg_arg: ?[]const f32 = if (pending_save_has_logits) self.logit_scratch[0..mc.vocab_size] else null;
+                            const first_am_arg: ?u32 = if (pending_save_has_logits) null else pending_save_first_argmax;
+                            const hdr_lg_arg: []const f32 = if (has_step1_hdr_logits) step1_hdr_logits[0 .. h_save * mc.vocab_size] else &.{};
+                            const hdr_am_arg: ?[]const u32 = if (has_step1_hdr_argmax) step1_hdr_argmax[0..h_save] else null;
                             if (df_ptr) |ds| {
                                 if (pending_df_ingest_n == kept and ds.ctx_len == req.prompt.len) {
                                     if (self.session.tappedHiddenRange(h_save)) |tr_h| {
                                         ds.ingestTargetContextGpu(tr_h, h_save, false) catch {};
                                     }
                                     self.session.pos = target_save_pos;
-                                    prefill_end_slot = self.savePrefixSlotWithHeader(
+                                    prefill_end_slot = self.savePrefixSlotWithHeaderAndArgmax(
                                         req.prompt,
-                                        self.logit_scratch[0..mc.vocab_size],
+                                        first_lg_arg,
+                                        first_am_arg,
                                         verify_buf[0..h_save],
-                                        step1_hdr_logits[0 .. h_save * mc.vocab_size],
+                                        hdr_lg_arg,
+                                        hdr_am_arg,
                                         step1_hdr_unscaled,
                                         tail_saved_slot,
                                         restored_slot,
@@ -3762,11 +3796,13 @@ pub const MuseServeEngine = struct {
                                     pending_df_ingest_from_tail = false;
                                 } else {
                                     self.session.pos = target_save_pos;
-                                    prefill_end_slot = self.savePrefixSlotWithHeader(
+                                    prefill_end_slot = self.savePrefixSlotWithHeaderAndArgmax(
                                         req.prompt,
-                                        self.logit_scratch[0..mc.vocab_size],
+                                        first_lg_arg,
+                                        first_am_arg,
                                         verify_buf[0..h_save],
-                                        step1_hdr_logits[0 .. h_save * mc.vocab_size],
+                                        hdr_lg_arg,
+                                        hdr_am_arg,
                                         step1_hdr_unscaled,
                                         tail_saved_slot,
                                         restored_slot,
@@ -3775,11 +3811,13 @@ pub const MuseServeEngine = struct {
                                 }
                             } else {
                                 self.session.pos = target_save_pos;
-                                prefill_end_slot = self.savePrefixSlotWithHeader(
+                                prefill_end_slot = self.savePrefixSlotWithHeaderAndArgmax(
                                     req.prompt,
-                                    self.logit_scratch[0..mc.vocab_size],
+                                    first_lg_arg,
+                                    first_am_arg,
                                     verify_buf[0..h_save],
-                                    step1_hdr_logits[0 .. h_save * mc.vocab_size],
+                                    hdr_lg_arg,
+                                    hdr_am_arg,
                                     step1_hdr_unscaled,
                                     tail_saved_slot,
                                     restored_slot,
@@ -4538,19 +4576,25 @@ pub const MuseContinuousBatch = struct {
             const pslot = &self.engine.prefix_slots[ei];
             if (pslot.valid and pslot.header_len > 0) {
                 const vocab = self.engine.weights.config.vocab_size;
+                const fast_greedy_slot = (sl.req.sampling.mode == .greedy and !sl.req.sampling.hasPenalties() and MuseServeEngine.maskIsUnconstrained(sl.req.mask, vocab) and !sl.req.return_logprobs);
                 var scratch: std.ArrayList(speculative.SparseProb) = .empty;
                 defer scratch.deinit(self.engine.allocator);
 
-                const first = try self.engine.sampleCachedPrefixRow(
-                    pslot.first_logits,
-                    pslot.first_argmax,
-                    &pslot.first_top64,
-                    &sl.sampler,
-                    &sl.spec_rng,
-                    &sl.penalty_state,
-                    sl.req,
-                    &scratch,
-                );
+                const first: struct { tok: u32, logprob: ?generation.TokenLogprob } = if (pslot.first_logits.len < vocab and pslot.has_first_argmax and fast_greedy_slot)
+                    .{ .tok = pslot.first_argmax, .logprob = null }
+                else blk: {
+                    const s = try self.engine.sampleCachedPrefixRow(
+                        pslot.first_logits,
+                        pslot.first_argmax,
+                        &pslot.first_top64,
+                        &sl.sampler,
+                        &sl.spec_rng,
+                        &sl.penalty_state,
+                        sl.req,
+                        &scratch,
+                    );
+                    break :blk .{ .tok = s.tok, .logprob = s.logprob };
+                };
                 if (self.engine.isStop(sl.req, first.tok, sl.emitted)) {
                     finished_out[fin_count.*] = self.finishSlot(si, .eos);
                     fin_count.* += 1;
@@ -4568,17 +4612,23 @@ pub const MuseContinuousBatch = struct {
                 var hit_eos = false;
                 while (matched_h < pslot.header_len and sl.emitted < sl.req.max_new_tokens) {
                     if (sl.next_tok != pslot.header_tokens[matched_h]) break;
-                    const h_lg = pslot.header_logits[matched_h * vocab .. (matched_h + 1) * vocab];
-                    const nxt = try self.engine.sampleCachedPrefixRow(
-                        h_lg,
-                        pslot.header_argmax[matched_h],
-                        &pslot.header_top64[matched_h],
-                        &sl.sampler,
-                        &sl.spec_rng,
-                        &sl.penalty_state,
-                        sl.req,
-                        &scratch,
-                    );
+                    const nxt: struct { tok: u32, logprob: ?generation.TokenLogprob } = if (pslot.header_logits.len < (matched_h + 1) * vocab) blk: {
+                        if (!fast_greedy_slot) break;
+                        break :blk .{ .tok = pslot.header_argmax[matched_h], .logprob = null };
+                    } else blk: {
+                        const h_lg = pslot.header_logits[matched_h * vocab .. (matched_h + 1) * vocab];
+                        const s = try self.engine.sampleCachedPrefixRow(
+                            h_lg,
+                            pslot.header_argmax[matched_h],
+                            &pslot.header_top64[matched_h],
+                            &sl.sampler,
+                            &sl.spec_rng,
+                            &sl.penalty_state,
+                            sl.req,
+                            &scratch,
+                        );
+                        break :blk .{ .tok = s.tok, .logprob = s.logprob };
+                    };
                     matched_h += 1;
                     if (self.engine.isStop(sl.req, nxt.tok, sl.emitted)) {
                         hit_eos = true;

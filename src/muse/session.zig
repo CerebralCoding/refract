@@ -1257,9 +1257,6 @@ pub const MuseMetalSession = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
-        if (m >= 512 and (k % 128) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
-            return self.muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
-        }
         const use_narrow_m64 = (m <= 64 and (m < 48 or n <= 16384) and self.muse_k.hasW8A8NarrowM64());
         if ((m <= 32 or use_narrow_m64) and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowFast(enc, x_i8, x_scales, w_i8, w_scales, null, out_f32, m, n, k);
@@ -1286,25 +1283,6 @@ pub const MuseMetalSession = struct {
     ) MetalError!void {
         var total_n: usize = 0;
         for (0..num_slices) |i| total_n += slice_rows[i];
-        if (m >= 512 and (k % 128) == 0 and self.muse_k.hasW8A8Prefill128x128Sg8()) {
-            return self.muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(
-                enc,
-                x_i8,
-                x_scales,
-                w_stacked,
-                s_stacked,
-                out0,
-                out1,
-                out2,
-                out3,
-                m,
-                k,
-                num_slices,
-                slice_rows,
-                scale_elem_offsets,
-                false,
-            );
-        }
         const use_narrow_m64 = (m <= 64 and (m < 48 or total_n <= 16384) and self.muse_k.hasW8A8NarrowM64());
         if ((m <= 32 or use_narrow_m64) and (k % 512) == 0 and (self.muse_k.hasW8A8NarrowBk64Sg8() or self.muse_k.hasW8A8NarrowBk128Sg4())) {
             return self.muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(

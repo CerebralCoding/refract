@@ -340,9 +340,7 @@ fn encodeVisionLinearW8A8(
     n: usize,
     k: usize,
 ) core.MetalError!void {
-    if (m >= 512 and (k % 128) == 0 and muse_k.hasW8A8Prefill128x128Sg8()) {
-        return muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(enc, x_i8, x_sc, w_i8, w_sc, bias, out_f32, m, n, k);
-    }
+    _ = muse_k;
     return int8_k.encodeMatmulI8W8A8Pc(enc, x_i8, x_sc, w_i8, w_sc, bias, out_f32, m, n, k);
 }
 
@@ -359,25 +357,7 @@ fn encodeVisionLinearStacked3W8A8(
     m: usize,
     k: usize,
 ) core.MetalError!void {
-    if (m >= 512 and (k % 128) == 0 and muse_k.hasW8A8Prefill128x128Sg8()) {
-        return muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(
-            enc,
-            x_i8,
-            x_sc,
-            bank.weightsSlice(),
-            bank.scalesSlice(),
-            out0,
-            out1,
-            out2,
-            null,
-            m,
-            k,
-            3,
-            bank.slice_rows,
-            bank.scale_elem_offsets,
-            false,
-        );
-    }
+    _ = muse_k;
     return int8_k.encodeMatmulI8W8A8PcStacked4(
         enc,
         x_i8,
