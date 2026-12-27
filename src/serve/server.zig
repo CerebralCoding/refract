@@ -10,6 +10,7 @@ const vision = @import("../vision/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const muse = @import("../muse/mod.zig");
 const template = @import("template.zig");
+const jinja = @import("jinja.zig");
 const tool_parser = @import("tool_parser.zig");
 const json_mask = @import("json_mask.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
@@ -948,6 +949,33 @@ pub const RefractServer = struct {
         return self.sendErrorJsonWithCode(request, status, err_type, null, message, &.{});
     }
 
+    fn logAndFormatTemplateRenderError(
+        buf: []u8,
+        endpoint: []const u8,
+        prefix: []const u8,
+        err: anyerror,
+        diag: *const jinja.Diagnostic,
+    ) []const u8 {
+        if (diag.message.len > 0) {
+            std.log.warn("[refract serve] {s} chat template render failed: {s} (line {d}, col {d}: {s})", .{
+                endpoint,
+                @errorName(err),
+                diag.line,
+                diag.col,
+                diag.message,
+            });
+            if (err == error.TemplateRaised) {
+                return std.fmt.bufPrint(buf, "{s}: {s}", .{ prefix, diag.message }) catch prefix;
+            }
+        } else {
+            std.log.warn("[refract serve] {s} chat template render failed: {s}", .{
+                endpoint,
+                @errorName(err),
+            });
+        }
+        return std.fmt.bufPrint(buf, "{s} ({s})", .{ prefix, @errorName(err) }) catch prefix;
+    }
+
     fn sendContextLengthExceededError(
         self: *RefractServer,
         request: *http.Server.Request,
@@ -1255,14 +1283,19 @@ pub const RefractServer = struct {
                 if (agp == .bool) add_gen_prompt = agp.bool;
             }
 
+            var diag: jinja.Diagnostic = .{};
+            defer diag.deinit(self.allocator);
             var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
                 .chat_template = self.config.chat_template,
                 .enable_thinking = tmpl_opts.enable_thinking,
                 .reasoning_effort = tmpl_opts.reasoning_effort,
                 .preserve_thinking = tmpl_opts.preserve_thinking,
                 .add_generation_prompt = add_gen_prompt,
-            }) catch {
-                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to render chat prompt");
+                .diagnostic = &diag,
+            }) catch |err| {
+                var err_buf: [MAX_ERROR_MESSAGE_BYTES]u8 = undefined;
+                const msg = logAndFormatTemplateRenderError(&err_buf, "/v1/tokenize", "Failed to render chat prompt", err, &diag);
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", msg);
             };
             defer formatted.deinit(self.allocator);
 
@@ -2555,14 +2588,19 @@ pub const RefractServer = struct {
         };
 
         // Render via real Jinja2 ChatTemplate when available (fallback cleanly to ChatML).
+        var diag: jinja.Diagnostic = .{};
+        defer diag.deinit(self.allocator);
         var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
             .chat_template = self.config.chat_template,
             .enable_thinking = tmpl_opts.enable_thinking,
             .reasoning_effort = tmpl_opts.reasoning_effort,
             .preserve_thinking = tmpl_opts.preserve_thinking,
             .add_generation_prompt = true,
-        }) catch {
-            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to format chat prompt");
+            .diagnostic = &diag,
+        }) catch |err| {
+            var err_buf: [MAX_ERROR_MESSAGE_BYTES]u8 = undefined;
+            const msg = logAndFormatTemplateRenderError(&err_buf, "/v1/chat/completions", "Failed to format chat prompt", err, &diag);
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", msg);
         };
         defer formatted.deinit(self.allocator);
 

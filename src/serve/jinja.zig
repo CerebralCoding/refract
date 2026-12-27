@@ -1619,6 +1619,7 @@ pub const Stmt = struct {
             body: []const Stmt,
             else_body: []const Stmt,
             can_reuse_frame: bool = false,
+            uses_loop: bool = true,
         },
         break_stmt,
         continue_stmt,
@@ -1939,45 +1940,155 @@ const Parser = struct {
                     .body = body,
                     .else_body = else_body,
                     .can_reuse_frame = stmtsCanReuseLoopFrame(body),
+                    .uses_loop = stmtsReferenceLoop(body),
                 },
             },
+        };
+    }
+
+    fn stmtsReferenceLoop(stmts: []const Stmt) bool {
+        for (stmts) |*s| {
+            switch (s.node) {
+                .text, .break_stmt, .continue_stmt => {},
+                .output => |e| if (exprReferencesLoop(e)) return true,
+                .if_stmt => |is| {
+                    for (is.branches) |br| {
+                        if (exprReferencesLoop(br.cond) or stmtsReferenceLoop(br.body)) return true;
+                    }
+                    if (stmtsReferenceLoop(is.else_body)) return true;
+                },
+                .for_stmt => |fs| {
+                    if (exprReferencesLoop(fs.iter)) return true;
+                    if (fs.filter_cond) |fc| if (exprReferencesLoop(fc)) return true;
+                    // Inner `for` shadows `loop` in `fs.body`; only `else_body` executes in this frame.
+                    if (stmtsReferenceLoop(fs.else_body)) return true;
+                },
+                .set_assign => |sa| {
+                    if (sa.target == .attr and std.mem.eql(u8, sa.target.attr.obj, "loop")) return true;
+                    if (exprReferencesLoop(sa.value)) return true;
+                },
+                .set_block => |sb| {
+                    for (sb.filters) |f| if (callArgsReferenceLoop(f.args)) return true;
+                    if (stmtsReferenceLoop(sb.body)) return true;
+                },
+                .macro_stmt => |ms| {
+                    for (ms.params) |p| if (p.default) |d| if (exprReferencesLoop(d)) return true;
+                    if (stmtsReferenceLoop(ms.body)) return true;
+                },
+                .call_stmt => |cs| {
+                    if (exprReferencesLoop(cs.callee)) return true;
+                    for (cs.caller_params) |p| if (p.default) |d| if (exprReferencesLoop(d)) return true;
+                    if (stmtsReferenceLoop(cs.body)) return true;
+                },
+                .filter_stmt => |fl| {
+                    for (fl.filters) |f| if (callArgsReferenceLoop(f.args)) return true;
+                    if (stmtsReferenceLoop(fl.body)) return true;
+                },
+                .generation_stmt => |body| if (stmtsReferenceLoop(body)) return true,
+            }
+        }
+        return false;
+    }
+
+    fn callArgsReferenceLoop(args: []const CallArg) bool {
+        for (args) |a| {
+            const ae = switch (a) {
+                .positional => |pe| pe,
+                .keyword => |kw| kw.value,
+                .star => |se| se,
+                .double_star => |dse| dse,
+            };
+            if (exprReferencesLoop(ae)) return true;
+        }
+        return false;
+    }
+
+    fn exprReferencesLoop(e: *const Expr) bool {
+        return switch (e.node) {
+            .none_lit, .bool_lit, .int_lit, .bigint_lit, .float_lit, .str_lit => false,
+            .ident => |name| std.mem.eql(u8, name, "loop"),
+            .list, .tuple => |elems| blk: {
+                for (elems) |el| if (exprReferencesLoop(el)) break :blk true;
+                break :blk false;
+            },
+            .dict => |pairs| blk: {
+                for (pairs) |p| if (exprReferencesLoop(p.key) or exprReferencesLoop(p.value)) break :blk true;
+                break :blk false;
+            },
+            .unary => |u| exprReferencesLoop(u.operand),
+            .binary => |b| exprReferencesLoop(b.lhs) or exprReferencesLoop(b.rhs),
+            .compare => |cmp| blk: {
+                if (exprReferencesLoop(cmp.first)) break :blk true;
+                for (cmp.terms) |t| if (exprReferencesLoop(t.rhs)) break :blk true;
+                break :blk false;
+            },
+            .ternary => |t| exprReferencesLoop(t.cond) or exprReferencesLoop(t.true_expr) or (if (t.false_expr) |fe| exprReferencesLoop(fe) else false),
+            .getattr => |g| exprReferencesLoop(g.obj),
+            .subscript => |sub| exprReferencesLoop(sub.obj) or exprReferencesLoop(sub.key),
+            .slice => |sl| exprReferencesLoop(sl.obj) or
+                (if (sl.start) |s| exprReferencesLoop(s) else false) or
+                (if (sl.stop) |s| exprReferencesLoop(s) else false) or
+                (if (sl.step) |s| exprReferencesLoop(s) else false),
+            .call => |c| exprReferencesLoop(c.callee) or callArgsReferenceLoop(c.args),
+            .filter => |f| exprReferencesLoop(f.value) or callArgsReferenceLoop(f.filter.args),
+            .test_expr => |te| exprReferencesLoop(te.value) or callArgsReferenceLoop(te.args),
         };
     }
 
     fn stmtsCanReuseLoopFrame(stmts: []const Stmt) bool {
         for (stmts) |*s| {
             switch (s.node) {
+                .text, .break_stmt, .continue_stmt => {},
                 .macro_stmt, .call_stmt => return false,
+                .output => |e| if (exprMentionsBareLoop(e)) return false,
                 .if_stmt => |is| {
                     for (is.branches) |br| {
+                        if (exprMentionsBareLoop(br.cond)) return false;
                         if (!stmtsCanReuseLoopFrame(br.body)) return false;
                     }
                     if (!stmtsCanReuseLoopFrame(is.else_body)) return false;
                 },
                 .for_stmt => |fs| {
+                    if (exprMentionsBareLoop(fs.iter)) return false;
+                    if (fs.filter_cond) |fc| if (exprMentionsBareLoop(fc)) return false;
                     if (!stmtsCanReuseLoopFrame(fs.body)) return false;
                     if (!stmtsCanReuseLoopFrame(fs.else_body)) return false;
                 },
                 .set_assign => |sa| {
-                    if (sa.target == .attr and exprMentionsBareLoop(sa.value)) return false;
+                    if (exprMentionsBareLoop(sa.value)) return false;
                 },
                 .set_block => |sb| {
+                    for (sb.filters) |f| if (callArgsMentionBareLoop(f.args)) return false;
                     if (!stmtsCanReuseLoopFrame(sb.body)) return false;
                 },
                 .filter_stmt => |fl| {
+                    for (fl.filters) |f| if (callArgsMentionBareLoop(f.args)) return false;
                     if (!stmtsCanReuseLoopFrame(fl.body)) return false;
                 },
                 .generation_stmt => |body| {
                     if (!stmtsCanReuseLoopFrame(body)) return false;
                 },
-                else => {},
             }
         }
         return true;
     }
 
+    fn callArgsMentionBareLoop(args: []const CallArg) bool {
+        for (args) |a| {
+            const ae = switch (a) {
+                .positional => |pe| pe,
+                .keyword => |kw| kw.value,
+                .star => |se| se,
+                .double_star => |dse| dse,
+            };
+            if (exprMentionsBareLoop(ae)) return true;
+        }
+        return false;
+    }
+
     fn exprMentionsBareLoop(e: *const Expr) bool {
         return switch (e.node) {
+            .none_lit, .bool_lit, .int_lit, .bigint_lit, .float_lit, .str_lit => false,
             .ident => |name| std.mem.eql(u8, name, "loop"),
             .getattr => |g| {
                 // `loop.index` / `loop.first` etc. reads a primitive/item, never escapes the `loop` dict itself.
@@ -1992,21 +2103,22 @@ const Parser = struct {
                 for (pairs) |p| if (exprMentionsBareLoop(p.key) or exprMentionsBareLoop(p.value)) break :blk true;
                 break :blk false;
             },
-            .ternary => |t| exprMentionsBareLoop(t.true_expr) or (if (t.false_expr) |fe| exprMentionsBareLoop(fe) else false),
+            .unary => |u| exprMentionsBareLoop(u.operand),
             .binary => |b| exprMentionsBareLoop(b.lhs) or exprMentionsBareLoop(b.rhs),
-            .call => |c| blk: {
-                for (c.args) |a| {
-                    const ae = switch (a) {
-                        .positional => |pe| pe,
-                        .keyword => |kw| kw.value,
-                        .star => |se| se,
-                        .double_star => |dse| dse,
-                    };
-                    if (exprMentionsBareLoop(ae)) break :blk true;
-                }
+            .compare => |cmp| blk: {
+                if (exprMentionsBareLoop(cmp.first)) break :blk true;
+                for (cmp.terms) |t| if (exprMentionsBareLoop(t.rhs)) break :blk true;
                 break :blk false;
             },
-            else => false,
+            .ternary => |t| exprMentionsBareLoop(t.cond) or exprMentionsBareLoop(t.true_expr) or (if (t.false_expr) |fe| exprMentionsBareLoop(fe) else false),
+            .subscript => |sub| exprMentionsBareLoop(sub.obj) or exprMentionsBareLoop(sub.key),
+            .slice => |sl| exprMentionsBareLoop(sl.obj) or
+                (if (sl.start) |s| exprMentionsBareLoop(s) else false) or
+                (if (sl.stop) |s| exprMentionsBareLoop(s) else false) or
+                (if (sl.step) |s| exprMentionsBareLoop(s) else false),
+            .call => |c| exprMentionsBareLoop(c.callee) or callArgsMentionBareLoop(c.args),
+            .filter => |f| exprMentionsBareLoop(f.value) or callArgsMentionBareLoop(f.filter.args),
+            .test_expr => |te| exprMentionsBareLoop(te.value) or callArgsMentionBareLoop(te.args),
         };
     }
 
@@ -3025,12 +3137,23 @@ pub const Template = struct {
 const Frame = struct {
     parent: ?*Frame,
     vars: std.StringHashMapUnmanaged(Value) = .empty,
+    inline_key: ?[]const u8 = null,
+    inline_val: Value = .none,
+    loop_dict: ?*JDict = null,
     is_call_boundary: bool = false,
 
     fn lookup(self: *const Frame, name: []const u8) ?Value {
         var cur: ?*const Frame = self;
         while (cur) |f| {
-            if (f.vars.get(name)) |v| return v;
+            if (f.vars.count() != 0) {
+                if (f.vars.get(name)) |v| return v;
+            }
+            if (f.loop_dict) |ld| {
+                if (std.mem.eql(u8, "loop", name)) return .{ .dict = ld };
+            }
+            if (f.inline_key) |ik| {
+                if (std.mem.eql(u8, ik, name)) return f.inline_val;
+            }
             cur = f.parent;
         }
         return null;
@@ -3039,7 +3162,13 @@ const Frame = struct {
     fn lookupMut(self: *Frame, name: []const u8) ?*Value {
         var cur: ?*Frame = self;
         while (cur) |f| {
-            if (f.vars.getPtr(name)) |ptr| return ptr;
+            if (f.vars.count() != 0) {
+                if (f.vars.getPtr(name)) |ptr| return ptr;
+            }
+            if (f.loop_dict != null and std.mem.eql(u8, "loop", name)) return null;
+            if (f.inline_key) |ik| {
+                if (std.mem.eql(u8, ik, name)) return &f.inline_val;
+            }
             cur = f.parent;
         }
         return null;
@@ -3055,6 +3184,62 @@ const Flow = enum {
 const EvalKwArg = struct {
     name: []const u8,
     value: Value,
+};
+
+const CallArgsStorage = struct {
+    pos_inline: [4]Value = undefined,
+    pos_len: usize = 0,
+    pos_heap: std.ArrayList(Value) = .empty,
+    kw_inline: [2]EvalKwArg = undefined,
+    kw_len: usize = 0,
+    kw_heap: std.ArrayList(EvalKwArg) = .empty,
+
+    fn appendPos(self: *CallArgsStorage, arena: std.mem.Allocator, val: Value) std.mem.Allocator.Error!void {
+        if (self.pos_heap.items.len == 0 and self.pos_len < self.pos_inline.len) {
+            self.pos_inline[self.pos_len] = val;
+            self.pos_len += 1;
+            return;
+        }
+        if (self.pos_heap.items.len == 0) {
+            try self.pos_heap.ensureTotalCapacity(arena, self.pos_len + 1);
+            self.pos_heap.appendSliceAssumeCapacity(self.pos_inline[0..self.pos_len]);
+        }
+        try self.pos_heap.append(arena, val);
+    }
+
+    fn appendPosSlice(self: *CallArgsStorage, arena: std.mem.Allocator, vals: []const Value) std.mem.Allocator.Error!void {
+        if (vals.len == 0) return;
+        if (self.pos_heap.items.len == 0 and self.pos_len + vals.len <= self.pos_inline.len) {
+            @memcpy(self.pos_inline[self.pos_len .. self.pos_len + vals.len], vals);
+            self.pos_len += vals.len;
+            return;
+        }
+        if (self.pos_heap.items.len == 0) {
+            try self.pos_heap.ensureTotalCapacity(arena, self.pos_len + vals.len);
+            self.pos_heap.appendSliceAssumeCapacity(self.pos_inline[0..self.pos_len]);
+        }
+        try self.pos_heap.appendSlice(arena, vals);
+    }
+
+    fn appendKw(self: *CallArgsStorage, arena: std.mem.Allocator, kw: EvalKwArg) std.mem.Allocator.Error!void {
+        if (self.kw_heap.items.len == 0 and self.kw_len < self.kw_inline.len) {
+            self.kw_inline[self.kw_len] = kw;
+            self.kw_len += 1;
+            return;
+        }
+        if (self.kw_heap.items.len == 0) {
+            try self.kw_heap.ensureTotalCapacity(arena, self.kw_len + 1);
+            self.kw_heap.appendSliceAssumeCapacity(self.kw_inline[0..self.kw_len]);
+        }
+        try self.kw_heap.append(arena, kw);
+    }
+
+    fn view(self: *const CallArgsStorage) EvalCallArgs {
+        return .{
+            .pos = if (self.pos_heap.items.len > 0) self.pos_heap.items else self.pos_inline[0..self.pos_len],
+            .kw = if (self.kw_heap.items.len > 0) self.kw_heap.items else self.kw_inline[0..self.kw_len],
+        };
+    }
 };
 
 const EvalCallArgs = struct {
@@ -3172,7 +3357,8 @@ const Evaluator = struct {
                 if (cs.callee.node != .call) return error.SyntaxError;
                 const call_node = cs.callee.node.call;
                 const callee_val = try self.evalExpr(call_node.callee, frame);
-                const args = try self.evalCallArgs(call_node.args, frame);
+                var args_storage: CallArgsStorage = .{};
+                const args = try self.evalCallArgs(&args_storage, call_node.args, frame);
                 const caller_val = Value{
                     .caller = .{
                         .params = cs.caller_params,
@@ -3226,25 +3412,42 @@ const Evaluator = struct {
                 return self.execBlock(fs.else_body, frame);
             }
             if (fs.can_reuse_frame) {
-                const iter_frame = try self.newFrame(frame, false);
-                try iter_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 4));
-                const loop_dict = try self.initReusableLoopObject(total);
+                var iter_frame = Frame{ .parent = frame, .is_call_boundary = false };
+                if (fs.targets.len > 1) {
+                    try iter_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 2));
+                }
+                const loop_alloc = self.metered.allocator();
+                var loop_dict_storage: JDict = .{};
+                defer if (fs.uses_loop) {
+                    loop_dict_storage.entries.deinit(loop_alloc);
+                    loop_dict_storage.str_index.deinit(loop_alloc);
+                };
+                if (fs.uses_loop) {
+                    try initLoopDictInPlace(&loop_dict_storage, loop_alloc, total);
+                    iter_frame.loop_dict = &loop_dict_storage;
+                }
                 var idx: usize = 0;
                 while (idx < total) : (idx += 1) {
                     try self.step();
-                    iter_frame.vars.clearRetainingCapacity();
+                    if (iter_frame.vars.count() != 0) iter_frame.vars.clearRetainingCapacity();
                     const cur_val = Value{ .int = r.itemAt(idx) };
-                    try self.bindForTargets(fs.targets, cur_val, iter_frame);
-                    updateReusableLoopObject(
-                        loop_dict,
-                        idx,
-                        total,
-                        if (idx > 0) Value{ .int = r.itemAt(idx - 1) } else Value{ .undefined_val = "previtem" },
-                        if (idx + 1 < total) Value{ .int = r.itemAt(idx + 1) } else Value{ .undefined_val = "nextitem" },
-                    );
-                    try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+                    if (fs.targets.len == 1) {
+                        iter_frame.inline_key = fs.targets[0];
+                        iter_frame.inline_val = cur_val;
+                    } else {
+                        try self.bindForTargets(fs.targets, cur_val, &iter_frame);
+                    }
+                    if (fs.uses_loop) {
+                        updateReusableLoopObject(
+                            &loop_dict_storage,
+                            idx,
+                            total,
+                            if (idx > 0) Value{ .int = r.itemAt(idx - 1) } else Value{ .undefined_val = "previtem" },
+                            if (idx + 1 < total) Value{ .int = r.itemAt(idx + 1) } else Value{ .undefined_val = "nextitem" },
+                        );
+                    }
 
-                    const flow = try self.execBlock(fs.body, iter_frame);
+                    const flow = try self.execBlock(fs.body, &iter_frame);
                     switch (flow) {
                         .normal, .cont => {},
                         .brk => break,
@@ -3257,13 +3460,15 @@ const Evaluator = struct {
                     const iter_frame = try self.newFrame(frame, false);
                     const cur_val = Value{ .int = r.itemAt(idx) };
                     try self.bindForTargets(fs.targets, cur_val, iter_frame);
-                    const loop_dict = try self.buildLoopObject(
-                        idx,
-                        total,
-                        if (idx > 0) Value{ .int = r.itemAt(idx - 1) } else Value{ .undefined_val = "previtem" },
-                        if (idx + 1 < total) Value{ .int = r.itemAt(idx + 1) } else Value{ .undefined_val = "nextitem" },
-                    );
-                    try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+                    if (fs.uses_loop) {
+                        const loop_dict = try self.buildLoopObject(
+                            idx,
+                            total,
+                            if (idx > 0) Value{ .int = r.itemAt(idx - 1) } else Value{ .undefined_val = "previtem" },
+                            if (idx + 1 < total) Value{ .int = r.itemAt(idx + 1) } else Value{ .undefined_val = "nextitem" },
+                        );
+                        try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+                    }
 
                     const flow = try self.execBlock(fs.body, iter_frame);
                     switch (flow) {
@@ -3278,13 +3483,20 @@ const Evaluator = struct {
         const raw_items = try self.materializeIterable(iter_val);
         if (fs.filter_cond) |fc| {
             var filtered: std.ArrayList(Value) = .empty;
-            const cond_frame = try self.newFrame(frame, false);
-            try cond_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 2));
+            var cond_frame = Frame{ .parent = frame, .is_call_boundary = false };
+            if (fs.targets.len > 1) {
+                try cond_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 2));
+            }
             for (raw_items) |item| {
                 try self.step();
-                cond_frame.vars.clearRetainingCapacity();
-                try self.bindForTargets(fs.targets, item, cond_frame);
-                const keep = try self.evalExpr(fc, cond_frame);
+                if (cond_frame.vars.count() != 0) cond_frame.vars.clearRetainingCapacity();
+                if (fs.targets.len == 1) {
+                    cond_frame.inline_key = fs.targets[0];
+                    cond_frame.inline_val = item;
+                } else {
+                    try self.bindForTargets(fs.targets, item, &cond_frame);
+                }
+                const keep = try self.evalExpr(fc, &cond_frame);
                 if (keep.isTruthy()) {
                     try filtered.append(self.arena, item);
                 }
@@ -3299,19 +3511,36 @@ const Evaluator = struct {
         }
 
         if (fs.can_reuse_frame) {
-            const iter_frame = try self.newFrame(frame, false);
-            try iter_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 4));
-            const loop_dict = try self.initReusableLoopObject(items.len);
+            var iter_frame = Frame{ .parent = frame, .is_call_boundary = false };
+            if (fs.targets.len > 1) {
+                try iter_frame.vars.ensureTotalCapacity(self.arena, @intCast(fs.targets.len + 2));
+            }
+            const loop_alloc = self.metered.allocator();
+            var loop_dict_storage: JDict = .{};
+            defer if (fs.uses_loop) {
+                loop_dict_storage.entries.deinit(loop_alloc);
+                loop_dict_storage.str_index.deinit(loop_alloc);
+            };
+            if (fs.uses_loop) {
+                try initLoopDictInPlace(&loop_dict_storage, loop_alloc, items.len);
+                iter_frame.loop_dict = &loop_dict_storage;
+            }
             for (items, 0..) |item, idx| {
                 try self.step();
-                iter_frame.vars.clearRetainingCapacity();
-                try self.bindForTargets(fs.targets, item, iter_frame);
-                const prev_item: Value = if (idx > 0) items[idx - 1] else .{ .undefined_val = "previtem" };
-                const next_item: Value = if (idx + 1 < items.len) items[idx + 1] else .{ .undefined_val = "nextitem" };
-                updateReusableLoopObject(loop_dict, idx, items.len, prev_item, next_item);
-                try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+                if (iter_frame.vars.count() != 0) iter_frame.vars.clearRetainingCapacity();
+                if (fs.targets.len == 1) {
+                    iter_frame.inline_key = fs.targets[0];
+                    iter_frame.inline_val = item;
+                } else {
+                    try self.bindForTargets(fs.targets, item, &iter_frame);
+                }
+                if (fs.uses_loop) {
+                    const prev_item: Value = if (idx > 0) items[idx - 1] else .{ .undefined_val = "previtem" };
+                    const next_item: Value = if (idx + 1 < items.len) items[idx + 1] else .{ .undefined_val = "nextitem" };
+                    updateReusableLoopObject(&loop_dict_storage, idx, items.len, prev_item, next_item);
+                }
 
-                const flow = try self.execBlock(fs.body, iter_frame);
+                const flow = try self.execBlock(fs.body, &iter_frame);
                 switch (flow) {
                     .normal, .cont => {},
                     .brk => break,
@@ -3326,10 +3555,12 @@ const Evaluator = struct {
             // and escaped macro/caller closures remain memory-safe.
             const iter_frame = try self.newFrame(frame, false);
             try self.bindForTargets(fs.targets, item, iter_frame);
-            const prev_item: Value = if (idx > 0) items[idx - 1] else .{ .undefined_val = "previtem" };
-            const next_item: Value = if (idx + 1 < items.len) items[idx + 1] else .{ .undefined_val = "nextitem" };
-            const loop_dict = try self.buildLoopObject(idx, items.len, prev_item, next_item);
-            try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+            if (fs.uses_loop) {
+                const prev_item: Value = if (idx > 0) items[idx - 1] else .{ .undefined_val = "previtem" };
+                const next_item: Value = if (idx + 1 < items.len) items[idx + 1] else .{ .undefined_val = "nextitem" };
+                const loop_dict = try self.buildLoopObject(idx, items.len, prev_item, next_item);
+                try iter_frame.vars.put(self.arena, "loop", .{ .dict = loop_dict });
+            }
 
             const flow = try self.execBlock(fs.body, iter_frame);
             switch (flow) {
@@ -3352,20 +3583,24 @@ const Evaluator = struct {
         }
     }
 
+    fn initLoopDictInPlace(d: *JDict, alloc: std.mem.Allocator, total: usize) std.mem.Allocator.Error!void {
+        try d.entries.ensureTotalCapacity(alloc, 9);
+        try d.str_index.ensureTotalCapacity(alloc, 9);
+        try d.putStr(alloc, "index", .{ .int = 1 });
+        try d.putStr(alloc, "index0", .{ .int = 0 });
+        try d.putStr(alloc, "revindex", .{ .int = @intCast(total) });
+        try d.putStr(alloc, "revindex0", .{ .int = @intCast(total -| 1) });
+        try d.putStr(alloc, "first", .{ .bool_val = true });
+        try d.putStr(alloc, "last", .{ .bool_val = total == 1 });
+        try d.putStr(alloc, "length", .{ .int = @intCast(total) });
+        try d.putStr(alloc, "previtem", .{ .undefined_val = "previtem" });
+        try d.putStr(alloc, "nextitem", .{ .undefined_val = "nextitem" });
+    }
+
     fn initReusableLoopObject(self: *Evaluator, total: usize) Error!*JDict {
         const d = try self.arena.create(JDict);
         d.* = .{};
-        try d.entries.ensureTotalCapacity(self.arena, 9);
-        try d.str_index.ensureTotalCapacity(self.arena, 9);
-        try d.putStr(self.arena, "index", .{ .int = 1 });
-        try d.putStr(self.arena, "index0", .{ .int = 0 });
-        try d.putStr(self.arena, "revindex", .{ .int = @intCast(total) });
-        try d.putStr(self.arena, "revindex0", .{ .int = @intCast(total -| 1) });
-        try d.putStr(self.arena, "first", .{ .bool_val = true });
-        try d.putStr(self.arena, "last", .{ .bool_val = total == 1 });
-        try d.putStr(self.arena, "length", .{ .int = @intCast(total) });
-        try d.putStr(self.arena, "previtem", .{ .undefined_val = "previtem" });
-        try d.putStr(self.arena, "nextitem", .{ .undefined_val = "nextitem" });
+        try initLoopDictInPlace(d, self.arena, total);
         return d;
     }
 
@@ -3522,8 +3757,13 @@ const Evaluator = struct {
                 break :blk try self.evalSlice(obj, start_v, stop_v, step_v);
             },
             .call => |c| blk: {
+                if (c.callee.node == .getattr) {
+                    const ga = c.callee.node.getattr;
+                    break :blk try self.evalDirectAttrCall(ga.obj, ga.attr, c.args, frame, expr.line, expr.col);
+                }
                 const callee = try self.evalExpr(c.callee, frame);
-                const args = try self.evalCallArgs(c.args, frame);
+                var args_storage: CallArgsStorage = .{};
+                const args = try self.evalCallArgs(&args_storage, c.args, frame);
                 break :blk try self.invokeCallable(callee, args, null, expr.line, expr.col);
             },
             .filter => |f| blk: {
@@ -3532,7 +3772,8 @@ const Evaluator = struct {
             },
             .test_expr => |te| blk: {
                 const v = try self.evalExpr(te.value, frame);
-                const args = try self.evalCallArgs(te.args, frame);
+                var args_storage: CallArgsStorage = .{};
+                const args = try self.evalCallArgs(&args_storage, te.args, frame);
                 const res = try self.applyTest(v, te.name, args);
                 break :blk .{ .bool_val = if (te.negated) !res else res };
             },
@@ -3913,19 +4154,83 @@ const Evaluator = struct {
         }
     }
 
-    fn evalCallArgs(self: *Evaluator, raw_args: []const CallArg, frame: *Frame) Error!EvalCallArgs {
-        var pos: std.ArrayList(Value) = .empty;
-        var kw: std.ArrayList(EvalKwArg) = .empty;
+    fn evalDirectAttrCall(
+        self: *Evaluator,
+        obj_expr: *const Expr,
+        attr: []const u8,
+        raw_args: []const CallArg,
+        frame: *Frame,
+        line: usize,
+        col: usize,
+    ) Error!Value {
+        try self.step();
+        const obj = try self.evalExpr(obj_expr, frame);
+        if (isDunder(attr)) return error.UnsupportedFeature;
+
+        switch (obj) {
+            .dict, .namespace => |d| {
+                if (d.getStr(attr)) |v| {
+                    var args_storage: CallArgsStorage = .{};
+                    const args = try self.evalCallArgs(&args_storage, raw_args, frame);
+                    return self.invokeCallable(v, args, null, line, col);
+                }
+                if (isDictMethod(attr)) {
+                    var args_storage: CallArgsStorage = .{};
+                    const args = try self.evalCallArgs(&args_storage, raw_args, frame);
+                    if (self.call_depth >= self.opts.limits.max_call_depth) return error.RecursionLimitExceeded;
+                    self.call_depth += 1;
+                    defer self.call_depth -= 1;
+                    return self.invokeDictMethod(d, attr, args);
+                }
+                if (obj == .dict and isDisallowedMutator(attr)) return error.UnsupportedFeature;
+            },
+            .string => |s| {
+                if (isStrMethod(attr)) {
+                    var args_storage: CallArgsStorage = .{};
+                    const args = try self.evalCallArgs(&args_storage, raw_args, frame);
+                    if (self.call_depth >= self.opts.limits.max_call_depth) return error.RecursionLimitExceeded;
+                    self.call_depth += 1;
+                    defer self.call_depth -= 1;
+                    return self.invokeStrMethod(s, attr, args);
+                }
+            },
+            .list => {
+                if (std.mem.eql(u8, attr, "append")) {
+                    var args_storage: CallArgsStorage = .{};
+                    const args = try self.evalCallArgs(&args_storage, raw_args, frame);
+                    if (self.call_depth >= self.opts.limits.max_call_depth) return error.RecursionLimitExceeded;
+                    self.call_depth += 1;
+                    defer self.call_depth -= 1;
+                    return self.invokeMethod(obj, attr, args);
+                }
+                if (isDisallowedMutator(attr)) return error.UnsupportedFeature;
+            },
+            else => {},
+        }
+
+        var args_storage: CallArgsStorage = .{};
+        _ = try self.evalCallArgs(&args_storage, raw_args, frame);
+        if (self.call_depth >= self.opts.limits.max_call_depth) return error.RecursionLimitExceeded;
+        return error.TypeError;
+    }
+
+    fn evalCallArgs(
+        self: *Evaluator,
+        storage: *CallArgsStorage,
+        raw_args: []const CallArg,
+        frame: *Frame,
+    ) Error!EvalCallArgs {
+        if (raw_args.len == 0) return .{};
         for (raw_args) |a| {
             switch (a) {
-                .positional => |e| try pos.append(self.arena, try self.evalExpr(e, frame)),
+                .positional => |e| try storage.appendPos(self.arena, try self.evalExpr(e, frame)),
                 .star => |e| {
                     const v = try self.evalExpr(e, frame);
                     const elems = try self.materializeIterable(v);
-                    try pos.appendSlice(self.arena, elems);
+                    try storage.appendPosSlice(self.arena, elems);
                 },
                 .keyword => |k| {
-                    try kw.append(self.arena, .{ .name = k.name, .value = try self.evalExpr(k.value, frame) });
+                    try storage.appendKw(self.arena, .{ .name = k.name, .value = try self.evalExpr(k.value, frame) });
                 },
                 .double_star => |e| {
                     const v = try self.evalExpr(e, frame);
@@ -3936,12 +4241,12 @@ const Evaluator = struct {
                     };
                     for (d.entries.items) |entry| {
                         if (entry.key != .string) return error.TypeError;
-                        try kw.append(self.arena, .{ .name = entry.key.string.bytes, .value = entry.value });
+                        try storage.appendKw(self.arena, .{ .name = entry.key.string.bytes, .value = entry.value });
                     }
                 },
             }
         }
-        return .{ .pos = pos.items, .kw = kw.items };
+        return storage.view();
     }
 
     fn invokeCallable(
@@ -4316,7 +4621,8 @@ const Evaluator = struct {
 
     fn applyFilter(self: *Evaluator, val: Value, flt: FilterApply, frame: *Frame) Error!Value {
         try self.step();
-        const args = try self.evalCallArgs(flt.args, frame);
+        var args_storage: CallArgsStorage = .{};
+        const args = try self.evalCallArgs(&args_storage, flt.args, frame);
         const name = flt.name;
 
         if (std.mem.eql(u8, name, "abs")) {

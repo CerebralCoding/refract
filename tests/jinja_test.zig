@@ -827,3 +827,230 @@ test "JINJA-10: Audit regressions — escaped macro closures, fromjson provenanc
         try testing.expectEqualStrings("42", r_nbsp.text);
     }
 }
+
+test "JINJA-11: Issue #3 regression - zero-churn hot loops, tool name backfill parity & 250-turn Glimmer scale" {
+    const allocator = testing.allocator;
+
+    const glimmer_tool_lookup_tmpl =
+        \\{%- for message in messages -%}
+        \\{%- if message['role'] == 'tool' -%}
+        \\{%- set tname = message.get('name') -%}
+        \\{%- if not tname -%}
+        \\{%- set tcid = message.get('tool_call_id') -%}
+        \\{%- set tns = namespace(name=tcid if tcid else '') -%}
+        \\{%- for m in messages -%}
+        \\{%- if m.get('tool_calls') -%}
+        \\{%- for tc in m['tool_calls'] -%}
+        \\{%- if tcid is not none and tc.id is defined and tc.id == tcid -%}
+        \\{%- set tns.name = tc.function.name -%}
+        \\{%- endif -%}
+        \\{%- endfor -%}
+        \\{%- endif -%}
+        \\{%- endfor -%}
+        \\{%- set tname = tns.name -%}
+        \\{%- endif -%}
+        \\<|start|>tool {{ tname }}<|message|>{{ message['content'] }}<|eot|>
+        \\{%- elif message['role'] == 'assistant' -%}
+        \\<|start|>assistant<|message|>{%- for tc in message.get('tool_calls', []) -%}{{ tc.function.name }}({{ tc.id }}){%- if not loop.last -%},{%- endif -%}{%- endfor -%}<|eot|>
+        \\{%- else -%}
+        \\<|start|>{{ message['role'] }}<|message|>{{ message['content'] }}<|eot|>
+        \\{%- endif -%}
+        \\{%- endfor -%}
+    ;
+
+    // 1. Direct `jinja.Template.render` (WITHOUT `template.zig` backfill): 100 unnamed tool turns
+    //    exercising the full O(T * M) nested lookup loop must fit comfortably inside a tiny 256 KiB arena.
+    {
+        var compiled = try jinja.Template.compile(allocator, glimmer_tool_lookup_tmpl, .{});
+        defer compiled.deinit();
+
+        var ctx_arena = std.heap.ArenaAllocator.init(allocator);
+        defer ctx_arena.deinit();
+        const ca = ctx_arena.allocator();
+
+        var ctx = jinja.JDict{};
+        const msg_list = try ca.create(jinja.JList);
+        msg_list.* = .{};
+
+        const n_turns: usize = 100;
+        for (0..n_turns) |i| {
+            const cid = try std.fmt.allocPrint(ca, "c{d}", .{i});
+            const fn_name = if (i % 2 == 0) "bash" else "read_file";
+
+            const asst = try ca.create(jinja.JDict);
+            asst.* = .{};
+            try asst.putStr(ca, "role", .{ .string = jinja.JString.fromLiteral("assistant") });
+            const tc_list = try ca.create(jinja.JList);
+            tc_list.* = .{};
+            const tc = try ca.create(jinja.JDict);
+            tc.* = .{};
+            try tc.putStr(ca, "id", .{ .string = jinja.JString.fromLiteral(cid) });
+            const fnd = try ca.create(jinja.JDict);
+            fnd.* = .{};
+            try fnd.putStr(ca, "name", .{ .string = jinja.JString.fromLiteral(fn_name) });
+            try tc.putStr(ca, "function", .{ .dict = fnd });
+            try tc_list.items.append(ca, .{ .dict = tc });
+            try asst.putStr(ca, "tool_calls", .{ .list = tc_list });
+            try msg_list.items.append(ca, .{ .dict = asst });
+
+            const tool_msg = try ca.create(jinja.JDict);
+            tool_msg.* = .{};
+            try tool_msg.putStr(ca, "role", .{ .string = jinja.JString.fromLiteral("tool") });
+            try tool_msg.putStr(ca, "tool_call_id", .{ .string = jinja.JString.fromLiteral(cid) });
+            try tool_msg.putStr(ca, "content", .{ .string = jinja.JString.fromLiteral("ok") });
+            try msg_list.items.append(ca, .{ .dict = tool_msg });
+        }
+        try ctx.putStr(ca, "messages", .{ .list = msg_list });
+
+        var res = try compiled.render(allocator, &ctx, .{
+            .limits = .{ .max_arena_bytes = 256 * 1024 },
+        });
+        defer res.deinit(allocator);
+        try testing.expect(std.mem.indexOf(u8, res.text, "<|start|>tool bash<|message|>ok<|eot|>") != null);
+        try testing.expect(std.mem.indexOf(u8, res.text, "<|start|>tool read_file<|message|>ok<|eot|>") != null);
+    }
+
+    // 2. `serve.renderChatPrompt` backfills missing/empty `tool` message `name` from `tool_call_id`
+    //    in O(N), eliminating the O(T * M) Jinja scan (succeeds even under 100k step cap at N=250)
+    //    and producing byte-for-byte identical prompts to explicit-`name` requests.
+    {
+        var ct = try serve.ChatTemplate.compileSource(allocator, glimmer_tool_lookup_tmpl, null, null);
+        defer ct.deinit();
+
+        const n_turns: usize = 250;
+        var id_arena = std.heap.ArenaAllocator.init(allocator);
+        defer id_arena.deinit();
+        const ia = id_arena.allocator();
+
+        const msgs_omitted = try ia.alloc(serve.ChatMessage, 2 + n_turns * 2);
+        const msgs_explicit = try ia.alloc(serve.ChatMessage, 2 + n_turns * 2);
+        msgs_omitted[0] = .{ .role = .system, .content = "sys" };
+        msgs_omitted[1] = .{ .role = .user, .content = "u" };
+        msgs_explicit[0] = msgs_omitted[0];
+        msgs_explicit[1] = msgs_omitted[1];
+
+        for (0..n_turns) |i| {
+            const cid = try std.fmt.allocPrint(ia, "c{d}", .{i});
+            const fn_name: []const u8 = if (i % 2 == 0) "bash" else "grep";
+            const tcs = try ia.alloc(serve.ToolCall, 1);
+            tcs[0] = .{ .id = cid, .name = fn_name, .arguments = "{}" };
+            const asst = serve.ChatMessage{ .role = .assistant, .content = "", .tool_calls = tcs };
+            msgs_omitted[2 + i * 2] = asst;
+            msgs_explicit[2 + i * 2] = asst;
+            msgs_omitted[2 + i * 2 + 1] = .{
+                .role = .tool,
+                .tool_call_id = cid,
+                .name = if (i == 0) "" else null, // test both empty-string and null backfill
+                .content = "ok",
+            };
+            msgs_explicit[2 + i * 2 + 1] = .{
+                .role = .tool,
+                .tool_call_id = cid,
+                .name = fn_name,
+                .content = "ok",
+            };
+        }
+
+        var r_omitted = try serve.renderChatPrompt(allocator, msgs_omitted, &.{}, .auto, .{
+            .chat_template = &ct,
+            .limits = .{ .max_arena_bytes = 512 * 1024, .max_render_steps = 100_000 },
+        });
+        defer r_omitted.deinit(allocator);
+
+        var r_explicit = try serve.renderChatPrompt(allocator, msgs_explicit, &.{}, .auto, .{
+            .chat_template = &ct,
+            .limits = .{ .max_arena_bytes = 512 * 1024, .max_render_steps = 100_000 },
+        });
+        defer r_explicit.deinit(allocator);
+
+        try testing.expectEqualStrings(r_explicit.text, r_omitted.text);
+    }
+
+    // 3. Duplicate `tool_call_id` backfill matches Glimmer's last-match semantics, and unmatched IDs stay unset.
+    {
+        var ct = try serve.ChatTemplate.compileSource(allocator, glimmer_tool_lookup_tmpl, null, null);
+        defer ct.deinit();
+
+        const tc1 = [_]serve.ToolCall{.{ .id = "dup", .name = "first_fn", .arguments = "{}" }};
+        const tc2 = [_]serve.ToolCall{.{ .id = "dup", .name = "second_fn", .arguments = "{}" }};
+        const msgs = [_]serve.ChatMessage{
+            .{ .role = .assistant, .tool_calls = &tc1 },
+            .{ .role = .assistant, .tool_calls = &tc2 },
+            .{ .role = .tool, .tool_call_id = "dup", .content = "r1" },
+            .{ .role = .tool, .tool_call_id = "unknown_id", .content = "r2" },
+        };
+        var r = try serve.renderChatPrompt(allocator, &msgs, &.{}, .auto, .{ .chat_template = &ct });
+        defer r.deinit(allocator);
+        try testing.expect(std.mem.indexOf(u8, r.text, "<|start|>tool second_fn<|message|>r1<|eot|>") != null);
+        try testing.expect(std.mem.indexOf(u8, r.text, "<|start|>tool unknown_id<|message|>r2<|eot|>") != null);
+    }
+
+    // 4. Loop optimization edge cases: nested `loop` shadowing, `for ... else` referencing outer `loop`,
+    //    local `{% set %}` shadowing loop target without leaking, and direct attr-call on dict macro value.
+    {
+        const src =
+            \\{%- for a in [1, 2] -%}
+            \\{%- for b in [] -%}x{%- else -%}E{{ loop.index }}{%- endfor -%}
+            \\{%- for c in [10, 20] -%}:{{ loop.index0 }}{%- endfor -%}
+            \\{%- set a = 99 -%}|{{ a }};
+            \\{%- endfor -%}
+            \\{%- macro add(x, y) -%}{{ x + y }}{%- endmacro -%}
+            \\{%- set d = {'fn': add} -%}{{ d.fn(3, 4) }}
+        ;
+        var res = try renderSimple(allocator, src, null, .{});
+        defer res.deinit(allocator);
+        try testing.expectEqualStrings("E1:0:1|99;E2:0:1|99;7", res.text);
+    }
+
+    // 5. Real Muse-Glimmer-1.5-30B `chat_template.jinja` (skipped cleanly when model dir absent):
+    //    200 unnamed tool turns must match explicit-`name` output byte-for-byte.
+    {
+        const io = testing.io;
+        const tmpl_path = "/Users/sebastian/.models/meta-models/Muse-Glimmer-1.5-30B/chat_template.jinja";
+        if (serve.ChatTemplate.loadFromFile(allocator, std.Io.Dir.cwd(), io, tmpl_path)) |*glimmer_val| {
+            var glimmer = glimmer_val.*;
+            defer glimmer.deinit();
+
+            const n_turns: usize = 200;
+            var id_arena = std.heap.ArenaAllocator.init(allocator);
+            defer id_arena.deinit();
+            const ia = id_arena.allocator();
+
+            const msgs_omitted = try ia.alloc(serve.ChatMessage, 2 + n_turns * 2);
+            const msgs_explicit = try ia.alloc(serve.ChatMessage, 2 + n_turns * 2);
+            msgs_omitted[0] = .{ .role = .system, .content = "sys" };
+            msgs_omitted[1] = .{ .role = .user, .content = "u" };
+            msgs_explicit[0] = msgs_omitted[0];
+            msgs_explicit[1] = msgs_omitted[1];
+
+            for (0..n_turns) |i| {
+                const cid = try std.fmt.allocPrint(ia, "c{d}", .{i});
+                const tcs = try ia.alloc(serve.ToolCall, 1);
+                tcs[0] = .{ .id = cid, .name = "bash", .arguments = "{}" };
+                const asst = serve.ChatMessage{ .role = .assistant, .content = "", .tool_calls = tcs };
+                msgs_omitted[2 + i * 2] = asst;
+                msgs_explicit[2 + i * 2] = asst;
+                msgs_omitted[2 + i * 2 + 1] = .{ .role = .tool, .tool_call_id = cid, .content = "ok" };
+                msgs_explicit[2 + i * 2 + 1] = .{ .role = .tool, .tool_call_id = cid, .name = "bash", .content = "ok" };
+            }
+
+            var r_omitted = try serve.renderChatPrompt(allocator, msgs_omitted, &.{}, .auto, .{
+                .chat_template = &glimmer,
+                .reasoning_effort = "high",
+                .add_generation_prompt = true,
+                .now_utc_seconds = 1765377005,
+            });
+            defer r_omitted.deinit(allocator);
+
+            var r_explicit = try serve.renderChatPrompt(allocator, msgs_explicit, &.{}, .auto, .{
+                .chat_template = &glimmer,
+                .reasoning_effort = "high",
+                .add_generation_prompt = true,
+                .now_utc_seconds = 1765377005,
+            });
+            defer r_explicit.deinit(allocator);
+
+            try testing.expectEqualStrings(r_explicit.text, r_omitted.text);
+        } else |_| {}
+    }
+}

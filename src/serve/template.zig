@@ -770,6 +770,26 @@ fn renderTemplateOnce(
 
     var ctx = jinja.JDict{};
 
+    // Index `tool_call.id -> tool_call.name` in O(N) when any `role: "tool"` message omits `name`,
+    // eliminating O(T * M) Jinja fallback scans while preserving last-match semantics.
+    var needs_tool_name_backfill = false;
+    for (messages) |msg| {
+        if (msg.role == .tool and (msg.name == null or msg.name.?.len == 0) and msg.tool_call_id != null) {
+            needs_tool_name_backfill = true;
+            break;
+        }
+    }
+    var tool_call_names: std.StringHashMapUnmanaged([]const u8) = .empty;
+    if (needs_tool_name_backfill) {
+        for (messages) |msg| {
+            for (msg.tool_calls) |tc| {
+                if (tc.id.len > 0 and tc.name.len > 0) {
+                    try tool_call_names.put(ca, tc.id, tc.name);
+                }
+            }
+        }
+    }
+
     // Build `messages` list with strict byte-origin provenance tags.
     const msg_list = try ca.create(jinja.JList);
     msg_list.* = .{};
@@ -824,7 +844,20 @@ fn renderTemplateOnce(
             try md.putStr(ca, "reasoning_content", .{ .string = jinja.JString.fromOrigin(rc, msg_origin) });
         }
         if (msg.name) |n| {
-            try md.putStr(ca, "name", .{ .string = jinja.JString.fromOrigin(n, msg_origin) });
+            if (n.len > 0) {
+                try md.putStr(ca, "name", .{ .string = jinja.JString.fromOrigin(n, msg_origin) });
+            } else if (msg.role == .tool) {
+                const backfilled = if (msg.tool_call_id) |tid| tool_call_names.get(tid) else null;
+                try md.putStr(ca, "name", .{ .string = jinja.JString.fromOrigin(backfilled orelse n, msg_origin) });
+            } else {
+                try md.putStr(ca, "name", .{ .string = jinja.JString.fromOrigin(n, msg_origin) });
+            }
+        } else if (msg.role == .tool) {
+            if (msg.tool_call_id) |tid| {
+                if (tool_call_names.get(tid)) |fn_name| {
+                    try md.putStr(ca, "name", .{ .string = jinja.JString.fromOrigin(fn_name, msg_origin) });
+                }
+            }
         }
         if (msg.tool_call_id) |tid| {
             try md.putStr(ca, "tool_call_id", .{ .string = jinja.JString.fromOrigin(tid, msg_origin) });
