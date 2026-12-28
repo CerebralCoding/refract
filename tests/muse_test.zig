@@ -5032,6 +5032,140 @@ test "muse: Wave 3 greedy & creative exact prefix hits after Speculative Channel
             }
             try testing.expect(any_non_greedy_t0);
         }
+
+        // 2i. Muse official sampling (`temperature=1.0, top_p=0.95, top_k=64`) must hit
+        //     Speculative Channel-Header Prefill, exact top64 prefix-cache replay,
+        //     and fused `.topk_stats` continuous batching (including mixed top_k=64 + top_k=null).
+        {
+            const generation = refract.generation;
+            // Verify exact top-K slicing when GPU returns more elements (`16`) than `cfg.top_k` (`4`).
+            var ids16: [16]u32 = undefined;
+            var vals16: [16]f32 = undefined;
+            var sum_exp_16: f64 = 0.0;
+            for (0..16) |i| {
+                ids16[i] = @intCast(i);
+                vals16[i] = 10.0 - 0.1 * @as(f32, @floatFromInt(i));
+                sum_exp_16 += @exp(@as(f64, @floatCast(vals16[i] - vals16[0])));
+            }
+            var cands_tk: std.ArrayList(generation.speculative.SparseProb) = .empty;
+            defer cands_tk.deinit(alloc);
+            const ok_slice = try generation.speculative.tryBuildSparseSupportFromTopKWithSumExp(
+                alloc,
+                &ids16,
+                &vals16,
+                0,
+                @floatCast(sum_exp_16),
+                .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.99, .top_k = 4 },
+                &cands_tk,
+            );
+            try testing.expect(ok_slice);
+            try testing.expectEqual(@as(usize, 4), cands_tk.items.len);
+            // `top_k > ids.len` must decline and force full-logit fallback.
+            const ok_over = try generation.speculative.tryBuildSparseSupportFromTopKWithSumExp(
+                alloc,
+                &ids16,
+                &vals16,
+                0,
+                @floatCast(sum_exp_16),
+                .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
+                &cands_tk,
+            );
+            try testing.expect(!ok_over);
+
+            // End-to-end MuseServeEngine with `temperature=1.0, top_p=0.95, top_k=64`:
+            // cold spec-header prefill populates `first_top64` (no full `first_logits`),
+            // and exact repeat hits `p_topk64.len / p_topk64.len` from cache.
+            var p_topk64: [48]u32 = undefined;
+            for (&p_topk64, 0..) |*t, i| t.* = @intCast((i * 11 + 17) % 90 + 1);
+            p_topk64[45] = 109;
+            p_topk64[46] = 110;
+            p_topk64[47] = 111;
+            sess.reset();
+            var ref_tk64_hdr: [4]u32 = undefined;
+            {
+                ref_tk64_hdr[0] = try sess.prefillChunkGreedy(&p_topk64);
+                for (1..4) |hi| {
+                    ref_tk64_hdr[hi] = try sess.stepGreedy(ref_tk64_hdr[hi - 1]);
+                }
+            }
+            engine.channel_header_cache.observeEmitted(&p_topk64, &ref_tk64_hdr, cfg.vocab_size);
+            engine.channel_header_cache.observeEmitted(&p_topk64, &ref_tk64_hdr, cfg.vocab_size);
+
+            const muse_tk64_cfg: generation.SamplingConfig = .{
+                .mode = .stochastic,
+                .temperature = 1.0,
+                .top_p = 0.95,
+                .top_k = 64,
+                .min_p = 0.0,
+                .seed = 0,
+            };
+            var ctk_cold = BurstCapture{ .alloc = alloc };
+            defer ctk_cold.toks.deinit(alloc);
+            _ = try engine.runRequest(.{
+                .prompt = &p_topk64,
+                .max_new_tokens = 8,
+                .sampling = muse_tk64_cfg,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stopping,
+                .emitter = .{ .ctx = @ptrCast(&ctk_cold), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(@as(usize, 8), ctk_cold.toks.items.len);
+            const info_tk64 = engine.exactPrefixSlotInfo(&p_topk64) orelse return error.TestUnexpectedResult;
+            try testing.expect(!info_tk64.has_first_logits);
+            try testing.expect(info_tk64.has_first_top64);
+
+            var ctk_hit = BurstCapture{ .alloc = alloc };
+            defer ctk_hit.toks.deinit(alloc);
+            const otk_hit = try engine.runRequest(.{
+                .prompt = &p_topk64,
+                .max_new_tokens = 8,
+                .sampling = muse_tk64_cfg,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stopping,
+                .emitter = .{ .ctx = @ptrCast(&ctk_hit), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+                .io = io,
+            }, &.{});
+            try testing.expectEqual(p_topk64.len, otk_hit.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 8), ctk_hit.toks.items.len);
+
+            // Mixed continuous batch (`top_k=64` + `top_k=null, top_p=0.95` at `T=1.0`)
+            // runs cleanly through fused `.topk_stats`.
+            var mix_batch = try serve.muse_backend.MuseContinuousBatch.init(engine);
+            defer mix_batch.deinit();
+            var mcaps: [2]BurstCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+            defer for (&mcaps) |*mc| mc.toks.deinit(alloc);
+            var mtags: [2]usize = .{ 0, 1 };
+            _ = try mix_batch.admitRequest(.{
+                .prompt = &p_topk64,
+                .max_new_tokens = 6,
+                .sampling = muse_tk64_cfg,
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stopping,
+                .emitter = .{ .ctx = @ptrCast(&mcaps[0]), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+                .io = io,
+            }, @ptrCast(&mtags[0]));
+            _ = try mix_batch.admitRequest(.{
+                .prompt = &p_topk64,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .stochastic, .temperature = 1.0, .top_p = 0.95, .top_k = null, .seed = 0 },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stopping,
+                .emitter = .{ .ctx = @ptrCast(&mcaps[1]), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+                .io = io,
+            }, @ptrCast(&mtags[1]));
+            var mfin: [serve.muse_backend.MAX_BATCH_SLOTS]serve.q38p_backend.BatchStepFinished = undefined;
+            while (mix_batch.active_count > 0) {
+                if (mix_batch.nextPrefillingSlot() != null) _ = try mix_batch.stepPrefillBatch(64, &mfin);
+                if (mix_batch.hasDecodingSlots()) _ = try mix_batch.stepDecode(&mfin);
+            }
+            try testing.expectEqual(@as(usize, 6), mcaps[0].toks.items.len);
+            try testing.expectEqual(@as(usize, 6), mcaps[1].toks.items.len);
+        }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }

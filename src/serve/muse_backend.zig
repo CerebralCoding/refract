@@ -47,25 +47,28 @@ const CachedTop64Row = struct {
     vals: [muse.metal_kernels.TOPK_SPLITV_MAX_K]f32 = @splat(-std.math.inf(f32)),
     sum_exp: f32 = 0.0,
     sum_exp_temp: f32 = 1.0,
+    stored_k: u16 = 0,
     valid: bool = false,
 
-    /// Returns true iff sampling under `cfg` is mathematically exact from these cached top-64
+    /// Returns true iff sampling under `cfg` is mathematically exact from these cached top-K
     /// entries alone (no full-vocab `first_logits` fallback required).
     fn canSatisfySampling(self: *const CachedTop64Row, cfg: generation.SamplingConfig) bool {
         if (!self.valid) return false;
+        const cap_k: usize = @min(@as(usize, self.stored_k), self.ids.len);
+        if (cap_k == 0) return false;
         if (cfg.mode == .greedy) return self.ids[0] != 0xffffffff and std.math.isFinite(self.vals[0]);
         if (cfg.hasPenalties() or cfg.seed != 0) return false;
         if (!std.math.isFinite(cfg.temperature) or cfg.temperature <= 0.0) return false;
 
         var valid_len: usize = 0;
-        for (self.ids, self.vals) |id, v| {
+        for (self.ids[0..cap_k], self.vals[0..cap_k]) |id, v| {
             if (id == 0xffffffff or !std.math.isFinite(v)) break;
             valid_len += 1;
         }
         if (valid_len == 0) return false;
 
         if (cfg.top_k) |tk| {
-            return tk >= 1 and tk <= self.ids.len;
+            return tk >= 1 and tk <= cap_k;
         }
         if (cfg.min_p <= 0.0 and cfg.top_p >= 1.0) return false;
 
@@ -77,7 +80,7 @@ const CachedTop64Row = struct {
             if (!std.math.isFinite(full_se) or full_se <= 0.0) return false;
             const last_e = @exp((@as(f64, @floatCast(self.vals[valid_len - 1])) - max_f64) * inv_temp);
             const thresh: f64 = @as(f64, @floatCast(cfg.min_p));
-            if (valid_len == self.ids.len and last_e >= thresh) return false;
+            if (valid_len == cap_k and last_e >= thresh) return false;
             return true;
         }
 
@@ -91,10 +94,19 @@ const CachedTop64Row = struct {
         }
         const eff_total = @max(sum_k, full_se);
         const tp: f64 = @as(f64, @floatCast(cfg.top_p)) * eff_total;
-        if (valid_len == self.ids.len and sum_k < tp * 1.001) return false;
+        if (valid_len == cap_k and sum_k < tp * 1.001) return false;
         return true;
     }
 };
+
+fn isFastStochTopKStatsSampling(cfg: generation.SamplingConfig) bool {
+    if (cfg.mode == .greedy) return false;
+    if (!std.math.isFinite(cfg.temperature) or cfg.temperature <= 0.0) return false;
+    if (cfg.top_k) |tk| {
+        return tk >= 1 and tk <= muse.metal_kernels.TOPK_SPLITV_MAX_K;
+    }
+    return cfg.top_p < 1.0 or cfg.min_p > 0.0;
+}
 
 /// Extracts the exact argmax token ID from one GPU Split-V Top-K+sum_exp row:
 /// - Clean row (`flag & 3 == 0`): uses `ids[0]` directly.
@@ -134,6 +146,7 @@ fn buildCachedTop64RowFromTopKStats(
     @memcpy(out.vals[0..k], vals[0..k]);
     out.sum_exp = sum_exp;
     out.sum_exp_temp = temperature;
+    out.stored_k = @intCast(k);
     out.valid = true;
     return out;
 }
@@ -253,6 +266,7 @@ fn buildCachedTop64Row(logits: []const f32) CachedTop64Row {
     if (sum_exp > 0.0 and std.math.isFinite(sum_exp) and count > 0) {
         out.sum_exp = @floatCast(sum_exp);
         out.sum_exp_temp = 1.0;
+        out.stored_k = @intCast(K);
         out.valid = true;
     }
     return out;
@@ -2929,7 +2943,8 @@ pub const MuseServeEngine = struct {
             req.sampling.seed == 0 and
             cached_top64.canSatisfySampling(req.sampling))
         {
-            const slice_k: usize = if (req.sampling.top_k) |tk| @min(tk, cached_top64.ids.len) else cached_top64.ids.len;
+            const cap_k: usize = @min(@as(usize, cached_top64.stored_k), cached_top64.ids.len);
+            const slice_k: usize = if (req.sampling.top_k) |tk| @min(tk, cap_k) else cap_k;
             if (try speculative.tryBuildSparseSupportFromTopKWithSumExp(
                 self.allocator,
                 cached_top64.ids[0..slice_k],
@@ -3397,8 +3412,7 @@ pub const MuseServeEngine = struct {
         const seeded_stochastic = (!greedy and req.sampling.seed != 0);
         const fast_greedy_req = (greedy and !has_penalties and maskIsUnconstrained(req.mask, mc.vocab_size) and !req.return_logprobs);
         const fast_stoch_sumexp_req = (!greedy and !seeded_stochastic and !has_penalties and !req.return_logprobs and
-            maskIsUnconstrained(req.mask, mc.vocab_size) and req.sampling.top_k == null and
-            (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0));
+            maskIsUnconstrained(req.mask, mc.vocab_size) and isFastStochTopKStatsSampling(req.sampling));
 
         const spec_hdr_opt: []const u32 = if (req.mask == null and req.max_new_tokens >= 2 and (fast_greedy_req or fast_stoch_sumexp_req)) blk: {
             const raw_hdr = self.channel_header_cache.lookup(req.prompt) orelse break :blk &.{};
@@ -3723,10 +3737,12 @@ pub const MuseServeEngine = struct {
                             break :sblk sparse_dists[0..draft_len];
                         } else null;
                         const exp_k: usize = req.sampling.top_k orelse 0;
-                        const want_se = (req.sampling.top_k == null) and (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
-                        const gk: usize = if (exp_k >= 2 and exp_k <= muse.metal_kernels.TOPK_SPLITV_MAX_K) exp_k else if (want_se) muse.metal_kernels.TOPK_SPLITV_MAX_K else 0;
+                        const valid_exp_k = (exp_k >= 1 and exp_k <= muse.metal_kernels.TOPK_SPLITV_MAX_K);
+                        const want_se = (!has_penalties and valid_exp_k and std.math.isFinite(req.sampling.temperature) and req.sampling.temperature > 0.0) or
+                            (req.sampling.top_k == null and (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0));
+                        const gk: usize = if (valid_exp_k) exp_k else if (want_se) muse.metal_kernels.TOPK_SPLITV_MAX_K else 0;
                         const pen_fits_base = !has_penalties or pen_cache.entries.items.len <= muse.session.MAX_GPU_PENALTY_BASE;
-                        var can_gpu_topk = (gk >= 2 and pen_fits_base);
+                        var can_gpu_topk = (((want_se and gk >= 1) or (!want_se and gk >= 2)) and pen_fits_base);
 
                         var draft_pen_buf: [muse.session.MAX_GPU_PENALTY_DRAFT]muse.metal_kernels.DraftPenEntry = undefined;
                         var draft_pen_len: usize = 0;
@@ -3877,14 +3893,15 @@ pub const MuseServeEngine = struct {
             var step_hit_eos = false;
             const m1_pen_fits = !has_penalties or pen_cache.entries.items.len <= muse.session.MAX_GPU_PENALTY_BASE;
             const m1_explicit_topk: usize = if (!greedy) (req.sampling.top_k orelse 0) else 0;
+            const m1_valid_exp = (m1_explicit_topk >= 1 and m1_explicit_topk <= muse.metal_kernels.TOPK_SPLITV_MAX_K and std.math.isFinite(req.sampling.temperature) and req.sampling.temperature > 0.0);
             const m1_want_sumexp = !greedy and (req.sampling.top_k == null) and (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
-            const m1_gpu_topk_k: usize = if (m1_explicit_topk >= 2 and m1_explicit_topk <= muse.metal_kernels.TOPK_SPLITV_MAX_K)
+            const m1_gpu_topk_k: usize = if (m1_valid_exp)
                 m1_explicit_topk
             else if (m1_want_sumexp)
                 muse.metal_kernels.TOPK_SPLITV_MAX_K
             else
                 0;
-            const can_m1_gpu_topk = (can_stoch_spec and m1_gpu_topk_k >= 2 and m1_pen_fits);
+            const can_m1_gpu_topk = (can_stoch_spec and m1_gpu_topk_k >= 1 and m1_pen_fits);
 
             const t_m1_0 = metal.profiler.hostTimeNs();
             if (can_fast_greedy) {
@@ -4297,14 +4314,13 @@ pub const MuseServeEngine = struct {
             break :blk abs_split;
         };
 
-        // Speculative Channel-Header Prefill eligibility (100% lossless for greedy + unseeded top_p/min_p)
+        // Speculative Channel-Header Prefill eligibility (100% lossless for greedy + unseeded top_k<=128 / top_p / min_p)
         const fast_stoch_sumexp_req = (req.sampling.mode != .greedy and
             req.sampling.seed == 0 and
             !req.sampling.hasPenalties() and
             !req.return_logprobs and
             maskIsUnconstrained(req.mask, mc.vocab_size) and
-            req.sampling.top_k == null and
-            (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0));
+            isFastStochTopKStatsSampling(req.sampling));
         const spec_hdr_slice: []const u32 = if (muse_images.len == 0 and exact_hit_slot == null and req.mask == null and req.max_new_tokens >= 2 and (fast_greedy_req or fast_stoch_sumexp_req)) blk: {
             const raw_hdr = self.channel_header_cache.lookup(req.prompt) orelse break :blk &.{};
             const max_h = @min(raw_hdr.len, req.max_new_tokens - 1);
@@ -5182,16 +5198,17 @@ pub const MuseServeEngine = struct {
                         } else null;
 
                         const explicit_top_k: usize = req.sampling.top_k orelse 0;
-                        const want_sum_exp_topk = (req.sampling.top_k == null) and
-                            (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
-                        const gpu_topk_k: usize = if (explicit_top_k >= 2 and explicit_top_k <= muse.metal_kernels.TOPK_SPLITV_MAX_K)
+                        const valid_exp_k = (explicit_top_k >= 1 and explicit_top_k <= muse.metal_kernels.TOPK_SPLITV_MAX_K);
+                        const want_sum_exp_topk = (!has_penalties and valid_exp_k and std.math.isFinite(req.sampling.temperature) and req.sampling.temperature > 0.0) or
+                            (req.sampling.top_k == null and (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0));
+                        const gpu_topk_k: usize = if (valid_exp_k)
                             explicit_top_k
                         else if (want_sum_exp_topk)
                             muse.metal_kernels.TOPK_SPLITV_MAX_K
                         else
                             0;
                         const pen_fits_base = !has_penalties or pen_cache.entries.items.len <= muse.session.MAX_GPU_PENALTY_BASE;
-                        var can_gpu_topk = (gpu_topk_k >= 2 and pen_fits_base);
+                        var can_gpu_topk = (((want_sum_exp_topk and gpu_topk_k >= 1) or (!want_sum_exp_topk and gpu_topk_k >= 2)) and pen_fits_base);
 
                         var draft_pen_buf: [muse.session.MAX_GPU_PENALTY_DRAFT]muse.metal_kernels.DraftPenEntry = undefined;
                         var draft_pen_len: usize = 0;
@@ -5679,14 +5696,15 @@ pub const MuseServeEngine = struct {
             var step_hit_eos = false;
             const m1_pen_fits = !has_penalties or pen_cache.entries.items.len <= muse.session.MAX_GPU_PENALTY_BASE;
             const m1_explicit_topk: usize = if (!greedy) (req.sampling.top_k orelse 0) else 0;
+            const m1_valid_exp = (m1_explicit_topk >= 1 and m1_explicit_topk <= muse.metal_kernels.TOPK_SPLITV_MAX_K and std.math.isFinite(req.sampling.temperature) and req.sampling.temperature > 0.0);
             const m1_want_sumexp = !greedy and (req.sampling.top_k == null) and (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
-            const m1_gpu_topk_k: usize = if (m1_explicit_topk >= 2 and m1_explicit_topk <= muse.metal_kernels.TOPK_SPLITV_MAX_K)
+            const m1_gpu_topk_k: usize = if (m1_valid_exp)
                 m1_explicit_topk
             else if (m1_want_sumexp)
                 muse.metal_kernels.TOPK_SPLITV_MAX_K
             else
                 0;
-            const can_m1_gpu_topk = (can_stoch_spec and m1_gpu_topk_k >= 2 and m1_pen_fits);
+            const can_m1_gpu_topk = (can_stoch_spec and m1_gpu_topk_k >= 1 and m1_pen_fits);
 
             const t_m1_0 = metal.profiler.hostTimeNs();
             if (can_fast_greedy) {
@@ -7448,42 +7466,42 @@ pub const MuseContinuousBatch = struct {
         var batch_gpu_topk_k: usize = 0;
         var batch_gpu_temp: f32 = 1.0;
         if (!all_fast_greedy) {
-            var all_topk_ok = true;
             var all_stats_ok = true;
-            var first_temp: ?f32 = null;
+            var any_need_full_sumexp = false;
             var max_explicit_k: usize = 0;
+            var first_sumexp_temp: ?f32 = null;
+            var first_any_temp: ?f32 = null;
             for (0..b_len) |bi| {
                 const sl = &self.slots[slot_ids[bi]];
                 const sc = sl.req.sampling;
-                if (sl.req.return_logprobs or !MuseServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) or sc.mode == .greedy or sc.hasPenalties()) {
-                    all_topk_ok = false;
+                if (sl.req.return_logprobs or !MuseServeEngine.maskIsUnconstrained(sl.req.mask, vocab_size) or sc.hasPenalties() or !isFastStochTopKStatsSampling(sc)) {
                     all_stats_ok = false;
                     break;
                 }
-                const ek = sc.top_k orelse 0;
-                if (ek >= 2 and ek <= muse.metal_kernels.TOPK_SPLITV_MAX_K) {
+                if (first_any_temp == null) first_any_temp = sc.temperature;
+                if (sc.top_k) |ek| {
                     if (ek > max_explicit_k) max_explicit_k = ek;
-                    all_stats_ok = false;
-                } else if (sc.top_k == null and (sc.top_p < 1.0 or sc.min_p > 0.0) and std.math.isFinite(sc.temperature) and sc.temperature > 0.0) {
-                    all_topk_ok = false;
-                    if (first_temp) |ft| {
-                        if (ft != sc.temperature) all_stats_ok = false;
-                    } else {
-                        first_temp = sc.temperature;
-                    }
                 } else {
-                    all_topk_ok = false;
-                    all_stats_ok = false;
-                    break;
+                    any_need_full_sumexp = true;
+                    if (first_sumexp_temp) |ft| {
+                        if (ft != sc.temperature) {
+                            all_stats_ok = false;
+                            break;
+                        }
+                    } else {
+                        first_sumexp_temp = sc.temperature;
+                    }
                 }
             }
-            if (all_topk_ok and max_explicit_k >= 2) {
-                batch_gpu_mode = .topk;
-                batch_gpu_topk_k = max_explicit_k;
-            } else if (all_stats_ok and first_temp != null) {
-                batch_gpu_mode = .topk_stats;
-                batch_gpu_topk_k = muse.metal_kernels.TOPK_SPLITV_MAX_K;
-                batch_gpu_temp = first_temp.?;
+            if (all_stats_ok) {
+                if (first_sumexp_temp orelse first_any_temp) |t_use| {
+                    batch_gpu_mode = .topk_stats;
+                    batch_gpu_topk_k = if (any_need_full_sumexp)
+                        muse.metal_kernels.TOPK_SPLITV_MAX_K
+                    else
+                        max_explicit_k;
+                    batch_gpu_temp = t_use;
+                }
             }
         }
 

@@ -921,8 +921,9 @@ pub fn tryBuildSparseSupportFromTopKWithSumExp(
 ) SpeculativeError!bool {
     if ((flag & 1) != 0) return error.NonFiniteLogits;
     if ((flag & 2) != 0) return false;
-    if (cfg.top_k != null) {
-        try buildSparseSupportFromTopK(allocator, ids, vals, cfg, out_cands);
+    if (cfg.top_k) |tk| {
+        if (tk == 0 or tk > ids.len) return false;
+        try buildSparseSupportFromTopK(allocator, ids[0..tk], vals[0..tk], cfg, out_cands);
         return true;
     }
     if (cfg.min_p <= 0.0 and cfg.top_p >= 1.0) return false;
