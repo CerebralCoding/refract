@@ -42,8 +42,26 @@ pub inline fn applyMuseLogitPostF32(raw: f32, output_multiplier: f32, softcap: f
 }
 const SDPA_MAX_SPLITS: usize = 64;
 const SDPA_SPLITK_MAX_M: usize = 256;
-const SDPA_SPLITK_BUDGET: usize = 2048; // total (M * num_splits) rows in partial buffers (~32 MiB @ hd=128, H=32)
+const SDPA_SPLITK_BUDGET: usize = 2048; // FP32 fallback partial budget (~32 MiB @ hd=128, H=32)
+const SDPA_SPLITK_BUDGET_F16: usize = 4096; // Normalized FP16 partial budget (exact same 32 MiB VRAM!)
 const ARGMAX_SPLITV_SPLITS: usize = 32;
+
+fn kvCapMaskU32(is_sliding: bool, kv_cap: usize) u32 {
+    if (is_sliding and kv_cap > 0 and (kv_cap & (kv_cap - 1)) == 0) {
+        return @intCast(kv_cap - 1);
+    }
+    return 0;
+}
+
+fn snapBalancedSplits(total_tiles: usize, desired_splits: usize, max_splits_budget: usize, min_tiles_per_split: usize) usize {
+    if (total_tiles <= 1 or max_splits_budget <= 1 or desired_splits <= 1) return 1;
+    const max_useful = @max(@as(usize, 1), total_tiles / @max(@as(usize, 1), min_tiles_per_split));
+    const clamped = @min(max_splits_budget, @min(desired_splits, max_useful));
+    if (clamped <= 1) return 1;
+    const tiles_per_split = (total_tiles + clamped - 1) / clamped;
+    const snapped = (total_tiles + tiles_per_split - 1) / tiles_per_split;
+    return @max(@as(usize, 1), @min(max_splits_budget, snapped));
+}
 
 pub const VerifyPenaltySpec = struct {
     base_entries: []const metal_kernels.PenEntry = &.{},
@@ -442,6 +460,11 @@ pub const MuseMetalSession = struct {
 
     // Precomputed FP64-rounded per-layer RoPE inv_freq [num_layers, head_dim / 2] f32
     rope_inv_freq_buf: Buffer,
+    // Shared per-chunk [max_batch, 2, 64] (cos, sin) table reused across all SWA layers
+    rope_cs_buf: Buffer,
+    shared_rope_layer: ?usize = null,
+    shared_rope_theta: f32 = 0.0,
+    sdpa_partial_f16_mode: bool = false,
 
     // Token IDs (double-buffered for 2-deep async prefill), multimodal scatter & batch prefill logit-gather staging
     tok_buf: Buffer, // [max_batch] u32
@@ -471,9 +494,10 @@ pub const MuseMetalSession = struct {
     part_amax_buf: Buffer, // [max_batch, max_part_amax] f32
 
     // Split-K SDPA partials (`sdpa_partial_budget` total M * num_splits rows)
-    sdpa_partial_out: Buffer, // [sdpa_partial_budget, n_heads, head_dim] f32
-    sdpa_partial_m: Buffer, // [sdpa_partial_budget, n_heads] f32
-    sdpa_partial_l: Buffer, // [sdpa_partial_budget, n_heads] f32
+    sdpa_partial_out: Buffer, // [sdpa_partial_budget, n_heads, head_dim] f16 (f16 mode) or f32 (fallback)
+    sdpa_partial_ml: Buffer, // [sdpa_partial_budget, n_heads] float2(m_log2, l) (f16 mode)
+    sdpa_partial_m: Buffer, // [sdpa_partial_budget, n_heads] f32 (fallback)
+    sdpa_partial_l: Buffer, // [sdpa_partial_budget, n_heads] f32 (fallback)
 
     // Final logits & fast GPU greedy argmax / Split-V Top-K + penalties (shared for host readback)
     logits_buf: Buffer, // [max_batch_verify_rows, vocab_size] f32
@@ -540,6 +564,21 @@ pub const MuseMetalSession = struct {
             }
         }
 
+        var shared_rope_layer: ?usize = null;
+        var shared_rope_theta: f32 = 0.0;
+        for (0..mc.num_hidden_layers) |li| {
+            if (mc.layer_rope_theta[li] > 0.0) {
+                shared_rope_layer = li;
+                shared_rope_theta = mc.layer_rope_theta[li];
+                break;
+            }
+        }
+        var rope_cs_buf = try device.allocPrivate(if (mc.head_dim == 128 and shared_rope_layer != null)
+            max_batch * 128 * @sizeOf(f32)
+        else
+            64);
+        errdefer rope_cs_buf.deinit();
+
         const d = mc.hidden_size;
         const ff = mc.intermediate_size;
         const q_dim = mc.qDim();
@@ -585,20 +624,26 @@ pub const MuseMetalSession = struct {
         errdefer part_amax_buf.deinit();
 
         const has_nax_sdpa = (mc.head_dim == 128 and muse_k.hasSdpaNaxHd128());
+        const sdpa_partial_f16_mode = (has_nax_sdpa and mc.gqaRatio() == 16 and muse_k.hasSdpaNaxHd128F16Partials());
         const sdpa_splitk_rows: usize = if (has_nax_sdpa)
             @min(max_batch, @max(SDPA_SPLITK_MAX_M, max_batch_verify_rows))
         else
             max_batch;
-        const sdpa_partial_budget: usize = if (has_nax_sdpa)
+        const sdpa_partial_budget: usize = if (sdpa_partial_f16_mode)
+            SDPA_SPLITK_BUDGET_F16
+        else if (has_nax_sdpa)
             SDPA_SPLITK_BUDGET
         else
             @max(max_batch, SDPA_SPLITK_BUDGET);
 
-        var sdpa_po = try device.allocPrivate(sdpa_partial_budget * mc.num_attention_heads * mc.head_dim * @sizeOf(f32));
+        const po_elem_bytes: usize = if (sdpa_partial_f16_mode) @sizeOf(f16) else @sizeOf(f32);
+        var sdpa_po = try device.allocPrivate(sdpa_partial_budget * mc.num_attention_heads * mc.head_dim * po_elem_bytes);
         errdefer sdpa_po.deinit();
-        var sdpa_pm = try device.allocPrivate(sdpa_partial_budget * mc.num_attention_heads * @sizeOf(f32));
+        var sdpa_pml = try device.allocPrivate(if (sdpa_partial_f16_mode) sdpa_partial_budget * mc.num_attention_heads * 2 * @sizeOf(f32) else 64);
+        errdefer sdpa_pml.deinit();
+        var sdpa_pm = try device.allocPrivate(if (sdpa_partial_f16_mode) 64 else sdpa_partial_budget * mc.num_attention_heads * @sizeOf(f32));
         errdefer sdpa_pm.deinit();
-        var sdpa_pl = try device.allocPrivate(sdpa_partial_budget * mc.num_attention_heads * @sizeOf(f32));
+        var sdpa_pl = try device.allocPrivate(if (sdpa_partial_f16_mode) 64 else sdpa_partial_budget * mc.num_attention_heads * @sizeOf(f32));
         errdefer sdpa_pl.deinit();
 
         var logits_buf = try device.allocShared(max_batch_verify_rows * mc.vocab_size * @sizeOf(f32));
@@ -629,6 +674,10 @@ pub const MuseMetalSession = struct {
             .swa_cap = swa_cap,
             .kv = kv,
             .rope_inv_freq_buf = rope_inv_freq_buf,
+            .rope_cs_buf = rope_cs_buf,
+            .shared_rope_layer = shared_rope_layer,
+            .shared_rope_theta = shared_rope_theta,
+            .sdpa_partial_f16_mode = sdpa_partial_f16_mode,
             .tok_buf = tok_buf,
             .tok_buf_alt = tok_buf_alt,
             .img_slot_buf = img_slot_buf,
@@ -648,6 +697,7 @@ pub const MuseMetalSession = struct {
             .x_sc_buf = x_sc_buf,
             .part_amax_buf = part_amax_buf,
             .sdpa_partial_out = sdpa_po,
+            .sdpa_partial_ml = sdpa_pml,
             .sdpa_partial_m = sdpa_pm,
             .sdpa_partial_l = sdpa_pl,
             .logits_buf = logits_buf,
@@ -686,6 +736,7 @@ pub const MuseMetalSession = struct {
         self.logits_buf.deinit();
         self.sdpa_partial_l.deinit();
         self.sdpa_partial_m.deinit();
+        self.sdpa_partial_ml.deinit();
         self.sdpa_partial_out.deinit();
         self.part_amax_buf.deinit();
         self.x_sc_buf.deinit();
@@ -705,6 +756,7 @@ pub const MuseMetalSession = struct {
         self.img_slot_buf.deinit();
         self.tok_buf_alt.deinit();
         self.tok_buf.deinit();
+        self.rope_cs_buf.deinit();
         self.rope_inv_freq_buf.deinit();
         for (self.kv) |*lk| lk.deinit();
         self.allocator.free(self.kv);
@@ -1322,6 +1374,35 @@ pub const MuseMetalSession = struct {
         );
     }
 
+    fn chooseNaxSdpaSplitsF16(
+        self: *const MuseMetalSession,
+        m_q: usize,
+        total_budget_rows: usize,
+        eff_kv_len: usize,
+        target_tgs: usize,
+        bn: usize,
+    ) usize {
+        const min_kv_for_split: usize = if (m_q == 1) 64 else 128;
+        if (total_budget_rows == 0 or total_budget_rows > self.sdpa_splitk_rows or eff_kv_len < min_kv_for_split) return 1;
+        const max_splits_budget = @min(SDPA_MAX_SPLITS, self.sdpa_partial_budget / total_budget_rows);
+        if (max_splits_budget <= 1) return 1;
+
+        const mc = &self.weights.config;
+        const n_kv = mc.num_key_value_heads;
+        const total_tiles = (eff_kv_len + bn - 1) / bn;
+        if (m_q == 1) {
+            const base_tgs = n_kv;
+            const desired = @max(@as(usize, 1), (target_tgs + base_tgs - 1) / base_tgs);
+            const min_tps: usize = if (eff_kv_len >= 2048) 2 else 1;
+            return snapBalancedSplits(total_tiles, desired, max_splits_budget, min_tps);
+        }
+        const base_tgs = n_kv * ((m_q + 3) / 4);
+        const eff_target = if (eff_kv_len <= 2048) @min(target_tgs, @as(usize, 128)) else target_tgs;
+        const desired = @max(@as(usize, 1), (eff_target + base_tgs - 1) / base_tgs);
+        const min_tps: usize = if (eff_kv_len >= 1024) 2 else 1;
+        return snapBalancedSplits(total_tiles, desired, max_splits_budget, min_tps);
+    }
+
     fn chooseNaxSdpaSplits(
         self: *const MuseMetalSession,
         m_q: usize,
@@ -1528,7 +1609,7 @@ pub const MuseMetalSession = struct {
         errdefer cb.deinit();
         var enc = try cb.beginComputeEncoderConcurrent();
 
-        // 1. Token embed + scaleless `embed_norm`
+        // 1. Token embed + scaleless `embed_norm` (and shared chunk RoPE table concurrently, 0 extra barriers!)
         try self.muse_k.encodeEmbedA8G64Norm(
             &enc,
             BufferSlice.whole(active_tok_buf),
@@ -1540,6 +1621,18 @@ pub const MuseMetalSession = struct {
             d,
             mc.rms_norm_eps,
         );
+        if (self.sdpa_partial_f16_mode) {
+            if (self.shared_rope_layer) |rli| {
+                try self.muse_k.encodePrecomputeRopeCs(
+                    &enc,
+                    self.layerRopeInvFreqSlice(rli),
+                    BufferSlice.whole(&self.rope_cs_buf),
+                    m,
+                    cur_pos,
+                    mc.head_dim,
+                );
+            }
+        }
         enc.memoryBarrier();
 
         // 1b. Optional multimodal vision embedding scatter
@@ -1587,11 +1680,10 @@ pub const MuseMetalSession = struct {
             const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
             const eff_kv_len = if (is_sliding) @min(cur_pos + m, mc.sliding_window) else (cur_pos + m);
-            const use_sdpa64x64 = (can_splitk64x64 and m >= 2 and eff_kv_len >= 512);
-            const nax_num_splits: usize = if (can_nax_sdpa) self.chooseNaxSdpaSplits(m, m, eff_kv_len, 160, use_sdpa64x64) else 1;
-            const use_prefill64x64 = (use_sdpa64x64 or (can_prefill64x64 and m >= 64 and nax_num_splits == 1));
-            if (use_prefill64x64) {
-                try self.muse_k.encodeQkNormRopeKvWriteQ16(
+            var did_fused_gate = false;
+            if (self.sdpa_partial_f16_mode) {
+                const use_shared_cs = (self.shared_rope_layer != null and theta > 0.0 and theta == self.shared_rope_theta);
+                try self.muse_k.encodeQkNormRopeKvWriteQ16Fast(
                     &enc,
                     BufferSlice.whole(&self.q_buf),
                     BufferSlice.whole(&self.k_buf),
@@ -1602,6 +1694,7 @@ pub const MuseMetalSession = struct {
                     ks_slice,
                     vs_slice,
                     self.layerRopeInvFreqSlice(li),
+                    BufferSlice.whole(&self.rope_cs_buf),
                     m,
                     cur_pos,
                     mc.num_attention_heads,
@@ -1609,43 +1702,82 @@ pub const MuseMetalSession = struct {
                     lk.cap,
                     is_sliding,
                     self.kv_format,
+                    use_shared_cs,
                     mc.rms_norm_eps,
                     mc.qk_scale_factor,
                     theta,
                 );
-            } else {
-                try self.muse_k.encodeQkNormRopeKvWrite(
-                    &enc,
-                    BufferSlice.whole(&self.q_buf),
-                    BufferSlice.whole(&self.k_buf),
-                    BufferSlice.whole(&self.v_buf),
-                    BufferSlice.whole(&lk.k_cache),
-                    BufferSlice.whole(&lk.v_cache),
-                    ks_slice,
-                    vs_slice,
-                    self.layerRopeInvFreqSlice(li),
-                    m,
-                    cur_pos,
-                    mc.num_attention_heads,
-                    mc.num_key_value_heads,
-                    mc.head_dim,
-                    lk.cap,
-                    is_sliding,
-                    self.kv_format,
-                    mc.rms_norm_eps,
-                    mc.qk_scale_factor,
-                    theta,
-                );
-            }
-            enc.memoryBarrier();
+                enc.memoryBarrier();
 
-            // 2c. Causal GQA SDPA (Metal 4 NAX FlashAttention for head_dim==128; scalar fallback otherwise)
-            var did_fused_gate = false;
-            if (can_nax_sdpa) {
-                const num_splits = nax_num_splits;
-                if (num_splits > 1) {
-                    if (use_sdpa64x64) {
-                        try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
+                const can_fwht_f16 = (use_i8 and can_fuse_rgf and (q_dim % HINT8_BLOCK_SIZE) == 0 and (q_dim / HINT8_BLOCK_SIZE) <= 32);
+                if (m == 1) {
+                    const use_bn64 = (eff_kv_len >= 8192);
+                    const num_splits = self.chooseNaxSdpaSplitsF16(1, 1, eff_kv_len, 128, if (use_bn64) 64 else 32);
+                    try self.muse_k.encodeSdpaNaxHd128M1Q16F16(
+                        &enc,
+                        BufferSlice.whole(&self.q_half_gqa_buf),
+                        BufferSlice.whole(&lk.k_cache),
+                        BufferSlice.whole(&lk.v_cache),
+                        ks_slice,
+                        vs_slice,
+                        BufferSlice.whole(&self.sdpa_partial_out),
+                        BufferSlice.whole(&self.sdpa_partial_ml),
+                        cur_pos,
+                        mc.num_attention_heads,
+                        mc.num_key_value_heads,
+                        lk.cap,
+                        if (is_sliding) mc.sliding_window else 0,
+                        self.kv_format,
+                        num_splits,
+                        use_bn64,
+                    );
+                    enc.memoryBarrier();
+                    if (can_fuse_rgf) {
+                        if (use_i8) {
+                            try self.muse_k.encodeSdpaReduceGateFwhtI8PcFromF16(
+                                &enc,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_ml),
+                                BufferSlice.whole(&self.gate_buf),
+                                BufferSlice.whole(&self.x_i8_buf),
+                                BufferSlice.whole(&self.x_sc_buf),
+                                1,
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                num_splits,
+                                HINT8_SEED,
+                            );
+                        } else {
+                            try self.muse_k.encodeSdpaReduceGateFwhtF32FromF16(
+                                &enc,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_ml),
+                                BufferSlice.whole(&self.gate_buf),
+                                BufferSlice.whole(&self.x_rot_buf),
+                                1,
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                num_splits,
+                                HINT8_SEED,
+                            );
+                        }
+                        did_fused_gate = true;
+                    } else {
+                        try self.muse_k.encodeSdpaReduceF16(
+                            &enc,
+                            BufferSlice.whole(&self.sdpa_partial_out),
+                            BufferSlice.whole(&self.sdpa_partial_ml),
+                            BufferSlice.whole(&self.attn_out_buf),
+                            1,
+                            mc.num_attention_heads,
+                            mc.head_dim,
+                            num_splits,
+                        );
+                    }
+                } else {
+                    const num_splits = self.chooseNaxSdpaSplitsF16(m, m, eff_kv_len, 128, 64);
+                    if (num_splits > 1) {
+                        try self.muse_k.encodeSdpaNaxHd128SplitK64x64F16(
                             &enc,
                             BufferSlice.whole(&self.q_half_gqa_buf),
                             BufferSlice.whole(&lk.k_cache),
@@ -1653,8 +1785,7 @@ pub const MuseMetalSession = struct {
                             ks_slice,
                             vs_slice,
                             BufferSlice.whole(&self.sdpa_partial_out),
-                            BufferSlice.whole(&self.sdpa_partial_m),
-                            BufferSlice.whole(&self.sdpa_partial_l),
+                            BufferSlice.whole(&self.sdpa_partial_ml),
                             m,
                             cur_pos,
                             mc.num_attention_heads,
@@ -1664,39 +1795,14 @@ pub const MuseMetalSession = struct {
                             self.kv_format,
                             num_splits,
                         );
-                    } else {
-                        try self.muse_k.encodeSdpaNaxHd128SplitK(
-                            &enc,
-                            BufferSlice.whole(&self.q_buf),
-                            BufferSlice.whole(&lk.k_cache),
-                            BufferSlice.whole(&lk.v_cache),
-                            ks_slice,
-                            vs_slice,
-                            BufferSlice.whole(&self.sdpa_partial_out),
-                            BufferSlice.whole(&self.sdpa_partial_m),
-                            BufferSlice.whole(&self.sdpa_partial_l),
-                            m,
-                            cur_pos,
-                            mc.num_attention_heads,
-                            mc.num_key_value_heads,
-                            lk.cap,
-                            if (is_sliding) mc.sliding_window else 0,
-                            self.kv_format,
-                            num_splits,
-                        );
-                    }
-                    enc.memoryBarrier();
-                    if (can_fuse_rgf) {
-                        if (use_i8) {
-                            if (m < 40 and num_splits >= 4) {
-                                try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
+                        enc.memoryBarrier();
+                        if (can_fuse_rgf) {
+                            if (use_i8) {
+                                try self.muse_k.encodeSdpaReduceGateFwhtI8PcFromF16(
                                     &enc,
                                     BufferSlice.whole(&self.sdpa_partial_out),
-                                    BufferSlice.whole(&self.sdpa_partial_m),
-                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.sdpa_partial_ml),
                                     BufferSlice.whole(&self.gate_buf),
-                                    BufferSlice.whole(&self.x_rot_buf),
-                                    BufferSlice.whole(&self.part_amax_buf),
                                     BufferSlice.whole(&self.x_i8_buf),
                                     BufferSlice.whole(&self.x_sc_buf),
                                     m,
@@ -1706,14 +1812,12 @@ pub const MuseMetalSession = struct {
                                     HINT8_SEED,
                                 );
                             } else {
-                                try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                try self.muse_k.encodeSdpaReduceGateFwhtF32FromF16(
                                     &enc,
                                     BufferSlice.whole(&self.sdpa_partial_out),
-                                    BufferSlice.whole(&self.sdpa_partial_m),
-                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.sdpa_partial_ml),
                                     BufferSlice.whole(&self.gate_buf),
-                                    BufferSlice.whole(&self.x_i8_buf),
-                                    BufferSlice.whole(&self.x_sc_buf),
+                                    BufferSlice.whole(&self.x_rot_buf),
                                     m,
                                     mc.num_attention_heads,
                                     mc.head_dim,
@@ -1721,117 +1825,313 @@ pub const MuseMetalSession = struct {
                                     HINT8_SEED,
                                 );
                             }
+                            did_fused_gate = true;
                         } else {
-                            try self.muse_k.encodeSdpaReduceGateFwhtF32(
+                            try self.muse_k.encodeSdpaReduceF16(
                                 &enc,
                                 BufferSlice.whole(&self.sdpa_partial_out),
-                                BufferSlice.whole(&self.sdpa_partial_m),
-                                BufferSlice.whole(&self.sdpa_partial_l),
-                                BufferSlice.whole(&self.gate_buf),
-                                BufferSlice.whole(&self.x_rot_buf),
+                                BufferSlice.whole(&self.sdpa_partial_ml),
+                                BufferSlice.whole(&self.attn_out_buf),
                                 m,
                                 mc.num_attention_heads,
                                 mc.head_dim,
                                 num_splits,
-                                HINT8_SEED,
                             );
                         }
-                        did_fused_gate = true;
-                    } else {
-                        try self.muse_k.encodeSdpaReduce(
+                    } else if (can_fwht_f16) {
+                        try self.muse_k.encodeSdpaNaxHd128Prefill64x64GatedF16(
                             &enc,
-                            BufferSlice.whole(&self.sdpa_partial_out),
-                            BufferSlice.whole(&self.sdpa_partial_m),
-                            BufferSlice.whole(&self.sdpa_partial_l),
+                            BufferSlice.whole(&self.q_half_gqa_buf),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.whole(&self.gate_buf),
                             BufferSlice.whole(&self.attn_out_buf),
                             m,
+                            cur_pos,
                             mc.num_attention_heads,
-                            mc.head_dim,
-                            num_splits,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                        );
+                        enc.memoryBarrier();
+                        try self.muse_k.encodeFwhtQuantizeI8PcF16(
+                            &enc,
+                            BufferSlice.whole(&self.attn_out_buf),
+                            BufferSlice.whole(&self.x_i8_buf),
+                            BufferSlice.whole(&self.x_sc_buf),
+                            m,
+                            q_dim,
+                            HINT8_SEED,
+                        );
+                        did_fused_gate = true;
+                    } else {
+                        try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
+                            &enc,
+                            BufferSlice.whole(&self.q_half_gqa_buf),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.whole(&self.attn_out_buf),
+                            m,
+                            cur_pos,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
                         );
                     }
-                } else if (use_prefill64x64) {
-                    try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
+                }
+            } else {
+                const use_sdpa64x64 = (can_splitk64x64 and m >= 2 and eff_kv_len >= 128);
+                const nax_num_splits: usize = if (can_nax_sdpa) self.chooseNaxSdpaSplits(m, m, eff_kv_len, 160, use_sdpa64x64) else 1;
+                const use_prefill64x64 = (use_sdpa64x64 or (can_prefill64x64 and m >= 64 and nax_num_splits == 1));
+                if (use_prefill64x64) {
+                    try self.muse_k.encodeQkNormRopeKvWriteQ16(
                         &enc,
+                        BufferSlice.whole(&self.q_buf),
+                        BufferSlice.whole(&self.k_buf),
+                        BufferSlice.whole(&self.v_buf),
                         BufferSlice.whole(&self.q_half_gqa_buf),
                         BufferSlice.whole(&lk.k_cache),
                         BufferSlice.whole(&lk.v_cache),
                         ks_slice,
                         vs_slice,
-                        BufferSlice.whole(&self.attn_out_buf),
+                        self.layerRopeInvFreqSlice(li),
                         m,
                         cur_pos,
                         mc.num_attention_heads,
                         mc.num_key_value_heads,
                         lk.cap,
-                        if (is_sliding) mc.sliding_window else 0,
+                        is_sliding,
                         self.kv_format,
-                    );
-                } else if (m >= 64 and can_prefill64) {
-                    try self.muse_k.encodeSdpaNaxHd128Prefill64(
-                        &enc,
-                        BufferSlice.whole(&self.q_buf),
-                        BufferSlice.whole(&lk.k_cache),
-                        BufferSlice.whole(&lk.v_cache),
-                        ks_slice,
-                        vs_slice,
-                        BufferSlice.whole(&self.attn_out_buf),
-                        m,
-                        cur_pos,
-                        mc.num_attention_heads,
-                        mc.num_key_value_heads,
-                        lk.cap,
-                        if (is_sliding) mc.sliding_window else 0,
-                        self.kv_format,
+                        mc.rms_norm_eps,
+                        mc.qk_scale_factor,
+                        theta,
                     );
                 } else {
-                    try self.muse_k.encodeSdpaNaxHd128(
+                    try self.muse_k.encodeQkNormRopeKvWrite(
+                        &enc,
+                        BufferSlice.whole(&self.q_buf),
+                        BufferSlice.whole(&self.k_buf),
+                        BufferSlice.whole(&self.v_buf),
+                        BufferSlice.whole(&lk.k_cache),
+                        BufferSlice.whole(&lk.v_cache),
+                        ks_slice,
+                        vs_slice,
+                        self.layerRopeInvFreqSlice(li),
+                        m,
+                        cur_pos,
+                        mc.num_attention_heads,
+                        mc.num_key_value_heads,
+                        mc.head_dim,
+                        lk.cap,
+                        is_sliding,
+                        self.kv_format,
+                        mc.rms_norm_eps,
+                        mc.qk_scale_factor,
+                        theta,
+                    );
+                }
+                enc.memoryBarrier();
+
+                // 2c. Causal GQA SDPA (Metal 4 NAX FlashAttention for head_dim==128; scalar fallback otherwise)
+                if (can_nax_sdpa) {
+                    const num_splits = nax_num_splits;
+                    if (num_splits > 1) {
+                        if (use_sdpa64x64) {
+                            try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
+                                &enc,
+                                BufferSlice.whole(&self.q_half_gqa_buf),
+                                BufferSlice.whole(&lk.k_cache),
+                                BufferSlice.whole(&lk.v_cache),
+                                ks_slice,
+                                vs_slice,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_m),
+                                BufferSlice.whole(&self.sdpa_partial_l),
+                                m,
+                                cur_pos,
+                                mc.num_attention_heads,
+                                mc.num_key_value_heads,
+                                lk.cap,
+                                if (is_sliding) mc.sliding_window else 0,
+                                self.kv_format,
+                                num_splits,
+                            );
+                        } else {
+                            try self.muse_k.encodeSdpaNaxHd128SplitK(
+                                &enc,
+                                BufferSlice.whole(&self.q_buf),
+                                BufferSlice.whole(&lk.k_cache),
+                                BufferSlice.whole(&lk.v_cache),
+                                ks_slice,
+                                vs_slice,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_m),
+                                BufferSlice.whole(&self.sdpa_partial_l),
+                                m,
+                                cur_pos,
+                                mc.num_attention_heads,
+                                mc.num_key_value_heads,
+                                lk.cap,
+                                if (is_sliding) mc.sliding_window else 0,
+                                self.kv_format,
+                                num_splits,
+                            );
+                        }
+                        enc.memoryBarrier();
+                        if (can_fuse_rgf) {
+                            if (use_i8) {
+                                if (m < 40 and num_splits >= 4) {
+                                    try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
+                                        &enc,
+                                        BufferSlice.whole(&self.sdpa_partial_out),
+                                        BufferSlice.whole(&self.sdpa_partial_m),
+                                        BufferSlice.whole(&self.sdpa_partial_l),
+                                        BufferSlice.whole(&self.gate_buf),
+                                        BufferSlice.whole(&self.x_rot_buf),
+                                        BufferSlice.whole(&self.part_amax_buf),
+                                        BufferSlice.whole(&self.x_i8_buf),
+                                        BufferSlice.whole(&self.x_sc_buf),
+                                        m,
+                                        mc.num_attention_heads,
+                                        mc.head_dim,
+                                        num_splits,
+                                        HINT8_SEED,
+                                    );
+                                } else {
+                                    try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                        &enc,
+                                        BufferSlice.whole(&self.sdpa_partial_out),
+                                        BufferSlice.whole(&self.sdpa_partial_m),
+                                        BufferSlice.whole(&self.sdpa_partial_l),
+                                        BufferSlice.whole(&self.gate_buf),
+                                        BufferSlice.whole(&self.x_i8_buf),
+                                        BufferSlice.whole(&self.x_sc_buf),
+                                        m,
+                                        mc.num_attention_heads,
+                                        mc.head_dim,
+                                        num_splits,
+                                        HINT8_SEED,
+                                    );
+                                }
+                            } else {
+                                try self.muse_k.encodeSdpaReduceGateFwhtF32(
+                                    &enc,
+                                    BufferSlice.whole(&self.sdpa_partial_out),
+                                    BufferSlice.whole(&self.sdpa_partial_m),
+                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.gate_buf),
+                                    BufferSlice.whole(&self.x_rot_buf),
+                                    m,
+                                    mc.num_attention_heads,
+                                    mc.head_dim,
+                                    num_splits,
+                                    HINT8_SEED,
+                                );
+                            }
+                            did_fused_gate = true;
+                        } else {
+                            try self.muse_k.encodeSdpaReduce(
+                                &enc,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_m),
+                                BufferSlice.whole(&self.sdpa_partial_l),
+                                BufferSlice.whole(&self.attn_out_buf),
+                                m,
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                num_splits,
+                            );
+                        }
+                    } else if (use_prefill64x64) {
+                        try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
+                            &enc,
+                            BufferSlice.whole(&self.q_half_gqa_buf),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.whole(&self.attn_out_buf),
+                            m,
+                            cur_pos,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                        );
+                    } else if (m >= 64 and can_prefill64) {
+                        try self.muse_k.encodeSdpaNaxHd128Prefill64(
+                            &enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.whole(&self.attn_out_buf),
+                            m,
+                            cur_pos,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                        );
+                    } else {
+                        try self.muse_k.encodeSdpaNaxHd128(
+                            &enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.whole(&self.attn_out_buf),
+                            m,
+                            cur_pos,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                        );
+                    }
+                } else {
+                    const max_sp = @min(SDPA_MAX_SPLITS, self.sdpa_partial_budget / m);
+                    const num_splits: usize = if (m == 1 and eff_kv_len >= 256)
+                        @min(max_sp, (eff_kv_len + 127) / 128)
+                    else if (m <= 4 and eff_kv_len >= 512)
+                        @min(max_sp, @as(usize, 4))
+                    else
+                        1;
+
+                    try self.muse_k.encodeSdpa(
                         &enc,
                         BufferSlice.whole(&self.q_buf),
                         BufferSlice.whole(&lk.k_cache),
                         BufferSlice.whole(&lk.v_cache),
                         ks_slice,
                         vs_slice,
+                        BufferSlice.whole(&self.sdpa_partial_out),
+                        BufferSlice.whole(&self.sdpa_partial_m),
+                        BufferSlice.whole(&self.sdpa_partial_l),
                         BufferSlice.whole(&self.attn_out_buf),
                         m,
                         cur_pos,
                         mc.num_attention_heads,
                         mc.num_key_value_heads,
+                        mc.head_dim,
                         lk.cap,
                         if (is_sliding) mc.sliding_window else 0,
                         self.kv_format,
+                        num_splits,
                     );
                 }
-            } else {
-                const max_sp = @min(SDPA_MAX_SPLITS, self.sdpa_partial_budget / m);
-                const num_splits: usize = if (m == 1 and eff_kv_len >= 256)
-                    @min(max_sp, (eff_kv_len + 127) / 128)
-                else if (m <= 4 and eff_kv_len >= 512)
-                    @min(max_sp, @as(usize, 4))
-                else
-                    1;
-
-                try self.muse_k.encodeSdpa(
-                    &enc,
-                    BufferSlice.whole(&self.q_buf),
-                    BufferSlice.whole(&lk.k_cache),
-                    BufferSlice.whole(&lk.v_cache),
-                    ks_slice,
-                    vs_slice,
-                    BufferSlice.whole(&self.sdpa_partial_out),
-                    BufferSlice.whole(&self.sdpa_partial_m),
-                    BufferSlice.whole(&self.sdpa_partial_l),
-                    BufferSlice.whole(&self.attn_out_buf),
-                    m,
-                    cur_pos,
-                    mc.num_attention_heads,
-                    mc.num_key_value_heads,
-                    mc.head_dim,
-                    lk.cap,
-                    if (is_sliding) mc.sliding_window else 0,
-                    self.kv_format,
-                    num_splits,
-                );
             }
             enc.memoryBarrier();
 
@@ -2264,7 +2564,7 @@ pub const MuseMetalSession = struct {
         defer cb.deinit();
         var enc = try cb.beginComputeEncoderConcurrent();
 
-        // 1. Batched embed + scaleless `embed_norm` across all `total_m` tokens
+        // 1. Batched embed + scaleless `embed_norm` (and shared batch RoPE table concurrently, 0 extra barriers!)
         try self.muse_k.encodeEmbedA8G64Norm(
             &enc,
             BufferSlice.whole(&self.tok_buf),
@@ -2276,6 +2576,36 @@ pub const MuseMetalSession = struct {
             d,
             mc.rms_norm_eps,
         );
+        const use_batch_desc_f16 = (self.sdpa_partial_f16_mode and self.muse_k.hasSdpaNaxHd128BatchF16());
+        if (use_batch_desc_f16) {
+            if (self.shared_rope_layer) |rli| {
+                var rope_descs: [MuseMetalSession.MAX_BATCH_SLOTS]metal_kernels.MuseBatchSlotDesc = undefined;
+                for (0..b_len) |bi| {
+                    rope_descs[bi] = .{
+                        .k_cache_addr = 0,
+                        .v_cache_addr = 0,
+                        .k_scales_addr = 0,
+                        .v_scales_addr = 0,
+                        .row_off = @intCast(row_off[bi]),
+                        .q_len = @intCast(lens[bi]),
+                        .start_pos = @intCast(slot_pos[bi]),
+                        .kv_cap = 0,
+                        .kv_cap_mask = 0,
+                        .num_splits = 1,
+                        .po_row_off = 0,
+                        .q_tile_off = 0,
+                    };
+                }
+                try self.muse_k.encodePrecomputeRopeCsBatch(
+                    &enc,
+                    self.layerRopeInvFreqSlice(rli),
+                    BufferSlice.whole(&self.rope_cs_buf),
+                    rope_descs[0..b_len],
+                    total_m,
+                    mc.head_dim,
+                );
+            }
+        }
         enc.memoryBarrier();
 
         var did_fused_final_norm = false;
@@ -2303,6 +2633,225 @@ pub const MuseMetalSession = struct {
             }
             enc.memoryBarrier();
 
+            var did_fused_gate = false;
+            if (use_batch_desc_f16) {
+                var max_q_len: usize = 0;
+                var max_eff_kv: usize = 0;
+                for (0..b_len) |bi| {
+                    if (lens[bi] > max_q_len) max_q_len = lens[bi];
+                    const ekv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
+                    if (ekv > max_eff_kv) max_eff_kv = ekv;
+                }
+                const all_m1 = (max_q_len == 1);
+                const m1_use_bn64 = (max_eff_kv >= 8192);
+                const bn_batch: usize = if (all_m1) (if (m1_use_bn64) 64 else 32) else 64;
+                const target_per_slot = @max(@as(usize, 16), (128 + b_len - 1) / b_len);
+
+                var slot_splits: [MuseMetalSession.MAX_BATCH_SLOTS]usize = @splat(1);
+                var sum_partial_rows: usize = 0;
+                if (total_m <= self.sdpa_partial_budget) {
+                    for (0..b_len) |bi| {
+                        const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
+                        const sp = self.chooseNaxSdpaSplitsF16(lens[bi], total_m, slot_eff_kv, target_per_slot, bn_batch);
+                        slot_splits[bi] = sp;
+                        sum_partial_rows += lens[bi] * sp;
+                    }
+                    while (sum_partial_rows > self.sdpa_partial_budget) {
+                        var max_bi: usize = 0;
+                        var max_sp: usize = 1;
+                        for (0..b_len) |bi| {
+                            if (slot_splits[bi] > max_sp) {
+                                max_sp = slot_splits[bi];
+                                max_bi = bi;
+                            }
+                        }
+                        if (max_sp <= 1) break;
+                        const new_sp = @max(@as(usize, 1), max_sp / 2);
+                        sum_partial_rows -= lens[max_bi] * (max_sp - new_sp);
+                        slot_splits[max_bi] = new_sp;
+                    }
+                } else {
+                    sum_partial_rows = total_m;
+                }
+
+                var slot_descs: [MuseMetalSession.MAX_BATCH_SLOTS]metal_kernels.MuseBatchSlotDesc = undefined;
+                var cur_po_row: usize = 0;
+                var cur_q_tile: usize = 0;
+                var max_splits: usize = 1;
+                for (slot_indices, 0..) |si, bi| {
+                    const lk = &self.batch_slots[si].?.kv[li];
+                    const ks_addr: u64 = if (lk.k_scales) |*b| b.gpu_address else self.dummy_scale_buf.gpu_address;
+                    const vs_addr: u64 = if (lk.v_scales) |*b| b.gpu_address else self.dummy_scale_buf.gpu_address;
+                    slot_descs[bi] = .{
+                        .k_cache_addr = lk.k_cache.gpu_address,
+                        .v_cache_addr = lk.v_cache.gpu_address,
+                        .k_scales_addr = ks_addr,
+                        .v_scales_addr = vs_addr,
+                        .row_off = @intCast(row_off[bi]),
+                        .q_len = @intCast(lens[bi]),
+                        .start_pos = @intCast(slot_pos[bi]),
+                        .kv_cap = @intCast(lk.cap),
+                        .kv_cap_mask = kvCapMaskU32(is_sliding, lk.cap),
+                        .num_splits = @intCast(slot_splits[bi]),
+                        .po_row_off = @intCast(cur_po_row),
+                        .q_tile_off = @intCast(cur_q_tile),
+                    };
+                    if (slot_splits[bi] > max_splits) max_splits = slot_splits[bi];
+                    cur_po_row += lens[bi] * slot_splits[bi];
+                    cur_q_tile += (lens[bi] + 3) / 4;
+                }
+
+                const use_shared_cs = (self.shared_rope_layer != null and theta > 0.0 and theta == self.shared_rope_theta);
+                try self.muse_k.encodeQkNormRopeKvWriteQ16Batch(
+                    &enc,
+                    BufferSlice.whole(&self.q_buf),
+                    BufferSlice.whole(&self.k_buf),
+                    BufferSlice.whole(&self.v_buf),
+                    BufferSlice.whole(&self.q_half_gqa_buf),
+                    rope_slice,
+                    BufferSlice.whole(&self.rope_cs_buf),
+                    slot_descs[0..b_len],
+                    total_m,
+                    mc.num_attention_heads,
+                    mc.num_key_value_heads,
+                    is_sliding,
+                    self.kv_format,
+                    use_shared_cs,
+                    mc.rms_norm_eps,
+                    mc.qk_scale_factor,
+                    theta,
+                );
+                enc.memoryBarrier();
+
+                const can_fwht_f16 = (use_i8 and can_fuse_rgf and (q_dim % HINT8_BLOCK_SIZE) == 0 and (q_dim / HINT8_BLOCK_SIZE) <= 32);
+                if (max_splits == 1 and !all_m1 and can_fwht_f16) {
+                    try self.muse_k.encodeSdpaNaxHd128Prefill64x64GatedF16Batch(
+                        &enc,
+                        BufferSlice.whole(&self.q_half_gqa_buf),
+                        BufferSlice.whole(&self.gate_buf),
+                        BufferSlice.whole(&self.attn_out_buf),
+                        slot_descs[0..b_len],
+                        cur_q_tile,
+                        mc.num_attention_heads,
+                        mc.num_key_value_heads,
+                        if (is_sliding) mc.sliding_window else 0,
+                        self.kv_format,
+                    );
+                    enc.memoryBarrier();
+                    try self.muse_k.encodeFwhtQuantizeI8PcF16(
+                        &enc,
+                        BufferSlice.whole(&self.attn_out_buf),
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_sc_buf),
+                        total_m,
+                        q_dim,
+                        HINT8_SEED,
+                    );
+                    did_fused_gate = true;
+                } else if (sum_partial_rows <= self.sdpa_partial_budget) {
+                    if (all_m1) {
+                        try self.muse_k.encodeSdpaNaxHd128M1Q16F16Batch(
+                            &enc,
+                            BufferSlice.whole(&self.q_half_gqa_buf),
+                            BufferSlice.whole(&self.sdpa_partial_out),
+                            BufferSlice.whole(&self.sdpa_partial_ml),
+                            slot_descs[0..b_len],
+                            max_splits,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                            m1_use_bn64,
+                        );
+                    } else {
+                        try self.muse_k.encodeSdpaNaxHd128SplitK64x64F16Batch(
+                            &enc,
+                            BufferSlice.whole(&self.q_half_gqa_buf),
+                            BufferSlice.whole(&self.sdpa_partial_out),
+                            BufferSlice.whole(&self.sdpa_partial_ml),
+                            slot_descs[0..b_len],
+                            max_splits,
+                            cur_q_tile,
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                        );
+                    }
+                    enc.memoryBarrier();
+                    if (can_fuse_rgf) {
+                        if (use_i8) {
+                            try self.muse_k.encodeSdpaReduceGateFwhtI8BatchF16(
+                                &enc,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_ml),
+                                BufferSlice.whole(&self.gate_buf),
+                                BufferSlice.whole(&self.x_i8_buf),
+                                BufferSlice.whole(&self.x_sc_buf),
+                                slot_descs[0..b_len],
+                                total_m,
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                HINT8_SEED,
+                            );
+                        } else {
+                            try self.muse_k.encodeSdpaReduceGateFwhtF32BatchF16(
+                                &enc,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_ml),
+                                BufferSlice.whole(&self.gate_buf),
+                                BufferSlice.whole(&self.x_rot_buf),
+                                slot_descs[0..b_len],
+                                total_m,
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                HINT8_SEED,
+                            );
+                        }
+                        did_fused_gate = true;
+                    } else {
+                        const head_po_bytes: u64 = @intCast(mc.num_attention_heads * mc.head_dim * @sizeOf(f16));
+                        const head_ml_bytes: u64 = @intCast(mc.num_attention_heads * 2 * @sizeOf(f32));
+                        for (0..b_len) |bi| {
+                            const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                            try self.muse_k.encodeSdpaReduceF16(
+                                &enc,
+                                BufferSlice.at(&self.sdpa_partial_out, @as(u64, slot_descs[bi].po_row_off) * head_po_bytes),
+                                BufferSlice.at(&self.sdpa_partial_ml, @as(u64, slot_descs[bi].po_row_off) * head_ml_bytes),
+                                BufferSlice.at(&self.attn_out_buf, q_f32_off),
+                                lens[bi],
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                slot_splits[bi],
+                            );
+                        }
+                    }
+                } else {
+                    for (slot_indices, 0..) |si, bi| {
+                        const lk = &self.batch_slots[si].?.kv[li];
+                        const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                        const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                        const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                        const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
+                        try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
+                            &enc,
+                            BufferSlice.at(&self.q_half_gqa_buf, q16_off),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.at(&self.attn_out_buf, q_off),
+                            lens[bi],
+                            slot_pos[bi],
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                        );
+                    }
+                }
+            } else {
             // Per-slot Split-K selection so 1 short slot never crushes `splitk64x64` for long slots!
             var slot_splits: [MuseMetalSession.MAX_BATCH_SLOTS]usize = @splat(1);
             var slot_use_split64x64: [MuseMetalSession.MAX_BATCH_SLOTS]bool = @splat(false);
@@ -2316,7 +2865,7 @@ pub const MuseMetalSession = struct {
                 var sum_partial_rows: usize = 0;
                 for (0..b_len) |bi| {
                     const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
-                    const u64x64 = (can_splitk64x64 and lens[bi] >= 2 and slot_eff_kv >= 512);
+                    const u64x64 = (can_splitk64x64 and lens[bi] >= 2 and slot_eff_kv >= 128);
                     slot_use_split64x64[bi] = u64x64;
                     const sp = self.chooseNaxSdpaSplits(lens[bi], lens[bi] * b_len, slot_eff_kv, target_per_slot, u64x64);
                     slot_splits[bi] = sp;
@@ -2411,7 +2960,6 @@ pub const MuseMetalSession = struct {
             enc.memoryBarrier();
 
             // 2c. Per-slot Causal GQA SDPA (all B slots execute concurrently with independent per-slot splits!)
-            var did_fused_gate = false;
             if (can_nax_sdpa) {
                 for (slot_indices, 0..) |si, bi| {
                     const lk = &self.batch_slots[si].?.kv[li];
@@ -2701,6 +3249,7 @@ pub const MuseMetalSession = struct {
                         1,
                     );
                 }
+            }
             }
             enc.memoryBarrier();
 

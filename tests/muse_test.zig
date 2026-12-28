@@ -2812,3 +2812,818 @@ test "MUSE-21: M=2..16 mlp_gate_up stacked4 BK64-SG8 parity & SWA-2048 Split-K64
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "MUSE-22: Attention/SWA/NoPE/RoPE/Batch-Descriptor parity & M5 Max microbench" {
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    if (!device.info.supports_apple10 or !device.info.supports_metal4) return error.SkipZigTest;
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+        var muse_k = try muse.metal_kernels.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+
+        try testing.expect(muse_k.hasSdpaNaxHd128F16Partials());
+        try testing.expect(muse_k.hasSdpaNaxHd128BatchF16());
+
+        const n_heads: usize = 32;
+        const n_kv: usize = 2;
+        const hd: usize = 128;
+        const q_dim: usize = n_heads * hd;
+        const kv_dim: usize = n_kv * hd;
+        const seed = muse.config.HINT8_SEED;
+        var prng = std.Random.DefaultPrng.init(0xA510_2201);
+        const rand = prng.random();
+
+        // --------------------------------------------------------------------
+        // 1. Parity: Shared RoPE CS + 4-SG qk_norm_rope_kv_write_q16_fast,
+        //    FP16 Split-K (64x64, 64x32_coop, 128x32, m1_bn32, m1_bn64),
+        //    FP16 Reduce (f32/par4/i8/i8_par), Gated-FP16 Prefill + FWHT-F16,
+        //    and Descriptor-Batched (B=4 heterogeneous + M=1 batch + Prefill batch)
+        //    across f32 / i8 / q4 KV, SWA wrap & Global NoPE!
+        // --------------------------------------------------------------------
+        {
+            const kv_cap: usize = 512;
+            const swa_win: usize = 256;
+            const max_m: usize = 32;
+
+            var rope_inv = try device.allocShared(64 * @sizeOf(f32));
+            defer rope_inv.deinit();
+            {
+                const ri = try rope_inv.asSliceMut(f32);
+                for (0..64) |i| {
+                    const exp = @as(f64, @floatFromInt(2 * i)) / 128.0;
+                    ri[i] = @floatCast(1.0 / std.math.pow(f64, 500000.0, exp));
+                }
+            }
+            var rope_cs = try device.allocShared(max_m * 128 * @sizeOf(f32));
+            defer rope_cs.deinit();
+
+            var q_in = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+            defer q_in.deinit();
+            var k_in = try device.allocShared(max_m * kv_dim * @sizeOf(f32));
+            defer k_in.deinit();
+            var v_in = try device.allocShared(max_m * kv_dim * @sizeOf(f32));
+            defer v_in.deinit();
+            var gate_in = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+            defer gate_in.deinit();
+
+            for (try q_in.asSliceMut(f32)) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.5;
+            for (try k_in.asSliceMut(f32)) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.5;
+            for (try v_in.asSliceMut(f32)) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.2;
+            for (try gate_in.asSliceMut(f32)) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 2.0;
+
+            var q16_ref = try device.allocShared(max_m * q_dim * @sizeOf(f16));
+            defer q16_ref.deinit();
+            var q16_fast = try device.allocShared(max_m * q_dim * @sizeOf(f16));
+            defer q16_fast.deinit();
+            var q_f32_norm = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+            defer q_f32_norm.deinit();
+
+            const kv_bytes_max = n_kv * kv_cap * hd * @sizeOf(f32);
+            const sc_bytes_max = n_kv * kv_cap * 8 * @sizeOf(f16);
+            var kc_ref = try device.allocShared(kv_bytes_max);
+            defer kc_ref.deinit();
+            var vc_ref = try device.allocShared(kv_bytes_max);
+            defer vc_ref.deinit();
+            var ks_ref = try device.allocShared(sc_bytes_max);
+            defer ks_ref.deinit();
+            var vs_ref = try device.allocShared(sc_bytes_max);
+            defer vs_ref.deinit();
+
+            var kc_fast = try device.allocShared(kv_bytes_max);
+            defer kc_fast.deinit();
+            var vc_fast = try device.allocShared(kv_bytes_max);
+            defer vc_fast.deinit();
+            var ks_fast = try device.allocShared(sc_bytes_max);
+            defer ks_fast.deinit();
+            var vs_fast = try device.allocShared(sc_bytes_max);
+            defer vs_fast.deinit();
+
+            // Pre-populate KV cache for positions 0..384 (wraps SWA ring!) with valid data
+            var hist_k = try device.allocShared(384 * kv_dim * @sizeOf(f32));
+            defer hist_k.deinit();
+            var hist_v = try device.allocShared(384 * kv_dim * @sizeOf(f32));
+            defer hist_v.deinit();
+            var hist_q = try device.allocShared(384 * q_dim * @sizeOf(f32));
+            defer hist_q.deinit();
+            var hist_q16 = try device.allocPrivate(384 * q_dim * @sizeOf(f16));
+            defer hist_q16.deinit();
+            for (try hist_k.asSliceMut(f32)) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.4;
+            for (try hist_v.asSliceMut(f32)) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.1;
+            for (try hist_q.asSliceMut(f32)) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.4;
+
+            var po_f16 = try device.allocPrivate(512 * q_dim * @sizeOf(f16));
+            defer po_f16.deinit();
+            var pml = try device.allocPrivate(512 * n_heads * 2 * @sizeOf(f32));
+            defer pml.deinit();
+            var po_f32 = try device.allocPrivate(512 * q_dim * @sizeOf(f32));
+            defer po_f32.deinit();
+            var pm_f32 = try device.allocPrivate(512 * n_heads * @sizeOf(f32));
+            defer pm_f32.deinit();
+            var pl_f32 = try device.allocPrivate(512 * n_heads * @sizeOf(f32));
+            defer pl_f32.deinit();
+
+            var attn_ref = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+            defer attn_ref.deinit();
+            var attn_got = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+            defer attn_got.deinit();
+            var attn_f16 = try device.allocPrivate(max_m * q_dim * @sizeOf(f16));
+            defer attn_f16.deinit();
+            var rot_ref = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+            defer rot_ref.deinit();
+            var rot_got = try device.allocShared(max_m * q_dim * @sizeOf(f32));
+            defer rot_got.deinit();
+            var pamax_tmp = try device.allocPrivate(max_m * (q_dim / 256) * @sizeOf(f32));
+            defer pamax_tmp.deinit();
+            var i8_ref = try device.allocShared(max_m * q_dim);
+            defer i8_ref.deinit();
+            var sc_ref = try device.allocShared(max_m * @sizeOf(f32));
+            defer sc_ref.deinit();
+            var i8_got = try device.allocShared(max_m * q_dim);
+            defer i8_got.deinit();
+            var sc_got = try device.allocShared(max_m * @sizeOf(f32));
+            defer sc_got.deinit();
+
+            inline for ([_]muse.config.MuseKvPrecision{ .f32, .i8, .q4 }) |kv_fmt| {
+                inline for ([_]bool{ true, false }) |is_swa| {
+                    const start_pos: usize = 340; // wraps SWA-256!
+                    const m_test: usize = 13; // non-multiple of 4 & 8!
+                    const win: usize = if (is_swa) swa_win else 0;
+                    const theta: f32 = if (is_swa) 500000.0 else 0.0;
+
+                    // Fill history 0..start_pos into both ref & fast KV caches
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try muse_k.encodeQkNormRopeKvWriteQ16(&enc, metal.BufferSlice.whole(&hist_q), metal.BufferSlice.whole(&hist_k), metal.BufferSlice.whole(&hist_v), metal.BufferSlice.whole(&hist_q16), metal.BufferSlice.whole(&kc_ref), metal.BufferSlice.whole(&vc_ref), metal.BufferSlice.whole(&ks_ref), metal.BufferSlice.whole(&vs_ref), metal.BufferSlice.whole(&rope_inv), start_pos, 0, n_heads, n_kv, kv_cap, is_swa, kv_fmt, 1e-6, 1.0, theta);
+                        try muse_k.encodeQkNormRopeKvWriteQ16(&enc, metal.BufferSlice.whole(&hist_q), metal.BufferSlice.whole(&hist_k), metal.BufferSlice.whole(&hist_v), metal.BufferSlice.whole(&hist_q16), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&rope_inv), start_pos, 0, n_heads, n_kv, kv_cap, is_swa, kv_fmt, 1e-6, 1.0, theta);
+                        enc.memoryBarrier();
+
+                        // Compare qk_norm_rope_kv_write_q16 vs precompute_rope_cs + qk_norm_rope_kv_write_q16_fast
+                        try muse_k.encodePrecomputeRopeCs(&enc, metal.BufferSlice.whole(&rope_inv), metal.BufferSlice.whole(&rope_cs), m_test, start_pos, hd);
+                        enc.memoryBarrier();
+                        try muse_k.encodeQkNormRopeKvWriteQ16(&enc, metal.BufferSlice.whole(&q_in), metal.BufferSlice.whole(&k_in), metal.BufferSlice.whole(&v_in), metal.BufferSlice.whole(&q16_ref), metal.BufferSlice.whole(&kc_ref), metal.BufferSlice.whole(&vc_ref), metal.BufferSlice.whole(&ks_ref), metal.BufferSlice.whole(&vs_ref), metal.BufferSlice.whole(&rope_inv), m_test, start_pos, n_heads, n_kv, kv_cap, is_swa, kv_fmt, 1e-6, 1.0, theta);
+                        try muse_k.encodeQkNormRopeKvWriteQ16Fast(&enc, metal.BufferSlice.whole(&q_in), metal.BufferSlice.whole(&k_in), metal.BufferSlice.whole(&v_in), metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&rope_inv), metal.BufferSlice.whole(&rope_cs), m_test, start_pos, n_heads, n_kv, kv_cap, is_swa, kv_fmt, is_swa, 1e-6, 1.0, theta);
+                        enc.memoryBarrier();
+
+                        // Reference prefill64x64
+                        try muse_k.encodeSdpaNaxHd128Prefill64x64(&enc, metal.BufferSlice.whole(&q16_ref), metal.BufferSlice.whole(&kc_ref), metal.BufferSlice.whole(&vc_ref), metal.BufferSlice.whole(&ks_ref), metal.BufferSlice.whole(&vs_ref), metal.BufferSlice.whole(&attn_ref), m_test, start_pos, n_heads, n_kv, kv_cap, win, kv_fmt);
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_parity_ref");
+                    }
+
+                    // Verify q16_fast == q16_ref bit-for-bit!
+                    try testing.expectEqualSlices(u16, (try q16_ref.asSliceConst(u16))[0 .. m_test * q_dim], (try q16_fast.asSliceConst(u16))[0 .. m_test * q_dim]);
+
+                    const ref_out = (try attn_ref.asSliceConst(f32))[0 .. m_test * q_dim];
+
+                    // Verify Split-K 64x64_f16, 64x32_coop_f16, 128x32_f16 (sp = 1, 5, 12 including empty splits!)
+                    inline for ([_]usize{ 1, 5, 12 }) |sp| {
+                        // 64x64_f16
+                        {
+                            var cb = try device.beginCommandBuffer();
+                            defer cb.deinit();
+                            var enc = try cb.beginComputeEncoder();
+                            try muse_k.encodeSdpaNaxHd128SplitK64x64F16(&enc, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), m_test, start_pos, n_heads, n_kv, kv_cap, win, kv_fmt, sp);
+                            enc.memoryBarrier();
+                            try muse_k.encodeSdpaReduceF16(&enc, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&attn_got), m_test, n_heads, hd, sp);
+                            enc.end();
+                            _ = try cb.commitAndWait(null, "muse_22_sk64x64");
+                            try testing.expect(maxAbsDiff(ref_out, (try attn_got.asSliceConst(f32))[0 .. m_test * q_dim]) < 3e-3);
+                        }
+                        // 64x32_coop_f16
+                        {
+                            var cb = try device.beginCommandBuffer();
+                            defer cb.deinit();
+                            var enc = try cb.beginComputeEncoder();
+                            try muse_k.encodeSdpaNaxHd128SplitK64x32CoopF16(&enc, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), m_test, start_pos, n_heads, n_kv, kv_cap, win, kv_fmt, sp);
+                            enc.memoryBarrier();
+                            try muse_k.encodeSdpaReduceF16(&enc, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&attn_got), m_test, n_heads, hd, sp);
+                            enc.end();
+                            _ = try cb.commitAndWait(null, "muse_22_sk64x32");
+                            try testing.expect(maxAbsDiff(ref_out, (try attn_got.asSliceConst(f32))[0 .. m_test * q_dim]) < 3e-3);
+                        }
+                        // 128x32_f16
+                        {
+                            var cb = try device.beginCommandBuffer();
+                            defer cb.deinit();
+                            var enc = try cb.beginComputeEncoder();
+                            try muse_k.encodeSdpaNaxHd128SplitK128x32F16(&enc, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), m_test, start_pos, n_heads, n_kv, kv_cap, win, kv_fmt, sp);
+                            enc.memoryBarrier();
+                            try muse_k.encodeSdpaReduceF16(&enc, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&attn_got), m_test, n_heads, hd, sp);
+                            enc.end();
+                            _ = try cb.commitAndWait(null, "muse_22_sk128x32");
+                            try testing.expect(maxAbsDiff(ref_out, (try attn_got.asSliceConst(f32))[0 .. m_test * q_dim]) < 3e-3);
+                        }
+                    }
+
+                    // Verify Gated-FP16 Prefill + FWHT-I8-F16 & FP16 Reduce-Gate-FWHT-I8 (single-pass & parallel) vs reference
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, metal.BufferSlice.whole(&attn_ref), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&i8_ref), metal.BufferSlice.whole(&sc_ref), m_test, q_dim, seed);
+                        try muse_k.encodeSdpaNaxHd128Prefill64x64GatedF16(&enc, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&attn_f16), m_test, start_pos, n_heads, n_kv, kv_cap, win, kv_fmt);
+                        enc.memoryBarrier();
+                        try muse_k.encodeFwhtQuantizeI8PcF16(&enc, metal.BufferSlice.whole(&attn_f16), metal.BufferSlice.whole(&i8_got), metal.BufferSlice.whole(&sc_got), m_test, q_dim, seed);
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_gated_f16");
+                        try testing.expect(maxAbsDiff((try sc_ref.asSliceConst(f32))[0..m_test], (try sc_got.asSliceConst(f32))[0..m_test]) < 5e-4);
+                        var max_qd: i32 = 0;
+                        for ((try i8_ref.asSliceConst(i8))[0 .. m_test * q_dim], (try i8_got.asSliceConst(i8))[0 .. m_test * q_dim]) |a, b| {
+                            const dq: i32 = @intCast(@abs(@as(i32, a) - @as(i32, b)));
+                            if (dq > max_qd) max_qd = dq;
+                        }
+                        try testing.expect(max_qd <= 2);
+                    }
+                    // Single-pass & parallel FP16 Reduce-Gate-FWHT-I8
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try muse_k.encodeSdpaNaxHd128SplitK64x64F16(&enc, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), m_test, start_pos, n_heads, n_kv, kv_cap, win, kv_fmt, 4);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8PcFromF16(&enc, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&i8_got), metal.BufferSlice.whole(&sc_got), m_test, n_heads, hd, 4, seed);
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_rgf_i8_1p");
+                        try testing.expect(maxAbsDiff((try sc_ref.asSliceConst(f32))[0..m_test], (try sc_got.asSliceConst(f32))[0..m_test]) < 5e-4);
+                        var max_qd: i32 = 0;
+                        for ((try i8_ref.asSliceConst(i8))[0 .. m_test * q_dim], (try i8_got.asSliceConst(i8))[0 .. m_test * q_dim]) |a, b| {
+                            const dq: i32 = @intCast(@abs(@as(i32, a) - @as(i32, b)));
+                            if (dq > max_qd) max_qd = dq;
+                        }
+                        try testing.expect(max_qd <= 2);
+                    }
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try muse_k.encodeSdpaReduceGateFwhtI8PcParallelFromF16(&enc, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&rot_got), metal.BufferSlice.whole(&pamax_tmp), metal.BufferSlice.whole(&i8_got), metal.BufferSlice.whole(&sc_got), m_test, n_heads, hd, 4, seed);
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_rgf_i8_2p");
+                        try testing.expect(maxAbsDiff((try sc_ref.asSliceConst(f32))[0..m_test], (try sc_got.asSliceConst(f32))[0..m_test]) < 5e-4);
+                    }
+
+                    // Verify M=1 Q16 BN=32 & BN=64 + par4 FP16 reduce (num_splits = 20) vs legacy m1_splitk_4sg!
+                    {
+                        @memcpy((try q_f32_norm.asSliceMut(f32))[0..q_dim], (try q_in.asSliceConst(f32))[0..q_dim]);
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try muse_k.encodeQkNormRopeKvWrite(&enc, metal.BufferSlice.whole(&q_f32_norm), metal.BufferSlice.whole(&k_in), metal.BufferSlice.whole(&v_in), metal.BufferSlice.whole(&kc_ref), metal.BufferSlice.whole(&vc_ref), metal.BufferSlice.whole(&ks_ref), metal.BufferSlice.whole(&vs_ref), metal.BufferSlice.whole(&rope_inv), 1, start_pos, n_heads, n_kv, hd, kv_cap, is_swa, kv_fmt, 1e-6, 1.0, theta);
+                        try muse_k.encodeQkNormRopeKvWriteQ16Fast(&enc, metal.BufferSlice.whole(&q_in), metal.BufferSlice.whole(&k_in), metal.BufferSlice.whole(&v_in), metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&rope_inv), metal.BufferSlice.whole(&rope_cs), 1, start_pos, n_heads, n_kv, kv_cap, is_swa, kv_fmt, is_swa, 1e-6, 1.0, theta);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaNaxHd128SplitK(&enc, metal.BufferSlice.whole(&q_f32_norm), metal.BufferSlice.whole(&kc_ref), metal.BufferSlice.whole(&vc_ref), metal.BufferSlice.whole(&ks_ref), metal.BufferSlice.whole(&vs_ref), metal.BufferSlice.whole(&po_f32), metal.BufferSlice.whole(&pm_f32), metal.BufferSlice.whole(&pl_f32), 1, start_pos, n_heads, n_kv, kv_cap, win, kv_fmt, 20);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtF32(&enc, metal.BufferSlice.whole(&po_f32), metal.BufferSlice.whole(&pm_f32), metal.BufferSlice.whole(&pl_f32), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&rot_ref), 1, n_heads, hd, 20, seed);
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_m1_ref");
+
+                        inline for ([_]bool{ false, true }) |use_bn64| {
+                            var cb2 = try device.beginCommandBuffer();
+                            defer cb2.deinit();
+                            var enc2 = try cb2.beginComputeEncoder();
+                            try muse_k.encodeSdpaNaxHd128M1Q16F16(&enc2, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&kc_fast), metal.BufferSlice.whole(&vc_fast), metal.BufferSlice.whole(&ks_fast), metal.BufferSlice.whole(&vs_fast), metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), start_pos, n_heads, n_kv, kv_cap, win, kv_fmt, 20, use_bn64);
+                            enc2.memoryBarrier();
+                            try muse_k.encodeSdpaReduceGateFwhtF32FromF16(&enc2, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&rot_got), 1, n_heads, hd, 20, seed);
+                            enc2.end();
+                            _ = try cb2.commitAndWait(null, "muse_22_m1_new");
+                            try testing.expect(maxAbsDiff((try rot_ref.asSliceConst(f32))[0..q_dim], (try rot_got.asSliceConst(f32))[0..q_dim]) < 3e-3);
+                        }
+                    }
+                }
+            }
+
+            // Descriptor-Batched B=4 heterogeneous parity (mixed lens={1,5,8,3}, mixed sp={1,4,8,2})!
+            {
+                const b_cnt: usize = 4;
+                const b_lens = [4]usize{ 1, 5, 8, 3 };
+                const b_pos = [4]usize{ 120, 290, 350, 80 };
+                const b_sp = [4]usize{ 1, 4, 8, 2 };
+                const total_m: usize = 1 + 5 + 8 + 3;
+                const is_swa = true;
+                const kv_fmt: muse.config.MuseKvPrecision = .i8;
+
+                var b_kc: [b_cnt]metal.Buffer = undefined;
+                var b_vc: [b_cnt]metal.Buffer = undefined;
+                var b_ks: [b_cnt]metal.Buffer = undefined;
+                var b_vs: [b_cnt]metal.Buffer = undefined;
+                var built: usize = 0;
+                defer {
+                    for (0..built) |bi| {
+                        b_kc[bi].deinit();
+                        b_vc[bi].deinit();
+                        b_ks[bi].deinit();
+                        b_vs[bi].deinit();
+                    }
+                }
+                for (0..b_cnt) |bi| {
+                    b_kc[bi] = try device.allocPrivate(n_kv * kv_cap * hd);
+                    b_vc[bi] = try device.allocPrivate(n_kv * kv_cap * hd);
+                    b_ks[bi] = try device.allocPrivate(n_kv * kv_cap * 2 * @sizeOf(f16));
+                    b_vs[bi] = try device.allocPrivate(n_kv * kv_cap * 2 * @sizeOf(f16));
+                    built += 1;
+                }
+
+                // Populate history for each slot and compute single-stream reference
+                var descs: [b_cnt]muse.metal_kernels.MuseBatchSlotDesc = undefined;
+                var row_acc: usize = 0;
+                var po_acc: usize = 0;
+                var qt_acc: usize = 0;
+                var max_sp: usize = 1;
+                for (0..b_cnt) |bi| {
+                    descs[bi] = .{
+                        .k_cache_addr = b_kc[bi].gpu_address,
+                        .v_cache_addr = b_vc[bi].gpu_address,
+                        .k_scales_addr = b_ks[bi].gpu_address,
+                        .v_scales_addr = b_vs[bi].gpu_address,
+                        .row_off = @intCast(row_acc),
+                        .q_len = @intCast(b_lens[bi]),
+                        .start_pos = @intCast(b_pos[bi]),
+                        .kv_cap = @intCast(kv_cap),
+                        .kv_cap_mask = @intCast(kv_cap - 1),
+                        .num_splits = @intCast(b_sp[bi]),
+                        .po_row_off = @intCast(po_acc),
+                        .q_tile_off = @intCast(qt_acc),
+                    };
+                    row_acc += b_lens[bi];
+                    po_acc += b_lens[bi] * b_sp[bi];
+                    qt_acc += (b_lens[bi] + 3) / 4;
+                    if (b_sp[bi] > max_sp) max_sp = b_sp[bi];
+                }
+
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..b_cnt) |bi| {
+                        try muse_k.encodeQkNormRopeKvWriteQ16(&enc, metal.BufferSlice.whole(&hist_q), metal.BufferSlice.whole(&hist_k), metal.BufferSlice.whole(&hist_v), metal.BufferSlice.whole(&hist_q16), metal.BufferSlice.whole(&b_kc[bi]), metal.BufferSlice.whole(&b_vc[bi]), metal.BufferSlice.whole(&b_ks[bi]), metal.BufferSlice.whole(&b_vs[bi]), metal.BufferSlice.whole(&rope_inv), b_pos[bi], 0, n_heads, n_kv, kv_cap, is_swa, kv_fmt, 1e-6, 1.0, 500000.0);
+                    }
+                    enc.memoryBarrier();
+                    // Reference per-slot
+                    for (0..b_cnt) |bi| {
+                        const r0 = descs[bi].row_off;
+                        const q_off: u64 = @intCast(r0 * q_dim * @sizeOf(f32));
+                        const kv_off: u64 = @intCast(r0 * kv_dim * @sizeOf(f32));
+                        const q16_off: u64 = @intCast(r0 * q_dim * @sizeOf(f16));
+                        try muse_k.encodeQkNormRopeKvWriteQ16(&enc, metal.BufferSlice.at(&q_in, q_off), metal.BufferSlice.at(&k_in, kv_off), metal.BufferSlice.at(&v_in, kv_off), metal.BufferSlice.at(&q16_ref, q16_off), metal.BufferSlice.whole(&b_kc[bi]), metal.BufferSlice.whole(&b_vc[bi]), metal.BufferSlice.whole(&b_ks[bi]), metal.BufferSlice.whole(&b_vs[bi]), metal.BufferSlice.whole(&rope_inv), b_lens[bi], b_pos[bi], n_heads, n_kv, kv_cap, is_swa, kv_fmt, 1e-6, 1.0, 500000.0);
+                    }
+                    enc.memoryBarrier();
+                    for (0..b_cnt) |bi| {
+                        const r0 = descs[bi].row_off;
+                        const q_off: u64 = @intCast(r0 * q_dim * @sizeOf(f32));
+                        const q16_off: u64 = @intCast(r0 * q_dim * @sizeOf(f16));
+                        try muse_k.encodeSdpaNaxHd128Prefill64x64(&enc, metal.BufferSlice.at(&q16_ref, q16_off), metal.BufferSlice.whole(&b_kc[bi]), metal.BufferSlice.whole(&b_vc[bi]), metal.BufferSlice.whole(&b_ks[bi]), metal.BufferSlice.whole(&b_vs[bi]), metal.BufferSlice.at(&attn_ref, q_off), b_lens[bi], b_pos[bi], n_heads, n_kv, kv_cap, swa_win, kv_fmt);
+                    }
+                    enc.memoryBarrier();
+                    try int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, metal.BufferSlice.whole(&attn_ref), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&i8_ref), metal.BufferSlice.whole(&sc_ref), total_m, q_dim, seed);
+                    try int8_k.encodeSigmoidGateRotateHint8B256(&enc, metal.BufferSlice.whole(&attn_ref), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&rot_ref), total_m, q_dim, seed);
+                    enc.memoryBarrier();
+
+                    // Single-dispatch descriptor-batched path!
+                    try muse_k.encodePrecomputeRopeCsBatch(&enc, metal.BufferSlice.whole(&rope_inv), metal.BufferSlice.whole(&rope_cs), &descs, total_m, hd);
+                    enc.memoryBarrier();
+                    try muse_k.encodeQkNormRopeKvWriteQ16Batch(&enc, metal.BufferSlice.whole(&q_in), metal.BufferSlice.whole(&k_in), metal.BufferSlice.whole(&v_in), metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&rope_inv), metal.BufferSlice.whole(&rope_cs), &descs, total_m, n_heads, n_kv, is_swa, kv_fmt, true, 1e-6, 1.0, 500000.0);
+                    enc.memoryBarrier();
+                    try muse_k.encodeSdpaNaxHd128SplitK64x64F16Batch(&enc, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), &descs, max_sp, qt_acc, n_heads, n_kv, swa_win, kv_fmt);
+                    enc.memoryBarrier();
+                    try muse_k.encodeSdpaReduceGateFwhtI8BatchF16(&enc, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&i8_got), metal.BufferSlice.whole(&sc_got), &descs, total_m, n_heads, hd, seed);
+                    try muse_k.encodeSdpaReduceGateFwhtF32BatchF16(&enc, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&rot_got), &descs, total_m, n_heads, hd, seed);
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "muse_22_batch_desc");
+                }
+                try testing.expectEqualSlices(u16, (try q16_ref.asSliceConst(u16))[0 .. total_m * q_dim], (try q16_fast.asSliceConst(u16))[0 .. total_m * q_dim]);
+                try testing.expect(maxAbsDiff((try rot_ref.asSliceConst(f32))[0 .. total_m * q_dim], (try rot_got.asSliceConst(f32))[0 .. total_m * q_dim]) < 3e-3);
+                try testing.expect(maxAbsDiff((try sc_ref.asSliceConst(f32))[0..total_m], (try sc_got.asSliceConst(f32))[0..total_m]) < 5e-4);
+
+                // Also test batched gated FP16 prefill!
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    try muse_k.encodeSdpaNaxHd128Prefill64x64GatedF16Batch(&enc, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&attn_f16), &descs, qt_acc, n_heads, n_kv, swa_win, kv_fmt);
+                    enc.memoryBarrier();
+                    try muse_k.encodeFwhtQuantizeI8PcF16(&enc, metal.BufferSlice.whole(&attn_f16), metal.BufferSlice.whole(&i8_got), metal.BufferSlice.whole(&sc_got), total_m, q_dim, seed);
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "muse_22_batch_prefill_f16");
+                }
+                try testing.expect(maxAbsDiff((try sc_ref.asSliceConst(f32))[0..total_m], (try sc_got.asSliceConst(f32))[0..total_m]) < 5e-4);
+
+                // Also test M=1 batched FlashDecode (BN=32 & BN=64) across 4 slots!
+                var m1_descs = descs;
+                for (0..b_cnt) |bi| {
+                    m1_descs[bi].row_off = @intCast(bi);
+                    m1_descs[bi].q_len = 1;
+                    m1_descs[bi].num_splits = @intCast(b_sp[bi]);
+                    m1_descs[bi].po_row_off = @intCast(bi * 8);
+                }
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    try muse_k.encodePrecomputeRopeCsBatch(&enc, metal.BufferSlice.whole(&rope_inv), metal.BufferSlice.whole(&rope_cs), &m1_descs, b_cnt, hd);
+                    enc.memoryBarrier();
+                    try muse_k.encodeQkNormRopeKvWriteQ16Batch(&enc, metal.BufferSlice.whole(&q_in), metal.BufferSlice.whole(&k_in), metal.BufferSlice.whole(&v_in), metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&rope_inv), metal.BufferSlice.whole(&rope_cs), &m1_descs, b_cnt, n_heads, n_kv, is_swa, kv_fmt, true, 1e-6, 1.0, 500000.0);
+                    enc.memoryBarrier();
+                    for (0..b_cnt) |bi| {
+                        const q_off: u64 = @intCast(bi * q_dim * @sizeOf(f32));
+                        const q16_off: u64 = @intCast(bi * q_dim * @sizeOf(f16));
+                        try muse_k.encodeSdpaNaxHd128Prefill64x64(&enc, metal.BufferSlice.at(&q16_fast, q16_off), metal.BufferSlice.whole(&b_kc[bi]), metal.BufferSlice.whole(&b_vc[bi]), metal.BufferSlice.whole(&b_ks[bi]), metal.BufferSlice.whole(&b_vs[bi]), metal.BufferSlice.at(&attn_ref, q_off), 1, b_pos[bi], n_heads, n_kv, kv_cap, swa_win, kv_fmt);
+                    }
+                    enc.memoryBarrier();
+                    try int8_k.encodeSigmoidGateRotateHint8B256(&enc, metal.BufferSlice.whole(&attn_ref), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&rot_ref), b_cnt, q_dim, seed);
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "muse_22_m1_batch_ref");
+
+                    inline for ([_]bool{ false, true }) |use_bn64| {
+                        var cb2 = try device.beginCommandBuffer();
+                        defer cb2.deinit();
+                        var enc2 = try cb2.beginComputeEncoder();
+                        try muse_k.encodeSdpaNaxHd128M1Q16F16Batch(&enc2, metal.BufferSlice.whole(&q16_fast), metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), &m1_descs, max_sp, n_heads, n_kv, swa_win, kv_fmt, use_bn64);
+                        enc2.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtF32BatchF16(&enc2, metal.BufferSlice.whole(&po_f16), metal.BufferSlice.whole(&pml), metal.BufferSlice.whole(&gate_in), metal.BufferSlice.whole(&rot_got), &m1_descs, b_cnt, n_heads, hd, seed);
+                        enc2.end();
+                        _ = try cb2.commitAndWait(null, "muse_22_m1_batch_new");
+                        try testing.expect(maxAbsDiff((try rot_ref.asSliceConst(f32))[0 .. b_cnt * q_dim], (try rot_got.asSliceConst(f32))[0 .. b_cnt * q_dim]) < 3e-3);
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // 2. Live M5 Max Microbenchmarks (Muse-Glimmer-30B exact shapes, i8 KV)
+        // --------------------------------------------------------------------
+        const median7 = struct {
+            fn m(arr: *[7]f64) f64 {
+                std.mem.sort(f64, arr, {}, std.sort.asc(f64));
+                return arr[3];
+            }
+        }.m;
+
+        const max_kv: usize = 16384;
+        var q_f32_b = try device.allocPrivate(2048 * q_dim * @sizeOf(f32));
+        defer q_f32_b.deinit();
+        var k_f32_b = try device.allocPrivate(2048 * kv_dim * @sizeOf(f32));
+        defer k_f32_b.deinit();
+        var v_f32_b = try device.allocPrivate(2048 * kv_dim * @sizeOf(f32));
+        defer v_f32_b.deinit();
+        var q_h16_b = try device.allocPrivate(2048 * q_dim * @sizeOf(f16));
+        defer q_h16_b.deinit();
+        var kc_b = try device.allocPrivate(n_kv * max_kv * hd);
+        defer kc_b.deinit();
+        var vc_b = try device.allocPrivate(n_kv * max_kv * hd);
+        defer vc_b.deinit();
+        var ks_b = try device.allocPrivate(n_kv * max_kv * 2 * @sizeOf(f16));
+        defer ks_b.deinit();
+        var vs_b = try device.allocPrivate(n_kv * max_kv * 2 * @sizeOf(f16));
+        defer vs_b.deinit();
+        var po32_b = try device.allocPrivate(2048 * q_dim * @sizeOf(f32));
+        defer po32_b.deinit();
+        var pm32_b = try device.allocPrivate(2048 * n_heads * @sizeOf(f32));
+        defer pm32_b.deinit();
+        var pl32_b = try device.allocPrivate(2048 * n_heads * @sizeOf(f32));
+        defer pl32_b.deinit();
+        var po16_b = try device.allocPrivate(4096 * q_dim * @sizeOf(f16));
+        defer po16_b.deinit();
+        var pml_b = try device.allocPrivate(4096 * n_heads * 2 * @sizeOf(f32));
+        defer pml_b.deinit();
+        var gate_b = try device.allocPrivate(2048 * q_dim * @sizeOf(f32));
+        defer gate_b.deinit();
+        var ao32_b = try device.allocPrivate(2048 * q_dim * @sizeOf(f32));
+        defer ao32_b.deinit();
+        var ao16_b = try device.allocPrivate(2048 * q_dim * @sizeOf(f16));
+        defer ao16_b.deinit();
+        var rot_b = try device.allocPrivate(2048 * q_dim * @sizeOf(f32));
+        defer rot_b.deinit();
+        var pamax_b = try device.allocPrivate(2048 * (q_dim / 256) * @sizeOf(f32));
+        defer pamax_b.deinit();
+        var xi8_b = try device.allocPrivate(2048 * q_dim);
+        defer xi8_b.deinit();
+        var xsc_b = try device.allocPrivate(2048 * @sizeOf(f32));
+        defer xsc_b.deinit();
+        var ri_b = try device.allocPrivate(64 * @sizeOf(f32));
+        defer ri_b.deinit();
+        var rcs_b = try device.allocPrivate(2048 * 128 * @sizeOf(f32));
+        defer rcs_b.deinit();
+
+        // 2a. M=1 FlashDecode + Reduce-Gate-FWHT-F32: Old m1_4sg vs BN=32 vs BN=64
+        const M1Case = struct { name: []const u8, kv: usize, win: usize, sp32: usize, sp64: usize };
+        inline for ([_]M1Case{
+            .{ .name = "SWA-2048", .kv = 2048, .win = 2048, .sp32 = 32, .sp64 = 32 },
+            .{ .name = "Glob-4K", .kv = 4096, .win = 0, .sp32 = 64, .sp64 = 64 },
+            .{ .name = "Glob-8K", .kv = 8192, .win = 0, .sp32 = 64, .sp64 = 64 },
+            .{ .name = "Glob-16K", .kv = 16384, .win = 0, .sp32 = 64, .sp64 = 64 },
+        }) |c| {
+            var t_old: [7]f64 = undefined;
+            var t_bn32: [7]f64 = undefined;
+            var t_bn64: [7]f64 = undefined;
+            const cap: usize = if (c.win > 0) 2048 else max_kv;
+            for (0..9) |it| {
+                const t0 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..8) |_| {
+                        try muse_k.encodeSdpaNaxHd128SplitK(&enc, metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po32_b), metal.BufferSlice.whole(&pm32_b), metal.BufferSlice.whole(&pl32_b), 1, c.kv - 1, n_heads, n_kv, cap, c.win, .i8, c.sp32);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtF32(&enc, metal.BufferSlice.whole(&po32_b), metal.BufferSlice.whole(&pm32_b), metal.BufferSlice.whole(&pl32_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rot_b), 1, n_heads, hd, c.sp32, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_m1_old");
+                }
+                const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 8000.0;
+
+                const t1 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..8) |_| {
+                        try muse_k.encodeSdpaNaxHd128M1Q16F16(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), c.kv - 1, n_heads, n_kv, cap, c.win, .i8, c.sp32, false);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtF32FromF16(&enc, metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rot_b), 1, n_heads, hd, c.sp32, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_m1_bn32");
+                }
+                const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 8000.0;
+
+                const t2 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..8) |_| {
+                        try muse_k.encodeSdpaNaxHd128M1Q16F16(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), c.kv - 1, n_heads, n_kv, cap, c.win, .i8, c.sp64, true);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtF32FromF16(&enc, metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rot_b), 1, n_heads, hd, c.sp64, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_m1_bn64");
+                }
+                const d2 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t2)) / 8000.0;
+
+                if (it >= 2) {
+                    t_old[it - 2] = d0;
+                    t_bn32[it - 2] = d1;
+                    t_bn64[it - 2] = d2;
+                }
+            }
+            const mo = median7(&t_old);
+            const m32 = median7(&t_bn32);
+            const m64 = median7(&t_bn64);
+            std.debug.print("\n[MUSE-22 M=1 {s}] old_4sg={d:.1}us | q16_bn32={d:.1}us ({d:.2}x) | q16_bn64={d:.1}us ({d:.2}x)", .{ c.name, mo, m32, mo / m32, m64, mo / m64 });
+        }
+
+        // 2b. Verify M=2, 4, 8, 16: old splitk64x32 vs 64x64_f16 vs 64x32_coop_f16 vs 128x32_f16 (and 1-pass vs 2-pass reduce)
+        const VerCase = struct { name: []const u8, kv: usize, win: usize, m: usize, sp64: usize, sp32: usize, sp128: usize };
+        inline for ([_]VerCase{
+            .{ .name = "SWA-2048", .kv = 2048, .win = 2048, .m = 4, .sp64 = 32, .sp32 = 32, .sp128 = 32 },
+            .{ .name = "SWA-2048", .kv = 2048, .win = 2048, .m = 8, .sp64 = 16, .sp32 = 32, .sp128 = 32 },
+            .{ .name = "SWA-2048", .kv = 2048, .win = 2048, .m = 16, .sp64 = 16, .sp32 = 16, .sp128 = 32 },
+            .{ .name = "Glob-4K", .kv = 4096, .win = 0, .m = 8, .sp64 = 32, .sp32 = 32, .sp128 = 64 },
+            .{ .name = "Glob-8K", .kv = 8192, .win = 0, .m = 8, .sp64 = 32, .sp32 = 32, .sp128 = 64 },
+            .{ .name = "Glob-16K", .kv = 16384, .win = 0, .m = 8, .sp64 = 32, .sp32 = 32, .sp128 = 64 },
+            .{ .name = "Glob-16K", .kv = 16384, .win = 0, .m = 16, .sp64 = 16, .sp32 = 32, .sp128 = 32 },
+        }) |c| {
+            var t_old: [7]f64 = undefined;
+            var t_64x64_1p: [7]f64 = undefined;
+            var t_64x64_2p: [7]f64 = undefined;
+            var t_64x32c: [7]f64 = undefined;
+            var t_128x32: [7]f64 = undefined;
+            const cap: usize = if (c.win > 0) 2048 else max_kv;
+            const sp_old: usize = @min(c.sp32, 2048 / c.m);
+            for (0..9) |it| {
+                const t0 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..6) |_| {
+                        try muse_k.encodeSdpaNaxHd128SplitK64x64(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po32_b), metal.BufferSlice.whole(&pm32_b), metal.BufferSlice.whole(&pl32_b), c.m, c.kv - c.m, n_heads, n_kv, cap, c.win, .i8, sp_old);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8PcParallel(&enc, metal.BufferSlice.whole(&po32_b), metal.BufferSlice.whole(&pm32_b), metal.BufferSlice.whole(&pl32_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rot_b), metal.BufferSlice.whole(&pamax_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), c.m, n_heads, hd, sp_old, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_v_old");
+                }
+                const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 6000.0;
+
+                const t1 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..6) |_| {
+                        try muse_k.encodeSdpaNaxHd128SplitK64x64F16(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), c.m, c.kv - c.m, n_heads, n_kv, cap, c.win, .i8, c.sp64);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8PcFromF16(&enc, metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), c.m, n_heads, hd, c.sp64, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_v_64x64_1p");
+                }
+                const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 6000.0;
+
+                const t2 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..6) |_| {
+                        try muse_k.encodeSdpaNaxHd128SplitK64x64F16(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), c.m, c.kv - c.m, n_heads, n_kv, cap, c.win, .i8, c.sp64);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8PcParallelFromF16(&enc, metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rot_b), metal.BufferSlice.whole(&pamax_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), c.m, n_heads, hd, c.sp64, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_v_64x64_2p");
+                }
+                const d2 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t2)) / 6000.0;
+
+                const t3 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..6) |_| {
+                        try muse_k.encodeSdpaNaxHd128SplitK64x32CoopF16(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), c.m, c.kv - c.m, n_heads, n_kv, cap, c.win, .i8, c.sp32);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8PcParallelFromF16(&enc, metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rot_b), metal.BufferSlice.whole(&pamax_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), c.m, n_heads, hd, c.sp32, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_v_64x32c");
+                }
+                const d3 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t3)) / 6000.0;
+
+                const t4 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    for (0..6) |_| {
+                        try muse_k.encodeSdpaNaxHd128SplitK128x32F16(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), c.m, c.kv - c.m, n_heads, n_kv, cap, c.win, .i8, c.sp128);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8PcParallelFromF16(&enc, metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rot_b), metal.BufferSlice.whole(&pamax_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), c.m, n_heads, hd, c.sp128, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_v_128x32");
+                }
+                const d4 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t4)) / 6000.0;
+
+                if (it >= 2) {
+                    t_old[it - 2] = d0;
+                    t_64x64_1p[it - 2] = d1;
+                    t_64x64_2p[it - 2] = d2;
+                    t_64x32c[it - 2] = d3;
+                    t_128x32[it - 2] = d4;
+                }
+            }
+            const mo = median7(&t_old);
+            const m1p = median7(&t_64x64_1p);
+            const m2p = median7(&t_64x64_2p);
+            const mc32 = median7(&t_64x32c);
+            const m128 = median7(&t_128x32);
+            std.debug.print(
+                "\n[MUSE-22 Ver {s} M={d}] old={d:.1}us | 64x64_1p={d:.1}us ({d:.2}x) | 64x64_2p={d:.1}us ({d:.2}x) | 64x32c={d:.1}us ({d:.2}x) | 128x32={d:.1}us ({d:.2}x)",
+                .{ c.name, c.m, mo, m1p, mo / m1p, m2p, mo / m2p, mc32, mo / mc32, m128, mo / m128 },
+            );
+        }
+
+        // 2c. Prefill M=2048: old (qk_norm_q16 + prefill64x64 + sigmoid_gate_fwht_i8) vs new (qk_norm_fast + prefill64x64_gated_f16 + fwht_f16)
+        const PrefCase = struct { name: []const u8, start_pos: usize, win: usize, theta: f32 };
+        inline for ([_]PrefCase{
+            .{ .name = "SWA-2048", .start_pos = 2048, .win = 2048, .theta = 500000.0 },
+            .{ .name = "Glob-8K", .start_pos = 6144, .win = 0, .theta = 0.0 },
+        }) |c| {
+            var t_old: [7]f64 = undefined;
+            var t_new: [7]f64 = undefined;
+            const cap: usize = if (c.win > 0) 2048 else max_kv;
+            for (0..9) |it| {
+                const t0 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    try muse_k.encodeQkNormRopeKvWriteQ16(&enc, metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&k_f32_b), metal.BufferSlice.whole(&v_f32_b), metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&ri_b), 2048, c.start_pos, n_heads, n_kv, cap, c.win > 0, .i8, 1e-6, 1.0, c.theta);
+                    enc.memoryBarrier();
+                    try muse_k.encodeSdpaNaxHd128Prefill64x64(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&ao32_b), 2048, c.start_pos, n_heads, n_kv, cap, c.win, .i8);
+                    enc.memoryBarrier();
+                    try int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, metal.BufferSlice.whole(&ao32_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), 2048, q_dim, seed);
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_pref_old");
+                }
+                const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 1000.0;
+
+                const t1 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    try muse_k.encodeQkNormRopeKvWriteQ16Fast(&enc, metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&k_f32_b), metal.BufferSlice.whole(&v_f32_b), metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&ri_b), metal.BufferSlice.whole(&rcs_b), 2048, c.start_pos, n_heads, n_kv, cap, c.win > 0, .i8, c.theta > 0.0, 1e-6, 1.0, c.theta);
+                    enc.memoryBarrier();
+                    try muse_k.encodeSdpaNaxHd128Prefill64x64GatedF16(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&ao16_b), 2048, c.start_pos, n_heads, n_kv, cap, c.win, .i8);
+                    enc.memoryBarrier();
+                    try muse_k.encodeFwhtQuantizeI8PcF16(&enc, metal.BufferSlice.whole(&ao16_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), 2048, q_dim, seed);
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_pref_new");
+                }
+                const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 1000.0;
+                if (it >= 2) {
+                    t_old[it - 2] = d0;
+                    t_new[it - 2] = d1;
+                }
+            }
+            const mo = median7(&t_old);
+            const mn = median7(&t_new);
+            std.debug.print("\n[MUSE-22 Prefill M=2048 {s}] old={d:.0}us -> new={d:.0}us ({d:.2}x)", .{ c.name, mo, mn, mo / mn });
+        }
+
+        // 2d. Batched B=8 Verify (lens=8, total_m=64): 24 dispatches/L vs 3 descriptor-batched dispatches/L
+        {
+            const b_cnt: usize = 8;
+            const l_per: usize = 8;
+            const total_m: usize = b_cnt * l_per;
+            const sp: usize = 8;
+            var descs: [b_cnt]muse.metal_kernels.MuseBatchSlotDesc = undefined;
+            for (0..b_cnt) |bi| {
+                descs[bi] = .{
+                    .k_cache_addr = kc_b.gpu_address,
+                    .v_cache_addr = vc_b.gpu_address,
+                    .k_scales_addr = ks_b.gpu_address,
+                    .v_scales_addr = vs_b.gpu_address,
+                    .row_off = @intCast(bi * l_per),
+                    .q_len = l_per,
+                    .start_pos = 4088,
+                    .kv_cap = max_kv,
+                    .kv_cap_mask = 0,
+                    .num_splits = sp,
+                    .po_row_off = @intCast(bi * l_per * sp),
+                    .q_tile_off = @intCast(bi * 2),
+                };
+            }
+            var t_old: [7]f64 = undefined;
+            var t_new: [7]f64 = undefined;
+            for (0..9) |it| {
+                const t0 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoderConcurrent();
+                    for (0..4) |_| {
+                        for (0..b_cnt) |bi| {
+                            try muse_k.encodeQkNormRopeKvWriteQ16(&enc, metal.BufferSlice.at(&q_f32_b, bi * l_per * q_dim * 4), metal.BufferSlice.at(&k_f32_b, bi * l_per * kv_dim * 4), metal.BufferSlice.at(&v_f32_b, bi * l_per * kv_dim * 4), metal.BufferSlice.at(&q_h16_b, bi * l_per * q_dim * 2), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.whole(&ri_b), l_per, 4088, n_heads, n_kv, max_kv, false, .i8, 1e-6, 1.0, 0.0);
+                        }
+                        enc.memoryBarrier();
+                        for (0..b_cnt) |bi| {
+                            try muse_k.encodeSdpaNaxHd128SplitK64x64(&enc, metal.BufferSlice.at(&q_h16_b, bi * l_per * q_dim * 2), metal.BufferSlice.whole(&kc_b), metal.BufferSlice.whole(&vc_b), metal.BufferSlice.whole(&ks_b), metal.BufferSlice.whole(&vs_b), metal.BufferSlice.at(&po32_b, bi * l_per * sp * q_dim * 4), metal.BufferSlice.at(&pm32_b, bi * l_per * sp * n_heads * 4), metal.BufferSlice.at(&pl32_b, bi * l_per * sp * n_heads * 4), l_per, 4088, n_heads, n_kv, max_kv, 0, .i8, sp);
+                        }
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8Pc(&enc, metal.BufferSlice.whole(&po32_b), metal.BufferSlice.whole(&pm32_b), metal.BufferSlice.whole(&pl32_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), total_m, n_heads, hd, sp, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_b8_old");
+                }
+                const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 4000.0;
+
+                const t1 = metal.profiler.hostTimeNs();
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoderConcurrent();
+                    for (0..4) |_| {
+                        try muse_k.encodeQkNormRopeKvWriteQ16Batch(&enc, metal.BufferSlice.whole(&q_f32_b), metal.BufferSlice.whole(&k_f32_b), metal.BufferSlice.whole(&v_f32_b), metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&ri_b), metal.BufferSlice.whole(&rcs_b), &descs, total_m, n_heads, n_kv, false, .i8, false, 1e-6, 1.0, 0.0);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaNaxHd128SplitK64x64F16Batch(&enc, metal.BufferSlice.whole(&q_h16_b), metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), &descs, sp, b_cnt * 2, n_heads, n_kv, 0, .i8);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSdpaReduceGateFwhtI8BatchF16(&enc, metal.BufferSlice.whole(&po16_b), metal.BufferSlice.whole(&pml_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&xi8_b), metal.BufferSlice.whole(&xsc_b), &descs, total_m, n_heads, hd, seed);
+                        enc.memoryBarrier();
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "m22_b8_new");
+                }
+                const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 4000.0;
+                if (it >= 2) {
+                    t_old[it - 2] = d0;
+                    t_new[it - 2] = d1;
+                }
+            }
+            const mo = median7(&t_old);
+            const mn = median7(&t_new);
+            std.debug.print("\n[MUSE-22 Batch B=8x8 Glob-4K] old_17disp={d:.1}us -> desc_3disp={d:.1}us ({d:.2}x)\n", .{ mo, mn, mo / mn });
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
