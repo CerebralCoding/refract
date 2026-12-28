@@ -786,7 +786,7 @@ pub const MuseMetalWeights = struct {
                 const e = try self.file.require(name);
                 if (e.dtype != expected_dtype) return error.TensorDTypeMismatch;
                 if (e.byte_len != expected_bytes) return error.TensorShapeMismatch;
-                var buf = try self.dev.allocShared(@intCast(e.byte_len));
+                var buf = try self.dev.allocSharedLongLived(@intCast(e.byte_len));
                 errdefer buf.deinit();
                 const dst = try buf.asBytesMut();
                 try self.jobs.append(self.alloc, .{
@@ -834,13 +834,13 @@ pub const MuseMetalWeights = struct {
                         .ownership = .shared_weight_buf,
                     };
                 }
-                var w = try self.dev.allocShared(@intCast(we.byte_len));
+                var w = try self.dev.allocSharedLongLived(@intCast(we.byte_len));
                 errdefer w.deinit();
                 try self.jobs.append(self.alloc, .{ .file_offset = we.data_offset, .dst_ptr = (try w.asBytesMut()).ptr, .byte_len = @intCast(we.byte_len) });
-                var s = try self.dev.allocShared(@intCast(se.byte_len));
+                var s = try self.dev.allocSharedLongLived(@intCast(se.byte_len));
                 errdefer s.deinit();
                 try self.jobs.append(self.alloc, .{ .file_offset = se.data_offset, .dst_ptr = (try s.asBytesMut()).ptr, .byte_len = @intCast(se.byte_len) });
-                var b = try self.dev.allocShared(@intCast(be.byte_len));
+                var b = try self.dev.allocSharedLongLived(@intCast(be.byte_len));
                 errdefer b.deinit();
                 try self.jobs.append(self.alloc, .{ .file_offset = be.data_offset, .dst_ptr = (try b.asBytesMut()).ptr, .byte_len = @intCast(be.byte_len) });
                 return .{ .rows = rows, .cols = cols, .weight = w, .scales = s, .biases = b };
@@ -869,10 +869,10 @@ pub const MuseMetalWeights = struct {
                         .ownership = .shared_weight_buf,
                     };
                 }
-                var w = try self.dev.allocShared(@intCast(we.byte_len));
+                var w = try self.dev.allocSharedLongLived(@intCast(we.byte_len));
                 errdefer w.deinit();
                 try self.jobs.append(self.alloc, .{ .file_offset = we.data_offset, .dst_ptr = (try w.asBytesMut()).ptr, .byte_len = @intCast(we.byte_len) });
-                var s = try self.dev.allocShared(@intCast(se.byte_len));
+                var s = try self.dev.allocSharedLongLived(@intCast(se.byte_len));
                 errdefer s.deinit();
                 try self.jobs.append(self.alloc, .{ .file_offset = se.data_offset, .dst_ptr = (try s.asBytesMut()).ptr, .byte_len = @intCast(se.byte_len) });
                 return .{ .rows = rows, .cols = cols, .weight = w, .scales = s, .seed = HINT8_SEED };
@@ -909,9 +909,9 @@ pub const MuseMetalWeights = struct {
                     total_s_bytes = s_off + r * @sizeOf(f32);
                 }
 
-                var w_buf = try self.dev.allocShared(total_w_bytes);
+                var w_buf = try self.dev.allocSharedLongLived(total_w_bytes);
                 errdefer w_buf.deinit();
-                var s_buf = try self.dev.allocShared(total_s_bytes);
+                var s_buf = try self.dev.allocSharedLongLived(total_s_bytes);
                 errdefer s_buf.deinit();
 
                 const w_dst = try w_buf.asBytesMut();
@@ -1149,6 +1149,18 @@ pub const MuseMetalWeights = struct {
                             const rel: usize = @intCast(job.file_offset - ctx.zone0_base);
                             if (rel + job.byte_len <= zm.len) {
                                 @memcpy(job.dst_ptr[0..job.byte_len], zm[rel .. rel + job.byte_len]);
+                                // Drop strictly interior copied pages from zone0_mmap so stacked weights
+                                // do not stay double-resident alongside their allocShared Metal copies.
+                                const page_sz = std.heap.pageSize();
+                                const adv_start = std.mem.alignForward(usize, rel, page_sz);
+                                const adv_end = (rel + job.byte_len) & ~(page_sz - 1);
+                                if (adv_end > adv_start) {
+                                    _ = std.c.madvise(
+                                        @ptrCast(@alignCast(zm.ptr + adv_start)),
+                                        adv_end - adv_start,
+                                        std.c.MADV.DONTNEED,
+                                    );
+                                }
                                 continue;
                             }
                         }

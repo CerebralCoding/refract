@@ -1047,3 +1047,102 @@ test "metal bridge: persistent MTL4Archive PSO cache hit, corrupt recovery, read
         .{ int8_cold_ms, int8_warm_ms, qwen4_cold_ms, qwen4_warm_ms, serialized_size, repaired_size },
     );
 }
+
+test "metal bridge: wired residency cap, unwired overflow dispatch parity, dynamic trim/promote, and headroom prefix budget" {
+    var dev = try refract.metal.Device.initDefault();
+    defer dev.deinit();
+
+    const host_mem = dev.queryHostMemory();
+    try testing.expect(host_mem.total_ram_bytes > 0);
+    try testing.expect(host_mem.os_reserve_bytes >= 4 * 1024 * 1024 * 1024);
+    try testing.expect(host_mem.default_wired_limit_bytes > 0);
+    try testing.expect(host_mem.default_wired_limit_bytes <= dev.info.recommended_max_working_set_size);
+    try testing.expectEqual(host_mem.default_wired_limit_bytes, dev.wiredLimitBytes());
+
+    // Headroom-aware prefix budget scales down when weights leave tight headroom and honors explicit caps.
+    const cap_8gib: u64 = 8 * 1024 * 1024 * 1024;
+    const tight_weights = host_mem.default_wired_limit_bytes -| (512 * 1024 * 1024);
+    const tight_budget = dev.computePrefixCacheBudgetBytes(tight_weights, cap_8gib, null);
+    try testing.expect(tight_budget <= 256 * 1024 * 1024);
+    try testing.expectEqual(@as(u64, 0), dev.computePrefixCacheBudgetBytes(host_mem.default_wired_limit_bytes, cap_8gib, null));
+    try testing.expectEqual(@as(u64, 128 * 1024 * 1024), dev.computePrefixCacheBudgetBytes(tight_weights, cap_8gib, 128 * 1024 * 1024));
+
+    // Set a strict 4 MiB wired cap and allocate 3 x 2 MiB long-lived buffers (6 MiB total):
+    // first 2 fit in long_rset (4 MiB), 3rd spills to overflow_rset (2 MiB) and still executes cleanly on GPU.
+    const cap_4mib: u64 = 4 * 1024 * 1024;
+    const prev_lim = dev.setWiredLimitBytes(cap_4mib);
+    defer _ = dev.setWiredLimitBytes(prev_lim);
+    try testing.expectEqual(cap_4mib, dev.wiredLimitBytes());
+
+    var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+    defer lib.deinit();
+    var pipe = try lib.createPipeline("probe_vec_add_f32");
+    defer pipe.deinit();
+
+    const chunk: usize = 2 * 1024 * 1024;
+    const n: usize = 256;
+    const Params = extern struct { count: u32 };
+    const params = Params{ .count = n };
+
+    {
+        var w0 = try dev.allocSharedLongLived(chunk);
+        defer w0.deinit();
+        var w1 = try dev.allocSharedLongLived(chunk);
+        defer w1.deinit();
+        var overflow_w2 = try dev.allocSharedLongLived(chunk);
+        defer overflow_w2.deinit();
+        var out = try dev.allocShared(n * @sizeOf(f32));
+        defer out.deinit();
+
+        const s0 = try w0.asSliceMut(f32);
+        const s2 = try overflow_w2.asSliceMut(f32);
+        for (0..n) |i| {
+            s0[i] = @floatFromInt(i);
+            s2[i] = 7.0;
+        }
+
+        // Dispatch using w0 (wired long_rset) + overflow_w2 (unwired overflow_rset) + out (transient_rset).
+        var cb = try dev.beginCommandBuffer();
+        defer cb.deinit();
+        {
+            var enc = try cb.beginComputeEncoder();
+            defer enc.end();
+            try enc.dispatchThreads(&pipe, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &w0, .index = 0 },
+                .{ .buffer = &overflow_w2, .index = 1 },
+                .{ .buffer = &out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+        _ = try cb.commitAndWait(null, "wired_overflow_dispatch");
+
+        const out_s = try out.asSliceConst(f32);
+        for (out_s, 0..) |v, i| {
+            try testing.expectEqual(@as(f32, @floatFromInt(i)) + 7.0, v);
+        }
+
+        const st_capped = dev.queryResidencyStats();
+        try testing.expectEqual(cap_4mib, st_capped.wired_limit_bytes);
+        try testing.expectEqual(@as(u64, 2), st_capped.long_lived_alloc_count);
+        try testing.expect(st_capped.long_lived_allocated_bytes <= cap_4mib);
+        try testing.expectEqual(@as(u64, 1), st_capped.overflow_alloc_count);
+        try testing.expect(st_capped.overflow_allocated_bytes >= chunk);
+
+        // Dynamically lower cap to 0 -> all long-lived buffers move to overflow_rset cleanly.
+        _ = dev.setWiredLimitBytes(0);
+        const st_zero = dev.queryResidencyStats();
+        try testing.expectEqual(@as(u64, 0), st_zero.long_lived_alloc_count);
+        try testing.expectEqual(@as(u64, 3), st_zero.overflow_alloc_count);
+
+        // Raise cap to 8 MiB -> all 3 promote back into long_rset.
+        _ = dev.setWiredLimitBytes(8 * 1024 * 1024);
+        const st_promoted = dev.queryResidencyStats();
+        try testing.expectEqual(@as(u64, 3), st_promoted.long_lived_alloc_count);
+        try testing.expectEqual(@as(u64, 0), st_promoted.overflow_alloc_count);
+    }
+
+    try testing.expectEqual(@as(usize, 0), dev.accounting.live_buffer_count);
+    _ = dev.driverCurrentAllocatedBytes();
+    const st_end = dev.queryResidencyStats();
+    try testing.expectEqual(@as(u64, 0), st_end.long_lived_alloc_count);
+    try testing.expectEqual(@as(u64, 0), st_end.overflow_alloc_count);
+}

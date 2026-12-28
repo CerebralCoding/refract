@@ -2061,10 +2061,7 @@ pub const Q38pReader = struct {
         const file_off = self.header.data_offset + entry.data_offset;
         const size_usize: usize = std.math.cast(usize, entry.byte_len) orelse return error.ByteSizeOverflow;
 
-        var buf = if (mode == .shared)
-            try device.allocShared(size_usize)
-        else
-            try device.allocPrivate(size_usize);
+        var buf = try device.allocBufferWithTier(size_usize, mode, .long_lived);
         errdefer buf.deinit();
         try self.streamFileRangeToGpuQueued(device, stage, queue, file_off, &buf, 0, size_usize, mode);
         return buf;
@@ -2179,15 +2176,9 @@ pub const Q38pReader = struct {
             total_s_bytes = std.math.add(usize, s_off, s_bytes) catch return error.ByteSizeOverflow;
         }
 
-        var w_buf = if (mode == .shared)
-            try device.allocShared(total_w_bytes)
-        else
-            try device.allocPrivate(total_w_bytes);
+        var w_buf = try device.allocBufferWithTier(total_w_bytes, mode, .long_lived);
         errdefer w_buf.deinit();
-        var s_buf = if (mode == .shared)
-            try device.allocShared(total_s_bytes)
-        else
-            try device.allocPrivate(total_s_bytes);
+        var s_buf = try device.allocBufferWithTier(total_s_bytes, mode, .long_lived);
         errdefer s_buf.deinit();
         if (mode == .shared) {
             const s_bytes_mut = try s_buf.asBytesMut();
@@ -2259,15 +2250,9 @@ pub const Q38pReader = struct {
         const expected_total = try core.quant.hint8PcTotalBytes(rows, cols);
         if (entry.byte_len != expected_total) return error.TensorShapeMismatch;
 
-        var w_buf = if (mode == .shared)
-            try device.allocShared(w_bytes)
-        else
-            try device.allocPrivate(w_bytes);
+        var w_buf = try device.allocBufferWithTier(w_bytes, mode, .long_lived);
         errdefer w_buf.deinit();
-        var s_buf = if (mode == .shared)
-            try device.allocShared(s_bytes)
-        else
-            try device.allocPrivate(s_bytes);
+        var s_buf = try device.allocBufferWithTier(s_bytes, mode, .long_lived);
         errdefer s_buf.deinit();
 
         const file_off_w = self.header.data_offset + entry.data_offset;
@@ -2673,6 +2658,13 @@ pub fn loadQ38pToMetal(
 ) Error!LoadedQ38pMetal {
     var reader = try Q38pReader.open(allocator, io, path, opts.verify_checksum);
     defer reader.deinit();
+
+    // On tighter-RAM Macs where caching the whole checkpoint file in macOS unified buffer cache
+    // alongside the Metal weight buffers would cause memory pressure, bypass the OS file cache.
+    const host_mem = device.queryHostMemory();
+    if (host_mem.total_ram_bytes > 0 and reader.file_len *| 2 > host_mem.total_ram_bytes) {
+        _ = std.c.fcntl(reader.file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+    }
 
     const hcfg = reader.header.toHybridConfig();
 

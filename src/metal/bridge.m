@@ -3,7 +3,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
+#import <mach/mach.h>
+#import <mach/mach_host.h>
 #import <os/lock.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,6 +22,8 @@
 #define REFRACT_RESIDENCY_FLUSH_REMOVE_COUNT 64U
 #define REFRACT_RESIDENCY_FLUSH_REMOVE_BYTES (64ULL * 1024ULL * 1024ULL)
 #define REFRACT_RESIDENCY_KEEPALIVE_SEC 1
+#define REFRACT_GIB (1024ULL * 1024ULL * 1024ULL)
+#define REFRACT_MIB (1024ULL * 1024ULL)
 
 typedef void (*RefractSetAddressFn)(__unsafe_unretained id, SEL, MTLGPUAddress, NSUInteger);
 typedef void (*RefractSetPipeFn)(__unsafe_unretained id, SEL, __unsafe_unretained id<MTLComputePipelineState>);
@@ -61,22 +66,46 @@ static RefractMetalLibrary library_box_create(id<MTLLibrary> lib) {
     return (RefractMetalLibrary)lbox;
 }
 
+typedef struct RefractLongAllocEntry {
+    __unsafe_unretained id<MTLAllocation> alloc;
+    uint64_t alloc_bytes;
+} RefractLongAllocEntry;
+
 typedef struct RefractDeviceBox {
     void *dev_ref;
     __unsafe_unretained id<MTLDevice> dev;
 
-    // Two-tier residency sets:
-    // - long_rset: long-lived model weights, mmap no-copy tables, and large private allocations.
-    //   Kept wired by periodic 1s requestResidency keepalive; never re-committed on transient churn.
-    // - transient_rset: small/scratch/staging/shared/slot-const allocations.
+    // Three-tier residency sets:
+    // - long_rset: wired long-lived allocations (model weights & early allocations) capped at
+    //   `wired_limit_bytes`, kept wired by periodic 1s requestResidency keepalive; never
+    //   re-committed on transient churn.
+    // - overflow_rset: unwired long-lived allocations beyond `wired_limit_bytes`; attached to
+    //   every MTL4 queue for valid GPU addresses on demand, never calls requestResidency, and
+    //   never re-committed on transient churn.
+    // - transient_rset: small/scratch/staging/shared/slot-const allocations; attached to every
+    //   MTL4 queue for on-demand residency without permanent OS wiring.
     void *long_rset_ref;
     __unsafe_unretained id<MTLResidencySet> long_rset;
+    void *overflow_rset_ref;
+    __unsafe_unretained id<MTLResidencySet> overflow_rset;
     os_unfair_lock long_lock;
     _Atomic bool long_dirty;
+    bool long_rset_dirty;
+    bool overflow_rset_dirty;
     bool long_has_pending_adds;
+    bool long_residency_requested;
     uint32_t long_pending_removes;
     uint64_t long_pending_remove_bytes;
     uint64_t long_committed_count;
+    uint64_t wired_limit_bytes;
+    uint64_t long_tracked_bytes;
+    uint64_t overflow_tracked_bytes;
+    RefractLongAllocEntry *long_entries;
+    size_t long_entry_count;
+    size_t long_entry_cap;
+    RefractLongAllocEntry *overflow_entries;
+    size_t overflow_entry_count;
+    size_t overflow_entry_cap;
     _Atomic uint64_t long_commit_count;
 
     void *transient_rset_ref;
@@ -215,20 +244,170 @@ static void write_error_string(NSError *error, char *err_buf, size_t err_buf_len
     strlcpy(err_buf, msg, err_buf_len);
 }
 
-static void dev_box_flush_long_residency_locked(RefractDeviceBox *dev_box) {
-    if (dev_box->long_rset != nil && atomic_load_explicit(&dev_box->long_dirty, memory_order_relaxed)) {
-        bool had_adds = dev_box->long_has_pending_adds;
-        @autoreleasepool {
-            [dev_box->long_rset commit];
-            dev_box->long_committed_count = (uint64_t)[dev_box->long_rset allocationCount];
-            if (had_adds && dev_box->long_committed_count > 0) {
-                [dev_box->long_rset requestResidency];
+static void query_host_memory_for_device(id<MTLDevice> dev, RefractMetalHostMemoryInfo *out_info) {
+    memset(out_info, 0, sizeof(*out_info));
+    uint64_t total_ram = 0;
+    size_t sz = sizeof(total_ram);
+    if (sysctlbyname("hw.memsize", &total_ram, &sz, NULL, 0) != 0) {
+        total_ram = 0;
+    }
+
+    uint64_t available_ram = 0;
+    vm_size_t page_size = 0;
+    host_page_size(mach_host_self(), &page_size);
+    vm_statistics64_data_t vm_stat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) == KERN_SUCCESS &&
+        page_size > 0) {
+        uint64_t ps = (uint64_t)page_size;
+        uint64_t wired = (uint64_t)vm_stat.wire_count * ps;
+        uint64_t anon_pages = (vm_stat.internal_page_count > vm_stat.purgeable_count)
+            ? (vm_stat.internal_page_count - vm_stat.purgeable_count)
+            : 0;
+        uint64_t anon = anon_pages * ps;
+        uint64_t compressed = (uint64_t)vm_stat.compressor_page_count * ps;
+        uint64_t used = wired + anon + compressed;
+        if (total_ram > used) {
+            available_ram = total_ram - used;
+        }
+    }
+
+    uint64_t os_reserve = 4ULL * REFRACT_GIB;
+    if (total_ram > 0) {
+        if (total_ram <= 24ULL * REFRACT_GIB) {
+            uint64_t quarter = total_ram / 4ULL;
+            os_reserve = (quarter > 4ULL * REFRACT_GIB) ? quarter : (4ULL * REFRACT_GIB);
+        } else {
+            uint64_t eighth = total_ram / 8ULL;
+            if (eighth < 4ULL * REFRACT_GIB) {
+                os_reserve = 4ULL * REFRACT_GIB;
+            } else if (eighth > 16ULL * REFRACT_GIB) {
+                os_reserve = 16ULL * REFRACT_GIB;
+            } else {
+                os_reserve = eighth;
             }
         }
-        atomic_store_explicit(&dev_box->long_dirty, false, memory_order_release);
-        dev_box->long_has_pending_adds = false;
-        dev_box->long_pending_removes = 0;
-        dev_box->long_pending_remove_bytes = 0;
+    }
+
+    uint64_t rec_ws = (dev != nil) ? (uint64_t)[dev recommendedMaxWorkingSetSize] : 0;
+    uint64_t default_wired = (rec_ws * 85ULL) / 100ULL;
+    if (total_ram > os_reserve) {
+        uint64_t ram_cap = total_ram - os_reserve;
+        if (default_wired == 0 || ram_cap < default_wired) {
+            default_wired = ram_cap;
+        }
+    }
+    if (rec_ws > 0 && default_wired > rec_ws) {
+        default_wired = rec_ws;
+    }
+
+    out_info->total_ram_bytes = total_ram;
+    out_info->available_ram_bytes = available_ram;
+    out_info->os_reserve_bytes = os_reserve;
+    out_info->recommended_working_set_bytes = rec_ws;
+    out_info->default_wired_limit_bytes = default_wired;
+}
+
+static uint64_t parse_initial_wired_limit(id<MTLDevice> dev) {
+    RefractMetalHostMemoryInfo info;
+    query_host_memory_for_device(dev, &info);
+    uint64_t limit = info.default_wired_limit_bytes;
+
+    const char *env_val = getenv("REFRACT_WIRED_LIMIT_MB");
+    if (env_val != NULL && env_val[0] != '\0') {
+        char *end = NULL;
+        errno = 0;
+        unsigned long long mb = strtoull(env_val, &end, 10);
+        if (errno == 0 && end != env_val) {
+            if (mb == 0) {
+                return 0;
+            }
+            uint64_t bytes = (uint64_t)mb * REFRACT_MIB;
+            if (info.recommended_working_set_bytes > 0 && bytes > info.recommended_working_set_bytes) {
+                bytes = info.recommended_working_set_bytes;
+            }
+            return bytes;
+        }
+    }
+    return limit;
+}
+
+static bool alloc_list_push(
+    RefractLongAllocEntry **list,
+    size_t *count,
+    size_t *cap,
+    id<MTLAllocation> alloc,
+    uint64_t alloc_bytes
+) {
+    if (*count == *cap) {
+        size_t new_cap = (*cap == 0) ? 256 : (*cap * 2);
+        RefractLongAllocEntry *grown =
+            (RefractLongAllocEntry *)realloc(*list, new_cap * sizeof(RefractLongAllocEntry));
+        if (grown == NULL) {
+            return false;
+        }
+        *list = grown;
+        *cap = new_cap;
+    }
+    (*list)[(*count)++] = (RefractLongAllocEntry){ .alloc = alloc, .alloc_bytes = alloc_bytes };
+    return true;
+}
+
+static bool alloc_list_remove(
+    RefractLongAllocEntry *list,
+    size_t *count,
+    id<MTLAllocation> alloc,
+    uint64_t *out_bytes
+) {
+    for (size_t i = *count; i > 0; i--) {
+        if (list[i - 1].alloc == alloc) {
+            if (out_bytes != NULL) {
+                *out_bytes = list[i - 1].alloc_bytes;
+            }
+            // Preserve insertion order so oldest allocations (weights) stay at the front.
+            size_t tail = *count - i;
+            if (tail > 0) {
+                memmove(&list[i - 1], &list[i], tail * sizeof(RefractLongAllocEntry));
+            }
+            (*count)--;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dev_box_flush_long_residency_locked(RefractDeviceBox *dev_box) {
+    if (!atomic_load_explicit(&dev_box->long_dirty, memory_order_relaxed)) {
+        return;
+    }
+    bool did_long_commit = false;
+    @autoreleasepool {
+        if (dev_box->long_rset != nil && dev_box->long_rset_dirty) {
+            bool had_adds = dev_box->long_has_pending_adds;
+            [dev_box->long_rset commit];
+            dev_box->long_committed_count = (uint64_t)[dev_box->long_rset allocationCount];
+            if (dev_box->wired_limit_bytes == 0 || dev_box->long_committed_count == 0) {
+                if (dev_box->long_residency_requested) {
+                    [dev_box->long_rset endResidency];
+                    dev_box->long_residency_requested = false;
+                }
+            } else if (had_adds || !dev_box->long_residency_requested) {
+                [dev_box->long_rset requestResidency];
+                dev_box->long_residency_requested = true;
+            }
+            dev_box->long_rset_dirty = false;
+            did_long_commit = true;
+        }
+        if (dev_box->overflow_rset != nil && dev_box->overflow_rset_dirty) {
+            [dev_box->overflow_rset commit];
+            dev_box->overflow_rset_dirty = false;
+        }
+    }
+    atomic_store_explicit(&dev_box->long_dirty, false, memory_order_release);
+    dev_box->long_has_pending_adds = false;
+    dev_box->long_pending_removes = 0;
+    dev_box->long_pending_remove_bytes = 0;
+    if (did_long_commit) {
         atomic_fetch_add_explicit(&dev_box->long_commit_count, 1, memory_order_relaxed);
     }
 }
@@ -259,10 +438,11 @@ static void *refract_residency_keepalive_main(void *arg) {
         pthread_mutex_unlock(&box->keepalive_mutex);
 
         os_unfair_lock_lock(&box->long_lock);
-        if (box->long_rset != nil && box->long_committed_count > 0) {
+        if (box->long_rset != nil && box->long_committed_count > 0 && box->wired_limit_bytes > 0) {
             @autoreleasepool {
                 [box->long_rset requestResidency];
             }
+            box->long_residency_requested = true;
             atomic_fetch_add_explicit(&box->keepalive_renew_count, 1, memory_order_relaxed);
         }
         os_unfair_lock_unlock(&box->long_lock);
@@ -318,28 +498,46 @@ static void dev_box_drain_deferred_locked(RefractDeviceBox *dev_box) {
         check_all_in_long = true;
     }
 
-    if ((long_rem_count > 0 || check_all_in_long) && dev_box->long_rset != nil) {
+    if ((long_rem_count > 0 || check_all_in_long) &&
+        (dev_box->long_rset != nil || dev_box->overflow_rset != nil)) {
         void **src_arr = check_all_in_long ? to_free : long_rem;
         size_t src_cnt = check_all_in_long ? count : long_rem_count;
         os_unfair_lock_lock(&dev_box->long_lock);
         bool removed_long = false;
+        bool removed_overflow = false;
         for (size_t i = 0; i < src_cnt; i++) {
             __unsafe_unretained id<MTLBuffer> b = (__bridge id<MTLBuffer>)src_arr[i];
-            if ([dev_box->long_rset containsAllocation:b]) {
+            if (dev_box->long_rset != nil && [dev_box->long_rset containsAllocation:b]) {
                 [dev_box->long_rset removeAllocation:b];
+                uint64_t rem_bytes = (uint64_t)[b allocatedSize];
+                (void)alloc_list_remove(dev_box->long_entries, &dev_box->long_entry_count, b, &rem_bytes);
+                if (dev_box->long_tracked_bytes >= rem_bytes) {
+                    dev_box->long_tracked_bytes -= rem_bytes;
+                } else {
+                    dev_box->long_tracked_bytes = 0;
+                }
                 removed_long = true;
+            } else if (dev_box->overflow_rset != nil && [dev_box->overflow_rset containsAllocation:b]) {
+                [dev_box->overflow_rset removeAllocation:b];
+                uint64_t rem_bytes = (uint64_t)[b allocatedSize];
+                (void)alloc_list_remove(dev_box->overflow_entries, &dev_box->overflow_entry_count, b, &rem_bytes);
+                if (dev_box->overflow_tracked_bytes >= rem_bytes) {
+                    dev_box->overflow_tracked_bytes -= rem_bytes;
+                } else {
+                    dev_box->overflow_tracked_bytes = 0;
+                }
+                removed_overflow = true;
             }
         }
-        if (removed_long) {
-            @autoreleasepool {
-                [dev_box->long_rset commit];
-                dev_box->long_committed_count = (uint64_t)[dev_box->long_rset allocationCount];
+        if (removed_long || removed_overflow) {
+            if (removed_long) {
+                dev_box->long_rset_dirty = true;
             }
-            atomic_store_explicit(&dev_box->long_dirty, false, memory_order_release);
-            dev_box->long_has_pending_adds = false;
-            dev_box->long_pending_removes = 0;
-            dev_box->long_pending_remove_bytes = 0;
-            atomic_fetch_add_explicit(&dev_box->long_commit_count, 1, memory_order_relaxed);
+            if (removed_overflow) {
+                dev_box->overflow_rset_dirty = true;
+            }
+            atomic_store_explicit(&dev_box->long_dirty, true, memory_order_release);
+            dev_box_flush_long_residency_locked(dev_box);
         }
         os_unfair_lock_unlock(&dev_box->long_lock);
     }
@@ -367,13 +565,41 @@ static void dev_box_add_residency_tier(
         return;
     }
     if (is_long_lived) {
-        if (dev_box->long_rset == nil) {
+        if (dev_box->long_rset == nil && dev_box->overflow_rset == nil) {
             return;
         }
+        uint64_t alloc_sz = (uint64_t)[alloc allocatedSize];
         os_unfair_lock_lock(&dev_box->long_lock);
-        [dev_box->long_rset addAllocation:alloc];
-        dev_box->long_has_pending_adds = true;
-        atomic_store_explicit(&dev_box->long_dirty, true, memory_order_release);
+        bool fits_wired = (dev_box->long_rset != nil) &&
+                          (dev_box->wired_limit_bytes > 0) &&
+                          (alloc_sz <= dev_box->wired_limit_bytes) &&
+                          (dev_box->long_tracked_bytes <= dev_box->wired_limit_bytes - alloc_sz);
+        if (fits_wired) {
+            [dev_box->long_rset addAllocation:alloc];
+            (void)alloc_list_push(
+                &dev_box->long_entries,
+                &dev_box->long_entry_count,
+                &dev_box->long_entry_cap,
+                alloc,
+                alloc_sz
+            );
+            dev_box->long_tracked_bytes += alloc_sz;
+            dev_box->long_has_pending_adds = true;
+            dev_box->long_rset_dirty = true;
+            atomic_store_explicit(&dev_box->long_dirty, true, memory_order_release);
+        } else if (dev_box->overflow_rset != nil) {
+            [dev_box->overflow_rset addAllocation:alloc];
+            (void)alloc_list_push(
+                &dev_box->overflow_entries,
+                &dev_box->overflow_entry_count,
+                &dev_box->overflow_entry_cap,
+                alloc,
+                alloc_sz
+            );
+            dev_box->overflow_tracked_bytes += alloc_sz;
+            dev_box->overflow_rset_dirty = true;
+            atomic_store_explicit(&dev_box->long_dirty, true, memory_order_release);
+        }
         os_unfair_lock_unlock(&dev_box->long_lock);
     } else {
         if (dev_box->transient_rset == nil) {
@@ -708,6 +934,8 @@ RefractMetalDevice refract_metal_device_create_default(void) {
         if (dev == nil) {
             return NULL;
         }
+        uint64_t wired_limit = parse_initial_wired_limit(dev);
+
         MTLResidencySetDescriptor *long_desc = [[MTLResidencySetDescriptor alloc] init];
         long_desc.label = @"refract.long_lived";
         long_desc.initialCapacity = 4096;
@@ -716,7 +944,15 @@ RefractMetalDevice refract_metal_device_create_default(void) {
         if (long_rset == nil || rerr != nil) {
             return NULL;
         }
-        [long_rset requestResidency];
+
+        MTLResidencySetDescriptor *overflow_desc = [[MTLResidencySetDescriptor alloc] init];
+        overflow_desc.label = @"refract.long_unwired";
+        overflow_desc.initialCapacity = 512;
+        rerr = nil;
+        id<MTLResidencySet> overflow_rset = [dev newResidencySetWithDescriptor:overflow_desc error:&rerr];
+        if (overflow_rset == nil || rerr != nil) {
+            return NULL;
+        }
 
         MTLResidencySetDescriptor *trans_desc = [[MTLResidencySetDescriptor alloc] init];
         trans_desc.label = @"refract.transient";
@@ -724,25 +960,19 @@ RefractMetalDevice refract_metal_device_create_default(void) {
         rerr = nil;
         id<MTLResidencySet> transient_rset = [dev newResidencySetWithDescriptor:trans_desc error:&rerr];
         if (transient_rset == nil || rerr != nil) {
-            [long_rset endResidency];
             return NULL;
         }
-        [transient_rset requestResidency];
 
         MTL4CompilerDescriptor *comp_desc = [[MTL4CompilerDescriptor alloc] init];
         comp_desc.label = @"refract.mtl4_compiler";
         NSError *comp_err = nil;
         id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:comp_desc error:&comp_err];
         if (compiler == nil || comp_err != nil) {
-            [transient_rset endResidency];
-            [long_rset endResidency];
             return NULL;
         }
 
         RefractDeviceBox *box = (RefractDeviceBox *)calloc(1, sizeof(RefractDeviceBox));
         if (box == NULL) {
-            [transient_rset endResidency];
-            [long_rset endResidency];
             return NULL;
         }
         box->lock = OS_UNFAIR_LOCK_INIT;
@@ -754,11 +984,14 @@ RefractMetalDevice refract_metal_device_create_default(void) {
         atomic_init(&box->long_commit_count, 0);
         atomic_init(&box->transient_commit_count, 0);
         atomic_init(&box->keepalive_renew_count, 0);
+        box->wired_limit_bytes = wired_limit;
 
         box->dev_ref = (void *)CFBridgingRetain(dev);
         box->dev = dev;
         box->long_rset_ref = (void *)CFBridgingRetain(long_rset);
         box->long_rset = long_rset;
+        box->overflow_rset_ref = (void *)CFBridgingRetain(overflow_rset);
+        box->overflow_rset = overflow_rset;
         box->transient_rset_ref = (void *)CFBridgingRetain(transient_rset);
         box->transient_rset = transient_rset;
         box->compiler_ref = (void *)CFBridgingRetain(compiler);
@@ -825,18 +1058,30 @@ void refract_metal_device_release(RefractMetalDevice device) {
                 id<MTLResidencySet> rset = (id<MTLResidencySet>)CFBridgingRelease(box->transient_rset_ref);
                 [rset removeAllAllocations];
                 [rset commit];
-                [rset endResidency];
                 rset = nil;
             }
             box->transient_rset_ref = NULL;
             box->transient_rset = nil;
+        }
+        if (box->overflow_rset_ref != NULL) {
+            @autoreleasepool {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)CFBridgingRelease(box->overflow_rset_ref);
+                [rset removeAllAllocations];
+                [rset commit];
+                rset = nil;
+            }
+            box->overflow_rset_ref = NULL;
+            box->overflow_rset = nil;
         }
         if (box->long_rset_ref != NULL) {
             @autoreleasepool {
                 id<MTLResidencySet> rset = (id<MTLResidencySet>)CFBridgingRelease(box->long_rset_ref);
                 [rset removeAllAllocations];
                 [rset commit];
-                [rset endResidency];
+                if (box->long_residency_requested) {
+                    [rset endResidency];
+                    box->long_residency_requested = false;
+                }
                 rset = nil;
             }
             box->long_rset_ref = NULL;
@@ -851,6 +1096,14 @@ void refract_metal_device_release(RefractMetalDevice device) {
             box->dev = nil;
         }
     }
+    free(box->long_entries);
+    box->long_entries = NULL;
+    box->long_entry_count = 0;
+    box->long_entry_cap = 0;
+    free(box->overflow_entries);
+    box->overflow_entries = NULL;
+    box->overflow_entry_count = 0;
+    box->overflow_entry_cap = 0;
     free(box->queues);
     box->queues = NULL;
     box->queue_count = 0;
@@ -980,6 +1233,11 @@ bool refract_metal_device_query_residency_stats(
         out_stats->long_lived_alloc_count = (uint64_t)[box->long_rset allocationCount];
         out_stats->long_lived_allocated_bytes = [box->long_rset allocatedSize];
     }
+    if (box->overflow_rset != nil) {
+        out_stats->overflow_alloc_count = (uint64_t)[box->overflow_rset allocationCount];
+        out_stats->overflow_allocated_bytes = [box->overflow_rset allocatedSize];
+    }
+    out_stats->wired_limit_bytes = box->wired_limit_bytes;
     os_unfair_lock_unlock(&box->long_lock);
 
     os_unfair_lock_lock(&box->transient_lock);
@@ -993,6 +1251,122 @@ bool refract_metal_device_query_residency_stats(
     out_stats->transient_commit_count = atomic_load_explicit(&box->transient_commit_count, memory_order_relaxed);
     out_stats->keepalive_renew_count = atomic_load_explicit(&box->keepalive_renew_count, memory_order_relaxed);
     return true;
+}
+
+bool refract_metal_device_query_host_memory(
+    RefractMetalDevice device,
+    RefractMetalHostMemoryInfo *out_info
+) {
+    if (device == NULL || out_info == NULL) {
+        return false;
+    }
+    RefractDeviceBox *box = (RefractDeviceBox *)device;
+    query_host_memory_for_device(box->dev, out_info);
+    return true;
+}
+
+uint64_t refract_metal_device_get_wired_limit(RefractMetalDevice device) {
+    if (device == NULL) {
+        return 0;
+    }
+    RefractDeviceBox *box = (RefractDeviceBox *)device;
+    os_unfair_lock_lock(&box->long_lock);
+    uint64_t lim = box->wired_limit_bytes;
+    os_unfair_lock_unlock(&box->long_lock);
+    return lim;
+}
+
+uint64_t refract_metal_device_set_wired_limit(RefractMetalDevice device, uint64_t limit_bytes) {
+    if (device == NULL) {
+        return 0;
+    }
+    RefractDeviceBox *box = (RefractDeviceBox *)device;
+    uint64_t rec_ws = (uint64_t)[box->dev recommendedMaxWorkingSetSize];
+    uint64_t clamped = (rec_ws > 0 && limit_bytes > rec_ws) ? rec_ws : limit_bytes;
+
+    os_unfair_lock_lock(&box->long_lock);
+    uint64_t prev = box->wired_limit_bytes;
+    box->wired_limit_bytes = clamped;
+
+    bool changed_long = false;
+    bool changed_overflow = false;
+
+    // Trim newest allocations first (caches/KV/scratch) so earliest-loaded weights remain wired.
+    while (box->long_tracked_bytes > clamped && box->long_entry_count > 0) {
+        RefractLongAllocEntry ent = box->long_entries[box->long_entry_count - 1];
+        box->long_entry_count--;
+        if (box->long_tracked_bytes >= ent.alloc_bytes) {
+            box->long_tracked_bytes -= ent.alloc_bytes;
+        } else {
+            box->long_tracked_bytes = 0;
+        }
+        if (box->long_rset != nil) {
+            [box->long_rset removeAllocation:ent.alloc];
+            changed_long = true;
+        }
+        if (box->overflow_rset != nil) {
+            [box->overflow_rset addAllocation:ent.alloc];
+            (void)alloc_list_push(
+                &box->overflow_entries,
+                &box->overflow_entry_count,
+                &box->overflow_entry_cap,
+                ent.alloc,
+                ent.alloc_bytes
+            );
+            box->overflow_tracked_bytes += ent.alloc_bytes;
+            changed_overflow = true;
+        }
+    }
+
+    // Promote oldest overflow allocations back into long_rset when limit increases.
+    if (clamped > box->long_tracked_bytes && box->overflow_entry_count > 0 && box->long_rset != nil) {
+        size_t i = 0;
+        while (i < box->overflow_entry_count) {
+            RefractLongAllocEntry ent = box->overflow_entries[i];
+            if (ent.alloc_bytes <= clamped && box->long_tracked_bytes <= clamped - ent.alloc_bytes) {
+                if (box->overflow_rset != nil) {
+                    [box->overflow_rset removeAllocation:ent.alloc];
+                    changed_overflow = true;
+                }
+                [box->long_rset addAllocation:ent.alloc];
+                (void)alloc_list_push(
+                    &box->long_entries,
+                    &box->long_entry_count,
+                    &box->long_entry_cap,
+                    ent.alloc,
+                    ent.alloc_bytes
+                );
+                box->long_tracked_bytes += ent.alloc_bytes;
+                if (box->overflow_tracked_bytes >= ent.alloc_bytes) {
+                    box->overflow_tracked_bytes -= ent.alloc_bytes;
+                } else {
+                    box->overflow_tracked_bytes = 0;
+                }
+                size_t tail = box->overflow_entry_count - i - 1;
+                if (tail > 0) {
+                    memmove(&box->overflow_entries[i], &box->overflow_entries[i + 1], tail * sizeof(RefractLongAllocEntry));
+                }
+                box->overflow_entry_count--;
+                box->long_has_pending_adds = true;
+                changed_long = true;
+            } else {
+                i++;
+            }
+        }
+    }
+
+    if (changed_long || changed_overflow || (clamped == 0 && box->long_residency_requested)) {
+        if (changed_long || (clamped == 0 && box->long_residency_requested)) {
+            box->long_rset_dirty = true;
+        }
+        if (changed_overflow) {
+            box->overflow_rset_dirty = true;
+        }
+        atomic_store_explicit(&box->long_dirty, true, memory_order_release);
+        dev_box_flush_long_residency_locked(box);
+    }
+    os_unfair_lock_unlock(&box->long_lock);
+    return prev;
 }
 
 RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
@@ -1009,12 +1383,12 @@ RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
         if (event == nil) {
             return NULL;
         }
-        id<MTLResidencySet> sets[2] = { dev_box->long_rset, dev_box->transient_rset };
-        [q4 addResidencySets:sets count:2];
+        id<MTLResidencySet> sets[3] = { dev_box->long_rset, dev_box->overflow_rset, dev_box->transient_rset };
+        [q4 addResidencySets:sets count:3];
 
         RefractQueueBox *qbox = (RefractQueueBox *)calloc(1, sizeof(RefractQueueBox));
         if (qbox == NULL) {
-            [q4 removeResidencySets:sets count:2];
+            [q4 removeResidencySets:sets count:3];
             return NULL;
         }
         qbox->dev_box = dev_box;
@@ -1097,9 +1471,14 @@ void refract_metal_queue_release(RefractMetalQueue queue) {
         if (qbox->q4_ref != NULL) {
             @autoreleasepool {
                 id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)CFBridgingRelease(qbox->q4_ref);
-                if (dev_box != NULL && dev_box->long_rset != nil && dev_box->transient_rset != nil) {
-                    id<MTLResidencySet> sets[2] = { dev_box->long_rset, dev_box->transient_rset };
-                    [q4 removeResidencySets:sets count:2];
+                if (dev_box != NULL && dev_box->long_rset != nil && dev_box->overflow_rset != nil &&
+                    dev_box->transient_rset != nil) {
+                    id<MTLResidencySet> sets[3] = {
+                        dev_box->long_rset,
+                        dev_box->overflow_rset,
+                        dev_box->transient_rset,
+                    };
+                    [q4 removeResidencySets:sets count:3];
                 }
                 q4 = nil;
             }
@@ -1263,10 +1642,33 @@ void refract_metal_buffer_release_on_device(RefractMetalDevice device, RefractMe
             }
             os_unfair_lock_unlock(&dev_box->transient_lock);
         }
-        if (!removed_transient && dev_box->long_rset != nil) {
+        if (!removed_transient && (dev_box->long_rset != nil || dev_box->overflow_rset != nil)) {
             os_unfair_lock_lock(&dev_box->long_lock);
-            if ([dev_box->long_rset containsAllocation:b]) {
+            bool removed_any = false;
+            if (dev_box->long_rset != nil && [dev_box->long_rset containsAllocation:b]) {
                 [dev_box->long_rset removeAllocation:b];
+                uint64_t rem_bytes = (uint64_t)alloc_sz;
+                (void)alloc_list_remove(dev_box->long_entries, &dev_box->long_entry_count, b, &rem_bytes);
+                if (dev_box->long_tracked_bytes >= rem_bytes) {
+                    dev_box->long_tracked_bytes -= rem_bytes;
+                } else {
+                    dev_box->long_tracked_bytes = 0;
+                }
+                dev_box->long_rset_dirty = true;
+                removed_any = true;
+            } else if (dev_box->overflow_rset != nil && [dev_box->overflow_rset containsAllocation:b]) {
+                [dev_box->overflow_rset removeAllocation:b];
+                uint64_t rem_bytes = (uint64_t)alloc_sz;
+                (void)alloc_list_remove(dev_box->overflow_entries, &dev_box->overflow_entry_count, b, &rem_bytes);
+                if (dev_box->overflow_tracked_bytes >= rem_bytes) {
+                    dev_box->overflow_tracked_bytes -= rem_bytes;
+                } else {
+                    dev_box->overflow_tracked_bytes = 0;
+                }
+                dev_box->overflow_rset_dirty = true;
+                removed_any = true;
+            }
+            if (removed_any) {
                 atomic_store_explicit(&dev_box->long_dirty, true, memory_order_release);
                 dev_box->long_pending_removes++;
                 dev_box->long_pending_remove_bytes += (uint64_t)alloc_sz;

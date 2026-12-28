@@ -1300,7 +1300,7 @@ pub const Qwen4MetalWeights = struct {
             fn queueBuf(self: *@This(), name: []const u8, expected_dtype: rfrt_io.Q4DType) !Buffer {
                 const e = try self.file.require(name);
                 if (e.dtype != expected_dtype) return error.TensorDTypeMismatch;
-                var buf = try self.dev.allocShared(@intCast(e.byte_len));
+                var buf = try self.dev.allocSharedLongLived(@intCast(e.byte_len));
                 errdefer buf.deinit();
                 const slice = try buf.asBytesMut();
                 try self.jobs.append(self.alloc, .{
@@ -1328,7 +1328,7 @@ pub const Qwen4MetalWeights = struct {
                 const e = try self.file.require(name);
                 if (e.dtype != .bf16) return error.TensorDTypeMismatch;
                 const numel: usize = @intCast(e.byte_len / 2);
-                var buf = try self.dev.allocShared(numel * @sizeOf(f32));
+                var buf = try self.dev.allocSharedLongLived(numel * @sizeOf(f32));
                 errdefer buf.deinit();
                 const f32_slice = try buf.asSliceMut(f32);
                 try self.jobs.append(self.alloc, .{
@@ -1436,7 +1436,7 @@ pub const Qwen4MetalWeights = struct {
                 if (we.dtype != .i8) return error.TensorDTypeMismatch;
                 if (we.byte_len != logical_rows * cols) return error.TensorShapeMismatch;
 
-                var w_buf = try self.dev.allocShared(padded_rows * cols);
+                var w_buf = try self.dev.allocSharedLongLived(padded_rows * cols);
                 errdefer w_buf.deinit();
                 const w_bytes = try w_buf.asBytesMut();
                 @memset(w_bytes[logical_rows * cols ..], 0);
@@ -1451,7 +1451,7 @@ pub const Qwen4MetalWeights = struct {
                 if (se.dtype != .f32) return error.TensorDTypeMismatch;
                 if (se.byte_len != logical_rows * @sizeOf(f32)) return error.TensorShapeMismatch;
 
-                var s_buf = try self.dev.allocShared(padded_rows * @sizeOf(f32));
+                var s_buf = try self.dev.allocSharedLongLived(padded_rows * @sizeOf(f32));
                 errdefer s_buf.deinit();
                 const s_f32 = try s_buf.asSliceMut(f32);
                 @memset(s_f32[logical_rows..], 0.0);
@@ -1491,9 +1491,9 @@ pub const Qwen4MetalWeights = struct {
                     total_s_bytes = s_off + r * @sizeOf(f32);
                 }
 
-                var w_buf = try self.dev.allocShared(total_w_bytes);
+                var w_buf = try self.dev.allocSharedLongLived(total_w_bytes);
                 errdefer w_buf.deinit();
-                var s_buf = try self.dev.allocShared(total_s_bytes);
+                var s_buf = try self.dev.allocSharedLongLived(total_s_bytes);
                 errdefer s_buf.deinit();
 
                 const w_bytes = try w_buf.asBytesMut();
@@ -1790,8 +1790,21 @@ pub const Qwen4MetalWeights = struct {
             jobs: []const ReadJob,
             next_job: *std.atomic.Value(usize),
             failed: *std.atomic.Value(bool),
-            zone0_map: ?[]const u8 = null,
+            zone0_map: ?[]align(std.heap.page_size_min) u8 = null,
             zone0_base: u64 = 0,
+
+            fn dropCopiedInteriorPages(zm: []align(std.heap.page_size_min) u8, rel: usize, byte_len: usize) void {
+                const page_sz = std.heap.pageSize();
+                const adv_start = std.mem.alignForward(usize, rel, page_sz);
+                const adv_end = (rel + byte_len) & ~(page_sz - 1);
+                if (adv_end > adv_start) {
+                    _ = std.c.madvise(
+                        @ptrCast(@alignCast(zm.ptr + adv_start)),
+                        adv_end - adv_start,
+                        std.c.MADV.DONTNEED,
+                    );
+                }
+            }
 
             fn run(ctx: *@This()) void {
                 while (true) {
@@ -1799,10 +1812,14 @@ pub const Qwen4MetalWeights = struct {
                     if (idx >= ctx.jobs.len) break;
                     if (ctx.failed.load(.monotonic)) break;
                     const job = ctx.jobs[idx];
+                    var mapped_rel: usize = 0;
                     const mapped_src: ?[]const u8 = if (ctx.zone0_map) |zm| blk: {
                         if (job.file_offset >= ctx.zone0_base) {
                             const rel: usize = @intCast(job.file_offset - ctx.zone0_base);
-                            if (rel + job.byte_len <= zm.len) break :blk zm[rel .. rel + job.byte_len];
+                            if (rel + job.byte_len <= zm.len) {
+                                mapped_rel = rel;
+                                break :blk zm[rel .. rel + job.byte_len];
+                            }
                         }
                         break :blk null;
                     } else null;
@@ -1815,6 +1832,7 @@ pub const Qwen4MetalWeights = struct {
                             for (0..numel) |i| {
                                 f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
                             }
+                            if (ctx.zone0_map) |zm| dropCopiedInteriorPages(zm, mapped_rel, job.byte_len);
                         } else {
                             const dst_bytes: [*]u8 = @ptrCast(f32_ptr);
                             const tmp_slice = dst_bytes[job.byte_len .. job.byte_len * 2];
@@ -1829,6 +1847,7 @@ pub const Qwen4MetalWeights = struct {
                         }
                     } else if (mapped_src) |ms| {
                         @memcpy(job.dst_ptr[0..job.byte_len], ms);
+                        if (ctx.zone0_map) |zm| dropCopiedInteriorPages(zm, mapped_rel, job.byte_len);
                     } else {
                         preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {
                             ctx.failed.store(true, .monotonic);
@@ -1876,8 +1895,13 @@ pub const Qwen4MetalWeights = struct {
             if (vis) |*v| base_gpu_bytes += v.totalWeightBytes();
             const engram_bytes: u64 = @intCast(mm.mapping.len);
             const headroom_bytes: u64 = 24 * 1024 * 1024 * 1024;
+            const wired_lim = device.wiredLimitBytes();
+            const effective_cap: u64 = if (wired_lim > 0)
+                @min(device.info.recommended_max_working_set_size, wired_lim)
+            else
+                device.info.recommended_max_working_set_size;
             if (engram_bytes <= device.info.max_buffer_length and
-                device.info.recommended_max_working_set_size >= base_gpu_bytes +| engram_bytes +| headroom_bytes)
+                effective_cap >= base_gpu_bytes +| engram_bytes +| headroom_bytes)
             {
                 engram_gpu_buf = device.allocSharedNoCopy(@constCast(mm.mapping.ptr), mm.mapping.len) catch null;
             }

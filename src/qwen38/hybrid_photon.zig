@@ -1748,9 +1748,9 @@ const ExactFullKvSnapshot = struct {
         const rb = rowBytes(format, hd);
         const kv_bytes = n_kv * pos * rb;
 
-        var k_fine = try device.allocPrivate(kv_bytes);
+        var k_fine = try device.allocPrivateTransient(kv_bytes);
         errdefer k_fine.deinit();
-        var v_fine = try device.allocPrivate(kv_bytes);
+        var v_fine = try device.allocPrivateTransient(kv_bytes);
         errdefer v_fine.deinit();
 
         var k_scales: ?Buffer = null;
@@ -1759,8 +1759,8 @@ const ExactFullKvSnapshot = struct {
         errdefer if (v_scales) |*b| b.deinit();
         if (format == .i8) {
             const scale_bytes = n_kv * pos * @sizeOf(f32);
-            k_scales = try device.allocPrivate(scale_bytes);
-            v_scales = try device.allocPrivate(scale_bytes);
+            k_scales = try device.allocPrivateTransient(scale_bytes);
+            v_scales = try device.allocPrivateTransient(scale_bytes);
         }
 
         const done_blocks = pos / blk_sz;
@@ -1768,7 +1768,7 @@ const ExactFullKvSnapshot = struct {
         errdefer if (k_bounds) |*b| b.deinit();
         if (done_blocks > 0) {
             const bounds_bytes = n_kv * done_blocks * hd * 4;
-            k_bounds = try device.allocPrivate(bounds_bytes);
+            k_bounds = try device.allocPrivateTransient(bounds_bytes);
         }
 
         return .{
@@ -2180,6 +2180,8 @@ pub const Qwen38HybridPhotonSession = struct {
     prefix_checkpoints: [MAX_PREFIX_CHECKPOINTS]?metal_mod.GdnPrefixCheckpoint = @splat(null),
     prefix_full_kv: [MAX_PREFIX_CHECKPOINTS]?[]ExactFullKvSnapshot = @splat(null),
     prefix_full_kv_bytes: [MAX_PREFIX_CHECKPOINTS]u64 = @splat(0),
+    prefix_full_kv_lru: [MAX_PREFIX_CHECKPOINTS]u64 = @splat(0),
+    prefix_lru_clock: u64 = 0,
     prefix_kv_budget_bytes: u64 = PREFIX_FULL_KV_BUDGET_BYTES,
     verify_logits_buf: ?Buffer = null, // [max_verify, vocab_size] shared
     verify_topk_bufs: ?metal_mod.VerifyTopKBuffers = null,
@@ -2699,7 +2701,42 @@ pub const Qwen38HybridPhotonSession = struct {
         }
         if (self.hcfg.recall_mode == .coarse) {
             try self.refreshCoarsePrefixGpu(0);
+        } else if (self.num_full_layers > 0) {
+            const eff_blk = self.hcfg.effectiveBlockSize();
+            const init_cap = @max(eff_blk, @min(self.max_seq, MAIN_INIT_KV));
+            if (self.main_kv_cap > init_cap *| 4) {
+                self.shrinkMainKvToInitial(init_cap);
+            }
         }
+    }
+
+    fn shrinkMainKvToInitial(self: *Qwen38HybridPhotonSession, target: usize) void {
+        if (self.hcfg.recall_mode != .exact or self.num_full_layers == 0 or self.main_kv_cap <= target) return;
+        const cfg = &self.weights.config;
+        const eff_blk = self.hcfg.effectiveBlockSize();
+        const new_kv = self.allocator.alloc(MetalExactRecallFullState, self.num_full_layers) catch return;
+        defer self.allocator.free(new_kv);
+        var built: usize = 0;
+        for (0..self.num_full_layers) |fi| {
+            new_kv[fi] = MetalExactRecallFullState.init(
+                self.device,
+                cfg,
+                target,
+                eff_blk,
+                self.exact_fine_format,
+            ) catch {
+                for (new_kv[0..built]) |*kv| kv.deinit();
+                return;
+            };
+            built += 1;
+        }
+        for (self.layer_to_full_idx, 0..) |fi_opt, li| {
+            if (fi_opt) |fi| {
+                self.layer_states[li].full_attention.exact.deinit();
+                self.layer_states[li].full_attention.exact = new_kv[fi];
+            }
+        }
+        self.main_kv_cap = new_kv[0].padded_seq;
     }
 
     /// Physically releases lower-encoder prefill staging buffers after prefill (`RecGen`),
@@ -3161,6 +3198,22 @@ pub const Qwen38HybridPhotonSession = struct {
             self.prefix_full_kv[slot] = null;
         }
         self.prefix_full_kv_bytes[slot] = 0;
+        self.prefix_full_kv_lru[slot] = 0;
+    }
+
+    fn evictLruPrefixFullKvExcept(self: *Qwen38HybridPhotonSession, exclude_slot: usize) bool {
+        var victim: ?usize = null;
+        var oldest: u64 = std.math.maxInt(u64);
+        for (0..MAX_PREFIX_CHECKPOINTS) |si| {
+            if (si == exclude_slot or self.prefix_full_kv[si] == null) continue;
+            if (self.prefix_full_kv_lru[si] < oldest) {
+                oldest = self.prefix_full_kv_lru[si];
+                victim = si;
+            }
+        }
+        const v = victim orelse return false;
+        self.freePrefixFullKvAt(v);
+        return true;
     }
 
     fn prefixKvBytesUsed(self: *const Qwen38HybridPhotonSession) u64 {
@@ -3227,6 +3280,11 @@ pub const Qwen38HybridPhotonSession = struct {
         if (self.num_full_layers > 0) {
             const per_layer_bytes = ExactFullKvSnapshot.byteCost(cfg, self.pos, eff_blk, self.exact_fine_format);
             const needed_bytes = per_layer_bytes * @as(u64, @intCast(self.num_full_layers));
+            if (needed_bytes <= self.prefix_kv_budget_bytes) {
+                while (self.prefixKvBytesUsed() +| needed_bytes > self.prefix_kv_budget_bytes) {
+                    if (!self.evictLruPrefixFullKvExcept(slot)) break;
+                }
+            }
             if (self.prefixKvBytesUsed() +| needed_bytes <= self.prefix_kv_budget_bytes) {
                 const snaps = try self.allocator.alloc(ExactFullKvSnapshot, self.num_full_layers);
                 var built: usize = 0;
@@ -3250,6 +3308,8 @@ pub const Qwen38HybridPhotonSession = struct {
                 }
                 self.prefix_full_kv[slot] = snaps;
                 self.prefix_full_kv_bytes[slot] = needed_bytes;
+                self.prefix_lru_clock +%= 1;
+                self.prefix_full_kv_lru[slot] = self.prefix_lru_clock;
             }
         }
 
@@ -6581,6 +6641,12 @@ pub const Qwen38HybridPhotonSession = struct {
             sl.last_verify_dvsplit = false;
             sl.last_verify_ping_pong = false;
             sl.last_verify_m = 0;
+            const eff_blk = self.hcfg.effectiveBlockSize();
+            const init_slot_cap = @max(eff_blk, @min(self.max_seq, BATCH_SLOT_INIT_KV));
+            if (slot_idx != 0 or sl.kv_cap > init_slot_cap) {
+                sl.deinit(self.allocator);
+                self.batch_slots[slot_idx] = null;
+            }
         }
     }
 

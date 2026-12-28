@@ -1786,7 +1786,13 @@ pub const MtpMetalSession = struct {
     pub fn releaseBatchSlot(self: *MtpMetalSession, slot_idx: usize) void {
         if (slot_idx >= MTP_MAX_BATCH_SLOTS) return;
         if (self.batch_state) |*bs| {
-            if (bs.slots[slot_idx]) |*sl| sl.pos = 0;
+            if (bs.slots[slot_idx]) |*sl| {
+                sl.pos = 0;
+                if (slot_idx != 0) {
+                    sl.deinit();
+                    bs.slots[slot_idx] = null;
+                }
+            }
         }
     }
 

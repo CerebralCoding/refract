@@ -277,6 +277,9 @@ pub const Qwen4ContinuousBatch = struct {
         sl.has_mtp_state = false;
         sl.pending_mtp_accepted_len = 0;
         sl.exact_hit_slot = null;
+        if (self.activeDFlash2()) |df| {
+            df.releaseBatchSlot(slot_idx);
+        }
         self.engine.session.releaseBatchSlot(slot_idx);
         self.active_count -= 1;
     }
@@ -1627,6 +1630,8 @@ pub const Qwen4ServeConfig = struct {
     guest_max_seq: usize = q38p_backend.GUEST_SESSION_MAX_SEQ,
     prefill_chunk: usize = DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_precision: KvPrecision = .i8,
+    /// Optional explicit GPU memory budget for prefix-cache QSA KV snapshots (`null` auto-sizes from remaining headroom).
+    max_prefix_cache_gpu_bytes: ?u64 = null,
     draft_mode: DraftMode = .cascade,
     draft_k: usize = 15,
     dflash2_dir: ?[]const u8 = null,
@@ -2583,6 +2588,14 @@ pub const Qwen4ServeEngine = struct {
             .spec_ctrl = spec_ctrl,
         };
 
+        const q4_weights_bytes: u64 = self.weights.gpuBytes() +
+            (if (self.dflash2_weights) |*dw| @as(u64, @intCast(dw.gpuByteLen())) else 0);
+        const prefix_kv_budget = device.computePrefixCacheBudgetBytes(
+            q4_weights_bytes,
+            4 * 1024 * 1024 * 1024,
+            cfg.max_prefix_cache_gpu_bytes,
+        );
+
         self.session = try qwen4.Qwen4MetalSession.init(
             allocator,
             device,
@@ -2595,6 +2608,7 @@ pub const Qwen4ServeEngine = struct {
                 .max_verify_tokens = max_verify,
                 .kv_precision = cfg.kv_precision,
                 .use_wy64_prefill = cfg.use_wy64_prefill,
+                .max_prefix_cache_gpu_bytes = prefix_kv_budget,
                 .borrowed_fast_kernels = &self.fast_kernels,
                 .borrowed_int8_kernels = &self.int8_kernels,
             },
@@ -2903,6 +2917,7 @@ pub const Qwen4ServeEngine = struct {
             sl.valid = false;
             sl.last_used_seq = 0;
             self.session.invalidatePrefixCheckpoint(si);
+            if (self.dflash2_session) |*df| df.freePrefixCheckpointAt(si);
         }
         self.active_slot_idx = null;
     }
@@ -2917,6 +2932,7 @@ pub const Qwen4ServeEngine = struct {
                 sl.valid = false;
                 sl.last_used_seq = 0;
                 self.session.invalidatePrefixCheckpoint(si);
+                if (self.dflash2_session) |*df| df.freePrefixCheckpointAt(si);
             }
         }
     }

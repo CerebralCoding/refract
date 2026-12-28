@@ -785,6 +785,46 @@ pub const MuseMetalSession = struct {
         self.waitInFlightPrefill() catch {};
         self.pos = 0;
         self.tap_last_rows = 0;
+        self.shrinkGlobalKvToInitial();
+    }
+
+    fn shrinkGlobalKvToInitial(self: *MuseMetalSession) void {
+        const target = self.init_global_cap;
+        if (target == 0) return;
+        const threshold = target *| 4;
+        var any_oversized = false;
+        for (self.kv) |*lk| {
+            if (!lk.is_sliding and lk.cap > threshold) {
+                any_oversized = true;
+                break;
+            }
+        }
+        if (!any_oversized) return;
+
+        const next_states = self.allocator.alloc(?LayerKvState, self.kv.len) catch return;
+        defer self.allocator.free(next_states);
+        @memset(next_states, null);
+        var failed = false;
+        for (self.kv, 0..) |*lk, li| {
+            if (!lk.is_sliding and lk.cap > threshold) {
+                next_states[li] = LayerKvState.init(self.device, &self.weights.config, false, target, lk.kv_fmt) catch {
+                    failed = true;
+                    break;
+                };
+            }
+        }
+        if (failed) {
+            for (next_states) |*ms| {
+                if (ms.*) |*st| st.deinit();
+            }
+            return;
+        }
+        for (self.kv, 0..) |*lk, li| {
+            if (next_states[li]) |next| {
+                lk.deinit();
+                lk.* = next;
+            }
+        }
     }
 
     pub fn rollbackTo(self: *MuseMetalSession, new_pos: usize) void {
@@ -900,6 +940,19 @@ pub const MuseMetalSession = struct {
         if (self.batch_slots[slot_idx]) |*sl| {
             sl.pos = 0;
             sl.active = false;
+            var grew = false;
+            if (slot_idx == 0) {
+                for (sl.kv) |*lk| {
+                    if (!lk.is_sliding and lk.cap > self.init_global_cap) {
+                        grew = true;
+                        break;
+                    }
+                }
+            }
+            if (slot_idx != 0 or grew) {
+                sl.deinit(self.allocator);
+                self.batch_slots[slot_idx] = null;
+            }
         }
     }
 
@@ -1108,14 +1161,14 @@ pub const MuseMetalSession = struct {
             saved_lens[li] = active_len;
 
             const bytes = mc.num_key_value_heads * alloc_len * row_bytes;
-            k_bufs[li] = try self.device.allocPrivate(bytes);
-            v_bufs[li] = try self.device.allocPrivate(bytes);
+            k_bufs[li] = try self.device.allocPrivateTransient(bytes);
+            v_bufs[li] = try self.device.allocPrivateTransient(bytes);
             ks_bufs[li] = null;
             vs_bufs[li] = null;
             if (sc_row_bytes > 0) {
                 const sc_bytes = mc.num_key_value_heads * alloc_len * sc_row_bytes;
-                ks_bufs[li] = try self.device.allocPrivate(sc_bytes);
-                vs_bufs[li] = try self.device.allocPrivate(sc_bytes);
+                ks_bufs[li] = try self.device.allocPrivateTransient(sc_bytes);
+                vs_bufs[li] = try self.device.allocPrivateTransient(sc_bytes);
             }
             built += 1;
 

@@ -747,9 +747,9 @@ const QsaKvSnapshot = struct {
     fn init(device: *Device, cfg: *const Qwen4Config, saved_len: usize, kv_precision: KvPrecision) MetalError!QsaKvSnapshot {
         const elem_bytes: usize = if (kv_precision == .i8) 1 else @sizeOf(f32);
         const kv_bytes = cfg.num_key_value_heads * saved_len * cfg.head_dim * elem_bytes;
-        var kc = try device.allocPrivate(kv_bytes);
+        var kc = try device.allocPrivateTransient(kv_bytes);
         errdefer kc.deinit();
-        var vc = try device.allocPrivate(kv_bytes);
+        var vc = try device.allocPrivateTransient(kv_bytes);
         errdefer vc.deinit();
 
         var ks: ?Buffer = null;
@@ -759,14 +759,14 @@ const QsaKvSnapshot = struct {
         if (kv_precision == .i8) {
             const n_groups: usize = (cfg.head_dim + 63) / 64;
             const sc_bytes = cfg.num_key_value_heads * saved_len * n_groups * @sizeOf(f16);
-            ks = try device.allocPrivate(sc_bytes);
-            vs = try device.allocPrivate(sc_bytes);
+            ks = try device.allocPrivateTransient(sc_bytes);
+            vs = try device.allocPrivateTransient(sc_bytes);
         }
 
         const used_blks = saved_len / cfg.indexer_compress_ratio;
         var bk: ?Buffer = null;
         if (used_blks > 0) {
-            bk = try device.allocPrivate(used_blks * cfg.indexer_head_dim * @sizeOf(f16));
+            bk = try device.allocPrivateTransient(used_blks * cfg.indexer_head_dim * @sizeOf(f16));
         }
 
         return .{
@@ -5027,6 +5027,23 @@ pub const Qwen4MetalSession = struct {
         const want_mtp_kv = (self.mtp_qsa_state != null and self.mtp_pos > 0);
         if (want_mtp_kv) {
             needed_kv_bytes += QsaKvSnapshot.byteCost(cfg, self.mtp_pos, self.scfg.kv_precision);
+        }
+        if (self.pos > 0 and needed_kv_bytes <= self.prefix_kv_budget_bytes) {
+            while (self.prefixKvBytesUsed() +| needed_kv_bytes > self.prefix_kv_budget_bytes) {
+                var victim: ?usize = null;
+                var oldest_pos: usize = std.math.maxInt(usize);
+                for (&self.prefix_ckpts, 0..) |*other_opt, si| {
+                    if (si == slot) continue;
+                    if (other_opt.*) |*ock| {
+                        if (ock.has_qsa_kv and ock.saved_pos < oldest_pos) {
+                            oldest_pos = ock.saved_pos;
+                            victim = si;
+                        }
+                    }
+                }
+                const v = victim orelse break;
+                if (self.prefix_ckpts[v]) |*vck| vck.freeQsaKv(self.allocator);
+            }
         }
         const can_save_qsa_kv = (self.pos > 0) and
             (self.prefixKvBytesUsed() +| needed_kv_bytes <= self.prefix_kv_budget_bytes);

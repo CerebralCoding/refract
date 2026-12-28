@@ -136,6 +136,52 @@ pub const Device = struct {
         return stats;
     }
 
+    pub fn queryHostMemory(self: *const Device) c.HostMemoryInfo {
+        var info: c.HostMemoryInfo = std.mem.zeroes(c.HostMemoryInfo);
+        _ = c.refract_metal_device_query_host_memory(self.handle, &info);
+        return info;
+    }
+
+    pub fn wiredLimitBytes(self: *const Device) u64 {
+        return c.refract_metal_device_get_wired_limit(self.handle);
+    }
+
+    /// Sets the maximum byte budget wired in `refract.long_lived` (`MTLResidencySet`).
+    /// Allocations beyond the limit remain valid on-demand in `refract.long_unwired` without
+    /// forcing macOS wired RAM past the cap. Returns the previous limit.
+    pub fn setWiredLimitBytes(self: *Device, limit_bytes: u64) u64 {
+        return c.refract_metal_device_set_wired_limit(self.handle, limit_bytes);
+    }
+
+    /// Computes a safe prefix-cache GPU byte budget that respects both device working-set limits
+    /// and the remaining headroom after subtracting resident model weights.
+    pub fn computePrefixCacheBudgetBytes(
+        self: *const Device,
+        weights_gpu_bytes: u64,
+        max_cap_bytes: u64,
+        explicit_budget_bytes: ?u64,
+    ) u64 {
+        if (explicit_budget_bytes) |exp| return exp;
+        const min_budget: u64 = 64 * 1024 * 1024;
+        const host_mem = self.queryHostMemory();
+        const ws_bytes = self.info.recommended_max_working_set_size;
+        const ceiling: u64 = if (host_mem.default_wired_limit_bytes > 0)
+            host_mem.default_wired_limit_bytes
+        else if (ws_bytes > 0)
+            (ws_bytes * 85) / 100
+        else
+            max_cap_bytes;
+
+        const ws_share: u64 = if (ws_bytes > 0) (ws_bytes / 100) * 15 else max_cap_bytes;
+        if (ceiling <= weights_gpu_bytes) return 0;
+        const headroom = ceiling - weights_gpu_bytes;
+        // Reserve at least 256 MiB for active session KV/scratch before caching old prefixes.
+        if (headroom <= 256 * 1024 * 1024) return 0;
+        const headroom_share = (headroom - 256 * 1024 * 1024) / 3;
+        const chosen = @min(@min(ws_share, headroom_share), max_cap_bytes);
+        return if (chosen < min_budget) chosen else chosen;
+    }
+
     pub fn allocBuffer(self: *Device, length: usize, mode: buffer_mod.StorageMode) MetalError!buffer_mod.Buffer {
         return buffer_mod.Buffer.init(self, length, mode);
     }
@@ -151,6 +197,14 @@ pub const Device = struct {
 
     pub fn allocShared(self: *Device, length: usize) MetalError!buffer_mod.Buffer {
         return self.allocBuffer(length, .shared);
+    }
+
+    pub fn allocSharedLongLived(self: *Device, length: usize) MetalError!buffer_mod.Buffer {
+        return self.allocBufferWithTier(length, .shared, .long_lived);
+    }
+
+    pub fn allocPrivateTransient(self: *Device, length: usize) MetalError!buffer_mod.Buffer {
+        return self.allocBufferWithTier(length, .private, .transient);
     }
 
     pub fn allocSharedNoCopy(self: *Device, pointer: *anyopaque, length: usize) MetalError!buffer_mod.Buffer {

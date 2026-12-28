@@ -115,6 +115,10 @@ pub const ServeOpts = struct {
     prefill_chunk_tokens: usize = 512,
     prefill_chunk_explicit: bool = false,
     prefix_cache_entries: usize = 16,
+    /// Optional explicit prefix-cache GPU memory cap in MiB (`null` auto-sizes from remaining headroom).
+    prefix_cache_mb: ?u64 = null,
+    /// Optional explicit wired residency cap in MiB (`0` disables `requestResidency` wiring; `null` uses device default).
+    wired_limit_mb: ?u64 = null,
     /// Default ON for `serve` so continuous prefill & multi-turn tool loops work indefinitely.
     keep_lower_encoders: bool = true,
     sparse_recall_k: ?u32 = null,
@@ -666,6 +670,12 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
                 const raw = try nextValue(args, &i);
                 opts.prefix_cache_entries = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--prefix-cache-mb")) {
+                const raw = try nextValue(args, &i);
+                opts.prefix_cache_mb = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--wired-limit-mb")) {
+                const raw = try nextValue(args, &i);
+                opts.wired_limit_mb = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--keep-lower-encoders")) {
                 opts.keep_lower_encoders = true;
             } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
@@ -1502,7 +1512,8 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --tokenizer <path> --chat-template <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
         \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
         \\  --max-concurrency <N> --max-context <N> (default: 4096 dense / 32768 qwen38 & qwen4, up to 262144 qwen38 / 1048576 qwen4)
-        \\  --prefill-chunk <tokens> --prefix-cache-entries <N> --keep-lower-encoders --sparse-recall-k <K>
+        \\  --prefill-chunk <tokens> --prefix-cache-entries <N> --prefix-cache-mb <MiB> --wired-limit-mb <MiB>
+        \\  --keep-lower-encoders --sparse-recall-k <K>
         \\  --qwen38-mode <photon|vanilla> --draft-mode <none|mtp|suffix|dflash2|cascade> --dflash2-model <dir>
         \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for qwen38-hybrid-photon) --draft-k <1..7> --verify-checksum
         \\  --api-key <key> | --api-key-env <VAR> | --api-key-file <path> [--api-key-strict]
@@ -3222,6 +3233,9 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
+    if (opts.wired_limit_mb) |mb| {
+        _ = device.setWiredLimitBytes(mb *| (1024 * 1024));
+    }
 
     var kernels = try metal.PhotonKernelLib.init(&device);
     defer kernels.deinit();
@@ -3276,7 +3290,14 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .kv_precision = effective_kv_quant,
         .sparse_recall_top_k_override = opts.sparse_recall_k,
         .retain_encoder_for_multiturn = opts.keep_lower_encoders,
-        .prefix_cache = .{ .max_entries = opts.prefix_cache_entries },
+        .prefix_cache = .{
+            .max_entries = opts.prefix_cache_entries,
+            .max_gpu_bytes = device.computePrefixCacheBudgetBytes(
+                weights.allocatedBytes(),
+                512 * 1024 * 1024,
+                if (opts.prefix_cache_mb) |mb| mb *| (1024 * 1024) else null,
+            ),
+        },
         .chat_template = if (chat_tmpl) |*ct| ct else null,
         .auth = .{
             .api_key = opts.api_key,
@@ -3369,6 +3390,9 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
+    if (opts.wired_limit_mb) |mb| {
+        _ = device.setWiredLimitBytes(mb *| (1024 * 1024));
+    }
 
     var photon_kernels = try metal.PhotonKernelLib.init(&device);
     defer photon_kernels.deinit();
@@ -3396,6 +3420,7 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .prefill_chunk_tokens = effective_prefill_chunk,
         .prefill_w8a8 = opts.prefill_w8a8,
         .kv_precision = effective_kv_quant,
+        .max_prefix_cache_gpu_bytes = if (opts.prefix_cache_mb) |mb| mb *| (1024 * 1024) else null,
         .verify_checksum = opts.verify_checksum,
         .load_vision = true,
         .async_warmup = true,
@@ -3566,6 +3591,9 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
+    if (opts.wired_limit_mb) |mb| {
+        _ = device.setWiredLimitBytes(mb *| (1024 * 1024));
+    }
 
     // Overlap tokenizer JSON parsing + Jinja template compilation + VocabByteTable build with
     // Metal kernel compilation and zero-copy weight loading!
@@ -3632,6 +3660,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .max_context_tokens = effective_max_ctx,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
+        .max_prefix_cache_gpu_bytes = if (opts.prefix_cache_mb) |mb| mb *| (1024 * 1024) else null,
         .draft_mode = effective_draft_mode,
         .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, max_q4_k) else default_q4_k,
         .dflash2_dir = opts.dflash2_model_path,
@@ -3805,6 +3834,9 @@ fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
+    if (opts.wired_limit_mb) |mb| {
+        _ = device.setWiredLimitBytes(mb *| (1024 * 1024));
+    }
 
     const default_muse_k: usize = 15;
     var engine = try serve.MuseServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
@@ -3812,6 +3844,7 @@ fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .kv_format = effective_muse_kv,
+        .max_prefix_cache_gpu_bytes = if (opts.prefix_cache_mb) |mb| mb *| (1024 * 1024) else null,
         .draft_mode = effective_draft_mode,
         .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, default_muse_k) else default_muse_k,
         .dflash2_dir = opts.dflash2_model_path,

@@ -28,6 +28,17 @@ pub const ResidencyStats = extern struct {
     transient_allocated_bytes: u64,
     transient_commit_count: u64,
     keepalive_renew_count: u64,
+    wired_limit_bytes: u64,
+    overflow_alloc_count: u64,
+    overflow_allocated_bytes: u64,
+};
+
+pub const HostMemoryInfo = extern struct {
+    total_ram_bytes: u64,
+    available_ram_bytes: u64,
+    os_reserve_bytes: u64,
+    recommended_working_set_bytes: u64,
+    default_wired_limit_bytes: u64,
 };
 
 pub const PipelineOptions = extern struct {
@@ -115,6 +126,12 @@ pub extern "c" fn refract_metal_device_query_residency_stats(
     device: DeviceHandle,
     out_stats: *ResidencyStats,
 ) bool;
+pub extern "c" fn refract_metal_device_query_host_memory(
+    device: DeviceHandle,
+    out_info: *HostMemoryInfo,
+) bool;
+pub extern "c" fn refract_metal_device_get_wired_limit(device: DeviceHandle) u64;
+pub extern "c" fn refract_metal_device_set_wired_limit(device: DeviceHandle, limit_bytes: u64) u64;
 
 pub extern "c" fn refract_metal_queue_create(device: DeviceHandle) QueueHandle;
 pub extern "c" fn refract_metal_queue_release(queue: QueueHandle) void;

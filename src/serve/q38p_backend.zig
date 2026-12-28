@@ -812,6 +812,8 @@ pub const Q38pServeConfig = struct {
     prefill_chunk_tokens: usize = qwen38.PREFILL_CHUNK_TOKENS,
     prefill_w8a8: bool = true,
     kv_precision: KvPrecision = .i8,
+    /// Optional explicit GPU memory budget for prefix-cache Full-KV snapshots (`null` auto-sizes from remaining headroom).
+    max_prefix_cache_gpu_bytes: ?u64 = null,
     verify_checksum: bool = true,
     load_vision: bool = true,
     vision_resize: ?qwen38.SmartResizeOptions = null,
@@ -1165,6 +1167,11 @@ pub const Q38pServeEngine = struct {
                     max_verify,
                     effective_prefill_chunk,
                 );
+                self.hybrid_session.?.prefix_kv_budget_bytes = device.computePrefixCacheBudgetBytes(
+                    @intCast(self.loaded.totalGpuWeightBytes()),
+                    qwen38.Qwen38HybridPhotonSession.PREFIX_FULL_KV_BUDGET_BYTES,
+                    resolved_cfg.max_prefix_cache_gpu_bytes,
+                );
             },
             .vanilla => {
                 self.vanilla_session = try qwen38.Qwen38MetalSession.init(
@@ -1483,7 +1490,7 @@ pub const Q38pServeEngine = struct {
     }
 
     fn invalidateAllPrefixSlots(self: *Q38pServeEngine) void {
-        for (&self.prefix_slots) |*slot| {
+        for (&self.prefix_slots, 0..) |*slot, idx| {
             slot.tokens.clearRetainingCapacity();
             slot.has_prefill_logits = false;
             slot.has_first_argmax = false;
@@ -1491,6 +1498,7 @@ pub const Q38pServeEngine = struct {
             slot.valid = false;
             slot.df_valid = false;
             slot.last_used_seq = 0;
+            if (self.dflash2_session) |*df| df.freePrefixCheckpointAt(idx);
         }
         if (self.mtp_session) |*m| m.invalidateAllPrefixCheckpoints();
     }
@@ -1505,6 +1513,7 @@ pub const Q38pServeEngine = struct {
                 slot.valid = false;
                 slot.df_valid = false;
                 slot.last_used_seq = 0;
+                if (self.dflash2_session) |*df| df.freePrefixCheckpointAt(idx);
             }
         }
     }
@@ -6081,6 +6090,7 @@ pub const Q38pContinuousBatch = struct {
         sl.has_mtp_state = false;
         sl.phase = .empty;
         sl.user_ctx = null;
+        if (self.activeDFlash2()) |df| df.releaseBatchSlot(slot_idx);
         if (self.activeMtp()) |m| m.releaseBatchSlot(slot_idx);
         self.engine.hybrid_session.?.releaseBatchSlot(slot_idx);
         self.active_count -= 1;

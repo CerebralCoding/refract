@@ -6544,10 +6544,10 @@ pub const DFlash2MetalSession = struct {
 
         for (self.kv_rings) |*ring| {
             if (ring.k_ckpts[slot] == null) {
-                ring.k_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
+                ring.k_ckpts[slot] = try self.device.allocPrivateTransient(ring_bytes);
             }
             if (ring.v_ckpts[slot] == null) {
-                ring.v_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
+                ring.v_ckpts[slot] = try self.device.allocPrivateTransient(ring_bytes);
             }
         }
 
@@ -6617,6 +6617,22 @@ pub const DFlash2MetalSession = struct {
         }
     }
 
+    pub fn freePrefixCheckpointAt(self: *DFlash2MetalSession, slot: usize) void {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return;
+        for (self.kv_rings) |*ring| {
+            if (ring.k_ckpts[slot]) |*b| {
+                b.deinit();
+                ring.k_ckpts[slot] = null;
+            }
+            if (ring.v_ckpts[slot]) |*b| {
+                b.deinit();
+                ring.v_ckpts[slot] = null;
+            }
+        }
+        self.prefix_checkpoints[slot].valid = false;
+        self.prefix_checkpoints[slot].saved_ctx_len = 0;
+    }
+
     /// Ensures checkpoint backup rings for `slot` are allocated and encodes KV ring copy blits
     /// onto a caller-owned `BlitEncoder` so target + DFlash-2 saves can share ONE command buffer.
     pub fn encodeSavePrefixCheckpointAt(
@@ -6636,10 +6652,10 @@ pub const DFlash2MetalSession = struct {
 
         for (self.kv_rings) |*ring| {
             if (ring.k_ckpts[slot] == null) {
-                ring.k_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
+                ring.k_ckpts[slot] = try self.device.allocPrivateTransient(ring_bytes);
             }
             if (ring.v_ckpts[slot] == null) {
-                ring.v_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
+                ring.v_ckpts[slot] = try self.device.allocPrivateTransient(ring_bytes);
             }
         }
         for (self.kv_rings) |*ring| {
@@ -9072,6 +9088,17 @@ pub const DFlash2MetalSession = struct {
         self.batch_slots[slot_idx].?.ctx_len = 0;
     }
 
+    pub fn releaseBatchSlot(self: *DFlash2MetalSession, slot_idx: usize) void {
+        if (slot_idx >= MAX_BATCH_SLOTS) return;
+        if (self.batch_slots[slot_idx]) |*sl| {
+            sl.ctx_len = 0;
+            if (slot_idx != 0) {
+                sl.deinit(self.allocator);
+                self.batch_slots[slot_idx] = null;
+            }
+        }
+    }
+
     pub fn batchSlotCtxLen(self: *const DFlash2MetalSession, slot_idx: usize) usize {
         if (slot_idx >= MAX_BATCH_SLOTS) return 0;
         if (self.batch_slots[slot_idx]) |*sl| return sl.ctx_len;
@@ -9203,10 +9230,10 @@ pub const DFlash2MetalSession = struct {
 
         for (self.kv_rings) |*ring| {
             if (ring.k_ckpts[ckpt_slot] == null) {
-                ring.k_ckpts[ckpt_slot] = try self.device.allocPrivate(ring_bytes);
+                ring.k_ckpts[ckpt_slot] = try self.device.allocPrivateTransient(ring_bytes);
             }
             if (ring.v_ckpts[ckpt_slot] == null) {
-                ring.v_ckpts[ckpt_slot] = try self.device.allocPrivate(ring_bytes);
+                ring.v_ckpts[ckpt_slot] = try self.device.allocPrivateTransient(ring_bytes);
             }
         }
 

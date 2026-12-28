@@ -1495,13 +1495,8 @@ pub const LearnedChannelHeaderCache = struct {
     }
 };
 
-fn computeDefaultPrefixCacheBudget(device: *const Device) u64 {
-    const min_budget: u64 = 256 * 1024 * 1024; // 256 MiB
-    const max_budget: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
-    const rec = device.info.recommended_max_working_set_size;
-    if (rec == 0) return max_budget;
-    const fifteen_pct = (rec / 100) * 15;
-    return std.math.clamp(fifteen_pct, min_budget, max_budget);
+fn computeDefaultPrefixCacheBudget(device: *const Device, weights_gpu_bytes: u64, explicit_bytes: ?u64) u64 {
+    return device.computePrefixCacheBudgetBytes(weights_gpu_bytes, 8 * 1024 * 1024 * 1024, explicit_bytes);
 }
 
 const PrefixSlot = struct {
@@ -1817,7 +1812,7 @@ pub const MuseServeEngine = struct {
         var suffix = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, MUSE_SUFFIX_CONFIG);
         errdefer suffix.deinit();
 
-        const budget = cfg.max_prefix_cache_gpu_bytes orelse computeDefaultPrefixCacheBudget(device);
+        const budget = computeDefaultPrefixCacheBudget(device, weights.gpuBytes(), cfg.max_prefix_cache_gpu_bytes);
 
         self.* = .{
             .allocator = allocator,
@@ -2170,6 +2165,9 @@ pub const MuseServeEngine = struct {
             }
         }
         if (victim) |v| {
+            if (self.prefix_slots[v].df_ckpt_slot) |df_slot| {
+                if (self.df_session) |*ds| ds.freePrefixCheckpointAt(df_slot);
+            }
             self.prefix_slots[v].deinit(self.allocator);
             self.prefix_evictions += 1;
             return true;
@@ -6371,6 +6369,9 @@ pub const MuseContinuousBatch = struct {
         sl.swa_valid_from = 0;
         sl.phase = .empty;
         sl.user_ctx = null;
+        if (self.activeDFlash2()) |df| {
+            df.releaseBatchSlot(slot_idx);
+        }
         if (comptime has_muse_batch_slots) {
             self.engine.session.releaseBatchSlot(slot_idx);
         }

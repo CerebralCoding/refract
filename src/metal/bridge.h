@@ -39,7 +39,18 @@ typedef struct RefractMetalResidencyStats {
     uint64_t transient_allocated_bytes;
     uint64_t transient_commit_count;
     uint64_t keepalive_renew_count;
+    uint64_t wired_limit_bytes;
+    uint64_t overflow_alloc_count;
+    uint64_t overflow_allocated_bytes;
 } RefractMetalResidencyStats;
+
+typedef struct RefractMetalHostMemoryInfo {
+    uint64_t total_ram_bytes;
+    uint64_t available_ram_bytes;
+    uint64_t os_reserve_bytes;
+    uint64_t recommended_working_set_bytes;
+    uint64_t default_wired_limit_bytes;
+} RefractMetalHostMemoryInfo;
 
 typedef struct RefractMetalPipelineOptions {
     uint64_t required_tg_x;
@@ -130,6 +141,12 @@ bool refract_metal_device_query_residency_stats(
     RefractMetalDevice device,
     RefractMetalResidencyStats *out_stats
 );
+bool refract_metal_device_query_host_memory(
+    RefractMetalDevice device,
+    RefractMetalHostMemoryInfo *out_info
+);
+uint64_t refract_metal_device_get_wired_limit(RefractMetalDevice device);
+uint64_t refract_metal_device_set_wired_limit(RefractMetalDevice device, uint64_t limit_bytes);
 
 /* Command queue */
 RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device);
