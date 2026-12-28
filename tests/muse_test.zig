@@ -707,10 +707,11 @@ test "muse: High-Split-K (32-64 splits), single-CB global KV grow, Q4-G32 KV, an
     // 3. Packed multi-slot speculative verify (`verifyBatchSlots` + `verifyBatchSlotsGreedy`, variable lengths sum=18 > 16!)
     const ver_lens = [4]usize{ 4, 3, 6, 5 };
     const ver_flat = [_]u32{
-        1, 2, 3, 4,
-        10, 11, 12,
-        20, 21, 22, 23, 24, 25,
-        30, 31, 32, 33, 34,
+        1,  2,  3,  4,
+        10, 11, 12, 20,
+        21, 22, 23, 24,
+        25, 30, 31, 32,
+        33, 34,
     };
     const batch_ver_lgs = try gpu_sess.verifyBatchSlots(&slot_ids, &ver_flat, &ver_lens);
     var expected_ver_toks: [18]u32 = undefined;
@@ -4207,6 +4208,100 @@ test "MUSE-23: Linear/NAX wave-2 parity (SwiGLU-F16, Dual-FP16, LM-Head 64-col, 
             var pamax = try device.allocPrivate(64 * (ff_real / 256) * @sizeOf(f32));
             defer pamax.deinit();
 
+            inline for ([_]usize{ 64, 96, 128 }) |m_b| {
+                var w_dn = try device.allocPrivate(d_real * ff_real);
+                defer w_dn.deinit();
+                var s_dn = try device.allocPrivate(d_real * @sizeOf(f32));
+                defer s_dn.deinit();
+                var y_dn = try device.allocPrivate(128 * d_real * @sizeOf(f32));
+                defer y_dn.deinit();
+
+                var t_gu_sw: [5]f64 = undefined;
+                var t_gu_128: [5]f64 = undefined;
+                var t_dn_cur: [5]f64 = undefined;
+                var t_dn_128: [5]f64 = undefined;
+                for (0..7) |it| {
+                    const t0 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..4) |_| {
+                            try muse_k.encodeMatmulI8W8A8PcSwiglu64x128F16Out(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&s_gu), metal.BufferSlice.whole(&g_buf), m_b, ff_real, d_real, 0, ff_real);
+                            enc.memoryBarrier();
+                            try muse_k.encodeFwhtI8PcF16(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), m_b, ff_real, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_23_gu_sw");
+                    }
+                    const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 4000.0;
+
+                    const t1 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..4) |_| {
+                            try muse_k.encodeMatmulI8W8A8PcPrefillStacked4128x128Sg8(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&s_gu), metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), null, null, m_b, d_real, 2, .{ ff_real, ff_real, 0, 0 }, .{ 0, ff_real, 0, 0 }, false);
+                            enc.memoryBarrier();
+                            try muse_k.encodeSiluMulFwhtI8Pc(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), m_b, ff_real, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_23_gu_128");
+                    }
+                    const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 4000.0;
+
+                    const t2 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..4) |_| {
+                            if (m_b <= 64) {
+                                try muse_k.encodeMatmulI8W8A8PcNarrowFast(&enc, metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), metal.BufferSlice.whole(&w_dn), metal.BufferSlice.whole(&s_dn), null, metal.BufferSlice.whole(&y_dn), m_b, d_real, ff_real);
+                            } else {
+                                try int8_k.encodeMatmulI8W8A8Pc(&enc, metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), metal.BufferSlice.whole(&w_dn), metal.BufferSlice.whole(&s_dn), null, metal.BufferSlice.whole(&y_dn), m_b, d_real, ff_real);
+                            }
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_23_dn_cur");
+                    }
+                    const d2 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t2)) / 4000.0;
+
+                    const t3 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..4) |_| {
+                            try muse_k.encodeMatmulI8W8A8PcPrefill128x128Sg8(&enc, metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), metal.BufferSlice.whole(&w_dn), metal.BufferSlice.whole(&s_dn), null, metal.BufferSlice.whole(&y_dn), m_b, d_real, ff_real);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_23_dn_128");
+                    }
+                    const d3 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t3)) / 4000.0;
+
+                    if (it >= 2) {
+                        t_gu_sw[it - 2] = d0;
+                        t_gu_128[it - 2] = d1;
+                        t_dn_cur[it - 2] = d2;
+                        t_dn_128[it - 2] = d3;
+                    }
+                }
+                const mg_sw = median5(&t_gu_sw);
+                const mg_128 = median5(&t_gu_128);
+                const md_cur = median5(&t_dn_cur);
+                const md_128 = median5(&t_dn_128);
+                std.debug.print(
+                    "\n[MUSE-23 BATCH MLP M={d}] gu_swiglu64={d:.0}us gu_128x128={d:.0}us | dn_cur={d:.0}us dn_128x128={d:.0}us | 52L cur={d:.2}ms 128={d:.2}ms",
+                    .{ m_b, mg_sw, mg_128, md_cur, md_128, (mg_sw + md_cur) * 52.0 / 1000.0, (mg_128 + md_128) * 52.0 / 1000.0 },
+                );
+            }
+
             inline for ([_]usize{ 2048, 4096 }) |m_p| {
                 var t_old: [5]f64 = undefined;
                 var t_new: [5]f64 = undefined;
@@ -4475,6 +4570,381 @@ test "MUSE-23: Linear/NAX wave-2 parity (SwiGLU-F16, Dual-FP16, LM-Head 64-col, 
             }
             std.debug.print("\n", .{});
         }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "muse: Wave 3 greedy & creative exact prefix hits after Speculative Channel-Header Prefill and EMA-aware batch draft budget" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    // 1. EMA-aware batch draft budget & geometric cost-model check
+    {
+        const wants = [_]usize{ 15, 15, 15, 15, 15, 15, 15, 15 };
+        var out: [8]usize = undefined;
+
+        // 1a. Normal EMA (~3.5, and uneven 3.0..5.0) at B=8 stays <= 64 total rows AND k <= 7 (DFlash-2 b=8!)
+        const normal_w = [_]f32{ 3.5, 3.5, 3.5, 3.5, 3.5, 3.5, 3.5, 3.5 };
+        serve.muse_backend.allocateMuseBatchDraftBudget(&wants, &normal_w, serve.muse_backend.MAX_BATCH_VERIFY_ROWS - 8, &out);
+        var sum_norm: usize = 0;
+        for (out) |v| {
+            sum_norm += v;
+            try testing.expect(v <= 7);
+        }
+        try testing.expect(8 + sum_norm <= serve.muse_backend.BATCH_VERIFY_SOFT_ROW_BUDGET);
+        try testing.expectEqual(@as(usize, 56), sum_norm);
+
+        const uneven_norm_w = [_]f32{ 3.0, 3.5, 4.0, 5.0, 3.2, 3.8, 3.1, 4.5 };
+        serve.muse_backend.allocateMuseBatchDraftBudget(&wants, &uneven_norm_w, serve.muse_backend.MAX_BATCH_VERIFY_ROWS - 8, &out);
+        var sum_uneven: usize = 0;
+        for (out) |v| {
+            sum_uneven += v;
+            try testing.expect(v <= 7);
+        }
+        try testing.expect(8 + sum_uneven <= serve.muse_backend.BATCH_VERIFY_SOFT_ROW_BUDGET);
+
+        // 1b. High EMA (~10.0 >= 6.0) at B=8 expands > 64 up to MAX_BATCH_VERIFY_ROWS=128
+        const high_w = [_]f32{ 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0 };
+        serve.muse_backend.allocateMuseBatchDraftBudget(&wants, &high_w, serve.muse_backend.MAX_BATCH_VERIFY_ROWS - 8, &out);
+        var sum_high: usize = 0;
+        for (out) |v| {
+            sum_high += v;
+            try testing.expectEqual(@as(usize, 15), v);
+        }
+        try testing.expect(8 + sum_high > serve.muse_backend.BATCH_VERIFY_SOFT_ROW_BUDGET);
+        try testing.expectEqual(@as(usize, 128), 8 + sum_high);
+
+        // 1c. B=4 at normal EMA stays in 1 BM=64 tile with full K=15
+        const wants4 = [_]usize{ 15, 15, 15, 15 };
+        const norm4 = [_]f32{ 3.5, 3.5, 3.5, 3.5 };
+        var out4: [4]usize = undefined;
+        serve.muse_backend.allocateMuseBatchDraftBudget(&wants4, &norm4, serve.muse_backend.MAX_BATCH_VERIFY_ROWS - 4, &out4);
+        for (out4) |v| try testing.expectEqual(@as(usize, 15), v);
+
+        // 1d. Cost-model check using measured M5 Max step latencies (T(64)~97ms vs T(128)~125ms):
+        //     E[tok/step] = 1 + mu * (1 - p^k), p = mu / (1 + mu)
+        const rate = struct {
+            fn eval(mu: f64, k: usize, step_ms: f64) f64 {
+                const p = mu / (1.0 + mu);
+                const e_acc = mu * (1.0 - std.math.pow(f64, p, @as(f64, @floatFromInt(k))));
+                return (1.0 + e_acc) / step_ms;
+            }
+        }.eval;
+        try testing.expect(rate(3.5, 7, 97.0) > rate(3.5, 15, 125.0));
+        try testing.expect(rate(10.0, 15, 125.0) > rate(10.0, 7, 97.0));
+    }
+
+    // 2. Greedy & Creative exact prefix hits after Speculative Channel-Header Prefill
+    var cfg = try makeTinyMuseConfig(alloc, false);
+    defer cfg.deinit();
+
+    var host = try muse.MuseHostWeights.initSynthetic(alloc, cfg, 0x5EED_3A7E);
+    defer host.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try muse.rfrt_io.writeHostWeightsToRfrt(alloc, tmp.dir, io, "tiny_muse_wave3_exact.rfrt", &host);
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var gpu_w = try muse.MuseMetalWeights.uploadFromHost(alloc, &device, &host);
+        defer gpu_w.deinit();
+        var muse_k = try muse.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+
+        var sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 128,
+            .max_verify_tokens = 32,
+            .kv_format = .i8,
+        });
+        defer sess.deinit();
+
+        var engine = try serve.muse_backend.MuseServeEngine.create(
+            alloc,
+            &device,
+            tmp.dir,
+            io,
+            "tiny_muse_wave3_exact.rfrt",
+            .{
+                .max_context_tokens = 256,
+                .prefill_chunk = 64,
+                .kv_precision = .i8,
+                .draft_mode = .suffix,
+            },
+        );
+        defer engine.destroy();
+
+        const BurstCapture = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            first_burst_len: usize = 0,
+            push_calls: usize = 0,
+
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.push_calls == 0) self.first_burst_len = 1;
+                self.push_calls += 1;
+                try self.toks.append(self.alloc, tok);
+            }
+            fn pushBatch(ctx: *anyopaque, toks: []const u32, _: ?[]const refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.push_calls == 0) self.first_burst_len = toks.len;
+                self.push_calls += 1;
+                try self.toks.appendSlice(self.alloc, toks);
+            }
+        };
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var stopping = std.atomic.Value(bool).init(false);
+
+        // Prompt A (48 tokens >= 32 -> prefix-cacheable): compute greedy oracle first
+        var p_greedy: [48]u32 = undefined;
+        for (&p_greedy, 0..) |*t, i| t.* = @intCast((i * 5 + 7) % 90 + 1);
+        p_greedy[45] = 100;
+        p_greedy[46] = 101;
+        p_greedy[47] = 102;
+
+        sess.reset();
+        var ref_g: [10]u32 = undefined;
+        ref_g[0] = try sess.prefillChunkGreedy(&p_greedy);
+        for (1..ref_g.len) |i| ref_g[i] = try sess.stepGreedy(ref_g[i - 1]);
+
+        // Pre-confirm the 3-token channel header [ref_g[0], ref_g[1], ref_g[2]] so cold prefill
+        // runs Speculative Channel-Header Prefill (`used_spec_hdr == true`) with full acceptance!
+        engine.channel_header_cache.observeEmitted(&p_greedy, ref_g[0..3], cfg.vocab_size);
+        engine.channel_header_cache.observeEmitted(&p_greedy, ref_g[0..3], cfg.vocab_size);
+
+        // 2a. Cold greedy run with Speculative Channel-Header Prefill -> saves header_len >= 3!
+        var cg1 = BurstCapture{ .alloc = alloc };
+        defer cg1.toks.deinit(alloc);
+        const og1 = try engine.runRequest(.{
+            .prompt = &p_greedy,
+            .max_new_tokens = 10,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cg1), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 0), og1.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, &ref_g, cg1.toks.items);
+        const info_g = engine.exactPrefixSlotInfo(&p_greedy) orelse return error.TestUnexpectedResult;
+        try testing.expect(info_g.header_len >= 3);
+        try testing.expect(info_g.has_first_argmax);
+
+        // 2b. Warm live exact greedy repeat -> cached=48/48, first burst emits header + first visible token (>= 4)!
+        var cg2 = BurstCapture{ .alloc = alloc };
+        defer cg2.toks.deinit(alloc);
+        const og2 = try engine.runRequest(.{
+            .prompt = &p_greedy,
+            .max_new_tokens = 10,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cg2), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p_greedy.len, og2.cached_prompt_tokens);
+        try testing.expect(cg2.first_burst_len >= 4);
+        try testing.expectEqualSlices(u32, &ref_g, cg2.toks.items);
+
+        // 2c. Prompt B (48 tokens): cold CREATIVE run with Speculative Channel-Header Prefill
+        //     (`prefillChunkVerifyTopKWithSumExp` -> has_first_logits=false, has_first_top64=true, header_top64 valid!)
+        var p_creative: [48]u32 = undefined;
+        for (&p_creative, 0..) |*t, i| t.* = @intCast((i * 11 + 13) % 90 + 1);
+        p_creative[45] = 103;
+        p_creative[46] = 104;
+        p_creative[47] = 105;
+
+        // Compute exact W8A8 argmax header for p_creative (so synthetic d=256 weights have no M=1 vs W8A8 near-tie)
+        var ref_c_hdr: [4]u32 = undefined;
+        {
+            var probe_buf: [p_creative.len + 3]u32 = undefined;
+            @memcpy(probe_buf[0..p_creative.len], &p_creative);
+            sess.reset();
+            ref_c_hdr[0] = try sess.prefillChunkGreedy(&p_creative);
+            probe_buf[p_creative.len] = ref_c_hdr[0];
+            sess.reset();
+            ref_c_hdr[1] = (try sess.prefillChunkVerifyGreedy(probe_buf[0 .. p_creative.len + 1], 2))[1];
+            probe_buf[p_creative.len + 1] = ref_c_hdr[1];
+            sess.reset();
+            ref_c_hdr[2] = (try sess.prefillChunkVerifyGreedy(probe_buf[0 .. p_creative.len + 2], 3))[2];
+            probe_buf[p_creative.len + 2] = ref_c_hdr[2];
+            sess.reset();
+            ref_c_hdr[3] = (try sess.prefillChunkVerifyGreedy(probe_buf[0 .. p_creative.len + 3], 4))[3];
+        }
+
+        engine.channel_header_cache.observeEmitted(&p_creative, ref_c_hdr[0..3], cfg.vocab_size);
+        engine.channel_header_cache.observeEmitted(&p_creative, ref_c_hdr[0..3], cfg.vocab_size);
+
+        // Sharp stochastic temperature with top_p < 1.0 (fast_stoch_sumexp_req) concentrates mass
+        // on the W8A8 top-1 token so all 3 speculative header tokens accept and replay deterministically
+        const creative_samp = refract.generation.SamplingConfig{
+            .mode = .stochastic,
+            .temperature = 1e-5,
+            .top_p = 0.9,
+            .min_p = 0.0,
+            .seed = 0,
+        };
+        var cc1 = BurstCapture{ .alloc = alloc };
+        defer cc1.toks.deinit(alloc);
+        const oc1 = try engine.runRequest(.{
+            .prompt = &p_creative,
+            .max_new_tokens = 10,
+            .sampling = creative_samp,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cc1), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 0), oc1.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 10), cc1.toks.items.len);
+
+        const info_c = engine.exactPrefixSlotInfo(&p_creative) orelse return error.TestUnexpectedResult;
+        try testing.expect(!info_c.has_first_logits); // proved zero-extra-GPU-work TopK+SumExp path!
+        try testing.expect(info_c.has_first_top64);
+        try testing.expect(info_c.header_len >= 3);
+        try testing.expectEqual(info_c.header_len, info_c.header_top64_valid_count);
+
+        // 2d. Warm exact creative repeat -> cached=48/48 (NOT 47/48!), first burst emits header + visible token (>= 4)!
+        var cc2 = BurstCapture{ .alloc = alloc };
+        defer cc2.toks.deinit(alloc);
+        const oc2 = try engine.runRequest(.{
+            .prompt = &p_creative,
+            .max_new_tokens = 10,
+            .sampling = creative_samp,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cc2), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p_creative.len, oc2.cached_prompt_tokens);
+        try testing.expectEqual(info_c.header_len + 1, cc2.first_burst_len);
+        try testing.expectEqualSlices(u32, &ref_c_hdr, cc2.toks.items[0..4]);
+        try testing.expectEqual(@as(usize, 10), cc2.toks.items.len);
+
+        // 2d-bis. High-entropy creative sampling (T=0.8, top_p=0.9, min_p=0.05) on flat synthetic logits
+        //         genuinely spills past top-64 -> first_top64 is populated, top_k=16 matches exact=true (48/48),
+        //         while spilling top_p/min_p cleanly falls back to non-exact (47/48)!
+        var p_creative_hi: [48]u32 = undefined;
+        for (&p_creative_hi, 0..) |*t, i| t.* = @intCast((i * 13 + 17) % 90 + 1);
+        p_creative_hi[45] = 103;
+        p_creative_hi[46] = 104;
+        p_creative_hi[47] = 105;
+        const creative_hi_samp = refract.generation.SamplingConfig{
+            .mode = .stochastic,
+            .temperature = 0.8,
+            .top_p = 0.9,
+            .min_p = 0.05,
+            .seed = 0,
+        };
+        var chi1 = BurstCapture{ .alloc = alloc };
+        defer chi1.toks.deinit(alloc);
+        const ochi1 = try engine.runRequest(.{
+            .prompt = &p_creative_hi,
+            .max_new_tokens = 6,
+            .sampling = creative_hi_samp,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&chi1), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 0), ochi1.cached_prompt_tokens);
+        const info_chi = engine.exactPrefixSlotInfo(&p_creative_hi) orelse return error.TestUnexpectedResult;
+        try testing.expect(!info_chi.has_first_logits);
+        try testing.expect(info_chi.has_first_top64);
+
+        // Top-K <= 64 at T=0.8 fits inside first_top64 -> exact hit (48/48)!
+        var chi_tk = BurstCapture{ .alloc = alloc };
+        defer chi_tk.toks.deinit(alloc);
+        const ochi_tk = try engine.runRequest(.{
+            .prompt = &p_creative_hi,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .stochastic, .temperature = 0.8, .top_k = 16, .top_p = 0.9, .min_p = 0.05, .seed = 0 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&chi_tk), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p_creative_hi.len, ochi_tk.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 6), chi_tk.toks.items.len);
+
+        // Flat synthetic logits at T=0.8, top_k=null spill past top-64 -> clean non-exact fallback (47/48)!
+        var chi2 = BurstCapture{ .alloc = alloc };
+        defer chi2.toks.deinit(alloc);
+        const ochi2 = try engine.runRequest(.{
+            .prompt = &p_creative_hi,
+            .max_new_tokens = 6,
+            .sampling = creative_hi_samp,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&chi2), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p_creative_hi.len - 1, ochi2.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 6), chi2.toks.items.len);
+
+        // 2e. Non-live exact greedy repeat of Prompt A (restored from snapshot after Prompt B displaced live KV!)
+        var cg3 = BurstCapture{ .alloc = alloc };
+        defer cg3.toks.deinit(alloc);
+        const og3 = try engine.runRequest(.{
+            .prompt = &p_greedy,
+            .max_new_tokens = 10,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cg3), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p_greedy.len, og3.cached_prompt_tokens);
+        try testing.expect(cg3.first_burst_len >= 4);
+        try testing.expectEqualSlices(u32, &ref_g, cg3.toks.items);
+
+        // 2f. Cross-mode exact greedy hit on the creatively-populated Prompt B slot -> exact hit + oracle parity!
+        var cc_g = BurstCapture{ .alloc = alloc };
+        defer cc_g.toks.deinit(alloc);
+        const oc_g = try engine.runRequest(.{
+            .prompt = &p_creative,
+            .max_new_tokens = 10,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cc_g), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p_creative.len, oc_g.cached_prompt_tokens);
+        try testing.expect(cc_g.first_burst_len >= 4);
+        try testing.expectEqualSlices(u32, &ref_c_hdr, cc_g.toks.items[0..4]);
+
+        // 2g. Request requiring full first_logits (penalties) on top64-only Prompt B slot falls back cleanly to prompt.len - 1!
+        var cc_pen = BurstCapture{ .alloc = alloc };
+        defer cc_pen.toks.deinit(alloc);
+        const oc_pen = try engine.runRequest(.{
+            .prompt = &p_creative,
+            .max_new_tokens = 4,
+            .sampling = .{ .mode = .stochastic, .temperature = 0.8, .top_p = 0.9, .repetition_penalty = 1.15, .seed = 0 },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cc_pen), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(p_creative.len - 1, oc_pen.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 4), cc_pen.toks.items.len);
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
