@@ -3627,3 +3627,190 @@ test "MUSE-22: Attention/SWA/NoPE/RoPE/Batch-Descriptor parity & M5 Max microben
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "muse: MAX_BATCH_VERIFY_ROWS=128 prefillBatchSlotsGreedy, verifyBatchSlotsGreedy, and Speculative Channel-Header Prefill parity" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var cfg = try makeTinyMuseConfig(alloc, false);
+    defer cfg.deinit();
+
+    var host = try muse.MuseHostWeights.initSynthetic(alloc, cfg, 0x5EED_B128);
+    defer host.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try muse.rfrt_io.writeHostWeightsToRfrt(alloc, tmp.dir, io, "tiny_muse_spec_batch128.rfrt", &host);
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var gpu_w = try muse.MuseMetalWeights.uploadFromHost(alloc, &device, &host);
+        defer gpu_w.deinit();
+        var muse_k = try muse.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+
+        try testing.expectEqual(@as(usize, 128), muse.MuseMetalSession.MAX_BATCH_VERIFY_ROWS);
+
+        var sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 128,
+            .max_verify_tokens = 32,
+            .kv_format = .i8,
+        });
+        defer sess.deinit();
+
+        // 1. Verify prefillChunkVerifyGreedy matches exact sequential prefillChunkGreedy + stepGreedy
+        //    for BOTH exact-hit AND partial-mismatch speculative channel headers!
+        const prompt = [_]u32{ 4, 9, 15, 22, 31, 45, 58, 63, 71, 82, 95, 104 };
+        const ref_t0 = try sess.prefillChunkGreedy(&prompt);
+        const ref_t1 = try sess.stepGreedy(ref_t0);
+        const ref_t2 = try sess.stepGreedy(ref_t1);
+        const ref_t3 = try sess.stepGreedy(ref_t2);
+        const ref_t4 = try sess.stepGreedy(ref_t3);
+
+        // 1a. Full speculative channel-header HIT (H=3 -> emits t0..t3 in ONE target pass!)
+        sess.reset();
+        var hit_buf: [prompt.len + 3]u32 = undefined;
+        @memcpy(hit_buf[0..prompt.len], &prompt);
+        hit_buf[prompt.len + 0] = ref_t0;
+        hit_buf[prompt.len + 1] = ref_t1;
+        hit_buf[prompt.len + 2] = ref_t2;
+        const hit_out = try sess.prefillChunkVerifyGreedy(&hit_buf, 4);
+        try testing.expectEqual(ref_t0, hit_out[0]);
+        try testing.expectEqual(ref_t1, hit_out[1]);
+        try testing.expectEqual(ref_t2, hit_out[2]);
+        try testing.expectEqual(ref_t3, hit_out[3]);
+        const after_hit_t4 = try sess.stepGreedy(ref_t3);
+        try testing.expectEqual(ref_t4, after_hit_t4);
+
+        // 1b. Speculative header MISMATCH at index 1 -> O(1) rollback produces bit-exact ref_t2!
+        sess.reset();
+        var mis_buf: [prompt.len + 3]u32 = undefined;
+        @memcpy(mis_buf[0..prompt.len], &prompt);
+        mis_buf[prompt.len + 0] = ref_t0;
+        mis_buf[prompt.len + 1] = (ref_t1 + 7) % 100 + 1;
+        mis_buf[prompt.len + 2] = 5;
+        const mis_out = try sess.prefillChunkVerifyGreedy(&mis_buf, 4);
+        try testing.expectEqual(ref_t0, mis_out[0]);
+        try testing.expectEqual(ref_t1, mis_out[1]);
+        sess.rollbackTo(prompt.len + 1);
+        try testing.expectEqual(ref_t2, try sess.stepGreedy(ref_t1));
+
+        // 1c. Verify prefillChunkVerifyTopKWithSumExp produces valid top-1 matching greedy argmax
+        sess.reset();
+        const tks = try sess.prefillChunkVerifyTopKWithSumExp(&hit_buf, 4, 16, 1.0);
+        try testing.expectEqual(ref_t0, tks.ids[0]);
+        try testing.expectEqual(ref_t1, tks.ids[16]);
+        try testing.expectEqual(ref_t2, tks.ids[32]);
+        try testing.expectEqual(ref_t3, tks.ids[48]);
+
+        // 2. Verify B=8 x 16 = 128 rows (`MAX_BATCH_VERIFY_ROWS = 128`) in `prefillBatchSlotsGreedy`
+        //    and `verifyBatchSlotsGreedy` matches single-stream oracle bit-for-bit!
+        const slot_ids = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        for (slot_ids) |si| try sess.resetBatchSlot(si);
+        var flat_pre: [8 * 12]u32 = undefined;
+        var pre_lens: [8]usize = @splat(12);
+        var comp_lg: [8]bool = @splat(true);
+        for (0..8) |bi| @memcpy(flat_pre[bi * 12 ..][0..12], &prompt);
+        const batch_t0 = try sess.prefillBatchSlotsGreedy(&slot_ids, &flat_pre, &pre_lens, &comp_lg);
+        try testing.expectEqual(@as(usize, 8), batch_t0.len);
+        for (batch_t0) |t0| try testing.expectEqual(ref_t0, t0);
+
+        // Verify 8 x 16 = 128 rows in ONE verifyBatchSlotsGreedy sweep!
+        var flat_v: [128]u32 = undefined;
+        var v_lens: [8]usize = @splat(16);
+        for (0..8) |bi| {
+            flat_v[bi * 16 + 0] = ref_t0;
+            flat_v[bi * 16 + 1] = ref_t1;
+            flat_v[bi * 16 + 2] = ref_t2;
+            flat_v[bi * 16 + 3] = ref_t3;
+            for (4..16) |k| flat_v[bi * 16 + k] = @intCast((k * 3 + bi) % 100 + 1);
+        }
+        const batch_v = try sess.verifyBatchSlotsGreedy(&slot_ids, &flat_v, &v_lens);
+        try testing.expectEqual(@as(usize, 128), batch_v.len);
+        for (0..8) |bi| {
+            try testing.expectEqual(ref_t1, batch_v[bi * 16 + 0]);
+            try testing.expectEqual(ref_t2, batch_v[bi * 16 + 1]);
+            try testing.expectEqual(ref_t3, batch_v[bi * 16 + 2]);
+            try testing.expectEqual(ref_t4, batch_v[bi * 16 + 3]);
+        }
+        for (slot_ids) |si| sess.releaseBatchSlot(si);
+
+        // 3. End-to-end engine test: speculative channel-header prefill + coalesced batch restore/save
+        var engine = try serve.muse_backend.MuseServeEngine.create(
+            alloc,
+            &device,
+            tmp.dir,
+            io,
+            "tiny_muse_spec_batch128.rfrt",
+            .{
+                .max_context_tokens = 256,
+                .prefill_chunk = 64,
+                .kv_precision = .i8,
+                .draft_mode = .suffix,
+            },
+        );
+        defer engine.destroy();
+
+        const Capture = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var stopping = std.atomic.Value(bool).init(false);
+
+        // Run two identical-tail prompts so LearnedChannelHeaderCache confirms a header, then verify
+        // a 3rd prompt sharing that tail produces exact bit-for-bit greedy parity!
+        const p_a = [_]u32{ 5, 11, 17, 23, 29, 35, 41, 47, 53, 59, 100, 101, 102 };
+        const p_b = [_]u32{ 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 100, 101, 102 };
+
+        var cap_a = Capture{ .alloc = alloc };
+        defer cap_a.toks.deinit(alloc);
+        _ = try engine.runRequest(.{
+            .prompt = &p_a,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cap_a), .push_fn = Capture.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 8), cap_a.toks.items.len);
+
+        // Pre-confirm a mismatched header for tail [100, 101, 102] to exercise rollback parity in runRequest!
+        engine.channel_header_cache.observeEmitted(&p_b, &[_]u32{ 1, 2, 3, 4 }, cfg.vocab_size);
+        engine.channel_header_cache.observeEmitted(&p_b, &[_]u32{ 1, 2, 3, 4 }, cfg.vocab_size);
+
+        var cap_b = Capture{ .alloc = alloc };
+        defer cap_b.toks.deinit(alloc);
+        _ = try engine.runRequest(.{
+            .prompt = &p_b,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stopping,
+            .emitter = .{ .ctx = @ptrCast(&cap_b), .push_fn = Capture.push },
+            .io = io,
+        }, &.{});
+        try testing.expectEqual(@as(usize, 8), cap_b.toks.items.len);
+
+        // Compare against pure session oracle on p_b
+        sess.reset();
+        var expected_b: [8]u32 = undefined;
+        expected_b[0] = try sess.prefillChunkGreedy(&p_b);
+        for (1..8) |i| expected_b[i] = try sess.stepGreedy(expected_b[i - 1]);
+        try testing.expectEqualSlices(u32, &expected_b, cap_b.toks.items);
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

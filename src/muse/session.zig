@@ -437,7 +437,7 @@ const BatchSlotState = struct {
 
 pub const MuseMetalSession = struct {
     pub const MAX_BATCH_SLOTS: usize = 8;
-    pub const MAX_BATCH_VERIFY_ROWS: usize = 64;
+    pub const MAX_BATCH_VERIFY_ROWS: usize = 128;
 
     allocator: std.mem.Allocator,
     device: *Device,
@@ -1593,7 +1593,7 @@ pub const MuseMetalSession = struct {
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
         const can_single_silu = (m >= 32 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
-        const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) 64 else 16;
+        const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) self.max_batch_verify_rows else 16;
         const want_fused_lm_argmax = (post_op == .argmax and
             compute_logits_rows > 0 and
             compute_logits_rows <= max_fused_lm_rows and
@@ -2547,7 +2547,7 @@ pub const MuseMetalSession = struct {
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
         const can_single_silu = (total_m >= 32 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
-        const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) 64 else 16;
+        const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) self.max_batch_verify_rows else 16;
         const want_fused_lm_argmax = (post_op == .argmax and
             compute_logits_rows > 0 and
             compute_logits_rows <= max_fused_lm_rows and
@@ -3597,6 +3597,67 @@ pub const MuseMetalSession = struct {
         return (try self.argmax_out_buf.asSliceConst(u32))[0];
     }
 
+    /// Prefills `tokens` and computes fused GPU argmax for the final `verify_rows` positions in ONE pass
+    /// (for lossless greedy Speculative Channel-Header Prefill).
+    pub fn prefillChunkVerifyGreedy(
+        self: *MuseMetalSession,
+        tokens: []const u32,
+        verify_rows: usize,
+    ) ![]const u32 {
+        if (verify_rows == 0 or verify_rows > tokens.len or verify_rows > self.max_batch_verify_rows) {
+            return error.InvalidConfig;
+        }
+        try self.runChunkForKv(self.kv, &self.pos, tokens, verify_rows, .argmax, self.num_tap_layers > 0, null, null, 0);
+        return (try self.argmax_out_buf.asSliceConst(u32))[0..verify_rows];
+    }
+
+    /// Prefills `tokens` and computes GPU Split-V Top-K + full-vocab `sum_exp` for the final
+    /// `verify_rows` positions in ONE pass (for lossless stochastic Speculative Channel-Header Prefill).
+    pub fn prefillChunkVerifyTopKWithSumExp(
+        self: *MuseMetalSession,
+        tokens: []const u32,
+        verify_rows: usize,
+        top_k: usize,
+        temperature: f32,
+    ) !VerifyTopKStatsResult {
+        if (verify_rows == 0 or verify_rows > tokens.len or verify_rows > self.max_batch_verify_rows) {
+            return error.InvalidConfig;
+        }
+        if (top_k == 0 or top_k > metal_kernels.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        if (!std.math.isFinite(temperature) or temperature <= 0.0) return error.InvalidConfig;
+        try self.ensureVerifyTopKBuffers();
+        const tb = &self.verify_topk_bufs.?;
+        try self.runChunkForKv(
+            self.kv,
+            &self.pos,
+            tokens,
+            verify_rows,
+            .{ .topk_stats = .{
+                .top_k = top_k,
+                .inv_temp = 1.0 / temperature,
+                .apply_penalties = false,
+                .num_base_pen = 0,
+                .num_draft_pen = 0,
+                .rep_penalty = 1.0,
+                .pres_penalty = 0.0,
+                .freq_penalty = 0.0,
+            } },
+            self.num_tap_layers > 0,
+            null,
+            null,
+            0,
+        );
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. verify_rows * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. verify_rows * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..verify_rows],
+            .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..verify_rows],
+            .logits = (try self.logits_buf.asSliceConst(f32))[0 .. verify_rows * self.weights.config.vocab_size],
+            .top_k = top_k,
+            .raw_logits_unscaled = (self.weights.config.output_multiplier > 0.0),
+        };
+    }
+
     pub fn prefillSlotChunk(self: *MuseMetalSession, slot_idx: usize, tokens: []const u32, compute_logits: bool) !?[]const f32 {
         const sl = try self.ensureBatchSlot(slot_idx);
         if (!sl.active) return error.InvalidConfig;
@@ -3626,6 +3687,29 @@ pub const MuseMetalSession = struct {
         );
         if (n_logits == 0) return &.{};
         return (try self.logits_buf.asSliceConst(f32))[0 .. n_logits * self.weights.config.vocab_size];
+    }
+
+    /// Packed multi-slot greedy prefill (`B in 1..MAX_BATCH_SLOTS`, `sum(lens) <= max_batch`):
+    /// Uses fused zero-DRAM-logits `lm_head_argmax` for completing slots, returning `[n_logits]`
+    /// GPU argmax token IDs in order of slots with `compute_logits[bi] == true`.
+    pub fn prefillBatchSlotsGreedy(
+        self: *MuseMetalSession,
+        slot_indices: []const usize,
+        tokens_flat: []const u32,
+        lens: []const usize,
+        compute_logits: []const bool,
+    ) ![]const u32 {
+        const n_logits = try self.runBatchInternal(
+            slot_indices,
+            tokens_flat,
+            lens,
+            .selected_last_per_slot,
+            compute_logits,
+            .argmax,
+            self.num_tap_layers > 0,
+        );
+        if (n_logits == 0) return &.{};
+        return (try self.argmax_out_buf.asSliceConst(u32))[0..n_logits];
     }
 
     /// True continuous batched decode (`B in 1..MAX_BATCH_SLOTS`, 1 token/slot):
