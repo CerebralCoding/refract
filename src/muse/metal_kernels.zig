@@ -126,6 +126,39 @@ const MuseW8A8NarrowStacked4Params = extern struct {
     _pad2: u32 = 0,
 };
 
+const MuseSwigluPrefillParams = extern struct {
+    m: u32,
+    ff: u32,
+    k: u32,
+    gate_scale_offset: u32,
+    up_scale_offset: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const MuseLmHeadTopKStatsParams = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    num_tiles_n: u32,
+    flags: u32 = 0,
+    inv_temp: f32 = 1.0,
+    output_mult: f32 = 1.0,
+    softcap: f32 = 0.0,
+};
+
+const MuseTopKFromTilesStatsParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    top_k: u32,
+    num_tiles_n: u32,
+    tile_n: u32,
+    inv_temp: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 const MuseSiluFwhtParams = extern struct {
     seq_len: u32,
     dim: u32,
@@ -403,10 +436,19 @@ pub const MuseKernelLib = struct {
     matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4: ?Pipeline,
     matmul_i8_w8a8_nax_pc_prefill_128x128_sg8: ?Pipeline,
     matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_swiglu_64x128_f16out: ?Pipeline,
     lm_head_argmax_splitk_16x32_sg8: ?Pipeline,
-    lm_head_argmax_32x32_sg1: ?Pipeline,
-    lm_head_argmax_64x32_sg2: ?Pipeline,
+    lm_head_argmax_32x64_sg1: ?Pipeline,
+    lm_head_argmax_64x64_sg2: ?Pipeline,
+    lm_head_argmax_dualfp16_16x32_sg8: ?Pipeline,
+    lm_head_argmax_dualfp16_16x32_sg4: ?Pipeline,
+    lm_head_topk_stats_dualfp16_16x32_sg8: ?Pipeline,
+    lm_head_topk_stats_dualfp16_16x32_sg4: ?Pipeline,
+    lm_head_topk_stats_w8a8_16x32_sg8: ?Pipeline,
+    lm_head_topk_stats_w8a8_32x64_sg1: ?Pipeline,
+    lm_head_topk_stats_w8a8_64x64_sg2: ?Pipeline,
     silu_mul_fwht_i8_pc: Pipeline,
+    fwht_i8_pc_f16: Pipeline,
     sdpa_reduce_gate_fwht_f32: Pipeline,
     sdpa_reduce_gate_fwht_i8_pc: Pipeline,
     sdpa_reduce_gate_fwht_stage1_f32: Pipeline,
@@ -416,10 +458,14 @@ pub const MuseKernelLib = struct {
     sdpa_reduce_gate_fwht_stage1_f16: Pipeline,
     sdpa_reduce_gate_fwht_i8_batch_f16: Pipeline,
     sdpa_reduce_gate_fwht_f32_batch_f16: Pipeline,
+    sdpa_reduce_gate_fwht_dualfp16_from_f16: Pipeline,
+    sdpa_reduce_gate_fwht_dualfp16_batch_f16: Pipeline,
     fwht_quantize_i8_pc_f16: Pipeline,
     quantize_rot_i8_pc_from_amax: Pipeline,
+    sdpa_reduce_gate_fwht_dualfp16: Pipeline,
     post_norm_res_pre_norm_rot_f32: Pipeline,
     post_norm_res_pre_norm_i8_pc: Pipeline,
+    post_norm_res_pre_norm_dualfp16: Pipeline,
     argmax_rows_f32: Pipeline,
     argmax_rows_splitv_stage1_f32: Pipeline,
     argmax_rows_splitv_stage2_f32: Pipeline,
@@ -448,6 +494,7 @@ pub const MuseKernelLib = struct {
     topk_splitv_stage2_f32: Pipeline,
     topk_splitv_stats_stage1_f32: Pipeline,
     topk_splitv_stats_stage2_f32: Pipeline,
+    topk_from_tiles_stats_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!MuseKernelLib {
         var lib = try device.loadLibraryFromData(MUSE_GLIMMER_METALLIB_BYTES);
@@ -533,10 +580,19 @@ pub const MuseKernelLib = struct {
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8, .enabled = supports_nax },
             .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32", .dst_opt = &self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_matmul_i8_w8a8_nax_pc_swiglu_64x128_f16out", .dst_opt = &self.matmul_i8_w8a8_nax_pc_swiglu_64x128_f16out, .enabled = supports_nax },
             .{ .fn_name = "muse_lm_head_argmax_splitk_16x32_sg8_f32", .dst_opt = &self.lm_head_argmax_splitk_16x32_sg8, .enabled = supports_nax },
-            .{ .fn_name = "muse_lm_head_argmax_32x32_sg1_f32", .dst_opt = &self.lm_head_argmax_32x32_sg1, .enabled = supports_nax },
-            .{ .fn_name = "muse_lm_head_argmax_64x32_sg2_f32", .dst_opt = &self.lm_head_argmax_64x32_sg2, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_argmax_32x64_sg1_f32", .dst_opt = &self.lm_head_argmax_32x64_sg1, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_argmax_64x64_sg2_f32", .dst_opt = &self.lm_head_argmax_64x64_sg2, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_argmax_dualfp16_16x32_sg8_f32", .dst_opt = &self.lm_head_argmax_dualfp16_16x32_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_argmax_dualfp16_16x32_sg4_f32", .dst_opt = &self.lm_head_argmax_dualfp16_16x32_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_topk_stats_dualfp16_16x32_sg8_f32", .dst_opt = &self.lm_head_topk_stats_dualfp16_16x32_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_topk_stats_dualfp16_16x32_sg4_f32", .dst_opt = &self.lm_head_topk_stats_dualfp16_16x32_sg4, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_topk_stats_w8a8_16x32_sg8_f32", .dst_opt = &self.lm_head_topk_stats_w8a8_16x32_sg8, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_topk_stats_w8a8_32x64_sg1_f32", .dst_opt = &self.lm_head_topk_stats_w8a8_32x64_sg1, .enabled = supports_nax },
+            .{ .fn_name = "muse_lm_head_topk_stats_w8a8_64x64_sg2_f32", .dst_opt = &self.lm_head_topk_stats_w8a8_64x64_sg2, .enabled = supports_nax },
             .{ .fn_name = "muse_silu_mul_fwht_i8_pc", .dst_req = &self.silu_mul_fwht_i8_pc },
+            .{ .fn_name = "muse_fwht_i8_pc_f16", .dst_req = &self.fwht_i8_pc_f16 },
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_f32", .dst_req = &self.sdpa_reduce_gate_fwht_f32 },
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_i8_pc", .dst_req = &self.sdpa_reduce_gate_fwht_i8_pc },
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_stage1_f32", .dst_req = &self.sdpa_reduce_gate_fwht_stage1_f32 },
@@ -546,10 +602,14 @@ pub const MuseKernelLib = struct {
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_stage1_f16", .dst_req = &self.sdpa_reduce_gate_fwht_stage1_f16 },
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_i8_batch_f16", .dst_req = &self.sdpa_reduce_gate_fwht_i8_batch_f16 },
             .{ .fn_name = "muse_sdpa_reduce_gate_fwht_f32_batch_f16", .dst_req = &self.sdpa_reduce_gate_fwht_f32_batch_f16 },
+            .{ .fn_name = "muse_sdpa_reduce_gate_fwht_dualfp16_from_f16", .dst_req = &self.sdpa_reduce_gate_fwht_dualfp16_from_f16 },
+            .{ .fn_name = "muse_sdpa_reduce_gate_fwht_dualfp16_batch_f16", .dst_req = &self.sdpa_reduce_gate_fwht_dualfp16_batch_f16 },
             .{ .fn_name = "muse_fwht_quantize_i8_pc_f16", .dst_req = &self.fwht_quantize_i8_pc_f16 },
             .{ .fn_name = "muse_quantize_rot_i8_pc_from_amax", .dst_req = &self.quantize_rot_i8_pc_from_amax },
+            .{ .fn_name = "muse_sdpa_reduce_gate_fwht_dualfp16", .dst_req = &self.sdpa_reduce_gate_fwht_dualfp16 },
             .{ .fn_name = "muse_post_norm_res_pre_norm_rot_f32", .dst_req = &self.post_norm_res_pre_norm_rot_f32 },
             .{ .fn_name = "muse_post_norm_res_pre_norm_i8_pc", .dst_req = &self.post_norm_res_pre_norm_i8_pc },
+            .{ .fn_name = "muse_post_norm_res_pre_norm_dualfp16", .dst_req = &self.post_norm_res_pre_norm_dualfp16 },
             .{ .fn_name = "muse_argmax_rows_f32", .dst_req = &self.argmax_rows_f32 },
             .{ .fn_name = "muse_argmax_rows_splitv_stage1_f32", .dst_req = &self.argmax_rows_splitv_stage1_f32 },
             .{ .fn_name = "muse_argmax_rows_splitv_stage2_f32", .dst_req = &self.argmax_rows_splitv_stage2_f32 },
@@ -578,6 +638,7 @@ pub const MuseKernelLib = struct {
             .{ .fn_name = "muse_topk_splitv_stage2_f32", .dst_req = &self.topk_splitv_stage2_f32 },
             .{ .fn_name = "muse_topk_splitv_stats_stage1_f32", .dst_req = &self.topk_splitv_stats_stage1_f32 },
             .{ .fn_name = "muse_topk_splitv_stats_stage2_f32", .dst_req = &self.topk_splitv_stats_stage2_f32 },
+            .{ .fn_name = "muse_topk_from_tiles_stats_f32", .dst_req = &self.topk_from_tiles_stats_f32 },
         };
 
         try Pipeline.initManyParallel(device, &self.library, &jobs);
@@ -585,6 +646,7 @@ pub const MuseKernelLib = struct {
     }
 
     pub fn deinit(self: *MuseKernelLib) void {
+        self.topk_from_tiles_stats_f32.deinit();
         self.topk_splitv_stats_stage2_f32.deinit();
         self.topk_splitv_stats_stage1_f32.deinit();
         self.topk_splitv_stage2_f32.deinit();
@@ -613,10 +675,14 @@ pub const MuseKernelLib = struct {
         self.argmax_rows_splitv_stage2_f32.deinit();
         self.argmax_rows_splitv_stage1_f32.deinit();
         self.argmax_rows_f32.deinit();
+        self.post_norm_res_pre_norm_dualfp16.deinit();
         self.post_norm_res_pre_norm_i8_pc.deinit();
         self.post_norm_res_pre_norm_rot_f32.deinit();
+        self.sdpa_reduce_gate_fwht_dualfp16.deinit();
         self.quantize_rot_i8_pc_from_amax.deinit();
         self.fwht_quantize_i8_pc_f16.deinit();
+        self.sdpa_reduce_gate_fwht_dualfp16_batch_f16.deinit();
+        self.sdpa_reduce_gate_fwht_dualfp16_from_f16.deinit();
         self.sdpa_reduce_gate_fwht_f32_batch_f16.deinit();
         self.sdpa_reduce_gate_fwht_i8_batch_f16.deinit();
         self.sdpa_reduce_gate_fwht_stage1_f16.deinit();
@@ -626,10 +692,19 @@ pub const MuseKernelLib = struct {
         self.sdpa_reduce_gate_fwht_stage1_f32.deinit();
         self.sdpa_reduce_gate_fwht_i8_pc.deinit();
         self.sdpa_reduce_gate_fwht_f32.deinit();
+        self.fwht_i8_pc_f16.deinit();
         self.silu_mul_fwht_i8_pc.deinit();
-        if (self.lm_head_argmax_64x32_sg2) |*p| p.deinit();
-        if (self.lm_head_argmax_32x32_sg1) |*p| p.deinit();
+        if (self.lm_head_topk_stats_w8a8_64x64_sg2) |*p| p.deinit();
+        if (self.lm_head_topk_stats_w8a8_32x64_sg1) |*p| p.deinit();
+        if (self.lm_head_topk_stats_w8a8_16x32_sg8) |*p| p.deinit();
+        if (self.lm_head_topk_stats_dualfp16_16x32_sg4) |*p| p.deinit();
+        if (self.lm_head_topk_stats_dualfp16_16x32_sg8) |*p| p.deinit();
+        if (self.lm_head_argmax_dualfp16_16x32_sg4) |*p| p.deinit();
+        if (self.lm_head_argmax_dualfp16_16x32_sg8) |*p| p.deinit();
+        if (self.lm_head_argmax_64x64_sg2) |*p| p.deinit();
+        if (self.lm_head_argmax_32x64_sg1) |*p| p.deinit();
         if (self.lm_head_argmax_splitk_16x32_sg8) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_swiglu_64x128_f16out) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_prefill_128x128_sg8) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_stacked4_64x32_k2_sg4) |*p| p.deinit();
@@ -1206,14 +1281,38 @@ pub const MuseKernelLib = struct {
             self.matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8 != null;
     }
 
+    pub fn hasMatmulSwiglu64x128F16Out(self: *const MuseKernelLib) bool {
+        return self.matmul_i8_w8a8_nax_pc_swiglu_64x128_f16out != null;
+    }
+
     pub fn hasLmHeadArgmaxSplitK(self: *const MuseKernelLib) bool {
         return self.lm_head_argmax_splitk_16x32_sg8 != null;
     }
 
     pub fn hasLmHeadArgmaxSplitKM64(self: *const MuseKernelLib) bool {
         return self.lm_head_argmax_splitk_16x32_sg8 != null and
-            self.lm_head_argmax_32x32_sg1 != null and
-            self.lm_head_argmax_64x32_sg2 != null;
+            self.lm_head_argmax_32x64_sg1 != null and
+            self.lm_head_argmax_64x64_sg2 != null;
+    }
+
+    pub fn hasLmHeadArgmaxDualFp16(self: *const MuseKernelLib) bool {
+        return self.lm_head_argmax_dualfp16_16x32_sg8 != null and
+            self.lm_head_argmax_dualfp16_16x32_sg4 != null;
+    }
+
+    pub fn hasLmHeadTopKStatsDualFp16(self: *const MuseKernelLib) bool {
+        return self.lm_head_topk_stats_dualfp16_16x32_sg8 != null and
+            self.lm_head_topk_stats_dualfp16_16x32_sg4 != null;
+    }
+
+    pub fn hasLmHeadTopKStatsW8A8(self: *const MuseKernelLib) bool {
+        return self.lm_head_topk_stats_w8a8_16x32_sg8 != null;
+    }
+
+    pub fn hasLmHeadTopKStatsW8A8M64(self: *const MuseKernelLib) bool {
+        return self.lm_head_topk_stats_w8a8_16x32_sg8 != null and
+            self.lm_head_topk_stats_w8a8_32x64_sg1 != null and
+            self.lm_head_topk_stats_w8a8_64x64_sg2 != null;
     }
 
     pub fn hasW8A8NarrowM64(self: *const MuseKernelLib) bool {
@@ -2602,7 +2701,42 @@ pub const MuseKernelLib = struct {
         );
     }
 
+    /// Paired fused-SwiGLU FP16 prefill NAX GEMM (`M >= 64`, `64x64` output = `64x128` effective W):
+    /// writes `clamp(silu(gate)*up, -65504, 65504)` directly as `half` `[m, ff]` (75% DRAM cut vs FP32 gate+up).
+    pub fn encodeMatmulI8W8A8PcSwiglu64x128F16Out(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out_f16: BufferSlice,
+        m: usize,
+        ff: usize,
+        k: usize,
+        gate_scale_offset: usize,
+        up_scale_offset: usize,
+    ) MetalError!void {
+        if (m == 0 or ff == 0) return;
+        const pipe = &(self.matmul_i8_w8a8_nax_pc_swiglu_64x128_f16out orelse return error.Metal4Unavailable);
+        const params = MuseSwigluPrefillParams{
+            .m = try checkedU32(m),
+            .ff = try checkedU32(ff),
+            .k = try checkedU32(k),
+            .gate_scale_offset = try checkedU32(gate_scale_offset),
+            .up_scale_offset = try checkedU32(up_scale_offset),
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ divCeilU64(@intCast(ff), 64), divCeilU64(@intCast(m), 64), 1 },
+            .{ 128, 1, 1 },
+            &.{ x_i8.binding(0), x_scales.binding(1), w_stacked.binding(2), s_stacked.binding(3), out_f16.binding(4) },
+            &.{BytesBinding.fromValue(MuseSwigluPrefillParams, &params, 5)},
+        );
+    }
+
     /// Fused zero-DRAM-logits Split-K LM head + GPU argmax (`M = 1..64`, single weight read for `M <= 64`!).
+    /// Uses zero-SRAM `SG_N=64` canonical reduction for `M=17..64` (halving x_i8 L2 traffic & Stage-2 partials).
     pub fn encodeLmHeadArgmaxSplitK(
         self: *const MuseKernelLib,
         enc: *ComputeEncoder,
@@ -2619,20 +2753,21 @@ pub const MuseKernelLib = struct {
     ) MetalError!void {
         if (m == 0 or n == 0) return;
         if (k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
-        const num_tiles_n = (n + 31) / 32;
         const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
 
-        const use_m64 = (m > 32 and self.lm_head_argmax_64x32_sg2 != null);
-        const use_m32 = (!use_m64 and m > 16 and self.lm_head_argmax_32x32_sg1 != null);
+        const use_m64 = (m > 32 and self.lm_head_argmax_64x64_sg2 != null);
+        const use_m32 = (!use_m64 and m > 16 and self.lm_head_argmax_32x64_sg1 != null);
         const tile_m: usize = if (use_m64) 64 else if (use_m32) 32 else 16;
+        const tile_n: usize = if (use_m64 or use_m32) 64 else 32;
         const tg_threads: u64 = if (use_m64) 64 else if (use_m32) 32 else 256;
         const pipe = if (use_m64)
-            &self.lm_head_argmax_64x32_sg2.?
+            &self.lm_head_argmax_64x64_sg2.?
         else if (use_m32)
-            &self.lm_head_argmax_32x32_sg1.?
+            &self.lm_head_argmax_32x64_sg1.?
         else
             &(self.lm_head_argmax_splitk_16x32_sg8 orelse return error.Metal4Unavailable);
 
+        const num_tiles_n = (n + tile_n - 1) / tile_n;
         const padded_m = std.mem.alignForward(usize, m, tile_m);
         const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
         const params = MuseLmHeadArgmaxParams{
@@ -2661,6 +2796,273 @@ pub const MuseKernelLib = struct {
             .{ 256, 1, 1 },
             &.{ part_v.binding(0), part_i.binding(1), out_tokens.binding(2) },
             &.{BytesBinding.fromValue(MuseArgmaxParams, &rparams, 3)},
+        );
+    }
+
+    /// Fused zero-DRAM-logits Dual-FP16 (`hi + lo`) exact LM head + GPU argmax (`M = 1..8`, `BLOCK_K = 64`).
+    pub fn encodeLmHeadArgmaxDualFp16(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        part_v: BufferSlice,
+        part_i: BufferSlice,
+        out_tokens: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (m > 8 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        const num_k64 = k / 64;
+        const use_sg4 = (num_k64 < 8) or ((num_k64 % 4) == 0 and (num_k64 % 8) != 0);
+        const pipe = if (use_sg4)
+            &(self.lm_head_argmax_dualfp16_16x32_sg4 orelse return error.Metal4Unavailable)
+        else
+            &(self.lm_head_argmax_dualfp16_16x32_sg8 orelse return error.Metal4Unavailable);
+        const num_tiles_n = (n + 31) / 32;
+        const x_avail = if (x_dual_f16.buffer.logical_bytes > x_dual_f16.offset) x_dual_f16.buffer.logical_bytes - x_dual_f16.offset else 0;
+        const x_padded_flag: u32 = if (x_avail >= 16 * k * @sizeOf(f16)) 2 else 0;
+        const params = MuseLmHeadArgmaxParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_tiles_n = try checkedU32(num_tiles_n),
+            .flags = x_padded_flag,
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(num_tiles_n), 1, 1 },
+            .{ if (use_sg4) @as(u64, 128) else 256, 1, 1 },
+            &.{ x_dual_f16.binding(0), w_i8.binding(1), w_scales.binding(2), part_v.binding(3), part_i.binding(4) },
+            &.{BytesBinding.fromValue(MuseLmHeadArgmaxParams, &params, 5)},
+        );
+        enc.memoryBarrier();
+        const rparams = MuseArgmaxParams{
+            .rows = try checkedU32(m),
+            .vocab_size = try checkedU32(n),
+            .num_splits = try checkedU32(num_tiles_n),
+        };
+        try enc.dispatchThreadgroups(
+            &self.argmax_reduce_partials_f32,
+            .{ @intCast(m), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_v.binding(0), part_i.binding(1), out_tokens.binding(2) },
+            &.{BytesBinding.fromValue(MuseArgmaxParams, &rparams, 3)},
+        );
+    }
+
+    /// Fused creative Dual-FP16 LM head (in-register scale+softcap + tile_max + tile_sum_exp)
+    /// + exact tile-skipping GPU Top-K (`M = 1..8`, skips >98% of vocab in Stage 2).
+    pub fn encodeLmHeadTopKStatsDualFp16(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x_dual_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        logits_out: BufferSlice,
+        tile_max: BufferSlice,
+        tile_sum_exp: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        out_sum_exp: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        top_k: usize,
+        inv_temp: f32,
+        output_mult: f32,
+        softcap: f32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (m > 8 or k == 0 or (k % 64) != 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const num_k64 = k / 64;
+        const use_sg4 = (num_k64 < 8) or ((num_k64 % 4) == 0 and (num_k64 % 8) != 0);
+        const pipe = if (use_sg4)
+            &(self.lm_head_topk_stats_dualfp16_16x32_sg4 orelse return error.Metal4Unavailable)
+        else
+            &(self.lm_head_topk_stats_dualfp16_16x32_sg8 orelse return error.Metal4Unavailable);
+        const num_tiles_n = (n + 31) / 32;
+        const x_avail = if (x_dual_f16.buffer.logical_bytes > x_dual_f16.offset) x_dual_f16.buffer.logical_bytes - x_dual_f16.offset else 0;
+        const x_padded_flag: u32 = if (x_avail >= 16 * k * @sizeOf(f16)) 2 else 0;
+        const params = MuseLmHeadTopKStatsParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_tiles_n = try checkedU32(num_tiles_n),
+            .flags = x_padded_flag,
+            .inv_temp = inv_temp,
+            .output_mult = output_mult,
+            .softcap = softcap,
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(num_tiles_n), 1, 1 },
+            .{ if (use_sg4) @as(u64, 128) else 256, 1, 1 },
+            &.{
+                x_dual_f16.binding(0),
+                w_i8.binding(1),
+                w_scales.binding(2),
+                logits_out.binding(3),
+                tile_max.binding(4),
+                tile_sum_exp.binding(5),
+            },
+            &.{BytesBinding.fromValue(MuseLmHeadTopKStatsParams, &params, 6)},
+        );
+        enc.memoryBarrier();
+        return self.encodeTopkFromTilesStatsF32(enc, logits_out, tile_max, tile_sum_exp, out_ids, out_vals, out_flags, out_sum_exp, m, n, top_k, num_tiles_n, 32, inv_temp);
+    }
+
+    /// Fused creative W8A8 LM head (in-register scale+softcap + tile_max + tile_sum_exp)
+    /// + exact tile-skipping GPU Top-K (`M = 1..64`, skips >98% of vocab in Stage 2).
+    pub fn encodeLmHeadTopKStatsW8A8(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        logits_out: BufferSlice,
+        tile_max: BufferSlice,
+        tile_sum_exp: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        out_sum_exp: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        top_k: usize,
+        inv_temp: f32,
+        output_mult: f32,
+        softcap: f32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % 64) != 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
+
+        const use_m64 = (m > 32 and self.lm_head_topk_stats_w8a8_64x64_sg2 != null);
+        const use_m32 = (!use_m64 and m > 16 and self.lm_head_topk_stats_w8a8_32x64_sg1 != null);
+        const tile_m: usize = if (use_m64) 64 else if (use_m32) 32 else 16;
+        const tile_n: usize = if (use_m64 or use_m32) 64 else 32;
+        const tg_threads: u64 = if (use_m64) 64 else if (use_m32) 32 else 256;
+        const pipe = if (use_m64)
+            &self.lm_head_topk_stats_w8a8_64x64_sg2.?
+        else if (use_m32)
+            &self.lm_head_topk_stats_w8a8_32x64_sg1.?
+        else
+            &(self.lm_head_topk_stats_w8a8_16x32_sg8 orelse return error.Metal4Unavailable);
+
+        const num_tiles_n = (n + tile_n - 1) / tile_n;
+        const padded_m = std.mem.alignForward(usize, m, tile_m);
+        const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
+        const params = MuseLmHeadTopKStatsParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_tiles_n = try checkedU32(num_tiles_n),
+            .flags = x_padded_flag,
+            .inv_temp = inv_temp,
+            .output_mult = output_mult,
+            .softcap = softcap,
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(num_tiles_n), divCeilU64(@intCast(m), @intCast(tile_m)), 1 },
+            .{ tg_threads, 1, 1 },
+            &.{
+                x_i8.binding(0),
+                x_scales.binding(1),
+                w_i8.binding(2),
+                w_scales.binding(3),
+                logits_out.binding(4),
+                tile_max.binding(5),
+                tile_sum_exp.binding(6),
+            },
+            &.{BytesBinding.fromValue(MuseLmHeadTopKStatsParams, &params, 7)},
+        );
+        enc.memoryBarrier();
+        return self.encodeTopkFromTilesStatsF32(enc, logits_out, tile_max, tile_sum_exp, out_ids, out_vals, out_flags, out_sum_exp, m, n, top_k, num_tiles_n, tile_n, inv_temp);
+    }
+
+    pub fn encodeTopkFromTilesStatsF32(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        tile_max: BufferSlice,
+        tile_sum_exp: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        out_sum_exp: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        top_k: usize,
+        num_tiles_n: usize,
+        tile_n: usize,
+        inv_temp: f32,
+    ) MetalError!void {
+        if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const params = MuseTopKFromTilesStatsParams{
+            .m = try checkedU32(m),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_tiles_n = try checkedU32(num_tiles_n),
+            .tile_n = try checkedU32(tile_n),
+            .inv_temp = inv_temp,
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_from_tiles_stats_f32,
+            .{ 1, @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                logits.binding(0),
+                tile_max.binding(1),
+                tile_sum_exp.binding(2),
+                out_ids.binding(3),
+                out_vals.binding(4),
+                out_flags.binding(5),
+                out_sum_exp.binding(6),
+            },
+            &.{BytesBinding.fromValue(MuseTopKFromTilesStatsParams, &params, 7)},
+        );
+    }
+
+    pub fn canSinglePassFwhtI8PcF16(self: *const MuseKernelLib, dim: usize) bool {
+        if (dim == 0 or (dim % config_mod.HINT8_BLOCK_SIZE) != 0) return false;
+        const num_blocks = dim / config_mod.HINT8_BLOCK_SIZE;
+        if (num_blocks == 0 or num_blocks > 96) return false;
+        const num_sgs = (num_blocks + 2) / 3;
+        return @as(u64, @intCast(num_sgs * 32)) <= self.fwht_i8_pc_f16.max_total_threads_per_threadgroup;
+    }
+
+    pub fn encodeFwhtI8PcF16(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        in_f16: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        seq_len: usize,
+        dim: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const num_blocks = dim / config_mod.HINT8_BLOCK_SIZE;
+        const num_sgs = (num_blocks + 2) / 3;
+        const params = MuseSiluFwhtParams{
+            .seq_len = try checkedU32(seq_len),
+            .dim = try checkedU32(dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.fwht_i8_pc_f16,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ @intCast(num_sgs * 32), 1, 1 },
+            &.{ in_f16.binding(0), out_i8.binding(1), out_scales.binding(2) },
+            &.{BytesBinding.fromValue(MuseSiluFwhtParams, &params, 3)},
         );
     }
 
@@ -2882,6 +3284,42 @@ pub const MuseKernelLib = struct {
         );
     }
 
+    pub fn encodeSdpaReduceGateFwhtDualFp16(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_m: BufferSlice,
+        partial_l: BufferSlice,
+        gate_buf: BufferSlice,
+        out_dual: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (seq_len > 8) return error.InvalidThreadgroupSize;
+        const q_dim = n_heads * head_dim;
+        const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseReduceGateFwhtParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = try checkedU32(num_splits),
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce_gate_fwht_dualfp16,
+            .{ @intCast(num_blocks), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ partial_out.binding(0), partial_m.binding(1), partial_l.binding(2), gate_buf.binding(3), out_dual.binding(4) },
+            &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 5)},
+        );
+    }
+
     pub fn encodeSdpaReduceF16(
         self: *const MuseKernelLib,
         enc: *ComputeEncoder,
@@ -2956,6 +3394,41 @@ pub const MuseKernelLib = struct {
             .{ @intCast(num_blocks), @intCast(seq_len), 1 },
             .{ 32, 1, 1 },
             &.{ partial_out_f16.binding(0), partial_ml.binding(1), gate_buf.binding(2), out_rot.binding(3) },
+            &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeSdpaReduceGateFwhtDualFp16FromF16(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        partial_out_f16: BufferSlice,
+        partial_ml: BufferSlice,
+        gate_buf: BufferSlice,
+        out_dual: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (seq_len > 8) return error.InvalidThreadgroupSize;
+        const q_dim = n_heads * head_dim;
+        const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseReduceGateFwhtParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = try checkedU32(num_splits),
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce_gate_fwht_dualfp16_from_f16,
+            .{ @intCast(num_blocks), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ partial_out_f16.binding(0), partial_ml.binding(1), gate_buf.binding(2), out_dual.binding(3) },
             &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 4)},
         );
     }
@@ -3149,6 +3622,52 @@ pub const MuseKernelLib = struct {
         );
     }
 
+    pub fn encodeSdpaReduceGateFwhtDualFp16BatchF16(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        partial_out_f16: BufferSlice,
+        partial_ml: BufferSlice,
+        gate_buf: BufferSlice,
+        out_dual: BufferSlice,
+        slots: []const MuseBatchSlotDesc,
+        total_m: usize,
+        n_heads: usize,
+        head_dim: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (total_m == 0 or slots.len == 0) return;
+        if (total_m > 8) return error.InvalidThreadgroupSize;
+        const q_dim = n_heads * head_dim;
+        const num_blocks = q_dim / config_mod.HINT8_BLOCK_SIZE;
+        const params = MuseReduceGateFwhtParams{
+            .seq_len = try checkedU32(total_m),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .num_splits = 1,
+            .q_dim = try checkedU32(q_dim),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+            ._pad0 = try checkedU32(slots.len),
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(MuseBatchSlotDesc)),
+            .index = 5,
+        };
+        try enc.dispatchThreadgroups(
+            &self.sdpa_reduce_gate_fwht_dualfp16_batch_f16,
+            .{ @intCast(num_blocks), @intCast(total_m), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                partial_out_f16.binding(0),
+                partial_ml.binding(1),
+                gate_buf.binding(2),
+                out_dual.binding(3),
+            },
+            &.{ BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 4), slots_binding },
+        );
+    }
+
     pub fn encodeFwhtQuantizeI8PcF16(
         self: *const MuseKernelLib,
         enc: *ComputeEncoder,
@@ -3179,7 +3698,6 @@ pub const MuseKernelLib = struct {
             &.{BytesBinding.fromValue(MuseReduceGateFwhtParams, &params, 3)},
         );
     }
-
     pub fn canFusePostPreNorm(self: *const MuseKernelLib, hidden_size: usize, use_i8: bool) bool {
         if (hidden_size == 0 or (hidden_size % config_mod.HINT8_BLOCK_SIZE) != 0) return false;
         const num_blocks = hidden_size / config_mod.HINT8_BLOCK_SIZE;
@@ -3265,6 +3783,49 @@ pub const MuseKernelLib = struct {
                 out_scales.binding(5),
             },
             &.{BytesBinding.fromValue(MuseFusedPostPreNormParams, &params, 6)},
+        );
+    }
+
+    pub fn canFusePostPreNormDualFp16(self: *const MuseKernelLib, hidden_size: usize) bool {
+        if (hidden_size == 0 or (hidden_size % config_mod.HINT8_BLOCK_SIZE) != 0) return false;
+        const num_blocks = hidden_size / config_mod.HINT8_BLOCK_SIZE;
+        if (num_blocks == 0 or num_blocks > 64) return false;
+        const num_sgs = (num_blocks + 1) / 2;
+        return @as(u64, @intCast(num_sgs * 32)) <= self.post_norm_res_pre_norm_dualfp16.max_total_threads_per_threadgroup;
+    }
+
+    pub fn encodePostNormResPreNormDualFp16(
+        self: *const MuseKernelLib,
+        enc: *ComputeEncoder,
+        residual: BufferSlice,
+        branch: BufferSlice,
+        post_norm_w: BufferSlice,
+        pre_norm_w: BufferSlice,
+        out_dual: BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        post_eps: f32,
+        pre_eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (seq_len > 8) return error.InvalidThreadgroupSize;
+        const num_blocks = hidden_size / config_mod.HINT8_BLOCK_SIZE;
+        const num_sgs = (num_blocks + 1) / 2;
+        const params = MuseFusedPostPreNormParams{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .num_blocks = try checkedU32(num_blocks),
+            .seed = seed,
+            .post_eps = post_eps,
+            .pre_eps = pre_eps,
+        };
+        try enc.dispatchThreadgroups(
+            &self.post_norm_res_pre_norm_dualfp16,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ @intCast(num_sgs * 32), 1, 1 },
+            &.{ residual.binding(0), branch.binding(1), post_norm_w.binding(2), pre_norm_w.binding(3), out_dual.binding(4) },
+            &.{BytesBinding.fromValue(MuseFusedPostPreNormParams, &params, 5)},
         );
     }
 
@@ -3921,6 +4482,20 @@ pub const MuseKernelLib = struct {
         );
     }
 
+    fn chooseTopkSplitVSplits(part_ids: BufferSlice, part_flags: BufferSlice, m: usize, top_k: usize) usize {
+        if (m > 4) return TOPK_SPLITV_SPLITS;
+        // Raise splits up to 32 for small M <= 4 to saturate GPU cores on the penalty fallback,
+        // while keeping `num_splits * top_k <= 1024` (Stage 2 bitonic sort cap) and staying within
+        // the caller's allocated `part_ids`/`part_flags` buffers.
+        const sort_cap = @max(@as(usize, 1), 1024 / top_k);
+        const ids_avail = if (part_ids.buffer.logical_bytes > part_ids.offset) part_ids.buffer.logical_bytes - part_ids.offset else 0;
+        const flags_avail = if (part_flags.buffer.logical_bytes > part_flags.offset) part_flags.buffer.logical_bytes - part_flags.offset else 0;
+        const buf_cap_ids = ids_avail / (m * top_k * @sizeOf(u32));
+        const buf_cap_flags = flags_avail / (m * @sizeOf(u32));
+        const max_splits = @min(@as(usize, 32), @min(sort_cap, @min(buf_cap_ids, buf_cap_flags)));
+        return @max(TOPK_SPLITV_SPLITS, max_splits);
+    }
+
     pub fn encodeTopkSplitVF32(
         self: *const MuseKernelLib,
         enc: *ComputeEncoder,
@@ -3936,15 +4511,16 @@ pub const MuseKernelLib = struct {
         top_k: usize,
     ) MetalError!void {
         if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const num_splits = chooseTopkSplitVSplits(part_ids, part_flags, m, top_k);
         const params = MuseTopKSplitVParams{
             .m = try checkedU32(m),
             .vocab_size = try checkedU32(vocab_size),
             .top_k = try checkedU32(top_k),
-            .num_splits = @intCast(TOPK_SPLITV_SPLITS),
+            .num_splits = @intCast(num_splits),
         };
         try enc.dispatchThreadgroups(
             &self.topk_splitv_stage1_f32,
-            .{ @intCast(TOPK_SPLITV_SPLITS), @intCast(m), 1 },
+            .{ @intCast(num_splits), @intCast(m), 1 },
             .{ 256, 1, 1 },
             &.{ logits.binding(0), part_ids.binding(1), part_vals.binding(2), part_flags.binding(3) },
             &.{BytesBinding.fromValue(MuseTopKSplitVParams, &params, 4)},
@@ -4026,18 +4602,19 @@ pub const MuseKernelLib = struct {
         softcap: f32,
     ) MetalError!void {
         if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const num_splits = chooseTopkSplitVSplits(part_ids, part_flags, m, top_k);
         const params = MuseTopKSplitVStatsParams{
             .m = try checkedU32(m),
             .vocab_size = try checkedU32(vocab_size),
             .top_k = try checkedU32(top_k),
-            .num_splits = @intCast(TOPK_SPLITV_SPLITS),
+            .num_splits = @intCast(num_splits),
             .inv_temp = inv_temp,
             .output_mult = output_mult,
             .softcap = softcap,
         };
         try enc.dispatchThreadgroups(
             &self.topk_splitv_stats_stage1_f32,
-            .{ @intCast(TOPK_SPLITV_SPLITS), @intCast(m), 1 },
+            .{ @intCast(num_splits), @intCast(m), 1 },
             .{ 256, 1, 1 },
             &.{
                 logits.binding(0),

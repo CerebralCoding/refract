@@ -1054,9 +1054,11 @@ kernel void matmul_i8_group_f32(
 
 #if REFRACT_HAS_MPP_NAX
 
-// Pure-ALU 2D L2 cache tile swizzling (8-tile-row strip / 8x8 super-tile bijection).
-static inline uint2 swizzle_tile_8x8(uint2 tg_id, uint tiles_x, uint tiles_y) {
-    constexpr uint STRIP_H = 8u;
+// Pure-ALU 2D L2 cache tile swizzling (4- or 8-tile-row strip bijection).
+// STRIP_H = 4 keeps 256 rows of X_i8 (1.7 MB @ K=6656, 5.1 MB @ K=19968) L2-resident on Apple M5 Max
+// while reusing each 128-row weight tile across 4 adjacent M-tiles (+26% on K=19968 @ M=4096, +1.3% @ M=2048).
+template <uint STRIP_H>
+static inline uint2 swizzle_tile_m_strip(uint2 tg_id, uint tiles_x, uint tiles_y) {
     const uint idx = tg_id.y * tiles_x + tg_id.x;
     const uint strip_tiles = tiles_x * STRIP_H;
     const uint strip_id = idx / strip_tiles;
@@ -1064,6 +1066,16 @@ static inline uint2 swizzle_tile_8x8(uint2 tg_id, uint tiles_x, uint tiles_y) {
     const uint actual_h = min(STRIP_H, tiles_y - tile_y0);
     const uint in_strip = idx - strip_id * strip_tiles;
     return uint2(in_strip / actual_h, tile_y0 + (in_strip % actual_h));
+}
+
+static inline uint2 swizzle_tile_8x8(uint2 tg_id, uint tiles_x, uint tiles_y) {
+    return swizzle_tile_m_strip<8u>(tg_id, tiles_x, tiles_y);
+}
+
+static inline uint2 swizzle_tile_prefill(uint2 tg_id, uint tiles_x, uint tiles_y, uint n_rows, uint m_rows) {
+    return (n_rows > m_rows && tiles_y >= 8u)
+        ? swizzle_tile_m_strip<4u>(tg_id, tiles_x, tiles_y)
+        : swizzle_tile_m_strip<8u>(tg_id, tiles_x, tiles_y);
 }
 
 kernel void matmul_i8_nax_f32(
@@ -2015,13 +2027,13 @@ kernel void silu_mul_rotate_hint8_dualfp16_f32(
 
     const uint col_base = g * 256u + simd_lane * 8u;
     const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-    const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-    const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-    const float4 u0 = float4(*(device const packed_float4*)(up + off));
-    const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
+    const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+    const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+    const float4 u0 = *reinterpret_cast<device const float4*>(up + off);
+    const float4 u1 = *reinterpret_cast<device const float4*>(up + off + 4u);
 
-    const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
-    const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+    const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+    const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
 
     float v[8] = {
         s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
@@ -2057,12 +2069,12 @@ kernel void sigmoid_gate_rotate_hint8_dualfp16_f32(
 
     const uint col_base = g * 256u + simd_lane * 8u;
     const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-    const float4 x0 = float4(*(device const packed_float4*)(x + off));
-    const float4 x1 = float4(*(device const packed_float4*)(x + off + 4u));
-    const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-    const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-    const float4 s0 = x0 * precise::divide(1.0f, 1.0f + exp(-g0));
-    const float4 s1 = x1 * precise::divide(1.0f, 1.0f + exp(-g1));
+    const float4 x0 = *reinterpret_cast<device const float4*>(x + off);
+    const float4 x1 = *reinterpret_cast<device const float4*>(x + off + 4u);
+    const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+    const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+    const float4 s0 = x0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F));
+    const float4 s1 = x1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F));
 
     float v[8] = {
         s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
@@ -2657,12 +2669,12 @@ kernel void silu_mul_fwht_rot_amax_f32(
     if (g < params.num_blocks) {
         const uint col_base = g * 256u + simd_lane * 8u;
         const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-        const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-        const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-        const float4 u0 = float4(*(device const packed_float4*)(up + off));
-        const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
-        const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
-        const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+        const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+        const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+        const float4 u0 = *reinterpret_cast<device const float4*>(up + off);
+        const float4 u1 = *reinterpret_cast<device const float4*>(up + off + 4u);
+        const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+        const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
         float v[8] = {
             s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
             s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
@@ -2674,8 +2686,8 @@ kernel void silu_mul_fwht_rot_amax_f32(
             s1.w * hadamard_sign_f32(col_base + 7u, params.seed),
         };
         fwht256_in_register(v, simd_lane);
-        *(device packed_float4*)(rot_out + off) = packed_float4(v[0], v[1], v[2], v[3]);
-        *(device packed_float4*)(rot_out + off + 4u) = packed_float4(v[4], v[5], v[6], v[7]);
+        *reinterpret_cast<device float4*>(rot_out + off) = float4(v[0], v[1], v[2], v[3]);
+        *reinterpret_cast<device float4*>(rot_out + off + 4u) = float4(v[4], v[5], v[6], v[7]);
         const float m0 = max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3])));
         const float m1 = max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7])));
         local_amax = max(m0, m1);
@@ -2886,12 +2898,12 @@ kernel void sigmoid_gate_rotate_hint8_b256_f32(
     if (g >= params.num_blocks || row >= params.m) return;
     const uint col_base = g * 256u + simd_lane * 8u;
     const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-    const float4 x0 = float4(*(device const packed_float4*)(x + off));
-    const float4 x1 = float4(*(device const packed_float4*)(x + off + 4u));
-    const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-    const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-    const float4 s0 = x0 * precise::divide(1.0f, 1.0f + exp(-g0));
-    const float4 s1 = x1 * precise::divide(1.0f, 1.0f + exp(-g1));
+    const float4 x0 = *reinterpret_cast<device const float4*>(x + off);
+    const float4 x1 = *reinterpret_cast<device const float4*>(x + off + 4u);
+    const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+    const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+    const float4 s0 = x0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F));
+    const float4 s1 = x1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F));
     float v[8] = {
         s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
         s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
@@ -2927,13 +2939,13 @@ kernel void silu_mul_fwht_i8_b256_f32(
 
     const uint col_base = g * 256u + simd_lane * 8u;
     const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
-    const float4 g0 = float4(*(device const packed_float4*)(gate + off));
-    const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
-    const float4 u0 = float4(*(device const packed_float4*)(up + off));
-    const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
+    const float4 g0 = *reinterpret_cast<device const float4*>(gate + off);
+    const float4 g1 = *reinterpret_cast<device const float4*>(gate + off + 4u);
+    const float4 u0 = *reinterpret_cast<device const float4*>(up + off);
+    const float4 u1 = *reinterpret_cast<device const float4*>(up + off + 4u);
 
-    const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
-    const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+    const float4 s0 = (g0 / (float4(1.0f) + exp2(-g0 * M_LOG2E_F))) * u0;
+    const float4 s1 = (g1 / (float4(1.0f) + exp2(-g1 * M_LOG2E_F))) * u1;
 
     float v[8] = {
         s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
@@ -7233,7 +7245,7 @@ kernel void matmul_i8_w8a8_nax_pc_layouts_f32(
     const uint tiles_x = (params.n + 127u) >> 7;
     const uint tiles_y = (params.m + 63u) >> 6;
     if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) return;
-    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+    const uint2 tile = swizzle_tile_prefill(tg_id, tiles_x, tiles_y, params.n, params.m);
 
     const int block_m = static_cast<int>(tile.y) * TILE_M + static_cast<int>(simd_id >> 1) * SG_M;
     const int block_n = static_cast<int>(tile.x) * TILE_N + static_cast<int>(simd_id & 1u) * SG_N;
@@ -7349,7 +7361,7 @@ kernel void matmul_i8_w8a8_nax_pc_layouts_stacked4_f32(
     const uint tiles_x = (total_n + 127u) >> 7;
     const uint tiles_y = (params.m + 63u) >> 6;
     if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) return;
-    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+    const uint2 tile = swizzle_tile_prefill(tg_id, tiles_x, tiles_y, total_n, params.m);
 
     const int block_m = static_cast<int>(tile.y) * TILE_M + static_cast<int>(simd_id >> 1) * SG_M;
     const int block_n = static_cast<int>(tile.x) * TILE_N + static_cast<int>(simd_id & 1u) * SG_N;
@@ -7455,7 +7467,7 @@ kernel void matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32(
     const uint tiles_x = (params.n + 127u) >> 7;
     const uint tiles_y = (params.m + 127u) >> 7;
     if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) return;
-    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+    const uint2 tile = swizzle_tile_prefill(tg_id, tiles_x, tiles_y, params.n, params.m);
 
     const int block_m = static_cast<int>(tile.y) * TILE_M + static_cast<int>(simd_id >> 1) * SG_M;
     const int block_n = static_cast<int>(tile.x) * TILE_N + static_cast<int>(simd_id & 1u) * SG_N;
@@ -7544,7 +7556,7 @@ kernel void matmul_i8_w8a8_nax_pc_prefill_stacked4_128x128_sg8_f32(
     const uint tiles_x = (total_n + 127u) >> 7;
     const uint tiles_y = (params.m + 127u) >> 7;
     if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) return;
-    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+    const uint2 tile = swizzle_tile_prefill(tg_id, tiles_x, tiles_y, total_n, params.m);
 
     const int block_m = static_cast<int>(tile.y) * TILE_M + static_cast<int>(simd_id >> 1) * SG_M;
     const int block_n = static_cast<int>(tile.x) * TILE_N + static_cast<int>(simd_id & 1u) * SG_N;

@@ -3814,3 +3814,667 @@ test "muse: MAX_BATCH_VERIFY_ROWS=128 prefillBatchSlotsGreedy, verifyBatchSlotsG
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "MUSE-23: Linear/NAX wave-2 parity (SwiGLU-F16, Dual-FP16, LM-Head 64-col, Fused Creative TopK) & M5 Max microbenchmarks" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    if (!device.info.supports_apple10 or !device.info.supports_metal4) return;
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var muse_k = try muse.MuseKernelLib.init(&device);
+        defer muse_k.deinit();
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+
+        const median5 = struct {
+            fn f(vals: *[5]f64) f64 {
+                for (0..5) |i| {
+                    var j = i + 1;
+                    while (j < 5) : (j += 1) {
+                        if (vals[j] < vals[i]) {
+                            const t = vals[i];
+                            vals[i] = vals[j];
+                            vals[j] = t;
+                        }
+                    }
+                }
+                return vals[2];
+            }
+        }.f;
+
+        // 1. Parity: Paired Fused-SwiGLU FP16 + 1-input FP16 FWHT-I8-PC vs FP32 Stacked4 + muse_silu_mul_fwht_i8_pc
+        //    Test both interior (M=64, FF=512, K=512) and boundary (M=70, FF=512, K=512) shapes!
+        inline for ([_]usize{ 64, 70 }) |m_test| {
+            const ff_t: usize = 512;
+            const k_t: usize = 512;
+            var x_i8 = try device.allocShared(m_test * k_t);
+            defer x_i8.deinit();
+            var x_sc = try device.allocShared(m_test * @sizeOf(f32));
+            defer x_sc.deinit();
+            var w_st = try device.allocShared(2 * ff_t * k_t);
+            defer w_st.deinit();
+            var s_st = try device.allocShared(2 * ff_t * @sizeOf(f32));
+            defer s_st.deinit();
+            var ref_gate = try device.allocShared(m_test * ff_t * @sizeOf(f32));
+            defer ref_gate.deinit();
+            var ref_up = try device.allocShared(m_test * ff_t * @sizeOf(f32));
+            defer ref_up.deinit();
+            var ref_i8 = try device.allocShared(m_test * ff_t);
+            defer ref_i8.deinit();
+            var ref_sc = try device.allocShared(m_test * @sizeOf(f32));
+            defer ref_sc.deinit();
+            var f16_mid = try device.allocShared(m_test * ff_t * @sizeOf(f16));
+            defer f16_mid.deinit();
+            var got_i8 = try device.allocShared(m_test * ff_t);
+            defer got_i8.deinit();
+            var got_sc = try device.allocShared(m_test * @sizeOf(f32));
+            defer got_sc.deinit();
+
+            var prng = std.Random.DefaultPrng.init(0x22_0001 + m_test);
+            const rng = prng.random();
+            for (try x_i8.asSliceMut(i8)) |*v| v.* = @intCast(rng.intRangeAtMost(i32, -80, 80));
+            for (try x_sc.asSliceMut(f32)) |*v| v.* = 0.005 + 0.01 * rng.float(f32);
+            for (try w_st.asSliceMut(i8)) |*v| v.* = @intCast(rng.intRangeAtMost(i32, -80, 80));
+            for (try s_st.asSliceMut(f32)) |*v| v.* = 0.002 + 0.004 * rng.float(f32);
+
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try int8_k.encodeMatmulI8W8A8PcStacked4(
+                &enc,
+                metal.BufferSlice.whole(&x_i8),
+                metal.BufferSlice.whole(&x_sc),
+                metal.BufferSlice.whole(&w_st),
+                metal.BufferSlice.whole(&s_st),
+                metal.BufferSlice.whole(&ref_gate),
+                metal.BufferSlice.whole(&ref_up),
+                null,
+                null,
+                m_test,
+                k_t,
+                2,
+                .{ ff_t, ff_t, 0, 0 },
+                .{ 0, ff_t, 0, 0 },
+                false,
+            );
+            enc.memoryBarrier();
+            try muse_k.encodeSiluMulFwhtI8Pc(&enc, metal.BufferSlice.whole(&ref_gate), metal.BufferSlice.whole(&ref_up), metal.BufferSlice.whole(&ref_i8), metal.BufferSlice.whole(&ref_sc), m_test, ff_t, muse.config.HINT8_SEED);
+            enc.memoryBarrier();
+            try muse_k.encodeMatmulI8W8A8PcSwiglu64x128F16Out(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_st), metal.BufferSlice.whole(&s_st), metal.BufferSlice.whole(&f16_mid), m_test, ff_t, k_t, 0, ff_t);
+            enc.memoryBarrier();
+            try muse_k.encodeFwhtI8PcF16(&enc, metal.BufferSlice.whole(&f16_mid), metal.BufferSlice.whole(&got_i8), metal.BufferSlice.whole(&got_sc), m_test, ff_t, muse.config.HINT8_SEED);
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_22_swiglu_f16");
+
+            const r_i8 = try ref_i8.asSliceConst(i8);
+            const g_i8 = try got_i8.asSliceConst(i8);
+            const r_sc = try ref_sc.asSliceConst(f32);
+            const g_sc = try got_sc.asSliceConst(f32);
+            var sum_sq_err: f64 = 0.0;
+            var sum_sq_ref: f64 = 0.0;
+            var max_i8_diff: i32 = 0;
+            for (0..m_test) |r| {
+                for (0..ff_t) |c| {
+                    const idx = r * ff_t + c;
+                    const rv = @as(f64, @floatFromInt(r_i8[idx])) * @as(f64, r_sc[r]);
+                    const gv = @as(f64, @floatFromInt(g_i8[idx])) * @as(f64, g_sc[r]);
+                    const diff = rv - gv;
+                    sum_sq_err += diff * diff;
+                    sum_sq_ref += rv * rv;
+                    const idiff = @as(i32, @intCast(@abs(@as(i32, r_i8[idx]) - @as(i32, g_i8[idx]))));
+                    if (idiff > max_i8_diff) max_i8_diff = idiff;
+                }
+            }
+            const rel_rms = @sqrt(sum_sq_err / @max(sum_sq_ref, 1e-12));
+            if (!(rel_rms < 5e-3 and max_i8_diff <= 1)) {
+                std.debug.print("\n[MUSE-23 FAIL SWIGLU M={d}] rel_rms={e} max_i8_diff={d} r_sc0={d} g_sc0={d}\n", .{ m_test, rel_rms, max_i8_diff, r_sc[0], g_sc[0] });
+            }
+            try testing.expect(rel_rms < 5e-3);
+            try testing.expect(max_i8_diff <= 1);
+        }
+
+        // 2. Parity: Dual-FP16 + W8A8 LM-Head (Argmax 32x64/64x64 + Creative Tile-Skip Top-K) across M in {1, 4, 8, 16, 20, 40}!
+        {
+            const d_t: usize = 512;
+            const v_t: usize = 4096 + 19; // non-multiple of 32 & 64 to exercise boundary masking!
+            const max_m: usize = 40;
+            const top_k_t: usize = 32;
+            const mult: f32 = 0.196116;
+            const sc_val: f32 = 20.0;
+            const inv_temp: f32 = 1.0;
+
+            var x_f32 = try device.allocShared(max_m * d_t * @sizeOf(f32));
+            defer x_f32.deinit();
+            var x_dual = try device.allocShared(16 * d_t * @sizeOf(f16));
+            defer x_dual.deinit();
+            var x_i8 = try device.allocShared(64 * d_t);
+            defer x_i8.deinit();
+            var x_sc = try device.allocShared(64 * @sizeOf(f32));
+            defer x_sc.deinit();
+            var w_i8 = try device.allocShared(v_t * d_t);
+            defer w_i8.deinit();
+            var w_sc = try device.allocShared(v_t * @sizeOf(f32));
+            defer w_sc.deinit();
+            var logits_ref = try device.allocShared(max_m * v_t * @sizeOf(f32));
+            defer logits_ref.deinit();
+            var logits_got = try device.allocShared(max_m * v_t * @sizeOf(f32));
+            defer logits_got.deinit();
+            var part_v = try device.allocPrivate(max_m * ((v_t + 31) / 32) * @sizeOf(f32));
+            defer part_v.deinit();
+            var part_i = try device.allocPrivate(max_m * ((v_t + 31) / 32) * @sizeOf(u32));
+            defer part_i.deinit();
+            var out_tok = try device.allocShared(max_m * @sizeOf(u32));
+            defer out_tok.deinit();
+            var out_ids = try device.allocShared(max_m * top_k_t * @sizeOf(u32));
+            defer out_ids.deinit();
+            var out_vals = try device.allocShared(max_m * top_k_t * @sizeOf(f32));
+            defer out_vals.deinit();
+            var out_flags = try device.allocShared(max_m * @sizeOf(u32));
+            defer out_flags.deinit();
+            var out_se = try device.allocShared(max_m * @sizeOf(f32));
+            defer out_se.deinit();
+
+            var prng = std.Random.DefaultPrng.init(0x22_0002);
+            const rng = prng.random();
+            for (try x_f32.asSliceMut(f32)) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+            for (try w_i8.asSliceMut(i8)) |*v| v.* = @intCast(rng.intRangeAtMost(i32, -100, 100));
+            for (try w_sc.asSliceMut(f32)) |*v| v.* = 0.005 + 0.015 * rng.float(f32);
+
+            const cpu_logits = try allocator.alloc(f32, max_m * v_t);
+            defer allocator.free(cpu_logits);
+
+            inline for ([_]usize{ 1, 4, 8, 16, 20, 40 }) |m_t| {
+                const is_dual = (m_t <= 8);
+                {
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var enc = try cb.beginComputeEncoder();
+                    if (is_dual) {
+                        try int8_k.encodePackDualFp16(&enc, metal.BufferSlice.whole(&x_f32), metal.BufferSlice.whole(&x_dual), m_t, d_t);
+                        enc.memoryBarrier();
+                        try int8_k.encodeMatmulI8DualFp16Pc(&enc, metal.BufferSlice.whole(&x_dual), metal.BufferSlice.whole(&w_i8), metal.BufferSlice.whole(&w_sc), null, metal.BufferSlice.whole(&logits_ref), m_t, v_t, d_t);
+                        enc.memoryBarrier();
+                        try muse_k.encodeLmHeadArgmaxDualFp16(&enc, metal.BufferSlice.whole(&x_dual), metal.BufferSlice.whole(&w_i8), metal.BufferSlice.whole(&w_sc), metal.BufferSlice.whole(&part_v), metal.BufferSlice.whole(&part_i), metal.BufferSlice.whole(&out_tok), m_t, v_t, d_t);
+                        enc.memoryBarrier();
+                        try muse_k.encodeLmHeadTopKStatsDualFp16(&enc, metal.BufferSlice.whole(&x_dual), metal.BufferSlice.whole(&w_i8), metal.BufferSlice.whole(&w_sc), metal.BufferSlice.whole(&logits_got), metal.BufferSlice.whole(&part_v), metal.BufferSlice.whole(&part_i), metal.BufferSlice.whole(&out_ids), metal.BufferSlice.whole(&out_vals), metal.BufferSlice.whole(&out_flags), metal.BufferSlice.whole(&out_se), m_t, v_t, d_t, top_k_t, inv_temp, mult, sc_val);
+                    } else {
+                        const xf = try x_f32.asSliceConst(f32);
+                        const xi = try x_i8.asSliceMut(i8);
+                        const xs = try x_sc.asSliceMut(f32);
+                        for (0..m_t) |r| {
+                            var am: f32 = 0.0;
+                            for (0..d_t) |c| am = @max(am, @abs(xf[r * d_t + c]));
+                            xs[r] = am / 127.0;
+                            const inv = if (am > 0.0) 127.0 / am else 0.0;
+                            for (0..d_t) |c| {
+                                const q = std.math.clamp(@round(xf[r * d_t + c] * inv), -127.0, 127.0);
+                                xi[r * d_t + c] = @intFromFloat(q);
+                            }
+                        }
+                        try int8_k.encodeMatmulI8W8A8Pc(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_i8), metal.BufferSlice.whole(&w_sc), null, metal.BufferSlice.whole(&logits_ref), m_t, v_t, d_t);
+                        enc.memoryBarrier();
+                        try muse_k.encodeLmHeadArgmaxSplitK(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_i8), metal.BufferSlice.whole(&w_sc), metal.BufferSlice.whole(&part_v), metal.BufferSlice.whole(&part_i), metal.BufferSlice.whole(&out_tok), m_t, v_t, d_t);
+                        enc.memoryBarrier();
+                        try muse_k.encodeLmHeadTopKStatsW8A8(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_i8), metal.BufferSlice.whole(&w_sc), metal.BufferSlice.whole(&logits_got), metal.BufferSlice.whole(&part_v), metal.BufferSlice.whole(&part_i), metal.BufferSlice.whole(&out_ids), metal.BufferSlice.whole(&out_vals), metal.BufferSlice.whole(&out_flags), metal.BufferSlice.whole(&out_se), m_t, v_t, d_t, top_k_t, inv_temp, mult, sc_val);
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait(null, "muse_22_lm_head");
+                }
+
+                const lref = try logits_ref.asSliceConst(f32);
+                const lgot = try logits_got.asSliceConst(f32);
+                const toks = try out_tok.asSliceConst(u32);
+                const tids = try out_ids.asSliceConst(u32);
+                const tvals = try out_vals.asSliceConst(f32);
+                const tfl = try out_flags.asSliceConst(u32);
+                const tse = try out_se.asSliceConst(f32);
+
+                if (is_dual) {
+                    const xf = try x_f32.asSliceConst(f32);
+                    const wi = try w_i8.asSliceConst(i8);
+                    const ws = try w_sc.asSliceConst(f32);
+                    var sq_err: f64 = 0.0;
+                    var sq_ref: f64 = 0.0;
+                    for (0..m_t) |r| {
+                        for (0..v_t) |n_i| {
+                            var acc: f64 = 0.0;
+                            for (0..d_t) |k_i| acc += @as(f64, xf[r * d_t + k_i]) * @as(f64, @floatFromInt(wi[n_i * d_t + k_i]));
+                            const exact = acc * @as(f64, ws[n_i]);
+                            const d = exact - @as(f64, lref[r * v_t + n_i]);
+                            sq_err += d * d;
+                            sq_ref += exact * exact;
+                        }
+                    }
+                    const dr = @sqrt(sq_err / @max(sq_ref, 1e-12));
+                    if (!(dr < 1e-5)) {
+                        std.debug.print("\n[MUSE-23 FAIL DUALFP16 M={d}] rel_rms={e}\n", .{ m_t, dr });
+                    }
+                    try testing.expect(dr < 1e-5);
+                }
+
+                for (0..m_t) |r| {
+                    try testing.expectEqual(@as(u32, 0), tfl[r]);
+                    var best_v: f32 = -std.math.inf(f32);
+                    var best_i: u32 = 0;
+                    for (0..v_t) |n_i| {
+                        const raw = lref[r * v_t + n_i];
+                        if (raw > best_v) {
+                            best_v = raw;
+                            best_i = @intCast(n_i);
+                        }
+                        const post = muse.session.applyMuseLogitPostF32(raw, mult, sc_val);
+                        cpu_logits[r * v_t + n_i] = post;
+                        if (!(@abs(post - lgot[r * v_t + n_i]) < 1e-4)) {
+                            std.debug.print("\n[MUSE-23 FAIL LOGIT M={d} r={d} n={d}] post={d} got={d} raw={d}\n", .{ m_t, r, n_i, post, lgot[r * v_t + n_i], raw });
+                        }
+                        try testing.expect(@abs(post - lgot[r * v_t + n_i]) < 1e-4);
+                    }
+                    try testing.expectEqual(best_i, toks[r]);
+
+                    var cpu_se: f64 = 0.0;
+                    const max_post = muse.session.applyMuseLogitPostF32(best_v, mult, sc_val);
+                    for (0..v_t) |n_i| {
+                        cpu_se += @exp(@as(f64, cpu_logits[r * v_t + n_i] - max_post) * @as(f64, inv_temp));
+                    }
+                    const rel_se = @abs(@as(f64, tse[r]) - cpu_se) / @max(cpu_se, 1e-9);
+                    if (!(rel_se < 1e-4)) {
+                        std.debug.print("\n[MUSE-23 FAIL SUMEXP M={d} r={d}] gpu_se={d} cpu_se={d} rel={e}\n", .{ m_t, r, tse[r], cpu_se, rel_se });
+                    }
+                    try testing.expect(rel_se < 1e-4);
+
+                    try testing.expectEqual(best_i, tids[r * top_k_t]);
+                    for (0..top_k_t) |ki| {
+                        const id = tids[r * top_k_t + ki];
+                        try testing.expect(id < v_t);
+                        try testing.expect(@abs(tvals[r * top_k_t + ki] - lgot[r * v_t + id]) < 1e-5);
+                        if (ki > 0) try testing.expect(tvals[r * top_k_t + ki - 1] >= tvals[r * top_k_t + ki]);
+                    }
+                }
+            }
+        }
+
+        // 2b. Parity: Dual-FP16 fused prep kernels (`post_norm_res_pre_norm_dualfp16` & `sdpa_reduce_gate_fwht_dualfp16`)
+        //     against FP32 `post_norm_res_pre_norm_rot_f32` & `sdpa_reduce_gate_fwht_f32` (<1e-5 rel_rms!)
+        {
+            const m_d: usize = 5;
+            const d_p: usize = 512;
+            const n_heads_p: usize = 4;
+            const hd_p: usize = 128;
+            const n_sp_p: usize = 4;
+            var res_ref = try device.allocShared(m_d * d_p * @sizeOf(f32));
+            defer res_ref.deinit();
+            var res_got = try device.allocShared(m_d * d_p * @sizeOf(f32));
+            defer res_got.deinit();
+            var br_b = try device.allocShared(m_d * d_p * @sizeOf(f32));
+            defer br_b.deinit();
+            var pw_b = try device.allocShared(d_p * @sizeOf(f32));
+            defer pw_b.deinit();
+            var nw_b = try device.allocShared(d_p * @sizeOf(f32));
+            defer nw_b.deinit();
+            var rot_ref = try device.allocShared(m_d * d_p * @sizeOf(f32));
+            defer rot_ref.deinit();
+            var dual_got = try device.allocShared(16 * d_p * @sizeOf(f16));
+            defer dual_got.deinit();
+            var po_b = try device.allocShared(m_d * n_heads_p * n_sp_p * hd_p * @sizeOf(f32));
+            defer po_b.deinit();
+            var pm_b = try device.allocShared(m_d * n_heads_p * n_sp_p * @sizeOf(f32));
+            defer pm_b.deinit();
+            var pl_b = try device.allocShared(m_d * n_heads_p * n_sp_p * @sizeOf(f32));
+            defer pl_b.deinit();
+            var gate_b = try device.allocShared(m_d * d_p * @sizeOf(f32));
+            defer gate_b.deinit();
+            var rgf_ref = try device.allocShared(m_d * d_p * @sizeOf(f32));
+            defer rgf_ref.deinit();
+            var rgf_dual = try device.allocShared(16 * d_p * @sizeOf(f16));
+            defer rgf_dual.deinit();
+
+            var prng_p = std.Random.DefaultPrng.init(0x22_5555);
+            const rp = prng_p.random();
+            for (try res_ref.asSliceMut(f32), try res_got.asSliceMut(f32)) |*a, *b| {
+                const v = (rp.float(f32) - 0.5) * 3.0;
+                a.* = v;
+                b.* = v;
+            }
+            for (try br_b.asSliceMut(f32)) |*v| v.* = (rp.float(f32) - 0.5) * 2.0;
+            for (try pw_b.asSliceMut(f32)) |*v| v.* = 0.5 + rp.float(f32);
+            for (try nw_b.asSliceMut(f32)) |*v| v.* = 0.5 + rp.float(f32);
+            for (try po_b.asSliceMut(f32)) |*v| v.* = (rp.float(f32) - 0.5) * 2.0;
+            for (try pm_b.asSliceMut(f32)) |*v| v.* = (rp.float(f32) - 0.5) * 4.0;
+            for (try pl_b.asSliceMut(f32)) |*v| v.* = 0.5 + rp.float(f32) * 2.0;
+            for (try gate_b.asSliceMut(f32)) |*v| v.* = (rp.float(f32) - 0.5) * 3.0;
+
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var enc = try cb.beginComputeEncoder();
+            try muse_k.encodePostNormResPreNormRotF32(&enc, metal.BufferSlice.whole(&res_ref), metal.BufferSlice.whole(&br_b), metal.BufferSlice.whole(&pw_b), metal.BufferSlice.whole(&nw_b), metal.BufferSlice.whole(&rot_ref), m_d, d_p, 1e-8, 1e-6, muse.config.HINT8_SEED);
+            try muse_k.encodePostNormResPreNormDualFp16(&enc, metal.BufferSlice.whole(&res_got), metal.BufferSlice.whole(&br_b), metal.BufferSlice.whole(&pw_b), metal.BufferSlice.whole(&nw_b), metal.BufferSlice.whole(&dual_got), m_d, d_p, 1e-8, 1e-6, muse.config.HINT8_SEED);
+            try muse_k.encodeSdpaReduceGateFwhtF32(&enc, metal.BufferSlice.whole(&po_b), metal.BufferSlice.whole(&pm_b), metal.BufferSlice.whole(&pl_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rgf_ref), m_d, n_heads_p, hd_p, n_sp_p, muse.config.HINT8_SEED);
+            try muse_k.encodeSdpaReduceGateFwhtDualFp16(&enc, metal.BufferSlice.whole(&po_b), metal.BufferSlice.whole(&pm_b), metal.BufferSlice.whole(&pl_b), metal.BufferSlice.whole(&gate_b), metal.BufferSlice.whole(&rgf_dual), m_d, n_heads_p, hd_p, n_sp_p, muse.config.HINT8_SEED);
+            enc.end();
+            _ = try cb.commitAndWait(null, "muse_22_dualfp16_prep");
+
+            const r1 = try res_ref.asSliceConst(f32);
+            const r2 = try res_got.asSliceConst(f32);
+            for (r1, r2) |a, b| try testing.expect(@abs(a - b) < 1e-6);
+
+            const checkDual = struct {
+                fn f(ref_s: []const f32, dual_s: []const f16, m_rows: usize, dim: usize) !void {
+                    var se: f64 = 0.0;
+                    var sr: f64 = 0.0;
+                    for (0..m_rows) |r| {
+                        for (0..dim) |c| {
+                            const hi: f64 = @floatCast(dual_s[r * dim + c]);
+                            const lo: f64 = @floatCast(dual_s[(m_rows + r) * dim + c]);
+                            const rec = hi + lo * (1.0 / 2048.0);
+                            const rv: f64 = ref_s[r * dim + c];
+                            se += (rv - rec) * (rv - rec);
+                            sr += rv * rv;
+                        }
+                    }
+                    try testing.expect(@sqrt(se / @max(sr, 1e-12)) < 1e-5);
+                }
+            }.f;
+            try checkDual(try rot_ref.asSliceConst(f32), try dual_got.asSliceConst(f16), m_d, d_p);
+            try checkDual(try rgf_ref.asSliceConst(f32), try rgf_dual.asSliceConst(f16), m_d, d_p);
+        }
+
+        // 3. M5 Max Microbenchmarks on Real Muse-Glimmer-1.5-30B Shapes!
+        {
+            const d_real: usize = 6656;
+            const ff_real: usize = 19968;
+            const v_real: usize = 202048;
+
+            var x_i8 = try device.allocPrivate(4096 * ff_real);
+            defer x_i8.deinit();
+            var x_sc = try device.allocPrivate(4096 * @sizeOf(f32));
+            defer x_sc.deinit();
+            var w_gu = try device.allocPrivate(2 * ff_real * d_real);
+            defer w_gu.deinit();
+            var s_gu = try device.allocPrivate(2 * ff_real * @sizeOf(f32));
+            defer s_gu.deinit();
+            var g_buf = try device.allocPrivate(4096 * ff_real * @sizeOf(f32));
+            defer g_buf.deinit();
+            var u_buf = try device.allocPrivate(4096 * ff_real * @sizeOf(f32));
+            defer u_buf.deinit();
+            var out_i8 = try device.allocPrivate(4096 * ff_real);
+            defer out_i8.deinit();
+            var out_sc = try device.allocPrivate(4096 * @sizeOf(f32));
+            defer out_sc.deinit();
+            var x_dual = try device.allocPrivate(16 * ff_real * @sizeOf(f16));
+            defer x_dual.deinit();
+            var pamax = try device.allocPrivate(64 * (ff_real / 256) * @sizeOf(f32));
+            defer pamax.deinit();
+
+            inline for ([_]usize{ 2048, 4096 }) |m_p| {
+                var t_old: [5]f64 = undefined;
+                var t_new: [5]f64 = undefined;
+                for (0..7) |it| {
+                    const t0 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try int8_k.encodeMatmulI8W8A8PcStacked4(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&s_gu), metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), null, null, m_p, d_real, 2, .{ ff_real, ff_real, 0, 0 }, .{ 0, ff_real, 0, 0 }, false);
+                        enc.memoryBarrier();
+                        try muse_k.encodeSiluMulFwhtI8Pc(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), m_p, ff_real, muse.config.HINT8_SEED);
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_prefill_old");
+                    }
+                    const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 1e6;
+
+                    const t1 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        try muse_k.encodeMatmulI8W8A8PcSwiglu64x128F16Out(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&s_gu), metal.BufferSlice.whole(&g_buf), m_p, ff_real, d_real, 0, ff_real);
+                        enc.memoryBarrier();
+                        try muse_k.encodeFwhtI8PcF16(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), m_p, ff_real, muse.config.HINT8_SEED);
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_prefill_new");
+                    }
+                    const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 1e6;
+                    if (it >= 2) {
+                        t_old[it - 2] = d0;
+                        t_new[it - 2] = d1;
+                    }
+                }
+                const mo = median5(&t_old);
+                const mn = median5(&t_new);
+                const flops = 2.0 * @as(f64, @floatFromInt(m_p)) * @as(f64, @floatFromInt(2 * ff_real)) * @as(f64, @floatFromInt(d_real));
+                std.debug.print(
+                    "\n[MUSE-23 PREFILL MLP_GU M={d}] fp32_st4={d:.2}ms ({d:.1} TOPS) -> swiglu_f16={d:.2}ms ({d:.1} TOPS, {d:.2}x, 52L save={d:.1}ms)",
+                    .{ m_p, mo, flops / (mo * 1e9), mn, flops / (mn * 1e9), mo / mn, (mo - mn) * 52.0 },
+                );
+            }
+
+            inline for ([_]usize{ 2, 4, 8 }) |m_v| {
+                var t_w8: [5]f64 = undefined;
+                var t_df: [5]f64 = undefined;
+                for (0..7) |it| {
+                    const t0 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..4) |_| {
+                            try muse_k.encodeMatmulI8W8A8PcNarrowStacked4Fast(&enc, metal.BufferSlice.whole(&x_i8), metal.BufferSlice.whole(&x_sc), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&s_gu), metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), null, null, m_v, d_real, 2, .{ ff_real, ff_real, 0, 0 }, .{ 0, ff_real, 0, 0 }, false);
+                            enc.memoryBarrier();
+                            try int8_k.encodeSiluMulFwhtI8PcSplit(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&pamax), metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), m_v, ff_real, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_v_w8");
+                    }
+                    const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 4000.0;
+
+                    const t1 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..4) |_| {
+                            try int8_k.encodeMatmulI8DualFp16PcStacked4(&enc, metal.BufferSlice.whole(&x_dual), metal.BufferSlice.whole(&w_gu), metal.BufferSlice.whole(&s_gu), metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), null, null, m_v, d_real, 2, .{ ff_real, ff_real, 0, 0 }, .{ 0, ff_real, 0, 0 }, false);
+                            enc.memoryBarrier();
+                            try int8_k.encodeSiluMulRotateHint8DualFp16(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), metal.BufferSlice.whole(&x_dual), m_v, ff_real, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_v_df");
+                    }
+                    const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 4000.0;
+                    if (it >= 2) {
+                        t_w8[it - 2] = d0;
+                        t_df[it - 2] = d1;
+                    }
+                }
+                const mw = median5(&t_w8);
+                const md = median5(&t_df);
+                std.debug.print(
+                    "\n[MUSE-23 MLP_GU+SILU M={d}] w8a8_2pass={d:.0}us -> dualfp16_1pass={d:.0}us ({d:.2}x, 52L save={d:.2}ms)",
+                    .{ m_v, mw, md, mw / md, (mw - md) * 52.0 / 1000.0 },
+                );
+            }
+
+            {
+                var t_sp: [5]f64 = undefined;
+                var t_1p: [5]f64 = undefined;
+                for (0..7) |it| {
+                    const t0 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..8) |_| {
+                            try int8_k.encodeSiluMulFwhtI8PcSplit(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&pamax), metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), 16, ff_real, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_silu_split");
+                    }
+                    const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 8000.0;
+                    const t1 = metal.profiler.hostTimeNs();
+                    {
+                        var cb = try device.beginCommandBuffer();
+                        defer cb.deinit();
+                        var enc = try cb.beginComputeEncoder();
+                        for (0..8) |_| {
+                            try muse_k.encodeSiluMulFwhtI8Pc(&enc, metal.BufferSlice.whole(&g_buf), metal.BufferSlice.whole(&u_buf), metal.BufferSlice.whole(&out_i8), metal.BufferSlice.whole(&out_sc), 16, ff_real, muse.config.HINT8_SEED);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cb.commitAndWait(null, "muse_22_silu_1p");
+                    }
+                    const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 8000.0;
+                    if (it >= 2) {
+                        t_sp[it - 2] = d0;
+                        t_1p[it - 2] = d1;
+                    }
+                }
+                std.debug.print(
+                    "\n[MUSE-23 SILU+FWHT M=16] split={d:.1}us -> single_pass={d:.1}us (52L delta={d:.2}ms)",
+                    .{ median5(&t_sp), median5(&t_1p), (median5(&t_sp) - median5(&t_1p)) * 52.0 / 1000.0 },
+                );
+            }
+
+            // Populate realistic non-zero scales & inputs for Creative LM-head so Top-K doesn't bail on uniform zeros
+            {
+                var x_i8_s = try device.allocShared(64 * d_real);
+                defer x_i8_s.deinit();
+                var x_sc_s = try device.allocShared(64 * @sizeOf(f32));
+                defer x_sc_s.deinit();
+                var x_dual_s = try device.allocShared(16 * d_real * @sizeOf(f16));
+                defer x_dual_s.deinit();
+                var w_lm = try device.allocPrivate(v_real * d_real);
+                defer w_lm.deinit();
+                var s_lm = try device.allocShared(v_real * @sizeOf(f32));
+                defer s_lm.deinit();
+                var prng_lm = std.Random.DefaultPrng.init(0x22_9999);
+                const rng_lm = prng_lm.random();
+                for (try x_i8_s.asSliceMut(i8)) |*v| v.* = @intCast(rng_lm.intRangeAtMost(i32, -80, 80));
+                for (try x_sc_s.asSliceMut(f32)) |*v| v.* = 0.01 + 0.01 * rng_lm.float(f32);
+                for (try x_dual_s.asSliceMut(f16)) |*v| v.* = @floatCast((rng_lm.float(f32) - 0.5) * 1.5);
+                for (try s_lm.asSliceMut(f32)) |*v| v.* = 0.005 + 0.02 * rng_lm.float(f32);
+                // Seed w_lm with non-zero bytes via a tiny shared upload copy (first 4 MB repeated -> realistic spread)
+                {
+                    var w_seed = try device.allocShared(4096 * d_real);
+                    defer w_seed.deinit();
+                    for (try w_seed.asSliceMut(i8)) |*v| v.* = @intCast(rng_lm.intRangeAtMost(i32, -90, 90));
+                    var cb = try device.beginCommandBuffer();
+                    defer cb.deinit();
+                    var blit = try cb.beginBlitEncoder();
+                    const chunk_b: u64 = 4096 * d_real;
+                    const total_b: u64 = v_real * d_real;
+                    var off_b: u64 = 0;
+                    while (off_b < total_b) : (off_b += chunk_b) {
+                        const sz = @min(chunk_b, total_b - off_b);
+                        try blit.copy(&w_seed, 0, &w_lm, off_b, sz);
+                    }
+                    blit.end();
+                    _ = try cb.commitAndWait(null, "muse_22_seed_wlm");
+                }
+                var lg = try device.allocShared(64 * v_real * @sizeOf(f32));
+                defer lg.deinit();
+                var pv = try device.allocPrivate(64 * ((v_real + 31) / 32) * @sizeOf(f32));
+                defer pv.deinit();
+                var pi = try device.allocPrivate(64 * ((v_real + 31) / 32) * @sizeOf(u32));
+                defer pi.deinit();
+                var p_ids = try device.allocPrivate(64 * 32 * 64 * @sizeOf(u32));
+                defer p_ids.deinit();
+                var p_vals = try device.allocPrivate(64 * 32 * 64 * @sizeOf(f32));
+                defer p_vals.deinit();
+                var p_fl = try device.allocPrivate(64 * 32 * @sizeOf(u32));
+                defer p_fl.deinit();
+                var p_mx = try device.allocPrivate(64 * 32 * @sizeOf(f32));
+                defer p_mx.deinit();
+                var p_se = try device.allocPrivate(64 * 32 * @sizeOf(f32));
+                defer p_se.deinit();
+                var o_ids = try device.allocShared(64 * 64 * @sizeOf(u32));
+                defer o_ids.deinit();
+                var o_vals = try device.allocShared(64 * 64 * @sizeOf(f32));
+                defer o_vals.deinit();
+                var o_fl = try device.allocShared(64 * @sizeOf(u32));
+                defer o_fl.deinit();
+                var o_se = try device.allocShared(64 * @sizeOf(f32));
+                defer o_se.deinit();
+                var o_arg = try device.allocShared(64 * @sizeOf(u32));
+                defer o_arg.deinit();
+
+                inline for ([_]usize{ 1, 8, 16, 32, 64 }) |m_ag| {
+                    var t_ag: [5]f64 = undefined;
+                    for (0..7) |it| {
+                        const ta = metal.profiler.hostTimeNs();
+                        {
+                            var cb = try device.beginCommandBuffer();
+                            defer cb.deinit();
+                            var enc = try cb.beginComputeEncoder();
+                            if (m_ag <= 8) {
+                                try muse_k.encodeLmHeadArgmaxDualFp16(&enc, metal.BufferSlice.whole(&x_dual_s), metal.BufferSlice.whole(&w_lm), metal.BufferSlice.whole(&s_lm), metal.BufferSlice.whole(&pv), metal.BufferSlice.whole(&pi), metal.BufferSlice.whole(&o_arg), m_ag, v_real, d_real);
+                            } else {
+                                try muse_k.encodeLmHeadArgmaxSplitK(&enc, metal.BufferSlice.whole(&x_i8_s), metal.BufferSlice.whole(&x_sc_s), metal.BufferSlice.whole(&w_lm), metal.BufferSlice.whole(&s_lm), metal.BufferSlice.whole(&pv), metal.BufferSlice.whole(&pi), metal.BufferSlice.whole(&o_arg), m_ag, v_real, d_real);
+                            }
+                            enc.end();
+                            _ = try cb.commitAndWait(null, "muse_22_lm_argmax");
+                        }
+                        const da = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - ta)) / 1e6;
+                        if (it >= 2) t_ag[it - 2] = da;
+                    }
+                    const ma = median5(&t_ag);
+                    std.debug.print(
+                        "\n[MUSE-23 GREEDY LM_HEAD M={d}] {s}={d:.2}ms ({d:.0} GB/s)",
+                        .{ m_ag, if (m_ag <= 8) "dualfp16_16x32" else if (m_ag <= 16) "w8a8_16x32" else "w8a8_64col_0sram", ma, (@as(f64, @floatFromInt(v_real * d_real)) / 1e9) / (ma / 1e3) },
+                    );
+                }
+
+                inline for ([_]usize{ 1, 8, 16, 64 }) |m_lm| {
+                    var t_old: [5]f64 = undefined;
+                    var t_new: [5]f64 = undefined;
+                    for (0..7) |it| {
+                        const t0 = metal.profiler.hostTimeNs();
+                        {
+                            var cb = try device.beginCommandBuffer();
+                            defer cb.deinit();
+                            var enc = try cb.beginComputeEncoder();
+                            try muse_k.encodeMatmulI8W8A8PcNarrowFast(&enc, metal.BufferSlice.whole(&x_i8_s), metal.BufferSlice.whole(&x_sc_s), metal.BufferSlice.whole(&w_lm), metal.BufferSlice.whole(&s_lm), null, metal.BufferSlice.whole(&lg), m_lm, v_real, d_real);
+                            enc.memoryBarrier();
+                            try muse_k.encodeTopkSplitVStatsF32WithPost(&enc, metal.BufferSlice.whole(&lg), metal.BufferSlice.whole(&p_ids), metal.BufferSlice.whole(&p_vals), metal.BufferSlice.whole(&p_fl), metal.BufferSlice.whole(&p_mx), metal.BufferSlice.whole(&p_se), metal.BufferSlice.whole(&o_ids), metal.BufferSlice.whole(&o_vals), metal.BufferSlice.whole(&o_fl), metal.BufferSlice.whole(&o_se), m_lm, v_real, 64, 1.0, 0.196116, 20.0);
+                            enc.end();
+                            _ = try cb.commitAndWait(null, "muse_22_lm_old");
+                        }
+                        const d0 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 1e6;
+
+                        const t1 = metal.profiler.hostTimeNs();
+                        {
+                            var cb = try device.beginCommandBuffer();
+                            defer cb.deinit();
+                            var enc = try cb.beginComputeEncoder();
+                            if (m_lm <= 8) {
+                                try muse_k.encodeLmHeadTopKStatsDualFp16(&enc, metal.BufferSlice.whole(&x_dual_s), metal.BufferSlice.whole(&w_lm), metal.BufferSlice.whole(&s_lm), metal.BufferSlice.whole(&lg), metal.BufferSlice.whole(&pv), metal.BufferSlice.whole(&pi), metal.BufferSlice.whole(&o_ids), metal.BufferSlice.whole(&o_vals), metal.BufferSlice.whole(&o_fl), metal.BufferSlice.whole(&o_se), m_lm, v_real, d_real, 64, 1.0, 0.196116, 20.0);
+                            } else {
+                                try muse_k.encodeLmHeadTopKStatsW8A8(&enc, metal.BufferSlice.whole(&x_i8_s), metal.BufferSlice.whole(&x_sc_s), metal.BufferSlice.whole(&w_lm), metal.BufferSlice.whole(&s_lm), metal.BufferSlice.whole(&lg), metal.BufferSlice.whole(&pv), metal.BufferSlice.whole(&pi), metal.BufferSlice.whole(&o_ids), metal.BufferSlice.whole(&o_vals), metal.BufferSlice.whole(&o_fl), metal.BufferSlice.whole(&o_se), m_lm, v_real, d_real, 64, 1.0, 0.196116, 20.0);
+                            }
+                            enc.end();
+                            _ = try cb.commitAndWait(null, "muse_22_lm_new");
+                        }
+                        const d1 = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t1)) / 1e6;
+                        if (it >= 2) {
+                            t_old[it - 2] = d0;
+                            t_new[it - 2] = d1;
+                        }
+                    }
+                    const mo = median5(&t_old);
+                    const mn = median5(&t_new);
+                    const fl0 = (try o_fl.asSliceConst(u32))[0];
+                    std.debug.print(
+                        "\n[MUSE-23 CREATIVE LM_HEAD M={d}] old_splitv={d:.2}ms -> fused_tileskip={d:.2}ms ({d:.2}x, save={d:.2}ms, fl={d})",
+                        .{ m_lm, mo, mn, mo / mn, mo - mn, fl0 },
+                    );
+                }
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

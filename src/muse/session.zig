@@ -505,6 +505,7 @@ pub const MuseMetalSession = struct {
     argmax_part_v_buf: Buffer, // [max_batch_verify_rows, ARGMAX_SPLITV_SPLITS] f32
     argmax_part_i_buf: Buffer, // [max_batch_verify_rows, ARGMAX_SPLITV_SPLITS] u32
     verify_topk_bufs: ?VerifyTopKBuffers = null,
+    last_topk_stats_raw_unscaled: bool = false,
     dummy_scale_buf: Buffer, // 64 bytes dummy binding when KV is f32
 
     // Optional DFlash-2 tap capture
@@ -610,11 +611,29 @@ pub const MuseMetalSession = struct {
         errdefer attn_out_buf.deinit();
         var proj_buf = try device.allocPrivate(max_batch * d * @sizeOf(f32));
         errdefer proj_buf.deinit();
-        var mlp_gate_buf = try device.allocPrivate(max_batch * ff * @sizeOf(f32));
+        const can_shrink_swiglu_bufs = (int8_k.hasW8A8PcNax() and
+            muse_k.hasMatmulSwiglu64x128F16Out() and
+            d >= 512 and
+            (ff % 64) == 0 and
+            (d % 256) == 0 and
+            muse_k.canSinglePassFwhtI8PcF16(ff));
+        const mlp_gate_bytes = if (can_shrink_swiglu_bufs)
+            @max(max_batch * ff * @sizeOf(f16), @min(max_batch, @as(usize, 64)) * ff * @sizeOf(f32))
+        else
+            max_batch * ff * @sizeOf(f32);
+        const mlp_up_bytes = if (can_shrink_swiglu_bufs)
+            @min(max_batch, @as(usize, 64)) * ff * @sizeOf(f32)
+        else
+            max_batch * ff * @sizeOf(f32);
+        const x_rot_rows = if (int8_k.hasW8A8PcNax())
+            @max(@as(usize, 64), max_batch_verify_rows)
+        else
+            max_batch;
+        var mlp_gate_buf = try device.allocPrivate(mlp_gate_bytes);
         errdefer mlp_gate_buf.deinit();
-        var mlp_up_buf = try device.allocPrivate(max_batch * ff * @sizeOf(f32));
+        var mlp_up_buf = try device.allocPrivate(mlp_up_bytes);
         errdefer mlp_up_buf.deinit();
-        var x_rot_buf = try device.allocPrivate(max_batch * max_k * @sizeOf(f32));
+        var x_rot_buf = try device.allocPrivate(x_rot_rows * max_k * @sizeOf(f32));
         errdefer x_rot_buf.deinit();
         var x_i8_buf = try device.allocPrivate(max_batch * max_k * @sizeOf(i8));
         errdefer x_i8_buf.deinit();
@@ -1584,16 +1603,34 @@ pub const MuseMetalSession = struct {
             Int8KernelLib.hint8_small_m_route_max
         else
             Int8KernelLib.hint8_small_m_max;
-        const use_nax = (m > small_m_limit and self.int8_k.hasW8A8PcNax());
+        const use_dualfp16 = (m >= 2 and
+            m <= Int8KernelLib.dual_fp16_max_m and
+            (d % 64) == 0 and
+            (ff % 64) == 0 and
+            (q_dim % 64) == 0 and
+            self.int8_k.hasDualFp16Nax() and
+            self.int8_k.hasDualFp16NaxStacked4());
+        const use_nax = (!use_dualfp16 and m > small_m_limit and self.int8_k.hasW8A8PcNax());
         const use_i8 = use_nax;
-        const can_fuse_ppn = self.muse_k.canFusePostPreNorm(d, use_i8);
+        const can_fuse_ppn = if (use_dualfp16)
+            self.muse_k.canFusePostPreNormDualFp16(d)
+        else
+            self.muse_k.canFusePostPreNorm(d, use_i8);
         const can_nax_sdpa = (mc.head_dim == 128 and self.muse_k.hasSdpaNaxHd128() and (mc.num_attention_heads % mc.num_key_value_heads == 0));
         const can_prefill64 = (can_nax_sdpa and self.muse_k.hasSdpaNaxHd128Prefill64());
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
         const can_single_silu = (m >= 32 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
+        const can_fused_swiglu_f16 = (use_nax and
+            m >= 64 and
+            d >= 512 and
+            (ff % 64) == 0 and
+            (d % 256) == 0 and
+            self.muse_k.hasMatmulSwiglu64x128F16Out() and
+            self.muse_k.canSinglePassFwhtI8PcF16(ff));
         const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) self.max_batch_verify_rows else 16;
+        const max_fused_topk_rows: usize = if (self.muse_k.hasLmHeadTopKStatsW8A8M64() and (d % 512) == 0) self.max_batch_verify_rows else 16;
         const want_fused_lm_argmax = (post_op == .argmax and
             compute_logits_rows > 0 and
             compute_logits_rows <= max_fused_lm_rows and
@@ -1602,7 +1639,28 @@ pub const MuseMetalSession = struct {
             mc.output_multiplier > 0.0 and
             self.muse_k.hasLmHeadArgmaxSplitK() and
             self.int8_k.hasW8A8PcNax());
-        const logits_use_nax = ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax) and self.int8_k.hasW8A8PcNax();
+        const want_fused_lm_topk_stats = (post_op == .topk_stats and
+            !post_op.topk_stats.apply_penalties and
+            compute_logits_rows > 0 and
+            compute_logits_rows <= max_fused_topk_rows and
+            d >= 512 and
+            (d % 64) == 0 and
+            mc.output_multiplier > 0.0 and
+            self.muse_k.hasLmHeadTopKStatsW8A8() and
+            self.int8_k.hasW8A8PcNax());
+        const logits_use_dualfp16 = (compute_logits_rows >= 1 and
+            compute_logits_rows <= Int8KernelLib.dual_fp16_max_m and
+            (d % 64) == 0 and
+            self.int8_k.hasDualFp16Nax() and
+            (if (want_fused_lm_argmax)
+                self.muse_k.hasLmHeadArgmaxDualFp16()
+            else if (want_fused_lm_topk_stats)
+                self.muse_k.hasLmHeadTopKStatsDualFp16()
+            else
+                (compute_logits_rows >= 2)));
+        const logits_use_nax = (!logits_use_dualfp16 and
+            ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax or want_fused_lm_topk_stats) and
+            self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
 
         var cb = try self.device.beginCommandBuffer();
@@ -1662,14 +1720,18 @@ pub const MuseMetalSession = struct {
 
             // 2a. Pre-attention RMSNorm + FWHT-256 (fused into previous layer's post-FFN when `li > 0 and can_fuse_ppn`) -> 4-slice `[q, k, v, gate]`
             if (li == 0 or !can_fuse_ppn) {
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.int8_k.encodeRmsNormRotateHint8DualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.int8_k.encodeRmsNormFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.input_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, d, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeRmsNormRotateHint8B256(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.rms_norm_eps, HINT8_SEED);
                 }
                 enc.memoryBarrier();
             }
-            if (use_nax) {
+            if (use_dualfp16) {
+                try self.int8_k.encodeMatmulI8DualFp16PcStacked4(&enc, BufferSlice.whole(&self.x_rot_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets, false);
+            } else if (use_nax) {
                 try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets);
             } else {
                 try self.int8_k.encodeGemvHint8PcPreRotatedStacked(&enc, BufferSlice.whole(&self.x_rot_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets, false);
@@ -1797,7 +1859,20 @@ pub const MuseMetalSession = struct {
                         );
                         enc.memoryBarrier();
                         if (can_fuse_rgf) {
-                            if (use_i8) {
+                            if (use_dualfp16) {
+                                try self.muse_k.encodeSdpaReduceGateFwhtDualFp16FromF16(
+                                    &enc,
+                                    BufferSlice.whole(&self.sdpa_partial_out),
+                                    BufferSlice.whole(&self.sdpa_partial_ml),
+                                    BufferSlice.whole(&self.gate_buf),
+                                    BufferSlice.whole(&self.x_rot_buf),
+                                    m,
+                                    mc.num_attention_heads,
+                                    mc.head_dim,
+                                    num_splits,
+                                    HINT8_SEED,
+                                );
+                            } else if (use_i8) {
                                 try self.muse_k.encodeSdpaReduceGateFwhtI8PcFromF16(
                                     &enc,
                                     BufferSlice.whole(&self.sdpa_partial_out),
@@ -1986,7 +2061,21 @@ pub const MuseMetalSession = struct {
                         }
                         enc.memoryBarrier();
                         if (can_fuse_rgf) {
-                            if (use_i8) {
+                            if (use_dualfp16) {
+                                try self.muse_k.encodeSdpaReduceGateFwhtDualFp16(
+                                    &enc,
+                                    BufferSlice.whole(&self.sdpa_partial_out),
+                                    BufferSlice.whole(&self.sdpa_partial_m),
+                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.gate_buf),
+                                    BufferSlice.whole(&self.x_rot_buf),
+                                    m,
+                                    mc.num_attention_heads,
+                                    mc.head_dim,
+                                    num_splits,
+                                    HINT8_SEED,
+                                );
+                            } else if (use_i8) {
                                 if (m < 40 and num_splits >= 4) {
                                     try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
                                         &enc,
@@ -2137,14 +2226,18 @@ pub const MuseMetalSession = struct {
 
             // 2d. Fused Sigmoid Gate + FWHT-256 (skipped when already fused into Split-K reduce) -> `o_proj`
             if (!did_fused_gate) {
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.int8_k.encodeSigmoidGateRotateHint8DualFp16(&enc, BufferSlice.whole(&self.attn_out_buf), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.x_rot_buf), m, q_dim, HINT8_SEED);
+                } else if (use_i8) {
                     try self.int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out_buf), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, q_dim, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeSigmoidGateRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out_buf), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.x_rot_buf), m, q_dim, HINT8_SEED);
                 }
                 enc.memoryBarrier();
             }
-            if (use_nax) {
+            if (use_dualfp16) {
+                try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), m, d, q_dim);
+            } else if (use_nax) {
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), m, d, q_dim);
             } else {
                 try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), m, d, q_dim);
@@ -2153,7 +2246,9 @@ pub const MuseMetalSession = struct {
 
             // 2e+2f. Fused Post-Attention RMSNorm + Residual Add + Pre-FFN RMSNorm + FWHT-256 -> SwiGLU MLP
             if (can_fuse_ppn) {
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.muse_k.encodePostNormResPreNormDualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.muse_k.encodePostNormResPreNormI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.muse_k.encodePostNormResPreNormRotF32(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
@@ -2162,7 +2257,9 @@ pub const MuseMetalSession = struct {
             } else {
                 try self.muse_k.encodePostNormAddResidual(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), m, d, mc.post_norm_eps);
                 enc.memoryBarrier();
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.int8_k.encodeRmsNormRotateHint8DualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.int8_k.encodeRmsNormFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, d, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeRmsNormRotateHint8B256(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.rms_norm_eps, HINT8_SEED);
@@ -2170,13 +2267,25 @@ pub const MuseMetalSession = struct {
                 enc.memoryBarrier();
             }
 
-            if (use_nax) {
-                try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
+            if (use_dualfp16) {
+                try self.int8_k.encodeMatmulI8DualFp16PcStacked4(&enc, BufferSlice.whole(&self.x_rot_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets, false);
                 enc.memoryBarrier();
-                if (can_single_silu) {
-                    try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
+                try self.int8_k.encodeSiluMulRotateHint8DualFp16(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_rot_buf), m, ff, HINT8_SEED);
+                enc.memoryBarrier();
+                try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), m, d, ff);
+            } else if (use_nax) {
+                if (can_fused_swiglu_f16) {
+                    try self.muse_k.encodeMatmulI8W8A8PcSwiglu64x128F16Out(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), m, ff, d, lw.mlp_gate_up_bank.scale_elem_offsets[0], lw.mlp_gate_up_bank.scale_elem_offsets[1]);
+                    enc.memoryBarrier();
+                    try self.muse_k.encodeFwhtI8PcF16(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
                 } else {
-                    try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
+                    try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
+                    enc.memoryBarrier();
+                    if (can_single_silu) {
+                        try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
+                    } else {
+                        try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, ff, HINT8_SEED);
+                    }
                 }
                 enc.memoryBarrier();
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), m, d, ff);
@@ -2190,15 +2299,23 @@ pub const MuseMetalSession = struct {
             enc.memoryBarrier();
 
             // 2g. Post-FFN RMSNorm + Residual Add (fused with next layer's Pre-Attn OR Final Norm when all rows need logits!)
+            const can_fuse_final_ppn = if (logits_use_dualfp16)
+                self.muse_k.canFusePostPreNormDualFp16(d)
+            else
+                self.muse_k.canFusePostPreNorm(d, logits_use_i8);
             if (li + 1 < mc.num_hidden_layers and can_fuse_ppn) {
                 const next_lw = &self.weights.layers[li + 1];
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.muse_k.encodePostNormResPreNormDualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&next_lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.muse_k.encodePostNormResPreNormI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&next_lw.input_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.muse_k.encodePostNormResPreNormRotF32(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&next_lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 }
-            } else if (li + 1 == mc.num_hidden_layers and compute_logits_rows == m and self.muse_k.canFusePostPreNorm(d, logits_use_i8)) {
-                if (logits_use_i8) {
+            } else if (li + 1 == mc.num_hidden_layers and compute_logits_rows == m and can_fuse_final_ppn) {
+                if (logits_use_dualfp16) {
+                    try self.muse_k.encodePostNormResPreNormDualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
+                } else if (logits_use_i8) {
                     try self.muse_k.encodePostNormResPreNormI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.muse_k.encodePostNormResPreNormRotF32(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
@@ -2228,12 +2345,14 @@ pub const MuseMetalSession = struct {
             }
         }
 
-        // 3. Final RMSNorm (`rms_norm_eps`) -> `lm_head` -> either GPU argmax (greedy fast path) OR scale+softcap
+        // 3. Final RMSNorm (`rms_norm_eps`) -> `lm_head` -> fused GPU argmax / fused tile-skipping Top-K / scale+softcap
         if (compute_logits_rows > 0) {
             if (!did_fused_final_norm) {
                 const start_row = m - compute_logits_rows;
                 const h_logits_slice = BufferSlice.at(&self.h_buf, @as(u64, @intCast(start_row * d * @sizeOf(f32))));
-                if (logits_use_i8) {
+                if (logits_use_dualfp16) {
+                    try self.int8_k.encodeRmsNormRotateHint8DualFp16(&enc, h_logits_slice, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), compute_logits_rows, d, mc.rms_norm_eps, HINT8_SEED);
+                } else if (logits_use_i8) {
                     try self.int8_k.encodeRmsNormFwhtQuantizeI8Pc(&enc, h_logits_slice, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), compute_logits_rows, d, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeRmsNormRotateHint8B256(&enc, h_logits_slice, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), compute_logits_rows, d, mc.rms_norm_eps, HINT8_SEED);
@@ -2241,27 +2360,93 @@ pub const MuseMetalSession = struct {
                 enc.memoryBarrier();
             }
             const use_fused_lm_argmax = (post_op == .argmax and
-                logits_use_nax and
+                (logits_use_dualfp16 or logits_use_nax) and
                 compute_logits_rows <= max_fused_lm_rows and
                 mc.output_multiplier > 0.0 and
                 self.muse_k.hasLmHeadArgmaxSplitK() and
                 (d % 64) == 0);
+            const use_fused_lm_topk_stats = (want_fused_lm_topk_stats and (logits_use_dualfp16 or logits_use_nax));
             if (use_fused_lm_argmax) {
-                try self.muse_k.encodeLmHeadArgmaxSplitK(
-                    &enc,
-                    BufferSlice.whole(&self.x_i8_buf),
-                    BufferSlice.whole(&self.x_sc_buf),
-                    self.weights.lm_head.weightsSlice(),
-                    self.weights.lm_head.scalesSlice(),
-                    BufferSlice.whole(&self.argmax_part_v_buf),
-                    BufferSlice.whole(&self.argmax_part_i_buf),
-                    BufferSlice.whole(&self.argmax_out_buf),
-                    compute_logits_rows,
-                    mc.vocab_size,
-                    d,
-                );
+                if (logits_use_dualfp16) {
+                    try self.muse_k.encodeLmHeadArgmaxDualFp16(
+                        &enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                    );
+                } else {
+                    try self.muse_k.encodeLmHeadArgmaxSplitK(
+                        &enc,
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_sc_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                    );
+                }
+            } else if (use_fused_lm_topk_stats) {
+                const tb = &self.verify_topk_bufs.?;
+                const tks = post_op.topk_stats;
+                self.last_topk_stats_raw_unscaled = false;
+                if (logits_use_dualfp16) {
+                    try self.muse_k.encodeLmHeadTopKStatsDualFp16(
+                        &enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        BufferSlice.whole(&tb.out_sum_exp),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                        tks.top_k,
+                        tks.inv_temp,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                } else {
+                    try self.muse_k.encodeLmHeadTopKStatsW8A8(
+                        &enc,
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_sc_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        BufferSlice.whole(&tb.out_sum_exp),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                        tks.top_k,
+                        tks.inv_temp,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                }
             } else {
-                if (logits_use_nax) {
+                if (logits_use_dualfp16) {
+                    try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                } else if (logits_use_nax) {
                     try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
                 } else {
                     try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
@@ -2375,6 +2560,7 @@ pub const MuseMetalSession = struct {
                     .topk_stats => |tks| {
                         const tb = &self.verify_topk_bufs.?;
                         const fuse_post = (!tks.apply_penalties and mc.output_multiplier > 0.0);
+                        self.last_topk_stats_raw_unscaled = fuse_post;
                         if (!fuse_post) {
                             try self.muse_k.encodeLogitScaleSoftcap(
                                 &enc,
@@ -2538,16 +2724,34 @@ pub const MuseMetalSession = struct {
             Int8KernelLib.hint8_small_m_route_max
         else
             Int8KernelLib.hint8_small_m_max;
-        const use_nax = (total_m > small_m_limit and self.int8_k.hasW8A8PcNax());
+        const use_dualfp16 = (total_m >= 2 and
+            total_m <= Int8KernelLib.dual_fp16_max_m and
+            (d % 64) == 0 and
+            (ff % 64) == 0 and
+            (q_dim % 64) == 0 and
+            self.int8_k.hasDualFp16Nax() and
+            self.int8_k.hasDualFp16NaxStacked4());
+        const use_nax = (!use_dualfp16 and total_m > small_m_limit and self.int8_k.hasW8A8PcNax());
         const use_i8 = use_nax;
-        const can_fuse_ppn = self.muse_k.canFusePostPreNorm(d, use_i8);
+        const can_fuse_ppn = if (use_dualfp16)
+            self.muse_k.canFusePostPreNormDualFp16(d)
+        else
+            self.muse_k.canFusePostPreNorm(d, use_i8);
         const can_nax_sdpa = (mc.head_dim == 128 and self.muse_k.hasSdpaNaxHd128() and (mc.num_attention_heads % mc.num_key_value_heads == 0));
         const can_prefill64 = (can_nax_sdpa and self.muse_k.hasSdpaNaxHd128Prefill64());
         const can_prefill64x64 = (can_nax_sdpa and mc.gqaRatio() == 16 and self.muse_k.hasSdpaNaxHd128Prefill64x64());
         const can_splitk64x64 = (can_prefill64x64 and self.muse_k.hasSdpaNaxHd128SplitK64x64());
         const can_fuse_rgf = self.muse_k.canFuseReduceGateFwht(mc.num_attention_heads, mc.head_dim, use_i8);
         const can_single_silu = (total_m >= 32 and self.muse_k.canSinglePassSiluFwhtI8Pc(ff));
+        const can_fused_swiglu_f16 = (use_nax and
+            total_m >= 64 and
+            d >= 512 and
+            (ff % 64) == 0 and
+            (d % 256) == 0 and
+            self.muse_k.hasMatmulSwiglu64x128F16Out() and
+            self.muse_k.canSinglePassFwhtI8PcF16(ff));
         const max_fused_lm_rows: usize = if (self.muse_k.hasLmHeadArgmaxSplitKM64() and (d % 512) == 0) self.max_batch_verify_rows else 16;
+        const max_fused_topk_rows: usize = if (self.muse_k.hasLmHeadTopKStatsW8A8M64() and (d % 512) == 0) self.max_batch_verify_rows else 16;
         const want_fused_lm_argmax = (post_op == .argmax and
             compute_logits_rows > 0 and
             compute_logits_rows <= max_fused_lm_rows and
@@ -2556,7 +2760,28 @@ pub const MuseMetalSession = struct {
             mc.output_multiplier > 0.0 and
             self.muse_k.hasLmHeadArgmaxSplitK() and
             self.int8_k.hasW8A8PcNax());
-        const logits_use_nax = ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax) and self.int8_k.hasW8A8PcNax();
+        const want_fused_lm_topk_stats = (post_op == .topk_stats and
+            !post_op.topk_stats.apply_penalties and
+            compute_logits_rows > 0 and
+            compute_logits_rows <= max_fused_topk_rows and
+            d >= 512 and
+            (d % 64) == 0 and
+            mc.output_multiplier > 0.0 and
+            self.muse_k.hasLmHeadTopKStatsW8A8() and
+            self.int8_k.hasW8A8PcNax());
+        const logits_use_dualfp16 = (compute_logits_rows >= 1 and
+            compute_logits_rows <= Int8KernelLib.dual_fp16_max_m and
+            (d % 64) == 0 and
+            self.int8_k.hasDualFp16Nax() and
+            (if (want_fused_lm_argmax)
+                self.muse_k.hasLmHeadArgmaxDualFp16()
+            else if (want_fused_lm_topk_stats)
+                self.muse_k.hasLmHeadTopKStatsDualFp16()
+            else
+                (compute_logits_rows >= 2)));
+        const logits_use_nax = (!logits_use_dualfp16 and
+            ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax or want_fused_lm_topk_stats) and
+            self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
         const dummy_sc = BufferSlice.whole(&self.dummy_scale_buf);
 
@@ -2619,14 +2844,18 @@ pub const MuseMetalSession = struct {
 
             // 2a. Batched Pre-Attn Norm + QKVG projection
             if (li == 0 or !can_fuse_ppn) {
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.int8_k.encodeRmsNormRotateHint8DualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.int8_k.encodeRmsNormFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.input_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, d, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeRmsNormRotateHint8B256(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.rms_norm_eps, HINT8_SEED);
                 }
                 enc.memoryBarrier();
             }
-            if (use_nax) {
+            if (use_dualfp16) {
+                try self.int8_k.encodeMatmulI8DualFp16PcStacked4(&enc, BufferSlice.whole(&self.x_rot_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), total_m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets, false);
+            } else if (use_nax) {
                 try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), total_m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets);
             } else {
                 try self.int8_k.encodeGemvHint8PcPreRotatedStacked(&enc, BufferSlice.whole(&self.x_rot_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), total_m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets, false);
@@ -2780,7 +3009,20 @@ pub const MuseMetalSession = struct {
                     }
                     enc.memoryBarrier();
                     if (can_fuse_rgf) {
-                        if (use_i8) {
+                        if (use_dualfp16) {
+                            try self.muse_k.encodeSdpaReduceGateFwhtDualFp16BatchF16(
+                                &enc,
+                                BufferSlice.whole(&self.sdpa_partial_out),
+                                BufferSlice.whole(&self.sdpa_partial_ml),
+                                BufferSlice.whole(&self.gate_buf),
+                                BufferSlice.whole(&self.x_rot_buf),
+                                slot_descs[0..b_len],
+                                total_m,
+                                mc.num_attention_heads,
+                                mc.head_dim,
+                                HINT8_SEED,
+                            );
+                        } else if (use_i8) {
                             try self.muse_k.encodeSdpaReduceGateFwhtI8BatchF16(
                                 &enc,
                                 BufferSlice.whole(&self.sdpa_partial_out),
@@ -3071,7 +3313,21 @@ pub const MuseMetalSession = struct {
                     enc.memoryBarrier();
                     if (all_same_splits and common_splits > 1) {
                         if (can_fuse_rgf) {
-                            if (use_i8) {
+                            if (use_dualfp16) {
+                                try self.muse_k.encodeSdpaReduceGateFwhtDualFp16(
+                                    &enc,
+                                    BufferSlice.whole(&self.sdpa_partial_out),
+                                    BufferSlice.whole(&self.sdpa_partial_m),
+                                    BufferSlice.whole(&self.sdpa_partial_l),
+                                    BufferSlice.whole(&self.gate_buf),
+                                    BufferSlice.whole(&self.x_rot_buf),
+                                    total_m,
+                                    mc.num_attention_heads,
+                                    mc.head_dim,
+                                    common_splits,
+                                    HINT8_SEED,
+                                );
+                            } else if (use_i8) {
                                 if (total_m < 40 and common_splits >= 4) {
                                     try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
                                         &enc,
@@ -3136,7 +3392,8 @@ pub const MuseMetalSession = struct {
                         }
                     } else {
                         // Heterogeneous per-slot splits: run disjoint per-slot reduce+gate+FWHT concurrently!
-                        if (can_fuse_rgf) {
+                        // (For Dual-FP16 `[2*total_m, q_dim]` layout, reduce to `attn_out_buf` then run 1 batched Dual-FP16 gate+FWHT.)
+                        if (can_fuse_rgf and !use_dualfp16) {
                             for (0..b_len) |bi| {
                                 const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
                                 const q_i8_off: u64 = @intCast(row_off[bi] * q_dim);
@@ -3255,14 +3512,18 @@ pub const MuseMetalSession = struct {
 
             // 2d. Batched Sigmoid Gate + FWHT -> `o_proj`
             if (!did_fused_gate) {
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.int8_k.encodeSigmoidGateRotateHint8DualFp16(&enc, BufferSlice.whole(&self.attn_out_buf), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.x_rot_buf), total_m, q_dim, HINT8_SEED);
+                } else if (use_i8) {
                     try self.int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.attn_out_buf), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, q_dim, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeSigmoidGateRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out_buf), BufferSlice.whole(&self.gate_buf), BufferSlice.whole(&self.x_rot_buf), total_m, q_dim, HINT8_SEED);
                 }
                 enc.memoryBarrier();
             }
-            if (use_nax) {
+            if (use_dualfp16) {
+                try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), total_m, d, q_dim);
+            } else if (use_nax) {
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), total_m, d, q_dim);
             } else {
                 try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), total_m, d, q_dim);
@@ -3271,7 +3532,9 @@ pub const MuseMetalSession = struct {
 
             // 2e+2f. Batched Post-Attn Norm + Pre-FFN Norm + SwiGLU MLP
             if (can_fuse_ppn) {
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.muse_k.encodePostNormResPreNormDualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.muse_k.encodePostNormResPreNormI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.muse_k.encodePostNormResPreNormRotF32(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
@@ -3280,7 +3543,9 @@ pub const MuseMetalSession = struct {
             } else {
                 try self.muse_k.encodePostNormAddResidual(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_attention_layernorm), total_m, d, mc.post_norm_eps);
                 enc.memoryBarrier();
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.int8_k.encodeRmsNormRotateHint8DualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.int8_k.encodeRmsNormFwhtQuantizeI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, d, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeRmsNormRotateHint8B256(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&lw.pre_feedforward_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.rms_norm_eps, HINT8_SEED);
@@ -3288,13 +3553,25 @@ pub const MuseMetalSession = struct {
                 enc.memoryBarrier();
             }
 
-            if (use_nax) {
-                try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, total_m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
+            if (use_dualfp16) {
+                try self.int8_k.encodeMatmulI8DualFp16PcStacked4(&enc, BufferSlice.whole(&self.x_rot_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, total_m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets, false);
                 enc.memoryBarrier();
-                if (can_single_silu) {
-                    try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
+                try self.int8_k.encodeSiluMulRotateHint8DualFp16(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_rot_buf), total_m, ff, HINT8_SEED);
+                enc.memoryBarrier();
+                try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), total_m, d, ff);
+            } else if (use_nax) {
+                if (can_fused_swiglu_f16) {
+                    try self.muse_k.encodeMatmulI8W8A8PcSwiglu64x128F16Out(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), total_m, ff, d, lw.mlp_gate_up_bank.scale_elem_offsets[0], lw.mlp_gate_up_bank.scale_elem_offsets[1]);
+                    enc.memoryBarrier();
+                    try self.muse_k.encodeFwhtI8PcF16(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
                 } else {
-                    try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
+                    try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), null, null, total_m, d, 2, lw.mlp_gate_up_bank.slice_rows, lw.mlp_gate_up_bank.scale_elem_offsets);
+                    enc.memoryBarrier();
+                    if (can_single_silu) {
+                        try self.muse_k.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
+                    } else {
+                        try self.int8_k.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.part_amax_buf), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, ff, HINT8_SEED);
+                    }
                 }
                 enc.memoryBarrier();
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), total_m, d, ff);
@@ -3308,15 +3585,23 @@ pub const MuseMetalSession = struct {
             enc.memoryBarrier();
 
             // 2g. Post-FFN RMSNorm + Residual Add (fused with next layer's Pre-Attn OR Final Norm when all rows need logits!)
+            const can_fuse_final_ppn = if (logits_use_dualfp16)
+                self.muse_k.canFusePostPreNormDualFp16(d)
+            else
+                self.muse_k.canFusePostPreNorm(d, logits_use_i8);
             if (li + 1 < mc.num_hidden_layers and can_fuse_ppn) {
                 const next_lw = &self.weights.layers[li + 1];
-                if (use_i8) {
+                if (use_dualfp16) {
+                    try self.muse_k.encodePostNormResPreNormDualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&next_lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
+                } else if (use_i8) {
                     try self.muse_k.encodePostNormResPreNormI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&next_lw.input_layernorm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.muse_k.encodePostNormResPreNormRotF32(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&next_lw.input_layernorm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 }
-            } else if (li + 1 == mc.num_hidden_layers and logit_mode == .all_rows and compute_logits_rows == total_m and self.muse_k.canFusePostPreNorm(d, logits_use_i8)) {
-                if (logits_use_i8) {
+            } else if (li + 1 == mc.num_hidden_layers and logit_mode == .all_rows and compute_logits_rows == total_m and can_fuse_final_ppn) {
+                if (logits_use_dualfp16) {
+                    try self.muse_k.encodePostNormResPreNormDualFp16(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
+                } else if (logits_use_i8) {
                     try self.muse_k.encodePostNormResPreNormI8Pc(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.muse_k.encodePostNormResPreNormRotF32(&enc, BufferSlice.whole(&self.h_buf), BufferSlice.whole(&self.proj_buf), BufferSlice.whole(&lw.post_feedforward_layernorm), BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), total_m, d, mc.post_norm_eps, mc.rms_norm_eps, HINT8_SEED);
@@ -3362,7 +3647,9 @@ pub const MuseMetalSession = struct {
                     enc.memoryBarrier();
                     h_logits_slice = BufferSlice.whole(&self.proj_buf);
                 }
-                if (logits_use_i8) {
+                if (logits_use_dualfp16) {
+                    try self.int8_k.encodeRmsNormRotateHint8DualFp16(&enc, h_logits_slice, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), compute_logits_rows, d, mc.rms_norm_eps, HINT8_SEED);
+                } else if (logits_use_i8) {
                     try self.int8_k.encodeRmsNormFwhtQuantizeI8Pc(&enc, h_logits_slice, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), compute_logits_rows, d, mc.rms_norm_eps, HINT8_SEED);
                 } else {
                     try self.int8_k.encodeRmsNormRotateHint8B256(&enc, h_logits_slice, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.x_rot_buf), compute_logits_rows, d, mc.rms_norm_eps, HINT8_SEED);
@@ -3370,27 +3657,93 @@ pub const MuseMetalSession = struct {
                 enc.memoryBarrier();
             }
             const use_fused_lm_argmax = (post_op == .argmax and
-                logits_use_nax and
+                (logits_use_dualfp16 or logits_use_nax) and
                 compute_logits_rows <= max_fused_lm_rows and
                 mc.output_multiplier > 0.0 and
                 self.muse_k.hasLmHeadArgmaxSplitK() and
                 (d % 64) == 0);
+            const use_fused_lm_topk_stats = (want_fused_lm_topk_stats and (logits_use_dualfp16 or logits_use_nax));
             if (use_fused_lm_argmax) {
-                try self.muse_k.encodeLmHeadArgmaxSplitK(
-                    &enc,
-                    BufferSlice.whole(&self.x_i8_buf),
-                    BufferSlice.whole(&self.x_sc_buf),
-                    self.weights.lm_head.weightsSlice(),
-                    self.weights.lm_head.scalesSlice(),
-                    BufferSlice.whole(&self.argmax_part_v_buf),
-                    BufferSlice.whole(&self.argmax_part_i_buf),
-                    BufferSlice.whole(&self.argmax_out_buf),
-                    compute_logits_rows,
-                    mc.vocab_size,
-                    d,
-                );
+                if (logits_use_dualfp16) {
+                    try self.muse_k.encodeLmHeadArgmaxDualFp16(
+                        &enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                    );
+                } else {
+                    try self.muse_k.encodeLmHeadArgmaxSplitK(
+                        &enc,
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_sc_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&self.argmax_out_buf),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                    );
+                }
+            } else if (use_fused_lm_topk_stats) {
+                const tb = &self.verify_topk_bufs.?;
+                const tks = post_op.topk_stats;
+                self.last_topk_stats_raw_unscaled = false;
+                if (logits_use_dualfp16) {
+                    try self.muse_k.encodeLmHeadTopKStatsDualFp16(
+                        &enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        BufferSlice.whole(&tb.out_sum_exp),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                        tks.top_k,
+                        tks.inv_temp,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                } else {
+                    try self.muse_k.encodeLmHeadTopKStatsW8A8(
+                        &enc,
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_sc_buf),
+                        self.weights.lm_head.weightsSlice(),
+                        self.weights.lm_head.scalesSlice(),
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_part_v_buf),
+                        BufferSlice.whole(&self.argmax_part_i_buf),
+                        BufferSlice.whole(&tb.out_ids),
+                        BufferSlice.whole(&tb.out_vals),
+                        BufferSlice.whole(&tb.out_flags),
+                        BufferSlice.whole(&tb.out_sum_exp),
+                        compute_logits_rows,
+                        mc.vocab_size,
+                        d,
+                        tks.top_k,
+                        tks.inv_temp,
+                        mc.output_multiplier,
+                        mc.final_logit_softcapping,
+                    );
+                }
             } else {
-                if (logits_use_nax) {
+                if (logits_use_dualfp16) {
+                    try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                } else if (logits_use_nax) {
                     try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
                 } else {
                     try self.int8_k.encodeGemvHint8PcPreRotated(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
@@ -3504,6 +3857,7 @@ pub const MuseMetalSession = struct {
                     .topk_stats => |tks| {
                         const tb = &self.verify_topk_bufs.?;
                         const fuse_post = (!tks.apply_penalties and mc.output_multiplier > 0.0);
+                        self.last_topk_stats_raw_unscaled = fuse_post;
                         if (!fuse_post) {
                             try self.muse_k.encodeLogitScaleSoftcap(
                                 &enc,
@@ -3654,7 +4008,7 @@ pub const MuseMetalSession = struct {
             .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..verify_rows],
             .logits = (try self.logits_buf.asSliceConst(f32))[0 .. verify_rows * self.weights.config.vocab_size],
             .top_k = top_k,
-            .raw_logits_unscaled = (self.weights.config.output_multiplier > 0.0),
+            .raw_logits_unscaled = self.last_topk_stats_raw_unscaled,
         };
     }
 
@@ -3889,7 +4243,7 @@ pub const MuseMetalSession = struct {
             .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..n_rows],
             .logits = (try self.logits_buf.asSliceConst(f32))[0 .. n_rows * self.weights.config.vocab_size],
             .top_k = top_k,
-            .raw_logits_unscaled = (self.weights.config.output_multiplier > 0.0),
+            .raw_logits_unscaled = self.last_topk_stats_raw_unscaled,
         };
     }
 
@@ -4178,7 +4532,7 @@ pub const MuseMetalSession = struct {
             .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..1],
             .logits = (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size],
             .top_k = top_k,
-            .raw_logits_unscaled = (!ps.apply_penalties and self.weights.config.output_multiplier > 0.0),
+            .raw_logits_unscaled = self.last_topk_stats_raw_unscaled,
         };
     }
 
@@ -4317,7 +4671,7 @@ pub const MuseMetalSession = struct {
             .sum_exp = (try tb.out_sum_exp.asSliceConst(f32))[0..m],
             .logits = (try self.logits_buf.asSliceConst(f32))[0 .. m * self.weights.config.vocab_size],
             .top_k = top_k,
-            .raw_logits_unscaled = (!ps.apply_penalties and self.weights.config.output_multiplier > 0.0),
+            .raw_logits_unscaled = self.last_topk_stats_raw_unscaled,
         };
     }
 };

@@ -4255,9 +4255,9 @@ pub const Int8KernelLib = struct {
     /// Auto-routing Dual-FP16 (`hi + lo`) exact `HINT8-PC` / per-row INT8 NAX matmul (`1 <= m <= 8`):
     /// consumes packed `x_dual_f16` (`[2*m, k]` half, padded to `[16, k]`) and existing row-major
     /// `int8` weights `[n, k]` + per-channel `w_scales [n]`, producing FP32-grade outputs `out_f32 [m, n]`.
-    /// Selects `16x32` 4-SG Split-K (`BLOCK_K=64`) when `K / 128` balances cleanly across 4 SGs but
-    /// not 8 (e.g. `K < 1024` or `K = 6656`), and `16x32` 8-SG Split-K (`BLOCK_K=64`) otherwise
-    /// (achieves 450-541 GB/s across all `N, K` shapes on M5 Max).
+    /// Selects `16x32` 4-SG Split-K (`BLOCK_K=64`) when `K / 64` balances cleanly across 4 SGs but
+    /// not 8 (e.g. `K < 512` or `K = 768`), and `16x32` 8-SG Split-K (`BLOCK_K=64`) otherwise
+    /// (achieves 450-547 GB/s across Muse `K=4096/6656/19968` & Qwen shapes on M5 Max).
     pub fn encodeMatmulI8DualFp16Pc(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -4273,8 +4273,8 @@ pub const Int8KernelLib = struct {
         if (m == 0 or n == 0) return;
         if (m > dual_fp16_max_m or k == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
-        const num_k128 = k / 128;
-        const use_sg4 = (num_k128 < 8) or ((num_k128 % 4) == 0 and (num_k128 % 8) != 0);
+        const num_k64 = k / 64;
+        const use_sg4 = (num_k64 < 8) or ((num_k64 % 4) == 0 and (num_k64 % 8) != 0);
         if (use_sg4) {
             if (self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32) |*pipe_sg4| {
                 return encodeDualFp16NaxGrid(pipe_sg4, 32, 4, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
@@ -4302,8 +4302,8 @@ pub const Int8KernelLib = struct {
         if (m == 0 or n == 0) return;
         if (m > dual_fp16_max_m or k == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
-        const num_k128 = k / 128;
-        const use_sg4 = (num_k128 < 8) or ((num_k128 % 4) == 0 and (num_k128 % 8) != 0);
+        const num_k64 = k / 64;
+        const use_sg4 = (num_k64 < 8) or ((num_k64 % 4) == 0 and (num_k64 % 8) != 0);
         if (use_sg4) {
             if (self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg4_f32) |*pipe_sg4| {
                 return encodeDualFp16NaxGrid(pipe_sg4, 32, 4, enc, x_dual_f16, w_i8, w_scales, bias, residual, out_f32, m, n, k);
@@ -4335,8 +4335,8 @@ pub const Int8KernelLib = struct {
         if (m == 0 or num_slices == 0 or num_slices > 4) return;
         if (m > dual_fp16_max_m or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
-        const num_k128 = k / 128;
-        const use_sg4 = (num_k128 < 8) or ((num_k128 % 4) == 0 and (num_k128 % 8) != 0);
+        const num_k64 = k / 64;
+        const use_sg4 = (num_k64 < 8) or ((num_k64 % 4) == 0 and (num_k64 % 8) != 0);
         if (use_sg4) {
             if (self.matmul_i8_dualfp16_nax_pc_stacked4_16x32_sg4_f32) |*pipe_sg4| {
                 return encodeDualFp16NaxStacked4Grid(pipe_sg4, 32, 4, enc, x_dual_f16, w_stacked, s_stacked, out0, out1, out2, out3, m, k, num_slices, slice_rows, scale_elem_offsets, contiguous_out);
