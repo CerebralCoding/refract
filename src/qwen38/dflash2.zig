@@ -353,6 +353,11 @@ pub const DFlash2QkNormRopeParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const DFlash2QuantRowParams = extern struct {
+    rows: u32,
+    cols: u32,
+};
+
 pub const DFlash2IngestKvAppendParams = extern struct {
     count: u32,
     n_kv_heads: u32,
@@ -522,14 +527,18 @@ pub const DFlash2KernelLib = struct {
     nax_f16_i8_swiglu_16x64_f16: ?Pipeline,
     nax_f16_i8_swiglu_16x32_sg8_f16: ?Pipeline,
     nax_f16_i8_swiglu_32x32_sg4_k128_f16: ?Pipeline,
+    quantize_row_f16_to_i8_pc: ?Pipeline,
     nax_i8_w8a8_pc_16x32_sg4_k128_f32: ?Pipeline,
     nax_i8_w8a8_pc_16x32_sg8_k64_f32: ?Pipeline,
     nax_i8_w8a8_pc_32x32_sg8_k64_f32: ?Pipeline,
+    nax_i8_w8a8_pc_qkv_32x32_sg8_k64_f32: ?Pipeline,
+    nax_i8_w8a8_pc_swiglu_32x32_sg8_k64_f16: ?Pipeline,
     i8_to_q4_g64: Pipeline,
     i8_to_q2_g64: Pipeline,
     gemv_q4g64_smallm_f32: Pipeline,
     i8_rescore_batch_f32: Pipeline,
     rescore_sort_topk_f32: Pipeline,
+    i8_rescore_topk_fused_f32: Pipeline,
     dyn_conv2_pre_batch_f16: Pipeline,
     dyn_conv2_post_rmsnorm_dual_batch: Pipeline,
     qk_rmsnorm_rope_hd128_batch_f32: Pipeline,
@@ -599,14 +608,18 @@ pub const DFlash2KernelLib = struct {
             .{ .fn_name = "dflash2_nax_f16_i8_swiglu_16x64_f16", .dst_opt = &lib.nax_f16_i8_swiglu_16x64_f16, .enabled = hw_nax },
             .{ .fn_name = "dflash2_nax_f16_i8_swiglu_16x32_sg8_f16", .dst_opt = &lib.nax_f16_i8_swiglu_16x32_sg8_f16, .enabled = hw_nax },
             .{ .fn_name = "dflash2_nax_f16_i8_swiglu_32x32_sg4_k128_f16", .dst_opt = &lib.nax_f16_i8_swiglu_32x32_sg4_k128_f16, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_quantize_row_f16_to_i8_pc", .dst_opt = &lib.quantize_row_f16_to_i8_pc, .enabled = hw_nax },
             .{ .fn_name = "dflash2_nax_i8_w8a8_pc_16x32_sg4_k128_f32", .dst_opt = &lib.nax_i8_w8a8_pc_16x32_sg4_k128_f32, .enabled = hw_nax },
             .{ .fn_name = "dflash2_nax_i8_w8a8_pc_16x32_sg8_k64_f32", .dst_opt = &lib.nax_i8_w8a8_pc_16x32_sg8_k64_f32, .enabled = hw_nax },
             .{ .fn_name = "dflash2_nax_i8_w8a8_pc_32x32_sg8_k64_f32", .dst_opt = &lib.nax_i8_w8a8_pc_32x32_sg8_k64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_i8_w8a8_pc_qkv_32x32_sg8_k64_f32", .dst_opt = &lib.nax_i8_w8a8_pc_qkv_32x32_sg8_k64_f32, .enabled = hw_nax },
+            .{ .fn_name = "dflash2_nax_i8_w8a8_pc_swiglu_32x32_sg8_k64_f16", .dst_opt = &lib.nax_i8_w8a8_pc_swiglu_32x32_sg8_k64_f16, .enabled = hw_nax },
             .{ .fn_name = "dflash2_i8_to_q4_g64", .dst_req = &lib.i8_to_q4_g64 },
             .{ .fn_name = "dflash2_i8_to_q2_g64", .dst_req = &lib.i8_to_q2_g64 },
             .{ .fn_name = "dflash2_gemv_q4g64_smallm_f32", .dst_req = &lib.gemv_q4g64_smallm_f32 },
             .{ .fn_name = "dflash2_i8_rescore_batch_f32", .dst_req = &lib.i8_rescore_batch_f32 },
             .{ .fn_name = "dflash2_rescore_sort_topk_f32", .dst_req = &lib.rescore_sort_topk_f32 },
+            .{ .fn_name = "dflash2_i8_rescore_topk_fused_f32", .dst_req = &lib.i8_rescore_topk_fused_f32 },
             .{ .fn_name = "dflash2_dyn_conv2_pre_batch_f16", .dst_req = &lib.dyn_conv2_pre_batch_f16 },
             .{ .fn_name = "dflash2_dyn_conv2_post_rmsnorm_dual_batch", .dst_req = &lib.dyn_conv2_post_rmsnorm_dual_batch },
             .{ .fn_name = "dflash2_qk_rmsnorm_rope_hd128_batch_f32", .dst_req = &lib.qk_rmsnorm_rope_hd128_batch_f32 },
@@ -655,14 +668,18 @@ pub const DFlash2KernelLib = struct {
         self.qk_rmsnorm_rope_hd128_batch_f32.deinit();
         self.dyn_conv2_post_rmsnorm_dual_batch.deinit();
         self.dyn_conv2_pre_batch_f16.deinit();
+        self.i8_rescore_topk_fused_f32.deinit();
         self.rescore_sort_topk_f32.deinit();
         self.i8_rescore_batch_f32.deinit();
         self.gemv_q4g64_smallm_f32.deinit();
         self.i8_to_q2_g64.deinit();
         self.i8_to_q4_g64.deinit();
+        if (self.nax_i8_w8a8_pc_swiglu_32x32_sg8_k64_f16) |*p| p.deinit();
+        if (self.nax_i8_w8a8_pc_qkv_32x32_sg8_k64_f32) |*p| p.deinit();
         if (self.nax_i8_w8a8_pc_32x32_sg8_k64_f32) |*p| p.deinit();
         if (self.nax_i8_w8a8_pc_16x32_sg8_k64_f32) |*p| p.deinit();
         if (self.nax_i8_w8a8_pc_16x32_sg4_k128_f32) |*p| p.deinit();
+        if (self.quantize_row_f16_to_i8_pc) |*p| p.deinit();
         if (self.nax_f16_i8_swiglu_32x32_sg4_k128_f16) |*p| p.deinit();
         if (self.nax_f16_i8_swiglu_16x32_sg8_f16) |*p| p.deinit();
         if (self.nax_f16_i8_swiglu_16x64_f16) |*p| p.deinit();
@@ -719,6 +736,14 @@ pub const DFlash2KernelLib = struct {
             self.nax_f16_i8_32x32_f32 != null and
             self.nax_f16_i8_qkv_32x32_f32 != null and
             self.nax_f16_i8_swiglu_32x32_sg4_k128_f16 != null;
+    }
+
+    pub fn hasNaxW8A8Batch(self: *const DFlash2KernelLib) bool {
+        return self.device_supports_nax and
+            self.quantize_row_f16_to_i8_pc != null and
+            self.nax_i8_w8a8_pc_32x32_sg8_k64_f32 != null and
+            self.nax_i8_w8a8_pc_qkv_32x32_sg8_k64_f32 != null and
+            self.nax_i8_w8a8_pc_swiglu_32x32_sg8_k64_f16 != null;
     }
 
     pub fn hasNaxW8A8PcSg4K128(self: *const DFlash2KernelLib) bool {
@@ -1315,6 +1340,48 @@ pub const DFlash2KernelLib = struct {
         );
     }
 
+    /// Fused 1-dispatch exact I8 rescore + Top-K extraction (eliminates 1 dispatch, 1 global barrier,
+    /// and `cand_scores` DRAM round-trip while reusing `x[row]` across all `cand_k <= 32` candidates).
+    pub fn encodeI8RescoreTopKFused(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        cand_ids: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        rows: usize,
+        k_dim: usize,
+        cand_k: usize,
+        out_k: usize,
+        vocab_size: usize,
+    ) MetalError!void {
+        if (rows == 0 or cand_k == 0 or out_k == 0 or k_dim == 0) return;
+        const params = DFlash2RescoreTopKParams{
+            .rows = try checkedU32(rows),
+            .k_dim = try checkedU32(k_dim),
+            .cand_k = try checkedU32(cand_k),
+            .out_k = try checkedU32(out_k),
+            .vocab_size = try checkedU32(vocab_size),
+        };
+        const tg_threads: u64 = if (cand_k <= 16) 256 else 512;
+        try enc.dispatchThreadgroups(
+            &self.i8_rescore_topk_fused_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{
+                x_f32.binding(0),
+                w_i8.binding(1),
+                w_scales.binding(2),
+                cand_ids.binding(3),
+                out_ids.binding(4),
+                out_vals.binding(5),
+            },
+            &.{BytesBinding.fromValue(DFlash2RescoreTopKParams, &params, 6)},
+        );
+    }
+
     pub fn encodeDynConv2PreBatchF16(
         self: *const DFlash2KernelLib,
         enc: *ComputeEncoder,
@@ -1820,6 +1887,111 @@ pub const DFlash2KernelLib = struct {
             .{ 256, 1, 1 },
             &.{ x_f16.binding(0), w_i8.binding(1), scales.binding(2), out.binding(3) },
             &.{BytesBinding.fromValue(DFlash2NaxM16Params, &params, 4)},
+        );
+    }
+
+    pub fn encodeQuantizeRowF16ToI8Pc(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        rows: usize,
+        cols: usize,
+    ) MetalError!void {
+        if (rows == 0 or cols == 0) return;
+        const pipe = &(self.quantize_row_f16_to_i8_pc orelse return error.Metal4Unavailable);
+        const params = DFlash2QuantRowParams{ .rows = try checkedU32(rows), .cols = try checkedU32(cols) };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(rows), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ x_f16.binding(0), out_i8.binding(1), out_scales.binding(2) },
+            &.{BytesBinding.fromValue(DFlash2QuantRowParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeNaxW8A8PcQkvM32(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_q: BufferSlice,
+        s_q: BufferSlice,
+        w_k: BufferSlice,
+        s_k: BufferSlice,
+        w_v: BufferSlice,
+        s_v: BufferSlice,
+        out_q: BufferSlice,
+        out_k: BufferSlice,
+        out_v: BufferSlice,
+        m: usize,
+        n_q: usize,
+        n_kv: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or k == 0) return;
+        const pipe = &(self.nax_i8_w8a8_pc_qkv_32x32_sg8_k64_f32 orelse return error.Metal4Unavailable);
+        const params = DFlash2NaxQkvM16Params{
+            .m = try checkedU32(m),
+            .n_q = try checkedU32(n_q),
+            .n_kv = try checkedU32(n_kv),
+            .k = try checkedU32(k),
+        };
+        const total_tiles = (n_q / 32) + 2 * (n_kv / 32);
+        const m_tiles = (m + 31) / 32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(total_tiles), @intCast(m_tiles), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                x_i8.binding(0),
+                x_scales.binding(1),
+                w_q.binding(2),
+                s_q.binding(3),
+                w_k.binding(4),
+                s_k.binding(5),
+                w_v.binding(6),
+                s_v.binding(7),
+                out_q.binding(8),
+                out_k.binding(9),
+                out_v.binding(10),
+            },
+            &.{BytesBinding.fromValue(DFlash2NaxQkvM16Params, &params, 11)},
+        );
+    }
+
+    pub fn encodeNaxW8A8PcSwigluM32F16(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_gate: BufferSlice,
+        s_gate: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        out_f16: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0 or k == 0) return;
+        const pipe = &(self.nax_i8_w8a8_pc_swiglu_32x32_sg8_k64_f16 orelse return error.Metal4Unavailable);
+        const params = DFlash2NaxM16Params{ .m = try checkedU32(m), .n = try checkedU32(n), .k = try checkedU32(k) };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast((n + 31) / 32), @intCast((m + 31) / 32), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                x_i8.binding(0),
+                x_scales.binding(1),
+                w_gate.binding(2),
+                s_gate.binding(3),
+                w_up.binding(4),
+                s_up.binding(5),
+                out_f16.binding(6),
+            },
+            &.{BytesBinding.fromValue(DFlash2NaxM16Params, &params, 7)},
         );
     }
 
@@ -5399,14 +5571,26 @@ const DFlash2FastLmHeadCache = struct {
     rows: usize,
     cols: usize,
     is_q2: bool,
-    w: Buffer,
-    sb: Buffer,
+    w: ?Buffer,
+    sb: ?Buffer,
+    shared_w: ?*const Buffer = null,
+    shared_sb: ?*const Buffer = null,
     max_rows: usize,
     lm_x_f16: Buffer,
     cand_part_ids: Buffer,
     cand_part_vals: Buffer,
     cand_ids: Buffer,
     cand_scores: Buffer,
+
+    fn wBuf(self: *const DFlash2FastLmHeadCache) *const Buffer {
+        if (self.shared_w) |sw| return sw;
+        return &self.w.?;
+    }
+
+    fn sbBuf(self: *const DFlash2FastLmHeadCache) *const Buffer {
+        if (self.shared_sb) |ssb| return ssb;
+        return &self.sb.?;
+    }
 
     fn matches(self: *const DFlash2FastLmHeadCache, handle: ?*anyopaque, offset: u64, rows: usize, cols: usize, is_q2: bool) bool {
         return self.key_handle == handle and self.key_offset == offset and self.rows == rows and self.cols == cols and self.is_q2 == is_q2;
@@ -5472,6 +5656,43 @@ const DFlash2FastLmHeadCache = struct {
         };
     }
 
+    fn initBorrowed(
+        device: *Device,
+        donor: *const DFlash2FastLmHeadCache,
+        min_rows: usize,
+    ) MetalError!DFlash2FastLmHeadCache {
+        const cap_rows = @max(@as(usize, 16), min_rows);
+        const f16_rows = std.mem.alignForward(usize, @max(@as(usize, 64), cap_rows), 64);
+
+        var lm_x_f16 = try device.allocPrivate(f16_rows * donor.cols * @sizeOf(u16));
+        errdefer lm_x_f16.deinit();
+        var cand_part_ids = try device.allocPrivate(cap_rows * MAX_DFLASH2_TOPK_SPLITS * FAST_LM_CAND_K * @sizeOf(u32));
+        errdefer cand_part_ids.deinit();
+        var cand_part_vals = try device.allocPrivate(cap_rows * MAX_DFLASH2_TOPK_SPLITS * FAST_LM_CAND_K * @sizeOf(f32));
+        errdefer cand_part_vals.deinit();
+        var cand_ids = try device.allocPrivate(cap_rows * FAST_LM_CAND_K * @sizeOf(u32));
+        errdefer cand_ids.deinit();
+        const cand_scores = try device.allocPrivate(cap_rows * FAST_LM_CAND_K * @sizeOf(f32));
+
+        return .{
+            .key_handle = donor.key_handle,
+            .key_offset = donor.key_offset,
+            .rows = donor.rows,
+            .cols = donor.cols,
+            .is_q2 = donor.is_q2,
+            .w = null,
+            .sb = null,
+            .shared_w = donor.wBuf(),
+            .shared_sb = donor.sbBuf(),
+            .max_rows = cap_rows,
+            .lm_x_f16 = lm_x_f16,
+            .cand_part_ids = cand_part_ids,
+            .cand_part_vals = cand_part_vals,
+            .cand_ids = cand_ids,
+            .cand_scores = cand_scores,
+        };
+    }
+
     fn ensureScratchRows(self: *DFlash2FastLmHeadCache, device: *Device, need_rows: usize) MetalError!void {
         if (need_rows <= self.max_rows) return;
         const cap_rows = @max(need_rows, self.max_rows * 2);
@@ -5507,8 +5728,8 @@ const DFlash2FastLmHeadCache = struct {
         self.cand_part_vals.deinit();
         self.cand_part_ids.deinit();
         self.lm_x_f16.deinit();
-        self.sb.deinit();
-        self.w.deinit();
+        if (self.sb) |*b| b.deinit();
+        if (self.w) |*b| b.deinit();
     }
 };
 
@@ -5732,8 +5953,10 @@ pub const DFlash2MetalSession = struct {
         x_buf: Buffer, // private [max_total_b, D] f32
         normed_buf: Buffer, // private [max_total_b, D] f32
         noise_normed_buf: Buffer, // private [max_total_dl, D] f32
-        core_f16: ?Buffer, // private [align32(max_total_b), max(D, qDim, FF)] f16
-        core_ff_f16: ?Buffer, // private [align32(max_total_b), FF] f16 (fused SwiGLU -> down_proj)
+        core_f16: ?Buffer, // private [align128(max_total_b), max(D, qDim, FF)] f16
+        core_ff_f16: ?Buffer, // private [align128(max_total_b), FF] f16 (fused SwiGLU -> down_proj)
+        core_i8: ?Buffer, // private [align128(max_total_b), max(D, qDim, FF)] i8 (batched W8A8 NAX)
+        core_i8_scales: ?Buffer, // private [align128(max_total_b)] f32 (batched W8A8 NAX)
         conv_delta_buf: Buffer, // private [max_total_b, convProjOutDim] f32
         conv_pre_buf: Buffer, // private [max_total_b, D] f32
         q_buf: Buffer, // private [max_total_b, qDim] f32
@@ -5778,7 +6001,7 @@ pub const DFlash2MetalSession = struct {
             errdefer normed_buf.deinit();
             var noise_normed_buf = try device.allocPrivate(max_total_dl * d * @sizeOf(f32));
             errdefer noise_normed_buf.deinit();
-            const core_f16_rows = std.mem.alignForward(usize, @max(@as(usize, 64), max_total_b), 64);
+            const core_f16_rows = std.mem.alignForward(usize, @max(@as(usize, 64), max_total_b), 128);
             var core_f16: ?Buffer = if (use_nax_f16)
                 try device.allocPrivate(core_f16_rows * @max(@max(d, q_dim), ff) * @sizeOf(u16))
             else
@@ -5789,6 +6012,17 @@ pub const DFlash2MetalSession = struct {
             else
                 null;
             errdefer if (core_ff_f16) |*b| b.deinit();
+            const use_w8a8_batch = use_nax_f16 and self_sess.dflash2_kernels.hasNaxW8A8Batch();
+            var core_i8: ?Buffer = if (use_w8a8_batch)
+                try device.allocPrivate(core_f16_rows * @max(@max(d, q_dim), ff) * @sizeOf(i8))
+            else
+                null;
+            errdefer if (core_i8) |*b| b.deinit();
+            var core_i8_scales: ?Buffer = if (use_w8a8_batch)
+                try device.allocPrivate(core_f16_rows * @sizeOf(f32))
+            else
+                null;
+            errdefer if (core_i8_scales) |*b| b.deinit();
             var conv_delta_buf = try device.allocPrivate(max_total_b * cproj * @sizeOf(f32));
             errdefer conv_delta_buf.deinit();
             var conv_pre_buf = try device.allocPrivate(max_total_b * d * @sizeOf(f32));
@@ -5856,6 +6090,8 @@ pub const DFlash2MetalSession = struct {
                 .noise_normed_buf = noise_normed_buf,
                 .core_f16 = core_f16,
                 .core_ff_f16 = core_ff_f16,
+                .core_i8 = core_i8,
+                .core_i8_scales = core_i8_scales,
                 .conv_delta_buf = conv_delta_buf,
                 .conv_pre_buf = conv_pre_buf,
                 .q_buf = q_buf,
@@ -5908,6 +6144,8 @@ pub const DFlash2MetalSession = struct {
             self.q_buf.deinit();
             self.conv_pre_buf.deinit();
             self.conv_delta_buf.deinit();
+            if (self.core_i8_scales) |*b| b.deinit();
+            if (self.core_i8) |*b| b.deinit();
             if (self.core_ff_f16) |*b| b.deinit();
             if (self.core_f16) |*b| b.deinit();
             self.noise_normed_buf.deinit();
@@ -6561,6 +6799,26 @@ pub const DFlash2MetalSession = struct {
         try self.ensureFastLmHead(target_shared, full_range, min_rows, self.lm_x_rot != null);
     }
 
+    /// Borrows `donor`'s prewarmed read-only Q2/Q4 `lm_head` weight buffers (`w` + `sb`) with zero
+    /// duplicate weight VRAM and zero quantization stall, allocating only tiny per-session scratch.
+    /// Caller must ensure `donor` outlives `self` (e.g. `guest_df_session` destroyed before `df_session`).
+    pub fn shareFastLmHeadFrom(self: *DFlash2MetalSession, donor: *const DFlash2MetalSession) MetalError!bool {
+        const donor_flm = &(donor.fast_lm_head orelse return false);
+        const min_rows = @max(@as(usize, 16), self.block_size);
+        if (self.fast_lm_head) |*cur| {
+            if (cur.matches(donor_flm.key_handle, donor_flm.key_offset, donor_flm.rows, donor_flm.cols, donor_flm.is_q2) and
+                cur.shared_w == donor_flm.wBuf())
+            {
+                try cur.ensureScratchRows(self.device, min_rows);
+                return true;
+            }
+            cur.deinit();
+            self.fast_lm_head = null;
+        }
+        self.fast_lm_head = try DFlash2FastLmHeadCache.initBorrowed(self.device, donor_flm, min_rows);
+        return true;
+    }
+
     fn ensureQ4Body(self: *DFlash2MetalSession) DFlash2Error!void {
         if (!self.use_q4_body or self.q4_body != null) return;
         self.q4_body = try DFlash2Q4Body.buildFromI8Weights(self.allocator, self.device, self.dflash2_kernels, self.weights);
@@ -6667,40 +6925,40 @@ pub const DFlash2MetalSession = struct {
 
         if (flm.is_q2) {
             if (use_f16_screen) {
-                try self.dflash2_kernels.encodeNaxQ2F16Out(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+                try self.dflash2_kernels.encodeNaxQ2F16Out(enc, x_for_nax, BufferSlice.whole(flm.wBuf()), BufferSlice.whole(flm.sbBuf()), out_prefix, rows, v_range.prefix, d);
                 if (v_range.tail_len > 0) {
-                    const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 4))));
-                    const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
+                    const w_tail = BufferSlice.at(flm.wBuf(), @as(u64, @intCast(v_range.tail_start * (d / 4))));
+                    const sb_tail = BufferSlice.at(flm.sbBuf(), @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
                     try self.dflash2_kernels.encodeNaxQ2F16Out(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
                 }
             } else {
-                try self.dflash2_kernels.encodeNaxQ2(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+                try self.dflash2_kernels.encodeNaxQ2(enc, x_for_nax, BufferSlice.whole(flm.wBuf()), BufferSlice.whole(flm.sbBuf()), out_prefix, rows, v_range.prefix, d);
                 if (v_range.tail_len > 0) {
-                    const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 4))));
-                    const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
+                    const w_tail = BufferSlice.at(flm.wBuf(), @as(u64, @intCast(v_range.tail_start * (d / 4))));
+                    const sb_tail = BufferSlice.at(flm.sbBuf(), @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
                     try self.dflash2_kernels.encodeNaxQ2(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
                 }
             }
         } else if (use_f16_screen) {
-            try self.dflash2_kernels.encodeNaxQ4F16Out(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+            try self.dflash2_kernels.encodeNaxQ4F16Out(enc, x_for_nax, BufferSlice.whole(flm.wBuf()), BufferSlice.whole(flm.sbBuf()), out_prefix, rows, v_range.prefix, d);
             if (v_range.tail_len > 0) {
-                const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 2))));
-                const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
+                const w_tail = BufferSlice.at(flm.wBuf(), @as(u64, @intCast(v_range.tail_start * (d / 2))));
+                const sb_tail = BufferSlice.at(flm.sbBuf(), @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
                 try self.dflash2_kernels.encodeNaxQ4F16Out(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
             }
         } else {
             if (rows <= 16) {
-                try self.dflash2_kernels.encodeNaxQ4M16(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+                try self.dflash2_kernels.encodeNaxQ4M16(enc, x_for_nax, BufferSlice.whole(flm.wBuf()), BufferSlice.whole(flm.sbBuf()), out_prefix, rows, v_range.prefix, d);
                 if (v_range.tail_len > 0) {
-                    const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 2))));
-                    const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
+                    const w_tail = BufferSlice.at(flm.wBuf(), @as(u64, @intCast(v_range.tail_start * (d / 2))));
+                    const sb_tail = BufferSlice.at(flm.sbBuf(), @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
                     try self.dflash2_kernels.encodeNaxQ4M16(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
                 }
             } else {
-                try self.dflash2_kernels.encodeNaxQ4M32(enc, x_for_nax, BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), out_prefix, rows, v_range.prefix, d);
+                try self.dflash2_kernels.encodeNaxQ4M32(enc, x_for_nax, BufferSlice.whole(flm.wBuf()), BufferSlice.whole(flm.sbBuf()), out_prefix, rows, v_range.prefix, d);
                 if (v_range.tail_len > 0) {
-                    const w_tail = BufferSlice.at(&flm.w, @as(u64, @intCast(v_range.tail_start * (d / 2))));
-                    const sb_tail = BufferSlice.at(&flm.sb, @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
+                    const w_tail = BufferSlice.at(flm.wBuf(), @as(u64, @intCast(v_range.tail_start * (d / 2))));
+                    const sb_tail = BufferSlice.at(flm.sbBuf(), @as(u64, @intCast(v_range.tail_start * (d / 64) * @sizeOf(u32))));
                     try self.dflash2_kernels.encodeNaxQ4M32(enc, x_for_nax, w_tail, sb_tail, out_tail, rows, v_range.tail_len, d);
                 }
             }
@@ -6768,29 +7026,19 @@ pub const DFlash2MetalSession = struct {
         }
         enc.memoryBarrier();
 
-        try self.dflash2_kernels.encodeI8RescoreBatch(
+        try self.dflash2_kernels.encodeI8RescoreTopKFused(
             enc,
             x_for_rescore,
             lm_h.i8.weightsSlice(),
             lm_h.i8.scalesSlice(),
             BufferSlice.whole(&flm.cand_ids),
-            BufferSlice.whole(&flm.cand_scores),
-            rows,
-            d,
-            cand_k,
-            cfg.vocab_size,
-        );
-        enc.memoryBarrier();
-
-        try self.dflash2_kernels.encodeRescoreSortTopK(
-            enc,
-            BufferSlice.whole(&flm.cand_ids),
-            BufferSlice.whole(&flm.cand_scores),
             BufferSlice.whole(topk_ids_buf),
             BufferSlice.whole(topk_vals_buf),
             rows,
+            d,
             cand_k,
             cfg.selector_top_k,
+            cfg.vocab_size,
         );
     }
 
@@ -6874,7 +7122,9 @@ pub const DFlash2MetalSession = struct {
                 }
             }
         }
-        if (count >= 1 and count <= 4 and
+        // Empirically tuned on M5 Max (Muse-30B fc 6656x33280 + 5L k/v):
+        // M=1..2 -> uint4 `gemv_i8_smallm` (0.60-0.66 ms); M>=3 -> NAX 16x32 (0.71 ms vs 1.04-1.52 ms!).
+        if (count >= 1 and count <= 2 and
             w.* == .i8 and !w.i8.is_hint8 and w.i8.scheme == .per_row and
             (k % 4) == 0 and (x.offset % 16) == 0)
         {
@@ -6906,7 +7156,7 @@ pub const DFlash2MetalSession = struct {
             w.* == .i8 and !w.i8.is_hint8 and w.i8.scheme == .per_row and
             (n % 32) == 0 and (k % 64) == 0)
         {
-            if (count >= 5 and count <= 16 and self.dflash2_kernels.hasNaxM16()) {
+            if (count >= 3 and count <= 16 and self.dflash2_kernels.hasNaxM16()) {
                 return self.dflash2_kernels.encodeNaxM16(
                     enc,
                     x_f16.?,
@@ -6966,10 +7216,11 @@ pub const DFlash2MetalSession = struct {
             if (count > session.max_ctx_chunk or count > session.ring_cap) return error.InvalidShape;
             if (save_undo and (count > session.block_size or count > session.ring_cap)) return error.InvalidBlockSize;
 
-            // Use bandwidth-optimal `matvec_i8_per_row_small_m` for M=2..4 (580+ GB/s, zero f16 cast)
-            // and NAX FP16 GEMM for M>=5!
+            // M=1..2 -> `gemv_i8_smallm` (zero f16 cast, 0.60-0.66 ms); M>=3 -> NAX FP16 GEMM (0.71 ms
+            // vs 1.04-1.52 ms at M=3..4!). Q4 body opt-in keeps M<=4 on `gemv_q4g64_smallm`.
+            const min_nax_m: usize = if (session.q4_body != null) 5 else 3;
             const use_nax_f16 = session.weights.precision == .i8 and
-                count >= 5 and
+                count >= min_nax_m and
                 session.int8_kernels != null and
                 session.int8_kernels.?.hasNaxF16() and
                 session.ctx_taps_f16 != null and
@@ -6977,7 +7228,7 @@ pub const DFlash2MetalSession = struct {
             const use_small_m = session.weights.precision == .i8 and
                 !use_nax_f16 and
                 count >= 2 and
-                count <= 4 and
+                count < min_nax_m and
                 session.int8_kernels != null;
             const start_stage: u8 = if (count == 0)
                 7
@@ -8077,6 +8328,21 @@ pub const DFlash2MetalSession = struct {
         return .{ .prefix = prefix, .tail_start = vocab_size, .tail_len = 0 };
     }
 
+    /// Resolves the active diffusion block size for a draft request of `dl` tokens.
+    /// Shrinks extended blocks back to `cfg.block_size` when `dl < cfg.block_size`, and on `B > 8`
+    /// drafters (e.g. Muse `B=16`) truncates unused rows to `8` whenever `dl <= 7` (cutting B=8
+    /// batch rows from `total_b=128 -> 64` so all 8 slots fit in ONE `BM=64` NAX tile!).
+    fn activeBlockSize(self: *const DFlash2MetalSession, dl: usize) usize {
+        const cfg = self.weights.config;
+        if (self.block_size > cfg.block_size and dl < cfg.block_size) {
+            return cfg.block_size;
+        }
+        if (self.block_size > 8 and dl <= 7) {
+            return 8;
+        }
+        return self.block_size;
+    }
+
     /// Encodes embed lookup -> 5-layer core stack -> batched `lm_head` (`M = eff_dl`) -> GPU `top_k`
     /// onto an active `ComputeEncoder` assuming `self.tok_buf` holds `[anchor_tok, mask, ..., mask]`
     /// and `self.ctx_len` reflects all ingested context tokens.
@@ -8090,12 +8356,7 @@ pub const DFlash2MetalSession = struct {
     ) DFlash2Error!void {
         const cfg = self.weights.config;
         const dl = @max(@as(usize, 1), @min(eff_dl, self.draftLen()));
-        // When runtime block size was extended above the trained `cfg.block_size` (e.g. B=16 vs trained B=8),
-        // automatically shrink the 5-layer diffusion pass back to `cfg.block_size` whenever `dl < cfg.block_size`!
-        const b: usize = if (self.block_size > cfg.block_size and dl < cfg.block_size)
-            cfg.block_size
-        else
-            self.block_size;
+        const b: usize = self.activeBlockSize(dl);
         const d = cfg.hidden_size;
 
         // 1. Target embed_tokens lookup [anchor, mask, ..., mask] (concurrent with ingest stage 0/1)
@@ -9049,8 +9310,9 @@ pub const DFlash2MetalSession = struct {
             }
             enc.memoryBarrier();
 
+            const min_nax_m: usize = if (self.q4_body != null) 5 else 3;
             const use_nax_f16 = self.weights.precision == .i8 and
-                wave_m >= 5 and
+                wave_m >= min_nax_m and
                 self.int8_kernels != null and
                 self.int8_kernels.?.hasNaxF16() and
                 self.ctx_taps_f16 != null and
@@ -9058,7 +9320,7 @@ pub const DFlash2MetalSession = struct {
             const use_small_m = self.weights.precision == .i8 and
                 !use_nax_f16 and
                 wave_m >= 2 and
-                wave_m <= 4 and
+                wave_m < min_nax_m and
                 self.int8_kernels != null;
             const taps_f16_sl: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.ctx_taps_f16.?) else null;
             const norm_f16_sl: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.ctx_norm_f16.?) else null;
@@ -9228,6 +9490,20 @@ pub const DFlash2MetalSession = struct {
         return gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, x_f32, x_f16, w, out, m, n, k);
     }
 
+    fn encodeBatchCoreLinearW8A8(
+        self: *const DFlash2MetalSession,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w: *const MetalLinearWeight,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        return self.dflash2_kernels.encodeNaxW8A8PcSg8K64(enc, x_i8, x_scales, w.i8.weightsSlice(), w.i8.scalesSlice(), out, m, n, k);
+    }
+
     fn encodeDraftBatchBody(
         self: *DFlash2MetalSession,
         enc: *ComputeEncoder,
@@ -9281,6 +9557,16 @@ pub const DFlash2MetalSession = struct {
             (kv_dim % 64) == 0 and
             (ff % 64) == 0 and
             (if (total_b <= 16) self.dflash2_kernels.hasNaxQ4M16() else self.dflash2_kernels.hasNaxQ4M32());
+        // For M > 16 (B=2..8 batched drafting), Apple10 INT8xINT8 NAX runs at ~1.07x-1.42x the
+        // throughput of FP16xINT8 while halving activation bandwidth (1 B vs 2 B).
+        const use_dflash2_w8a8_batch = use_dflash2_nax_batch and
+            !use_dflash2_q4_batch and
+            total_b > 16 and
+            bs.core_i8 != null and
+            bs.core_i8_scales != null and
+            self.dflash2_kernels.hasNaxW8A8Batch();
+        const core_i8_sl: ?BufferSlice = if (use_dflash2_w8a8_batch) BufferSlice.whole(&bs.core_i8.?) else null;
+        const core_i8_sc_sl: ?BufferSlice = if (use_dflash2_w8a8_batch) BufferSlice.whole(&bs.core_i8_scales.?) else null;
 
         var slot_ctx_lens: [MAX_BATCH_SLOTS]usize = @splat(0);
         for (slot_indices, 0..) |si, bi| {
@@ -9316,7 +9602,13 @@ pub const DFlash2MetalSession = struct {
         for (self.weights.layers, 0..) |*lw, li| {
             const q4_l: ?*const DFlash2Q4Layer = if (q4_body_opt) |qb| &qb.layers[li] else null;
             const q4_acp: ?*const DFlash2Q4Weight = if (q4_l) |ql| &ql.attn_conv_proj else null;
-            try self.encodeBatchCoreLinear(enc, BufferSlice.whole(&bs.normed_buf), core_f16_sl, &lw.attn_conv_proj, q4_acp, BufferSlice.whole(&bs.conv_delta_buf), total_b, cproj, d);
+            if (use_dflash2_w8a8_batch) {
+                try self.dflash2_kernels.encodeQuantizeRowF16ToI8Pc(enc, core_f16_sl.?, core_i8_sl.?, core_i8_sc_sl.?, total_b, d);
+                enc.memoryBarrier();
+                try self.encodeBatchCoreLinearW8A8(enc, core_i8_sl.?, core_i8_sc_sl.?, &lw.attn_conv_proj, BufferSlice.whole(&bs.conv_delta_buf), total_b, cproj, d);
+            } else {
+                try self.encodeBatchCoreLinear(enc, BufferSlice.whole(&bs.normed_buf), core_f16_sl, &lw.attn_conv_proj, q4_acp, BufferSlice.whole(&bs.conv_delta_buf), total_b, cproj, d);
+            }
             enc.memoryBarrier();
 
             if (use_nax_f16) {
@@ -9358,6 +9650,10 @@ pub const DFlash2MetalSession = struct {
                 } else {
                     try self.dflash2_kernels.encodeNaxQ4QkvM32(enc, core_f16_sl.?, ql.q_proj.wSlice(), ql.q_proj.sbSlice(), ql.k_proj.wSlice(), ql.k_proj.sbSlice(), ql.v_proj.wSlice(), ql.v_proj.sbSlice(), BufferSlice.whole(&bs.q_buf), BufferSlice.whole(&bs.k_noise_buf), BufferSlice.whole(&bs.v_noise_buf), total_b, q_dim, kv_dim, d);
                 }
+            } else if (use_dflash2_w8a8_batch) {
+                try self.dflash2_kernels.encodeQuantizeRowF16ToI8Pc(enc, core_f16_sl.?, core_i8_sl.?, core_i8_sc_sl.?, total_b, d);
+                enc.memoryBarrier();
+                try self.dflash2_kernels.encodeNaxW8A8PcQkvM32(enc, core_i8_sl.?, core_i8_sc_sl.?, lw.q_proj.i8.weightsSlice(), lw.q_proj.i8.scalesSlice(), lw.k_proj.i8.weightsSlice(), lw.k_proj.i8.scalesSlice(), lw.v_proj.i8.weightsSlice(), lw.v_proj.i8.scalesSlice(), BufferSlice.whole(&bs.q_buf), BufferSlice.whole(&bs.k_noise_buf), BufferSlice.whole(&bs.v_noise_buf), total_b, q_dim, kv_dim, d);
             } else if (use_dflash2_nax_batch) {
                 if (total_b <= 16) {
                     try self.dflash2_kernels.encodeNaxQkvM16(enc, core_f16_sl.?, lw.q_proj.i8.weightsSlice(), lw.q_proj.i8.scalesSlice(), lw.k_proj.i8.weightsSlice(), lw.k_proj.i8.scalesSlice(), lw.v_proj.i8.weightsSlice(), lw.v_proj.i8.scalesSlice(), BufferSlice.whole(&bs.q_buf), BufferSlice.whole(&bs.k_noise_buf), BufferSlice.whole(&bs.v_noise_buf), total_b, q_dim, kv_dim, d);
@@ -9503,7 +9799,13 @@ pub const DFlash2MetalSession = struct {
                 enc.memoryBarrier();
             }
             const q4_o: ?*const DFlash2Q4Weight = if (q4_l) |ql| &ql.o_proj else null;
-            try self.encodeBatchCoreLinear(enc, BufferSlice.whole(&bs.attn_out_buf), core_f16_sl, &lw.o_proj, q4_o, BufferSlice.whole(&bs.sub_out_buf), total_b, d, q_dim);
+            if (use_dflash2_w8a8_batch) {
+                try self.dflash2_kernels.encodeQuantizeRowF16ToI8Pc(enc, core_f16_sl.?, core_i8_sl.?, core_i8_sc_sl.?, total_b, q_dim);
+                enc.memoryBarrier();
+                try self.encodeBatchCoreLinearW8A8(enc, core_i8_sl.?, core_i8_sc_sl.?, &lw.o_proj, BufferSlice.whole(&bs.sub_out_buf), total_b, d, q_dim);
+            } else {
+                try self.encodeBatchCoreLinear(enc, BufferSlice.whole(&bs.attn_out_buf), core_f16_sl, &lw.o_proj, q4_o, BufferSlice.whole(&bs.sub_out_buf), total_b, d, q_dim);
+            }
             enc.memoryBarrier();
 
             try self.dflash2_kernels.encodeDynConv2PostRmsNormDualBatch(
@@ -9527,7 +9829,13 @@ pub const DFlash2MetalSession = struct {
             enc.memoryBarrier();
 
             const q4_mcp: ?*const DFlash2Q4Weight = if (q4_l) |ql| &ql.mlp_conv_proj else null;
-            try self.encodeBatchCoreLinear(enc, BufferSlice.whole(&bs.normed_buf), core_f16_sl, &lw.mlp_conv_proj, q4_mcp, BufferSlice.whole(&bs.conv_delta_buf), total_b, cproj, d);
+            if (use_dflash2_w8a8_batch) {
+                try self.dflash2_kernels.encodeQuantizeRowF16ToI8Pc(enc, core_f16_sl.?, core_i8_sl.?, core_i8_sc_sl.?, total_b, d);
+                enc.memoryBarrier();
+                try self.encodeBatchCoreLinearW8A8(enc, core_i8_sl.?, core_i8_sc_sl.?, &lw.mlp_conv_proj, BufferSlice.whole(&bs.conv_delta_buf), total_b, cproj, d);
+            } else {
+                try self.encodeBatchCoreLinear(enc, BufferSlice.whole(&bs.normed_buf), core_f16_sl, &lw.mlp_conv_proj, q4_mcp, BufferSlice.whole(&bs.conv_delta_buf), total_b, cproj, d);
+            }
             enc.memoryBarrier();
 
             if (use_nax_f16) {
@@ -9562,6 +9870,15 @@ pub const DFlash2MetalSession = struct {
                 enc.memoryBarrier();
 
                 try self.encodeBatchCoreLinear(enc, BufferSlice.whole(&bs.ffn_gate_buf), core_ff_f16_sl, &lw.down_proj, q4_down, BufferSlice.whole(&bs.sub_out_buf), total_b, d, ff);
+                enc.memoryBarrier();
+            } else if (use_dflash2_w8a8_batch and core_ff_f16_sl != null) {
+                try self.dflash2_kernels.encodeQuantizeRowF16ToI8Pc(enc, core_f16_sl.?, core_i8_sl.?, core_i8_sc_sl.?, total_b, d);
+                enc.memoryBarrier();
+                try self.dflash2_kernels.encodeNaxW8A8PcSwigluM32F16(enc, core_i8_sl.?, core_i8_sc_sl.?, lw.gate_proj.i8.weightsSlice(), lw.gate_proj.i8.scalesSlice(), lw.up_proj.i8.weightsSlice(), lw.up_proj.i8.scalesSlice(), core_ff_f16_sl.?, total_b, ff, d);
+                enc.memoryBarrier();
+                try self.dflash2_kernels.encodeQuantizeRowF16ToI8Pc(enc, core_ff_f16_sl.?, core_i8_sl.?, core_i8_sc_sl.?, total_b, ff);
+                enc.memoryBarrier();
+                try self.encodeBatchCoreLinearW8A8(enc, core_i8_sl.?, core_i8_sc_sl.?, &lw.down_proj, BufferSlice.whole(&bs.sub_out_buf), total_b, d, ff);
                 enc.memoryBarrier();
             } else if (use_dflash2_nax_batch and core_ff_f16_sl != null) {
                 if (total_b > 16 and (d % 128) == 0 and self.dflash2_kernels.hasNaxM32()) {
@@ -9829,10 +10146,7 @@ pub const DFlash2MetalSession = struct {
         }
         const cfg = self.weights.config;
         const dl = @max(@as(usize, 1), @min(max_draft_len, self.draftLen()));
-        const b: usize = if (self.block_size > cfg.block_size and dl < cfg.block_size)
-            cfg.block_size
-        else
-            self.block_size;
+        const b: usize = self.activeBlockSize(dl);
         const total_dl = b_len * dl;
 
         for (slot_indices, 0..) |si, bi| {
@@ -9905,10 +10219,7 @@ pub const DFlash2MetalSession = struct {
 
         const cfg = self.weights.config;
         const dl = @max(@as(usize, 1), @min(max_draft_len, self.draftLen()));
-        const b: usize = if (self.block_size > cfg.block_size and dl < cfg.block_size)
-            cfg.block_size
-        else
-            self.block_size;
+        const b: usize = self.activeBlockSize(dl);
         const total_dl = b_len * dl;
 
         var prev_ctx: [MAX_BATCH_SLOTS]usize = undefined;
@@ -10709,9 +11020,9 @@ test "dflash2 27B M5 Max microbenchmark: Q4-G64 body vs I8 NAX, Q2/Q4 fast lm_he
                     } else {
                         const flm = flm_opt.?;
                         if (mode == 1) {
-                            try dk.encodeNaxQ4M16(&enc, BufferSlice.whole(x16), BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), BufferSlice.whole(lbuf), dl, vlen, d);
+                            try dk.encodeNaxQ4M16(&enc, BufferSlice.whole(x16), BufferSlice.whole(flm.wBuf()), BufferSlice.whole(flm.sbBuf()), BufferSlice.whole(lbuf), dl, vlen, d);
                         } else {
-                            try dk.encodeNaxQ2(&enc, BufferSlice.whole(x16), BufferSlice.whole(&flm.w), BufferSlice.whole(&flm.sb), BufferSlice.whole(lbuf), dl, vlen, d);
+                            try dk.encodeNaxQ2(&enc, BufferSlice.whole(x16), BufferSlice.whole(flm.wBuf()), BufferSlice.whole(flm.sbBuf()), BufferSlice.whole(lbuf), dl, vlen, d);
                         }
                         try dk.encodeTopKSplitVWithTail(&enc, BufferSlice.whole(lbuf), BufferSlice.whole(&flm.cand_part_ids), BufferSlice.whole(&flm.cand_part_vals), BufferSlice.whole(&flm.cand_ids), BufferSlice.whole(&flm.cand_scores), dl, vlen, 32, 0, vlen);
                         try dk.encodeI8RescoreBatch(&enc, BufferSlice.whole(x32), w_i8.i8.weightsSlice(), w_i8.i8.scalesSlice(), BufferSlice.whole(&flm.cand_ids), BufferSlice.whole(&flm.cand_scores), dl, d, 32, vocab);
@@ -11068,10 +11379,10 @@ test "dflash2 fast lm_head FP16 screening, 16-split Top-K & dual HINT8 rotate pa
                     var cmd = try device.beginCommandBuffer();
                     defer cmd.deinit();
                     var enc = try cmd.beginComputeEncoder();
-                    try df_k.encodeNaxQ2(&enc, BufferSlice.whole(&lm_x16), BufferSlice.whole(&flm_q2.w), BufferSlice.whole(&flm_q2.sb), BufferSlice.whole(&lm_logits), lc.rows, lc.vocab, lc.k);
+                    try df_k.encodeNaxQ2(&enc, BufferSlice.whole(&lm_x16), BufferSlice.whole(flm_q2.wBuf()), BufferSlice.whole(flm_q2.sbBuf()), BufferSlice.whole(&lm_logits), lc.rows, lc.vocab, lc.k);
                     if (lc.tail > 0) {
-                        const w_tail = BufferSlice.at(&flm_q2.w, @as(u64, @intCast(tail_start * (lc.k / 4))));
-                        const sb_tail = BufferSlice.at(&flm_q2.sb, @as(u64, @intCast(tail_start * (lc.k / 64) * @sizeOf(u32))));
+                        const w_tail = BufferSlice.at(flm_q2.wBuf(), @as(u64, @intCast(tail_start * (lc.k / 4))));
+                        const sb_tail = BufferSlice.at(flm_q2.sbBuf(), @as(u64, @intCast(tail_start * (lc.k / 64) * @sizeOf(u32))));
                         const out_tail = BufferSlice.at(&lm_logits, @as(u64, @intCast(lc.rows * lc.vocab)) * @sizeOf(f32));
                         try df_k.encodeNaxQ2(&enc, BufferSlice.whole(&lm_x16), w_tail, sb_tail, out_tail, lc.rows, lc.tail, lc.k);
                     }
@@ -11104,19 +11415,17 @@ test "dflash2 fast lm_head FP16 screening, 16-split Top-K & dual HINT8 rotate pa
                     var cmd = try device.beginCommandBuffer();
                     defer cmd.deinit();
                     var enc = try cmd.beginComputeEncoder();
-                    try df_k.encodeNaxQ2F16Out(&enc, BufferSlice.whole(&lm_x16), BufferSlice.whole(&flm_q2.w), BufferSlice.whole(&flm_q2.sb), BufferSlice.whole(&lm_logits), lc.rows, lc.vocab, lc.k);
+                    try df_k.encodeNaxQ2F16Out(&enc, BufferSlice.whole(&lm_x16), BufferSlice.whole(flm_q2.wBuf()), BufferSlice.whole(flm_q2.sbBuf()), BufferSlice.whole(&lm_logits), lc.rows, lc.vocab, lc.k);
                     if (lc.tail > 0) {
-                        const w_tail = BufferSlice.at(&flm_q2.w, @as(u64, @intCast(tail_start * (lc.k / 4))));
-                        const sb_tail = BufferSlice.at(&flm_q2.sb, @as(u64, @intCast(tail_start * (lc.k / 64) * @sizeOf(u32))));
+                        const w_tail = BufferSlice.at(flm_q2.wBuf(), @as(u64, @intCast(tail_start * (lc.k / 4))));
+                        const sb_tail = BufferSlice.at(flm_q2.sbBuf(), @as(u64, @intCast(tail_start * (lc.k / 64) * @sizeOf(u32))));
                         const out_tail = BufferSlice.at(&lm_logits, @as(u64, @intCast(lc.rows * lc.vocab)) * @sizeOf(u16));
                         try df_k.encodeNaxQ2F16Out(&enc, BufferSlice.whole(&lm_x16), w_tail, sb_tail, out_tail, lc.rows, lc.tail, lc.k);
                     }
                     enc.memoryBarrier();
                     try df_k.encodeTopKSplitVF16WithTail(&enc, BufferSlice.whole(&lm_logits), BufferSlice.whole(&flm_q2.cand_part_ids), BufferSlice.whole(&flm_q2.cand_part_vals), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.vocab, 32, lc.tail, tail_start);
                     enc.memoryBarrier();
-                    try df_k.encodeI8RescoreBatch(&enc, BufferSlice.whole(&lm_x32), w_i8.i8.weightsSlice(), w_i8.i8.scalesSlice(), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), lc.rows, lc.k, 32, full_v);
-                    enc.memoryBarrier();
-                    try df_k.encodeRescoreSortTopK(&enc, BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&flm_q2.cand_scores), BufferSlice.whole(&lm_out_ids_b), BufferSlice.whole(&lm_out_vals_b), lc.rows, 32, 16);
+                    try df_k.encodeI8RescoreTopKFused(&enc, BufferSlice.whole(&lm_x32), w_i8.i8.weightsSlice(), w_i8.i8.scalesSlice(), BufferSlice.whole(&flm_q2.cand_ids), BufferSlice.whole(&lm_out_ids_b), BufferSlice.whole(&lm_out_vals_b), lc.rows, lc.k, 32, 16, full_v);
                     enc.end();
                     _ = try cmd.commitAndWait(null, "ab_lm_q2_f16");
                 }
@@ -11164,6 +11473,409 @@ test "dflash2 fast lm_head FP16 screening, 16-split Top-K & dual HINT8 rotate pa
                 },
             );
             try std.testing.expectEqual(lc.rows, top1_eq);
+        }
+    }
+    try std.testing.expectEqual(base_bufs, device.accounting.live_buffer_count);
+    try std.testing.expectEqual(base_bytes, device.accounting.totalAllocatedBytes());
+}
+
+test "dflash2 Muse-30B batched W8A8 NAX, bitonic Top-K, fused rescore, and shared Q2 cache" {
+    const allocator = std.testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    if (!device.info.supports_apple10 or !device.info.supports_metal4) return error.SkipZigTest;
+
+    const base_bufs = device.accounting.live_buffer_count;
+    const base_bytes = device.accounting.totalAllocatedBytes();
+    {
+        var photon_k = try PhotonKernelLib.init(&device);
+        defer photon_k.deinit();
+        var q38_k = try Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var int8_k = try Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+        var df_k = try DFlash2KernelLib.init(&device);
+        defer df_k.deinit();
+        try std.testing.expect(df_k.hasNaxW8A8Batch());
+
+        // 1. Strict numerical parity of W8A8 batched QKV, W8A8 SwiGLU, quantize_row_f16_to_i8_pc,
+        //    and silu_mul_quantize_row_f32_to_i8_pc vs W8A16 reference (including non-multiple M=95!)
+        {
+            const k: usize = 256;
+            const n_q: usize = 128;
+            const n_kv: usize = 64;
+            const m_test: usize = 95;
+            const m_pad: usize = 128;
+
+            var xf16 = try device.allocShared(m_pad * k * @sizeOf(u16));
+            defer xf16.deinit();
+            var xi8 = try device.allocPrivate(m_pad * k);
+            defer xi8.deinit();
+            var xsc = try device.allocPrivate(m_pad * @sizeOf(f32));
+            defer xsc.deinit();
+            var wq = try makeSyntheticTiledI8(&device, n_q, k, 0xDF88_0001);
+            defer wq.deinit();
+            var wk = try makeSyntheticTiledI8(&device, n_kv, k, 0xDF88_0002);
+            defer wk.deinit();
+            var wv = try makeSyntheticTiledI8(&device, n_kv, k, 0xDF88_0003);
+            defer wv.deinit();
+            var wu = try makeSyntheticTiledI8(&device, n_q, k, 0xDF88_0004);
+            defer wu.deinit();
+            {
+                var rng = SplitMix64.init(0xDF88_1001);
+                const s = try xf16.asSliceMut(u16);
+                @memset(s, 0);
+                for (0..m_test * k) |i| {
+                    const f: f16 = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.5);
+                    s[i] = @bitCast(f);
+                }
+            }
+
+            var ref_q = try device.allocShared(m_test * n_q * @sizeOf(f32));
+            defer ref_q.deinit();
+            var ref_k = try device.allocShared(m_test * n_kv * @sizeOf(f32));
+            defer ref_k.deinit();
+            var ref_v = try device.allocShared(m_test * n_kv * @sizeOf(f32));
+            defer ref_v.deinit();
+            var got_q = try device.allocShared(m_test * n_q * @sizeOf(f32));
+            defer got_q.deinit();
+            var got_k = try device.allocShared(m_test * n_kv * @sizeOf(f32));
+            defer got_k.deinit();
+            var got_v = try device.allocShared(m_test * n_kv * @sizeOf(f32));
+            defer got_v.deinit();
+            var ref_sw = try device.allocShared(m_test * n_q * @sizeOf(u16));
+            defer ref_sw.deinit();
+            var got_sw = try device.allocShared(m_test * n_q * @sizeOf(u16));
+            defer got_sw.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            try df_k.encodeQuantizeRowF16ToI8Pc(&enc, BufferSlice.whole(&xf16), BufferSlice.whole(&xi8), BufferSlice.whole(&xsc), m_test, k);
+            try df_k.encodeNaxQkvM32(&enc, BufferSlice.whole(&xf16), wq.i8.weightsSlice(), wq.i8.scalesSlice(), wk.i8.weightsSlice(), wk.i8.scalesSlice(), wv.i8.weightsSlice(), wv.i8.scalesSlice(), BufferSlice.whole(&ref_q), BufferSlice.whole(&ref_k), BufferSlice.whole(&ref_v), m_test, n_q, n_kv, k);
+            try df_k.encodeNaxW8A8PcQkvM32(&enc, BufferSlice.whole(&xi8), BufferSlice.whole(&xsc), wq.i8.weightsSlice(), wq.i8.scalesSlice(), wk.i8.weightsSlice(), wk.i8.scalesSlice(), wv.i8.weightsSlice(), wv.i8.scalesSlice(), BufferSlice.whole(&got_q), BufferSlice.whole(&got_k), BufferSlice.whole(&got_v), m_test, n_q, n_kv, k);
+            try df_k.encodeNaxSwigluM32F16(&enc, BufferSlice.whole(&xf16), wq.i8.weightsSlice(), wq.i8.scalesSlice(), wu.i8.weightsSlice(), wu.i8.scalesSlice(), BufferSlice.whole(&ref_sw), m_test, n_q, k);
+            try df_k.encodeNaxW8A8PcSwigluM32F16(&enc, BufferSlice.whole(&xi8), BufferSlice.whole(&xsc), wq.i8.weightsSlice(), wq.i8.scalesSlice(), wu.i8.weightsSlice(), wu.i8.scalesSlice(), BufferSlice.whole(&got_sw), m_test, n_q, k);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "muse_w8a8_parity");
+
+            try std.testing.expect(testCosineSim(try ref_q.asSliceConst(f32), try got_q.asSliceConst(f32)) >= 0.9999);
+            try std.testing.expect(testCosineSim(try ref_k.asSliceConst(f32), try got_k.asSliceConst(f32)) >= 0.9999);
+            try std.testing.expect(testCosineSim(try ref_v.asSliceConst(f32), try got_v.asSliceConst(f32)) >= 0.9999);
+            const sw_a = try ref_sw.asSliceConst(u16);
+            const sw_b = try got_sw.asSliceConst(u16);
+            var dot_sw: f64 = 0;
+            var na_sw: f64 = 0;
+            var nb_sw: f64 = 0;
+            for (sw_a, sw_b) |xa, xb| {
+                const fa: f64 = @floatCast(@as(f16, @bitCast(xa)));
+                const fb: f64 = @floatCast(@as(f16, @bitCast(xb)));
+                dot_sw += fa * fb;
+                na_sw += fa * fa;
+                nb_sw += fb * fb;
+            }
+            const cos_sw = dot_sw / @sqrt(na_sw * nb_sw);
+            try std.testing.expect(cos_sw >= 0.9998);
+        }
+
+        // 2. Muse-30B Exact Dimensions (D=6656, FF=19968, Q=4096, KV=1024, cproj=1664, fc_in=33280, 5L)
+        //    Microbenchmark: W8A16 32x32 vs W8A8 32x32 vs W8A8 Hybrid (64x128 for large N) at M=64 & M=128
+        {
+            const d: usize = 6656;
+            const fc_in: usize = 33_280;
+            const q_dim: usize = 4096;
+            const kv_dim: usize = 1024;
+            const ff: usize = 19_968;
+            const cproj: usize = 1664;
+            const n_layers: usize = 5;
+
+            var w_fc = try makeSyntheticTiledI8(&device, d, fc_in, 0xDF99_0001);
+            defer w_fc.deinit();
+            var w_cproj = try makeSyntheticTiledI8(&device, cproj, d, 0xDF99_0002);
+            defer w_cproj.deinit();
+            var w_q = try makeSyntheticTiledI8(&device, q_dim, d, 0xDF99_0003);
+            defer w_q.deinit();
+            var w_kv = try makeSyntheticTiledI8(&device, kv_dim, d, 0xDF99_0004);
+            defer w_kv.deinit();
+            var w_o = try makeSyntheticTiledI8(&device, d, q_dim, 0xDF99_0005);
+            defer w_o.deinit();
+            var w_gate = try makeSyntheticTiledI8(&device, ff, d, 0xDF99_0006);
+            defer w_gate.deinit();
+            var w_up = try makeSyntheticTiledI8(&device, ff, d, 0xDF99_0007);
+            defer w_up.deinit();
+            var w_down = try makeSyntheticTiledI8(&device, d, ff, 0xDF99_0008);
+            defer w_down.deinit();
+
+            var x_f16 = try device.allocPrivate(128 * ff * @sizeOf(u16));
+            defer x_f16.deinit();
+            var ff_f16 = try device.allocPrivate(128 * ff * @sizeOf(u16));
+            defer ff_f16.deinit();
+            var x_i8 = try device.allocPrivate(128 * ff);
+            defer x_i8.deinit();
+            var x_sc = try device.allocPrivate(128 * @sizeOf(f32));
+            defer x_sc.deinit();
+            var out_a = try device.allocPrivate(128 * q_dim * @sizeOf(f32));
+            defer out_a.deinit();
+            var out_b = try device.allocPrivate(128 * kv_dim * @sizeOf(f32));
+            defer out_b.deinit();
+            var out_c = try device.allocPrivate(128 * d * @sizeOf(f32));
+            defer out_c.deinit();
+            var x_ing = try device.allocPrivate(16 * fc_in * @sizeOf(f32));
+            defer x_ing.deinit();
+            var x_ing16 = try device.allocPrivate(16 * fc_in * @sizeOf(u16));
+            defer x_ing16.deinit();
+
+            const median5 = struct {
+                fn f(a: *[5]f64) f64 {
+                    std.mem.sort(f64, a, {}, std.sort.asc(f64));
+                    return a[2];
+                }
+            }.f;
+
+            // mode 0=W8A16_16x32, 1=W8A16_32x32, 2=W8A8_32x32(fused QKV + fused SwiGLU)
+            const runCore5L = struct {
+                fn f(
+                    dev: *Device,
+                    dk: *const DFlash2KernelLib,
+                    mode: u8,
+                    m_val: usize,
+                    xf: *const Buffer,
+                    fff: *const Buffer,
+                    xi: *const Buffer,
+                    xs: *const Buffer,
+                    oa: *const Buffer,
+                    ob: *const Buffer,
+                    oc: *const Buffer,
+                    wc: *const MetalLinearWeight,
+                    wq_m: *const MetalLinearWeight,
+                    wkv_m: *const MetalLinearWeight,
+                    wo_m: *const MetalLinearWeight,
+                    wg_m: *const MetalLinearWeight,
+                    wu_m: *const MetalLinearWeight,
+                    wd_m: *const MetalLinearWeight,
+                ) !f64 {
+                    var times: [5]f64 = undefined;
+                    for (0..6) |it| {
+                        const t0 = metal.profiler.hostTimeNs();
+                        var cmd = try dev.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        for (0..n_layers) |_| {
+                            switch (mode) {
+                                0 => {
+                                    try dk.encodeNaxM16(&enc, BufferSlice.whole(xf), wc.i8.weightsSlice(), wc.i8.scalesSlice(), BufferSlice.whole(oc), m_val, cproj, d);
+                                    try dk.encodeNaxQkvM16(&enc, BufferSlice.whole(xf), wq_m.i8.weightsSlice(), wq_m.i8.scalesSlice(), wkv_m.i8.weightsSlice(), wkv_m.i8.scalesSlice(), wkv_m.i8.weightsSlice(), wkv_m.i8.scalesSlice(), BufferSlice.whole(oa), BufferSlice.whole(ob), BufferSlice.whole(ob), m_val, q_dim, kv_dim, d);
+                                    try dk.encodeNaxM16(&enc, BufferSlice.whole(xf), wo_m.i8.weightsSlice(), wo_m.i8.scalesSlice(), BufferSlice.whole(oc), m_val, d, q_dim);
+                                    try dk.encodeNaxM16(&enc, BufferSlice.whole(xf), wc.i8.weightsSlice(), wc.i8.scalesSlice(), BufferSlice.whole(oc), m_val, cproj, d);
+                                    try dk.encodeNaxSwigluM16F16(&enc, BufferSlice.whole(xf), wg_m.i8.weightsSlice(), wg_m.i8.scalesSlice(), wu_m.i8.weightsSlice(), wu_m.i8.scalesSlice(), BufferSlice.whole(fff), m_val, ff, d);
+                                    try dk.encodeNaxM16(&enc, BufferSlice.whole(fff), wd_m.i8.weightsSlice(), wd_m.i8.scalesSlice(), BufferSlice.whole(oc), m_val, d, ff);
+                                },
+                                1 => {
+                                    try dk.encodeNaxM32(&enc, BufferSlice.whole(xf), wc.i8.weightsSlice(), wc.i8.scalesSlice(), BufferSlice.whole(oc), m_val, cproj, d);
+                                    try dk.encodeNaxQkvM32(&enc, BufferSlice.whole(xf), wq_m.i8.weightsSlice(), wq_m.i8.scalesSlice(), wkv_m.i8.weightsSlice(), wkv_m.i8.scalesSlice(), wkv_m.i8.weightsSlice(), wkv_m.i8.scalesSlice(), BufferSlice.whole(oa), BufferSlice.whole(ob), BufferSlice.whole(ob), m_val, q_dim, kv_dim, d);
+                                    try dk.encodeNaxM32(&enc, BufferSlice.whole(xf), wo_m.i8.weightsSlice(), wo_m.i8.scalesSlice(), BufferSlice.whole(oc), m_val, d, q_dim);
+                                    try dk.encodeNaxM32(&enc, BufferSlice.whole(xf), wc.i8.weightsSlice(), wc.i8.scalesSlice(), BufferSlice.whole(oc), m_val, cproj, d);
+                                    try dk.encodeNaxSwigluM32F16(&enc, BufferSlice.whole(xf), wg_m.i8.weightsSlice(), wg_m.i8.scalesSlice(), wu_m.i8.weightsSlice(), wu_m.i8.scalesSlice(), BufferSlice.whole(fff), m_val, ff, d);
+                                    try dk.encodeNaxM32(&enc, BufferSlice.whole(fff), wd_m.i8.weightsSlice(), wd_m.i8.scalesSlice(), BufferSlice.whole(oc), m_val, d, ff);
+                                },
+                                2 => {
+                                    try dk.encodeQuantizeRowF16ToI8Pc(&enc, BufferSlice.whole(xf), BufferSlice.whole(xi), BufferSlice.whole(xs), m_val, d);
+                                    try dk.encodeNaxW8A8PcSg8K64(&enc, BufferSlice.whole(xi), BufferSlice.whole(xs), wc.i8.weightsSlice(), wc.i8.scalesSlice(), BufferSlice.whole(oc), m_val, cproj, d);
+                                    try dk.encodeQuantizeRowF16ToI8Pc(&enc, BufferSlice.whole(xf), BufferSlice.whole(xi), BufferSlice.whole(xs), m_val, d);
+                                    try dk.encodeNaxW8A8PcQkvM32(&enc, BufferSlice.whole(xi), BufferSlice.whole(xs), wq_m.i8.weightsSlice(), wq_m.i8.scalesSlice(), wkv_m.i8.weightsSlice(), wkv_m.i8.scalesSlice(), wkv_m.i8.weightsSlice(), wkv_m.i8.scalesSlice(), BufferSlice.whole(oa), BufferSlice.whole(ob), BufferSlice.whole(ob), m_val, q_dim, kv_dim, d);
+                                    try dk.encodeQuantizeRowF16ToI8Pc(&enc, BufferSlice.whole(xf), BufferSlice.whole(xi), BufferSlice.whole(xs), m_val, q_dim);
+                                    try dk.encodeNaxW8A8PcSg8K64(&enc, BufferSlice.whole(xi), BufferSlice.whole(xs), wo_m.i8.weightsSlice(), wo_m.i8.scalesSlice(), BufferSlice.whole(oc), m_val, d, q_dim);
+                                    try dk.encodeQuantizeRowF16ToI8Pc(&enc, BufferSlice.whole(xf), BufferSlice.whole(xi), BufferSlice.whole(xs), m_val, d);
+                                    try dk.encodeNaxW8A8PcSg8K64(&enc, BufferSlice.whole(xi), BufferSlice.whole(xs), wc.i8.weightsSlice(), wc.i8.scalesSlice(), BufferSlice.whole(oc), m_val, cproj, d);
+                                    try dk.encodeQuantizeRowF16ToI8Pc(&enc, BufferSlice.whole(xf), BufferSlice.whole(xi), BufferSlice.whole(xs), m_val, d);
+                                    try dk.encodeNaxW8A8PcSwigluM32F16(&enc, BufferSlice.whole(xi), BufferSlice.whole(xs), wg_m.i8.weightsSlice(), wg_m.i8.scalesSlice(), wu_m.i8.weightsSlice(), wu_m.i8.scalesSlice(), BufferSlice.whole(fff), m_val, ff, d);
+                                    try dk.encodeQuantizeRowF16ToI8Pc(&enc, BufferSlice.whole(fff), BufferSlice.whole(xi), BufferSlice.whole(xs), m_val, ff);
+                                    try dk.encodeNaxW8A8PcSg8K64(&enc, BufferSlice.whole(xi), BufferSlice.whole(xs), wd_m.i8.weightsSlice(), wd_m.i8.scalesSlice(), BufferSlice.whole(oc), m_val, d, ff);
+                                },
+                                else => unreachable,
+                            }
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "muse_core5L");
+                        const dt = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 1e6;
+                        if (it >= 1) times[it - 1] = dt;
+                    }
+                    return median5(&times);
+                }
+            }.f;
+
+            const m16_w8a16 = try runCore5L(&device, &df_k, 0, 16, &x_f16, &ff_f16, &x_i8, &x_sc, &out_a, &out_b, &out_c, &w_cproj, &w_q, &w_kv, &w_o, &w_gate, &w_up, &w_down);
+            const m32_w8a16 = try runCore5L(&device, &df_k, 1, 32, &x_f16, &ff_f16, &x_i8, &x_sc, &out_a, &out_b, &out_c, &w_cproj, &w_q, &w_kv, &w_o, &w_gate, &w_up, &w_down);
+            const m32_w8a8 = try runCore5L(&device, &df_k, 2, 32, &x_f16, &ff_f16, &x_i8, &x_sc, &out_a, &out_b, &out_c, &w_cproj, &w_q, &w_kv, &w_o, &w_gate, &w_up, &w_down);
+            const m64_w8a16 = try runCore5L(&device, &df_k, 1, 64, &x_f16, &ff_f16, &x_i8, &x_sc, &out_a, &out_b, &out_c, &w_cproj, &w_q, &w_kv, &w_o, &w_gate, &w_up, &w_down);
+            const m64_w8a8 = try runCore5L(&device, &df_k, 2, 64, &x_f16, &ff_f16, &x_i8, &x_sc, &out_a, &out_b, &out_c, &w_cproj, &w_q, &w_kv, &w_o, &w_gate, &w_up, &w_down);
+            const m128_w8a16 = try runCore5L(&device, &df_k, 1, 128, &x_f16, &ff_f16, &x_i8, &x_sc, &out_a, &out_b, &out_c, &w_cproj, &w_q, &w_kv, &w_o, &w_gate, &w_up, &w_down);
+            const m128_w8a8 = try runCore5L(&device, &df_k, 2, 128, &x_f16, &ff_f16, &x_i8, &x_sc, &out_a, &out_b, &out_c, &w_cproj, &w_q, &w_kv, &w_o, &w_gate, &w_up, &w_down);
+
+            // Ingest M=1,2,3,4 (gemv_i8_smallm vs NAX 16x32) on fc(6656x33280) + 5L k/v
+            var ing_gemv_ms: [4]f64 = undefined;
+            var ing_nax_ms: [4]f64 = undefined;
+            for (0..4) |mi| {
+                const m_i = mi + 1;
+                inline for (.{ false, true }) |use_nax| {
+                    var times: [5]f64 = undefined;
+                    for (0..6) |it| {
+                        const t0 = metal.profiler.hostTimeNs();
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        if (!use_nax) {
+                            try df_k.encodeGemvI8SmallM(&enc, BufferSlice.whole(&x_ing), w_fc.i8.weightsSlice(), w_fc.i8.scalesSlice(), BufferSlice.whole(&out_c), m_i, d, fc_in);
+                            for (0..n_layers) |_| {
+                                try df_k.encodeGemvI8SmallM(&enc, BufferSlice.whole(&out_c), w_kv.i8.weightsSlice(), w_kv.i8.scalesSlice(), BufferSlice.whole(&out_b), m_i, kv_dim, d);
+                                try df_k.encodeGemvI8SmallM(&enc, BufferSlice.whole(&out_c), w_kv.i8.weightsSlice(), w_kv.i8.scalesSlice(), BufferSlice.whole(&out_b), m_i, kv_dim, d);
+                            }
+                        } else {
+                            try int8_k.encodeCastF32ToF16(&enc, BufferSlice.whole(&x_ing), BufferSlice.whole(&x_ing16), m_i * fc_in);
+                            try df_k.encodeNaxM16(&enc, BufferSlice.whole(&x_ing16), w_fc.i8.weightsSlice(), w_fc.i8.scalesSlice(), BufferSlice.whole(&out_c), m_i, d, fc_in);
+                            for (0..n_layers) |_| {
+                                try df_k.encodeNaxM16(&enc, BufferSlice.whole(&x_f16), w_kv.i8.weightsSlice(), w_kv.i8.scalesSlice(), BufferSlice.whole(&out_b), m_i, kv_dim, d);
+                                try df_k.encodeNaxM16(&enc, BufferSlice.whole(&x_f16), w_kv.i8.weightsSlice(), w_kv.i8.scalesSlice(), BufferSlice.whole(&out_b), m_i, kv_dim, d);
+                            }
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "muse_ing");
+                        const dt = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 1e6;
+                        if (it >= 1) times[it - 1] = dt;
+                    }
+                    if (!use_nax) ing_gemv_ms[mi] = median5(&times) else ing_nax_ms[mi] = median5(&times);
+                }
+            }
+
+            // 5L SWA SDPA at Muse ctx=2048, b=8 vs b=16 (n_heads=32, n_kv=8, hd=128)
+            var swa_k_ring = try device.allocPrivate(2048 * kv_dim * @sizeOf(u16));
+            defer swa_k_ring.deinit();
+            var swa_v_ring = try device.allocPrivate(2048 * kv_dim * @sizeOf(u16));
+            defer swa_v_ring.deinit();
+            var swa_po = try device.allocPrivate(MAX_DFLASH2_SWA_SPLITS * 16 * q_dim * @sizeOf(f32));
+            defer swa_po.deinit();
+            var swa_pml = try device.allocPrivate(MAX_DFLASH2_SWA_SPLITS * 16 * 32 * 2 * @sizeOf(f32));
+            defer swa_pml.deinit();
+            var swa_b8_ms: f64 = 0;
+            var swa_b16_ms: f64 = 0;
+            inline for (.{ 8, 16 }) |b_swa| {
+                var times: [5]f64 = undefined;
+                for (0..6) |it| {
+                    const t0 = metal.profiler.hostTimeNs();
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    for (0..n_layers) |_| {
+                        try df_k.encodeNonCausalSwaSdpaNaxHd128F16Out(&enc, BufferSlice.whole(&out_a), BufferSlice.whole(&swa_k_ring), BufferSlice.whole(&swa_v_ring), BufferSlice.whole(&out_b), BufferSlice.whole(&out_b), BufferSlice.whole(&x_f16), BufferSlice.whole(&swa_po), BufferSlice.whole(&swa_pml), b_swa, 2048, 2048, 32, 8, 16);
+                    }
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "muse_swa");
+                    const dt = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() - t0)) / 1e6;
+                    if (it >= 1) times[it - 1] = dt;
+                }
+                if (b_swa == 8) swa_b8_ms = median5(&times) else swa_b16_ms = median5(&times);
+            }
+
+            std.debug.print(
+                \\
+                \\[MUSE-30B DFLASH2 BENCH] core5L M=16:  w8a16={d:.2}ms
+                \\[MUSE-30B DFLASH2 BENCH] core5L M=32:  w8a16={d:.2}ms | w8a8_32x32={d:.2}ms ({d:.2}x)
+                \\[MUSE-30B DFLASH2 BENCH] core5L M=64:  w8a16={d:.2}ms | w8a8_32x32={d:.2}ms ({d:.2}x)
+                \\[MUSE-30B DFLASH2 BENCH] core5L M=128: w8a16={d:.2}ms | w8a8_32x32={d:.2}ms ({d:.2}x)
+                \\[MUSE-30B DFLASH2 BENCH] ingest M=1..4 gemv=[{d:.2},{d:.2},{d:.2},{d:.2}]ms vs nax16=[{d:.2},{d:.2},{d:.2},{d:.2}]ms
+                \\[MUSE-30B DFLASH2 BENCH] 5L SWA SDPA(ctx=2048): b=8={d:.2}ms vs b=16={d:.2}ms
+                \\
+            , .{
+                m16_w8a16,
+                m32_w8a16,      m32_w8a8,  m32_w8a16 / m32_w8a8,
+                m64_w8a16,      m64_w8a8,  m64_w8a16 / m64_w8a8,
+                m128_w8a16,     m128_w8a8, m128_w8a16 / m128_w8a8,
+                ing_gemv_ms[0], ing_gemv_ms[1], ing_gemv_ms[2], ing_gemv_ms[3],
+                ing_nax_ms[0],  ing_nax_ms[1],  ing_nax_ms[2],  ing_nax_ms[3],
+                swa_b8_ms,      swa_b16_ms,
+            });
+            try std.testing.expect(m64_w8a8 < m64_w8a16);
+            try std.testing.expect(m128_w8a8 < m128_w8a16);
+        }
+
+        // 3. End-to-end batched B=4, b=16 (total_b=64 -> W8A8 batched path!) vs single-stream W8A16
+        //    + shared prewarmed fast lm_head cache (zero duplicate weight alloc, 0 leaks)
+        {
+            const cfg = DFlash2Config{
+                .vocab_size = 512,
+                .hidden_size = 256,
+                .intermediate_size = 512,
+                .num_hidden_layers = 2,
+                .num_attention_heads = 2,
+                .num_key_value_heads = 2,
+                .head_dim = 128,
+                .sliding_window = 64,
+                .num_target_layers = 16,
+                .block_size = 16,
+                .conv_group_size = 16,
+                .conv_kernel_size = 2,
+                .mask_token_id = 511,
+                .selector_rank = 64,
+                .selector_top_k = 16,
+                .num_target_taps = 2,
+                .target_layer_ids = .{ 2, 10, 0, 0, 0, 0, 0, 0 },
+            };
+            var host = try DFlash2HostWeights.initSynthetic(allocator, cfg, 0xDF77_0001);
+            defer host.deinit();
+            var weights = try DFlash2MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+            defer weights.deinit();
+
+            var emb_buf = try device.allocShared(cfg.vocab_size * cfg.hidden_size * @sizeOf(f32));
+            defer emb_buf.deinit();
+            {
+                var rng = SplitMix64.init(0xDF77_0002);
+                for (try emb_buf.asSliceMut(f32)) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+            }
+            var lm_i8 = try MetalLinearWeight.upload(allocator, &device, try emb_buf.asSliceConst(f32), cfg.vocab_size, cfg.hidden_size, .i8, .private);
+            defer lm_i8.deinit();
+            const target_shared = TargetSharedRef{
+                .embed_tokens = .{ .f32 = BufferSlice.whole(&emb_buf) },
+                .lm_head = &lm_i8,
+            };
+
+            var donor = try DFlash2MetalSession.init(allocator, &device, &photon_k, &q38_k, &int8_k, &df_k, &weights, .{
+                .fast_lm_head_mode = .q2_rescore,
+            });
+            defer donor.deinit();
+            try donor.prewarmFastLmHead(target_shared);
+            try std.testing.expect(donor.fast_lm_head != null);
+
+            var guest = try DFlash2MetalSession.init(allocator, &device, &photon_k, &q38_k, &int8_k, &df_k, &weights, .{
+                .fast_lm_head_mode = .q2_rescore,
+            });
+            defer guest.deinit();
+            const bufs_before_share = device.accounting.live_buffer_count;
+            const shared_ok = try guest.shareFastLmHeadFrom(&donor);
+            try std.testing.expect(shared_ok);
+            try std.testing.expectEqual(bufs_before_share + 5, device.accounting.live_buffer_count);
+
+            const res_donor = try donor.draftStepWithLimit(13, target_shared, null, null, 7);
+            const res_guest = try guest.draftStepWithLimit(13, target_shared, null, null, 7);
+            try std.testing.expectEqual(@as(usize, 7), res_donor.len);
+            try std.testing.expectEqualSlices(u32, res_donor.slice(), res_guest.slice());
+            try std.testing.expectEqual(@as(usize, 8), donor.activeBlockSize(7));
+            try std.testing.expectEqual(@as(usize, 16), donor.activeBlockSize(8));
+
+            // End-to-end B=4, dl=15 (total_b=64 -> W8A8 batched path) vs single-stream W8A16 reference!
+            const ref15 = try donor.draftStepWithLimit(13, target_shared, null, null, 15);
+            const b_slots = [_]usize{ 0, 1, 2, 3 };
+            const b_anchors = [_]u32{ 13, 13, 13, 13 };
+            const b_samps = [_]?SamplingConfig{ null, null, null, null };
+            const b_rngs = [_]?*SplitMix64{ null, null, null, null };
+            var b_out: [4]DFlash2DraftResult = undefined;
+            for (b_slots) |si| try donor.resetBatchSlot(si);
+            try donor.draftBatchStep(&b_slots, &b_anchors, 15, target_shared, &b_samps, &b_rngs, &b_out);
+            var exact_matches: usize = 0;
+            for (0..15) |j| {
+                if (b_out[0].tokens[j] == ref15.tokens[j]) exact_matches += 1;
+            }
+            std.debug.print("[MUSE-30B W8A8 E2E PARITY B=4 M=64] exact_tok_match={d}/15\n", .{exact_matches});
+            try std.testing.expect(exact_matches >= 14);
         }
     }
     try std.testing.expectEqual(base_bufs, device.accounting.live_buffer_count);
