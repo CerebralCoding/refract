@@ -4632,6 +4632,14 @@ test "muse: Wave 3 greedy & creative exact prefix hits after Speculative Channel
         }.eval;
         try testing.expect(rate(3.5, 7, 97.0) > rate(3.5, 15, 125.0));
         try testing.expect(rate(10.0, 15, 125.0) > rate(10.0, 7, 97.0));
+
+        // 1e. Verify extractArgmaxFromTopKStatsRow handles clean, overflow (stale ids), and non-finite rows
+        const stale_ids = [_]u32{ 99, 1, 2, 3 };
+        const fake_logits = [_]f32{ -1.0, 0.25, 3.5, 1.2, -0.5 };
+        try testing.expectEqual(@as(?u32, 99), serve.muse_backend.extractArgmaxFromTopKStatsRow(&stale_ids, 0, &fake_logits, fake_logits.len));
+        try testing.expectEqual(@as(?u32, 2), serve.muse_backend.extractArgmaxFromTopKStatsRow(&stale_ids, 2, &fake_logits, fake_logits.len));
+        try testing.expectEqual(@as(?u32, null), serve.muse_backend.extractArgmaxFromTopKStatsRow(&stale_ids, 1, &fake_logits, fake_logits.len));
+        try testing.expectEqual(@as(?u32, null), serve.muse_backend.extractArgmaxFromTopKStatsRow(&stale_ids, 3, &fake_logits, fake_logits.len));
     }
 
     // 2. Greedy & Creative exact prefix hits after Speculative Channel-Header Prefill
@@ -4945,6 +4953,85 @@ test "muse: Wave 3 greedy & creative exact prefix hits after Speculative Channel
         }, &.{});
         try testing.expectEqual(p_creative.len - 1, oc_pen.cached_prompt_tokens);
         try testing.expectEqual(@as(usize, 4), cc_pen.toks.items.len);
+
+        // 2h. MuseContinuousBatch creative exact hit with header_len == 0 and first_logits.len == 0
+        //     must sample stochastically from first_top64 (NOT emit hardcoded first_argmax!).
+        var p_batch_t64: [48]u32 = undefined;
+        for (&p_batch_t64, 0..) |*t, i| t.* = @intCast((i * 19 + 23) % 90 + 1);
+        p_batch_t64[45] = 106;
+        p_batch_t64[46] = 107;
+        p_batch_t64[47] = 108;
+        // Pre-confirm a guaranteed-mismatched header [125, 126, 127] (outside normal argmax)
+        // so cold creative spec-prefill produces header_len == 0 with first_top64.valid == true!
+        sess.reset();
+        const greedy_t0_bt64 = try sess.prefillChunkGreedy(&p_batch_t64);
+        const bad_tok: u32 = if (greedy_t0_bt64 == 1) 2 else 1;
+        engine.channel_header_cache.observeEmitted(&p_batch_t64, &[_]u32{ bad_tok, bad_tok, bad_tok }, cfg.vocab_size);
+        engine.channel_header_cache.observeEmitted(&p_batch_t64, &[_]u32{ bad_tok, bad_tok, bad_tok }, cfg.vocab_size);
+        {
+            var cb_cold = BurstCapture{ .alloc = alloc };
+            defer cb_cold.toks.deinit(alloc);
+            _ = try engine.runRequest(.{
+                .prompt = &p_batch_t64,
+                .max_new_tokens = 2,
+                .sampling = .{ .mode = .stochastic, .temperature = 0.8, .top_p = 0.9, .min_p = 0.05, .seed = 0 },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stopping,
+                .emitter = .{ .ctx = @ptrCast(&cb_cold), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+                .io = io,
+            }, &.{});
+            const info_bt64 = engine.exactPrefixSlotInfo(&p_batch_t64) orelse return error.TestUnexpectedResult;
+            try testing.expect(!info_bt64.has_first_logits);
+            try testing.expect(info_bt64.has_first_top64);
+            try testing.expectEqual(@as(usize, 0), info_bt64.header_len);
+
+            var batch = try serve.muse_backend.MuseContinuousBatch.init(engine);
+            defer batch.deinit();
+            var bcaps: [4]BurstCapture = .{
+                .{ .alloc = alloc },
+                .{ .alloc = alloc },
+                .{ .alloc = alloc },
+                .{ .alloc = alloc },
+            };
+            defer for (&bcaps) |*bc| bc.toks.deinit(alloc);
+            var btags: [4]usize = .{ 0, 1, 2, 3 };
+            for (0..4) |bi| {
+                _ = try batch.admitRequest(.{
+                    .prompt = &p_batch_t64,
+                    .max_new_tokens = 2,
+                    .sampling = .{ .mode = .stochastic, .temperature = 0.8, .top_k = 16, .top_p = 1.0, .min_p = 0.0, .seed = 0 },
+                    .ignore_eos = true,
+                    .cancel_requested = &cancel,
+                    .server_stopping = &stopping,
+                    .emitter = .{ .ctx = @ptrCast(&bcaps[bi]), .push_fn = BurstCapture.push, .push_batch_fn = BurstCapture.pushBatch },
+                    .io = io,
+                }, @ptrCast(&btags[bi]));
+            }
+            var fin_buf: [serve.muse_backend.MAX_BATCH_SLOTS]serve.q38p_backend.BatchStepFinished = undefined;
+            var exact_batch_hits: usize = 0;
+            while (batch.active_count > 0) {
+                if (batch.nextPrefillingSlot() != null) {
+                    const nf = try batch.stepPrefillBatch(64, &fin_buf);
+                    for (fin_buf[0..nf]) |f| {
+                        if (f.outcome.cached_prompt_tokens == p_batch_t64.len) exact_batch_hits += 1;
+                    }
+                }
+                if (batch.hasDecodingSlots()) {
+                    const nf = try batch.stepDecode(&fin_buf);
+                    for (fin_buf[0..nf]) |f| {
+                        if (f.outcome.cached_prompt_tokens == p_batch_t64.len) exact_batch_hits += 1;
+                    }
+                }
+            }
+            try testing.expectEqual(@as(usize, 4), exact_batch_hits);
+            var any_non_greedy_t0 = false;
+            for (&bcaps) |*bc| {
+                try testing.expectEqual(@as(usize, 2), bc.toks.items.len);
+                if (bc.toks.items[0] != greedy_t0_bt64) any_non_greedy_t0 = true;
+            }
+            try testing.expect(any_non_greedy_t0);
+        }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }

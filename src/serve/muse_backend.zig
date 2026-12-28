@@ -96,6 +96,27 @@ const CachedTop64Row = struct {
     }
 };
 
+/// Extracts the exact argmax token ID from one GPU Split-V Top-K+sum_exp row:
+/// - Clean row (`flag & 3 == 0`): uses `ids[0]` directly.
+/// - Overflow (`flag & 2 != 0`, finite `flag & 1 == 0`): `ids` may be unwritten/stale, so
+///   recomputes exact `argmaxSliceF32(row_logits)` (strictly monotonic scale+softcap preserves argmax).
+/// - Non-finite (`flag & 1 != 0`) or missing logits: returns `null` so callers never cache garbage.
+pub fn extractArgmaxFromTopKStatsRow(
+    ids: []const u32,
+    flag: u32,
+    row_logits: []const f32,
+    vocab_size: usize,
+) ?u32 {
+    if ((flag & 3) == 0) {
+        if (ids.len > 0 and ids[0] != 0xffffffff) return ids[0];
+        return null;
+    }
+    if ((flag & 1) == 0 and vocab_size > 0 and row_logits.len >= vocab_size) {
+        return argmaxSliceF32(row_logits[0..vocab_size]);
+    }
+    return null;
+}
+
 fn buildCachedTop64RowFromTopKStats(
     ids: []const u32,
     vals: []const f32,
@@ -1477,6 +1498,7 @@ const PrefixSlot = struct {
     first_top64: CachedTop64Row = .{},
     header_tokens: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0),
     header_argmax: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0),
+    header_argmax_valid_len: usize = 0,
     header_top64: [MAX_PREFIX_HEADER_STEPS]CachedTop64Row = @splat(.{}),
     header_logits: []f32 = &.{},
     header_len: usize = 0,
@@ -2243,18 +2265,32 @@ pub const MuseServeEngine = struct {
                     }
                 }
                 if (same_hdr_toks) {
-                    if (header_argmax_opt) |ha| {
-                        if (ha.len >= h_len) {
-                            for (0..h_len) |hi| sl.header_argmax[hi] = ha[hi];
-                        }
-                    }
-                    if (header_top64_opt) |ht64| {
-                        if (ht64.len >= h_len) {
-                            for (0..h_len) |hi| {
-                                if (ht64[hi].valid) sl.header_top64[hi] = ht64[hi];
+                    var valid_am_len: usize = 0;
+                    var am_broken = false;
+                    for (0..h_len) |hi| {
+                        var got_am = (hi < sl.header_argmax_valid_len);
+                        if (header_argmax_opt) |ha| {
+                            if (hi < ha.len) {
+                                sl.header_argmax[hi] = ha[hi];
+                                got_am = true;
                             }
                         }
+                        if (header_top64_opt) |ht64| {
+                            if (hi < ht64.len and ht64[hi].valid) {
+                                sl.header_top64[hi] = ht64[hi];
+                                if (!got_am) {
+                                    sl.header_argmax[hi] = ht64[hi].ids[0];
+                                    got_am = true;
+                                }
+                            }
+                        }
+                        if (got_am and !am_broken) {
+                            valid_am_len += 1;
+                        } else {
+                            am_broken = true;
+                        }
                     }
+                    sl.header_argmax_valid_len = valid_am_len;
                 }
                 self.prefix_clock += 1;
                 sl.last_used = self.prefix_clock;
@@ -2341,6 +2377,7 @@ pub const MuseServeEngine = struct {
 
         var hdr_toks: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0);
         var hdr_am: [MAX_PREFIX_HEADER_STEPS]u32 = @splat(0);
+        var hdr_am_valid_len: usize = 0;
         var hdr_t64: [MAX_PREFIX_HEADER_STEPS]CachedTop64Row = @splat(.{});
         var hdr_lg: []f32 = &.{};
         var eff_h_len: usize = 0;
@@ -2349,6 +2386,7 @@ pub const MuseServeEngine = struct {
             if (self.allocator.alloc(f32, h_len * vocab)) |buf| {
                 hdr_lg = buf;
                 eff_h_len = h_len;
+                hdr_am_valid_len = h_len;
                 @memcpy(hdr_lg, header_raw_logits[0 .. h_len * vocab]);
                 for (0..h_len) |hi| {
                     hdr_toks[hi] = header_tokens[hi];
@@ -2360,17 +2398,30 @@ pub const MuseServeEngine = struct {
                 (header_top64_opt != null and header_top64_opt.?.len >= h_len)))
         {
             eff_h_len = h_len;
+            var am_broken = false;
             for (0..h_len) |hi| {
                 hdr_toks[hi] = header_tokens[hi];
+                var got_am = false;
                 if (header_argmax_opt) |ha| {
-                    if (hi < ha.len) hdr_am[hi] = ha[hi];
+                    if (hi < ha.len) {
+                        hdr_am[hi] = ha[hi];
+                        got_am = true;
+                    }
                 }
                 if (header_top64_opt) |ht64| {
                     if (hi < ht64.len and ht64[hi].valid) {
                         hdr_t64[hi] = ht64[hi];
                         hdr_has_top64 = true;
-                        if (header_argmax_opt == null) hdr_am[hi] = ht64[hi].ids[0];
+                        if (!got_am) {
+                            hdr_am[hi] = ht64[hi].ids[0];
+                            got_am = true;
+                        }
                     }
+                }
+                if (got_am and !am_broken) {
+                    hdr_am_valid_len += 1;
+                } else {
+                    am_broken = true;
                 }
             }
         }
@@ -2396,6 +2447,7 @@ pub const MuseServeEngine = struct {
             .first_top64 = first_t64,
             .header_tokens = hdr_toks,
             .header_argmax = hdr_am,
+            .header_argmax_valid_len = hdr_am_valid_len,
             .header_top64 = hdr_t64,
             .header_logits = hdr_lg,
             .header_len = eff_h_len,
@@ -2414,7 +2466,7 @@ pub const MuseServeEngine = struct {
         prompt: []const u32,
         has_logits: bool,
         first_logits: []const f32,
-        first_argmax: u32,
+        first_argmax_opt: ?u32,
         spec_out: *const PrefillBalancedOut,
         spec_emitted_hdr: usize,
         protected_a: ?usize,
@@ -2423,7 +2475,7 @@ pub const MuseServeEngine = struct {
         if (prompt.len < 32) return null;
         const vocab = self.weights.config.vocab_size;
         const first_lg_arg: ?[]const f32 = if (has_logits and first_logits.len >= vocab) first_logits[0..vocab] else null;
-        const first_am_arg: ?u32 = if (first_lg_arg != null) null else first_argmax;
+        const first_am_arg: ?u32 = if (first_lg_arg != null) null else first_argmax_opt;
         const first_t64_arg: ?CachedTop64Row = if (first_lg_arg == null and spec_out.first_top64.valid) spec_out.first_top64 else null;
 
         const h_save: usize = if (spec_out.used_spec_hdr and spec_emitted_hdr > 0 and (spec_out.spec_has_hdr_argmax or spec_out.spec_has_hdr_top64))
@@ -2847,6 +2899,7 @@ pub const MuseServeEngine = struct {
                 sl.header_argmax[hi] = argmaxSliceF32(row);
                 sl.header_top64[hi] = buildCachedTop64Row(row);
             }
+            sl.header_argmax_valid_len = sl.header_len;
         }
         sl.top64_ready = true;
     }
@@ -2953,6 +3006,7 @@ pub const MuseServeEngine = struct {
     const PrefillBalancedOut = struct {
         logits: []const f32,
         argmax_tok: u32 = 0,
+        has_argmax_tok: bool = false,
         has_logits: bool = true,
         first_top64: CachedTop64Row = .{},
         deferred_df_tap_off: usize = 0,
@@ -3054,6 +3108,7 @@ pub const MuseServeEngine = struct {
                 if (greedy_fast) {
                     const target_toks = try sess.prefillChunkVerifyGreedy(combined, verify_rows);
                     out.argmax_tok = target_toks[0];
+                    out.has_argmax_tok = true;
                     while (accepted_h < h_len and target_toks[accepted_h] == spec_hdr[accepted_h]) : (accepted_h += 1) {}
                     bonus_tok = target_toks[accepted_h];
                     if (accepted_h > 0) {
@@ -3069,7 +3124,11 @@ pub const MuseServeEngine = struct {
                         sc.temperature,
                     );
                     const tk_k = tk_res.top_k;
-                    out.argmax_tok = tk_res.ids[0];
+                    const row0_lg = if (tk_res.logits.len >= mc.vocab_size) tk_res.logits[0..mc.vocab_size] else &.{};
+                    if (extractArgmaxFromTopKStatsRow(tk_res.ids[0..tk_k], tk_res.flags[0], row0_lg, mc.vocab_size)) |am0| {
+                        out.argmax_tok = am0;
+                        out.has_argmax_tok = true;
+                    }
                     out.first_top64 = buildCachedTop64RowFromTopKStats(
                         tk_res.ids[0..tk_k],
                         tk_res.vals[0..tk_k],
@@ -3098,10 +3157,17 @@ pub const MuseServeEngine = struct {
                     accepted_h = vo.accepted_count;
                     bonus_tok = vo.next_token;
                     if (accepted_h > 0) {
+                        var all_hdr_am = true;
                         var any_hdr_t64 = false;
                         for (0..accepted_h) |hi| {
                             const row_off = (1 + hi) * tk_k;
-                            out.spec_hdr_argmax[hi] = tk_res.ids[row_off];
+                            const lg_off = (1 + hi) * mc.vocab_size;
+                            const row_lg = if (tk_res.logits.len >= lg_off + mc.vocab_size) tk_res.logits[lg_off .. lg_off + mc.vocab_size] else &.{};
+                            if (extractArgmaxFromTopKStatsRow(tk_res.ids[row_off .. row_off + tk_k], tk_res.flags[1 + hi], row_lg, mc.vocab_size)) |am_h| {
+                                out.spec_hdr_argmax[hi] = am_h;
+                            } else {
+                                all_hdr_am = false;
+                            }
                             out.spec_hdr_top64[hi] = buildCachedTop64RowFromTopKStats(
                                 tk_res.ids[row_off .. row_off + tk_k],
                                 tk_res.vals[row_off .. row_off + tk_k],
@@ -3111,7 +3177,7 @@ pub const MuseServeEngine = struct {
                             );
                             if (out.spec_hdr_top64[hi].valid) any_hdr_t64 = true;
                         }
-                        out.spec_has_hdr_argmax = true;
+                        out.spec_has_hdr_argmax = all_hdr_am;
                         out.spec_has_hdr_top64 = any_hdr_t64;
                     }
                 }
@@ -3143,6 +3209,7 @@ pub const MuseServeEngine = struct {
             } else {
                 if (greedy_fast) {
                     out.argmax_tok = try sess.prefillChunkGreedy(tokens[off..chunk_end]);
+                    out.has_argmax_tok = true;
                     out.has_logits = false;
                 } else {
                     if (try sess.prefillChunk(tokens[off..chunk_end], true)) |lg| {
@@ -4456,6 +4523,7 @@ pub const MuseServeEngine = struct {
                 if (cur_tok != slot.header_tokens[matched_h]) break;
                 const nxt: struct { tok: u32, logprob: ?generation.TokenLogprob } = if (slot.header_logits.len < (matched_h + 1) * vocab) blk: {
                     if (fast_greedy_req) {
+                        if (matched_h >= slot.header_argmax_valid_len) break;
                         break :blk .{ .tok = slot.header_argmax[matched_h], .logprob = null };
                     }
                     if (fast_stoch_top64_req and slot.header_top64[matched_h].canSatisfySampling(req.sampling)) {
@@ -4720,7 +4788,7 @@ pub const MuseServeEngine = struct {
                         req.prompt,
                         false,
                         &.{},
-                        prefill_argmax_tok,
+                        if (spec_prefill_out.has_argmax_tok) prefill_argmax_tok else null,
                         &spec_prefill_out,
                         spec_emitted_hdr,
                         tail_saved_slot,
@@ -4784,7 +4852,7 @@ pub const MuseServeEngine = struct {
         var prefill_end_slot: ?usize = exact_hit_slot;
         var pending_save_prefill_end = false;
         const pending_save_has_logits = prefill_has_logits;
-        const pending_save_first_argmax = prefill_argmax_tok;
+        const pending_save_first_argmax: ?u32 = if (spec_prefill_out.has_argmax_tok) prefill_argmax_tok else null;
         var pending_df_ingest_off: usize = 0;
         var pending_df_ingest_n: usize = 0;
         if (deferred_df_tail_cnt > 0) {
@@ -5157,9 +5225,20 @@ pub const MuseServeEngine = struct {
                                     step1_hdr_logits = tk_res.logits;
                                     step1_hdr_unscaled = tk_res.raw_logits_unscaled;
                                     const n_copy = @min(MAX_PREFIX_HEADER_STEPS, verify_n);
+                                    var valid_am_prefix: usize = 0;
+                                    var am_broken = false;
                                     for (0..n_copy) |ri| {
                                         const ro = ri * tk_res.top_k;
-                                        step1_hdr_argmax[ri] = tk_res.ids[ro];
+                                        const lg_off = ri * mc.vocab_size;
+                                        const row_lg = if (tk_res.logits.len >= lg_off + mc.vocab_size) tk_res.logits[lg_off .. lg_off + mc.vocab_size] else &.{};
+                                        if (!am_broken) {
+                                            if (extractArgmaxFromTopKStatsRow(tk_res.ids[ro .. ro + tk_res.top_k], tk_res.flags[ri], row_lg, mc.vocab_size)) |am_r| {
+                                                step1_hdr_argmax[ri] = am_r;
+                                                valid_am_prefix += 1;
+                                            } else {
+                                                am_broken = true;
+                                            }
+                                        }
                                         step1_hdr_top64[ri] = buildCachedTop64RowFromTopKStats(
                                             tk_res.ids[ro .. ro + tk_res.top_k],
                                             tk_res.vals[ro .. ro + tk_res.top_k],
@@ -5168,7 +5247,7 @@ pub const MuseServeEngine = struct {
                                             req.sampling.temperature,
                                         );
                                     }
-                                    step1_hdr_argmax_len = n_copy;
+                                    step1_hdr_argmax_len = valid_am_prefix;
                                     step1_hdr_top64_len = n_copy;
                                 }
                                 break :sblk try verifyMuseSparseStochasticFromTopKWithSumExpScratch(
@@ -5393,7 +5472,9 @@ pub const MuseServeEngine = struct {
                                 0;
                             if (h_extra > 0) {
                                 @memcpy(comb_toks[base_h .. base_h + h_extra], verify_buf[0..h_extra]);
-                                @memcpy(comb_am[base_h .. base_h + h_extra], step1_hdr_argmax[0..h_extra]);
+                                if (step1_hdr_argmax_len >= h_extra) {
+                                    @memcpy(comb_am[base_h .. base_h + h_extra], step1_hdr_argmax[0..h_extra]);
+                                }
                                 if (can_spec_ext_t64) {
                                     @memcpy(comb_t64[base_h .. base_h + h_extra], step1_hdr_top64[0..h_extra]);
                                 }
@@ -5401,7 +5482,8 @@ pub const MuseServeEngine = struct {
                             const h_total = base_h + h_extra;
                             const target_save_pos = req.prompt.len + h_total;
                             const first_t64_arg: ?CachedTop64Row = if (spec_prefill_out.first_top64.valid) spec_prefill_out.first_top64 else null;
-                            const has_comb_am = (base_h > 0 and spec_prefill_out.spec_has_hdr_argmax) or can_spec_ext_am or can_spec_ext_t64;
+                            const has_comb_am = (base_h == 0 or spec_prefill_out.spec_has_hdr_argmax) and
+                                (h_extra == 0 or step1_hdr_argmax_len >= h_extra);
                             const has_comb_t64 = (base_h > 0 and spec_prefill_out.spec_has_hdr_top64) or can_spec_ext_t64;
                             if (h_total > 0 and self.canLiveRollbackTo(target_save_pos)) {
                                 if (df_ptr) |ds| {
@@ -6690,6 +6772,7 @@ pub const MuseContinuousBatch = struct {
                     if (sl.next_tok != pslot.header_tokens[matched_h]) break;
                     const nxt: struct { tok: u32, logprob: ?generation.TokenLogprob } = if (pslot.header_logits.len < (matched_h + 1) * vocab) blk: {
                         if (fast_greedy_slot) {
+                            if (matched_h >= pslot.header_argmax_valid_len) break;
                             break :blk .{ .tok = pslot.header_argmax[matched_h], .logprob = null };
                         }
                         if (fast_stoch_top64_slot and pslot.header_top64[matched_h].canSatisfySampling(sl.req.sampling)) {
@@ -6763,9 +6846,24 @@ pub const MuseContinuousBatch = struct {
             }
         }
 
-        const first: struct { tok: u32, lp: ?generation.TokenLogprob } = if (row_lg.len == 0 and exact_slot_idx != null)
-            .{ .tok = self.engine.prefix_slots[exact_slot_idx.?].first_argmax, .lp = null }
-        else blk: {
+        const first: struct { tok: u32, lp: ?generation.TokenLogprob } = if (row_lg.len == 0 and exact_slot_idx != null) blk: {
+            const pslot = &self.engine.prefix_slots[exact_slot_idx.?];
+            const slot_policy = self.engine.prefixExactPolicy(sl.req);
+            if (slot_policy.fast_greedy and pslot.has_first_argmax) {
+                break :blk .{ .tok = pslot.first_argmax, .lp = null };
+            }
+            const s = try self.engine.sampleCachedPrefixRow(
+                &.{},
+                pslot.first_argmax,
+                &pslot.first_top64,
+                &sl.sampler,
+                &sl.spec_rng,
+                &sl.penalty_state,
+                sl.req,
+                &self.engine.sparse_verify_scratch.active,
+            );
+            break :blk .{ .tok = s.tok, .lp = s.logprob };
+        } else blk: {
             const s = try self.sampleSlotFromLogits(sl, row_lg);
             break :blk .{ .tok = s.tok, .lp = s.lp };
         };
