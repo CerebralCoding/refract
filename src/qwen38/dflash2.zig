@@ -7096,6 +7096,17 @@ pub const DFlash2MetalSession = struct {
         }
     }
 
+    fn ingestMinNaxM(self: *const DFlash2MetalSession) usize {
+        if (self.q4_body != null) return 5;
+        const cfg = self.weights.config;
+        const can_dflash2_nax16 = self.dflash2_kernels.hasNaxM16() and
+            (cfg.hidden_size % 64) == 0 and
+            (cfg.fcInDim() % 64) == 0 and
+            (cfg.kvDim() % 32) == 0 and
+            self.weights.fc == .i8 and !self.weights.fc.i8.is_hint8 and self.weights.fc.i8.scheme == .per_row;
+        return if (can_dflash2_nax16) 3 else Int8KernelLib.nax_f16_min_m;
+    }
+
     fn encodeIngestLinear(
         self: *const DFlash2MetalSession,
         enc: *ComputeEncoder,
@@ -7124,7 +7135,9 @@ pub const DFlash2MetalSession = struct {
         }
         // Empirically tuned on M5 Max (Muse-30B fc 6656x33280 + 5L k/v):
         // M=1..2 -> uint4 `gemv_i8_smallm` (0.60-0.66 ms); M>=3 -> NAX 16x32 (0.71 ms vs 1.04-1.52 ms!).
-        if (count >= 1 and count <= 2 and
+        // When `x_f16 == null` (non-NAX or non-64-aligned shapes), allow M<=4 on `gemv_i8_smallm`.
+        const smallm_max: usize = if (x_f16 == null) 4 else 2;
+        if (count >= 1 and count <= smallm_max and
             w.* == .i8 and !w.i8.is_hint8 and w.i8.scheme == .per_row and
             (k % 4) == 0 and (x.offset % 16) == 0)
         {
@@ -7216,9 +7229,10 @@ pub const DFlash2MetalSession = struct {
             if (count > session.max_ctx_chunk or count > session.ring_cap) return error.InvalidShape;
             if (save_undo and (count > session.block_size or count > session.ring_cap)) return error.InvalidBlockSize;
 
-            // M=1..2 -> `gemv_i8_smallm` (zero f16 cast, 0.60-0.66 ms); M>=3 -> NAX FP16 GEMM (0.71 ms
-            // vs 1.04-1.52 ms at M=3..4!). Q4 body opt-in keeps M<=4 on `gemv_q4g64_smallm`.
-            const min_nax_m: usize = if (session.q4_body != null) 5 else 3;
+            // M=1..2 -> `gemv_i8_smallm` (zero f16 cast, 0.60-0.66 ms); M>=3 -> NAX FP16 GEMM when
+            // DFlash-2 NAX16 shape/capability guards hold (else M>=4 / Q4 M>=5 so FP32 `ctx_norm_buf`
+            // is never skipped when falling back to `gdn_metal.encodeLinearDispatch`).
+            const min_nax_m = session.ingestMinNaxM();
             const use_nax_f16 = session.weights.precision == .i8 and
                 count >= min_nax_m and
                 session.int8_kernels != null and
@@ -9310,7 +9324,7 @@ pub const DFlash2MetalSession = struct {
             }
             enc.memoryBarrier();
 
-            const min_nax_m: usize = if (self.q4_body != null) 5 else 3;
+            const min_nax_m = self.ingestMinNaxM();
             const use_nax_f16 = self.weights.precision == .i8 and
                 wave_m >= min_nax_m and
                 self.int8_kernels != null and
