@@ -1,6 +1,6 @@
 # Refract Core Tensor ABI, Metal Ownership Contract & Toolchain Audit
 
-Status: Metal 4 ABI contract (`0.5.15-experimental`; G0 hardware/probe baseline captured 2026-12-08)  
+Status: Metal 4 ABI contract (`0.5.16-experimental`; G0 hardware/probe baseline captured 2026-12-08)  
 Target: macOS `26.0+` `arm64` / Apple Silicon only (Zig + Metal)
 
 ## 1. Verified Local Toolchain & Hardware Audit
