@@ -25,6 +25,46 @@ pub const Bf16 = packed struct(u16) {
     }
 };
 
+/// NVFP4 E2M1 4-bit floating-point lookup table (bits[2:0] = magnitude, bit[3] = sign).
+pub const E2M1_LUT: [16]f32 = .{
+    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+};
+
+/// Decodes a 4-bit NVFP4 E2M1 nibble (`bits[3:0]`) to f32.
+pub fn decodeE2M1(nibble: u8) f32 {
+    return E2M1_LUT[nibble & 0xF];
+}
+
+/// Decodes an OCP / NVIDIA FP8 E4M3FN byte (1 sign, 4 exponent bias=7, 3 mantissa; 0x7F/0xFF=NaN -> 0.0).
+pub fn decodeFp8E4M3(bits: u8) f32 {
+    const sign_mask: u32 = (@as(u32, bits) & 0x80) << 24;
+    const exp: u32 = (bits >> 3) & 0xF;
+    const mant: u32 = bits & 0x7;
+    if (exp == 0) {
+        if (mant == 0) return @bitCast(sign_mask);
+        // Subnormal: (-1)^s * 2^-6 * (mant / 8) = (-1)^s * mant * 2^-9
+        const mag: f32 = @as(f32, @floatFromInt(mant)) * 0.001953125;
+        return if (sign_mask != 0) -mag else mag;
+    }
+    if (exp == 15 and mant == 7) {
+        return 0.0;
+    }
+    // Normal: exp_f32 = exp - 7 + 127 = exp + 120
+    const f32_bits: u32 = sign_mask | ((exp + 120) << 23) | (mant << 20);
+    return @bitCast(f32_bits);
+}
+
+/// Decodes an OCP MXFP8 UE8M0 power-of-two scale byte (2^(bits - 127); 0xFF=NaN -> 0.0).
+pub fn decodeUe8M0(bits: u8) f32 {
+    if (bits == 0xFF) return 0.0;
+    if (bits == 0) {
+        // 2^-127 (IEEE binary32 subnormal: mantissa bit 22 set)
+        return @bitCast(@as(u32, 0x0040_0000));
+    }
+    return @bitCast(@as(u32, bits) << 23);
+}
+
 /// Canonical tensor element data types supported by the Refract Core Tensor ABI.
 pub const DType = enum(u8) {
     f32 = 0,
@@ -43,6 +83,13 @@ pub const DType = enum(u8) {
     /// Canonical Refract 8.0-bpw HINT8-PC (`I8-H256-PC`) 2D weight matrix `[N, K]` (`K % 256 == 0`).
     /// Payload: `[N * K] i8` row-major signed-FWHT rotated weights + `[N] f32` per-channel scales.
     hint8_pc = 9,
+    /// Native OCP / NVIDIA FP8 E4M3FN (1 byte per element; weights or NVFP4 block scales).
+    fp8_e4m3 = 10,
+    /// Native OCP MXFP8 UE8M0 power-of-two scale exponent (1 byte per scale element).
+    fp8_ue8m0 = 11,
+    /// Native packed 2x4-bit FP4 E2M1 per byte (NVFP4 payload; lo nibble = elem 0, hi nibble = elem 1).
+    /// Tensor dimensions follow the packed-byte extents (e.g. `[E, out, in/2]`), matching safetensors verbatim.
+    fp4_e2m1_packed = 12,
 
     pub const recommended_buffer_alignment: usize = 16;
     pub const block_quant_alignment_cols: usize = 256;
@@ -59,6 +106,9 @@ pub const DType = enum(u8) {
             7 => .hint8_b256,
             8 => .hint4l_g16_b256,
             9 => .hint8_pc,
+            10 => .fp8_e4m3,
+            11 => .fp8_ue8m0,
+            12 => .fp4_e2m1_packed,
             else => error.UnsupportedDType,
         };
     }
@@ -74,6 +124,9 @@ pub const DType = enum(u8) {
         if (std.mem.eql(u8, text, "hint8_b256")) return .hint8_b256;
         if (std.mem.eql(u8, text, "hint4l_g16_b256")) return .hint4l_g16_b256;
         if (std.mem.eql(u8, text, "hint8_pc")) return .hint8_pc;
+        if (std.mem.eql(u8, text, "fp8_e4m3") or std.mem.eql(u8, text, "f8_e4m3")) return .fp8_e4m3;
+        if (std.mem.eql(u8, text, "fp8_ue8m0") or std.mem.eql(u8, text, "ue8m0")) return .fp8_ue8m0;
+        if (std.mem.eql(u8, text, "fp4_e2m1_packed") or std.mem.eql(u8, text, "nvfp4_packed")) return .fp4_e2m1_packed;
         return error.UnsupportedDType;
     }
 
@@ -89,15 +142,18 @@ pub const DType = enum(u8) {
             .hint8_b256 => "hint8_b256",
             .hint4l_g16_b256 => "hint4l_g16_b256",
             .hint8_pc => "hint8_pc",
+            .fp8_e4m3 => "fp8_e4m3",
+            .fp8_ue8m0 => "fp8_ue8m0",
+            .fp4_e2m1_packed => "fp4_e2m1_packed",
         };
     }
 
-    /// Scalar element byte size (scalar dtypes `0..6`). For block-quantized dtypes, use `tensorByteSize(dims)`.
+    /// Storage unit byte size (scalar & native-quant dtypes). For block-quantized dtypes (`7..9`), use `tensorByteSize(dims)`.
     pub fn byteSize(self: DType) usize {
         return switch (self) {
             .f32, .u32, .i32 => 4,
             .f16, .bf16 => 2,
-            .u8, .i8, .hint8_b256, .hint4l_g16_b256, .hint8_pc => 1,
+            .u8, .i8, .hint8_b256, .hint4l_g16_b256, .hint8_pc, .fp8_e4m3, .fp8_ue8m0, .fp4_e2m1_packed => 1,
         };
     }
 
@@ -122,7 +178,7 @@ pub const DType = enum(u8) {
     pub fn isFloatingPoint(self: DType) bool {
         return switch (self) {
             .f32, .f16, .bf16 => true,
-            .u32, .i32, .u8, .i8, .hint8_b256, .hint4l_g16_b256, .hint8_pc => false,
+            .u32, .i32, .u8, .i8, .hint8_b256, .hint4l_g16_b256, .hint8_pc, .fp8_e4m3, .fp8_ue8m0, .fp4_e2m1_packed => false,
         };
     }
 
@@ -136,6 +192,21 @@ pub const DType = enum(u8) {
 
     pub fn isBlockQuantized(self: DType) bool {
         return self == .hint8_b256 or self == .hint4l_g16_b256 or self == .hint8_pc;
+    }
+
+    /// Returns true for first-class native non-BF16 quantized storage dtypes (`fp8_e4m3`, `fp8_ue8m0`, `fp4_e2m1_packed`).
+    pub fn isNativeQuant(self: DType) bool {
+        return self == .fp8_e4m3 or self == .fp8_ue8m0 or self == .fp4_e2m1_packed;
+    }
+
+    /// Returns true for packed sub-byte storage dtypes (2 logical elements per stored byte).
+    pub fn isPackedSubByte(self: DType) bool {
+        return self == .fp4_e2m1_packed;
+    }
+
+    /// Number of logical values encoded in each storage unit (`2` for `fp4_e2m1_packed`, `1` otherwise).
+    pub fn elementsPerStorageUnit(self: DType) usize {
+        return if (self == .fp4_e2m1_packed) 2 else 1;
     }
 
     /// Returns true if `dims` is structurally valid for `self`.
@@ -198,7 +269,7 @@ pub const DType = enum(u8) {
             .bf16 => Bf16,
             .u32 => u32,
             .i32 => i32,
-            .u8 => u8,
+            .u8, .fp8_e4m3, .fp8_ue8m0, .fp4_e2m1_packed => u8,
             .i8 => i8,
             .hint8_b256, .hint4l_g16_b256, .hint8_pc => @compileError("block-quantized DType has no scalar ZigType"),
         };

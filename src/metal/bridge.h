@@ -147,6 +147,7 @@ bool refract_metal_device_query_host_memory(
 );
 uint64_t refract_metal_device_get_wired_limit(RefractMetalDevice device);
 uint64_t refract_metal_device_set_wired_limit(RefractMetalDevice device, uint64_t limit_bytes);
+void refract_metal_device_flush_residency(RefractMetalDevice device);
 
 /* Command queue */
 RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device);
@@ -261,11 +262,35 @@ bool refract_metal_capturing_compiler_save_archive_atomic(
 /* Command buffers, compute & blit encoders */
 RefractMetalCommandBuffer refract_metal_cmd_create(RefractMetalQueue queue);
 void refract_metal_cmd_release(RefractMetalCommandBuffer cmd);
+RefractMetalCommandBuffer refract_metal_cmd_create_reusable(RefractMetalQueue queue);
+bool refract_metal_cmd_replay_and_wait(
+    RefractMetalCommandBuffer cmd,
+    RefractMetalCommandTiming *out_timing,
+    char *err_buf,
+    size_t err_buf_len
+);
+void refract_metal_cmd_destroy_reusable(RefractMetalCommandBuffer cmd);
 
 RefractMetalComputeEncoder refract_metal_cmd_begin_compute(RefractMetalCommandBuffer cmd);
 RefractMetalComputeEncoder refract_metal_cmd_begin_compute_concurrent(RefractMetalCommandBuffer cmd);
 void refract_metal_compute_memory_barrier(RefractMetalComputeEncoder encoder);
 void refract_metal_compute_execution_barrier(RefractMetalComputeEncoder encoder);
+void refract_metal_compute_blit_barrier(RefractMetalComputeEncoder encoder);
+bool refract_metal_compute_copy_buffer(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalBuffer src,
+    uint64_t src_offset,
+    RefractMetalBuffer dst,
+    uint64_t dst_offset,
+    uint64_t size
+);
+bool refract_metal_compute_fill_buffer(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalBuffer dst,
+    uint64_t dst_offset,
+    uint64_t size,
+    uint8_t value
+);
 void refract_metal_compute_dispatch_threads(
     RefractMetalComputeEncoder encoder,
     RefractMetalPipeline pipeline,

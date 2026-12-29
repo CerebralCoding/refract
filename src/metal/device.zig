@@ -153,6 +153,10 @@ pub const Device = struct {
         return c.refract_metal_device_set_wired_limit(self.handle, limit_bytes);
     }
 
+    pub fn flushResidency(self: *Device) void {
+        c.refract_metal_device_flush_residency(self.handle);
+    }
+
     /// Computes a safe prefix-cache GPU byte budget that respects both device working-set limits
     /// and the remaining headroom after subtracting resident model weights.
     pub fn computePrefixCacheBudgetBytes(
@@ -250,6 +254,10 @@ pub const Device = struct {
 
     pub fn beginCommandBuffer(self: *Device) MetalError!pipeline_mod.CommandBuffer {
         return pipeline_mod.CommandBuffer.init(self);
+    }
+
+    pub fn beginReusableCommandBuffer(self: *Device) MetalError!pipeline_mod.CommandBuffer {
+        return pipeline_mod.CommandBuffer.initReusable(self);
     }
 
     pub fn createCommandQueue(self: *Device) MetalError!pipeline_mod.CommandQueue {

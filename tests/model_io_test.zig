@@ -1420,3 +1420,225 @@ test "RFRT-HINT8-4: live Metal MetalPhotonWeights direct zero-repack HINT8 load,
     // Strict 0-leak check across all Metal buffers
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+test "RFRT v1 native non-BF16 dtypes, decode helpers, HeaderFlags, 256B payload alignment, and inkling2-loop arch_tag" {
+    // 1. First-class native non-BF16 DType / TensorDtype parity
+    try testing.expectEqual(core.DType, model.TensorDtype);
+    try testing.expectEqual(core.DType.fp8_e4m3, try core.DType.fromTag(10));
+    try testing.expectEqual(core.DType.fp8_ue8m0, try core.DType.fromTag(11));
+    try testing.expectEqual(core.DType.fp4_e2m1_packed, try core.DType.fromTag(12));
+    try testing.expectError(error.UnsupportedDType, core.DType.fromTag(13));
+
+    try testing.expectEqual(core.DType.fp8_e4m3, try core.DType.fromName("fp8_e4m3"));
+    try testing.expectEqual(core.DType.fp8_e4m3, try core.DType.fromName("f8_e4m3"));
+    try testing.expectEqual(core.DType.fp8_ue8m0, try core.DType.fromName("fp8_ue8m0"));
+    try testing.expectEqual(core.DType.fp8_ue8m0, try core.DType.fromName("ue8m0"));
+    try testing.expectEqual(core.DType.fp4_e2m1_packed, try core.DType.fromName("fp4_e2m1_packed"));
+    try testing.expectEqual(core.DType.fp4_e2m1_packed, try core.DType.fromName("nvfp4_packed"));
+
+    try testing.expectEqualStrings("fp8_e4m3", core.DType.fp8_e4m3.name());
+    try testing.expectEqualStrings("fp8_ue8m0", core.DType.fp8_ue8m0.name());
+    try testing.expectEqualStrings("fp4_e2m1_packed", core.DType.fp4_e2m1_packed.name());
+
+    for ([_]core.DType{ .fp8_e4m3, .fp8_ue8m0, .fp4_e2m1_packed }) |dt| {
+        try testing.expectEqual(@as(usize, 1), dt.byteSize());
+        try testing.expectEqual(@as(usize, 1), dt.alignment());
+        try testing.expectEqual(@as(usize, 16), dt.recommendedBufferAlignment());
+        try testing.expect(dt.isNativeQuant());
+        try testing.expect(!dt.isBlockQuantized());
+        try testing.expect(!dt.isFloatingPoint());
+    }
+    try testing.expect(!core.DType.bf16.isNativeQuant());
+    try testing.expect(!core.DType.hint8_pc.isNativeQuant());
+    try testing.expect(core.DType.fp4_e2m1_packed.isPackedSubByte());
+    try testing.expectEqual(@as(usize, 2), core.DType.fp4_e2m1_packed.elementsPerStorageUnit());
+    try testing.expectEqual(@as(usize, 1), core.DType.fp8_e4m3.elementsPerStorageUnit());
+
+    // Exact Inkling-2-Mini 3D expert tensor byte sizes (packed-byte dims convention matching safetensors)
+    try testing.expectEqual(@as(usize, 128 * 2304 * 1152), try core.DType.fp4_e2m1_packed.tensorByteSize(&.{ 128, 2304, 1152 }));
+    try testing.expectEqual(@as(usize, 128 * 2304 * 144), try core.DType.fp8_e4m3.tensorByteSize(&.{ 128, 2304, 144 }));
+    try testing.expectEqual(@as(usize, 128 * 2304 * 2304), try core.DType.fp8_e4m3.tensorByteSize(&.{ 128, 2304, 2304 }));
+    try testing.expectEqual(@as(usize, 128 * 2304 * 72), try core.DType.fp8_ue8m0.tensorByteSize(&.{ 128, 2304, 72 }));
+
+    // 2. Native E2M1 / FP8 E4M3 / UE8M0 decode helpers
+    try testing.expectEqual(@as(f32, 0.0), core.decodeE2M1(0x0));
+    try testing.expectEqual(@as(f32, 0.5), core.decodeE2M1(0x1));
+    try testing.expectEqual(@as(f32, 6.0), core.decodeE2M1(0x7));
+    try testing.expectEqual(@as(f32, -6.0), core.decodeE2M1(0xF));
+    try testing.expectEqual(@as(f32, 1.0), core.decodeFp8E4M3(0x38)); // exp=7, mant=0 -> 1.0
+    try testing.expectEqual(@as(f32, -1.5), core.decodeFp8E4M3(0xBC)); // sign=1, exp=7, mant=4 -> -1.5
+    try testing.expectEqual(@as(f32, 448.0), core.decodeFp8E4M3(0x7E)); // max finite E4M3FN
+    try testing.expectEqual(@as(f32, 0.0), core.decodeFp8E4M3(0x7F)); // NaN -> 0.0
+    try testing.expectEqual(@as(f32, 0.0), core.decodeFp8E4M3(0xFF)); // -NaN -> 0.0
+    try testing.expectEqual(@as(f32, 1.0 / 512.0), core.decodeFp8E4M3(0x01)); // min positive subnormal
+    try testing.expectEqual(@as(f32, 1.0), core.decodeUe8M0(127));
+    try testing.expectEqual(@as(f32, 2.0), core.decodeUe8M0(128));
+    try testing.expectEqual(@as(f32, 0.5), core.decodeUe8M0(126));
+    try testing.expectEqual(@as(f32, 0.0), core.decodeUe8M0(0xFF));
+    try testing.expect(core.decodeUe8M0(0) > 0.0);
+
+    // 3. RFRT v1 arch_tag "inkling2-loop", HeaderFlags, and alignment helpers
+    try testing.expectEqual(@as(u32, 1), model.FORMAT_VERSION);
+    try testing.expectEqual(@as(usize, 64), model.PAYLOAD_ALIGNMENT);
+    try testing.expectEqual(@as(usize, 256), model.PAYLOAD_ALIGNMENT_256);
+    try testing.expect(model.isSupportedPayloadAlignment(64));
+    try testing.expect(model.isSupportedPayloadAlignment(256));
+    try testing.expect(!model.isSupportedPayloadAlignment(128));
+    try testing.expect(!model.isSupportedPayloadAlignment(32));
+    try testing.expectEqual(@as(u64, 256), try model.alignUp256(1));
+    try testing.expectEqual(@as(u64, 256), try model.alignUp256(256));
+    try testing.expectEqual(@as(u64, 512), try model.alignUp256(257));
+    try testing.expectEqual(model.FLAG_HYBRID_NATIVE_QUANT, model.HeaderFlags.HYBRID_NATIVE_QUANT);
+    try testing.expectEqual(model.FLAG_PAYLOAD_ALIGN_256, model.HeaderFlags.PAYLOAD_ALIGN_256);
+    try testing.expectEqual(@as(u32, 0), model.KNOWN_FLAGS_MASK & model.HeaderFlags.CONTAINER_SHARED_MASK);
+
+    var ink_hdr: [48]u8 = @splat(0);
+    @memcpy(ink_hdr[0..4], &model.MAGIC);
+    writeU32Le(&ink_hdr, 4, model.FORMAT_VERSION);
+    @memcpy(ink_hdr[16 .. 16 + model.ARCH_TAG_INKLING2_LOOP.len], model.ARCH_TAG_INKLING2_LOOP);
+    try testing.expectEqual(model.RfrtArchKind.inkling2_loop, try model.peekRfrtArchKind(&ink_hdr));
+
+    // 4. 256-byte payload alignment validation in unified RFRT v1 container
+    const meta = model.HierarchyMeta.tinyL2ExactRec();
+    var manifest = try model.generateExpectedManifest(testing.allocator, &meta);
+    defer manifest.deinit();
+
+    var dims_storage: std.ArrayList(u64) = .empty;
+    defer dims_storage.deinit(testing.allocator);
+    const raw_entries = try testing.allocator.alloc(RawEntrySpec, manifest.tensors.len);
+    defer testing.allocator.free(raw_entries);
+
+    var total_dims: usize = 0;
+    for (manifest.tensors) |*t| total_dims += t.shape.rank;
+    try dims_storage.ensureTotalCapacity(testing.allocator, total_dims);
+
+    var rel_off: u64 = 0;
+    var table_size: u64 = 0;
+    for (manifest.tensors, 0..) |*t, i| {
+        const start_dim = dims_storage.items.len;
+        for (t.shape.slice()) |d| dims_storage.appendAssumeCapacity(@intCast(d));
+        const byte_size: u64 = @intCast(try t.byteSize());
+        raw_entries[i] = .{
+            .name = t.name(),
+            .dtype_tag = @backingInt(t.dtype),
+            .dims = dims_storage.items[start_dim .. start_dim + t.shape.rank],
+            .payload_rel_offset = rel_off,
+            .byte_size = byte_size,
+        };
+        table_size += 8 + @as(u64, t.shape.rank) * 8 + 16 + t.name().len;
+        rel_off = try model.alignUp256(rel_off + byte_size);
+    }
+
+    const meta_offset: u64 = model.FIXED_HEADER_SIZE;
+    const meta_size: u64 = model.META_BASE_SIZE + @as(u64, meta.num_levels) * model.LEVEL_META_SIZE;
+    const table_offset = meta_offset + meta_size;
+    const payload_offset = try model.alignUp256(table_offset + table_size);
+    const payload_size = rel_off;
+    const trailer_offset = payload_offset + payload_size;
+    const buf256 = try testing.allocator.alignedAlloc(u8, .@"64", @intCast(trailer_offset + model.SHA256_SIZE));
+    defer testing.allocator.free(buf256);
+    @memset(buf256, 0);
+
+    @memcpy(buf256[0..4], &model.MAGIC);
+    writeU32Le(buf256, 4, model.FORMAT_VERSION);
+    writeU32Le(buf256, 8, 0);
+    writeU32Le(buf256, 12, model.FIXED_HEADER_SIZE);
+    @memcpy(buf256[16 .. 16 + model.ARCH_TAG.len], model.ARCH_TAG);
+    @memcpy(buf256[48 .. 48 + model.DEFAULT_SPEC_VERSION.len], model.DEFAULT_SPEC_VERSION);
+    writeU64Le(buf256, 64, 777);
+    writeU64Le(buf256, 72, meta_offset);
+    writeU64Le(buf256, 80, meta_size);
+    writeU64Le(buf256, 88, table_offset);
+    writeU64Le(buf256, 96, table_size);
+    writeU64Le(buf256, 104, payload_offset);
+    writeU64Le(buf256, 112, payload_size);
+    writeU32Le(buf256, 120, @intCast(raw_entries.len));
+    writeU32Le(buf256, 124, model.PAYLOAD_ALIGNMENT_256);
+
+    const moff: usize = @intCast(meta_offset);
+    writeU32Le(buf256, moff + 0, meta.num_levels);
+    writeU32Le(buf256, moff + 4, meta.vocab_size);
+    writeU32Le(buf256, moff + 8, meta.enc_embed_dim);
+    writeU32Le(buf256, moff + 12, meta.dec_embed_dim);
+    writeU32Le(buf256, moff + 16, meta.max_seq_len);
+    writeU32Le(buf256, moff + 20, @bitCast(meta.rope_theta));
+    writeU32Le(buf256, moff + 24, @bitCast(meta.norm_eps));
+    buf256[moff + 28] = @backingInt(meta.start_latent_mode);
+    buf256[moff + 29] = @backingInt(meta.dtype);
+    buf256[moff + 30] = 1;
+    writeU32Le(buf256, moff + 32, meta.local_swa_window);
+    writeU32Le(buf256, moff + 36, meta.sparse_recall_top_k);
+    writeU32Le(buf256, moff + 40, meta.lightning_indexer_dim);
+    writeU32Le(buf256, moff + 44, meta.lightning_indexer_heads);
+    for (0..meta.num_levels) |lvl| {
+        const lm = meta.levels[lvl];
+        const loff = moff + model.META_BASE_SIZE + lvl * model.LEVEL_META_SIZE;
+        writeU32Le(buf256, loff + 0, lm.chunk_size);
+        writeU32Le(buf256, loff + 4, lm.prefix_len);
+        writeU32Le(buf256, loff + 8, lm.hidden_dim);
+        writeU32Le(buf256, loff + 12, lm.d_ff);
+        writeU32Le(buf256, loff + 16, lm.n_heads);
+        writeU32Le(buf256, loff + 20, lm.n_kv_heads);
+        writeU32Le(buf256, loff + 24, lm.head_dim);
+        writeU32Le(buf256, loff + 28, lm.enc_layers);
+        writeU32Le(buf256, loff + 32, lm.dec_layers);
+        buf256[loff + 36] = @backingInt(lm.chunker_type);
+    }
+
+    var cursor: usize = @intCast(table_offset);
+    for (raw_entries) |e| {
+        writeU16Le(buf256, cursor, @intCast(e.name.len));
+        buf256[cursor + 2] = e.dtype_tag;
+        buf256[cursor + 3] = @intCast(e.dims.len);
+        writeU32Le(buf256, cursor + 4, 0);
+        cursor += 8;
+        for (e.dims) |d| {
+            writeU64Le(buf256, cursor, d);
+            cursor += 8;
+        }
+        writeU64Le(buf256, cursor, e.payload_rel_offset);
+        writeU64Le(buf256, cursor + 8, e.byte_size);
+        cursor += 16;
+        @memcpy(buf256[cursor .. cursor + e.name.len], e.name);
+        cursor += e.name.len;
+    }
+
+    const digest256 = model.computeTrailerSha256(buf256[0..@intCast(trailer_offset)]);
+    @memcpy(buf256[@intCast(trailer_offset)..][0..model.SHA256_SIZE], &digest256);
+
+    var validated = try model.validateBytes(testing.allocator, buf256);
+    defer validated.deinit();
+    try testing.expectEqual(@as(u32, 256), validated.header.payload_alignment);
+    for (validated.entries) |e| {
+        try testing.expectEqual(@as(u64, 0), e.payload_rel_offset % 256);
+        try testing.expectEqual(@as(usize, 256), e.desc.alignment);
+    }
+
+    // Unsupported alignment (128) must be rejected with error.InvalidAlignment.
+    const bad_align = try testing.allocator.dupe(u8, buf256);
+    defer testing.allocator.free(bad_align);
+    writeU32Le(bad_align, 124, 128);
+    try testing.expectError(error.InvalidAlignment, model.validateBytes(testing.allocator, bad_align));
+
+    // 5. Safetensors F8_E4M3 / F8_E5M2 / U16 / U64 support and F8_E4M3 -> F32 decode
+    try testing.expectEqual(model.SafetensorsDType.f8_e4m3, try model.SafetensorsDType.fromSafetensorsName("F8_E4M3"));
+    try testing.expectEqual(model.SafetensorsDType.f8_e5m2, try model.SafetensorsDType.fromSafetensorsName("F8_E5M2"));
+    try testing.expectEqual(model.SafetensorsDType.u16, try model.SafetensorsDType.fromSafetensorsName("U16"));
+    try testing.expectEqual(model.SafetensorsDType.u64, try model.SafetensorsDType.fromSafetensorsName("U64"));
+
+    const hdr_json = "{\"s\": {\"dtype\": \"F8_E4M3\", \"shape\": [2], \"data_offsets\": [0, 2]}}";
+    const st_bytes = try testing.allocator.alloc(u8, 8 + hdr_json.len + 2);
+    defer testing.allocator.free(st_bytes);
+    writeU64Le(st_bytes, 0, hdr_json.len);
+    @memcpy(st_bytes[8 .. 8 + hdr_json.len], hdr_json);
+    st_bytes[8 + hdr_json.len] = 0x38; // 1.0
+    st_bytes[8 + hdr_json.len + 1] = 0xBC; // -1.5
+
+    var sf = try model.SafetensorsFile.openBorrowed(testing.allocator, st_bytes);
+    defer sf.deinit();
+    try testing.expectEqual(@as(usize, 8 + hdr_json.len), try sf.tensorFileOffset("s"));
+    var decoded: [2]f32 = undefined;
+    try sf.copyTensorAsF32("s", &decoded);
+    try testing.expectEqual(@as(f32, 1.0), decoded[0]);
+    try testing.expectEqual(@as(f32, -1.5), decoded[1]);
+}

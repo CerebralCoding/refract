@@ -812,6 +812,88 @@ pub const ComputeEncoder = struct {
         self.cmd.dispatch_count += 1;
     }
 
+    /// Hot-path dispatch for trusted internal callers: skips per-dispatch bounds and threadgroup
+    /// validation in ReleaseFast while preserving assertions in Debug/ReleaseSafe.
+    pub inline fn dispatchThreadsFast(
+        self: *ComputeEncoder,
+        pipeline: *const Pipeline,
+        grid: [3]u64,
+        tg: [3]u64,
+        buffers: []const BufferBinding,
+        bytes_bindings: []const BytesBinding,
+    ) void {
+        std.debug.assert(grid[0] > 0 and grid[1] > 0 and grid[2] > 0);
+        std.debug.assert(tg[0] > 0 and tg[1] > 0 and tg[2] > 0);
+        std.debug.assert(self.indirect_gate == null);
+        std.debug.assert(buffers.len <= fast_buf_cap);
+        var c_addrs: [fast_buf_cap]c.AddressBinding = undefined;
+        for (buffers, 0..) |b, i| {
+            std.debug.assert(b.buffer.handle != null);
+            std.debug.assert(b.offset < b.buffer.logical_bytes);
+            std.debug.assert(b.index < max_bindings);
+            c_addrs[i] = .{
+                .gpu_address = b.buffer.gpu_address + b.offset,
+                .index = b.index,
+            };
+        }
+        c.refract_metal_compute_dispatch_threads_addr(
+            self.handle,
+            pipeline.handle,
+            grid[0],
+            grid[1],
+            grid[2],
+            tg[0],
+            tg[1],
+            tg[2],
+            if (buffers.len > 0) &c_addrs else null,
+            buffers.len,
+            bytesBindingsPtr(bytes_bindings),
+            bytes_bindings.len,
+        );
+        self.cmd.dispatch_count += 1;
+    }
+
+    /// Hot-path threadgroup dispatch for trusted internal callers: skips per-dispatch bounds and
+    /// threadgroup validation in ReleaseFast while preserving assertions in Debug/ReleaseSafe.
+    pub inline fn dispatchThreadgroupsFast(
+        self: *ComputeEncoder,
+        pipeline: *const Pipeline,
+        tg_grid: [3]u64,
+        tg: [3]u64,
+        buffers: []const BufferBinding,
+        bytes_bindings: []const BytesBinding,
+    ) void {
+        std.debug.assert(tg_grid[0] > 0 and tg_grid[1] > 0 and tg_grid[2] > 0);
+        std.debug.assert(tg[0] > 0 and tg[1] > 0 and tg[2] > 0);
+        std.debug.assert(self.indirect_gate == null);
+        std.debug.assert(buffers.len <= fast_buf_cap);
+        var c_addrs: [fast_buf_cap]c.AddressBinding = undefined;
+        for (buffers, 0..) |b, i| {
+            std.debug.assert(b.buffer.handle != null);
+            std.debug.assert(b.offset < b.buffer.logical_bytes);
+            std.debug.assert(b.index < max_bindings);
+            c_addrs[i] = .{
+                .gpu_address = b.buffer.gpu_address + b.offset,
+                .index = b.index,
+            };
+        }
+        c.refract_metal_compute_dispatch_threadgroups_addr(
+            self.handle,
+            pipeline.handle,
+            tg_grid[0],
+            tg_grid[1],
+            tg_grid[2],
+            tg[0],
+            tg[1],
+            tg[2],
+            if (buffers.len > 0) &c_addrs else null,
+            buffers.len,
+            bytesBindingsPtr(bytes_bindings),
+            bytes_bindings.len,
+        );
+        self.cmd.dispatch_count += 1;
+    }
+
     pub fn dispatchThreadgroupsIndirect(
         self: *ComputeEncoder,
         pipeline: *const Pipeline,
@@ -845,6 +927,43 @@ pub const ComputeEncoder = struct {
         self.cmd.dispatch_count += 1;
     }
 
+    /// Hot-path indirect threadgroup dispatch for trusted internal callers.
+    pub inline fn dispatchThreadgroupsIndirectFast(
+        self: *ComputeEncoder,
+        pipeline: *const Pipeline,
+        indirect_buf: *const Buffer,
+        indirect_offset: u64,
+        tg: [3]u64,
+        buffers: []const BufferBinding,
+        bytes_bindings: []const BytesBinding,
+    ) void {
+        std.debug.assert(tg[0] > 0 and tg[1] > 0 and tg[2] > 0);
+        std.debug.assert(buffers.len <= fast_buf_cap);
+        var c_addrs: [fast_buf_cap]c.AddressBinding = undefined;
+        for (buffers, 0..) |b, i| {
+            std.debug.assert(b.buffer.handle != null);
+            std.debug.assert(b.offset < b.buffer.logical_bytes);
+            std.debug.assert(b.index < max_bindings);
+            c_addrs[i] = .{
+                .gpu_address = b.buffer.gpu_address + b.offset,
+                .index = b.index,
+            };
+        }
+        c.refract_metal_compute_dispatch_threadgroups_indirect_addr(
+            self.handle,
+            pipeline.handle,
+            indirect_buf.gpu_address + indirect_offset,
+            tg[0],
+            tg[1],
+            tg[2],
+            if (buffers.len > 0) &c_addrs else null,
+            buffers.len,
+            bytesBindingsPtr(bytes_bindings),
+            bytes_bindings.len,
+        );
+        self.cmd.dispatch_count += 1;
+    }
+
     /// Inserts a buffer-scope memory barrier (`MTL4VisibilityOptionDevice`) when encoding into a
     /// concurrent compute encoder. No-op for standard serial compute encoders.
     pub fn memoryBarrier(self: *ComputeEncoder) void {
@@ -858,6 +977,40 @@ pub const ComputeEncoder = struct {
     pub fn executionBarrier(self: *ComputeEncoder) void {
         if (!self.is_concurrent or self.handle == null) return;
         c.refract_metal_compute_execution_barrier(self.handle);
+    }
+
+    /// Inserts a combined compute+blit visibility barrier (`MTLStageDispatch | MTLStageBlit`).
+    pub fn blitBarrier(self: *ComputeEncoder) void {
+        if (self.handle == null) return;
+        c.refract_metal_compute_blit_barrier(self.handle);
+    }
+
+    /// Encodes a GPU-to-GPU buffer copy directly inside this Metal 4 compute encoder.
+    pub fn copyBuffer(
+        self: *ComputeEncoder,
+        src: *const Buffer,
+        src_offset: u64,
+        dst: *const Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) void {
+        std.debug.assert(self.handle != null and size > 0);
+        std.debug.assert(src_offset + size <= src.logical_bytes);
+        std.debug.assert(dst_offset + size <= dst.logical_bytes);
+        _ = c.refract_metal_compute_copy_buffer(self.handle, src.handle, src_offset, dst.handle, dst_offset, size);
+    }
+
+    /// Encodes a GPU byte fill directly inside this Metal 4 compute encoder.
+    pub fn fillBuffer(
+        self: *ComputeEncoder,
+        dst: *const Buffer,
+        dst_offset: u64,
+        size: u64,
+        value: u8,
+    ) void {
+        std.debug.assert(self.handle != null and size > 0);
+        std.debug.assert(dst_offset + size <= dst.logical_bytes);
+        _ = c.refract_metal_compute_fill_buffer(self.handle, dst.handle, dst_offset, size, value);
     }
 
     pub fn end(self: *ComputeEncoder) void {
@@ -906,9 +1059,24 @@ pub const CommandBuffer = struct {
     submit_ns: u64 = 0,
     dispatch_count: u32,
     committed: bool,
+    is_reusable: bool = false,
 
     pub fn init(device: *Device) MetalError!CommandBuffer {
         return initOnQueue(device, device.queue);
+    }
+
+    pub fn initReusable(device: *Device) MetalError!CommandBuffer {
+        const handle = c.refract_metal_cmd_create_reusable(device.queue) orelse
+            return error.CommandBufferCreationFailed;
+        return .{
+            .device = device,
+            .handle = handle,
+            .created_ns = 0,
+            .submit_ns = 0,
+            .dispatch_count = 0,
+            .committed = false,
+            .is_reusable = true,
+        };
     }
 
     pub fn initOnQueue(device: *Device, queue: c.QueueHandle) MetalError!CommandBuffer {
@@ -925,9 +1093,17 @@ pub const CommandBuffer = struct {
         };
     }
 
+    pub fn initProfiled(device: *Device) MetalError!CommandBuffer {
+        return initOnQueue(device, device.queue);
+    }
+
     pub fn deinit(self: *CommandBuffer) void {
         if (self.handle == null) return;
-        c.refract_metal_cmd_release(self.handle);
+        if (self.is_reusable) {
+            c.refract_metal_cmd_destroy_reusable(self.handle);
+        } else {
+            c.refract_metal_cmd_release(self.handle);
+        }
         self.handle = null;
     }
 
@@ -1072,6 +1248,51 @@ pub const CommandBuffer = struct {
         const sample = TimingSample{
             .label = label,
             .host_encode_ns = encode_ns,
+            .host_submit_to_complete_ns = complete_ns -| self.submit_ns,
+            .kernel_schedule_duration_ns = sched_ns,
+            .gpu_duration_ns = gpu_ns,
+            .dispatch_count = self.dispatch_count,
+            .gpu_timestamps_valid = gpu_valid,
+        };
+        if (profiler) |p| {
+            p.record(sample);
+        }
+        return sample;
+    }
+
+    /// Re-commits a recorded reusable Metal 4 command buffer without re-encoding from Zig.
+    pub fn replayAndWait(
+        self: *CommandBuffer,
+        profiler: ?*Profiler,
+        label: []const u8,
+    ) MetalError!TimingSample {
+        std.debug.assert(self.is_reusable);
+        const want_timing = if (profiler) |p| p.enabled else false;
+        self.submit_ns = profiler_mod.hostTimeNs();
+
+        var timing: c.CommandTiming = undefined;
+        const ok = c.refract_metal_cmd_replay_and_wait(
+            self.handle,
+            if (want_timing) &timing else null,
+            null,
+            0,
+        );
+        const complete_ns = profiler_mod.hostTimeNs();
+        self.committed = true;
+
+        if (!ok) {
+            return error.CommandExecutionFailed;
+        }
+
+        const gpu_ns, const gpu_valid, const sched_ns = if (want_timing) blk: {
+            const gpu = profiler_mod.secondsDeltaToNs(timing.gpu_start_s, timing.gpu_end_s);
+            const sched = profiler_mod.secondsDeltaToNs(timing.kernel_start_s, timing.kernel_end_s);
+            break :blk .{ gpu.ns, gpu.valid, sched.ns };
+        } else .{ @as(u64, 0), false, @as(u64, 0) };
+
+        const sample = TimingSample{
+            .label = label,
+            .host_encode_ns = 0,
             .host_submit_to_complete_ns = complete_ns -| self.submit_ns,
             .kernel_schedule_duration_ns = sched_ns,
             .gpu_duration_ns = gpu_ns,

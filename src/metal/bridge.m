@@ -41,6 +41,38 @@ typedef uint64_t (*RefractSignaledValueFn)(__unsafe_unretained id, SEL);
 
 typedef struct RefractQueueBox RefractQueueBox;
 
+typedef enum RefractTapeOpKind {
+    REFRACT_TAPE_MEM_BARRIER = 0,
+    REFRACT_TAPE_EXEC_BARRIER = 1,
+    REFRACT_TAPE_BLIT_BARRIER = 2,
+    REFRACT_TAPE_DISPATCH_THREADS = 3,
+    REFRACT_TAPE_DISPATCH_TG = 4,
+    REFRACT_TAPE_DISPATCH_INDIRECT = 5,
+    REFRACT_TAPE_FILL_BUFFER = 6,
+    REFRACT_TAPE_COPY_BUFFER = 7,
+} RefractTapeOpKind;
+
+typedef struct RefractTapeBind {
+    uint64_t gpu_addr;
+    uint32_t index;
+    uint32_t _pad;
+} RefractTapeBind;
+
+typedef struct RefractTapeOp {
+    RefractMetalPipeline pipe; // NULL if unchanged from previous op; src/dst buf for COPY/FILL
+    void *aux_buf;             // dst buf for COPY_BUFFER
+    uint64_t gx;               // grid_x / tg_grid_x / indirect_gpu_addr / offset
+    uint64_t gy;
+    uint64_t gz;
+    uint32_t tx;
+    uint32_t ty;
+    uint32_t tz;
+    uint32_t bind_off;
+    uint16_t bind_cnt;
+    uint8_t kind;
+    uint8_t _pad;
+} RefractTapeOp;
+
 typedef struct RefractLibraryBox {
     void *lib_ref;
     __unsafe_unretained id<MTLLibrary> lib;
@@ -205,6 +237,15 @@ typedef struct RefractMTL4Slot {
     bool begun;
     bool ended;
     bool committed;
+    bool is_reusable;
+
+    // Flat pre-deduplicated dispatch tape for reusable command buffers
+    RefractTapeOp *tape;
+    size_t tape_count;
+    size_t tape_cap;
+    RefractTapeBind *tape_binds;
+    size_t tape_bind_count;
+    size_t tape_bind_cap;
 } RefractMTL4Slot;
 
 struct RefractQueueBox {
@@ -828,6 +869,11 @@ static void slot_wait_event(RefractMTL4Slot *slot) {
 
     if (atomic_load_explicit(&slot->active_counted, memory_order_acquire)) {
         uint32_t retired = 0;
+        if (slot->is_reusable) {
+            if (atomic_exchange_explicit(&slot->active_counted, false, memory_order_acq_rel)) {
+                retired++;
+            }
+        }
         os_unfair_lock_lock(&qbox->lock);
         for (size_t i = 0; i < qbox->slot_count; i++) {
             RefractMTL4Slot *s = qbox->slots[i];
@@ -894,6 +940,8 @@ static void slot_destroy(RefractMTL4Slot *slot) {
     }
     pthread_cond_destroy(&slot->fb_cond);
     pthread_mutex_destroy(&slot->fb_mutex);
+    free(slot->tape);
+    free(slot->tape_binds);
     free(slot);
 }
 
@@ -1385,6 +1433,23 @@ uint64_t refract_metal_device_set_wired_limit(RefractMetalDevice device, uint64_
         pthread_mutex_unlock(&box->keepalive_mutex);
     }
     return prev;
+}
+
+void refract_metal_device_flush_residency(RefractMetalDevice device) {
+    if (device == NULL) {
+        return;
+    }
+    RefractDeviceBox *box = (RefractDeviceBox *)device;
+    if (atomic_load_explicit(&box->long_dirty, memory_order_acquire)) {
+        os_unfair_lock_lock(&box->long_lock);
+        dev_box_flush_long_residency_locked(box);
+        os_unfair_lock_unlock(&box->long_lock);
+    }
+    if (atomic_load_explicit(&box->transient_dirty, memory_order_acquire)) {
+        os_unfair_lock_lock(&box->transient_lock);
+        dev_box_flush_transient_residency_locked(box);
+        os_unfair_lock_unlock(&box->transient_lock);
+    }
 }
 
 RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
@@ -2489,12 +2554,344 @@ void refract_metal_cmd_release(RefractMetalCommandBuffer cmd) {
     }
 }
 
+RefractMetalCommandBuffer refract_metal_cmd_create_reusable(RefractMetalQueue queue) {
+    if (queue == NULL) {
+        return NULL;
+    }
+    RefractQueueBox *qbox = (RefractQueueBox *)queue;
+    RefractMTL4Slot *slot = slot_create(qbox);
+    if (slot == NULL) {
+        return NULL;
+    }
+    slot->is_reusable = true;
+    slot->in_use_by_caller = true;
+    slot->begun = false;
+    slot->ended = false;
+    return (RefractMetalCommandBuffer)slot;
+}
+
+void refract_metal_cmd_destroy_reusable(RefractMetalCommandBuffer cmd) {
+    if (cmd == NULL) {
+        return;
+    }
+    slot_destroy((RefractMTL4Slot *)cmd);
+}
+
+static bool tape_push_op(RefractMTL4Slot *slot, const RefractTapeOp *op) {
+    if (slot->tape_count == slot->tape_cap) {
+        size_t next = slot->tape_cap == 0 ? 1024 : slot->tape_cap * 2;
+        RefractTapeOp *grown = (RefractTapeOp *)realloc(slot->tape, next * sizeof(RefractTapeOp));
+        if (grown == NULL) {
+            return false;
+        }
+        slot->tape = grown;
+        slot->tape_cap = next;
+    }
+    slot->tape[slot->tape_count++] = *op;
+    return true;
+}
+
+static bool tape_push_bind(RefractMTL4Slot *slot, uint64_t gpu_addr, uint32_t index) {
+    if (slot->tape_bind_count == slot->tape_bind_cap) {
+        size_t next = slot->tape_bind_cap == 0 ? 4096 : slot->tape_bind_cap * 2;
+        RefractTapeBind *grown =
+            (RefractTapeBind *)realloc(slot->tape_binds, next * sizeof(RefractTapeBind));
+        if (grown == NULL) {
+            return false;
+        }
+        slot->tape_binds = grown;
+        slot->tape_bind_cap = next;
+    }
+    slot->tape_binds[slot->tape_bind_count++] = (RefractTapeBind){
+        .gpu_addr = gpu_addr,
+        .index = index,
+        ._pad = 0,
+    };
+    return true;
+}
+
+static uint64_t slot_stage_bytes(RefractMTL4Slot *slot, const void *data, size_t len);
+static bool bytes_equal_fast(const uint8_t *a, const uint8_t *b, size_t len);
+
+static void tape_record_dispatch(
+    RefractMTL4Slot *slot,
+    uint8_t kind,
+    RefractMetalPipeline pipeline,
+    uint64_t gx,
+    uint64_t gy,
+    uint64_t gz,
+    uint64_t tx,
+    uint64_t ty,
+    uint64_t tz,
+    const RefractMetalAddressBinding *addrs,
+    size_t addr_count,
+    const RefractMetalBufferBinding *bufs,
+    size_t buf_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+) {
+    if (!slot->is_concurrent && slot->dispatch_count > 0) {
+        RefractTapeOp bar = { .kind = REFRACT_TAPE_MEM_BARRIER };
+        (void)tape_push_op(slot, &bar);
+    }
+
+    RefractMetalPipeline emit_pipe = NULL;
+    if (slot->last_pipe != pipeline) {
+        emit_pipe = pipeline;
+        slot->last_pipe = pipeline;
+    }
+
+    uint32_t bind_off = (uint32_t)slot->tape_bind_count;
+    for (size_t i = 0; i < addr_count; i++) {
+        uint32_t idx = addrs[i].index;
+        uint64_t addr = addrs[i].gpu_address;
+        uint32_t bit = 1u << idx;
+        if ((slot->bound_mask & bit) == 0 || slot->bound_addr[idx] != addr) {
+            (void)tape_push_bind(slot, addr, idx);
+            slot->bound_addr[idx] = addr;
+            slot->bound_const_len[idx] = 0;
+            slot->bound_mask |= bit;
+        }
+    }
+    for (size_t i = 0; i < buf_count; i++) {
+        uint32_t idx = bufs[i].index;
+        uint64_t addr = bufs[i].gpu_address;
+        uint32_t bit = 1u << idx;
+        if ((slot->bound_mask & bit) == 0 || slot->bound_addr[idx] != addr) {
+            (void)tape_push_bind(slot, addr, idx);
+            slot->bound_addr[idx] = addr;
+            slot->bound_const_len[idx] = 0;
+            slot->bound_mask |= bit;
+        }
+    }
+    uint64_t const_base = slot->const_gpu_addr;
+    for (size_t i = 0; i < bytes_count; i++) {
+        uint32_t idx = bytes_bindings[i].index;
+        size_t len = (size_t)bytes_bindings[i].length;
+        uint32_t bit = 1u << idx;
+        if ((slot->bound_mask & bit) != 0 && slot->bound_const_len[idx] == len) {
+            uint64_t prev_addr = slot->bound_addr[idx];
+            if (prev_addr >= const_base && prev_addr + len <= const_base + slot->const_offset) {
+                if (bytes_equal_fast(slot->const_cpu_ptr + (prev_addr - const_base), (const uint8_t *)bytes_bindings[i].data, len)) {
+                    continue;
+                }
+            }
+        }
+        uint64_t addr = slot_stage_bytes(slot, bytes_bindings[i].data, len);
+        const_base = slot->const_gpu_addr;
+        (void)tape_push_bind(slot, addr, idx);
+        slot->bound_addr[idx] = addr;
+        slot->bound_const_len[idx] = (uint32_t)len;
+        slot->bound_mask |= bit;
+    }
+
+    uint16_t bind_cnt = (uint16_t)(slot->tape_bind_count - bind_off);
+    RefractTapeOp op = {
+        .pipe = emit_pipe,
+        .gx = gx,
+        .gy = gy,
+        .gz = gz,
+        .tx = (uint32_t)tx,
+        .ty = (uint32_t)ty,
+        .tz = (uint32_t)tz,
+        .bind_off = bind_off,
+        .bind_cnt = bind_cnt,
+        .kind = kind,
+        ._pad = 0,
+    };
+    (void)tape_push_op(slot, &op);
+    slot->dispatch_count++;
+}
+
+static bool slot_replay_tape(RefractMTL4Slot *slot) {
+    slot->allocator_reset_fn(slot->allocator, @selector(reset));
+    slot->cb_begin_fn(slot->cb, @selector(beginCommandBufferWithAllocator:), slot->allocator);
+    slot->begun = true;
+    slot->ended = false;
+
+    @autoreleasepool {
+        id<MTL4ComputeCommandEncoder> enc =
+            slot->cb_compute_enc_fn(slot->cb, @selector(computeCommandEncoder));
+        if (enc == nil) {
+            return false;
+        }
+        if (__builtin_expect(slot->set_pipe_fn == NULL, 0)) {
+            NSObject *enc_obj = (NSObject *)enc;
+            slot->set_pipe_fn = (RefractSetPipeFn)[enc_obj
+                methodForSelector:@selector(setComputePipelineState:)];
+            slot->dispatch_threads_fn = (RefractDispatchSizeFn)[enc_obj
+                methodForSelector:@selector(dispatchThreads:threadsPerThreadgroup:)];
+            slot->dispatch_tg_fn = (RefractDispatchSizeFn)[enc_obj
+                methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)];
+            slot->dispatch_tg_indirect_fn = (RefractDispatchIndirectFn)[enc_obj
+                methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:)];
+            slot->barrier_fn = (RefractEncoderBarrierFn)[enc_obj
+                methodForSelector:@selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:)];
+            slot->queue_barrier_fn = (RefractEncoderBarrierFn)[enc_obj
+                methodForSelector:@selector(barrierAfterQueueStages:beforeStages:visibilityOptions:)];
+            slot->set_arg_table_fn = (RefractSetArgTableFn)[enc_obj
+                methodForSelector:@selector(setArgumentTable:)];
+            slot->enc_end_fn = (RefractVoidFn)[enc_obj
+                methodForSelector:@selector(endEncoding)];
+        }
+        RefractQueueBox *qbox = slot->queue_box;
+        if (qbox->next_event_val > 0) {
+            slot->queue_barrier_fn(
+                enc,
+                @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:),
+                (MTLStageDispatch | MTLStageBlit),
+                (MTLStageDispatch | MTLStageBlit),
+                MTL4VisibilityOptionDevice
+            );
+        }
+        __unsafe_unretained id<MTL4ArgumentTable> arg_table = slot->arg_table;
+        slot->set_arg_table_fn(enc, @selector(setArgumentTable:), arg_table);
+
+        RefractSetPipeFn set_pipe = slot->set_pipe_fn;
+        RefractSetAddressFn set_addr = slot->set_address_fn;
+        RefractDispatchSizeFn disp_threads = slot->dispatch_threads_fn;
+        RefractDispatchSizeFn disp_tg = slot->dispatch_tg_fn;
+        RefractDispatchIndirectFn disp_ind = slot->dispatch_tg_indirect_fn;
+        RefractEncoderBarrierFn barrier = slot->barrier_fn;
+
+        const RefractTapeOp *ops = slot->tape;
+        const size_t n_ops = slot->tape_count;
+        const RefractTapeBind *binds = slot->tape_binds;
+
+        for (size_t i = 0; i < n_ops; i++) {
+            const RefractTapeOp *op = &ops[i];
+            switch (op->kind) {
+                case REFRACT_TAPE_MEM_BARRIER:
+                    barrier(
+                        enc,
+                        @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                        MTLStageDispatch,
+                        MTLStageDispatch,
+                        MTL4VisibilityOptionDevice
+                    );
+                    break;
+                case REFRACT_TAPE_EXEC_BARRIER:
+                    barrier(
+                        enc,
+                        @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                        MTLStageDispatch,
+                        MTLStageDispatch,
+                        MTL4VisibilityOptionNone
+                    );
+                    break;
+                case REFRACT_TAPE_BLIT_BARRIER:
+                    barrier(
+                        enc,
+                        @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                        (MTLStageDispatch | MTLStageBlit),
+                        (MTLStageDispatch | MTLStageBlit),
+                        MTL4VisibilityOptionDevice
+                    );
+                    break;
+                case REFRACT_TAPE_DISPATCH_TG: {
+                    if (op->pipe != NULL) {
+                        __unsafe_unretained id<MTLComputePipelineState> p =
+                            (__bridge id<MTLComputePipelineState>)op->pipe;
+                        set_pipe(enc, @selector(setComputePipelineState:), p);
+                    }
+                    const RefractTapeBind *b = binds + op->bind_off;
+                    for (uint32_t bi = 0; bi < op->bind_cnt; bi++) {
+                        set_addr(arg_table, @selector(setAddress:atIndex:),
+                            (MTLGPUAddress)b[bi].gpu_addr, (NSUInteger)b[bi].index);
+                    }
+                    disp_tg(
+                        enc,
+                        @selector(dispatchThreadgroups:threadsPerThreadgroup:),
+                        MTLSizeMake((NSUInteger)op->gx, (NSUInteger)op->gy, (NSUInteger)op->gz),
+                        MTLSizeMake((NSUInteger)op->tx, (NSUInteger)op->ty, (NSUInteger)op->tz)
+                    );
+                    break;
+                }
+                case REFRACT_TAPE_DISPATCH_THREADS: {
+                    if (op->pipe != NULL) {
+                        __unsafe_unretained id<MTLComputePipelineState> p =
+                            (__bridge id<MTLComputePipelineState>)op->pipe;
+                        set_pipe(enc, @selector(setComputePipelineState:), p);
+                    }
+                    const RefractTapeBind *b = binds + op->bind_off;
+                    for (uint32_t bi = 0; bi < op->bind_cnt; bi++) {
+                        set_addr(arg_table, @selector(setAddress:atIndex:),
+                            (MTLGPUAddress)b[bi].gpu_addr, (NSUInteger)b[bi].index);
+                    }
+                    disp_threads(
+                        enc,
+                        @selector(dispatchThreads:threadsPerThreadgroup:),
+                        MTLSizeMake((NSUInteger)op->gx, (NSUInteger)op->gy, (NSUInteger)op->gz),
+                        MTLSizeMake((NSUInteger)op->tx, (NSUInteger)op->ty, (NSUInteger)op->tz)
+                    );
+                    break;
+                }
+                case REFRACT_TAPE_DISPATCH_INDIRECT: {
+                    if (op->pipe != NULL) {
+                        __unsafe_unretained id<MTLComputePipelineState> p =
+                            (__bridge id<MTLComputePipelineState>)op->pipe;
+                        set_pipe(enc, @selector(setComputePipelineState:), p);
+                    }
+                    const RefractTapeBind *b = binds + op->bind_off;
+                    for (uint32_t bi = 0; bi < op->bind_cnt; bi++) {
+                        set_addr(arg_table, @selector(setAddress:atIndex:),
+                            (MTLGPUAddress)b[bi].gpu_addr, (NSUInteger)b[bi].index);
+                    }
+                    disp_ind(
+                        enc,
+                        @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:),
+                        (MTLGPUAddress)op->gx,
+                        MTLSizeMake((NSUInteger)op->tx, (NSUInteger)op->ty, (NSUInteger)op->tz)
+                    );
+                    break;
+                }
+                case REFRACT_TAPE_FILL_BUFFER: {
+                    __unsafe_unretained id<MTLBuffer> d = (__bridge id<MTLBuffer>)op->pipe;
+                    [enc fillBuffer:d
+                              range:NSMakeRange((NSUInteger)op->gx, (NSUInteger)op->gy)
+                              value:(uint8_t)op->gz];
+                    break;
+                }
+                case REFRACT_TAPE_COPY_BUFFER: {
+                    __unsafe_unretained id<MTLBuffer> s = (__bridge id<MTLBuffer>)op->pipe;
+                    __unsafe_unretained id<MTLBuffer> d = (__bridge id<MTLBuffer>)op->aux_buf;
+                    const uint64_t max_chunk = 256ULL * 1024ULL * 1024ULL;
+                    uint64_t copied = 0;
+                    while (copied < op->gz) {
+                        uint64_t rem = op->gz - copied;
+                        uint64_t chunk = rem > max_chunk ? max_chunk : rem;
+                        [enc copyFromBuffer:s
+                               sourceOffset:(NSUInteger)(op->gx + copied)
+                                   toBuffer:d
+                          destinationOffset:(NSUInteger)(op->gy + copied)
+                                       size:(NSUInteger)chunk];
+                        copied += chunk;
+                    }
+                    break;
+                }
+            }
+        }
+
+        slot->enc_end_fn(enc, @selector(endEncoding));
+    }
+    slot->cb_end_fn(slot->cb, @selector(endCommandBuffer));
+    slot->ended = true;
+    return true;
+}
+
 static RefractMetalComputeEncoder begin_compute_internal(RefractMetalCommandBuffer cmd, bool concurrent) {
     if (cmd == NULL) {
         return NULL;
     }
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        slot->last_pipe = NULL;
+        slot->bound_mask = 0;
+        slot->dispatch_count = 0;
+        slot->is_concurrent = concurrent;
+        return (RefractMetalComputeEncoder)slot;
+    }
     @autoreleasepool {
-        RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
         id<MTL4ComputeCommandEncoder> enc =
             slot->cb_compute_enc_fn(slot->cb, @selector(computeCommandEncoder));
         if (enc == nil) {
@@ -2523,7 +2920,7 @@ static RefractMetalComputeEncoder begin_compute_internal(RefractMetalCommandBuff
             enc,
             @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:),
             (MTLStageDispatch | MTLStageBlit),
-            MTLStageDispatch,
+            (MTLStageDispatch | MTLStageBlit),
             MTL4VisibilityOptionDevice
         );
         slot->set_arg_table_fn(enc, @selector(setArgumentTable:), slot->arg_table);
@@ -2551,6 +2948,11 @@ void refract_metal_compute_memory_barrier(RefractMetalComputeEncoder encoder) {
         return;
     }
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        RefractTapeOp op = { .kind = REFRACT_TAPE_MEM_BARRIER };
+        (void)tape_push_op(slot, &op);
+        return;
+    }
     slot->barrier_fn(
         slot->enc,
         @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
@@ -2565,6 +2967,11 @@ void refract_metal_compute_execution_barrier(RefractMetalComputeEncoder encoder)
         return;
     }
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        RefractTapeOp op = { .kind = REFRACT_TAPE_EXEC_BARRIER };
+        (void)tape_push_op(slot, &op);
+        return;
+    }
     slot->barrier_fn(
         slot->enc,
         @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
@@ -2572,6 +2979,93 @@ void refract_metal_compute_execution_barrier(RefractMetalComputeEncoder encoder)
         MTLStageDispatch,
         MTL4VisibilityOptionNone
     );
+}
+
+void refract_metal_compute_blit_barrier(RefractMetalComputeEncoder encoder) {
+    if (encoder == NULL) {
+        return;
+    }
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        RefractTapeOp op = { .kind = REFRACT_TAPE_BLIT_BARRIER };
+        (void)tape_push_op(slot, &op);
+        return;
+    }
+    slot->barrier_fn(
+        slot->enc,
+        @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+        (MTLStageDispatch | MTLStageBlit),
+        (MTLStageDispatch | MTLStageBlit),
+        MTL4VisibilityOptionDevice
+    );
+}
+
+bool refract_metal_compute_copy_buffer(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalBuffer src,
+    uint64_t src_offset,
+    RefractMetalBuffer dst,
+    uint64_t dst_offset,
+    uint64_t size
+) {
+    if (encoder == NULL || src == NULL || dst == NULL || size == 0) {
+        return false;
+    }
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        RefractTapeOp op = {
+            .pipe = src,
+            .aux_buf = dst,
+            .gx = src_offset,
+            .gy = dst_offset,
+            .gz = size,
+            .kind = REFRACT_TAPE_COPY_BUFFER,
+        };
+        return tape_push_op(slot, &op);
+    }
+    __unsafe_unretained id<MTLBuffer> s = (__bridge id<MTLBuffer>)src;
+    __unsafe_unretained id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
+    const uint64_t max_chunk = 256ULL * 1024ULL * 1024ULL;
+    uint64_t copied = 0;
+    while (copied < size) {
+        uint64_t rem = size - copied;
+        uint64_t chunk = rem > max_chunk ? max_chunk : rem;
+        [slot->enc copyFromBuffer:s
+                     sourceOffset:(NSUInteger)(src_offset + copied)
+                         toBuffer:d
+                destinationOffset:(NSUInteger)(dst_offset + copied)
+                             size:(NSUInteger)chunk];
+        copied += chunk;
+    }
+    return true;
+}
+
+bool refract_metal_compute_fill_buffer(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalBuffer dst,
+    uint64_t dst_offset,
+    uint64_t size,
+    uint8_t value
+) {
+    if (encoder == NULL || dst == NULL || size == 0) {
+        return false;
+    }
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        RefractTapeOp op = {
+            .pipe = dst,
+            .gx = dst_offset,
+            .gy = size,
+            .gz = (uint64_t)value,
+            .kind = REFRACT_TAPE_FILL_BUFFER,
+        };
+        return tape_push_op(slot, &op);
+    }
+    __unsafe_unretained id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
+    [slot->enc fillBuffer:d
+                    range:NSMakeRange((NSUInteger)dst_offset, (NSUInteger)size)
+                    value:value];
+    return true;
 }
 
 __attribute__((noinline))
@@ -2741,6 +3235,12 @@ void refract_metal_compute_dispatch_threads(
     size_t bytes_count
 ) {
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        tape_record_dispatch(slot, REFRACT_TAPE_DISPATCH_THREADS, pipeline,
+            grid_x, grid_y, grid_z, tg_x, tg_y, tg_z,
+            NULL, 0, buffers, buffer_count, bytes_bindings, bytes_count);
+        return;
+    }
     bind_compute_args(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
     MTLSize grid = MTLSizeMake((NSUInteger)grid_x, (NSUInteger)grid_y, (NSUInteger)grid_z);
     MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
@@ -2767,6 +3267,12 @@ void refract_metal_compute_dispatch_threadgroups(
     size_t bytes_count
 ) {
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        tape_record_dispatch(slot, REFRACT_TAPE_DISPATCH_TG, pipeline,
+            tg_grid_x, tg_grid_y, tg_grid_z, tg_x, tg_y, tg_z,
+            NULL, 0, buffers, buffer_count, bytes_bindings, bytes_count);
+        return;
+    }
     bind_compute_args(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
     MTLSize grid = MTLSizeMake((NSUInteger)tg_grid_x, (NSUInteger)tg_grid_y, (NSUInteger)tg_grid_z);
     MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
@@ -2841,6 +3347,12 @@ void refract_metal_compute_dispatch_threadgroups_indirect(
     (void)indirect_buffer;
     (void)indirect_offset;
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        tape_record_dispatch(slot, REFRACT_TAPE_DISPATCH_INDIRECT, pipeline,
+            indirect_gpu_address, 0, 0, tg_x, tg_y, tg_z,
+            NULL, 0, buffers, buffer_count, bytes_bindings, bytes_count);
+        return;
+    }
     bind_compute_args(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
     MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
     slot->dispatch_tg_indirect_fn(
@@ -2866,6 +3378,12 @@ void refract_metal_compute_dispatch_threads_addr(
     size_t bytes_count
 ) {
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        tape_record_dispatch(slot, REFRACT_TAPE_DISPATCH_THREADS, pipeline,
+            grid_x, grid_y, grid_z, tg_x, tg_y, tg_z,
+            buffers, buffer_count, NULL, 0, bytes_bindings, bytes_count);
+        return;
+    }
     bind_compute_args_addr(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
     MTLSize grid = MTLSizeMake((NSUInteger)grid_x, (NSUInteger)grid_y, (NSUInteger)grid_z);
     MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
@@ -2892,6 +3410,12 @@ void refract_metal_compute_dispatch_threadgroups_addr(
     size_t bytes_count
 ) {
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        tape_record_dispatch(slot, REFRACT_TAPE_DISPATCH_TG, pipeline,
+            tg_grid_x, tg_grid_y, tg_grid_z, tg_x, tg_y, tg_z,
+            buffers, buffer_count, NULL, 0, bytes_bindings, bytes_count);
+        return;
+    }
     bind_compute_args_addr(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
     MTLSize grid = MTLSizeMake((NSUInteger)tg_grid_x, (NSUInteger)tg_grid_y, (NSUInteger)tg_grid_z);
     MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
@@ -2916,6 +3440,12 @@ void refract_metal_compute_dispatch_threadgroups_indirect_addr(
     size_t bytes_count
 ) {
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    if (__builtin_expect(slot->is_reusable, 0)) {
+        tape_record_dispatch(slot, REFRACT_TAPE_DISPATCH_INDIRECT, pipeline,
+            indirect_gpu_address, 0, 0, tg_x, tg_y, tg_z,
+            buffers, buffer_count, NULL, 0, bytes_bindings, bytes_count);
+        return;
+    }
     bind_compute_args_addr(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
     MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
     slot->dispatch_tg_indirect_fn(
@@ -3195,6 +3725,31 @@ bool refract_metal_cmd_commit_and_wait(
         return false;
     }
     if (!slot_commit_internal((RefractMTL4Slot *)cmd, out_timing != NULL)) {
+        return false;
+    }
+    return refract_metal_cmd_wait(cmd, out_timing, err_buf, err_buf_len);
+}
+
+bool refract_metal_cmd_replay_and_wait(
+    RefractMetalCommandBuffer cmd,
+    RefractMetalCommandTiming *out_timing,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (cmd == NULL) {
+        return false;
+    }
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
+    RefractDeviceBox *dev_box = slot->queue_box->dev_box;
+    if (!slot_replay_tape(slot)) {
+        return false;
+    }
+    atomic_store_explicit(&slot->active_counted, true, memory_order_release);
+    atomic_fetch_add_explicit(&dev_box->active_cmd_count, 1, memory_order_acq_rel);
+    if (!slot_commit_internal(slot, out_timing != NULL)) {
+        if (atomic_exchange_explicit(&slot->active_counted, false, memory_order_acq_rel)) {
+            dev_box_decrement_active_cmd_n(dev_box, 1);
+        }
         return false;
     }
     return refract_metal_cmd_wait(cmd, out_timing, err_buf, err_buf_len);

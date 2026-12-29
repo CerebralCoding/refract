@@ -13,21 +13,27 @@ pub const NOPE_MASK_PER_LEVEL_BYTES: usize = 16;
 pub const HETERO_HEADER_SIZE: usize = 32;
 pub const GDN_MASK_PER_LEVEL_BYTES: usize = 16;
 pub const PAYLOAD_ALIGNMENT: usize = 64;
+pub const PAYLOAD_ALIGNMENT_256: usize = 256;
 pub const SHA256_SIZE: usize = 32;
 
 pub const ARCH_TAG: []const u8 = "photon-hierarchical";
 pub const ARCH_TAG_QWEN38_HYBRID: []const u8 = "qwen38-hybrid-photon";
 pub const ARCH_TAG_QWEN4_MOE: []const u8 = "qwen4-moe";
 pub const ARCH_TAG_MUSE_GLIMMER: []const u8 = "muse-glimmer";
+pub const ARCH_TAG_INKLING2_LOOP: []const u8 = "inkling2-loop";
 pub const ARCH_TAG_FIELD_LEN: usize = 32;
 pub const SPEC_VERSION_FIELD_LEN: usize = 16;
 pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
+
+/// Canonical RFRT v1 tensor element/storage dtype enum (alias of `core.DType`, tags `0..12`).
+pub const TensorDtype = core.DType;
 
 pub const RfrtArchKind = enum {
     photon_hierarchical,
     qwen38_hybrid_photon,
     qwen4_moe,
     muse_glimmer,
+    inkling2_loop,
 };
 
 pub const MAX_LEVELS: usize = 8;
@@ -53,6 +59,14 @@ pub const FLAG_HAS_NOPE_MASK: u32 = 1 << 3;
 pub const FLAG_HAS_STRIDE_ROPE: u32 = 1 << 4;
 pub const FLAG_HAS_HINT8_WEIGHTS: u32 = 1 << 5;
 pub const FLAG_HAS_HETEROGENEOUS_LAYERS: u32 = 1 << 6;
+/// Shared RFRT v1 container-level flag (bit 16): checkpoint combines native non-BF16 trained weights
+/// (`fp8_e4m3`, `fp8_ue8m0`, `fp4_e2m1_packed`) with dense or HINT8 tensors (hybrid native-quant paradigm).
+pub const FLAG_HYBRID_NATIVE_QUANT: u32 = 1 << 16;
+/// Shared RFRT v1 container-level flag (bit 17): Section D tensor payloads are 256-byte aligned
+/// (`PAYLOAD_ALIGNMENT_256`) for zero-copy mmap of HINT8 / NVFP4 / MXFP8 banks.
+pub const FLAG_PAYLOAD_ALIGN_256: u32 = 1 << 17;
+
+/// Canonical `"photon-hierarchical"` flag bitmask (bits `0..6`).
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER |
     FLAG_HAS_QKV_BIAS |
     FLAG_HAS_QK_NORM |
@@ -60,6 +74,20 @@ pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER |
     FLAG_HAS_STRIDE_ROPE |
     FLAG_HAS_HINT8_WEIGHTS |
     FLAG_HAS_HETEROGENEOUS_LAYERS;
+
+/// Namespace grouping canonical RFRT v1 header flag bitmasks.
+pub const HeaderFlags = struct {
+    pub const HAS_VISION_TOWER: u32 = FLAG_HAS_VISION_TOWER;
+    pub const HAS_QKV_BIAS: u32 = FLAG_HAS_QKV_BIAS;
+    pub const HAS_QK_NORM: u32 = FLAG_HAS_QK_NORM;
+    pub const HAS_NOPE_MASK: u32 = FLAG_HAS_NOPE_MASK;
+    pub const HAS_STRIDE_ROPE: u32 = FLAG_HAS_STRIDE_ROPE;
+    pub const HAS_HINT8_WEIGHTS: u32 = FLAG_HAS_HINT8_WEIGHTS;
+    pub const HAS_HETEROGENEOUS_LAYERS: u32 = FLAG_HAS_HETEROGENEOUS_LAYERS;
+    pub const HYBRID_NATIVE_QUANT: u32 = FLAG_HYBRID_NATIVE_QUANT;
+    pub const PAYLOAD_ALIGN_256: u32 = FLAG_PAYLOAD_ALIGN_256;
+    pub const CONTAINER_SHARED_MASK: u32 = FLAG_HYBRID_NATIVE_QUANT | FLAG_PAYLOAD_ALIGN_256;
+};
 
 /// 32-byte fixed wire header appended to Section B (after VisionHeader & NoPE masks)
 /// iff `FLAG_HAS_HETEROGENEOUS_LAYERS` is set, immediately followed by `16 * num_levels`
@@ -1692,6 +1720,16 @@ pub fn alignUpU64(value: u64, alignment: u64) ModelIoError!u64 {
     return bumped & ~mask;
 }
 
+/// Aligns `value` up to `PAYLOAD_ALIGNMENT_256` (256 bytes) for zero-copy HINT8/NVFP4/MXFP8 mmap slices.
+pub fn alignUp256(value: u64) ModelIoError!u64 {
+    return alignUpU64(value, PAYLOAD_ALIGNMENT_256);
+}
+
+/// Returns true iff `alignment` is a supported RFRT v1 Section D payload alignment (`64` or `256` bytes).
+pub fn isSupportedPayloadAlignment(alignment: u32) bool {
+    return alignment == PAYLOAD_ALIGNMENT or alignment == PAYLOAD_ALIGNMENT_256;
+}
+
 fn matchArchTag(field: *const [ARCH_TAG_FIELD_LEN]u8, tag: []const u8) bool {
     if (!std.mem.eql(u8, field[0..tag.len], tag)) return false;
     for (field[tag.len..]) |b| {
@@ -1719,6 +1757,7 @@ pub fn peekRfrtArchKind(header_bytes: []const u8) ModelIoError!RfrtArchKind {
     if (matchArchTag(field, ARCH_TAG_QWEN38_HYBRID)) return .qwen38_hybrid_photon;
     if (matchArchTag(field, ARCH_TAG_QWEN4_MOE)) return .qwen4_moe;
     if (matchArchTag(field, ARCH_TAG_MUSE_GLIMMER)) return .muse_glimmer;
+    if (matchArchTag(field, ARCH_TAG_INKLING2_LOOP)) return .inkling2_loop;
     return error.UnsupportedArchitecture;
 }
 

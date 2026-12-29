@@ -12,6 +12,7 @@ const serve = @import("serve/mod.zig");
 const qwen38 = @import("qwen38/mod.zig");
 const qwen4 = @import("qwen4/mod.zig");
 const muse = @import("muse/mod.zig");
+const inkling2 = @import("inkling2/mod.zig");
 const build_options = @import("build_options");
 
 pub const MAX_CLI_IMAGES: usize = 16;
@@ -133,6 +134,11 @@ pub const ServeOpts = struct {
     qwen38_mode: Qwen38Mode = .photon,
     draft_mode: Qwen38DraftMode = .none,
     draft_mode_explicit: bool = false,
+    inkling2_draft_mode: ?inkling2.DraftMode = null,
+    inkling2_quant: ?inkling2.DenseQuantMode = null,
+    reasoning_effort: ?[]const u8 = null,
+    load_vision: bool = true,
+    load_dspark: bool = true,
     dflash2_model_path: ?[]const u8 = null,
     draft_k: usize = 4,
     draft_k_explicit: bool = false,
@@ -358,6 +364,60 @@ pub const GenerateMuseOpts = struct {
     }
 };
 
+pub const ConvertInkling2Opts = struct {
+    source_dir: []const u8,
+    out_path: []const u8,
+    dflash2_dir: ?[]const u8 = null,
+    quant_mode: inkling2.DenseQuantMode = .hint8_pc,
+    include_vision: bool = true,
+    include_dspark: bool = true,
+};
+
+pub const GenerateInkling2Opts = struct {
+    model_path: []const u8,
+    tokenizer_path: ?[]const u8 = null,
+    prompt: []const u8,
+    prompt_file: ?[]const u8 = null,
+    image_paths: [MAX_CLI_IMAGES][]const u8 = @splat(""),
+    image_count: usize = 0,
+    use_chat_format: bool = false,
+    reasoning_effort: ?[]const u8 = "low",
+    max_tokens: usize = 256,
+    max_context: usize = serve.inkling2_backend.DEFAULT_INKLING2_MAX_CONTEXT,
+    quant_mode: inkling2.DenseQuantMode = .hint8_pc,
+    draft_mode: inkling2.DraftMode = .auto,
+    dflash2_dir: ?[]const u8 = null,
+    load_vision: bool = true,
+    load_dspark: bool = true,
+    seed: u64 = 0,
+    temperature: f32 = 0.0,
+    top_k: ?usize = null,
+    top_p: ?f32 = null,
+    ignore_eos: bool = false,
+    verify_checksum: bool = false,
+    stats: bool = true,
+
+    pub fn images(self: *const GenerateInkling2Opts) []const []const u8 {
+        return self.image_paths[0..self.image_count];
+    }
+
+    pub fn samplingConfig(self: GenerateInkling2Opts) generation.SamplerError!generation.SamplingConfig {
+        const use_stochastic = self.temperature > 0.0 or self.top_k != null or self.top_p != null;
+        if (!use_stochastic) {
+            return .{ .mode = .greedy, .seed = self.seed };
+        }
+        const cfg = generation.SamplingConfig{
+            .mode = .stochastic,
+            .seed = self.seed,
+            .temperature = if (self.temperature > 0.0) self.temperature else 1.0,
+            .top_k = self.top_k,
+            .top_p = self.top_p orelse 1.0,
+        };
+        try cfg.validate();
+        return cfg;
+    }
+};
+
 pub const EvalPplOpts = struct {
     model_path: []const u8,
     tokenizer_path: []const u8,
@@ -383,6 +443,8 @@ pub const Command = union(enum) {
     generate_qwen4: GenerateQwen4Opts,
     convert_muse: ConvertMuseOpts,
     generate_muse: GenerateMuseOpts,
+    convert_inkling2: ConvertInkling2Opts,
+    generate_inkling2: GenerateInkling2Opts,
     eval_ppl: EvalPplOpts,
 };
 
@@ -427,6 +489,13 @@ fn parseQuant(text: []const u8) CliError!metal.photon_weights.WeightPrecision {
     if (std.mem.eql(u8, text, "f32")) return .f32;
     if (std.mem.eql(u8, text, "i8")) return .i8_row;
     if (std.mem.eql(u8, text, "i8-nax16")) return .i8_row_f16;
+    return error.InvalidArgument;
+}
+
+fn parseInkling2Quant(text: []const u8) CliError!inkling2.DenseQuantMode {
+    if (std.mem.eql(u8, text, "hint8-pc") or std.mem.eql(u8, text, "hint8_pc")) return .hint8_pc;
+    if (std.mem.eql(u8, text, "hint8-b256") or std.mem.eql(u8, text, "hint8_b256")) return .hint8_b256;
+    if (std.mem.eql(u8, text, "bf16")) return .bf16;
     return error.InvalidArgument;
 }
 
@@ -646,7 +715,12 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 if (mid.len == 0) return error.InvalidArgument;
                 opts.model_id = mid;
             } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
-                opts.quant = try parseQuant(try nextValue(args, &i));
+                const raw_q = try nextValue(args, &i);
+                if (parseInkling2Quant(raw_q)) |iq| {
+                    opts.inkling2_quant = iq;
+                } else |_| {
+                    opts.quant = try parseQuant(raw_q);
+                }
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
                 const raw_kv = try nextValue(args, &i);
                 const mf = try parseMuseKvFormat(raw_kv);
@@ -715,20 +789,37 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 }
             } else if (std.mem.eql(u8, flag, "--draft-mode")) {
                 const raw = try nextValue(args, &i);
-                if (std.mem.eql(u8, raw, "none")) {
+                if (std.mem.eql(u8, raw, "none") or std.mem.eql(u8, raw, "off")) {
                     opts.draft_mode = .none;
+                    opts.inkling2_draft_mode = .none;
                 } else if (std.mem.eql(u8, raw, "mtp")) {
                     opts.draft_mode = .mtp;
+                    opts.inkling2_draft_mode = .dspark;
+                } else if (std.mem.eql(u8, raw, "dspark")) {
+                    opts.draft_mode = .mtp;
+                    opts.inkling2_draft_mode = .dspark;
                 } else if (std.mem.eql(u8, raw, "suffix")) {
                     opts.draft_mode = .suffix;
-                } else if (std.mem.eql(u8, raw, "dflash2")) {
+                    opts.inkling2_draft_mode = .suffix;
+                } else if (std.mem.eql(u8, raw, "dflash2") or std.mem.eql(u8, raw, "dflash")) {
                     opts.draft_mode = .dflash2;
+                    opts.inkling2_draft_mode = .dflash2;
                 } else if (std.mem.eql(u8, raw, "cascade")) {
                     opts.draft_mode = .cascade;
+                    opts.inkling2_draft_mode = .auto;
+                } else if (std.mem.eql(u8, raw, "auto")) {
+                    opts.draft_mode = .cascade;
+                    opts.inkling2_draft_mode = .auto;
                 } else {
                     return error.InvalidArgument;
                 }
                 opts.draft_mode_explicit = true;
+            } else if (std.mem.eql(u8, flag, "--reasoning-effort")) {
+                opts.reasoning_effort = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                opts.load_vision = false;
+            } else if (std.mem.eql(u8, flag, "--no-dspark")) {
+                opts.load_dspark = false;
             } else if (std.mem.eql(u8, flag, "--dflash2-model") or std.mem.eql(u8, flag, "--dflash2-dir")) {
                 const path = try nextValue(args, &i);
                 if (path.len == 0) return error.InvalidArgument;
@@ -1429,6 +1520,123 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         _ = opts.samplingConfig() catch return error.InvalidArgument;
         return .{ .generate_muse = opts };
     }
+    if (std.mem.eql(u8, sub, "convert-inkling2")) {
+        var source_dir: ?[]const u8 = null;
+        var out_path: ?[]const u8 = null;
+        var opts = ConvertInkling2Opts{ .source_dir = "", .out_path = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--source") or std.mem.eql(u8, flag, "--source-dir") or std.mem.eql(u8, flag, "--model")) {
+                source_dir = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--out") or std.mem.eql(u8, flag, "--output")) {
+                out_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
+                const df_path = try nextValue(args, &i);
+                if (df_path.len == 0) return error.InvalidArgument;
+                opts.dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
+                opts.quant_mode = try parseInkling2Quant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                opts.include_vision = false;
+            } else if (std.mem.eql(u8, flag, "--no-dspark")) {
+                opts.include_dspark = false;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        opts.source_dir = source_dir orelse return error.MissingArgument;
+        opts.out_path = out_path orelse return error.MissingArgument;
+        return .{ .convert_inkling2 = opts };
+    }
+    if (std.mem.eql(u8, sub, "generate-inkling2")) {
+        var model_path: ?[]const u8 = null;
+        var prompt: ?[]const u8 = null;
+        var opts = GenerateInkling2Opts{ .model_path = "", .prompt = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--model")) {
+                model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+                const tp = try nextValue(args, &i);
+                if (tp.len == 0) return error.InvalidArgument;
+                opts.tokenizer_path = tp;
+            } else if (std.mem.eql(u8, flag, "--prompt")) {
+                prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--prompt-file")) {
+                const pf = try nextValue(args, &i);
+                if (pf.len == 0) return error.InvalidArgument;
+                opts.prompt_file = pf;
+            } else if (std.mem.eql(u8, flag, "--image")) {
+                const img_path = try nextValue(args, &i);
+                if (img_path.len == 0 or opts.image_count >= MAX_CLI_IMAGES) return error.InvalidArgument;
+                opts.image_paths[opts.image_count] = img_path;
+                opts.image_count += 1;
+            } else if (std.mem.eql(u8, flag, "--chat")) {
+                opts.use_chat_format = true;
+            } else if (std.mem.eql(u8, flag, "--reasoning-effort")) {
+                opts.reasoning_effort = try nextValue(args, &i);
+                opts.use_chat_format = true;
+            } else if (std.mem.eql(u8, flag, "--max-tokens")) {
+                const raw = try nextValue(args, &i);
+                opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--max-context")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0 or val > serve.inkling2_backend.MAX_INKLING2_CONTEXT) return error.InvalidArgument;
+                opts.max_context = val;
+            } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
+                opts.quant_mode = try parseInkling2Quant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--draft-mode")) {
+                const raw = try nextValue(args, &i);
+                opts.draft_mode = inkling2.DraftMode.parse(raw) orelse return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
+                const df_path = try nextValue(args, &i);
+                if (df_path.len == 0) return error.InvalidArgument;
+                opts.dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                opts.load_vision = false;
+            } else if (std.mem.eql(u8, flag, "--no-dspark")) {
+                opts.load_dspark = false;
+            } else if (std.mem.eql(u8, flag, "--seed")) {
+                const raw = try nextValue(args, &i);
+                opts.seed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--temp")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val < 0.0) return error.InvalidArgument;
+                opts.temperature = val;
+            } else if (std.mem.eql(u8, flag, "--top-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.top_k = val;
+            } else if (std.mem.eql(u8, flag, "--top-p")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val <= 0.0 or val > 1.0) return error.InvalidArgument;
+                opts.top_p = val;
+            } else if (std.mem.eql(u8, flag, "--ignore-eos")) {
+                opts.ignore_eos = true;
+            } else if (std.mem.eql(u8, flag, "--verify-checksum")) {
+                opts.verify_checksum = true;
+            } else if (std.mem.eql(u8, flag, "--stats")) {
+                opts.stats = true;
+            } else if (std.mem.eql(u8, flag, "--no-stats")) {
+                opts.stats = false;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        opts.model_path = model_path orelse return error.MissingArgument;
+        if (prompt == null and opts.prompt_file == null) return error.MissingArgument;
+        opts.prompt = prompt orelse "";
+        _ = opts.samplingConfig() catch return error.InvalidArgument;
+        return .{ .generate_inkling2 = opts };
+    }
 
     return error.UnknownCommand;
 }
@@ -1489,6 +1697,8 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|mtp|suffix|none] [--draft-k 7] [--ignore-eos]
         \\  refract convert-muse --source <hf_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-vision]
         \\  refract generate-muse --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 128] [--max-context 32768] [--kv-quant q4|i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|suffix|none] [--draft-k 15] [--ignore-eos]
+        \\  refract convert-inkling2 --source <hf_dir> --out <path.rfrt> [--dflash2-dir <dir>] [--quant hint8-pc|hint8-b256|bf16] [--no-vision] [--no-dspark]
+        \\  refract generate-inkling2 --model <path.rfrt|dir> [--tokenizer <tok.json>] (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--reasoning-effort low] [--max-tokens 256] [--max-context 32768] [--draft-mode auto|dspark|dflash2|suffix|none] [--dflash2-dir <dir>] [--stats]
         \\  refract eval-ppl --model <path.rfrt> --tokenizer <tok.json> --text-file <path> [--max-tokens 512] [--kv-quant i8|f32]
         \\
         \\Generate options:
@@ -2233,7 +2443,192 @@ pub fn inspectMuseFile(
     try out.print("validation_status              : VALID\n", .{});
 }
 
+pub fn inspectInkling2File(
+    rf: *const inkling2.Inkling2RfrtFile,
+    source_label: []const u8,
+    out: *Io.Writer,
+) !void {
+    const hdr = &rf.header;
+    const cfg = &hdr.config;
+    var num_global: usize = 0;
+    var num_nvfp4: usize = 0;
+    var num_mxfp8: usize = 0;
+    for (0..cfg.num_hidden_layers) |li| {
+        if (cfg.is_global[li]) num_global += 1;
+        switch (cfg.expert_format[li]) {
+            .nvfp4 => num_nvfp4 += 1,
+            .mxfp8 => num_mxfp8 += 1,
+            .bf16 => {},
+        }
+    }
+
+    var total_tensor_bytes: u64 = 0;
+    var fp4_count: usize = 0;
+    var fp4_bytes: u64 = 0;
+    var fp8_count: usize = 0;
+    var fp8_bytes: u64 = 0;
+    var ue8m0_count: usize = 0;
+    var ue8m0_bytes: u64 = 0;
+    var i8_count: usize = 0;
+    var i8_bytes: u64 = 0;
+    var u8_count: usize = 0;
+    var u8_bytes: u64 = 0;
+    var bf16_count: usize = 0;
+    var bf16_bytes: u64 = 0;
+    var f32_count: usize = 0;
+    var f32_bytes: u64 = 0;
+    var meta_count: usize = 0;
+    var meta_bytes: u64 = 0;
+    for (rf.entries) |*e| {
+        total_tensor_bytes += e.byte_len;
+        if (e.residency == .meta_blob) {
+            meta_count += 1;
+            meta_bytes += e.byte_len;
+            continue;
+        }
+        switch (e.dtype) {
+            .fp4_e2m1_packed => {
+                fp4_count += 1;
+                fp4_bytes += e.byte_len;
+            },
+            .fp8_e4m3 => {
+                fp8_count += 1;
+                fp8_bytes += e.byte_len;
+            },
+            .fp8_ue8m0 => {
+                ue8m0_count += 1;
+                ue8m0_bytes += e.byte_len;
+            },
+            .i8, .hint8_pc, .hint8_b256 => {
+                i8_count += 1;
+                i8_bytes += e.byte_len;
+            },
+            .u8 => {
+                u8_count += 1;
+                u8_bytes += e.byte_len;
+            },
+            .bf16 => {
+                bf16_count += 1;
+                bf16_bytes += e.byte_len;
+            },
+            .f32 => {
+                f32_count += 1;
+                f32_bytes += e.byte_len;
+            },
+            else => {},
+        }
+    }
+
+    try out.print("=== Refract RFRT v{d} Checkpoint Inspection ===\n", .{inkling2.rfrt_io.IK2_FORMAT_VERSION});
+    try out.print("source                         : {s}\n", .{source_label});
+    try out.print("file_bytes                     : {d} ({d:.2} GiB)\n", .{ hdr.file_size, formatGiB(hdr.file_size) });
+    try out.print("format                         : RFRT v1 ({s})\n", .{model.ARCH_TAG_INKLING2_LOOP});
+    try out.print("arch_tag                       : {s}\n", .{model.ARCH_TAG_INKLING2_LOOP});
+    try out.print("flags                          : 0x{x} (quant={s} embed_a8g64={} hybrid_native_quant={} align={d}B vision={}(h8={}) dspark={}(h8={}) dflash2={}(h8={}))\n", .{
+        hdr.flags,
+        hdr.quantMode().name(),
+        hdr.hasEmbedA8G64(),
+        (hdr.flags & model.FLAG_HYBRID_NATIVE_QUANT) != 0,
+        hdr.payloadAlignment(),
+        hdr.hasVision(),
+        hdr.hasVisionHint8(),
+        hdr.hasDSpark(),
+        hdr.hasDSparkHint8(),
+        hdr.hasDFlash2(),
+        hdr.hasDFlash2Hint8(),
+    });
+    try out.print("layers                         : {d} physical ({d} local SWA({d}) + {d} global), loop core {d}..{d} x{d} = {d} visits\n", .{
+        cfg.num_hidden_layers,
+        cfg.num_hidden_layers - num_global,
+        cfg.sliding_window_size,
+        num_global,
+        cfg.core_start,
+        cfg.core_end,
+        cfg.num_passes,
+        cfg.totalVisits(),
+    });
+    try out.print("hidden_size                    : {d} (heads={d}/{d}, hd={d}, vocab={d}/{d}, max_pos={d})\n", .{
+        cfg.hidden_size,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+        cfg.unpadded_vocab_size,
+        cfg.vocab_size,
+        cfg.max_position_embeddings,
+    });
+    try out.print("moe                            : {d} experts, top-{d} (ff={d}, nvfp4_layers={d}, mxfp8_layers={d})\n", .{
+        cfg.n_routed_experts,
+        cfg.num_experts_per_tok,
+        cfg.moe_intermediate_size,
+        num_nvfp4,
+        num_mxfp8,
+    });
+    try out.print("hybrid_native_dtypes           : fp4_e2m1_packed={d} ({d:.2} GiB), fp8_e4m3={d} ({d:.2} GiB), fp8_ue8m0={d} ({d:.2} MiB)\n", .{
+        fp4_count,
+        formatGiB(fp4_bytes),
+        fp8_count,
+        formatGiB(fp8_bytes),
+        ue8m0_count,
+        @as(f64, @floatFromInt(ue8m0_bytes)) / (1024.0 * 1024.0),
+    });
+    try out.print("dense_and_meta_dtypes          : i8/hint8={d} ({d:.2} GiB), u8/a8g64={d} ({d:.2} MiB), bf16={d} ({d:.2} MiB), f32={d} ({d:.2} MiB), meta_blobs={d} ({d} B)\n", .{
+        i8_count,
+        formatGiB(i8_bytes),
+        u8_count,
+        @as(f64, @floatFromInt(u8_bytes)) / (1024.0 * 1024.0),
+        bf16_count,
+        @as(f64, @floatFromInt(bf16_bytes)) / (1024.0 * 1024.0),
+        f32_count,
+        @as(f64, @floatFromInt(f32_bytes)) / (1024.0 * 1024.0),
+        meta_count,
+        meta_bytes,
+    });
+    if (hdr.hasVision()) {
+        const vc = &cfg.vision;
+        try out.print("vision_tower                   : {d}L ViT/{d} D={d} H={d} proj={d}->{d} hint8={}\n", .{
+            vc.num_hidden_layers,
+            vc.native_patch_size,
+            vc.hidden_size,
+            vc.num_attention_heads,
+            vc.projection_hidden_dim,
+            vc.text_hidden_size,
+            hdr.hasVisionHint8(),
+        });
+    }
+    if (hdr.hasDSpark()) {
+        const dc = &cfg.dspark;
+        try out.print("dspark                         : {d}L block={d} markov_rank={d} swa={d} hint8={}\n", .{
+            dc.num_hidden_layers,
+            dc.block_size,
+            dc.markov_rank,
+            dc.sliding_window_size,
+            hdr.hasDSparkHint8(),
+        });
+    }
+    if (hdr.hasDFlash2()) {
+        if (hdr.dflash2_config) |df| {
+            try out.print("dflash2                        : {d}L block={d} taps={d} hint8={}\n", .{
+                df.num_hidden_layers,
+                df.block_size,
+                df.tap_count,
+                hdr.hasDFlash2Hint8(),
+            });
+        }
+    }
+    try out.print("tensor_count                   : {d} (total_payload={d:.2} GiB)\n", .{
+        hdr.tensor_count,
+        formatGiB(total_tensor_bytes),
+    });
+    try out.print("validation_status              : VALID\n", .{});
+}
+
 pub fn runInspect(allocator: std.mem.Allocator, io: Io, opts: InspectOpts, out: *Io.Writer) !void {
+    if (isInkling2Checkpoint(io, opts.model_path)) {
+        var rf = try inkling2.Inkling2RfrtFile.open(allocator, Io.Dir.cwd(), io, opts.model_path, true);
+        defer rf.close();
+        try inspectInkling2File(&rf, opts.model_path, out);
+        return;
+    }
     if (isMuseCheckpoint(io, opts.model_path)) {
         var rf = try muse.MuseRfrtFile.open(allocator, Io.Dir.cwd(), io, opts.model_path, true);
         defer rf.close();
@@ -3094,6 +3489,48 @@ pub fn isMuseCheckpoint(io: Io, model_path: []const u8) bool {
     return kind == .muse_glimmer;
 }
 
+pub fn isInkling2Checkpoint(io: Io, model_path: []const u8) bool {
+    const file = Io.Dir.cwd().openFile(io, model_path, .{}) catch return false;
+    defer file.close(io);
+    var hdr: [model.FIXED_HEADER_SIZE]u8 = undefined;
+    const n = file.readPositionalAll(io, &hdr, 0) catch return false;
+    if (n < 48) return false;
+    const kind = model.peekRfrtArchKind(hdr[0..n]) catch return false;
+    return kind == .inkling2_loop;
+}
+
+pub fn isInkling2Dir(io: Io, model_path: []const u8) bool {
+    var dir = Io.Dir.cwd().openDir(io, model_path, .{}) catch return false;
+    defer dir.close(io);
+    _ = dir.statFile(io, "hf_quant_config.json", .{}) catch return false;
+    _ = dir.statFile(io, "config.json", .{}) catch return false;
+    return true;
+}
+
+fn peekInkling2Header(io: Io, model_path: []const u8) !inkling2.Inkling2Header {
+    const file = try Io.Dir.cwd().openFile(io, model_path, .{});
+    defer file.close(io);
+    var raw_hdr: [inkling2.rfrt_io.IK2_HEADER_BYTES]u8 = undefined;
+    const n = try file.readPositionalAll(io, &raw_hdr, 0);
+    if (n < raw_hdr.len) return error.TruncatedFile;
+    return inkling2.rfrt_io.decodeHeaderAndMeta(&raw_hdr);
+}
+
+fn autoDiscoverSiblingTokenizer(allocator: std.mem.Allocator, io: Io, model_path: []const u8) ?[]u8 {
+    if (isInkling2Dir(io, model_path)) {
+        const p = std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_path}) catch return null;
+        if (Io.Dir.cwd().statFile(io, p, .{})) |_| return p else |_| allocator.free(p);
+    }
+    if (std.fs.path.dirname(model_path)) |parent| {
+        const p = if (parent.len > 0)
+            std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{parent}) catch return null
+        else
+            allocator.dupe(u8, "tokenizer.json") catch return null;
+        if (Io.Dir.cwd().statFile(io, p, .{})) |_| return p else |_| allocator.free(p);
+    }
+    return null;
+}
+
 fn peekQ38pHeader(io: Io, model_path: []const u8) !qwen38.Q38pHeader {
     const file = try Io.Dir.cwd().openFile(io, model_path, .{});
     defer file.close(io);
@@ -3185,6 +3622,9 @@ const StartupTokTemplateLoader = struct {
 };
 
 pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
+    if (isInkling2Checkpoint(io, opts.model_path) or isInkling2Dir(io, opts.model_path)) {
+        return runServeInkling2(io, opts, out);
+    }
     if (isMuseCheckpoint(io, opts.model_path)) {
         return runServeMuse(io, opts, out);
     }
@@ -3936,6 +4376,605 @@ fn runServeMuse(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     try out.print("Refract Server shutting down...\n", .{});
     try out.flush();
     srv.stop();
+}
+
+pub fn runConvertInkling2(io: Io, opts: ConvertInkling2Opts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+    try out.print(
+        "Converting Inkling-2-Mini directory {s} -> {s} (quant={s}, vision={}, dspark={}, dflash2={s}) ...\n",
+        .{
+            opts.source_dir,
+            opts.out_path,
+            opts.quant_mode.name(),
+            opts.include_vision,
+            opts.include_dspark,
+            opts.dflash2_dir orelse "none",
+        },
+    );
+    try out.flush();
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    const report = try inkling2.convertInkling2ToRfrt(
+        alloc,
+        &device,
+        Io.Dir.cwd(),
+        io,
+        opts.source_dir,
+        opts.out_path,
+        .{
+            .quant_mode = opts.quant_mode,
+            .include_vision = opts.include_vision,
+            .include_dspark = opts.include_dspark,
+            .dflash2_dir = opts.dflash2_dir,
+            .log_progress = true,
+        },
+    );
+    const sha_hex = formatSha256Hex(report.sha256);
+    try out.print(
+        "Done in {d:.2} s: arch=inkling2-loop quant={s} tensors={d} file={d:.2} GiB vision={}(h8={}) dspark={}(h8={}) dflash2={}(h8={}) sha256={s}\n",
+        .{
+            report.elapsed_ms / 1000.0,
+            report.quant_mode.name(),
+            report.total_tensors,
+            formatGiB(report.file_size),
+            report.has_vision,
+            report.vision_hint8,
+            report.has_dspark,
+            report.dspark_hint8,
+            report.has_dflash2,
+            report.dflash2_hint8,
+            &sha_hex,
+        },
+    );
+    try out.flush();
+}
+
+pub fn runGenerateInkling2(io: Io, opts: GenerateInkling2Opts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    var auto_tok: ?[]u8 = null;
+    defer if (auto_tok) |p| alloc.free(p);
+    const tok_path_opt: ?[]const u8 = opts.tokenizer_path orelse blk: {
+        auto_tok = autoDiscoverSiblingTokenizer(alloc, io, opts.model_path);
+        break :blk auto_tok;
+    };
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    const t_load0 = metal.profiler.hostTimeNs();
+    var kernels = try inkling2.Inkling2KernelLib.init(&device);
+    defer kernels.deinit();
+
+    const load_opts = inkling2.LoadOptions{
+        .load_vision = opts.load_vision,
+        .load_dspark = opts.load_dspark and (opts.draft_mode == .dspark or opts.draft_mode == .auto),
+        .quant_mode = opts.quant_mode,
+        .hint8_kernels = if (kernels.hint8) |*h8| h8 else null,
+        .load_dflash2 = (opts.draft_mode == .dflash2 or opts.draft_mode == .auto),
+        .drafter_dir = opts.dflash2_dir,
+        .verify_checksum = opts.verify_checksum,
+    };
+
+    var weights = if (isInkling2Checkpoint(io, opts.model_path))
+        try inkling2.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path, load_opts)
+    else
+        try inkling2.loadFromDir(alloc, &device, Io.Dir.cwd(), io, opts.model_path, load_opts);
+    defer weights.deinit();
+    const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
+
+    var tok = try resolveTokenizerForCheckpoint(alloc, io, tok_path_opt, @intCast(weights.config.vocab_size), out);
+    defer tok.deinit();
+
+    var prompt_owned: ?[]u8 = null;
+    defer if (prompt_owned) |p| alloc.free(p);
+    const raw_prompt: []const u8 = if (opts.prompt_file) |pf| blk: {
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, pf, alloc, .limited(32 * 1024 * 1024));
+        prompt_owned = bytes;
+        break :blk bytes;
+    } else opts.prompt;
+
+    const req_max_seq = @max(opts.max_context, opts.max_tokens + 4096);
+    var sess = try inkling2.Inkling2Session.init(alloc, &device, &kernels, &weights, req_max_seq);
+    defer sess.deinit();
+
+    const cli_images = opts.images();
+    var all_img_embeds: std.ArrayList(f32) = .empty;
+    defer all_img_embeds.deinit(alloc);
+    var img_counts: std.ArrayList(usize) = .empty;
+    defer img_counts.deinit(alloc);
+    var img_hash: u64 = 0;
+
+    if (cli_images.len > 0) {
+        if (weights.vision == null) {
+            try out.print("Error: Inkling-2 checkpoint '{s}' does not have vision weights loaded\n", .{opts.model_path});
+            try out.flush();
+            return error.InvalidArgument;
+        }
+        var hasher = std.hash.Wyhash.init(0x243f6a8885a308d3);
+        for (cli_images) |img_path| {
+            const raw_img = try Io.Dir.cwd().readFileAlloc(io, img_path, alloc, .limited(32 * 1024 * 1024));
+            defer alloc.free(raw_img);
+            const enc = try sess.encodeImageBytes(alloc, raw_img);
+            defer alloc.free(enc.embeds);
+            try all_img_embeds.appendSlice(alloc, enc.embeds);
+            try img_counts.append(alloc, enc.vis_tokens);
+            hasher.update(std.mem.asBytes(&enc.image_hash));
+        }
+        img_hash = hasher.final();
+        if (img_hash == 0) img_hash = 1;
+    }
+
+    var prompt_ids: []u32 = undefined;
+    const ctrl = serve.InklingControlTokens.detect(&tok);
+    var prefill_mode: serve.AssistantPrefillMode = .none;
+    if (opts.use_chat_format or cli_images.len > 0) {
+        var parts_buf: [MAX_CLI_IMAGES + 1]serve.ContentPart = undefined;
+        var parts_n: usize = 0;
+        if (cli_images.len > 0) {
+            for (cli_images) |img_path| {
+                parts_buf[parts_n] = .{ .image_url = img_path };
+                parts_n += 1;
+            }
+            parts_buf[parts_n] = .{ .text = raw_prompt };
+            parts_n += 1;
+        }
+        const msgs = [_]serve.ChatMessage{.{
+            .role = .user,
+            .content = if (parts_n == 0) raw_prompt else "",
+            .parts = parts_buf[0..parts_n],
+        }};
+        const formatted = try inkling2.chat_format.formatMessages(alloc, &msgs, .{
+            .reasoning_effort = opts.reasoning_effort,
+        });
+        defer alloc.free(formatted);
+        const base_ids = try inkling2.chat_format.encodeWithImageExpansion(
+            alloc,
+            &tok,
+            formatted,
+            weights.config.image_token_id,
+            img_counts.items,
+        );
+        prefill_mode = serve.inkling2_backend.resolveAssistantPrefillMode(ctrl, 0, opts.reasoning_effort, false);
+        prompt_ids = try serve.inkling2_backend.appendAssistantPrefillTokens(alloc, base_ids, ctrl, prefill_mode);
+    } else {
+        prompt_ids = try encodePromptWithTokenizer(alloc, &tok, raw_prompt, @intCast(weights.config.vocab_size), out);
+    }
+    defer alloc.free(prompt_ids);
+    if (prompt_ids.len == 0) return error.InvalidArgument;
+
+    const sampling = try opts.samplingConfig();
+    var out_tokens: std.ArrayList(u32) = .empty;
+    defer out_tokens.deinit(alloc);
+
+    const img_embeds_opt: ?[]const f32 = if (all_img_embeds.items.len > 0) all_img_embeds.items else null;
+    const stats = try sess.generate(prompt_ids, img_embeds_opt, .{
+        .max_new_tokens = opts.max_tokens,
+        .sampling = sampling,
+        .draft_mode = opts.draft_mode,
+        .ignore_eos = opts.ignore_eos,
+        .use_prefix_cache = false,
+        .image_hash = img_hash,
+    }, &out_tokens, null, null);
+
+    if (opts.use_chat_format or cli_images.len > 0) {
+        const raw_out = try tok.decodeWithOptions(alloc, out_tokens.items, .{ .skip_special_tokens = false });
+        defer alloc.free(raw_out);
+        var parsed = try serve.inkling2_backend.parseAssistantOutputWithPrefill(alloc, raw_out, prefill_mode);
+        defer parsed.deinit(alloc);
+        if (parsed.reasoning_content.len > 0) {
+            try out.print("<thinking>\n{s}\n</thinking>\n", .{parsed.reasoning_content});
+        }
+        try out.print("{s}\n", .{parsed.content});
+    } else {
+        const text = try tok.decodeWithOptions(alloc, out_tokens.items, .{ .skip_special_tokens = true });
+        defer alloc.free(text);
+        try out.print("{s}\n", .{text});
+    }
+
+    if (opts.stats) {
+        const drv_gib = formatGiB(device.driverCurrentAllocatedBytes());
+        const mean_acc: f64 = if (stats.spec_steps > 0)
+            @as(f64, @floatFromInt(stats.spec_accepted + stats.spec_steps)) / @as(f64, @floatFromInt(stats.spec_steps))
+        else
+            1.0;
+        try out.print(
+            "\n[inkling2-loop] load={d:.1}ms prefill={d}tok ({d:.1}ms, {d:.1} tok/s) decode={d}tok ({d:.1}ms, {d:.2} tok/s) draft={s} steps={d} prop={d} acc={d} ({d:.1}%, mean={d:.2} tok/step, dspark={d}/{d}, dflash2={d}/{d}, suffix={d}/{d}) quant={s} driver={d:.2}GiB\n",
+            .{
+                load_ms,
+                stats.prompt_tokens,
+                formatMs(stats.prefill_ns),
+                stats.prefillTokPerSec(),
+                stats.generated_tokens,
+                formatMs(stats.decode_ns),
+                stats.decodeTokPerSec(),
+                opts.draft_mode.name(),
+                stats.spec_steps,
+                stats.spec_proposed,
+                stats.spec_accepted,
+                stats.acceptanceRate() * 100.0,
+                mean_acc,
+                stats.dspark_accepted,
+                stats.dspark_proposed,
+                stats.dflash2_accepted,
+                stats.dflash2_proposed,
+                stats.suffix_accepted,
+                stats.suffix_proposed,
+                if (weights.hint8) |*h8| h8.mode.name() else "bf16",
+                drv_gib,
+            },
+        );
+    }
+    try out.flush();
+}
+
+fn runServeInkling2(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    const is_rfrt = isInkling2Checkpoint(io, opts.model_path);
+    const vocab_size: u32 = if (is_rfrt) blk: {
+        const hdr = try peekInkling2Header(io, opts.model_path);
+        break :blk @intCast(hdr.config.vocab_size);
+    } else blk: {
+        const cfg = try inkling2.Inkling2Config.parseFromDir(alloc, Io.Dir.cwd(), io, opts.model_path);
+        break :blk @intCast(cfg.vocab_size);
+    };
+
+    var auto_tok: ?[]u8 = null;
+    defer if (auto_tok) |p| alloc.free(p);
+    const eff_tok_path: ?[]const u8 = opts.tokenizer_path orelse blk: {
+        auto_tok = autoDiscoverSiblingTokenizer(alloc, io, opts.model_path);
+        break :blk auto_tok;
+    };
+
+    if (eff_tok_path == null and vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        try out.flush();
+        return error.TokenizerRequired;
+    }
+
+    const effective_max_ctx: usize = if (opts.max_context_explicit)
+        opts.max_context_tokens
+    else
+        serve.inkling2_backend.DEFAULT_INKLING2_MAX_CONTEXT;
+    if (effective_max_ctx == 0 or effective_max_ctx > serve.inkling2_backend.MAX_INKLING2_CONTEXT) {
+        return error.InvalidArgument;
+    }
+
+    const effective_draft_mode: inkling2.DraftMode = opts.inkling2_draft_mode orelse .auto;
+    const effective_quant_mode: inkling2.DenseQuantMode = opts.inkling2_quant orelse .hint8_pc;
+    const effective_effort: ?[]const u8 = opts.reasoning_effort orelse "low";
+
+    const t_load0 = metal.profiler.hostTimeNs();
+
+    var tok_state = StartupTokTemplateLoader{};
+    const t_tok = std.Thread.spawn(.{}, StartupTokTemplateLoader.run, .{
+        &tok_state,
+        alloc,
+        io,
+        eff_tok_path,
+        opts.chat_template_path,
+        vocab_size,
+    }) catch null;
+    var tok_joined = false;
+    errdefer {
+        if (!tok_joined) {
+            if (t_tok) |t| t.join();
+            tok_state.deinitAll();
+        }
+    }
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    if (opts.wired_limit_mb) |mb| {
+        _ = device.setWiredLimitBytes(mb *| (1024 * 1024));
+    }
+
+    var engine = try serve.Inkling2ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
+        .max_context_tokens = effective_max_ctx,
+        .max_prefix_cache_gpu_bytes = if (opts.prefix_cache_mb) |mb| mb *| (1024 * 1024) else null,
+        .draft_mode = effective_draft_mode,
+        .quant_mode = effective_quant_mode,
+        .load_vision = opts.load_vision,
+        .load_dspark = opts.load_dspark and (effective_draft_mode == .dspark or effective_draft_mode == .auto),
+        .load_dflash2 = (effective_draft_mode == .dflash2 or effective_draft_mode == .auto),
+        .dflash2_dir = opts.dflash2_model_path,
+        .default_reasoning_effort = effective_effort,
+        .verify_checksum = opts.verify_checksum,
+        .async_warmup = true,
+    });
+    defer engine.destroy();
+
+    if (t_tok) |t| t.join() else StartupTokTemplateLoader.run(&tok_state, alloc, io, eff_tok_path, opts.chat_template_path, vocab_size);
+    tok_joined = true;
+    errdefer tok_state.deinitAll();
+
+    if (tok_state.vocab_mismatch) {
+        try out.print(
+            "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
+            .{ tok_state.tok_vocab_size, eff_tok_path orelse "", vocab_size },
+        );
+        try out.flush();
+        return error.TokenizerVocabMismatch;
+    }
+    if (tok_state.err) |e| return e;
+
+    var tok = tok_state.tok.?;
+    tok_state.tok = null;
+    defer tok.deinit();
+    var chat_tmpl = tok_state.chat_tmpl;
+    tok_state.chat_tmpl = null;
+    defer if (chat_tmpl) |*ct| ct.deinit();
+
+    const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
+    const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
+
+    var srv = try serve.RefractServer.initInkling2(alloc, io, &device, engine, &tok, .{
+        .host = opts.host,
+        .port = opts.port,
+        .model_id = model_id,
+        .max_concurrency = opts.max_concurrency,
+        .max_context_tokens = effective_max_ctx,
+        .stall_timeout_ms = opts.timeout_secs *| 1_000,
+        .auth = .{
+            .api_key = opts.api_key,
+            .api_key_env = opts.api_key_env,
+            .api_key_file = opts.api_key_file,
+            .strict = opts.api_key_strict,
+        },
+        .enable_metrics = opts.enable_metrics,
+    });
+    defer srv.deinit();
+
+    serve.server.installSignalHandlers();
+    try srv.startBackground();
+
+    const driver_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+    const weights_mib = @as(f64, @floatFromInt(engine.weightsGpuBytes())) / (1024.0 * 1024.0);
+    const pcache_mib = @as(f64, @floatFromInt(engine.prefixCacheBudgetBytes())) / (1024.0 * 1024.0);
+
+    try out.print(
+        "Refract Server listening on http://{s}:{d} (arch=inkling2-loop, model={s}, quant={s}, max_context={d}, draft_mode={s}, dspark={}, dflash2={}, vision={}, prefix_cache_budget_mib={d:.0}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        .{
+            opts.host,
+            srv.boundPort(),
+            model_id,
+            engine.quantName(),
+            effective_max_ctx,
+            effective_draft_mode.name(),
+            engine.hasDSpark(),
+            engine.hasDFlash2(),
+            engine.hasVision(),
+            pcache_mib,
+            load_ms,
+            driver_mib,
+            weights_mib,
+            srv.auth.isEnabled(),
+            opts.enable_metrics,
+            opts.timeout_secs,
+            device.info.name(),
+        },
+    );
+    try out.flush();
+
+    while (!serve.server.signalStopRequested() and !srv.stopping.load(.acquire)) {
+        io.sleep(.fromMilliseconds(50), .awake) catch break;
+    }
+
+    try out.print("Refract Server shutting down...\n", .{});
+    try out.flush();
+    srv.stop();
+}
+
+fn runChatInkling2(io: Io, opts: ChatOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    var auto_tok: ?[]u8 = null;
+    defer if (auto_tok) |p| alloc.free(p);
+    const eff_tok_path: ?[]const u8 = opts.tokenizer_path orelse blk: {
+        auto_tok = autoDiscoverSiblingTokenizer(alloc, io, opts.model_path);
+        break :blk auto_tok;
+    };
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    var kernels = try inkling2.Inkling2KernelLib.init(&device);
+    defer kernels.deinit();
+
+    const load_opts = inkling2.LoadOptions{
+        .load_vision = false,
+        .load_dspark = true,
+        .quant_mode = .hint8_pc,
+        .hint8_kernels = if (kernels.hint8) |*h8| h8 else null,
+        .load_dflash2 = true,
+        .verify_checksum = false,
+    };
+
+    var weights = if (isInkling2Checkpoint(io, opts.model_path))
+        try inkling2.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path, load_opts)
+    else
+        try inkling2.loadFromDir(alloc, &device, Io.Dir.cwd(), io, opts.model_path, load_opts);
+    defer weights.deinit();
+
+    var tok = try resolveTokenizerForCheckpoint(alloc, io, eff_tok_path, @intCast(weights.config.vocab_size), out);
+    defer tok.deinit();
+
+    const max_ctx = @max(opts.max_context_tokens, @as(usize, 8192));
+    var sess = try inkling2.Inkling2Session.init(alloc, &device, &kernels, &weights, max_ctx);
+    defer sess.deinit();
+    sess.setPrefixCacheBudgetBytes(device.computePrefixCacheBudgetBytes(
+        weights.totalGpuBytes(),
+        serve.inkling2_backend.DEFAULT_PREFIX_CACHE_MAX_CAP_BYTES,
+        null,
+    ));
+
+    const ctrl = serve.InklingControlTokens.detect(&tok);
+    const sampling = try opts.samplingConfig();
+
+    const OwnedMsg = struct {
+        role: serve.Role,
+        content: []u8,
+        name: ?[]u8 = null,
+        tool_call_id: ?[]u8 = null,
+        tool_calls: []serve.ToolCall = &.{},
+
+        fn deinit(self: *@This(), a: std.mem.Allocator) void {
+            if (self.content.len > 0) a.free(self.content);
+            if (self.name) |n| a.free(n);
+            if (self.tool_call_id) |id| a.free(id);
+            for (self.tool_calls) |tc| {
+                if (tc.id.len > 0) a.free(tc.id);
+                a.free(tc.name);
+                a.free(tc.arguments);
+            }
+            if (self.tool_calls.len > 0) a.free(self.tool_calls);
+        }
+    };
+
+    var history: std.ArrayList(OwnedMsg) = .empty;
+    defer {
+        for (history.items) |*m| m.deinit(alloc);
+        history.deinit(alloc);
+    }
+    try history.append(alloc, .{
+        .role = .system,
+        .content = try alloc.dupe(u8, opts.system_prompt),
+    });
+
+    try out.print("Refract Interactive Chat [inkling2-loop] (commands: /reset, /stats, /exit)\n", .{});
+    if (opts.enable_tools) try out.print("Tools enabled: calculate, get_utc_time\n", .{});
+    try out.flush();
+
+    var stdin_buf: [4096]u8 = undefined;
+    var stdin_fr: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+    const stdin = &stdin_fr.interface;
+
+    while (true) {
+        try out.print("\nyou> ", .{});
+        try out.flush();
+
+        const raw_line = stdin.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => {
+                try out.print("(input line too long)\n", .{});
+                continue;
+            },
+            else => break,
+        } orelse break;
+
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "/exit") or std.mem.eql(u8, line, "/quit")) break;
+        if (std.mem.eql(u8, line, "/reset")) {
+            for (history.items) |*m| m.deinit(alloc);
+            history.clearRetainingCapacity();
+            try history.append(alloc, .{
+                .role = .system,
+                .content = try alloc.dupe(u8, opts.system_prompt),
+            });
+            try out.print("(conversation reset)\n", .{});
+            continue;
+        }
+        if (std.mem.eql(u8, line, "/stats")) {
+            try out.print("(prefix_cache: entries={d} gpu_bytes={d})\n", .{
+                sess.prefixCacheEntries(),
+                sess.prefixCacheGpuBytes(),
+            });
+            continue;
+        }
+
+        try history.append(alloc, .{
+            .role = .user,
+            .content = try alloc.dupe(u8, line),
+        });
+
+        const active_tools: []const serve.ToolDefinition = if (opts.enable_tools) &serve.BUILTIN_DEMO_TOOLS else &.{};
+        var round: usize = 0;
+        while (round < 4) : (round += 1) {
+            const views = try alloc.alloc(serve.ChatMessage, history.items.len);
+            defer alloc.free(views);
+            for (history.items, 0..) |m, i| {
+                views[i] = .{
+                    .role = m.role,
+                    .content = m.content,
+                    .name = m.name,
+                    .tool_call_id = m.tool_call_id,
+                    .tool_calls = m.tool_calls,
+                };
+            }
+            const prompt_text = try inkling2.chat_format.formatMessages(alloc, views, .{
+                .tools = active_tools,
+                .reasoning_effort = "low",
+            });
+            defer alloc.free(prompt_text);
+
+            const base_ids = try tok.encode(alloc, prompt_text);
+            const prefill_mode = serve.inkling2_backend.resolveAssistantPrefillMode(ctrl, active_tools.len, "low", false);
+            const prompt_ids = try serve.inkling2_backend.appendAssistantPrefillTokens(alloc, base_ids, ctrl, prefill_mode);
+            defer alloc.free(prompt_ids);
+
+            try out.print("assistant> ", .{});
+            try out.flush();
+
+            var gen_toks: std.ArrayList(u32) = .empty;
+            defer gen_toks.deinit(alloc);
+            _ = try sess.generate(prompt_ids, null, .{
+                .max_new_tokens = opts.max_tokens,
+                .sampling = sampling,
+                .draft_mode = .auto,
+                .use_prefix_cache = true,
+            }, &gen_toks, null, null);
+
+            const raw_out = try tok.decodeWithOptions(alloc, gen_toks.items, .{ .skip_special_tokens = false });
+            defer alloc.free(raw_out);
+            var parsed = try serve.inkling2_backend.parseAssistantOutputWithPrefill(alloc, raw_out, prefill_mode);
+            defer parsed.deinit(alloc);
+
+            if (parsed.content.len > 0) {
+                try out.print("{s}\n", .{parsed.content});
+            } else {
+                try out.print("\n", .{});
+            }
+            try out.flush();
+
+            var owned_tcs: []serve.ToolCall = &.{};
+            if (parsed.tool_calls.len > 0) {
+                const dst = try alloc.alloc(serve.ToolCall, parsed.tool_calls.len);
+                for (parsed.tool_calls, 0..) |tc, ti| {
+                    dst[ti] = .{
+                        .id = try std.fmt.allocPrint(alloc, "call_{d}_{d}", .{ round, ti }),
+                        .name = try alloc.dupe(u8, tc.name),
+                        .arguments = try alloc.dupe(u8, tc.arguments),
+                    };
+                }
+                owned_tcs = dst;
+            }
+            try history.append(alloc, .{
+                .role = .assistant,
+                .content = try alloc.dupe(u8, parsed.content),
+                .tool_calls = owned_tcs,
+            });
+
+            if (owned_tcs.len == 0) break;
+            for (owned_tcs) |tc| {
+                try out.print("[tool] {s}({s})\n", .{ tc.name, tc.arguments });
+                const res_json = try serve.executeBuiltinTool(alloc, io, tc.name, tc.arguments);
+                try out.print("[tool_result] {s}\n", .{res_json});
+                try history.append(alloc, .{
+                    .role = .tool,
+                    .content = res_json,
+                    .name = try alloc.dupe(u8, tc.name),
+                    .tool_call_id = try alloc.dupe(u8, tc.id),
+                });
+            }
+            try out.flush();
+        }
+    }
 }
 
 pub fn runConvertMuse(io: Io, opts: ConvertMuseOpts, out: *Io.Writer) !void {
@@ -5379,6 +6418,9 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
 }
 
 pub fn runChat(io: Io, opts: ChatOpts, out: *Io.Writer) !void {
+    if (isInkling2Checkpoint(io, opts.model_path) or isInkling2Dir(io, opts.model_path)) {
+        return runChatInkling2(io, opts, out);
+    }
     const alloc = std.heap.c_allocator;
 
     var reader = try model.CheckpointReader.openFile(alloc, Io.Dir.cwd(), io, opts.model_path);
@@ -6925,6 +7967,8 @@ pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writ
         .generate_qwen4 => |opts| try runGenerateQwen4(io, opts, out),
         .convert_muse => |opts| try runConvertMuse(io, opts, out),
         .generate_muse => |opts| try runGenerateMuse(io, opts, out),
+        .convert_inkling2 => |opts| try runConvertInkling2(io, opts, out),
+        .generate_inkling2 => |opts| try runGenerateInkling2(io, opts, out),
         .eval_ppl => |opts| try runEvalPpl(io, opts, out),
     }
 }

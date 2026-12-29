@@ -9,6 +9,9 @@ pub const metrics = @import("metrics.zig");
 pub const q38p_backend = @import("q38p_backend.zig");
 pub const q4_backend = @import("q4_backend.zig");
 pub const muse_backend = @import("muse_backend.zig");
+pub const inkling2_backend = @import("inkling2_backend.zig");
+pub const responses = @import("responses.zig");
+pub const messages = @import("messages.zig");
 pub const server = @import("server.zig");
 pub const chat = @import("chat.zig");
 
@@ -70,6 +73,20 @@ pub const Qwen4ServeEngine = q4_backend.Qwen4ServeEngine;
 
 pub const MuseServeConfig = muse_backend.MuseServeConfig;
 pub const MuseServeEngine = muse_backend.MuseServeEngine;
+
+pub const Inkling2ServeConfig = inkling2_backend.Inkling2ServeConfig;
+pub const Inkling2ServeEngine = inkling2_backend.Inkling2ServeEngine;
+pub const Inkling2ContinuousBatch = inkling2_backend.Inkling2ContinuousBatch;
+pub const InklingControlTokens = inkling2_backend.InklingControlTokens;
+pub const InklingStreamParser = inkling2_backend.InklingStreamParser;
+pub const AssistantPrefillMode = inkling2_backend.AssistantPrefillMode;
+
+pub const ResponseStore = responses.ResponseStore;
+pub const ParsedResponsesRequest = responses.ParsedResponsesRequest;
+pub const ResponseStreamState = responses.ResponseStreamState;
+
+pub const ParsedMessagesRequest = messages.ParsedMessagesRequest;
+pub const MessagesStreamState = messages.MessagesStreamState;
 
 pub const ServerConfig = server.ServerConfig;
 pub const HealthSnapshot = server.HealthSnapshot;

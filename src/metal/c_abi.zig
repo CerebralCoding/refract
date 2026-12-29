@@ -132,6 +132,7 @@ pub extern "c" fn refract_metal_device_query_host_memory(
 ) bool;
 pub extern "c" fn refract_metal_device_get_wired_limit(device: DeviceHandle) u64;
 pub extern "c" fn refract_metal_device_set_wired_limit(device: DeviceHandle, limit_bytes: u64) u64;
+pub extern "c" fn refract_metal_device_flush_residency(device: DeviceHandle) void;
 
 pub extern "c" fn refract_metal_queue_create(device: DeviceHandle) QueueHandle;
 pub extern "c" fn refract_metal_queue_release(queue: QueueHandle) void;
@@ -240,11 +241,35 @@ pub extern "c" fn refract_metal_capturing_compiler_save_archive_atomic(
 
 pub extern "c" fn refract_metal_cmd_create(queue: QueueHandle) CommandBufferHandle;
 pub extern "c" fn refract_metal_cmd_release(cmd: CommandBufferHandle) void;
+pub extern "c" fn refract_metal_cmd_create_reusable(queue: QueueHandle) CommandBufferHandle;
+pub extern "c" fn refract_metal_cmd_replay_and_wait(
+    cmd: CommandBufferHandle,
+    out_timing: ?*CommandTiming,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) bool;
+pub extern "c" fn refract_metal_cmd_destroy_reusable(cmd: CommandBufferHandle) void;
 
 pub extern "c" fn refract_metal_cmd_begin_compute(cmd: CommandBufferHandle) ComputeEncoderHandle;
 pub extern "c" fn refract_metal_cmd_begin_compute_concurrent(cmd: CommandBufferHandle) ComputeEncoderHandle;
 pub extern "c" fn refract_metal_compute_memory_barrier(encoder: ComputeEncoderHandle) void;
 pub extern "c" fn refract_metal_compute_execution_barrier(encoder: ComputeEncoderHandle) void;
+pub extern "c" fn refract_metal_compute_blit_barrier(encoder: ComputeEncoderHandle) void;
+pub extern "c" fn refract_metal_compute_copy_buffer(
+    encoder: ComputeEncoderHandle,
+    src: BufferHandle,
+    src_offset: u64,
+    dst: BufferHandle,
+    dst_offset: u64,
+    size: u64,
+) bool;
+pub extern "c" fn refract_metal_compute_fill_buffer(
+    encoder: ComputeEncoderHandle,
+    dst: BufferHandle,
+    dst_offset: u64,
+    size: u64,
+    value: u8,
+) bool;
 pub extern "c" fn refract_metal_compute_dispatch_threads(
     encoder: ComputeEncoderHandle,
     pipeline: PipelineHandle,

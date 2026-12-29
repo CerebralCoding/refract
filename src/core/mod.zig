@@ -10,6 +10,10 @@ pub const Error = errors.Error;
 
 pub const DType = dtype.DType;
 pub const Bf16 = dtype.Bf16;
+pub const E2M1_LUT = dtype.E2M1_LUT;
+pub const decodeE2M1 = dtype.decodeE2M1;
+pub const decodeFp8E4M3 = dtype.decodeFp8E4M3;
+pub const decodeUe8M0 = dtype.decodeUe8M0;
 
 pub const MAX_RANK = shape.MAX_RANK;
 pub const Shape = shape.Shape;

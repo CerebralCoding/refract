@@ -129,7 +129,7 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     const tensor_count = readU32Le(bytes, 120);
     const payload_alignment = readU32Le(bytes, 124);
 
-    if (payload_alignment != schema.PAYLOAD_ALIGNMENT) {
+    if (!schema.isSupportedPayloadAlignment(payload_alignment)) {
         return error.InvalidAlignment;
     }
     if (meta_offset != schema.FIXED_HEADER_SIZE) {
@@ -142,14 +142,15 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     }
 
     const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
-    const expected_payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
-    if (payload_offset % schema.PAYLOAD_ALIGNMENT != 0) {
+    const align_u64: u64 = payload_alignment;
+    const expected_payload_offset = try schema.alignUpU64(table_end, align_u64);
+    if (payload_offset % align_u64 != 0) {
         return error.InvalidAlignment;
     }
     if (payload_offset != expected_payload_offset) {
         return error.InvalidHeader;
     }
-    if (payload_size % schema.PAYLOAD_ALIGNMENT != 0) {
+    if (payload_size % align_u64 != 0) {
         return error.InvalidAlignment;
     }
 
@@ -505,7 +506,7 @@ pub fn validateBytesWithOptions(
             return error.TensorByteSizeMismatch;
         }
 
-        if (payload_rel_offset % schema.PAYLOAD_ALIGNMENT != 0) {
+        if (payload_rel_offset % @as(u64, header.payload_alignment) != 0) {
             return error.UnalignedTensorOffset;
         }
         const rel_end = std.math.add(u64, payload_rel_offset, byte_size) catch return error.IntegerOverflow;
@@ -518,7 +519,7 @@ pub fn validateBytesWithOptions(
             return error.DuplicateTensor;
         }
 
-        const desc = core.TensorDesc.initContiguousAligned(dtype, dims[0..rank], schema.PAYLOAD_ALIGNMENT) catch |err| switch (err) {
+        const desc = core.TensorDesc.initContiguousAligned(dtype, dims[0..rank], @intCast(header.payload_alignment)) catch |err| switch (err) {
             error.ShapeOverflow, error.ByteSizeOverflow, error.StrideOverflow => return error.IntegerOverflow,
             else => return err,
         };

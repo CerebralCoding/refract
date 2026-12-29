@@ -332,6 +332,93 @@ pub fn build(b: *std.Build) void {
     const install_muse_metallib = b.addInstallFile(muse_glimmer_metallib, "share/refract/muse_glimmer.metallib");
     b.getInstallStep().dependOn(&install_muse_metallib.step);
 
+    // Compile kernels/inkling2.metal -> inkling2.air -> inkling2.metallib via Xcode Metal toolchain.
+    const compile_inkling2_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O3",
+        "-c",
+    });
+    compile_inkling2_air.addFileArg(b.path("kernels/inkling2.metal"));
+    compile_inkling2_air.addArg("-o");
+    const inkling2_air = compile_inkling2_air.addOutputFileArg("inkling2.air");
+
+    const link_inkling2_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        metal_min_flag,
+    });
+    link_inkling2_metallib.addFileArg(inkling2_air);
+    link_inkling2_metallib.addArg("-o");
+    const inkling2_metallib = link_inkling2_metallib.addOutputFileArg("inkling2.metallib");
+
+    const install_inkling2_metallib = b.addInstallFile(inkling2_metallib, "share/refract/inkling2.metallib");
+    b.getInstallStep().dependOn(&install_inkling2_metallib.step);
+
+    // Compile kernels/inkling2_hint8.metal -> inkling2_hint8.air -> inkling2_hint8.metallib.
+    const compile_inkling2_hint8_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O3",
+        "-c",
+    });
+    compile_inkling2_hint8_air.addFileArg(b.path("kernels/inkling2_hint8.metal"));
+    compile_inkling2_hint8_air.addArg("-o");
+    const inkling2_hint8_air = compile_inkling2_hint8_air.addOutputFileArg("inkling2_hint8.air");
+
+    const link_inkling2_hint8_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        metal_min_flag,
+    });
+    link_inkling2_hint8_metallib.addFileArg(inkling2_hint8_air);
+    link_inkling2_hint8_metallib.addArg("-o");
+    const inkling2_hint8_metallib = link_inkling2_hint8_metallib.addOutputFileArg("inkling2_hint8.metallib");
+
+    const install_inkling2_hint8_metallib = b.addInstallFile(inkling2_hint8_metallib, "share/refract/inkling2_hint8.metallib");
+    b.getInstallStep().dependOn(&install_inkling2_hint8_metallib.step);
+
+    // Compile kernels/inkling2_dflash2.metal -> inkling2_dflash2.air -> inkling2_dflash2.metallib.
+    const compile_inkling2_dflash2_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O3",
+        "-c",
+    });
+    compile_inkling2_dflash2_air.addFileArg(b.path("kernels/inkling2_dflash2.metal"));
+    compile_inkling2_dflash2_air.addArg("-o");
+    const inkling2_dflash2_air = compile_inkling2_dflash2_air.addOutputFileArg("inkling2_dflash2.air");
+
+    const link_inkling2_dflash2_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--sdk",
+        "macosx",
+        "metal",
+        metal_min_flag,
+    });
+    link_inkling2_dflash2_metallib.addFileArg(inkling2_dflash2_air);
+    link_inkling2_dflash2_metallib.addArg("-o");
+    const inkling2_dflash2_metallib = link_inkling2_dflash2_metallib.addOutputFileArg("inkling2_dflash2.metallib");
+
+    const install_inkling2_dflash2_metallib = b.addInstallFile(inkling2_dflash2_metallib, "share/refract/inkling2_dflash2.metallib");
+    b.getInstallStep().dependOn(&install_inkling2_dflash2_metallib.step);
+
     const default_version: []const u8 = @import("build.zig.zon").version;
     const refract_version = b.option(
         []const u8,
@@ -449,6 +536,15 @@ pub fn build(b: *std.Build) void {
     });
     refract_mod.addAnonymousImport("muse_glimmer_metallib", .{
         .root_source_file = muse_glimmer_metallib,
+    });
+    refract_mod.addAnonymousImport("inkling2_metallib", .{
+        .root_source_file = inkling2_metallib,
+    });
+    refract_mod.addAnonymousImport("inkling2_hint8_metallib", .{
+        .root_source_file = inkling2_hint8_metallib,
+    });
+    refract_mod.addAnonymousImport("inkling2_dflash2_metallib", .{
+        .root_source_file = inkling2_dflash2_metallib,
     });
 
     // CLI executable (`refract`).

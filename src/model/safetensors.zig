@@ -34,21 +34,29 @@ pub const DType = enum {
     f32,
     bf16,
     f16,
+    f8_e4m3,
+    f8_e5m2,
     i8,
     u8,
+    u16,
     i32,
     u32,
     i64,
+    u64,
 
     pub fn fromSafetensorsName(text: []const u8) SafetensorsError!DType {
         if (std.mem.eql(u8, text, "F32")) return .f32;
         if (std.mem.eql(u8, text, "BF16")) return .bf16;
         if (std.mem.eql(u8, text, "F16")) return .f16;
+        if (std.mem.eql(u8, text, "F8_E4M3")) return .f8_e4m3;
+        if (std.mem.eql(u8, text, "F8_E5M2")) return .f8_e5m2;
         if (std.mem.eql(u8, text, "I8")) return .i8;
         if (std.mem.eql(u8, text, "U8")) return .u8;
+        if (std.mem.eql(u8, text, "U16")) return .u16;
         if (std.mem.eql(u8, text, "I32")) return .i32;
         if (std.mem.eql(u8, text, "U32")) return .u32;
         if (std.mem.eql(u8, text, "I64")) return .i64;
+        if (std.mem.eql(u8, text, "U64")) return .u64;
         return error.UnsupportedDType;
     }
 
@@ -57,20 +65,24 @@ pub const DType = enum {
             .f32 => "F32",
             .bf16 => "BF16",
             .f16 => "F16",
+            .f8_e4m3 => "F8_E4M3",
+            .f8_e5m2 => "F8_E5M2",
             .i8 => "I8",
             .u8 => "U8",
+            .u16 => "U16",
             .i32 => "I32",
             .u32 => "U32",
             .i64 => "I64",
+            .u64 => "U64",
         };
     }
 
     pub fn byteSize(self: DType) usize {
         return switch (self) {
-            .i8, .u8 => 1,
-            .f16, .bf16 => 2,
+            .i8, .u8, .f8_e4m3, .f8_e5m2 => 1,
+            .f16, .bf16, .u16 => 2,
             .f32, .i32, .u32 => 4,
-            .i64 => 8,
+            .i64, .u64 => 8,
         };
     }
 };
@@ -364,6 +376,18 @@ pub const SafetensorsFile = struct {
         };
     }
 
+    pub fn mmapSlice(self: *const SafetensorsFile) ?[]align(std.heap.page_size_min) u8 {
+        return switch (self.storage) {
+            .mmap => |m| m,
+            else => null,
+        };
+    }
+
+    pub fn tensorFileOffset(self: *const SafetensorsFile, name: []const u8) SafetensorsError!usize {
+        const info = self.findTensor(name) orelse return error.TensorNotFound;
+        return self.payload_offset + info.data_start;
+    }
+
     pub fn payloadBytes(self: *const SafetensorsFile) []const u8 {
         return self.rawBytes()[self.payload_offset..];
     }
@@ -443,7 +467,12 @@ pub const SafetensorsFile = struct {
                     out_f32[i] = @floatCast(h);
                 }
             },
-            .i8, .u8, .i32, .u32, .i64 => return error.UnsupportedConversion,
+            .f8_e4m3 => {
+                for (0..n) |i| {
+                    out_f32[i] = core.decodeFp8E4M3(raw[i]);
+                }
+            },
+            .f8_e5m2, .i8, .u8, .u16, .i32, .u32, .i64, .u64 => return error.UnsupportedConversion,
         }
     }
 };
@@ -579,8 +608,14 @@ pub const ShardedSafetensors = struct {
             allocator.free(shards);
         }
 
+        const parent_dir = std.fs.path.dirname(index_sub_path);
         for (shard_names.items, 0..) |sname, si| {
-            shards[si] = SafetensorsFile.openFile(allocator, dir, io, sname) catch |err| switch (err) {
+            const full_shard = if (parent_dir) |p|
+                try std.fs.path.join(allocator, &.{ p, sname })
+            else
+                try allocator.dupe(u8, sname);
+            defer allocator.free(full_shard);
+            shards[si] = SafetensorsFile.openFile(allocator, dir, io, full_shard) catch |err| switch (err) {
                 error.FileNotFound => return error.MissingShard,
                 else => return err,
             };
@@ -640,6 +675,23 @@ pub const ShardedSafetensors = struct {
     pub fn findTensor(self: *const ShardedSafetensors, name: []const u8) ?*const TensorInfo {
         const si = self.tensor_to_shard.get(name) orelse return null;
         return self.shards[si].findTensor(name);
+    }
+
+    pub const TensorLocation = struct {
+        shard_idx: usize,
+        file_offset: usize,
+        byte_len: usize,
+    };
+
+    pub fn locateTensor(self: *const ShardedSafetensors, name: []const u8) SafetensorsError!TensorLocation {
+        const si = self.tensor_to_shard.get(name) orelse return error.TensorNotFound;
+        const shard = &self.shards[si];
+        const info = shard.findTensor(name) orelse return error.TensorNotFound;
+        return .{
+            .shard_idx = si,
+            .file_offset = shard.payload_offset + info.data_start,
+            .byte_len = info.byteLen(),
+        };
     }
 
     /// Returns a zero-copy byte slice directly into the owning shard's payload section.

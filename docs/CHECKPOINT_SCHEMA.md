@@ -9,11 +9,13 @@
 
 ## 1. Design Principles
 
-1. **Unified Multi-Architecture Container (`arch_tag` Dispatch)**: Every `RFRT v1` file shares a 128-byte fixed header (`magic = "RFRT"`, `format_version = 1`) and dispatches via the 32-byte `arch_tag` at offset `16..48` into one of three supported architectures:
+1. **Unified Multi-Architecture Container (`arch_tag` Dispatch)**: Every `RFRT v1` file shares a 128-byte fixed header (`magic = "RFRT"`, `format_version = 1`) and dispatches via the 32-byte `arch_tag` at offset `16..48` into one of five supported architectures:
    - `"photon-hierarchical"` — ACL 2026 PHOTON hierarchical encoder/decoder (`src/model/**`), with Section B hierarchy metadata ($L, C_l, R_l$, SWA $W$, sparse recall $K$, Lightning Indexer $D_{\text{idx}}, H_{\text{idx}}$), optional SigLIP `VisionHeader`, and whole-file SHA-256 trailer.
    - `"qwen38-hybrid-photon"` — Native `Qwen3.8-27B` / `Qwen3.5` GDN+Attention + optional coarse PHOTON + Qwen-VL Vision + `DFlash-2` (`src/qwen38/q38p_io.zig`), with a 512-byte metadata block (`meta_size = 512`) and whole-file SHA-256 trailer.
    - `"qwen4-moe"` — Native `Qwen4-35B-A3B` MoE + GDN + QSA + 4-stream HC + CPU-mmap Engram + Vision + `DFlash-2` (`src/qwen4/rfrt_io.zig`, non-PHOTON), with a 512-byte metadata block (`header_size = 640`), 4 KiB-aligned CPU-mmap Engram zone, and header+table SHA-256 trailer.
-2. **Zero-Copy Apple Silicon Alignment**: All tensor payloads are stored in canonical row-major little-endian layout with strict **64-byte alignment** (and 4 KiB zone alignment for `qwen4-moe` CPU-mmap Engram tables), ready for zero-copy `mmap` and Metal `newBufferWithBytesNoCopy`.
+   - `"muse-glimmer"` — Native Muse Glimmer hybrid-attention multimodal model (`src/muse/rfrt_io.zig`), with a 512-byte metadata block (`header_size = 640`) and SHA-256 trailer.
+   - `"inkling2-loop"` — Native looped-core hybrid-quant MoE + Vision + DSpark/DFlash-2 (`src/inkling2/rfrt_io.zig`), combining HINT8 dense projections and optional Affine-U8-G64 token embeddings (`FLAG_IK2_EMBED_A8G64`) with verbatim native non-BF16 expert tensors (`fp4_e2m1_packed`, `fp8_e4m3`, `fp8_ue8m0`), 256-byte zero-copy payload alignment, and SHA-256 trailer.
+2. **Zero-Copy Apple Silicon Alignment**: All tensor payloads are stored in canonical row-major little-endian layout with strict **64-byte** (`PAYLOAD_ALIGNMENT = 64`) or **256-byte** (`PAYLOAD_ALIGNMENT_256 = 256`, for zero-copy HINT8 / NVFP4 / MXFP8 banks) alignment (plus 4 KiB zone alignment for `qwen4-moe` CPU-mmap Engram tables), ready for zero-copy `mmap` and Metal `newBufferWithBytesNoCopy`.
 3. **Strict Provenance & Synthetic Fixture Marking**: Synthetic test fixtures MUST set `is_synthetic_fixture = 1` (or `FLAG_Q38P_SYNTHETIC_FIXTURE`) and record their deterministic `provenance_seed` and `spec_version`. Never present synthetic fixtures as trained weights.
 4. **Hard Anti-Spoofing & Integrity**: Foreign formats (including `"GGUF"`), unrecognized `arch_tag` values, unknown format versions, unknown flag bits, missing/extra/duplicate/mismatched tensors, overlapping/unaligned payloads, integer overflows, truncations, and 1-bit corruptions fail explicitly with typed errors.
 
@@ -47,19 +49,19 @@
 |---:|---:|---|---|---|
 | `0` | 4 | `[4]u8` | `magic` | Exact ASCII `"RFRT"`. `"GGUF"` fails explicitly with `UnsupportedFormatGguf`; any other value fails with `InvalidMagic`. |
 | `4` | 4 | `u32` | `format_version` | MUST equal `1` (`FORMAT_VERSION`). Any other value fails with `UnsupportedFormatVersion`. |
-| `8` | 4 | `u32` | `flags` | Bit `0` (`0x01`): `FLAG_HAS_VISION_TOWER`; Bit `1` (`0x02`): `FLAG_HAS_QKV_BIAS`; Bit `2` (`0x04`): `FLAG_HAS_QK_NORM`; Bit `3` (`0x08`): `FLAG_HAS_NOPE_MASK`; Bit `4` (`0x10`): `FLAG_HAS_STRIDE_ROPE`; Bit `5` (`0x20`): `FLAG_HAS_HINT8_WEIGHTS` (native on-disk `hint8_b256` / `hint8_pc` 2D linear weights present). Bits `6..31` are reserved and MUST be `0` (`UnsupportedFlags`) for `"photon-hierarchical"`. For `arch_tag = "qwen38-hybrid-photon"`, bits `0..4` carry Qwen3.8 feature flags (`SYNTHETIC_FIXTURE`, `HAS_MTP`, `HAS_HYBRID_COARSE`, `EMBED_F16`, `TIED_EMBEDDINGS`), bit `5` is shared `FLAG_HAS_HINT8_WEIGHTS`, bit `6` (`0x40`) is `FLAG_Q38P_HAS_VISION` (embedded `model.visual.*` Vision Tower), and bit `7` (`0x80`) is `FLAG_Q38P_HAS_DRAFTER` (embedded `dflash2.*` DFlash-2 Drafter); bits `8..31` MUST be `0`. For `arch_tag = "qwen4-moe"`, bit `0` (`0x01`) is `FLAG_Q4_HAS_PLE`, bit `2` (`0x04`) is `FLAG_Q4_HAS_VISION`, bit `3` (`0x08`) is `FLAG_Q4_TIED_EMBEDDINGS`, bit `6` (`0x40`) is `FLAG_Q4_HAS_DFLASH2`, and bit `7` (`0x80`) is `FLAG_Q4_HINT8_PC`. |
-| `12` | 4 | `u32` | `header_size` | MUST equal `128` for `"photon-hierarchical"` and `"qwen38-hybrid-photon"` (or `640` total header+meta bytes for `"qwen4-moe"`). |
-| `16` | 32 | `[32]u8` | `arch_tag` | NUL-padded ASCII architecture dispatch tag (inspected via `model.peekRfrtArchKind`): `"photon-hierarchical"` (dense/multimodal PHOTON), `"qwen38-hybrid-photon"` (Qwen3.8/Qwen3.5 GDN+Full Hybrid PHOTON), or `"qwen4-moe"` (Qwen4 MoE + Engram + Vision + DFlash-2). Any other tag fails with `UnsupportedArchitecture`. |
+| `8` | 4 | `u32` | `flags` | Lower bits `0..15` carry architecture-specific flags (`photon-hierarchical`: bits `0..6` = `VISION_TOWER`, `QKV_BIAS`, `QK_NORM`, `NOPE_MASK`, `STRIDE_ROPE`, `HINT8_WEIGHTS`, `HETEROGENEOUS_LAYERS`; `qwen38-hybrid-photon`: bits `0..7`; `qwen4-moe`: bits `0..7`; `muse-glimmer`: bits `0..4`; `inkling2-loop`: arch-specific feature flags). Shared upper-half container flags (`HeaderFlags`): bit `16` (`0x0001_0000`, `FLAG_HYBRID_NATIVE_QUANT`) marks checkpoints combining native non-BF16 trained weights (`fp8_e4m3`, `fp8_ue8m0`, `fp4_e2m1_packed`) with dense/HINT8 weights; bit `17` (`0x0002_0000`, `FLAG_PAYLOAD_ALIGN_256`) marks 256-byte Section D payload alignment. |
+| `12` | 4 | `u32` | `header_size` | MUST equal `128` for `"photon-hierarchical"` and `"qwen38-hybrid-photon"` (or total fixed header+meta bytes for `"qwen4-moe"`, `"muse-glimmer"`, `"inkling2-loop"`). |
+| `16` | 32 | `[32]u8` | `arch_tag` | NUL-padded ASCII architecture dispatch tag (`model.peekRfrtArchKind`): `"photon-hierarchical"`, `"qwen38-hybrid-photon"`, `"qwen4-moe"`, `"muse-glimmer"`, or `"inkling2-loop"`. Any other tag fails with `UnsupportedArchitecture`. |
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
 | `64` | 8 | `u64` | `provenance_seed` | Deterministic fixture/run RNG seed (`0` if unseeded). |
 | `72` | 8 | `u64` | `meta_offset` | MUST equal `128`. |
 | `80` | 8 | `u64` | `meta_size` | `48 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0)` for `"photon-hierarchical"`; `512` for `"qwen38-hybrid-photon"` and `"qwen4-moe"`. |
 | `88` | 8 | `u64` | `table_offset` | MUST equal `meta_offset + meta_size`. |
 | `96` | 8 | `u64` | `table_size` | Exact byte length of Section C. |
-| `104` | 8 | `u64` | `payload_offset` | MUST equal `alignUp(table_offset + table_size, 64)` and `payload_offset % 64 == 0`. |
-| `112` | 8 | `u64` | `payload_size` | Total byte length of Section D; MUST satisfy `payload_size % 64 == 0`. |
+| `104` | 8 | `u64` | `payload_offset` | MUST equal `alignUp(table_offset + table_size, payload_alignment)` and `payload_offset % payload_alignment == 0`. |
+| `112` | 8 | `u64` | `payload_size` | Total byte length of Section D; MUST satisfy `payload_size % payload_alignment == 0`. |
 | `120` | 4 | `u32` | `tensor_count` | Number of tensor directory entries; MUST match canonical manifest count. |
-| `124` | 4 | `u32` | `payload_alignment` | MUST equal `64` (`InvalidAlignment`). |
+| `124` | 4 | `u32` | `payload_alignment` | MUST equal `64` (`PAYLOAD_ALIGNMENT`) or `256` (`PAYLOAD_ALIGNMENT_256`) (`InvalidAlignment`). |
 
 Total file length MUST satisfy `file_size == payload_offset + payload_size + 32` (checked arithmetic; shorter fails with `TruncatedFile`, longer fails with `TrailingData`).
 
@@ -147,11 +149,15 @@ Contains `tensor_count` contiguous variable-length entries spanning exactly `tab
 
 ### 2.4 Section D — Tensor Payload & Section E — SHA-256 Trailer
 
-- Scalar tensors are dense row-major (C-contiguous) little-endian (`f32`, `f16`, `bf16`, `i8`).
+- Scalar tensors are dense row-major (C-contiguous) little-endian (`f32=0`, `f16=1`, `bf16=2`, `u32=3`, `i32=4`, `u8=5`, `i8=6`).
 - **Canonical Pure 8-Bit Rotated 2D Weight DTypes (`K % 256 == 0`, seed `0x5245_4652`, 256-pt signed FWHT):**
-  - `hint8_pc` (`DType = 9`, canonical pure 8-bit): `[N * K] i8` row-major Hadamard-rotated weights immediately followed by `[N] f32` per-channel scales. Streamed directly into Metal `HINT8-PC` / `StackedHint8Bank` buffers with zero load-time rotation and single-scale inner loops.
-  - `hint8_b256` (`DType = 7`, 8.125 bpw): `[N * K] i8` row-major rotated weights immediately followed by `[(K / 256) * N] f32` block-major little-endian scales.
-- `CheckpointWriter` / `Q38pStreamWriter` emit tensors 64-byte aligned with deterministic `0x00` padding.
+  - `hint8_pc` (`TensorDtype = 9`, canonical pure 8-bit): `[N * K] i8` row-major Hadamard-rotated weights immediately followed by `[N] f32` per-channel scales. Streamed directly into Metal `HINT8-PC` / `StackedHint8Bank` buffers with zero load-time rotation and single-scale inner loops.
+  - `hint8_b256` (`TensorDtype = 7`, 8.125 bpw): `[N * K] i8` row-major rotated weights immediately followed by `[(K / 256) * N] f32` block-major little-endian scales.
+- **First-Class Native Non-BF16 / Hybrid-Quant DTypes (`FLAG_HYBRID_NATIVE_QUANT`, arbitrary rank):**
+  - `fp8_e4m3` (`TensorDtype = 10`, 1 B/elem): OCP / NVIDIA FP8 E4M3FN storage (used for MXFP8 weights and NVFP4 block scales).
+  - `fp8_ue8m0` (`TensorDtype = 11`, 1 B/elem): OCP MXFP8 UE8M0 power-of-two scale exponent (`2^(bits - 127)`).
+  - `fp4_e2m1_packed` (`TensorDtype = 12`, 1 B/packed pair): packed 2×4-bit E2M1 per byte (NVFP4 weights; low nibble = element 0, high nibble = element 1). Stored tensor dimensions follow the packed-byte extents (e.g. `[E, out, in/2]`), matching safetensors verbatim (`byte_size = numel`).
+- `CheckpointWriter` / `Q38pStreamWriter` emit tensors aligned to `payload_alignment` (`64` or `256` bytes) with deterministic `0x00` padding.
 - Section E is the 32-byte `SHA-256` digest computed over `bytes[0 .. file_size - 32]`.
 
 ### 2.5 Hybrid Variant (`arch_tag = "qwen38-hybrid-photon"`)

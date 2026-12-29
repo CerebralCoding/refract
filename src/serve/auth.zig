@@ -142,15 +142,35 @@ pub const AuthState = struct {
         is_loopback: bool,
         auth_header: ?[]const u8,
     ) bool {
+        return self.authorizeWithApiKey(method, path, is_loopback, auth_header, null);
+    }
+
+    /// Authorizes a request accepting either `Authorization: Bearer <token>` or
+    /// `x-api-key: <token>` (for Anthropic SDK compatibility) in constant time.
+    pub fn authorizeWithApiKey(
+        self: *const AuthState,
+        method: http.Method,
+        path: []const u8,
+        is_loopback: bool,
+        auth_header: ?[]const u8,
+        x_api_key_header: ?[]const u8,
+    ) bool {
         if (method == .OPTIONS) return true;
         if (std.mem.eql(u8, path, "/health")) return true;
 
         const expected = self.expected_key orelse return true;
         if (is_loopback and !self.strict) return true;
 
-        const hdr = auth_header orelse return false;
-        const token = extractBearerToken(hdr) orelse return false;
-        return constantTimeEql(token, expected);
+        if (auth_header) |hdr| {
+            if (extractBearerToken(hdr)) |token| {
+                if (constantTimeEql(token, expected)) return true;
+            }
+        }
+        if (x_api_key_header) |key_hdr| {
+            const trimmed = std.mem.trim(u8, key_hdr, " \t");
+            if (trimmed.len > 0 and constantTimeEql(trimmed, expected)) return true;
+        }
+        return false;
     }
 };
 

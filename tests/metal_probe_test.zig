@@ -1150,3 +1150,193 @@ test "metal bridge: wired residency cap, unwired overflow dispatch parity, dynam
     try testing.expectEqual(@as(u64, 0), st_end.long_lived_alloc_count);
     try testing.expectEqual(@as(u64, 0), st_end.overflow_alloc_count);
 }
+
+test "metal bridge: reusable command buffer tape replay, in-encoder copy/fill/blitBarrier, and fast dispatches" {
+    var dev = try refract.metal.Device.initDefault();
+    defer dev.deinit();
+
+    // Preserve Refract's default wired_limit_bytes == 0 unwired residency.
+    try testing.expectEqual(@as(u64, 0), dev.wiredLimitBytes());
+
+    var lib = try dev.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+    defer lib.deinit();
+    var pipe_add = try lib.createPipeline("probe_vec_add_f32");
+    defer pipe_add.deinit();
+
+    const driver_before = dev.driverCurrentAllocatedBytes();
+    const Params = extern struct { count: u32 };
+    const n: usize = 256;
+    const bytes: usize = n * @sizeOf(f32);
+    const params = Params{ .count = n };
+
+    // 1. One-shot compute encoder: in-encoder fillBuffer + copyBuffer + blitBarrier + dispatch*Fast.
+    {
+        var a = try dev.allocShared(bytes);
+        defer a.deinit();
+        var b = try dev.allocShared(bytes);
+        defer b.deinit();
+        var tmp = try dev.allocPrivate(bytes);
+        defer tmp.deinit();
+        var out = try dev.allocShared(bytes);
+        defer out.deinit();
+        var indirect = try dev.allocShared(16);
+        defer indirect.deinit();
+
+        const a_s = try a.asSliceMut(f32);
+        const b_s = try b.asSliceMut(f32);
+        for (0..n) |i| {
+            a_s[i] = @floatFromInt(i);
+            b_s[i] = 2.5;
+        }
+        const ind_s = try indirect.asSliceMut(u32);
+        ind_s[0] = 1; // 1 threadgroup of 256 threads
+        ind_s[1] = 1;
+        ind_s[2] = 1;
+        ind_s[3] = 0;
+
+        // Exercise explicit residency flush via C ABI.
+        refract.metal.c_abi.refract_metal_device_flush_residency(dev.handle);
+
+        var cb = try dev.beginCommandBuffer();
+        defer cb.deinit();
+        {
+            var enc = try cb.beginComputeEncoderConcurrent();
+            defer enc.end();
+
+            // Fill `out` with 0xAA first, then overwrite via compute + copy.
+            enc.fillBuffer(&out, 0, bytes, 0xAA);
+            enc.blitBarrier();
+
+            // tmp = a + b (via dispatchThreadsFast)
+            enc.dispatchThreadsFast(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &a, .index = 0 },
+                .{ .buffer = &b, .index = 1 },
+                .{ .buffer = &tmp, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            enc.blitBarrier();
+
+            // out = copy(tmp)
+            enc.copyBuffer(&tmp, 0, &out, 0, bytes);
+            enc.blitBarrier();
+
+            // tmp = out + b (via dispatchThreadgroupsIndirectFast) -> a + 2*b
+            enc.dispatchThreadgroupsIndirectFast(&pipe_add, &indirect, 0, .{ n, 1, 1 }, &.{
+                .{ .buffer = &out, .index = 0 },
+                .{ .buffer = &b, .index = 1 },
+                .{ .buffer = &tmp, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            enc.executionBarrier();
+            enc.memoryBarrier();
+
+            // out = tmp + b (via dispatchThreadgroupsFast) -> a + 3*b
+            enc.dispatchThreadgroupsFast(&pipe_add, .{ 1, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &tmp, .index = 0 },
+                .{ .buffer = &b, .index = 1 },
+                .{ .buffer = &out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+        _ = try cb.commitAndWait(null, "in_encoder_copy_fill_fast");
+
+        const out_s = try out.asSliceConst(f32);
+        for (out_s, 0..) |v, i| {
+            try testing.expectEqual(@as(f32, @floatFromInt(i)) + 7.5, v);
+        }
+    }
+
+    // 2. Reusable command buffer tape: record once (with fillBuffer, copyBuffer, blitBarrier,
+    //    dispatchThreadsFast, dispatchThreadgroupsFast, dispatchThreadgroupsIndirectFast),
+    //    then replay 5 times with mutated input data and verify exact numerical parity & timing.
+    {
+        var a = try dev.allocShared(bytes);
+        defer a.deinit();
+        var b = try dev.allocShared(bytes);
+        defer b.deinit();
+        var scratch = try dev.allocPrivate(bytes);
+        defer scratch.deinit();
+        var out = try dev.allocShared(bytes);
+        defer out.deinit();
+        var zeroed = try dev.allocShared(bytes);
+        defer zeroed.deinit();
+        var indirect = try dev.allocShared(16);
+        defer indirect.deinit();
+
+        const ind_s = try indirect.asSliceMut(u32);
+        ind_s[0] = 1;
+        ind_s[1] = 1;
+        ind_s[2] = 1;
+        ind_s[3] = 0;
+
+        var reusable = try refract.metal.CommandBuffer.initReusable(&dev);
+        defer reusable.deinit();
+        {
+            var enc = try reusable.beginComputeEncoderConcurrent();
+            defer enc.end();
+
+            // Fill zeroed with 0x00 on every replay.
+            enc.fillBuffer(&zeroed, 0, bytes, 0x00);
+            enc.blitBarrier();
+
+            // scratch = a + b
+            enc.dispatchThreadsFast(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &a, .index = 0 },
+                .{ .buffer = &b, .index = 1 },
+                .{ .buffer = &scratch, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            enc.memoryBarrier();
+
+            // out = scratch + b (indirect) -> a + 2*b
+            enc.dispatchThreadgroupsIndirectFast(&pipe_add, &indirect, 0, .{ n, 1, 1 }, &.{
+                .{ .buffer = &scratch, .index = 0 },
+                .{ .buffer = &b, .index = 1 },
+                .{ .buffer = &out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            enc.blitBarrier();
+
+            // scratch = copy(out) -> a + 2*b
+            enc.copyBuffer(&out, 0, &scratch, 0, bytes);
+            enc.blitBarrier();
+
+            // out = scratch + zeroed (threadgroups) -> a + 2*b (proves fillBuffer ran before compute)
+            enc.dispatchThreadgroupsFast(&pipe_add, .{ 1, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &scratch, .index = 0 },
+                .{ .buffer = &zeroed, .index = 1 },
+                .{ .buffer = &out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+
+        var profiler = refract.metal.Profiler.init(true);
+        for (0..5) |iter| {
+            const base: f32 = @floatFromInt(iter * 10);
+            const delta: f32 = @as(f32, @floatFromInt(iter + 1)) * 1.5;
+            const a_s = try a.asSliceMut(f32);
+            const b_s = try b.asSliceMut(f32);
+            const z_s = try zeroed.asSliceMut(f32);
+            for (0..n) |i| {
+                a_s[i] = base + @as(f32, @floatFromInt(i));
+                b_s[i] = delta;
+                z_s[i] = 999.0; // Must be overwritten with 0.0 by fillBuffer on replay!
+            }
+
+            if (iter == 0) {
+                const sample = try reusable.replayAndWait(&profiler, "reusable_replay_timed");
+                try testing.expect(sample.gpu_timestamps_valid);
+                try testing.expect(sample.gpu_duration_ns > 0);
+                try testing.expectEqual(@as(u32, 3), sample.dispatch_count);
+            } else {
+                _ = try reusable.replayAndWait(null, "reusable_replay_fast");
+            }
+
+            const out_s = try out.asSliceConst(f32);
+            for (out_s, 0..) |v, i| {
+                const expected = base + @as(f32, @floatFromInt(i)) + 2.0 * delta;
+                try testing.expectEqual(expected, v);
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), profiler.samples().len);
+    }
+
+    try testing.expectEqual(@as(usize, 0), dev.accounting.live_buffer_count);
+    try testing.expectEqual(@as(u64, 0), dev.accounting.totalAllocatedBytes());
+    const driver_after = dev.driverCurrentAllocatedBytes();
+    try testing.expect(driver_after <= driver_before + 2 * 1024 * 1024);
+}

@@ -2668,3 +2668,125 @@ test "SERVE-12: Qwen4 MTP-N K=2..8 dynamic depth, ex-ante verify-K (greedy & sto
         }
     }
 }
+
+test "SERVE-API: /v1/responses (sync+stream+chaining), /v1/messages (sync+stream+count_tokens), and x-api-key auth" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+    var weights = try initTinyServeFixture(allocator, &device, 2);
+    defer weights.deinit();
+
+    const btok = model.Tokenizer.byteTokenizer();
+    var srv = try serve.RefractServer.init(allocator, io, &device, &kernels, &weights, &btok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .model_id = "test-model",
+        .max_concurrency = 2,
+        .max_context_tokens = 256,
+        .auth = .{ .api_key = "secret-key-42", .strict = true },
+    });
+    defer srv.deinit();
+    try srv.startBackground();
+    const port = srv.boundPort();
+
+    // 1. Missing API key on /v1/messages returns Anthropic JSON 401
+    {
+        const raw = try sendRawHttpRequest(allocator, io, port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "401 Unauthorized") != null);
+        const body = try httpBodySlice(raw);
+        try testing.expect(std.mem.indexOf(u8, body, "\"type\":\"error\"") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "\"type\":\"authentication_error\"") != null);
+    }
+
+    // 2. POST /v1/messages/count_tokens with x-api-key succeeds
+    {
+        const payload = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: secret-key-42\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ payload.len, payload },
+        );
+        defer allocator.free(req);
+        const raw = try sendRawHttpRequest(allocator, io, port, req);
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "200 OK") != null);
+        const body = try httpBodySlice(raw);
+        try testing.expect(std.mem.indexOf(u8, body, "\"input_tokens\":") != null);
+    }
+
+    // 3. POST /v1/messages non-streaming with x-api-key returns Anthropic message JSON
+    {
+        const payload = "{\"model\":\"test-model\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: secret-key-42\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ payload.len, payload },
+        );
+        defer allocator.free(req);
+        const raw = try sendRawHttpRequest(allocator, io, port, req);
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "200 OK") != null);
+        const body = try httpBodySlice(raw);
+        try testing.expect(std.mem.indexOf(u8, body, "\"type\":\"message\"") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "\"role\":\"assistant\"") != null);
+    }
+
+    // 4. POST /v1/messages streaming emits message_start and message_stop (no [DONE])
+    {
+        const payload = "{\"model\":\"test-model\",\"max_tokens\":4,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: secret-key-42\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ payload.len, payload },
+        );
+        defer allocator.free(req);
+        const raw = try sendRawHttpRequest(allocator, io, port, req);
+        defer allocator.free(raw);
+        try testing.expect(std.mem.indexOf(u8, raw, "200 OK") != null);
+        try testing.expect(std.mem.indexOf(u8, raw, "event: message_start") != null);
+        try testing.expect(std.mem.indexOf(u8, raw, "event: message_stop") != null);
+        try testing.expect(std.mem.indexOf(u8, raw, "[DONE]") == null);
+    }
+
+    // 5. POST /v1/responses non-streaming + previous_response_id chaining + streaming
+    {
+        const payload1 = "{\"model\":\"test-model\",\"max_output_tokens\":4,\"input\":\"hello\",\"store\":true}";
+        const req1 = try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-key-42\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ payload1.len, payload1 },
+        );
+        defer allocator.free(req1);
+        const raw1 = try sendRawHttpRequest(allocator, io, port, req1);
+        defer allocator.free(raw1);
+        try testing.expect(std.mem.indexOf(u8, raw1, "200 OK") != null);
+        const body1 = try httpBodySlice(raw1);
+        var parsed1 = try std.json.parseFromSlice(std.json.Value, allocator, body1, .{});
+        defer parsed1.deinit();
+        const resp_id = parsed1.value.object.get("id").?.string;
+        try testing.expect(std.mem.startsWith(u8, resp_id, "resp_"));
+
+        const payload2 = try std.fmt.allocPrint(
+            allocator,
+            "{{\"model\":\"test-model\",\"max_output_tokens\":4,\"stream\":true,\"previous_response_id\":\"{s}\",\"input\":\"follow-up\"}}",
+            .{resp_id},
+        );
+        defer allocator.free(payload2);
+        const req2 = try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-key-42\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ payload2.len, payload2 },
+        );
+        defer allocator.free(req2);
+        const raw2 = try sendRawHttpRequest(allocator, io, port, req2);
+        defer allocator.free(raw2);
+        try testing.expect(std.mem.indexOf(u8, raw2, "200 OK") != null);
+        try testing.expect(std.mem.indexOf(u8, raw2, "event: response.created") != null);
+        try testing.expect(std.mem.indexOf(u8, raw2, "data: [DONE]") != null);
+    }
+}

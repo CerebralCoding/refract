@@ -9,6 +9,7 @@ const scheduler_mod = @import("../scheduler/mod.zig");
 const vision = @import("../vision/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const muse = @import("../muse/mod.zig");
+const inkling2 = @import("../inkling2/mod.zig");
 const template = @import("template.zig");
 const jinja = @import("jinja.zig");
 const tool_parser = @import("tool_parser.zig");
@@ -20,6 +21,9 @@ const metrics_mod = @import("metrics.zig");
 const q38p_backend = @import("q38p_backend.zig");
 const q4_backend = @import("q4_backend.zig");
 const muse_backend = @import("muse_backend.zig");
+const inkling2_backend = @import("inkling2_backend.zig");
+const responses_mod = @import("responses.zig");
+const messages_mod = @import("messages.zig");
 
 pub const DEFAULT_HOST = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
@@ -138,6 +142,10 @@ const GenerationJob = struct {
     muse_preencoded: []?[]f32 = &.{},
     muse_preencoded_views: []?[]const f32 = &.{},
     image_cache_keys: []?vision_cache_mod.VisionCacheKey = &.{},
+    // Optional pre-encoded multimodal embeddings & flags for Inkling-2 backend.
+    inkling2_image_embeds: ?[]f32 = null,
+    inkling2_image_hash: u64 = 0,
+    inkling2_strict_determinism: bool = false,
     // Optional prompt text tail for Qwen4 suffix diff/JSON shadow indexing.
     shadow_prompt_tail: []u8 = &.{},
 
@@ -186,6 +194,7 @@ const GenerationJob = struct {
         if (self.muse_preencoded.len > 0) self.allocator.free(self.muse_preencoded);
         if (self.muse_preencoded_views.len > 0) self.allocator.free(self.muse_preencoded_views);
         if (self.image_cache_keys.len > 0) self.allocator.free(self.image_cache_keys);
+        if (self.inkling2_image_embeds) |e| if (e.len > 0) self.allocator.free(e);
         if (self.shadow_prompt_tail.len > 0) self.allocator.free(self.shadow_prompt_tail);
         if (self.prompt.len > 0) self.allocator.free(self.prompt);
         self.tokens.deinit(self.allocator);
@@ -384,6 +393,109 @@ pub const ServeBackend = union(enum) {
     q38p: *q38p_backend.Q38pServeEngine,
     qwen4: *q4_backend.Qwen4ServeEngine,
     muse: *muse_backend.MuseServeEngine,
+    inkling2: *inkling2_backend.Inkling2ServeEngine,
+};
+
+const UnifiedStreamParser = union(enum) {
+    generic: tool_parser.StreamParser,
+    inkling: inkling2_backend.InklingStreamParser,
+
+    fn deinit(self: *UnifiedStreamParser) void {
+        switch (self.*) {
+            .generic => |*p| p.deinit(),
+            .inkling => |*p| p.deinit(),
+        }
+    }
+
+    fn pushTokenBorrowed(self: *UnifiedStreamParser, server: *const RefractServer, tok: u32) !tool_parser.StreamDeltaView {
+        switch (self.*) {
+            .generic => |*p| {
+                const raw: []const u8 = if (tok < server.vocab_table.vocab_size)
+                    server.vocab_table.tokenBytes(tok)
+                else
+                    return .{};
+                return p.pushTokenBytesBorrowed(raw);
+            },
+            .inkling => |*p| return p.pushTokenBorrowed(tok),
+        }
+    }
+
+    fn finishBorrowed(self: *UnifiedStreamParser) !tool_parser.StreamDeltaView {
+        switch (self.*) {
+            .generic => |*p| return p.finishBorrowed(),
+            .inkling => |*p| return p.finishBorrowed(),
+        }
+    }
+
+    fn isStopped(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => |*p| p.isStopped(),
+            .inkling => |*p| p.isStopped(),
+        };
+    }
+
+    fn hitStopSequence(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => false,
+            .inkling => |*p| p.hitStopSequence(),
+        };
+    }
+
+    fn matchedStopSequence(self: *const UnifiedStreamParser) ?[]const u8 {
+        return switch (self.*) {
+            .generic => null,
+            .inkling => |*p| p.matchedStopSequence(),
+        };
+    }
+
+    fn wasRepetitionStopped(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => |*p| p.wasRepetitionStopped(),
+            .inkling => false,
+        };
+    }
+
+    fn hadTruncatedToolCall(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => |*p| p.hadTruncatedToolCall(),
+            .inkling => false,
+        };
+    }
+
+    fn hasEmittedToolCalls(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => |*p| p.hasEmittedToolCalls(),
+            .inkling => |*p| p.hasEmittedToolCalls(),
+        };
+    }
+
+    fn reasoningTokenCount(self: *const UnifiedStreamParser) usize {
+        return switch (self.*) {
+            .generic => |*p| p.reasoningTokenCount(),
+            .inkling => |*p| p.reasoningTokenCount(),
+        };
+    }
+
+    fn isInThinkBlock(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => |*p| p.isInThinkBlock(),
+            .inkling => |*p| p.isInThinkBlock(),
+        };
+    }
+
+    fn isInToolCall(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => |*p| p.isInToolCall(),
+            .inkling => |*p| p.isInToolCall(),
+        };
+    }
+
+    fn isInContentPhase(self: *const UnifiedStreamParser) bool {
+        return switch (self.*) {
+            .generic => true,
+            .inkling => |*p| p.isInContentPhase(),
+        };
+    }
 };
 
 /// Pure-Zig OpenAI-compatible HTTP/1.1 serving engine running a dedicated single GPU
@@ -402,11 +514,13 @@ pub const RefractServer = struct {
     schema_cache: json_mask.CompiledSchemaCache,
     vision_cache: vision_cache_mod.VisionEmbedCache,
     specials: template.SpecialTokenIds,
+    inkling_ctrl: inkling2_backend.InklingControlTokens = .{},
     think_open_token_id: ?u32,
     think_close_token_id: ?u32,
     created_ts: i64,
     auth: auth_mod.AuthState,
     metrics: metrics_mod.MetricsRegistry,
+    response_store: responses_mod.ResponseStore,
 
     // Bound TCP listener (valid after `start()`).
     net_server: ?Io.net.Server = null,
@@ -483,6 +597,7 @@ pub const RefractServer = struct {
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(config.enable_metrics),
+            .response_store = responses_mod.ResponseStore.init(allocator),
         };
         return self;
     }
@@ -526,6 +641,7 @@ pub const RefractServer = struct {
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
+            .response_store = responses_mod.ResponseStore.init(allocator),
         };
         return self;
     }
@@ -581,6 +697,7 @@ pub const RefractServer = struct {
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
+            .response_store = responses_mod.ResponseStore.init(allocator),
         };
         return self;
     }
@@ -624,12 +741,59 @@ pub const RefractServer = struct {
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
+            .response_store = responses_mod.ResponseStore.init(allocator),
+        };
+        return self;
+    }
+
+    pub fn initInkling2(
+        allocator: std.mem.Allocator,
+        io: Io,
+        device: *metal.Device,
+        engine: *inkling2_backend.Inkling2ServeEngine,
+        tokenizer: *const model.Tokenizer,
+        config: ServerConfig,
+    ) !*RefractServer {
+        const self = try allocator.create(RefractServer);
+        errdefer allocator.destroy(self);
+
+        var eff_config = config;
+        eff_config.max_context_tokens = @min(config.max_context_tokens, engine.maxContextTokens());
+
+        var auth_state = try auth_mod.AuthState.initFromConfig(allocator, Io.Dir.cwd(), io, eff_config.auth);
+        errdefer auth_state.deinit();
+
+        var vocab_table = try json_mask.VocabByteTable.init(allocator, tokenizer);
+        errdefer vocab_table.deinit();
+
+        const now_ts = Io.Timestamp.now(io, .real);
+        const created_sec: i64 = @intCast(@divFloor(now_ts.nanoseconds, std.time.ns_per_s));
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .config = eff_config,
+            .device = device,
+            .backend = .{ .inkling2 = engine },
+            .tokenizer = tokenizer,
+            .vocab_table = vocab_table,
+            .schema_cache = json_mask.CompiledSchemaCache.init(allocator),
+            .vision_cache = vision_cache_mod.VisionEmbedCache.init(allocator),
+            .specials = template.SpecialTokenIds.detect(tokenizer),
+            .inkling_ctrl = inkling2_backend.InklingControlTokens.detect(tokenizer),
+            .think_open_token_id = tokenizer.lookupTokenId("<think>"),
+            .think_close_token_id = tokenizer.lookupTokenId("</think>"),
+            .created_ts = created_sec,
+            .auth = auth_state,
+            .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
+            .response_store = responses_mod.ResponseStore.init(allocator),
         };
         return self;
     }
 
     pub fn deinit(self: *RefractServer) void {
         self.stop();
+        self.response_store.deinit();
         self.auth.deinit();
         self.vision_cache.deinit();
         self.schema_cache.deinit();
@@ -859,7 +1023,10 @@ pub const RefractServer = struct {
 
             const req_path = std.mem.sliceTo(request.head.target, '?');
             const is_gen_req = (request.head.method == .POST) and
-                (std.mem.eql(u8, req_path, "/v1/chat/completions") or std.mem.eql(u8, req_path, "/v1/completions"));
+                (std.mem.eql(u8, req_path, "/v1/chat/completions") or
+                    std.mem.eql(u8, req_path, "/v1/completions") or
+                    std.mem.eql(u8, req_path, "/v1/responses") or
+                    std.mem.eql(u8, req_path, "/v1/messages"));
             if (is_gen_req) {
                 _ = self.active_gen_reqs_atomic.fetchAdd(1, .acq_rel);
             }
@@ -926,7 +1093,7 @@ pub const RefractServer = struct {
             .{ .name = "content-type", .value = "application/json" },
             .{ .name = "access-control-allow-origin", .value = "*" },
             .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
-            .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+            .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization, x-api-key, anthropic-version" },
         };
         var count: usize = base.len;
         @memcpy(header_storage[0..base.len], &base);
@@ -1027,10 +1194,34 @@ pub const RefractServer = struct {
         );
     }
 
+    fn sendAnthropicErrorJson(
+        self: *RefractServer,
+        request: *http.Server.Request,
+        status: http.Status,
+        err_type: []const u8,
+        message: []const u8,
+        extra_headers: []const http.Header,
+    ) bool {
+        const safe_msg = truncateUtf8Boundary(message, MAX_ERROR_MESSAGE_BYTES);
+        const body = messages_mod.buildAnthropicErrorJson(self.allocator, err_type, safe_msg) catch return false;
+        defer self.allocator.free(body);
+        return self.sendJsonResponse(request, status, body, status != .payload_too_large, extra_headers);
+    }
+
     fn findAuthHeader(request: *const http.Server.Request) ?[]const u8 {
         var it = request.iterateHeaders();
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                return h.value;
+            }
+        }
+        return null;
+    }
+
+    fn findApiKeyHeader(request: *const http.Server.Request) ?[]const u8 {
+        var it = request.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "x-api-key")) {
                 return h.value;
             }
         }
@@ -1088,7 +1279,7 @@ pub const RefractServer = struct {
             const headers = [_]http.Header{
                 .{ .name = "access-control-allow-origin", .value = "*" },
                 .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
-                .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+                .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization, x-api-key, anthropic-version" },
             };
             request.respond("", .{
                 .status = .no_content,
@@ -1107,9 +1298,20 @@ pub const RefractServer = struct {
             return self.handleHealth(request);
         }
 
-        // Enforce Bearer auth on all other endpoints (loopback exempt unless `--api-key-strict`).
+        // Enforce Bearer / x-api-key auth on all other endpoints (loopback exempt unless `--api-key-strict`).
+        const is_anthropic = std.mem.startsWith(u8, path, "/v1/messages");
         const auth_hdr = findAuthHeader(request);
-        if (!self.auth.authorize(method, path, is_loopback, auth_hdr)) {
+        const api_key_hdr = findApiKeyHeader(request);
+        if (!self.auth.authorizeWithApiKey(method, path, is_loopback, auth_hdr, api_key_hdr)) {
+            if (is_anthropic) {
+                return self.sendAnthropicErrorJson(
+                    request,
+                    .unauthorized,
+                    "authentication_error",
+                    "Invalid or missing API key",
+                    &.{},
+                );
+            }
             const hdrs = [_]http.Header{.{ .name = "www-authenticate", .value = "Bearer" }};
             return self.sendErrorJsonWithCode(
                 request,
@@ -1170,6 +1372,27 @@ pub const RefractServer = struct {
             return self.handleChatCompletions(request, stream);
         }
 
+        if (std.mem.eql(u8, path, "/v1/responses")) {
+            if (method != .POST) {
+                return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/responses");
+            }
+            return self.handleResponses(request, stream);
+        }
+
+        if (std.mem.eql(u8, path, "/v1/messages")) {
+            if (method != .POST) {
+                return self.sendAnthropicErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/messages", &.{});
+            }
+            return self.handleMessages(request, stream);
+        }
+
+        if (std.mem.eql(u8, path, "/v1/messages/count_tokens")) {
+            if (method != .POST) {
+                return self.sendAnthropicErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/messages/count_tokens", &.{});
+            }
+            return self.handleMessagesCountTokens(request);
+        }
+
         return self.sendErrorJson(request, .not_found, "invalid_request_error", "Unknown endpoint");
     }
 
@@ -1183,12 +1406,14 @@ pub const RefractServer = struct {
             .q38p => |eng| eng.quantName(),
             .qwen4 => |eng| eng.quantName(),
             .muse => |eng| eng.quantName(),
+            .inkling2 => |eng| eng.quantName(),
         };
         const kv_quant_name: []const u8 = switch (self.backend) {
             .rfrt => self.config.kv_precision.name(),
             .q38p => |eng| eng.kvQuantName(),
             .qwen4 => |eng| eng.kvQuantName(),
             .muse => |eng| eng.kvQuantName(),
+            .inkling2 => |eng| eng.kvQuantName(),
         };
         out.appendSlice(self.allocator, "{\"status\":\"ok\",\"model\":") catch return false;
         template.appendJsonQuotedString(&out, self.allocator, self.config.model_id) catch return false;
@@ -1339,25 +1564,43 @@ pub const RefractServer = struct {
                 if (agp == .bool) add_gen_prompt = agp.bool;
             }
 
-            var diag: jinja.Diagnostic = .{};
-            defer diag.deinit(self.allocator);
-            var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
-                .chat_template = self.config.chat_template,
-                .enable_thinking = tmpl_opts.enable_thinking,
-                .reasoning_effort = tmpl_opts.reasoning_effort,
-                .preserve_thinking = tmpl_opts.preserve_thinking,
-                .add_generation_prompt = add_gen_prompt,
-                .diagnostic = &diag,
-            }) catch |err| {
-                var err_buf: [MAX_ERROR_MESSAGE_BYTES]u8 = undefined;
-                const msg = logAndFormatTemplateRenderError(&err_buf, "/v1/tokenize", "Failed to render chat prompt", err, &diag);
-                return self.sendErrorJson(request, .bad_request, "invalid_request_error", msg);
-            };
-            defer formatted.deinit(self.allocator);
+            if (self.backend == .inkling2) {
+                const eng = self.backend.inkling2;
+                const eff_effort: ?[]const u8 = if (tmpl_opts.enable_thinking == false)
+                    "none"
+                else
+                    tmpl_opts.reasoning_effort orelse eng.config.default_reasoning_effort;
+                const prompt_text = inkling2.chat_format.formatMessages(self.allocator, messages, .{
+                    .tools = if (tool_choice == .none) &.{} else tools,
+                    .reasoning_effort = eff_effort,
+                }) catch {
+                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to render Inkling chat prompt");
+                };
+                defer self.allocator.free(prompt_text);
+                token_ids = self.tokenizer.encode(self.allocator, prompt_text) catch {
+                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize rendered prompt");
+                };
+            } else {
+                var diag: jinja.Diagnostic = .{};
+                defer diag.deinit(self.allocator);
+                var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
+                    .chat_template = self.config.chat_template,
+                    .enable_thinking = tmpl_opts.enable_thinking,
+                    .reasoning_effort = tmpl_opts.reasoning_effort,
+                    .preserve_thinking = tmpl_opts.preserve_thinking,
+                    .add_generation_prompt = add_gen_prompt,
+                    .diagnostic = &diag,
+                }) catch |err| {
+                    var err_buf: [MAX_ERROR_MESSAGE_BYTES]u8 = undefined;
+                    const msg = logAndFormatTemplateRenderError(&err_buf, "/v1/tokenize", "Failed to render chat prompt", err, &diag);
+                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", msg);
+                };
+                defer formatted.deinit(self.allocator);
 
-            token_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
-                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize rendered prompt");
-            };
+                token_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
+                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize rendered prompt");
+                };
+            }
         } else {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Provide either 'text' or 'messages'");
         }
@@ -1655,9 +1898,27 @@ pub const RefractServer = struct {
         };
     }
 
-    pub fn parseSamplingParams(
-        obj: std.json.ObjectMap,
-    ) !struct {
+    fn normalizeInklingEffort(
+        enable_thinking: ?bool,
+        effort: ?[]const u8,
+        default_effort: ?[]const u8,
+    ) ?[]const u8 {
+        if (enable_thinking == false) return "none";
+        const raw = effort orelse default_effort;
+        if (raw) |r| {
+            if (std.ascii.eqlIgnoreCase(r, "off") or
+                std.ascii.eqlIgnoreCase(r, "disabled") or
+                std.ascii.eqlIgnoreCase(r, "none") or
+                std.mem.eql(u8, r, "0"))
+            {
+                return "none";
+            }
+            return r;
+        }
+        return null;
+    }
+
+    const ParsedSamplingParams = struct {
         sampling: generation.SamplingConfig,
         max_tokens: usize,
         min_tokens: usize,
@@ -1665,7 +1926,18 @@ pub const RefractServer = struct {
         stream: bool,
         logprobs: bool,
         top_logprobs: u8,
-    } {
+    };
+
+    pub fn parseSamplingParams(
+        obj: std.json.ObjectMap,
+    ) !ParsedSamplingParams {
+        return parseSamplingParamsWithOptions(obj, false);
+    }
+
+    pub fn parseSamplingParamsWithOptions(
+        obj: std.json.ObjectMap,
+        allow_int_logprobs: bool,
+    ) !ParsedSamplingParams {
         var temp: f32 = 0.0;
         var temp_set = false;
         if (obj.get("temperature")) |tv| {
@@ -1762,15 +2034,20 @@ pub const RefractServer = struct {
         }
 
         var logprobs = false;
+        var top_logprobs: u8 = 0;
         if (obj.get("logprobs")) |lpv| {
             switch (lpv) {
                 .null => {},
                 .bool => |b| logprobs = b,
+                .integer => |n| {
+                    if (!allow_int_logprobs or n < 0 or n > generation.MAX_TOP_LOGPROBS) return error.InvalidSamplingParam;
+                    logprobs = true;
+                    top_logprobs = @intCast(n);
+                },
                 else => return error.InvalidSamplingParam,
             }
         }
 
-        var top_logprobs: u8 = 0;
         if (obj.get("top_logprobs")) |tlpv| {
             switch (tlpv) {
                 .null => {},
@@ -1904,6 +2181,12 @@ pub const RefractServer = struct {
             if (tok == st) return true;
         }
         if (job.session_config.ignore_eos) return false;
+        if (self.backend == .inkling2) {
+            if (is_chat) return false; // InklingStreamParser handles end_sampling/end_message cleanly with flushing.
+            if (self.inkling_ctrl.primaryStopTokenId()) |st| if (tok == st) return true;
+            if (self.tokenizer.eosId()) |eos| if (tok == eos) return true;
+            return false;
+        }
         if (is_chat) {
             return self.specials.isStopTokenId(tok);
         }
@@ -2020,7 +2303,7 @@ pub const RefractServer = struct {
             else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Field 'prompt' must be a string"),
         };
 
-        const params = parseSamplingParams(obj) catch {
+        const params = parseSamplingParamsWithOptions(obj, true) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid sampling or generation parameters");
         };
         const include_usage = parseStreamOptions(obj) catch {
@@ -2056,7 +2339,7 @@ pub const RefractServer = struct {
                 .hier_gen
             else
                 .rec_gen,
-            .q38p, .qwen4, .muse => .rec_gen,
+            .q38p, .qwen4, .muse, .inkling2 => .rec_gen,
         };
 
         const job = self.allocator.create(GenerationJob) catch {
@@ -2308,6 +2591,7 @@ pub const RefractServer = struct {
 
         var hit_stop_token = false;
         var seen_tokens: usize = 0;
+        var text_offset: usize = 0;
         var now_ns = self.monotonicNs();
         var last_write_ns = now_ns;
         var last_token_ns = now_ns;
@@ -2391,10 +2675,11 @@ pub const RefractServer = struct {
                                 }
                             }
                             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
-                            self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, delta.content, lp_slice, null, null) catch {
+                            self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, delta.content, lp_slice, text_offset, null, null) catch {
                                 stop_loop = true;
                                 break;
                             };
+                            text_offset += delta.content.len;
                         } else if (return_logprobs and !delta.stopped and raw.len > 0) {
                             if (ev.logprob) |lp| {
                                 pending_lps.append(self.allocator, lp) catch {
@@ -2429,14 +2714,15 @@ pub const RefractServer = struct {
         if (final_delta.content.len > 0) {
             chunk_buf.clearRetainingCapacity();
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
-            self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, final_delta.content, lp_slice, null, null) catch return false;
+            self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, final_delta.content, lp_slice, text_offset, null, null) catch return false;
+            text_offset += final_delta.content.len;
             writeAndFlushSse(&bw, chunk_buf.items) catch return false;
         }
         if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
         const finish_reason: []const u8 = if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos) "stop" else "length";
         chunk_buf.clearRetainingCapacity();
-        self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, "", null, finish_reason, null) catch return false;
+        self.appendCompletionSseChunkWithPrefix(&chunk_buf, sse_prefix, "", null, text_offset, finish_reason, null) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch return false;
 
         if (include_usage) {
@@ -2615,6 +2901,49 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "]}");
     }
 
+    /// Formats OpenAI legacy `/v1/completions` `choices[0].logprobs` object:
+    /// `{"tokens":[...],"token_logprobs":[...],"top_logprobs":[{...}],"text_offset":[...]}`.
+    fn appendLegacyCompletionLogprobsJson(
+        self: *const RefractServer,
+        out: *std.ArrayList(u8),
+        entries: []const generation.TokenLogprob,
+        base_text_offset: usize,
+    ) !void {
+        try out.appendSlice(self.allocator, "{\"tokens\":[");
+        for (entries, 0..) |lp, idx| {
+            if (idx > 0) try out.append(self.allocator, ',');
+            try appendJsonSafeTokenString(out, self.allocator, self.tokenRawBytes(lp.token));
+        }
+        try out.appendSlice(self.allocator, "],\"token_logprobs\":[");
+        for (entries, 0..) |lp, idx| {
+            if (idx > 0) try out.append(self.allocator, ',');
+            try appendLogprobFloat(out, self.allocator, lp.logprob);
+        }
+        try out.appendSlice(self.allocator, "],\"top_logprobs\":[");
+        for (entries, 0..) |lp, idx| {
+            if (idx > 0) try out.append(self.allocator, ',');
+            try out.append(self.allocator, '{');
+            const tops = lp.topSlice();
+            for (tops, 0..) |top_e, tidx| {
+                if (tidx > 0) try out.append(self.allocator, ',');
+                try appendJsonSafeTokenString(out, self.allocator, self.tokenRawBytes(top_e.token));
+                try out.append(self.allocator, ':');
+                try appendLogprobFloat(out, self.allocator, top_e.logprob);
+            }
+            try out.append(self.allocator, '}');
+        }
+        try out.appendSlice(self.allocator, "],\"text_offset\":[");
+        var off = base_text_offset;
+        var off_buf: [24]u8 = undefined;
+        for (entries, 0..) |lp, idx| {
+            if (idx > 0) try out.append(self.allocator, ',');
+            const s = std.fmt.bufPrint(&off_buf, "{d}", .{off}) catch unreachable;
+            try out.appendSlice(self.allocator, s);
+            off += self.tokenRawBytes(lp.token).len;
+        }
+        try out.appendSlice(self.allocator, "]}");
+    }
+
     fn buildCompletionJson(
         self: *RefractServer,
         resp_id: []const u8,
@@ -2638,7 +2967,7 @@ pub const RefractServer = struct {
         try template.appendJsonQuotedString(&out, self.allocator, text);
         try out.appendSlice(self.allocator, ",\"logprobs\":");
         if (logprobs_content) |lps| {
-            try self.appendLogprobsContentObjectJson(&out, lps);
+            try self.appendLegacyCompletionLogprobsJson(&out, lps, 0);
         } else {
             try out.appendSlice(self.allocator, "null");
         }
@@ -2674,6 +3003,7 @@ pub const RefractServer = struct {
         prefix: []const u8,
         text: []const u8,
         logprobs_content: ?[]const generation.TokenLogprob,
+        base_text_offset: usize,
         finish_reason: ?[]const u8,
         usage: ?UsageInfo,
     ) !void {
@@ -2681,7 +3011,7 @@ pub const RefractServer = struct {
         try template.appendJsonQuotedString(out, self.allocator, text);
         try out.appendSlice(self.allocator, ",\"logprobs\":");
         if (logprobs_content) |lps| {
-            try self.appendLogprobsContentObjectJson(out, lps);
+            try self.appendLegacyCompletionLogprobsJson(out, lps, base_text_offset);
         } else {
             try out.appendSlice(self.allocator, "null");
         }
@@ -2776,29 +3106,108 @@ pub const RefractServer = struct {
         var stop_ids_transferred = false;
         defer if (!stop_ids_transferred and stop_token_ids.len > 0) self.allocator.free(stop_token_ids);
 
-        // Render via real Jinja2 ChatTemplate when available (fallback cleanly to ChatML).
-        var diag: jinja.Diagnostic = .{};
-        defer diag.deinit(self.allocator);
-        var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
-            .chat_template = self.config.chat_template,
-            .enable_thinking = tmpl_opts.enable_thinking,
-            .reasoning_effort = tmpl_opts.reasoning_effort,
-            .preserve_thinking = tmpl_opts.preserve_thinking,
-            .add_generation_prompt = true,
-            .diagnostic = &diag,
-        }) catch |err| {
-            var err_buf: [MAX_ERROR_MESSAGE_BYTES]u8 = undefined;
-            const msg = logAndFormatTemplateRenderError(&err_buf, "/v1/chat/completions", "Failed to format chat prompt", err, &diag);
-            return self.sendErrorJson(request, .bad_request, "invalid_request_error", msg);
+        // Render prompt: Inkling-2 uses native structured control-token formatting; other backends use Jinja2 / ChatML.
+        var formatted: template.FormattedPrompt = .{
+            .text = &.{},
+            .spans = &.{},
+            .image_data_uris = &.{},
+            .prompt_opened_think = false,
         };
-        defer formatted.deinit(self.allocator);
+        var has_formatted = false;
+        defer if (has_formatted) formatted.deinit(self.allocator);
 
-        // Span-provenance tokenization: untrusted user/tool content can NEVER inject special control tokens!
-        var prompt_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
-            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize formatted chat prompt");
-        };
+        var prompt_ids: []u32 = &.{};
         var prompt_transferred = false;
-        defer if (!prompt_transferred) self.allocator.free(prompt_ids);
+        defer if (!prompt_transferred and prompt_ids.len > 0) self.allocator.free(prompt_ids);
+
+        var inkling_prefill_mode: inkling2_backend.AssistantPrefillMode = .none;
+        var inkling_image_embeds: ?[]f32 = null;
+        var inkling_embeds_transferred = false;
+        defer if (!inkling_embeds_transferred) {
+            if (inkling_image_embeds) |e| if (e.len > 0) self.allocator.free(e);
+        };
+        var inkling_image_hash: u64 = 0;
+
+        if (self.backend == .inkling2) {
+            const eng = self.backend.inkling2;
+            const eff_effort = normalizeInklingEffort(tmpl_opts.enable_thinking, tmpl_opts.reasoning_effort, eng.config.default_reasoning_effort);
+            const eff_tools: []const template.ToolDefinition = if (tool_choice == .none) &.{} else tools;
+            const prompt_text = inkling2_backend.formatMessagesWithPrefill(self.allocator, messages, .{
+                .tools = eff_tools,
+                .reasoning_effort = eff_effort,
+            }, null) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to format Inkling chat prompt");
+            };
+            defer self.allocator.free(prompt_text);
+
+            var img_uris: std.ArrayList([]const u8) = .empty;
+            defer img_uris.deinit(req_arena);
+            for (messages) |m| {
+                for (m.parts) |p| switch (p) {
+                    .image_url => |u| img_uris.append(req_arena, u) catch {
+                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                    },
+                    .text => {},
+                };
+            }
+
+            var enc_imgs = if (img_uris.items.len > 0)
+                eng.encodeRequestImages(self.io, self.allocator, &self.vision_cache, img_uris.items) catch |err| switch (err) {
+                    error.VisionNotLoaded => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model checkpoint does not include a vision encoder"),
+                    error.UnsupportedImageUri => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported image_url"),
+                    else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to encode multimodal image"),
+                }
+            else
+                inkling2_backend.EncodedInklingImages{};
+            defer enc_imgs.deinit(self.allocator);
+
+            const base_ids = inkling2.chat_format.encodeWithImageExpansion(
+                self.allocator,
+                self.tokenizer,
+                prompt_text,
+                eng.modelConfig().image_token_id,
+                enc_imgs.counts,
+            ) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize Inkling chat prompt");
+            };
+            inkling_prefill_mode = if (response_format != .text)
+                .text
+            else
+                inkling2_backend.resolveAssistantPrefillMode(self.inkling_ctrl, eff_tools.len, eff_effort, false);
+            prompt_ids = inkling2_backend.appendAssistantPrefillTokens(
+                self.allocator,
+                base_ids,
+                self.inkling_ctrl,
+                inkling_prefill_mode,
+            ) catch {
+                self.allocator.free(base_ids);
+                return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+            };
+            inkling_image_embeds = enc_imgs.embeds;
+            enc_imgs.embeds = null;
+            inkling_image_hash = enc_imgs.image_hash;
+        } else {
+            var diag: jinja.Diagnostic = .{};
+            defer diag.deinit(self.allocator);
+            formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
+                .chat_template = self.config.chat_template,
+                .enable_thinking = tmpl_opts.enable_thinking,
+                .reasoning_effort = tmpl_opts.reasoning_effort,
+                .preserve_thinking = tmpl_opts.preserve_thinking,
+                .add_generation_prompt = true,
+                .diagnostic = &diag,
+            }) catch |err| {
+                var err_buf: [MAX_ERROR_MESSAGE_BYTES]u8 = undefined;
+                const msg = logAndFormatTemplateRenderError(&err_buf, "/v1/chat/completions", "Failed to format chat prompt", err, &diag);
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", msg);
+            };
+            has_formatted = true;
+
+            // Span-provenance tokenization: untrusted user/tool content can NEVER inject special control tokens!
+            prompt_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize formatted chat prompt");
+            };
+        }
 
         // Optional multimodal image decoding via native Apple ImageIO.
         var img_tensors: std.ArrayList(core.HostTensor) = .empty;
@@ -3232,6 +3641,7 @@ pub const RefractServer = struct {
                     self.allocator.free(prompt_ids);
                     prompt_ids = expanded.toOwnedSlice(self.allocator) catch return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
                 },
+                .inkling2 => {},
             }
         }
 
@@ -3336,7 +3746,7 @@ pub const RefractServer = struct {
             cached_tool_schemas.deinit(self.allocator);
         }
 
-        const xml_tool_template = if (self.config.chat_template) |ct| ct.usesXmlToolCalls() else false;
+        const xml_tool_template = (self.backend == .inkling2) or (if (self.config.chat_template) |ct| ct.usesXmlToolCalls() else false);
         const need_tool_mask_schemas = (response_format == .text) and parse_tools_enabled and !xml_tool_template;
 
         const tool_specs = req_arena.alloc(json_mask.ToolConstraintSpec, tools.len) catch {
@@ -3497,7 +3907,7 @@ pub const RefractServer = struct {
                 .hier_gen
             else
                 .rec_gen,
-            .q38p, .qwen4, .muse => .rec_gen,
+            .q38p, .qwen4, .muse, .inkling2 => .rec_gen,
         };
 
         var think_close_tokens: []u32 = &.{};
@@ -3562,11 +3972,13 @@ pub const RefractServer = struct {
             .muse_preencoded = owned_muse_preencoded,
             .muse_preencoded_views = owned_muse_preencoded_views,
             .image_cache_keys = owned_img_cache_keys,
+            .inkling2_image_embeds = inkling_image_embeds,
+            .inkling2_image_hash = inkling_image_hash,
             .shadow_prompt_tail = shadow_prompt_tail,
             .session_config = .{
                 .mode = mode,
                 .max_context_tokens = req_ctx,
-                .eos_token_id = self.specials.primaryStopTokenId(),
+                .eos_token_id = if (self.backend == .inkling2) self.inkling_ctrl.primaryStopTokenId() else self.specials.primaryStopTokenId(),
                 .ignore_eos = params.ignore_eos,
                 .min_tokens = params.min_tokens,
                 .stop_token_ids = stop_token_ids,
@@ -3586,6 +3998,7 @@ pub const RefractServer = struct {
         muse_preencoded_transferred = true;
         muse_preencoded_views_transferred = true;
         img_cache_keys_transferred = true;
+        inkling_embeds_transferred = true;
         mask_transferred = true;
         think_close_transferred = true;
         shadow_tail_transferred = true;
@@ -3624,19 +4037,28 @@ pub const RefractServer = struct {
         const call_prefix = std.fmt.bufPrint(&call_prefix_buf, "call_{d}_", .{resp_num}) catch "call_";
 
         // Seed `in_think_block` strictly from `formatted.prompt_opened_think` (NEVER from request `enable_thinking`).
-        var parser = tool_parser.StreamParser.initWithOptions(self.allocator, .{
-            .user_stops = user_stops,
-            .include_chat_stops = true,
-            .parse_tool_calls = parse_tools_enabled,
-            .declared_tools = if (parse_tools_enabled) declared_tool_names else &.{},
-            .tool_schemas = if (parse_tools_enabled) tools else &.{},
-            .prompt_opened_think = formatted.prompt_opened_think,
-            .parse_reasoning = true,
-            .enable_repetition_guard = true,
-            .call_id_prefix = call_prefix,
-        }) catch {
-            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-        };
+        var parser: UnifiedStreamParser = if (self.backend == .inkling2)
+            .{ .inkling = inkling2_backend.InklingStreamParser.init(self.allocator, self.tokenizer, self.inkling_ctrl, .{
+                .stop_sequences = user_stops,
+                .prefill_mode = inkling_prefill_mode,
+                .ignore_eos = params.ignore_eos,
+                .min_tokens = params.min_tokens,
+                .call_id_prefix = call_prefix,
+            }) }
+        else
+            .{ .generic = tool_parser.StreamParser.initWithOptions(self.allocator, .{
+                .user_stops = user_stops,
+                .include_chat_stops = true,
+                .parse_tool_calls = parse_tools_enabled,
+                .declared_tools = if (parse_tools_enabled) declared_tool_names else &.{},
+                .tool_schemas = if (parse_tools_enabled) tools else &.{},
+                .prompt_opened_think = formatted.prompt_opened_think,
+                .parse_reasoning = true,
+                .enable_repetition_guard = true,
+                .call_id_prefix = call_prefix,
+            }) catch {
+                return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+            } };
         defer parser.deinit();
 
         if (params.stream) {
@@ -3689,16 +4111,14 @@ pub const RefractServer = struct {
                             break;
                         }
                         seen_tokens += 1;
-                        const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
-                            self.vocab_table.tokenBytes(tok)
-                        else
-                            continue;
-
                         const started_in_think = parser.isInThinkBlock();
-                        const delta = parser.pushTokenBytesBorrowed(raw) catch {
+                        const delta = parser.pushTokenBorrowed(self, tok) catch {
                             stop_loop = true;
                             break;
                         };
+                        const raw_non_empty = tok < self.vocab_table.vocab_size and self.vocab_table.tokenBytes(tok).len > 0;
+                        const tok_emits_content_lp = (self.backend != .inkling2) or
+                            (!self.inkling_ctrl.isControl(tok) and !self.tokenizer.isSpecialId(tok) and parser.isInContentPhase());
                         if (delta.reasoning_content.len > 0) {
                             full_reasoning.appendSlice(self.allocator, delta.reasoning_content) catch {
                                 stop_loop = true;
@@ -3719,16 +4139,18 @@ pub const RefractServer = struct {
                                     };
                                     pending_lps.clearRetainingCapacity();
                                 }
-                                if (ev.logprob) |lp| {
-                                    content_logprobs.append(self.allocator, lp) catch {
-                                        stop_loop = true;
-                                        break;
-                                    };
+                                if (tok_emits_content_lp) {
+                                    if (ev.logprob) |lp| {
+                                        content_logprobs.append(self.allocator, lp) catch {
+                                            stop_loop = true;
+                                            break;
+                                        };
+                                    }
                                 }
                             }
-                        } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
+                        } else if (delta.reasoning_content.len > 0 or delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think or !tok_emits_content_lp) {
                             pending_lps.clearRetainingCapacity();
-                        } else if (params.logprobs and !delta.stopped and raw.len > 0) {
+                        } else if (params.logprobs and !delta.stopped and raw_non_empty) {
                             if (ev.logprob) |lp| {
                                 pending_lps.append(self.allocator, lp) catch {
                                     stop_loop = true;
@@ -3828,7 +4250,7 @@ pub const RefractServer = struct {
         request: *http.Server.Request,
         stream: Io.net.Stream,
         job: *GenerationJob,
-        parser: *tool_parser.StreamParser,
+        parser: *UnifiedStreamParser,
         resp_id: []const u8,
         include_usage: bool,
         return_logprobs: bool,
@@ -3942,16 +4364,14 @@ pub const RefractServer = struct {
                             break;
                         }
                         seen_tokens += 1;
-                        const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
-                            self.vocab_table.tokenBytes(tok)
-                        else
-                            continue;
-
                         const started_in_think = parser.isInThinkBlock();
-                        const delta = parser.pushTokenBytesBorrowed(raw) catch {
+                        const delta = parser.pushTokenBorrowed(self, tok) catch {
                             stop_loop = true;
                             break;
                         };
+                        const raw_non_empty = tok < self.vocab_table.vocab_size and self.vocab_table.tokenBytes(tok).len > 0;
+                        const tok_emits_content_lp = (self.backend != .inkling2) or
+                            (!self.inkling_ctrl.isControl(tok) and !self.tokenizer.isSpecialId(tok) and parser.isInContentPhase());
 
                         if (delta.reasoning_content.len > 0) {
                             pending_lps.clearRetainingCapacity();
@@ -3970,11 +4390,13 @@ pub const RefractServer = struct {
                                     };
                                     pending_lps.clearRetainingCapacity();
                                 }
-                                if (ev.logprob) |lp| {
-                                    chunk_lps.append(self.allocator, lp) catch {
-                                        stop_loop = true;
-                                        break;
-                                    };
+                                if (tok_emits_content_lp) {
+                                    if (ev.logprob) |lp| {
+                                        chunk_lps.append(self.allocator, lp) catch {
+                                            stop_loop = true;
+                                            break;
+                                        };
+                                    }
                                 }
                             }
                             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
@@ -3982,9 +4404,9 @@ pub const RefractServer = struct {
                                 stop_loop = true;
                                 break;
                             };
-                        } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
+                        } else if (delta.reasoning_content.len > 0 or delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think or !tok_emits_content_lp) {
                             pending_lps.clearRetainingCapacity();
-                        } else if (return_logprobs and !delta.stopped and raw.len > 0) {
+                        } else if (return_logprobs and !delta.stopped and raw_non_empty) {
                             if (ev.logprob) |lp| {
                                 pending_lps.append(self.allocator, lp) catch {
                                     stop_loop = true;
@@ -4211,13 +4633,1899 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "}]}\n\n");
     }
 
+    const PreparedStructuredPrompt = struct {
+        prompt_ids: []u32 = &.{},
+        prompt_opened_think: bool = false,
+        inkling_prefill_mode: inkling2_backend.AssistantPrefillMode = .none,
+        inkling_image_embeds: ?[]f32 = null,
+        inkling_image_hash: u64 = 0,
+        image_tensors: []core.HostTensor = &.{},
+        multimodal_segments: []vision.PromptSegment = &.{},
+        q38p_images: []qwen38.PreprocessedImage = &.{},
+        q38p_preencoded: []qwen38.EncodedImageResult = &.{},
+        muse_images: []muse.MusePreprocessedImage = &.{},
+        muse_preencoded: []?[]f32 = &.{},
+        muse_preencoded_views: []?[]const f32 = &.{},
+        image_cache_keys: []?vision_cache_mod.VisionCacheKey = &.{},
+        shadow_prompt_tail: []u8 = &.{},
+        total_prompt_len: usize = 0,
+
+        fn deinit(self: *PreparedStructuredPrompt, allocator: std.mem.Allocator) void {
+            if (self.prompt_ids.len > 0) allocator.free(self.prompt_ids);
+            if (self.inkling_image_embeds) |e| if (e.len > 0) allocator.free(e);
+            if (self.multimodal_segments.len > 0) allocator.free(self.multimodal_segments);
+            for (self.image_tensors) |*t| t.deinit();
+            if (self.image_tensors.len > 0) allocator.free(self.image_tensors);
+            for (self.q38p_images) |*qi| qi.deinit();
+            if (self.q38p_images.len > 0) allocator.free(self.q38p_images);
+            for (self.q38p_preencoded) |*qe| qe.deinit();
+            if (self.q38p_preencoded.len > 0) allocator.free(self.q38p_preencoded);
+            for (self.muse_images) |*mi| mi.deinit();
+            if (self.muse_images.len > 0) allocator.free(self.muse_images);
+            for (self.muse_preencoded) |me_opt| {
+                if (me_opt) |me| allocator.free(me);
+            }
+            if (self.muse_preencoded.len > 0) allocator.free(self.muse_preencoded);
+            if (self.muse_preencoded_views.len > 0) allocator.free(self.muse_preencoded_views);
+            if (self.image_cache_keys.len > 0) allocator.free(self.image_cache_keys);
+            if (self.shadow_prompt_tail.len > 0) allocator.free(self.shadow_prompt_tail);
+            self.* = .{};
+        }
+    };
+
+    const PreparePromptError = error{
+        FormatFailed,
+        TokenizeFailed,
+        VisionNotSupported,
+        InvalidImage,
+        EmptyPrompt,
+        OutOfMemory,
+    };
+
+    fn defaultReasoningEffort(self: *const RefractServer) ?[]const u8 {
+        return switch (self.backend) {
+            .inkling2 => |eng| eng.config.default_reasoning_effort,
+            else => null,
+        };
+    }
+
+    fn prepareStructuredPrompt(
+        self: *RefractServer,
+        messages: []const template.ChatMessage,
+        image_uris: []const []const u8,
+        tools: []const template.ToolDefinition,
+        tool_choice: template.ToolChoice,
+        enable_thinking: ?bool,
+        reasoning_effort: ?[]const u8,
+        assistant_prefill: ?[]const u8,
+        force_text_prefill: bool,
+    ) PreparePromptError!PreparedStructuredPrompt {
+        var prep = PreparedStructuredPrompt{};
+        errdefer prep.deinit(self.allocator);
+
+        if (self.backend == .inkling2) {
+            const eng = self.backend.inkling2;
+            const eff_effort = normalizeInklingEffort(enable_thinking, reasoning_effort, eng.config.default_reasoning_effort);
+            const eff_tools: []const template.ToolDefinition = if (tool_choice == .none) &.{} else tools;
+            const prompt_text = inkling2_backend.formatMessagesWithPrefill(self.allocator, messages, .{
+                .tools = eff_tools,
+                .reasoning_effort = eff_effort,
+            }, assistant_prefill) catch return error.OutOfMemory;
+            defer self.allocator.free(prompt_text);
+
+            var enc_imgs = if (image_uris.len > 0)
+                eng.encodeRequestImages(self.io, self.allocator, &self.vision_cache, image_uris) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.VisionNotLoaded => error.VisionNotSupported,
+                    else => error.InvalidImage,
+                }
+            else
+                inkling2_backend.EncodedInklingImages{};
+            defer enc_imgs.deinit(self.allocator);
+
+            const base_ids = inkling2.chat_format.encodeWithImageExpansion(
+                self.allocator,
+                self.tokenizer,
+                prompt_text,
+                eng.modelConfig().image_token_id,
+                enc_imgs.counts,
+            ) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.TokenizeFailed,
+            };
+            if (assistant_prefill != null) {
+                prep.inkling_prefill_mode = .text;
+                prep.prompt_ids = base_ids;
+            } else {
+                prep.inkling_prefill_mode = if (force_text_prefill)
+                    .text
+                else
+                    inkling2_backend.resolveAssistantPrefillMode(self.inkling_ctrl, eff_tools.len, eff_effort, false);
+                prep.prompt_ids = inkling2_backend.appendAssistantPrefillTokens(
+                    self.allocator,
+                    base_ids,
+                    self.inkling_ctrl,
+                    prep.inkling_prefill_mode,
+                ) catch {
+                    self.allocator.free(base_ids);
+                    return error.OutOfMemory;
+                };
+            }
+            prep.inkling_image_embeds = enc_imgs.embeds;
+            enc_imgs.embeds = null;
+            prep.inkling_image_hash = enc_imgs.image_hash;
+            prep.total_prompt_len = prep.prompt_ids.len;
+            if (prep.total_prompt_len == 0) return error.EmptyPrompt;
+            return prep;
+        }
+
+        // Non-Inkling Refract backends (.rfrt, .q38p, .qwen4, .muse)
+        var diag: jinja.Diagnostic = .{};
+        defer diag.deinit(self.allocator);
+        var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
+            .chat_template = self.config.chat_template,
+            .enable_thinking = enable_thinking,
+            .reasoning_effort = reasoning_effort,
+            .add_generation_prompt = true,
+            .diagnostic = &diag,
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.FormatFailed,
+        };
+        defer formatted.deinit(self.allocator);
+        prep.prompt_opened_think = formatted.prompt_opened_think;
+
+        var base_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.TokenizeFailed,
+        };
+        if (assistant_prefill) |pf| {
+            if (pf.len > 0) {
+                const pf_ids = self.tokenizer.encode(self.allocator, pf) catch |err| {
+                    self.allocator.free(base_ids);
+                    return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.TokenizeFailed,
+                    };
+                };
+                defer self.allocator.free(pf_ids);
+                const merged = self.allocator.alloc(u32, base_ids.len + pf_ids.len) catch {
+                    self.allocator.free(base_ids);
+                    return error.OutOfMemory;
+                };
+                @memcpy(merged[0..base_ids.len], base_ids);
+                @memcpy(merged[base_ids.len..], pf_ids);
+                self.allocator.free(base_ids);
+                base_ids = merged;
+            }
+        }
+        prep.prompt_ids = base_ids;
+
+        const all_uris: []const []const u8 = if (formatted.image_data_uris.len > 0)
+            formatted.image_data_uris
+        else
+            image_uris;
+
+        var extra_visual_ctx: usize = 0;
+        if (all_uris.len > 0) {
+            switch (self.backend) {
+                .rfrt => |rfrt| {
+                    const vw = if (rfrt.weights.vision_tower_group) |*vg| vg else return error.VisionNotSupported;
+                    const vh = &vw.config;
+                    const vtok_per_img: usize = @intCast(vh.numVisualTokens() catch return error.InvalidImage);
+                    const inj_lvl: usize = @intCast(vh.injection_level.resolve(@intCast(rfrt.weights.config.num_levels)) catch return error.InvalidImage);
+                    var inj_stride: usize = 1;
+                    for (0..inj_lvl) |lvl| inj_stride *= rfrt.weights.config.chunk_sizes[lvl];
+
+                    var img_tensors: std.ArrayList(core.HostTensor) = .empty;
+                    errdefer {
+                        for (img_tensors.items) |*t| t.deinit();
+                        img_tensors.deinit(self.allocator);
+                    }
+                    for (all_uris) |uri| {
+                        const raw_img = template.decodeBase64DataUri(self.allocator, uri) catch return error.InvalidImage;
+                        defer self.allocator.free(raw_img);
+                        var rgba = vision.decodeMemory(raw_img, vision.image_io.DEFAULT_MAX_DIM) catch return error.InvalidImage;
+                        defer rgba.deinit();
+                        var resized = vision.resizeRgba8Bilinear(self.allocator, rgba.view(), vh.image_size, vh.image_size) catch return error.InvalidImage;
+                        defer resized.deinit();
+                        var norm = vision.normalizeToPlanarChw(self.allocator, resized.view(), vh.image_mean, vh.image_std) catch return error.InvalidImage;
+                        img_tensors.append(self.allocator, norm) catch {
+                            norm.deinit();
+                            return error.OutOfMemory;
+                        };
+                    }
+                    prep.image_tensors = try img_tensors.toOwnedSlice(self.allocator);
+                    var segs: std.ArrayList(vision.PromptSegment) = .empty;
+                    errdefer segs.deinit(self.allocator);
+                    for (prep.image_tensors) |*t| try segs.append(self.allocator, .{ .image = .{ .tiles_nchw = t } });
+                    if (prep.prompt_ids.len > 0) try segs.append(self.allocator, .{ .text = prep.prompt_ids });
+                    prep.multimodal_segments = try segs.toOwnedSlice(self.allocator);
+                    extra_visual_ctx = all_uris.len * vtok_per_img * inj_stride;
+                },
+                .q38p, .qwen4 => {
+                    const has_vis = switch (self.backend) {
+                        .q38p => |eng| eng.hasVision(),
+                        .qwen4 => |eng| eng.hasVision(),
+                        else => unreachable,
+                    };
+                    if (!has_vis) return error.VisionNotSupported;
+                    const vis_meta = switch (self.backend) {
+                        .q38p => |eng| eng.visionConfig().?,
+                        .qwen4 => |eng| eng.visionConfig().?,
+                        else => unreachable,
+                    };
+                    const resize_opts = switch (self.backend) {
+                        .q38p => |eng| eng.smartResizeOptions(),
+                        .qwen4 => |eng| eng.smartResizeOptions(),
+                        else => unreachable,
+                    };
+                    const img_tok_id: u32 = switch (self.backend) {
+                        .q38p => |eng| eng.modelConfig().image_token_id,
+                        .qwen4 => |eng| eng.modelConfig().image_token_id,
+                        else => unreachable,
+                    };
+                    const vis_start_id: u32 = switch (self.backend) {
+                        .q38p => |eng| eng.modelConfig().vision_start_token_id,
+                        .qwen4 => |eng| eng.modelConfig().vision_start_token_id,
+                        else => unreachable,
+                    };
+                    const vis_end_id: u32 = switch (self.backend) {
+                        .q38p => |eng| eng.modelConfig().vision_end_token_id,
+                        .qwen4 => |eng| eng.modelConfig().vision_end_token_id,
+                        else => unreachable,
+                    };
+                    const vocab_sz: usize = switch (self.backend) {
+                        .q38p => |eng| eng.modelConfig().vocab_size,
+                        .qwen4 => |eng| eng.modelConfig().vocab_size,
+                        else => unreachable,
+                    };
+
+                    var q_imgs: std.ArrayList(qwen38.PreprocessedImage) = .empty;
+                    errdefer {
+                        for (q_imgs.items) |*qi| qi.deinit();
+                        q_imgs.deinit(self.allocator);
+                    }
+                    var q_pre: std.ArrayList(qwen38.EncodedImageResult) = .empty;
+                    errdefer {
+                        for (q_pre.items) |*qe| qe.deinit();
+                        q_pre.deinit(self.allocator);
+                    }
+                    var keys: std.ArrayList(?vision_cache_mod.VisionCacheKey) = .empty;
+                    errdefer keys.deinit(self.allocator);
+
+                    var total_vis_tokens: usize = 0;
+                    for (all_uris) |uri| {
+                        const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+                        const key_opt = vision_cache_mod.VisionCacheKey.fromUri(self.io, trimmed);
+                        var pre: qwen38.PreprocessedImage = undefined;
+                        if (trimmed.len >= 5 and std.ascii.startsWithIgnoreCase(trimmed, "data:")) {
+                            const raw_img = template.decodeBase64DataUri(self.allocator, trimmed) catch return error.InvalidImage;
+                            defer self.allocator.free(raw_img);
+                            pre = qwen38.preprocessImageBytesForQwen38(self.allocator, raw_img, vis_meta, resize_opts) catch return error.InvalidImage;
+                        } else if (trimmed.len > 0 and trimmed[0] == '/') {
+                            pre = qwen38.preprocessImageFileForQwen38(self.allocator, trimmed, vis_meta, resize_opts) catch return error.InvalidImage;
+                        } else {
+                            return error.InvalidImage;
+                        }
+                        total_vis_tokens += pre.num_tokens;
+                        q_imgs.append(self.allocator, pre) catch {
+                            pre.deinit();
+                            return error.OutOfMemory;
+                        };
+                        try q_pre.append(self.allocator, .{
+                            .allocator = self.allocator,
+                            .embeddings = &.{},
+                            .grid_t = 0,
+                            .grid_h_merged = 0,
+                            .grid_w_merged = 0,
+                            .num_tokens = 0,
+                            .out_hidden_size = 0,
+                        });
+                        try keys.append(self.allocator, key_opt);
+                    }
+
+                    var placeholder_count: usize = 0;
+                    for (prep.prompt_ids) |tid| if (tid == img_tok_id) {
+                        placeholder_count += 1;
+                    };
+                    if (placeholder_count == 0) {
+                        const use_vis_delims = vis_start_id < vocab_sz and vis_end_id < vocab_sz and (vis_start_id != 0 or vis_end_id != 0);
+                        const per_img: usize = if (use_vis_delims) 3 else 1;
+                        const new_prompt = try self.allocator.alloc(u32, q_imgs.items.len * per_img + prep.prompt_ids.len);
+                        var pos: usize = 0;
+                        for (0..q_imgs.items.len) |_| {
+                            if (use_vis_delims) {
+                                new_prompt[pos] = vis_start_id;
+                                new_prompt[pos + 1] = img_tok_id;
+                                new_prompt[pos + 2] = vis_end_id;
+                                pos += 3;
+                            } else {
+                                new_prompt[pos] = img_tok_id;
+                                pos += 1;
+                            }
+                        }
+                        @memcpy(new_prompt[pos..], prep.prompt_ids);
+                        self.allocator.free(prep.prompt_ids);
+                        prep.prompt_ids = new_prompt;
+                    }
+                    prep.q38p_images = try q_imgs.toOwnedSlice(self.allocator);
+                    prep.q38p_preencoded = try q_pre.toOwnedSlice(self.allocator);
+                    prep.image_cache_keys = try keys.toOwnedSlice(self.allocator);
+                    extra_visual_ctx = total_vis_tokens -| prep.q38p_images.len;
+                },
+                .muse => |eng| {
+                    if (!eng.hasVision()) return error.VisionNotSupported;
+                    const cfg = eng.modelConfig();
+                    var m_imgs: std.ArrayList(muse.MusePreprocessedImage) = .empty;
+                    errdefer {
+                        for (m_imgs.items) |*mi| mi.deinit();
+                        m_imgs.deinit(self.allocator);
+                    }
+                    var m_pre: std.ArrayList(?[]f32) = .empty;
+                    errdefer m_pre.deinit(self.allocator);
+                    var m_views: std.ArrayList(?[]const f32) = .empty;
+                    errdefer m_views.deinit(self.allocator);
+                    var keys: std.ArrayList(?vision_cache_mod.VisionCacheKey) = .empty;
+                    errdefer keys.deinit(self.allocator);
+
+                    for (all_uris) |uri| {
+                        const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+                        const key_opt = vision_cache_mod.VisionCacheKey.fromUri(self.io, trimmed);
+                        var pre: muse.MusePreprocessedImage = undefined;
+                        if (trimmed.len >= 5 and std.ascii.startsWithIgnoreCase(trimmed, "data:")) {
+                            const raw_img = template.decodeBase64DataUri(self.allocator, trimmed) catch return error.InvalidImage;
+                            defer self.allocator.free(raw_img);
+                            pre = muse.vision.preprocessImageBytesForMuse(self.allocator, raw_img, &cfg.vision_config) catch return error.InvalidImage;
+                        } else if (trimmed.len > 0 and trimmed[0] == '/') {
+                            pre = muse.vision.preprocessImageFileForMuse(self.allocator, trimmed, &cfg.vision_config) catch return error.InvalidImage;
+                        } else {
+                            return error.InvalidImage;
+                        }
+                        m_imgs.append(self.allocator, pre) catch {
+                            pre.deinit();
+                            return error.OutOfMemory;
+                        };
+                        try m_pre.append(self.allocator, null);
+                        try m_views.append(self.allocator, null);
+                        try keys.append(self.allocator, key_opt);
+                    }
+                    var expanded: std.ArrayList(u32) = .empty;
+                    errdefer expanded.deinit(self.allocator);
+                    var img_idx: usize = 0;
+                    for (prep.prompt_ids) |tid| {
+                        if (tid == cfg.image_token_id and img_idx < m_imgs.items.len) {
+                            try expanded.append(self.allocator, cfg.image_start_token_id);
+                            for (0..m_imgs.items[img_idx].num_tokens) |_| try expanded.append(self.allocator, cfg.image_token_id);
+                            try expanded.append(self.allocator, cfg.image_end_token_id);
+                            img_idx += 1;
+                        } else {
+                            try expanded.append(self.allocator, tid);
+                        }
+                    }
+                    if (img_idx == 0 and m_imgs.items.len > 0) {
+                        var pref: std.ArrayList(u32) = .empty;
+                        errdefer pref.deinit(self.allocator);
+                        for (m_imgs.items) |*mi| {
+                            try pref.append(self.allocator, cfg.image_start_token_id);
+                            for (0..mi.num_tokens) |_| try pref.append(self.allocator, cfg.image_token_id);
+                            try pref.append(self.allocator, cfg.image_end_token_id);
+                        }
+                        try pref.appendSlice(self.allocator, expanded.items);
+                        expanded.deinit(self.allocator);
+                        expanded = pref;
+                    }
+                    self.allocator.free(prep.prompt_ids);
+                    prep.prompt_ids = try expanded.toOwnedSlice(self.allocator);
+                    prep.muse_images = try m_imgs.toOwnedSlice(self.allocator);
+                    prep.muse_preencoded = try m_pre.toOwnedSlice(self.allocator);
+                    prep.muse_preencoded_views = try m_views.toOwnedSlice(self.allocator);
+                    prep.image_cache_keys = try keys.toOwnedSlice(self.allocator);
+                },
+                .inkling2 => unreachable,
+            }
+        }
+
+        if (self.backend == .qwen4 and formatted.text.len > 0) {
+            const q4_eng = self.backend.qwen4;
+            if (q4_eng.config.draft_mode == .suffix or q4_eng.config.draft_mode == .cascade) {
+                var tail = formatted.text;
+                if (tail.len > 4096) {
+                    tail = tail[tail.len - 4096 ..];
+                    if (std.mem.indexOfScalar(u8, tail, '\n')) |nl| {
+                        if (nl + 1 < tail.len) tail = tail[nl + 1 ..];
+                    }
+                }
+                prep.shadow_prompt_tail = self.allocator.dupe(u8, tail) catch &.{};
+            }
+        }
+
+        prep.total_prompt_len = prep.prompt_ids.len + extra_visual_ctx;
+        if (prep.total_prompt_len == 0) return error.EmptyPrompt;
+        return prep;
+    }
+
+    fn currentEpochSeconds(self: *const RefractServer) i64 {
+        const now_ts = Io.Timestamp.now(self.io, .real);
+        return @intCast(@divFloor(now_ts.nanoseconds, std.time.ns_per_s));
+    }
+
+    fn handleResponses(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
+        const start_ns = self.monotonicNs();
+        const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
+            error.PayloadTooLarge => return self.sendErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit"),
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to read request body"),
+        };
+        defer self.allocator.free(body);
+
+        if (!validateJsonDepth(body, MAX_JSON_BODY_DEPTH)) {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "JSON nesting depth exceeds maximum allowed limit");
+        }
+
+        var parsed_json = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON request body");
+        };
+        defer parsed_json.deinit();
+
+        const obj = switch (parsed_json.value) {
+            .object => |o| o,
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Request body must be a JSON object"),
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const req_arena = arena_state.allocator();
+
+        var prior_history: ?[]template.ChatMessage = null;
+        if (obj.get("previous_response_id")) |pv| {
+            if (pv == .string and pv.string.len > 0) {
+                prior_history = self.response_store.lookup(self.io, req_arena, pv.string) catch {
+                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                };
+                if (prior_history == null) {
+                    return self.sendErrorJson(request, .not_found, "invalid_request_error", "previous_response_id not found");
+                }
+            }
+        }
+
+        const parsed_req = responses_mod.parseResponsesRequest(
+            req_arena,
+            obj,
+            self.defaultReasoningEffort(),
+            prior_history,
+        ) catch |err| switch (err) {
+            error.BackgroundUnsupported => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Background responses are not supported"),
+            error.OutOfMemory => return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory"),
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid /v1/responses request payload"),
+        };
+
+        const tmpl_tc = parsed_req.tool_choice.toTemplateToolChoice();
+        var prep = self.prepareStructuredPrompt(
+            parsed_req.messages,
+            parsed_req.image_uris,
+            parsed_req.tool_defs,
+            tmpl_tc,
+            parsed_req.enable_thinking,
+            parsed_req.reasoning_effort,
+            null,
+            parsed_req.text_format != .text,
+        ) catch |err| switch (err) {
+            error.VisionNotSupported => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model checkpoint does not include a vision encoder"),
+            error.InvalidImage => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported multimodal image"),
+            error.EmptyPrompt => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Prompt must contain at least one token"),
+            error.OutOfMemory => return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory"),
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to format or tokenize prompt"),
+        };
+        var prep_transferred = false;
+        defer if (!prep_transferred) prep.deinit(self.allocator);
+
+        if (prep.total_prompt_len > self.config.max_context_tokens) {
+            return self.sendContextLengthExceededError(request, prep.total_prompt_len);
+        }
+
+        const stop_token_ids: []u32 = if (parsed_req.stop_token_ids.len > 0)
+            self.allocator.dupe(u32, parsed_req.stop_token_ids) catch {
+                return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+            }
+        else
+            &.{};
+        var stop_ids_transferred = false;
+        defer if (!stop_ids_transferred and stop_token_ids.len > 0) self.allocator.free(stop_token_ids);
+
+        const parse_tools_enabled = parsed_req.tool_defs.len > 0 and tmpl_tc != .none;
+        const allow_think_prefix = parsed_req.enable_thinking == true;
+
+        var maybe_mask: ?json_mask.ConstrainedJsonMask = null;
+        var mask_transferred = false;
+        defer if (!mask_transferred) {
+            if (maybe_mask) |*m| m.deinit();
+        };
+
+        switch (parsed_req.text_format) {
+            .json_object => {
+                maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
+                    self.allocator,
+                    &self.vocab_table,
+                    .json_object,
+                    .{
+                        .prompt_opened_think = prep.prompt_opened_think,
+                        .allow_think_prefix = allow_think_prefix and self.backend != .inkling2,
+                    },
+                    parsed_req.max_output_tokens,
+                ) catch {
+                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to initialize JSON mask");
+                };
+            },
+            .json_schema => |schema_info| {
+                const cached_root = self.schema_cache.getOrCompileJsonValue(
+                    self.io,
+                    schema_info.raw_json,
+                    schema_info.object,
+                    false,
+                ) catch |err| switch (err) {
+                    error.InvalidSchemaJson => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON Schema in text.format"),
+                    else => return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to compile JSON Schema"),
+                };
+                defer cached_root.release();
+                maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
+                    self.allocator,
+                    &self.vocab_table,
+                    .json_schema,
+                    .{
+                        .cached_root_schema = cached_root,
+                        .prompt_opened_think = prep.prompt_opened_think,
+                        .allow_think_prefix = allow_think_prefix and self.backend != .inkling2,
+                    },
+                    parsed_req.max_output_tokens,
+                ) catch |err| switch (err) {
+                    error.InvalidSchemaJson => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON Schema in text.format"),
+                    else => return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to compile JSON Schema"),
+                };
+            },
+            .text => {},
+        }
+
+        const req_ctx = @max(prep.total_prompt_len + parsed_req.max_output_tokens + 16, self.config.max_context_tokens);
+        const mode: generation.GenerationMode = switch (self.backend) {
+            .rfrt => |r| if (r.weights.config.num_levels == 1 and r.weights.config.d_0_enc != r.weights.config.d0Dec())
+                .hier_gen
+            else
+                .rec_gen,
+            .q38p, .qwen4, .muse, .inkling2 => .rec_gen,
+        };
+
+        const job = self.allocator.create(GenerationJob) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        job.* = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .job_id = 0,
+            .prompt = prep.prompt_ids,
+            .max_new_tokens = parsed_req.max_output_tokens,
+            .prompt_tokens = prep.total_prompt_len,
+            .mask = maybe_mask,
+            .think_open_token_id = self.think_open_token_id,
+            .stop_token_ids = stop_token_ids,
+            .image_tensors = prep.image_tensors,
+            .multimodal_segments = prep.multimodal_segments,
+            .q38p_images = prep.q38p_images,
+            .q38p_preencoded = prep.q38p_preencoded,
+            .muse_images = prep.muse_images,
+            .muse_preencoded = prep.muse_preencoded,
+            .muse_preencoded_views = prep.muse_preencoded_views,
+            .image_cache_keys = prep.image_cache_keys,
+            .inkling2_image_embeds = prep.inkling_image_embeds,
+            .inkling2_image_hash = prep.inkling_image_hash,
+            .inkling2_strict_determinism = parsed_req.strict_determinism,
+            .shadow_prompt_tail = prep.shadow_prompt_tail,
+            .session_config = .{
+                .mode = mode,
+                .max_context_tokens = req_ctx,
+                .eos_token_id = if (self.backend == .inkling2) self.inkling_ctrl.primaryStopTokenId() else self.specials.primaryStopTokenId(),
+                .ignore_eos = parsed_req.ignore_eos,
+                .min_tokens = parsed_req.min_tokens,
+                .stop_token_ids = stop_token_ids,
+                .retain_encoder_for_multiturn = self.config.retain_encoder_for_multiturn,
+                .sparse_recall_top_k_override = self.config.sparse_recall_top_k_override,
+                .sampling = parsed_req.sampling,
+            },
+        };
+        prep_transferred = true;
+        mask_transferred = true;
+        stop_ids_transferred = true;
+
+        var submitted = false;
+        defer {
+            if (submitted) {
+                self.notifyCancel(job);
+                job.waitUntilDone();
+            }
+            job.deinit();
+            self.allocator.destroy(job);
+        }
+
+        self.submitJob(job) catch |err| switch (err) {
+            error.QueueFull => {
+                const hdrs = [_]http.Header{.{ .name = "retry-after", .value = "1" }};
+                return self.sendErrorJsonWithCode(request, .service_unavailable, "server_error", "server_overloaded", "Server request queue is saturated; please retry shortly", &hdrs);
+            },
+            else => return self.sendErrorJson(request, .service_unavailable, "server_error", "Server is shutting down"),
+        };
+        submitted = true;
+
+        const resp_num = self.next_resp_id.fetchAdd(1, .acq_rel);
+        const created_at = self.currentEpochSeconds();
+        var call_prefix_buf: [32]u8 = undefined;
+        const call_prefix = std.fmt.bufPrint(&call_prefix_buf, "call_{d}_", .{resp_num}) catch "call_";
+
+        const declared_names = req_arena.alloc([]const u8, parsed_req.tool_defs.len) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        for (parsed_req.tool_defs, 0..) |t, i| declared_names[i] = t.name;
+
+        var parser: UnifiedStreamParser = if (self.backend == .inkling2)
+            .{ .inkling = inkling2_backend.InklingStreamParser.init(self.allocator, self.tokenizer, self.inkling_ctrl, .{
+                .stop_sequences = parsed_req.stop_sequences,
+                .prefill_mode = prep.inkling_prefill_mode,
+                .ignore_eos = parsed_req.ignore_eos,
+                .min_tokens = parsed_req.min_tokens,
+                .parallel_tool_calls = parsed_req.parallel_tool_calls,
+                .call_id_prefix = call_prefix,
+            }) }
+        else
+            .{ .generic = tool_parser.StreamParser.initWithOptions(self.allocator, .{
+                .user_stops = parsed_req.stop_sequences,
+                .include_chat_stops = true,
+                .parse_tool_calls = parse_tools_enabled,
+                .declared_tools = if (parse_tools_enabled) declared_names else &.{},
+                .tool_schemas = if (parse_tools_enabled) parsed_req.tool_defs else &.{},
+                .prompt_opened_think = prep.prompt_opened_think,
+                .parse_reasoning = true,
+                .enable_repetition_guard = true,
+                .call_id_prefix = call_prefix,
+            }) catch {
+                return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+            } };
+        defer parser.deinit();
+
+        if (parsed_req.stream) {
+            return self.streamResponsesSse(request, stream, job, &parser, &parsed_req, resp_num, created_at, start_ns);
+        }
+
+        var full_content: std.ArrayList(u8) = .empty;
+        defer full_content.deinit(self.allocator);
+        var full_reasoning: std.ArrayList(u8) = .empty;
+        defer full_reasoning.deinit(self.allocator);
+        var all_calls: std.ArrayList(tool_parser.ParsedToolCall) = .empty;
+        defer {
+            for (all_calls.items) |*tc| tc.deinit(self.allocator);
+            all_calls.deinit(self.allocator);
+        }
+
+        var hit_stop_token = false;
+        var seen_tokens: usize = 0;
+        var timed_out = false;
+        var last_token_ns = self.monotonicNs();
+        const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
+
+        while (true) {
+            const now_ns = self.monotonicNs();
+            const elapsed_since_tok = elapsedMsBetween(now_ns, last_token_ns);
+            if (stall_limit_ms > 0 and elapsed_since_tok >= stall_limit_ms) {
+                timed_out = true;
+                self.metrics.recordTimedOut();
+                self.notifyCancel(job);
+                break;
+            }
+            const wait_ms: u64 = if (stall_limit_ms > 0) @min(stall_limit_ms - elapsed_since_tok, 1_000) else 1_000;
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
+                .timeout => continue,
+                .done => break,
+                .tokens => |count| {
+                    last_token_ns = self.monotonicNs();
+                    var stop_loop = false;
+                    for (ev_buf[0..count]) |ev| {
+                        if (self.shouldStopOnToken(job, ev.token, seen_tokens, true)) {
+                            hit_stop_token = true;
+                            self.notifyCancel(job);
+                            stop_loop = true;
+                            break;
+                        }
+                        seen_tokens += 1;
+                        const delta = parser.pushTokenBorrowed(self, ev.token) catch {
+                            stop_loop = true;
+                            break;
+                        };
+                        if (delta.reasoning_content.len > 0) {
+                            full_reasoning.appendSlice(self.allocator, delta.reasoning_content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        if (delta.content.len > 0) {
+                            full_content.appendSlice(self.allocator, delta.content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        for (delta.tool_calls) |tc| {
+                            if (!parsed_req.parallel_tool_calls and all_calls.items.len >= 1) continue;
+                            const dup_tc = dupParsedToolCall(self.allocator, tc) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                            all_calls.append(self.allocator, dup_tc) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        if (stop_loop) break;
+                        if (delta.stopped) {
+                            self.notifyCancel(job);
+                            stop_loop = true;
+                            break;
+                        }
+                    }
+                    if (stop_loop) break;
+                },
+            }
+        }
+        job.waitUntilDone();
+
+        if (timed_out) return self.sendErrorJson(request, .gateway_timeout, "server_error", "Generation stalled past timeout");
+        if (job.failed) {
+            const err_type: []const u8 = if (job.error_status == .bad_request) "invalid_request_error" else "server_error";
+            return self.sendErrorJsonWithCode(request, job.error_status, err_type, job.error_code, job.error_message, &.{});
+        }
+
+        const final_delta = parser.finishBorrowed() catch return false;
+        if (final_delta.reasoning_content.len > 0) full_reasoning.appendSlice(self.allocator, final_delta.reasoning_content) catch return false;
+        if (final_delta.content.len > 0) full_content.appendSlice(self.allocator, final_delta.content) catch return false;
+        for (final_delta.tool_calls) |tc| {
+            if (!parsed_req.parallel_tool_calls and all_calls.items.len >= 1) continue;
+            const dup_tc = dupParsedToolCall(self.allocator, tc) catch return false;
+            all_calls.append(self.allocator, dup_tc) catch return false;
+        }
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
+
+        const is_incomplete = !(hit_stop_token or parser.isStopped() or job.stop_reason == .eos or all_calls.items.len > 0) and
+            job.completion_tokens >= parsed_req.max_output_tokens;
+        const status_str: []const u8 = if (is_incomplete) "incomplete" else "completed";
+        const completed_at = self.currentEpochSeconds();
+
+        var items: std.ArrayList(responses_mod.OutputItem) = .empty;
+        if (full_reasoning.items.len > 0) {
+            const rid = std.fmt.allocPrint(req_arena, "rs_{d}_{d}", .{ resp_num, items.items.len }) catch return false;
+            items.append(req_arena, .{ .reasoning = .{ .id = rid, .text = full_reasoning.items } }) catch return false;
+        }
+        if (full_content.items.len > 0 or all_calls.items.len == 0) {
+            const mid = std.fmt.allocPrint(req_arena, "msg_{d}_{d}", .{ resp_num, items.items.len }) catch return false;
+            items.append(req_arena, .{ .message = .{ .id = mid, .status = status_str, .text = full_content.items } }) catch return false;
+        }
+        for (all_calls.items, 0..) |tc, ti| {
+            const fcid = std.fmt.allocPrint(req_arena, "fc_{d}_{d}", .{ resp_num, ti }) catch return false;
+            items.append(req_arena, .{ .function_call = .{
+                .id = fcid,
+                .call_id = tc.id,
+                .name = tc.name,
+                .arguments = tc.arguments,
+                .status = "completed",
+            } }) catch return false;
+        }
+
+        if (parsed_req.store) {
+            var resp_id_buf: [48]u8 = undefined;
+            const resp_id_str = std.fmt.bufPrint(&resp_id_buf, "resp_{d}", .{resp_num}) catch "resp_0";
+            if (req_arena.alloc(template.ToolCall, all_calls.items.len)) |stored_tcs| {
+                for (all_calls.items, 0..) |tc, i| {
+                    stored_tcs[i] = .{ .id = tc.id, .name = tc.name, .arguments = tc.arguments };
+                }
+                self.response_store.put(self.io, resp_id_str, parsed_req.messages, full_content.items, full_reasoning.items, stored_tcs) catch {};
+            } else |_| {}
+        }
+
+        const reasoning_toks = parser.reasoningTokenCount();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        responses_mod.writeResponseObjectJson(self.allocator, &out, .{
+            .req_id = resp_num,
+            .created_at = created_at,
+            .completed_at = if (is_incomplete) null else completed_at,
+            .status = status_str,
+            .incomplete_reason = if (is_incomplete) "max_output_tokens" else null,
+            .model_id = self.config.model_id,
+            .parsed = &parsed_req,
+            .output_items = items.items,
+            .output_text = full_content.items,
+            .usage = .{
+                .input_tokens = job.prompt_tokens,
+                .output_tokens = job.completion_tokens,
+                .cached_tokens = job.cached_prompt_tokens,
+                .reasoning_tokens = reasoning_toks,
+            },
+        }) catch return false;
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            reasoning_toks,
+            all_calls.items.len,
+        );
+        return self.sendJsonResponse(request, .ok, out.items, true, &.{});
+    }
+
+    fn streamResponsesSse(
+        self: *RefractServer,
+        request: *http.Server.Request,
+        stream: Io.net.Stream,
+        job: *GenerationJob,
+        parser: *UnifiedStreamParser,
+        parsed_req: *const responses_mod.ParsedResponsesRequest,
+        resp_num: u64,
+        created_at: i64,
+        start_ns: i96,
+    ) bool {
+        const keep_alive = request.head.keep_alive;
+        const headers = [_]http.Header{
+            .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
+            .{ .name = "cache-control", .value = "no-cache" },
+            .{ .name = "x-accel-buffering", .value = "no" },
+            .{ .name = "access-control-allow-origin", .value = "*" },
+        };
+        var body_buf: [16384]u8 = undefined;
+        var bw = request.respondStreaming(&body_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .keep_alive = keep_alive,
+                .extra_headers = &headers,
+            },
+        }) catch {
+            self.notifyCancel(job);
+            return false;
+        };
+        self.metrics.recordHttpStatus(200);
+        bw.flush() catch {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        };
+
+        var st = responses_mod.ResponseStreamState.init(
+            self.allocator,
+            &bw,
+            resp_num,
+            created_at,
+            self.config.model_id,
+            parsed_req,
+        ) catch {
+            self.notifyCancel(job);
+            return false;
+        };
+        defer st.deinit();
+
+        st.emitOpeningEvents() catch {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        };
+        if (st.write_failed) {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        }
+
+        var hit_stop_token = false;
+        var seen_tokens: usize = 0;
+        var now_ns = self.monotonicNs();
+        var last_write_ns = now_ns;
+        var last_token_ns = now_ns;
+        const keepalive_ms = self.config.keepalive_interval_ms;
+        const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
+
+        while (true) {
+            const since_tok = elapsedMsBetween(now_ns, last_token_ns);
+            if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
+                self.metrics.recordTimedOut();
+                self.notifyCancel(job);
+                break;
+            }
+            var since_write = elapsedMsBetween(now_ns, last_write_ns);
+            if (keepalive_ms > 0 and since_write >= keepalive_ms) {
+                if (!st.writeKeepalive()) {
+                    self.metrics.recordCancelled();
+                    self.notifyCancel(job);
+                    return false;
+                }
+                self.metrics.recordSseKeepalive();
+                now_ns = self.monotonicNs();
+                last_write_ns = now_ns;
+                since_write = 0;
+            }
+
+            var wait_ms: u64 = 1_000;
+            if (keepalive_ms > 0) wait_ms = @min(wait_ms, @max(@as(u64, 1), keepalive_ms -| since_write));
+            if (stall_limit_ms > 0) wait_ms = @min(wait_ms, @max(@as(u64, 1), stall_limit_ms -| since_tok));
+
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
+                .timeout => {
+                    now_ns = self.monotonicNs();
+                    continue;
+                },
+                .done => break,
+                .tokens => |count| {
+                    now_ns = self.monotonicNs();
+                    last_token_ns = now_ns;
+                    st.beginBatch();
+                    var stop_loop = false;
+                    var cancel_on_stop = false;
+                    for (ev_buf[0..count]) |ev| {
+                        if (self.shouldStopOnToken(job, ev.token, seen_tokens, true)) {
+                            hit_stop_token = true;
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
+                        }
+                        seen_tokens += 1;
+                        const delta = parser.pushTokenBorrowed(self, ev.token) catch {
+                            stop_loop = true;
+                            break;
+                        };
+                        if (!st.pushStreamDelta(delta)) {
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
+                        }
+                        if (delta.stopped) {
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
+                        }
+                    }
+                    if (!st.endBatch()) {
+                        self.metrics.recordCancelled();
+                        self.notifyCancel(job);
+                        return false;
+                    }
+                    last_write_ns = now_ns;
+                    if (cancel_on_stop) self.notifyCancel(job);
+                    if (stop_loop) break;
+                },
+            }
+        }
+        job.waitUntilDone();
+
+        const final_delta = parser.finishBorrowed() catch return false;
+        st.beginBatch();
+        _ = st.pushStreamDelta(final_delta);
+        _ = st.endBatch();
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
+
+        const is_incomplete = !(hit_stop_token or parser.isStopped() or job.stop_reason == .eos or st.tool_call_count > 0) and
+            job.completion_tokens >= parsed_req.max_output_tokens;
+        const reasoning_toks = parser.reasoningTokenCount();
+        st.finish(is_incomplete, self.currentEpochSeconds(), .{
+            .input_tokens = job.prompt_tokens,
+            .output_tokens = job.completion_tokens,
+            .cached_tokens = job.cached_prompt_tokens,
+            .reasoning_tokens = reasoning_toks,
+        }) catch return false;
+
+        if (!keep_alive) self.gracefulSseEofDrain(stream);
+
+        if (parsed_req.store and !st.write_failed) {
+            var arena_st = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_st.deinit();
+            var resp_id_buf: [48]u8 = undefined;
+            const resp_id_str = std.fmt.bufPrint(&resp_id_buf, "resp_{d}", .{resp_num}) catch "resp_0";
+            const stored_tcs = st.collectStoredToolCalls(arena_st.allocator()) catch &[_]template.ToolCall{};
+            self.response_store.put(self.io, resp_id_str, parsed_req.messages, st.full_text.items, st.full_reasoning.items, stored_tcs) catch {};
+        }
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            reasoning_toks,
+            st.tool_call_count,
+        );
+        return keep_alive;
+    }
+
+    fn handleMessagesCountTokens(self: *RefractServer, request: *http.Server.Request) bool {
+        const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
+            error.PayloadTooLarge => return self.sendAnthropicErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit", &.{}),
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Failed to read request body", &.{}),
+        };
+        defer self.allocator.free(body);
+
+        if (!validateJsonDepth(body, MAX_JSON_BODY_DEPTH)) {
+            return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "JSON nesting depth exceeds maximum allowed limit", &.{});
+        }
+
+        var parsed_json = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
+            return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON request body", &.{});
+        };
+        defer parsed_json.deinit();
+
+        const obj = switch (parsed_json.value) {
+            .object => |o| o,
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Request body must be a JSON object", &.{}),
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const req_arena = arena_state.allocator();
+
+        const parsed_req = messages_mod.parseMessagesRequest(
+            req_arena,
+            obj,
+            self.defaultReasoningEffort(),
+            false,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{}),
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Invalid /v1/messages/count_tokens request payload", &.{}),
+        };
+
+        var prep = self.prepareStructuredPrompt(
+            parsed_req.messages,
+            parsed_req.image_uris,
+            parsed_req.tool_defs,
+            parsed_req.tool_choice,
+            parsed_req.enable_thinking,
+            parsed_req.reasoning_effort,
+            parsed_req.assistant_prefill,
+            false,
+        ) catch |err| switch (err) {
+            error.VisionNotSupported => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Model checkpoint does not include a vision encoder", &.{}),
+            error.InvalidImage => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported multimodal image", &.{}),
+            error.OutOfMemory => return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{}),
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Failed to count prompt tokens", &.{}),
+        };
+        defer prep.deinit(self.allocator);
+
+        const resp_body = messages_mod.buildCountTokensJson(self.allocator, prep.total_prompt_len) catch return false;
+        defer self.allocator.free(resp_body);
+        return self.sendJsonResponse(request, .ok, resp_body, true, &.{});
+    }
+
+    fn handleMessages(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
+        const start_ns = self.monotonicNs();
+        const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
+            error.PayloadTooLarge => return self.sendAnthropicErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit", &.{}),
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Failed to read request body", &.{}),
+        };
+        defer self.allocator.free(body);
+
+        if (!validateJsonDepth(body, MAX_JSON_BODY_DEPTH)) {
+            return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "JSON nesting depth exceeds maximum allowed limit", &.{});
+        }
+
+        var parsed_json = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
+            return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON request body", &.{});
+        };
+        defer parsed_json.deinit();
+
+        const obj = switch (parsed_json.value) {
+            .object => |o| o,
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Request body must be a JSON object", &.{}),
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const req_arena = arena_state.allocator();
+
+        const parsed_req = messages_mod.parseMessagesRequest(
+            req_arena,
+            obj,
+            self.defaultReasoningEffort(),
+            true,
+        ) catch |err| switch (err) {
+            error.MissingMaxTokens => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "max_tokens: Field required", &.{}),
+            error.OutOfMemory => return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{}),
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Invalid /v1/messages request payload", &.{}),
+        };
+
+        var prep = self.prepareStructuredPrompt(
+            parsed_req.messages,
+            parsed_req.image_uris,
+            parsed_req.tool_defs,
+            parsed_req.tool_choice,
+            parsed_req.enable_thinking,
+            parsed_req.reasoning_effort,
+            parsed_req.assistant_prefill,
+            false,
+        ) catch |err| switch (err) {
+            error.VisionNotSupported => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Model checkpoint does not include a vision encoder", &.{}),
+            error.InvalidImage => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported multimodal image", &.{}),
+            error.EmptyPrompt => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Prompt must contain at least one token", &.{}),
+            error.OutOfMemory => return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{}),
+            else => return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Failed to format or tokenize prompt", &.{}),
+        };
+        var prep_transferred = false;
+        defer if (!prep_transferred) prep.deinit(self.allocator);
+
+        if (prep.total_prompt_len > self.config.max_context_tokens) {
+            return self.sendAnthropicErrorJson(request, .bad_request, "invalid_request_error", "Prompt exceeds model maximum context length", &.{});
+        }
+
+        const stop_token_ids: []u32 = if (parsed_req.stop_token_ids.len > 0)
+            self.allocator.dupe(u32, parsed_req.stop_token_ids) catch {
+                return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{});
+            }
+        else
+            &.{};
+        var stop_ids_transferred = false;
+        defer if (!stop_ids_transferred and stop_token_ids.len > 0) self.allocator.free(stop_token_ids);
+
+        var think_close_tokens: []u32 = &.{};
+        var think_close_transferred = false;
+        defer if (!think_close_transferred and think_close_tokens.len > 0) self.allocator.free(think_close_tokens);
+        var maybe_think_budget: ?q38p_backend.ThinkBudgetConfig = null;
+        if (self.backend != .inkling2) {
+            if (parsed_req.thinking_budget_tokens) |budget| {
+                if (self.tokenizer.encode(self.allocator, "</think>\n")) |ctoks| {
+                    if (ctoks.len > 0) {
+                        think_close_tokens = ctoks;
+                        maybe_think_budget = .{
+                            .max_thinking_tokens = budget,
+                            .prompt_opened_think = prep.prompt_opened_think,
+                            .think_open_token_id = self.think_open_token_id,
+                            .think_close_token_id = self.think_close_token_id,
+                            .close_tokens = ctoks,
+                        };
+                    } else {
+                        self.allocator.free(ctoks);
+                    }
+                } else |_| {}
+            }
+        }
+
+        const req_ctx = @max(prep.total_prompt_len + parsed_req.max_tokens + 16, self.config.max_context_tokens);
+        const mode: generation.GenerationMode = switch (self.backend) {
+            .rfrt => |r| if (r.weights.config.num_levels == 1 and r.weights.config.d_0_enc != r.weights.config.d0Dec())
+                .hier_gen
+            else
+                .rec_gen,
+            .q38p, .qwen4, .muse, .inkling2 => .rec_gen,
+        };
+
+        const job = self.allocator.create(GenerationJob) catch {
+            return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{});
+        };
+        job.* = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .job_id = 0,
+            .prompt = prep.prompt_ids,
+            .max_new_tokens = parsed_req.max_tokens,
+            .prompt_tokens = prep.total_prompt_len,
+            .think_budget = maybe_think_budget,
+            .think_open_token_id = self.think_open_token_id,
+            .think_close_tokens = think_close_tokens,
+            .stop_token_ids = stop_token_ids,
+            .image_tensors = prep.image_tensors,
+            .multimodal_segments = prep.multimodal_segments,
+            .q38p_images = prep.q38p_images,
+            .q38p_preencoded = prep.q38p_preencoded,
+            .muse_images = prep.muse_images,
+            .muse_preencoded = prep.muse_preencoded,
+            .muse_preencoded_views = prep.muse_preencoded_views,
+            .image_cache_keys = prep.image_cache_keys,
+            .inkling2_image_embeds = prep.inkling_image_embeds,
+            .inkling2_image_hash = prep.inkling_image_hash,
+            .inkling2_strict_determinism = parsed_req.strict_determinism,
+            .shadow_prompt_tail = prep.shadow_prompt_tail,
+            .session_config = .{
+                .mode = mode,
+                .max_context_tokens = req_ctx,
+                .eos_token_id = if (self.backend == .inkling2) self.inkling_ctrl.primaryStopTokenId() else self.specials.primaryStopTokenId(),
+                .ignore_eos = parsed_req.ignore_eos,
+                .min_tokens = parsed_req.min_tokens,
+                .stop_token_ids = stop_token_ids,
+                .retain_encoder_for_multiturn = self.config.retain_encoder_for_multiturn,
+                .sparse_recall_top_k_override = self.config.sparse_recall_top_k_override,
+                .sampling = parsed_req.sampling,
+            },
+        };
+        prep_transferred = true;
+        think_close_transferred = true;
+        stop_ids_transferred = true;
+
+        var submitted = false;
+        defer {
+            if (submitted) {
+                self.notifyCancel(job);
+                job.waitUntilDone();
+            }
+            job.deinit();
+            self.allocator.destroy(job);
+        }
+
+        self.submitJob(job) catch |err| switch (err) {
+            error.QueueFull => {
+                const hdrs = [_]http.Header{.{ .name = "retry-after", .value = "1" }};
+                return self.sendAnthropicErrorJson(request, .service_unavailable, "overloaded_error", "Server request queue is saturated; please retry shortly", &hdrs);
+            },
+            else => return self.sendAnthropicErrorJson(request, .service_unavailable, "api_error", "Server is shutting down", &.{}),
+        };
+        submitted = true;
+
+        const resp_num = self.next_resp_id.fetchAdd(1, .acq_rel);
+        var call_prefix_buf: [32]u8 = undefined;
+        const call_prefix = std.fmt.bufPrint(&call_prefix_buf, "toolu_{d}_", .{resp_num}) catch "toolu_";
+
+        const parse_tools_enabled = parsed_req.tool_defs.len > 0 and parsed_req.tool_choice != .none;
+        const declared_names = req_arena.alloc([]const u8, parsed_req.tool_defs.len) catch {
+            return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{});
+        };
+        for (parsed_req.tool_defs, 0..) |t, i| declared_names[i] = t.name;
+
+        var parser: UnifiedStreamParser = if (self.backend == .inkling2)
+            .{ .inkling = inkling2_backend.InklingStreamParser.init(self.allocator, self.tokenizer, self.inkling_ctrl, .{
+                .stop_sequences = parsed_req.stop_sequences,
+                .prefill_mode = prep.inkling_prefill_mode,
+                .ignore_eos = parsed_req.ignore_eos,
+                .min_tokens = parsed_req.min_tokens,
+                .parallel_tool_calls = parsed_req.parallel_tool_calls,
+                .call_id_prefix = call_prefix,
+            }) }
+        else
+            .{ .generic = tool_parser.StreamParser.initWithOptions(self.allocator, .{
+                .user_stops = parsed_req.stop_sequences,
+                .include_chat_stops = true,
+                .parse_tool_calls = parse_tools_enabled,
+                .declared_tools = if (parse_tools_enabled) declared_names else &.{},
+                .tool_schemas = if (parse_tools_enabled) parsed_req.tool_defs else &.{},
+                .prompt_opened_think = prep.prompt_opened_think,
+                .parse_reasoning = true,
+                .enable_repetition_guard = true,
+                .call_id_prefix = call_prefix,
+            }) catch {
+                return self.sendAnthropicErrorJson(request, .internal_server_error, "api_error", "Out of memory", &.{});
+            } };
+        defer parser.deinit();
+
+        if (parsed_req.stream) {
+            return self.streamMessagesSse(request, stream, job, &parser, &parsed_req, resp_num, start_ns);
+        }
+
+        var full_content: std.ArrayList(u8) = .empty;
+        defer full_content.deinit(self.allocator);
+        var full_reasoning: std.ArrayList(u8) = .empty;
+        defer full_reasoning.deinit(self.allocator);
+        var all_calls: std.ArrayList(tool_parser.ParsedToolCall) = .empty;
+        defer {
+            for (all_calls.items) |*tc| tc.deinit(self.allocator);
+            all_calls.deinit(self.allocator);
+        }
+
+        var hit_stop_token = false;
+        var seen_tokens: usize = 0;
+        var timed_out = false;
+        var last_token_ns = self.monotonicNs();
+        const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
+
+        while (true) {
+            const now_ns = self.monotonicNs();
+            const elapsed_since_tok = elapsedMsBetween(now_ns, last_token_ns);
+            if (stall_limit_ms > 0 and elapsed_since_tok >= stall_limit_ms) {
+                timed_out = true;
+                self.metrics.recordTimedOut();
+                self.notifyCancel(job);
+                break;
+            }
+            const wait_ms: u64 = if (stall_limit_ms > 0) @min(stall_limit_ms - elapsed_since_tok, 1_000) else 1_000;
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
+                .timeout => continue,
+                .done => break,
+                .tokens => |count| {
+                    last_token_ns = self.monotonicNs();
+                    var stop_loop = false;
+                    for (ev_buf[0..count]) |ev| {
+                        if (self.shouldStopOnToken(job, ev.token, seen_tokens, true)) {
+                            hit_stop_token = true;
+                            self.notifyCancel(job);
+                            stop_loop = true;
+                            break;
+                        }
+                        seen_tokens += 1;
+                        const delta = parser.pushTokenBorrowed(self, ev.token) catch {
+                            stop_loop = true;
+                            break;
+                        };
+                        if (delta.reasoning_content.len > 0) {
+                            full_reasoning.appendSlice(self.allocator, delta.reasoning_content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        if (delta.content.len > 0) {
+                            full_content.appendSlice(self.allocator, delta.content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        for (delta.tool_calls) |tc| {
+                            if (!parsed_req.parallel_tool_calls and all_calls.items.len >= 1) continue;
+                            const dup_tc = dupParsedToolCall(self.allocator, tc) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                            all_calls.append(self.allocator, dup_tc) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        if (stop_loop) break;
+                        if (delta.stopped) {
+                            self.notifyCancel(job);
+                            stop_loop = true;
+                            break;
+                        }
+                    }
+                    if (stop_loop) break;
+                },
+            }
+        }
+        job.waitUntilDone();
+
+        if (timed_out) return self.sendAnthropicErrorJson(request, .gateway_timeout, "api_error", "Generation stalled past timeout", &.{});
+        if (job.failed) {
+            const err_type: []const u8 = if (job.error_status == .bad_request) "invalid_request_error" else "api_error";
+            return self.sendAnthropicErrorJson(request, job.error_status, err_type, job.error_message, &.{});
+        }
+
+        const final_delta = parser.finishBorrowed() catch return false;
+        if (final_delta.reasoning_content.len > 0) full_reasoning.appendSlice(self.allocator, final_delta.reasoning_content) catch return false;
+        if (final_delta.content.len > 0) full_content.appendSlice(self.allocator, final_delta.content) catch return false;
+        for (final_delta.tool_calls) |tc| {
+            if (!parsed_req.parallel_tool_calls and all_calls.items.len >= 1) continue;
+            const dup_tc = dupParsedToolCall(self.allocator, tc) catch return false;
+            all_calls.append(self.allocator, dup_tc) catch return false;
+        }
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
+
+        const stop_reason: []const u8 = if (all_calls.items.len > 0)
+            "tool_use"
+        else if (parser.hitStopSequence())
+            "stop_sequence"
+        else if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos)
+            "end_turn"
+        else
+            "max_tokens";
+
+        const msg_tcs = req_arena.alloc(messages_mod.MessageToolCall, all_calls.items.len) catch return false;
+        for (all_calls.items, 0..) |tc, i| {
+            msg_tcs[i] = .{ .id = tc.id, .name = tc.name, .arguments = tc.arguments };
+        }
+        const cache_creation: usize = if (parsed_req.has_cache_control) (job.prompt_tokens -| job.cached_prompt_tokens) else 0;
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        messages_mod.writeMessageResponseJson(self.allocator, &out, .{
+            .req_id = resp_num,
+            .model_id = self.config.model_id,
+            .content = full_content.items,
+            .reasoning_content = full_reasoning.items,
+            .tool_calls = msg_tcs,
+            .parallel_tool_calls = parsed_req.parallel_tool_calls,
+            .stop_reason = stop_reason,
+            .stop_sequence = parser.matchedStopSequence(),
+            .input_tokens = job.prompt_tokens,
+            .output_tokens = job.completion_tokens,
+            .cache_read_input_tokens = job.cached_prompt_tokens,
+            .cache_creation_input_tokens = cache_creation,
+        }) catch return false;
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            parser.reasoningTokenCount(),
+            all_calls.items.len,
+        );
+        return self.sendJsonResponse(request, .ok, out.items, true, &.{});
+    }
+
+    fn streamMessagesSse(
+        self: *RefractServer,
+        request: *http.Server.Request,
+        stream: Io.net.Stream,
+        job: *GenerationJob,
+        parser: *UnifiedStreamParser,
+        parsed_req: *const messages_mod.ParsedMessagesRequest,
+        resp_num: u64,
+        start_ns: i96,
+    ) bool {
+        const keep_alive = request.head.keep_alive;
+        const headers = [_]http.Header{
+            .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
+            .{ .name = "cache-control", .value = "no-cache" },
+            .{ .name = "x-accel-buffering", .value = "no" },
+            .{ .name = "access-control-allow-origin", .value = "*" },
+        };
+        var body_buf: [16384]u8 = undefined;
+        var bw = request.respondStreaming(&body_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .keep_alive = keep_alive,
+                .extra_headers = &headers,
+            },
+        }) catch {
+            self.notifyCancel(job);
+            return false;
+        };
+        self.metrics.recordHttpStatus(200);
+        bw.flush() catch {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        };
+
+        var st = messages_mod.MessagesStreamState.init(
+            self.allocator,
+            &bw,
+            resp_num,
+            self.config.model_id,
+            parsed_req.parallel_tool_calls,
+        ) catch {
+            self.notifyCancel(job);
+            return false;
+        };
+        defer st.deinit();
+
+        st.emitMessageStart(job.prompt_tokens) catch {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        };
+        if (st.write_failed) {
+            self.metrics.recordCancelled();
+            self.notifyCancel(job);
+            return false;
+        }
+
+        var hit_stop_token = false;
+        var seen_tokens: usize = 0;
+        var now_ns = self.monotonicNs();
+        var last_write_ns = now_ns;
+        var last_token_ns = now_ns;
+        const keepalive_ms = self.config.keepalive_interval_ms;
+        const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
+
+        while (true) {
+            const since_tok = elapsedMsBetween(now_ns, last_token_ns);
+            if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
+                self.metrics.recordTimedOut();
+                self.notifyCancel(job);
+                break;
+            }
+            var since_write = elapsedMsBetween(now_ns, last_write_ns);
+            if (keepalive_ms > 0 and since_write >= keepalive_ms) {
+                if (!st.writeKeepalive()) {
+                    self.metrics.recordCancelled();
+                    self.notifyCancel(job);
+                    return false;
+                }
+                self.metrics.recordSseKeepalive();
+                now_ns = self.monotonicNs();
+                last_write_ns = now_ns;
+                since_write = 0;
+            }
+
+            var wait_ms: u64 = 1_000;
+            if (keepalive_ms > 0) wait_ms = @min(wait_ms, @max(@as(u64, 1), keepalive_ms -| since_write));
+            if (stall_limit_ms > 0) wait_ms = @min(wait_ms, @max(@as(u64, 1), stall_limit_ms -| since_tok));
+
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
+                .timeout => {
+                    now_ns = self.monotonicNs();
+                    continue;
+                },
+                .done => break,
+                .tokens => |count| {
+                    now_ns = self.monotonicNs();
+                    last_token_ns = now_ns;
+                    st.beginBatch();
+                    var stop_loop = false;
+                    var cancel_on_stop = false;
+                    for (ev_buf[0..count]) |ev| {
+                        if (self.shouldStopOnToken(job, ev.token, seen_tokens, true)) {
+                            hit_stop_token = true;
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
+                        }
+                        seen_tokens += 1;
+                        const delta = parser.pushTokenBorrowed(self, ev.token) catch {
+                            stop_loop = true;
+                            break;
+                        };
+                        if (!st.pushStreamDelta(delta)) {
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
+                        }
+                        if (delta.stopped) {
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
+                        }
+                    }
+                    if (!st.endBatch()) {
+                        self.metrics.recordCancelled();
+                        self.notifyCancel(job);
+                        return false;
+                    }
+                    last_write_ns = now_ns;
+                    if (cancel_on_stop) self.notifyCancel(job);
+                    if (stop_loop) break;
+                },
+            }
+        }
+        job.waitUntilDone();
+
+        const final_delta = parser.finishBorrowed() catch return false;
+        st.beginBatch();
+        _ = st.pushStreamDelta(final_delta);
+        _ = st.endBatch();
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
+
+        const stop_reason: []const u8 = if (st.tool_call_count > 0 or parser.hasEmittedToolCalls())
+            "tool_use"
+        else if (parser.hitStopSequence())
+            "stop_sequence"
+        else if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos)
+            "end_turn"
+        else
+            "max_tokens";
+
+        const cache_creation: usize = if (parsed_req.has_cache_control) (job.prompt_tokens -| job.cached_prompt_tokens) else 0;
+        st.finish(
+            stop_reason,
+            parser.matchedStopSequence(),
+            job.prompt_tokens,
+            job.completion_tokens,
+            job.cached_prompt_tokens,
+            cache_creation,
+        ) catch return false;
+
+        if (!keep_alive) self.gracefulSseEofDrain(stream);
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            parser.reasoningTokenCount(),
+            st.tool_call_count,
+        );
+        return keep_alive;
+    }
+
     fn gpuWorkerMain(self: *RefractServer) void {
         switch (self.backend) {
             .rfrt => |r| self.gpuWorkerMainRfrt(r.kernels, r.weights, r.meta_stride),
             .q38p => |eng| self.gpuWorkerMainQ38p(eng),
             .qwen4 => |eng| self.gpuWorkerMainQwen4(eng),
             .muse => |eng| self.gpuWorkerMainMuse(eng),
+            .inkling2 => |eng| self.gpuWorkerMainInkling2(eng),
         }
+    }
+
+    fn updateHealthInkling2(
+        self: *RefractServer,
+        active_count: usize,
+        queued_pending: usize,
+        total_served: u64,
+        engine: *inkling2_backend.Inkling2ServeEngine,
+    ) void {
+        const snap = engine.statsSnapshot();
+        const cache_bytes = engine.prefixCacheGpuBytes();
+        self.stats_mutex.lockUncancelable(self.io);
+        defer self.stats_mutex.unlock(self.io);
+        self.health = .{
+            .active_requests = active_count,
+            .queued_requests = queued_pending,
+            .prefix_cache_entries = snap.cached_prefix_slots,
+            .prefix_cache_hits = snap.prefix_reuse_hits,
+            .prefix_cache_misses = snap.prefix_reuse_misses,
+            .prefix_cache_evictions = 0,
+            .prefix_cache_gpu_bytes = cache_bytes,
+            .cached_prompt_tokens = snap.total_cached_prompt_tokens,
+            .total_requests_served = total_served,
+            .spec_proposed = snap.total_spec_proposed,
+            .spec_accepted = snap.total_spec_accepted,
+            .guest_requests = 0,
+        };
+    }
+
+    fn buildInkling2Extras(job: *const GenerationJob) inkling2_backend.Inkling2RunExtras {
+        return .{
+            .image_embeds = job.inkling2_image_embeds,
+            .image_hash = job.inkling2_image_hash,
+            .strict_determinism = job.inkling2_strict_determinism,
+        };
+    }
+
+    fn gpuWorkerMainInkling2(self: *RefractServer, engine: *inkling2_backend.Inkling2ServeEngine) void {
+        var pending: std.ArrayList(*GenerationJob) = .empty;
+        defer pending.deinit(self.allocator);
+
+        var total_served: u64 = 0;
+
+        while (true) {
+            self.worker_mutex.lockUncancelable(self.io);
+            while (self.inbox.items.len == 0 and pending.items.len == 0 and !self.stopping.load(.acquire)) {
+                self.worker_cond.waitUncancelable(self.io, &self.worker_mutex);
+            }
+            if (self.inbox.items.len > 0) {
+                for (self.inbox.items) |job| {
+                    pending.append(self.allocator, job) catch {
+                        job.markFailed("Out of memory queuing request");
+                    };
+                }
+                self.inbox.clearRetainingCapacity();
+                self.inbox_len_atomic.store(0, .release);
+                self.worker_pending_count.store(pending.items.len, .release);
+            }
+
+            // Adaptive burst-coalescing window (0 ms for single-stream clients).
+            if (!self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < inkling2_backend.MAX_BATCH_SLOTS) {
+                const active_gen_reqs = self.active_gen_reqs_atomic.load(.acquire);
+                const peers_init: usize = @min(
+                    active_gen_reqs + self.pending_accept_handshakes.load(.acquire),
+                    inkling2_backend.MAX_BATCH_SLOTS,
+                );
+                if (peers_init > pending.items.len or pending.items.len >= 2 or active_gen_reqs >= 2) {
+                    const start_ns = self.monotonicNs();
+                    const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
+                    var last_activity_ns = start_ns;
+                    var max_seen_peers = peers_init;
+                    while (!self.stopping.load(.acquire) and pending.items.len < inkling2_backend.MAX_BATCH_SLOTS) {
+                        const now_ns = self.monotonicNs();
+                        if (now_ns >= hard_deadline_ns) break;
+                        const peers_now: usize = @min(
+                            self.active_gen_reqs_atomic.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                            inkling2_backend.MAX_BATCH_SLOTS,
+                        );
+                        if (peers_now > max_seen_peers) {
+                            max_seen_peers = peers_now;
+                            last_activity_ns = now_ns;
+                        }
+                        const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2) 1_000_000 else 400_000;
+                        const quiet_deadline_ns = last_activity_ns + quiet_ns;
+                        if (pending.items.len >= peers_now and now_ns >= quiet_deadline_ns) break;
+                        const target_deadline_ns = if (pending.items.len < peers_now) hard_deadline_ns else @min(quiet_deadline_ns, hard_deadline_ns);
+                        const rem_ns: i64 = @intCast(@max(@as(i96, 100_000), @min(target_deadline_ns - now_ns, 250_000)));
+                        self.worker_cond.waitTimeout(self.io, &self.worker_mutex, .{
+                            .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake },
+                        }) catch {};
+                        if (self.inbox.items.len > 0) {
+                            for (self.inbox.items) |job| {
+                                pending.append(self.allocator, job) catch {
+                                    job.markFailed("Out of memory queuing request");
+                                };
+                            }
+                            self.inbox.clearRetainingCapacity();
+                            self.inbox_len_atomic.store(0, .release);
+                            self.worker_pending_count.store(pending.items.len, .release);
+                            last_activity_ns = self.monotonicNs();
+                        }
+                    }
+                }
+            }
+
+            const is_stopping = self.stopping.load(.acquire);
+            self.worker_mutex.unlock(self.io);
+
+            if (is_stopping) {
+                for (pending.items) |job| job.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                self.updateHealthInkling2(0, 0, total_served, engine);
+                break;
+            }
+
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+
+            while (pending.items.len > 0 and pending.items[0].cancel_requested.load(.acquire)) {
+                const cj = pending.orderedRemove(0);
+                cj.markDone(.cancelled, 0);
+                self.worker_pending_count.store(pending.items.len, .release);
+            }
+            if (pending.items.len == 0) {
+                self.updateHealthInkling2(0, 0, total_served, engine);
+                continue;
+            }
+
+            var batchable_count: usize = 0;
+            for (pending.items) |pj| {
+                if (pj.cancel_requested.load(.acquire)) continue;
+                if (pj.mask != null or pj.session_config.return_logprobs) break;
+                batchable_count += 1;
+            }
+            if (batchable_count >= 2) {
+                self.runInkling2ContinuousBatch(engine, &pending, &total_served, null, null);
+                continue;
+            }
+
+            const job = pending.orderedRemove(0);
+            self.worker_pending_count.store(pending.items.len, .release);
+
+            if (job.cancel_requested.load(.acquire)) {
+                job.markDone(.cancelled, 0);
+                self.updateHealthInkling2(0, pending.items.len, total_served, engine);
+                continue;
+            }
+
+            self.updateHealthInkling2(1, pending.items.len, total_served, engine);
+            const run_req = self.buildEngineRunRequest(job);
+            const extras = buildInkling2Extras(job);
+
+            if (!inkling2_backend.Inkling2ContinuousBatch.canAdmit(run_req)) {
+                if (engine.runRequest(run_req, extras)) |outcome| {
+                    total_served += 1;
+                    job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+                } else |err| {
+                    total_served += 1;
+                    failJobWithEngineError(job, err);
+                }
+                self.updateHealthInkling2(0, pending.items.len, total_served, engine);
+                continue;
+            }
+
+            if (engine.runRequestWithPeerWatch(run_req, extras, &self.inbox_len_atomic)) |step_out| {
+                switch (step_out) {
+                    .completed => |outcome| {
+                        total_served += 1;
+                        job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+                        self.updateHealthInkling2(0, pending.items.len, total_served, engine);
+                    },
+                    .handed_over => |handover_val| {
+                        var handover = handover_val;
+                        self.runInkling2ContinuousBatch(engine, &pending, &total_served, &handover, job);
+                    },
+                }
+            } else |err| {
+                total_served += 1;
+                failJobWithEngineError(job, err);
+                self.updateHealthInkling2(0, pending.items.len, total_served, engine);
+            }
+        }
+    }
+
+    fn runInkling2ContinuousBatch(
+        self: *RefractServer,
+        engine: *inkling2_backend.Inkling2ServeEngine,
+        pending: *std.ArrayList(*GenerationJob),
+        total_served: *u64,
+        initial_handover: ?*inkling2_backend.Inkling2BatchHandoverState,
+        handover_job: ?*GenerationJob,
+    ) void {
+        var batch = inkling2_backend.Inkling2ContinuousBatch.init(engine);
+        defer batch.deinit();
+        var inbox_local: std.ArrayList(*GenerationJob) = .empty;
+        defer inbox_local.deinit(self.allocator);
+
+        if (initial_handover) |ho| {
+            const hjob = handover_job.?;
+            _ = batch.adoptHandover(ho, @ptrCast(hjob)) catch |err| {
+                ho.deinit(engine);
+                total_served.* += 1;
+                failJobWithEngineError(hjob, err);
+                return;
+            };
+        }
+
+        while (true) {
+            const step_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(step_pool);
+
+            const is_stopping = self.drainInboxToPending(&inbox_local, pending);
+            if (is_stopping) {
+                var active_ctxs: [inkling2_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                const n_act = batch.failAllActive(&active_ctxs);
+                for (active_ctxs[0..n_act]) |ctx| {
+                    const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                    job.markFailed("Server shutting down");
+                }
+                for (pending.items) |pj| pj.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                break;
+            }
+
+            var stopping_during_admit = false;
+            while (batch.hasFreeSlot()) {
+                if (pending.items.len == 0) {
+                    if (self.inbox_len_atomic.load(.acquire) > 0) {
+                        if (self.drainInboxToPending(&inbox_local, pending)) {
+                            stopping_during_admit = true;
+                            break;
+                        }
+                    }
+                    if (pending.items.len == 0) break;
+                }
+                const front = pending.items[0];
+                if (front.cancel_requested.load(.acquire)) {
+                    _ = pending.orderedRemove(0);
+                    self.worker_pending_count.store(pending.items.len, .release);
+                    front.markDone(.cancelled, 0);
+                    continue;
+                }
+                if (front.mask != null or front.session_config.return_logprobs) break;
+                const job = pending.orderedRemove(0);
+                self.worker_pending_count.store(pending.items.len, .release);
+
+                const run_req = self.buildEngineRunRequest(job);
+                const extras = buildInkling2Extras(job);
+                // Hold every newly admitted slot's first token until all burst peers finish prefill;
+                // `stepDecode` flushes all held first tokens together right before GPU decode starts.
+                const hold_first = true;
+                if (batch.admitRequest(run_req, extras, @ptrCast(job), hold_first)) |fin_opt| {
+                    if (fin_opt) |fin| {
+                        const fjob: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                        total_served.* += 1;
+                        fjob.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                    }
+                } else |err| {
+                    total_served.* += 1;
+                    failJobWithEngineError(job, err);
+                    continue;
+                }
+            }
+            if (stopping_during_admit) {
+                var active_ctxs: [inkling2_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                const n_act = batch.failAllActive(&active_ctxs);
+                for (active_ctxs[0..n_act]) |ctx| {
+                    const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                    job.markFailed("Server shutting down");
+                }
+                for (pending.items) |pj| pj.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                break;
+            }
+
+            if (batch.active_count == 0) break;
+
+            self.updateHealthInkling2(batch.active_count, pending.items.len, total_served.*, engine);
+
+            if (self.config.test_tick_delay_ms > 0) {
+                self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
+            }
+
+            var finished_buf: [inkling2_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+            if (batch.stepDecode(&finished_buf)) |n_fin| {
+                for (finished_buf[0..n_fin]) |fin| {
+                    const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                    total_served.* += 1;
+                    job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                }
+            } else |err| {
+                var active_ctxs: [inkling2_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                const n_act = batch.failAllActive(&active_ctxs);
+                for (active_ctxs[0..n_act]) |ctx| {
+                    const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                    total_served.* += 1;
+                    failJobWithEngineError(job, err);
+                }
+                break;
+            }
+        }
+
+        self.updateHealthInkling2(0, pending.items.len, total_served.*, engine);
     }
 
     fn updateHealthMuse(
@@ -4285,7 +6593,7 @@ pub const RefractServer = struct {
                 );
                 const multi_req_hint = active_gen_reqs >= 2 and
                     (pending.items.len >= 2 or
-                    (pending.items[0].muse_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
+                        (pending.items[0].muse_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
                 if (peers_init > pending.items.len or pending.items.len >= 2 or multi_req_hint) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 25 * std.time.ns_per_ms;
@@ -4724,7 +7032,7 @@ pub const RefractServer = struct {
                 );
                 const multi_req_hint = active_gen_reqs >= 2 and
                     (pending.items.len >= 2 or
-                    (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
+                        (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
                 if (peers_init > pending.items.len or pending.items.len >= 2 or multi_req_hint) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
@@ -5080,7 +7388,7 @@ pub const RefractServer = struct {
                 );
                 const multi_req_hint = active_gen_reqs >= 2 and
                     (pending.items.len >= 2 or
-                    (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
+                        (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
                 if (peers_init > pending.items.len or pending.items.len >= 2 or multi_req_hint) {
                     const start_ns = self.monotonicNs();
                     const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
@@ -6138,4 +8446,91 @@ fn parseResponseFormatExtended(
         },
         else => return error.InvalidResponseFormat,
     }
+}
+
+test "SERVE-INKLING: completions integer logprobs, effort normalization, and thinking-to-content logprob alignment" {
+    const allocator = std.testing.allocator;
+
+    // 1. `/v1/completions` accepts integer `logprobs: 0..20`, while `/v1/chat/completions` requires bool.
+    {
+        var parsed_int = try std.json.parseFromSlice(std.json.Value, allocator, "{\"logprobs\":20}", .{});
+        defer parsed_int.deinit();
+        try std.testing.expectError(error.InvalidSamplingParam, RefractServer.parseSamplingParams(parsed_int.value.object));
+        const p = try RefractServer.parseSamplingParamsWithOptions(parsed_int.value.object, true);
+        try std.testing.expect(p.logprobs);
+        try std.testing.expectEqual(@as(u8, 20), p.top_logprobs);
+
+        var parsed_oob = try std.json.parseFromSlice(std.json.Value, allocator, "{\"logprobs\":21}", .{});
+        defer parsed_oob.deinit();
+        try std.testing.expectError(error.InvalidSamplingParam, RefractServer.parseSamplingParamsWithOptions(parsed_oob.value.object, true));
+
+        var parsed_bool = try std.json.parseFromSlice(std.json.Value, allocator, "{\"logprobs\":true,\"top_logprobs\":4}", .{});
+        defer parsed_bool.deinit();
+        const pb = try RefractServer.parseSamplingParams(parsed_bool.value.object);
+        try std.testing.expect(pb.logprobs);
+        try std.testing.expectEqual(@as(u8, 4), pb.top_logprobs);
+    }
+
+    // 2. Inkling effort normalization maps off/disabled/0/none -> "none"
+    try std.testing.expectEqualStrings("none", RefractServer.normalizeInklingEffort(false, "high", "low").?);
+    try std.testing.expectEqualStrings("none", RefractServer.normalizeInklingEffort(null, "off", "low").?);
+    try std.testing.expectEqualStrings("none", RefractServer.normalizeInklingEffort(null, "disabled", "low").?);
+    try std.testing.expectEqualStrings("none", RefractServer.normalizeInklingEffort(null, "0", "low").?);
+    try std.testing.expectEqualStrings("none", RefractServer.normalizeInklingEffort(null, "NONE", "low").?);
+    try std.testing.expectEqualStrings("low", RefractServer.normalizeInklingEffort(null, null, "low").?);
+    try std.testing.expectEqualStrings("high", RefractServer.normalizeInklingEffort(true, "high", "low").?);
+
+    // 3. Thinking -> control transitions -> content logprobs filter never leaks thinking/control tokens
+    const pieces = [_][]const u8{
+        inkling2.chat_format.MSG_MODEL,
+        inkling2.chat_format.CONTENT_THINKING,
+        inkling2.chat_format.CONTENT_TEXT,
+        inkling2.chat_format.CONTENT_TOOL_JSON,
+        inkling2.chat_format.END_MESSAGE,
+        inkling2.chat_format.END_SAMPLING,
+        "Plan",
+        ".",
+        "Let",
+        " us",
+    };
+    var tok = try model.Tokenizer.tableTokenizer(allocator, &pieces, .{ .eos_id = 5 });
+    defer tok.deinit();
+    const ctrl = inkling2_backend.InklingControlTokens.detect(&tok);
+
+    var parser = UnifiedStreamParser{
+        .inkling = inkling2_backend.InklingStreamParser.init(allocator, &tok, ctrl, .{
+            .prefill_mode = .thinking,
+        }),
+    };
+    defer parser.deinit();
+
+    var content_lps: std.ArrayList(u32) = .empty;
+    defer content_lps.deinit(allocator);
+    var pending_lps: std.ArrayList(u32) = .empty;
+    defer pending_lps.deinit(allocator);
+
+    // Sequence: "Plan", ".", <|end_message|>, <|message_model|>, <|content_text|>, "Let", " us", <|end_message|>, <|content_model_end_sampling|>
+    const seq = [_]u32{ 6, 7, 4, 0, 2, 8, 9, 4, 5 };
+    for (seq) |t| {
+        const started_in_think = parser.isInThinkBlock();
+        const delta = try parser.inkling.pushTokenBorrowed(t);
+        const tok_emits_content_lp = !ctrl.isControl(t) and !tok.isSpecialId(t) and parser.isInContentPhase();
+        if (delta.reasoning_content.len > 0) {
+            pending_lps.clearRetainingCapacity();
+        }
+        if (delta.content.len > 0) {
+            if (pending_lps.items.len > 0) {
+                try content_lps.appendSlice(allocator, pending_lps.items);
+                pending_lps.clearRetainingCapacity();
+            }
+            if (tok_emits_content_lp) {
+                try content_lps.append(allocator, t);
+            }
+        } else if (delta.reasoning_content.len > 0 or delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think or !tok_emits_content_lp) {
+            pending_lps.clearRetainingCapacity();
+        } else if (!delta.stopped) {
+            try pending_lps.append(allocator, t);
+        }
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 8, 9 }, content_lps.items);
 }

@@ -1138,6 +1138,207 @@ pub fn verifySparseStochasticFromTopKWithSumExp(
     );
 }
 
+fn idInTopK(ids: []const u32, tok: u32) bool {
+    for (ids) |id| {
+        if (id == tok) return true;
+    }
+    return false;
+}
+
+/// Samples from exact normalized residual `max(0, p_target - p_draft)` for an unfiltered dense
+/// temperature softmax row (`top_k == null, top_p == 1.0, min_p == 0.0`) using GPU-computed
+/// `topk_ids`, `topk_vals`, and full-vocab `sum_exp`.
+/// Computes exact `Z_res = 1 - sum_{j in D} min(p_t(j), p_d(j))` in `O(|D|)` time, then checks
+/// GPU top-K first (resolves >95% of rejections in `O(top_k)` with zero 200K scan or allocation);
+/// only rare tail draws scan `t_row` linearly with 8-wide SIMD filtering (zero sort).
+fn sampleDenseResidualFromTopKWithSumExp(
+    allocator: std.mem.Allocator,
+    t_row: []const f32,
+    topk_ids: []const u32,
+    topk_vals: []const f32,
+    flag: u32,
+    max_f64: f64,
+    inv_temp: f64,
+    sum_exp: f64,
+    sparse_dists: ?[]const SparseDraftDist,
+    pos: usize,
+    draft_tok: u32,
+    u_res: f64,
+) SpeculativeError!u32 {
+    const vocab_size = t_row.len;
+    const inv_sum = 1.0 / sum_exp;
+
+    // Exact overlap `sum_{j in D} min(p_t(j), p_d(j))` in O(|D|) time (deduped for safety).
+    var overlap: f64 = 0.0;
+    if (sparse_dists) |sd| {
+        const d = sd[pos];
+        for (d.ids, 0..) |id, idx| {
+            if (id >= vocab_size) continue;
+            var dup = false;
+            for (d.ids[0..idx]) |prev_id| {
+                if (prev_id == id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const pd = draftProbAt(sparse_dists, pos, draft_tok, id);
+            if (pd <= 0.0) continue;
+            const pt = @exp((@as(f64, @floatCast(t_row[id])) - max_f64) * inv_temp) * inv_sum;
+            overlap += @min(pt, pd);
+        }
+    } else {
+        const pt = @exp((@as(f64, @floatCast(t_row[draft_tok])) - max_f64) * inv_temp) * inv_sum;
+        overlap = @min(pt, 1.0);
+    }
+
+    const z_res = 1.0 - overlap;
+    if (z_res <= 1e-12 or (flag & 2) != 0) {
+        return sampleDenseResidual(allocator, t_row, max_f64, inv_temp, sum_exp, sparse_dists, pos, draft_tok, u_res);
+    }
+
+    var valid_len: usize = 0;
+    for (topk_ids, topk_vals) |id, v| {
+        if (id == 0xffffffff or !std.math.isFinite(v)) break;
+        valid_len += 1;
+    }
+    if (valid_len == 0) {
+        return sampleDenseResidual(allocator, t_row, max_f64, inv_temp, sum_exp, sparse_dists, pos, draft_tok, u_res);
+    }
+
+    const target_u = u_res * z_res;
+    var cum: f64 = 0.0;
+    const valid_ids = topk_ids[0..valid_len];
+    for (valid_ids, topk_vals[0..valid_len]) |id, v| {
+        const pt = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp) * inv_sum;
+        const pd = draftProbAt(sparse_dists, pos, draft_tok, id);
+        const diff = @max(0.0, pt - pd);
+        if (diff > 0.0) {
+            cum += diff;
+            if (target_u < cum) return id;
+        }
+    }
+
+    // Rare tail outside GPU top-K: single SIMD-filtered linear scan (zero allocation, zero sort).
+    const last_topk_val = topk_vals[valid_len - 1];
+    const temp_f64 = 1.0 / inv_temp;
+    const raw_cut = max_f64 - 36.0 * temp_f64;
+    const zero_cut_f32: f32 = if (raw_cut <= -@as(f64, std.math.floatMax(f32)))
+        -std.math.floatMax(f32)
+    else
+        @floatCast(raw_cut);
+
+    const Vec = @Vector(8, f32);
+    var idx: usize = 0;
+    while (idx + 8 <= vocab_size) : (idx += 8) {
+        const vec: Vec = t_row[idx..][0..8].*;
+        if (@reduce(.Max, vec) < zero_cut_f32) continue;
+        inline for (0..8) |lane| {
+            const v = vec[lane];
+            if (v >= zero_cut_f32) {
+                const tok: u32 = @intCast(idx + lane);
+                if (v < last_topk_val or !idInTopK(valid_ids, tok)) {
+                    const pt = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp) * inv_sum;
+                    const pd = draftProbAt(sparse_dists, pos, draft_tok, tok);
+                    const diff = @max(0.0, pt - pd);
+                    if (diff > 0.0) {
+                        cum += diff;
+                        if (target_u < cum) return tok;
+                    }
+                }
+            }
+        }
+    }
+    while (idx < vocab_size) : (idx += 1) {
+        const v = t_row[idx];
+        if (v < zero_cut_f32) continue;
+        const tok: u32 = @intCast(idx);
+        if (v < last_topk_val or !idInTopK(valid_ids, tok)) {
+            const pt = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp) * inv_sum;
+            const pd = draftProbAt(sparse_dists, pos, draft_tok, tok);
+            const diff = @max(0.0, pt - pd);
+            if (diff > 0.0) {
+                cum += diff;
+                if (target_u < cum) return tok;
+            }
+        }
+    }
+
+    // FP32 `sum_exp` rounding overshoot guard: fall back to exact FP64 dense residual.
+    return sampleDenseResidual(allocator, t_row, max_f64, inv_temp, sum_exp, sparse_dists, pos, draft_tok, u_res);
+}
+
+/// Samples a bonus token from an unfiltered dense temperature softmax row using GPU-computed
+/// `topk_ids`, `topk_vals`, and full-vocab `sum_exp`. Resolves >95% of draws in `O(top_k)` with
+/// zero 200K scan, zero sort, and zero allocation.
+fn sampleDenseBonusFromTopKWithSumExp(
+    bonus_row: []const f32,
+    topk_ids: []const u32,
+    topk_vals: []const f32,
+    flag: u32,
+    max_f64: f64,
+    inv_temp: f64,
+    sum_exp: f64,
+    u: f64,
+) SpeculativeError!u32 {
+    if ((flag & 2) != 0) {
+        return sampleDenseSoftmax(bonus_row, inv_temp, u);
+    }
+    var valid_len: usize = 0;
+    for (topk_ids, topk_vals) |id, v| {
+        if (id == 0xffffffff or !std.math.isFinite(v)) break;
+        valid_len += 1;
+    }
+    if (valid_len == 0) {
+        return sampleDenseSoftmax(bonus_row, inv_temp, u);
+    }
+
+    const target_u = u * sum_exp;
+    var cum: f64 = 0.0;
+    const valid_ids = topk_ids[0..valid_len];
+    for (valid_ids, topk_vals[0..valid_len]) |id, v| {
+        cum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+        if (target_u < cum) return id;
+    }
+
+    const last_topk_val = topk_vals[valid_len - 1];
+    const temp_f64 = 1.0 / inv_temp;
+    const raw_cut = max_f64 - 36.0 * temp_f64;
+    const zero_cut_f32: f32 = if (raw_cut <= -@as(f64, std.math.floatMax(f32)))
+        -std.math.floatMax(f32)
+    else
+        @floatCast(raw_cut);
+
+    const vocab_size = bonus_row.len;
+    const Vec = @Vector(8, f32);
+    var idx: usize = 0;
+    while (idx + 8 <= vocab_size) : (idx += 8) {
+        const vec: Vec = bonus_row[idx..][0..8].*;
+        if (@reduce(.Max, vec) < zero_cut_f32) continue;
+        inline for (0..8) |lane| {
+            const v = vec[lane];
+            if (v >= zero_cut_f32) {
+                const tok: u32 = @intCast(idx + lane);
+                if (v < last_topk_val or !idInTopK(valid_ids, tok)) {
+                    cum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                    if (target_u < cum) return tok;
+                }
+            }
+        }
+    }
+    while (idx < vocab_size) : (idx += 1) {
+        const v = bonus_row[idx];
+        if (v < zero_cut_f32) continue;
+        const tok: u32 = @intCast(idx);
+        if (v < last_topk_val or !idInTopK(valid_ids, tok)) {
+            cum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+            if (target_u < cum) return tok;
+        }
+    }
+
+    return sampleDenseSoftmax(bonus_row, inv_temp, u);
+}
+
 /// Reusable-scratch variant of `verifySparseStochasticFromTopKWithSumExp` (zero per-step `ArrayList` allocs).
 pub fn verifySparseStochasticFromTopKWithSumExpScratch(
     allocator: std.mem.Allocator,
@@ -1166,6 +1367,92 @@ pub fn verifySparseStochasticFromTopKWithSumExpScratch(
         if (sd.len != k) return error.LogitsShapeMismatch;
     }
     try sampling_cfg.validate();
+
+    // Unfiltered pure temperature softmax (`top_k == null, min_p == 0, top_p == 1`):
+    // O(1) acceptance test per draft token using GPU `max_logit` + full-vocab `sum_exp`,
+    // and O(top_k) fast-path residual/bonus draw (zero 200K sort, zero allocation!).
+    const unfiltered_dense = sampling_cfg.top_k == null and sampling_cfg.min_p <= 0.0 and sampling_cfg.top_p >= 1.0;
+    if (unfiltered_dense) {
+        const inv_temp: f64 = 1.0 / @as(f64, @floatCast(sampling_cfg.temperature));
+        for (0..k) |i| {
+            const x = draft_tokens[i];
+            if (x >= vocab_size) return error.TokenOutOfRange;
+            if (sparse_dists) |sd| {
+                if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
+            }
+            if ((topk_flags[i] & 1) != 0) return error.NonFiniteLogits;
+
+            const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+            var max_f64: f64 = @floatCast(topk_vals[i * top_k]);
+            var sum_exp: f64 = @floatCast(topk_sum_exp[i]);
+            if (!std.math.isFinite(max_f64) or !std.math.isFinite(sum_exp) or sum_exp <= 0.0) {
+                var max_logit: f32 = -std.math.inf(f32);
+                for (t_row) |v| {
+                    if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+                    if (v > max_logit) max_logit = v;
+                }
+                max_f64 = @floatCast(max_logit);
+                sum_exp = 0.0;
+                for (t_row) |v| sum_exp += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                if (!std.math.isFinite(sum_exp) or sum_exp <= 0.0) return error.NonFiniteLogits;
+            }
+
+            const pt = @min(1.0, @exp((@as(f64, @floatCast(t_row[x])) - max_f64) * inv_temp) / sum_exp);
+            const pd = draftProbAt(sparse_dists, i, x, x);
+            const accept_p: f64 = if (pd <= 0.0)
+                (if (pt > 0.0) 1.0 else 0.0)
+            else
+                @min(1.0, pt / pd);
+
+            if (rng.nextUnitF64() < accept_p) {
+                continue;
+            }
+
+            const next_tok = try sampleDenseResidualFromTopKWithSumExp(
+                allocator,
+                t_row,
+                topk_ids[i * top_k .. (i + 1) * top_k],
+                topk_vals[i * top_k .. (i + 1) * top_k],
+                topk_flags[i],
+                max_f64,
+                inv_temp,
+                sum_exp,
+                sparse_dists,
+                i,
+                x,
+                rng.nextUnitF64(),
+            );
+            return .{
+                .accepted_count = i,
+                .next_token = next_tok,
+                .all_accepted = false,
+            };
+        }
+
+        if ((topk_flags[k] & 1) != 0) return error.NonFiniteLogits;
+        const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+        const b_max: f64 = @floatCast(topk_vals[k * top_k]);
+        const b_sum: f64 = @floatCast(topk_sum_exp[k]);
+        const bonus_tok = if (std.math.isFinite(b_max) and std.math.isFinite(b_sum) and b_sum > 0.0)
+            try sampleDenseBonusFromTopKWithSumExp(
+                bonus_row,
+                topk_ids[k * top_k .. (k + 1) * top_k],
+                topk_vals[k * top_k .. (k + 1) * top_k],
+                topk_flags[k],
+                b_max,
+                inv_temp,
+                b_sum,
+                rng.nextUnitF64(),
+            )
+        else
+            try sampleDenseSoftmax(bonus_row, inv_temp, rng.nextUnitF64());
+
+        return .{
+            .accepted_count = k,
+            .next_token = bonus_tok,
+            .all_accepted = true,
+        };
+    }
 
     const active = &scratch.active;
     active.clearRetainingCapacity();
