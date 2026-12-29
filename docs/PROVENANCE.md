@@ -1,6 +1,6 @@
 # Refract Provenance, Clean-Room Attestation & Licensing Status
 
-Version: `0.5.17-experimental` (Experimental Pre-Release)  
+Version: `0.6.0-experimental` (Experimental Pre-Release)  
 Snapshot Date: `2026-12-29`
 
 ## 1. Independent Authorship & Clean-Room Attestation
@@ -12,7 +12,7 @@ All source code, Metal shaders, build configuration, tests, benchmarks, and engi
 - **Explicit non-incorporation & acknowledgements:**
   - **Zero code, shaders, scripts, or submodules imported from engineering references (`E1`–`E4`):** Mote (`E1`, `ddalcu/mote`), Sushi (`E2`, `beamivalice/sushi`), MLX-Serve (`E3`, `ddalcu/mlx-serve`), and TurboNAX (`E4`, `davidtai/turbonax`) were consulted read-only at pinned revisions strictly as architectural and Apple Silicon engineering references (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for author acknowledgements and [MOTE_REFERENCE.md](MOTE_REFERENCE.md) / [sources.lock.md](../research/sources.lock.md) for pinned digests). Refract imports zero files or code from them.
   - **Zero code or weights imported from `V1`–`V4`.** In particular, `V3` (`kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver`) was halted at its custom noncommercial license (`PHOTON Rebuilt Noncommercial No-Fee License 1.2`), `V2` (`Chiytako/photon-experiment`) had no license and zero source inspection, and `V4` (`Kiyo1130/Inkling2-mini-unlock-PHOTON`) had zero weights downloaded.
-- **Architecture scope:** Refract implements four independently authored `RFRT v1` runtime tracks under the same clean-room and zero-dependency rules: canonical ACL 2026 `"photon-hierarchical"` (`src/photon/`, `src/training/`, `src/conversion/`), native `"qwen38-hybrid-photon"` (`src/qwen38/`, lossless dense GDN+Attention default with optional coarse PHOTON), native `"qwen4-moe"` (`src/qwen4/`, pure 8-bit `HINT8-PC` MoE + GDN + QSA + Engram — non-PHOTON), and native `"muse-glimmer"` (`src/muse/`, pure 8-bit `HINT8-PC` SWA + Global NoPE + Vision + DFlash-2).
+- **Architecture scope:** Refract implements five independently authored `RFRT v1` runtime tracks under the same clean-room and zero-dependency rules: canonical ACL 2026 `"photon-hierarchical"` (`src/photon/`, `src/training/`, `src/conversion/`), native `"qwen38-hybrid-photon"` (`src/qwen38/`, lossless dense GDN+Attention default with optional coarse PHOTON), native `"qwen4-moe"` (`src/qwen4/`, pure 8-bit `HINT8-PC` MoE + GDN + QSA + Engram — non-PHOTON), native `"muse-glimmer"` (`src/muse/`, pure 8-bit `HINT8-PC` SWA + Global NoPE + Vision + DFlash-2), and native `"inkling2-loop"` (`src/inkling2/`, hybrid native `NVFP4`/`MXFP8` MoE + `HINT8-PC` dense/vision/drafters + `A8G64` embeddings).
 - **No external inference runtimes or non-Zig helper scripts:** The production engine and CLI depend solely on Zig `0.17.1` standard library and native macOS system frameworks (`Metal.framework`, `Foundation.framework`, `ImageIO.framework`, `CoreGraphics.framework`, `CoreFoundation.framework`, `libobjc`, `libSystem`). No CUDA, Vulkan, x86 backend, MLX, PyTorch, `llama.cpp`, Python, JavaScript, or shell runtime dependencies exist in the repository.
 
 ## 2. Research Corpus & Citations
