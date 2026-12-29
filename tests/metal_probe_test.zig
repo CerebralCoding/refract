@@ -428,7 +428,7 @@ test "metal bridge perf: residency commit-path overhead and PSO compile latency"
         }
 
         const stats_before_churn = device.queryResidencyStats();
-        try testing.expectEqual(@as(u64, num_weights), stats_before_churn.long_lived_alloc_count);
+        try testing.expectEqual(@as(u64, num_weights), stats_before_churn.long_lived_alloc_count + stats_before_churn.overflow_alloc_count);
 
         // Steady-state iterations (no transient alloc/free).
         for (0..iters) |it| {
@@ -658,8 +658,11 @@ test "metal bridge: two-tier residency keepalive, MTL4Compiler options, and MTL4
         photon_lib.deinit();
         const archive_pso_ms = @as(f64, @floatFromInt(t1 -| t0)) / 1e6;
 
-        // Verify explicit ResidencyTier placement and no-copy long-lived placement.
+        // Verify explicit ResidencyTier placement and no-copy long-lived placement under wired pinning.
         {
+            const prev_lim = dev.setWiredLimitBytes(dev.queryHostMemory().default_wired_limit_bytes);
+            defer _ = dev.setWiredLimitBytes(prev_lim);
+
             var long_buf = try dev.allocPrivate(2 * 1024 * 1024);
             defer long_buf.deinit();
             var explicit_long = try dev.allocBufferWithTier(4096, .shared, .long_lived);
@@ -1057,7 +1060,8 @@ test "metal bridge: wired residency cap, unwired overflow dispatch parity, dynam
     try testing.expect(host_mem.os_reserve_bytes >= 4 * 1024 * 1024 * 1024);
     try testing.expect(host_mem.default_wired_limit_bytes > 0);
     try testing.expect(host_mem.default_wired_limit_bytes <= dev.info.recommended_max_working_set_size);
-    try testing.expectEqual(host_mem.default_wired_limit_bytes, dev.wiredLimitBytes());
+    // Default wired limit is 0 (unwired on-demand residency to keep macOS memory pressure low).
+    try testing.expectEqual(@as(u64, 0), dev.wiredLimitBytes());
 
     // Headroom-aware prefix budget scales down when weights leave tight headroom and honors explicit caps.
     const cap_8gib: u64 = 8 * 1024 * 1024 * 1024;

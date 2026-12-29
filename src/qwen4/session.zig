@@ -907,28 +907,28 @@ const PrefixCheckpoint = struct {
         const ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32);
         const tail_bytes = @max(@as(usize, 1), cfg.indexer_compress_ratio -| 1) * cfg.indexer_head_dim * @sizeOf(f16);
         for (0..num_gdn) |i| {
-            sc[i] = try device.allocPrivate(conv_bytes);
+            sc[i] = try device.allocPrivateTransient(conv_bytes);
             errdefer sc[i].deinit();
-            ss[i] = try device.allocPrivate(ssm_bytes);
+            ss[i] = try device.allocPrivateTransient(ssm_bytes);
             built += 1;
         }
         for (0..num_qsa) |i| {
-            stail[i] = try device.allocPrivate(tail_bytes);
+            stail[i] = try device.allocPrivateTransient(tail_bytes);
             built_qsa += 1;
         }
         var smtp_tail: ?Buffer = null;
         errdefer if (smtp_tail) |*b| b.deinit();
         if (has_mtp) {
-            smtp_tail = try device.allocPrivate(tail_bytes);
+            smtp_tail = try device.allocPrivateTransient(tail_bytes);
         }
         var slh: ?Buffer = null;
         errdefer if (slh) |*b| b.deinit();
         if (has_mtp) {
-            slh = try device.allocPrivate(cfg.hcDim() * @sizeOf(f32));
+            slh = try device.allocPrivateTransient(cfg.hcDim() * @sizeOf(f32));
         }
         var sp: ?Buffer = null;
         if (cfg.has_ple) {
-            sp = try device.allocPrivate(cfg.pleConvStateLen() * cfg.hcDim() * @sizeOf(f32));
+            sp = try device.allocPrivateTransient(cfg.pleConvStateLen() * cfg.hcDim() * @sizeOf(f32));
         }
         return .{
             .saved_conv = sc,

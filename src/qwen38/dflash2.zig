@@ -7115,7 +7115,10 @@ pub const DFlash2MetalSession = struct {
     fn ingestMinNaxM(self: *const DFlash2MetalSession) usize {
         if (self.q4_body != null) return 5;
         const cfg = self.weights.config;
+        // M=3..4 NAX16 wins on large-hidden drafters (e.g. Muse-30B fc 6656x33280 = 221 MB);
+        // smaller-hidden drafters (e.g. Qwen4 D=2048 fc = 21 MB) stay faster on zero-cast smallm.
         const can_dflash2_nax16 = self.dflash2_kernels.hasNaxM16() and
+            cfg.hidden_size >= 4096 and
             (cfg.hidden_size % 64) == 0 and
             (cfg.fcInDim() % 64) == 0 and
             (cfg.kvDim() % 32) == 0 and
@@ -8358,16 +8361,17 @@ pub const DFlash2MetalSession = struct {
         return .{ .prefix = prefix, .tail_start = vocab_size, .tail_len = 0 };
     }
 
-    /// Resolves the active diffusion block size for a draft request of `dl` tokens.
-    /// Shrinks extended blocks back to `cfg.block_size` when `dl < cfg.block_size`, and on `B > 8`
-    /// drafters (e.g. Muse `B=16`) truncates unused rows to `8` whenever `dl <= 7` (cutting B=8
-    /// batch rows from `total_b=128 -> 64` so all 8 slots fit in ONE `BM=64` NAX tile!).
-    fn activeBlockSize(self: *const DFlash2MetalSession, dl: usize) usize {
+    /// Resolves the active diffusion block size for a draft request of `dl` tokens across `batch_len` streams.
+    /// Shrinks extended blocks back to `cfg.block_size` when `dl < cfg.block_size`. Never truncates
+    /// below a drafter's trained `cfg.block_size` on single-stream or small batches (`BM=16`/`BM=32`
+    /// NAX launches one tile either way, and truncating a trained 16-token bidirectional block down
+    /// to 8 degrades acceptance); only truncates on heavy large-hidden batches (`B >= 4`, `D >= 4096`).
+    fn activeBlockSizeForBatch(self: *const DFlash2MetalSession, dl: usize, batch_len: usize) usize {
         const cfg = self.weights.config;
         if (self.block_size > cfg.block_size and dl < cfg.block_size) {
             return cfg.block_size;
         }
-        if (self.block_size > 8 and dl <= 7) {
+        if (batch_len >= 4 and cfg.hidden_size >= 4096 and self.block_size > 8 and dl <= 7) {
             return 8;
         }
         return self.block_size;
@@ -8386,7 +8390,7 @@ pub const DFlash2MetalSession = struct {
     ) DFlash2Error!void {
         const cfg = self.weights.config;
         const dl = @max(@as(usize, 1), @min(eff_dl, self.draftLen()));
-        const b: usize = self.activeBlockSize(dl);
+        const b: usize = self.activeBlockSizeForBatch(dl, 1);
         const d = cfg.hidden_size;
 
         // 1. Target embed_tokens lookup [anchor, mask, ..., mask] (concurrent with ingest stage 0/1)
@@ -9598,11 +9602,12 @@ pub const DFlash2MetalSession = struct {
             (kv_dim % 64) == 0 and
             (ff % 64) == 0 and
             (if (total_b <= 16) self.dflash2_kernels.hasNaxQ4M16() else self.dflash2_kernels.hasNaxQ4M32());
-        // For M > 16 (B=2..8 batched drafting), Apple10 INT8xINT8 NAX runs at ~1.07x-1.42x the
-        // throughput of FP16xINT8 while halving activation bandwidth (1 B vs 2 B).
+        // For M > 32 (B>=3..8 heavy batched drafting), Apple10 INT8xINT8 NAX runs at ~1.07x-1.42x the
+        // throughput of FP16xINT8 while halving activation bandwidth (1 B vs 2 B). Keep M <= 32 on
+        // W8A16 to avoid 25 extra per-layer quantize dispatches/barriers and activation rounding.
         const use_dflash2_w8a8_batch = use_dflash2_nax_batch and
             !use_dflash2_q4_batch and
-            total_b > 16 and
+            total_b > 32 and
             bs.core_i8 != null and
             bs.core_i8_scales != null and
             self.dflash2_kernels.hasNaxW8A8Batch();
@@ -10187,7 +10192,7 @@ pub const DFlash2MetalSession = struct {
         }
         const cfg = self.weights.config;
         const dl = @max(@as(usize, 1), @min(max_draft_len, self.draftLen()));
-        const b: usize = self.activeBlockSize(dl);
+        const b: usize = self.activeBlockSizeForBatch(dl, b_len);
         const total_dl = b_len * dl;
 
         for (slot_indices, 0..) |si, bi| {
@@ -10260,7 +10265,7 @@ pub const DFlash2MetalSession = struct {
 
         const cfg = self.weights.config;
         const dl = @max(@as(usize, 1), @min(max_draft_len, self.draftLen()));
-        const b: usize = self.activeBlockSize(dl);
+        const b: usize = self.activeBlockSizeForBatch(dl, b_len);
         const total_dl = b_len * dl;
 
         var prev_ctx: [MAX_BATCH_SLOTS]usize = undefined;
@@ -11899,8 +11904,8 @@ test "dflash2 Muse-30B batched W8A8 NAX, bitonic Top-K, fused rescore, and share
             const res_guest = try guest.draftStepWithLimit(13, target_shared, null, null, 7);
             try std.testing.expectEqual(@as(usize, 7), res_donor.len);
             try std.testing.expectEqualSlices(u32, res_donor.slice(), res_guest.slice());
-            try std.testing.expectEqual(@as(usize, 8), donor.activeBlockSize(7));
-            try std.testing.expectEqual(@as(usize, 16), donor.activeBlockSize(8));
+            try std.testing.expectEqual(@as(usize, 16), donor.activeBlockSizeForBatch(7, 1));
+            try std.testing.expectEqual(@as(usize, 16), donor.activeBlockSizeForBatch(8, 1));
 
             // End-to-end B=4, dl=15 (total_b=64 -> W8A8 batched path) vs single-stream W8A16 reference!
             const ref15 = try donor.draftStepWithLimit(13, target_shared, null, null, 15);

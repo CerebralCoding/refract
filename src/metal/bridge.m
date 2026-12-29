@@ -311,7 +311,10 @@ static void query_host_memory_for_device(id<MTLDevice> dev, RefractMetalHostMemo
 static uint64_t parse_initial_wired_limit(id<MTLDevice> dev) {
     RefractMetalHostMemoryInfo info;
     query_host_memory_for_device(dev, &info);
-    uint64_t limit = info.default_wired_limit_bytes;
+    // Default to 0 (unwired on-demand residency via `refract.long_unwired` attached to every
+    // MTL4CommandQueue) so models stay pageable under macOS memory pressure like mlx-serve.
+    // Callers can opt into hard wired pinning via `REFRACT_WIRED_LIMIT_MB` or `--wired-limit-mb`.
+    uint64_t limit = 0;
 
     const char *env_val = getenv("REFRACT_WIRED_LIMIT_MB");
     if (env_val != NULL && env_val[0] != '\0') {
@@ -401,6 +404,7 @@ static void dev_box_flush_long_residency_locked(RefractDeviceBox *dev_box) {
         if (dev_box->overflow_rset != nil && dev_box->overflow_rset_dirty) {
             [dev_box->overflow_rset commit];
             dev_box->overflow_rset_dirty = false;
+            did_long_commit = true;
         }
     }
     atomic_store_explicit(&dev_box->long_dirty, false, memory_order_release);
@@ -428,6 +432,15 @@ static void *refract_residency_keepalive_main(void *arg) {
     RefractDeviceBox *box = (RefractDeviceBox *)arg;
     pthread_mutex_lock(&box->keepalive_mutex);
     while (!box->keepalive_stop) {
+        os_unfair_lock_lock(&box->long_lock);
+        uint64_t wired_lim = box->wired_limit_bytes;
+        os_unfair_lock_unlock(&box->long_lock);
+
+        if (wired_lim == 0) {
+            (void)pthread_cond_wait(&box->keepalive_cond, &box->keepalive_mutex);
+            continue;
+        }
+
         struct timespec rel_ts;
         rel_ts.tv_sec = REFRACT_RESIDENCY_KEEPALIVE_SEC;
         rel_ts.tv_nsec = 0;
@@ -1366,6 +1379,11 @@ uint64_t refract_metal_device_set_wired_limit(RefractMetalDevice device, uint64_
         dev_box_flush_long_residency_locked(box);
     }
     os_unfair_lock_unlock(&box->long_lock);
+    if (clamped > 0 && prev == 0 && box->keepalive_running) {
+        pthread_mutex_lock(&box->keepalive_mutex);
+        pthread_cond_signal(&box->keepalive_cond);
+        pthread_mutex_unlock(&box->keepalive_mutex);
+    }
     return prev;
 }
 
