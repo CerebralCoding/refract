@@ -45,7 +45,6 @@ comptime {
     _ = @import("dflash2_suffix_test.zig");
     _ = @import("wsp_compiler_test.zig");
     _ = @import("qwen4_test.zig");
-    _ = @import("gptq_hint8_test.zig");
     _ = @import("photon_train_scale_test.zig");
     _ = @import("heterogeneous_photon_oracle_test.zig");
     _ = @import("gdn_train_kernels_test.zig");

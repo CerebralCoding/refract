@@ -43,12 +43,8 @@ pub const ConvertOptions = struct {
     draft_dir: ?[]const u8 = null,
     /// `null` automatically enables native on-disk `hint8_b256` whenever `canUseHint8Backbone(&cfg)` holds.
     use_hint8: ?bool = null,
-    /// When true (with `hint8_b256` enabled and `calib_tokens > 0`), uses streaming 1-layer-at-a-time
-    /// Hessian-guided GPTQ rounding in the rotated `H_256` basis via `core.quant.packHint8PcGptqWithPlanCpu`.
-    use_gptq: bool = false,
     /// Optional calibration corpus file (plain text or HuggingFace dataset-server JSON with `rows[].row.text`).
     calib_file: ?[]const u8 = null,
-    gptq_damp_ratio: f64 = 0.01,
     ridge_lambda: f64 = 10.0,
     zero_shock_alpha: f32 = 0.05,
     log_progress: bool = true,
@@ -66,7 +62,6 @@ pub const ConversionReport = struct {
     has_mtp: bool,
     embed_f16: bool,
     use_hint8: bool,
-    use_gptq: bool,
     embedded_vision: bool = false,
     vision_tensors: usize = 0,
     vision_bytes: u64 = 0,
@@ -436,417 +431,6 @@ fn streamBackboneLinear(
         try streamAndPackHint8Linear(allocator, device, int8_kernels, st, src_name, writer, dst_prefix, rows, cols);
     } else {
         try streamAndQuantizeLinear(allocator, st, src_name, writer, dst_prefix, rows, cols);
-    }
-}
-
-/// Accumulates `[cols / 256, 256, 256]` f64 block Hessians `H_g = (X_rot_g)^T X_rot_g / n_samples`
-/// directly in the rotated `H_256` basis for GPTQ weight rounding.
-fn accumulateRotatedHessians(
-    allocator: std.mem.Allocator,
-    x_host: []const f32,
-    n_samples: usize,
-    cols: usize,
-    hessians_out: []f64,
-) ConvertError!void {
-    try core.quant.accumulateRotatedHessiansCpu(allocator, x_host, n_samples, cols, core.quant.HINT8_DEFAULT_SEED, hessians_out);
-}
-
-fn uploadHint8PackedToMetalLinear(
-    allocator: std.mem.Allocator,
-    device: *Device,
-    packed_bytes: []const u8,
-    rows: usize,
-    cols: usize,
-) ConvertError!MetalLinearWeight {
-    const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
-    const s_bytes = try core.quant.hint8PcScaleBytes(rows, cols);
-    const num_blocks = cols / core.quant.HINT8_BLOCK_SIZE;
-    // Replicate per-channel `[rows]` scales across `[num_blocks, rows]` for the ephemeral
-    // calibration-only `encodeLinearDispatch` inline-HINT8 forward pass.
-    const expanded_scales = try allocator.alloc(u8, num_blocks * s_bytes);
-    defer allocator.free(expanded_scales);
-    const row_scale_bytes = packed_bytes[w_bytes .. w_bytes + s_bytes];
-    for (0..num_blocks) |g| {
-        @memcpy(expanded_scales[g * s_bytes .. (g + 1) * s_bytes], row_scale_bytes);
-    }
-    var w_buf = try gdn_metal.uploadBytesChunked(device, packed_bytes[0..w_bytes], .private);
-    errdefer w_buf.deinit();
-    const s_buf = try gdn_metal.uploadBytesChunked(device, expanded_scales, .private);
-    return .{ .i8 = .{
-        .weights = w_buf,
-        .scales = s_buf,
-        .rows = rows,
-        .cols = cols,
-        .scheme = .per_group,
-        .group_size = core.quant.HINT8_BLOCK_SIZE,
-        .num_groups_per_row = num_blocks,
-        .is_hint8 = true,
-        .hint8_seed = core.quant.HINT8_DEFAULT_SEED,
-    } };
-}
-
-fn streamAndPackGptqLinearWithPlan(
-    allocator: std.mem.Allocator,
-    device: *Device,
-    st: *const StreamingSafetensors,
-    src_name: []const u8,
-    writer: *q38p_io.Q38pStreamWriter,
-    dst_name: []const u8,
-    plan: *const core.quant.Hint8GptqPlan,
-    rows: usize,
-    cols: usize,
-    need_gpu_weight: bool,
-) ConvertError!?MetalLinearWeight {
-    const data = try allocator.alloc(f32, rows * cols);
-    defer allocator.free(data);
-    try st.readTensorAsF32(src_name, data);
-
-    const packed_bytes = try core.quant.packHint8PcGptqWithPlanCpu(
-        allocator,
-        plan,
-        data,
-        rows,
-        cols,
-        core.quant.HINT8_DEFAULT_SEED,
-    );
-    defer allocator.free(packed_bytes);
-
-    try writer.writeTensorBytes(dst_name, packed_bytes);
-
-    if (!need_gpu_weight) return null;
-    return try uploadHint8PackedToMetalLinear(allocator, device, packed_bytes, rows, cols);
-}
-
-fn streamAndPackGptqLinear(
-    allocator: std.mem.Allocator,
-    device: *Device,
-    st: *const StreamingSafetensors,
-    src_name: []const u8,
-    writer: *q38p_io.Q38pStreamWriter,
-    dst_name: []const u8,
-    hessians: []const f64,
-    rows: usize,
-    cols: usize,
-    damp_ratio: f64,
-    need_gpu_weight: bool,
-) ConvertError!?MetalLinearWeight {
-    var plan = try core.quant.Hint8GptqPlan.init(allocator, hessians, cols, damp_ratio);
-    defer plan.deinit(allocator);
-    return streamAndPackGptqLinearWithPlan(allocator, device, st, src_name, writer, dst_name, &plan, rows, cols, need_gpu_weight);
-}
-
-/// Streams all backbone layers 1 layer at a time with per-group Hessian-guided GPTQ rounding
-/// in the rotated `H_256` basis (peak Hessian RAM = 1 group at a time, ~36 MiB max on 27B!).
-fn streamBackboneWithGptq(
-    allocator: std.mem.Allocator,
-    device: *Device,
-    photon_kernels: *const PhotonKernelLib,
-    qwen38_kernels: *const Qwen38KernelLib,
-    int8_kernels: *const Int8KernelLib,
-    st: *const StreamingSafetensors,
-    cfg: *const Qwen38Config,
-    prefix: []const u8,
-    embed_name: []const u8,
-    cal_tokens: []const u32,
-    damp_ratio: f64,
-    writer: *q38p_io.Q38pStreamWriter,
-    out_peak_gpu: *u64,
-) ConvertError!void {
-    const d = cfg.hidden_size;
-    const ff = cfg.intermediate_size;
-    const conv_dim = cfg.convDim();
-    const val_dim = cfg.valueDim();
-    const hv = cfg.linear_num_value_heads;
-    const hk = cfg.linear_num_key_heads;
-    const d_k = cfg.linear_key_head_dim;
-    const d_v = cfg.linear_value_head_dim;
-    const ck = cfg.linear_conv_kernel_dim;
-    const n_heads = cfg.num_attention_heads;
-    const n_kv = cfg.num_key_value_heads;
-    const hd = cfg.head_dim;
-    const rdim = cfg.rotaryDim();
-    const q_dim = cfg.qDim();
-    const q_proj_out = cfg.qProjOutDim();
-    const kv_dim = cfg.kvDim();
-    const t_cal = cal_tokens.len;
-    const B = core.quant.HINT8_BLOCK_SIZE;
-
-    const init_emb = try allocator.alloc(f32, t_cal * d);
-    defer allocator.free(init_emb);
-    for (cal_tokens, 0..) |tok, ti| {
-        try st.readTensorSliceAsF32(embed_name, @as(usize, tok) * d, init_emb[ti * d ..][0..d]);
-    }
-
-    var hidden_a = try gdn_metal.uploadF32Buffer(device, init_emb, .shared);
-    defer hidden_a.deinit();
-    var hidden_b = try device.allocPrivate(t_cal * d * @sizeOf(f32));
-    defer hidden_b.deinit();
-    var normed = try device.allocShared(t_cal * d * @sizeOf(f32));
-    defer normed.deinit();
-    var sub_out = try device.allocPrivate(t_cal * d * @sizeOf(f32));
-    defer sub_out.deinit();
-
-    var qkv_buf = try device.allocPrivate(t_cal * conv_dim * @sizeOf(f32));
-    defer qkv_buf.deinit();
-    var qkv_conv_buf = try device.allocPrivate(t_cal * conv_dim * @sizeOf(f32));
-    defer qkv_conv_buf.deinit();
-    var z_buf = try device.allocPrivate(t_cal * val_dim * @sizeOf(f32));
-    defer z_buf.deinit();
-    var a_buf = try device.allocPrivate(t_cal * hv * @sizeOf(f32));
-    defer a_buf.deinit();
-    var b_buf = try device.allocPrivate(t_cal * hv * @sizeOf(f32));
-    defer b_buf.deinit();
-    var gdn_out = try device.allocShared(t_cal * val_dim * @sizeOf(f32));
-    defer gdn_out.deinit();
-    var gdn_conv_state = try device.allocShared(conv_dim * ck * @sizeOf(f32));
-    defer gdn_conv_state.deinit();
-    var gdn_ssm_state = try device.allocShared(hv * d_k * d_v * @sizeOf(f32));
-    defer gdn_ssm_state.deinit();
-
-    var q_gate_buf = try device.allocPrivate(t_cal * q_proj_out * @sizeOf(f32));
-    defer q_gate_buf.deinit();
-    var q_buf = try device.allocPrivate(t_cal * q_dim * @sizeOf(f32));
-    defer q_buf.deinit();
-    var gate_buf = try device.allocPrivate(t_cal * q_dim * @sizeOf(f32));
-    defer gate_buf.deinit();
-    var k_buf = try device.allocPrivate(t_cal * kv_dim * @sizeOf(f32));
-    defer k_buf.deinit();
-    var v_buf = try device.allocPrivate(t_cal * kv_dim * @sizeOf(f32));
-    defer v_buf.deinit();
-    var attn_out = try device.allocShared(t_cal * q_dim * @sizeOf(f32));
-    defer attn_out.deinit();
-
-    var ffn_gate = try device.allocShared(t_cal * ff * @sizeOf(f32));
-    defer ffn_gate.deinit();
-    var ffn_up = try device.allocPrivate(t_cal * ff * @sizeOf(f32));
-    defer ffn_up.deinit();
-
-    // Single reusable Hessian buffer sized to the largest input dimension across all 4 groups
-    const max_k = @max(@max(d, ff), @max(val_dim, q_dim));
-    const hessian_scratch = try allocator.alloc(f64, (max_k / B) * B * B);
-    defer allocator.free(hessian_scratch);
-
-    var snb: [256]u8 = undefined;
-    var dnb: [80]u8 = undefined;
-
-    for (0..cfg.num_hidden_layers) |li| {
-        const is_last_layer = (li + 1 == cfg.num_hidden_layers);
-
-        const in_norm_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.input_layernorm.weight", .{ prefix, li }) catch return error.InvalidConfig, d, true);
-        defer allocator.free(in_norm_h);
-        try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, in_norm_h);
-        var in_norm = try gdn_metal.uploadF32Buffer(device, in_norm_h, .private);
-        defer in_norm.deinit();
-
-        const post_norm_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.post_attention_layernorm.weight", .{ prefix, li }) catch return error.InvalidConfig, d, true);
-        defer allocator.free(post_norm_h);
-        try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, post_norm_h);
-        var post_norm = try gdn_metal.uploadF32Buffer(device, post_norm_h, .private);
-        defer post_norm.deinit();
-
-        // Group 1 input: normed = RMSNorm(hidden_a, in_norm)
-        {
-            var cmd = try device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
-            try photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&hidden_a), BufferSlice.whole(&in_norm), BufferSlice.whole(&normed), t_cal, d, cfg.rms_norm_eps);
-            enc.end();
-            _ = try cmd.commitAndWait(null, "qwen38_gptq_in_norm");
-        }
-        const h_d = hessian_scratch[0 .. (d / B) * B * B];
-        try accumulateRotatedHessians(allocator, try normed.asSliceConst(f32), t_cal, d, h_d);
-        var plan_in = try core.quant.Hint8GptqPlan.init(allocator, h_d, d, damp_ratio);
-        defer plan_in.deinit(allocator);
-
-        switch (cfg.layer_types[li]) {
-            .linear_attention => {
-                var in_qkv = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_qkv.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, &plan_in, conv_dim, d, true)).?;
-                defer in_qkv.deinit();
-                var in_z = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_z.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, &plan_in, val_dim, d, true)).?;
-                defer in_z.deinit();
-                var in_a = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_a.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, &plan_in, hv, d, true)).?;
-                defer in_a.deinit();
-                var in_b = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_b.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, &plan_in, hv, d, true)).?;
-                defer in_b.deinit();
-
-                const conv1d_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.conv1d.weight", .{ prefix, li }) catch return error.InvalidConfig, conv_dim * ck, false);
-                defer allocator.free(conv1d_h);
-                var conv1d = try gdn_metal.uploadF32Buffer(device, conv1d_h, .private);
-                defer conv1d.deinit();
-                const a_log_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.A_log", .{ prefix, li }) catch return error.InvalidConfig, hv, false);
-                defer allocator.free(a_log_h);
-                var a_log = try gdn_metal.uploadF32Buffer(device, a_log_h, .private);
-                defer a_log.deinit();
-                const dt_bias_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.dt_bias", .{ prefix, li }) catch return error.InvalidConfig, hv, false);
-                defer allocator.free(dt_bias_h);
-                var dt_bias = try gdn_metal.uploadF32Buffer(device, dt_bias_h, .private);
-                defer dt_bias.deinit();
-                const norm_w_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.norm.weight", .{ prefix, li }) catch return error.InvalidConfig, d_v, false);
-                defer allocator.free(norm_w_h);
-                var norm_w = try gdn_metal.uploadF32Buffer(device, norm_w_h, .private);
-                defer norm_w.deinit();
-
-                @memset(try gdn_conv_state.asBytesMut(), 0);
-                @memset(try gdn_ssm_state.asBytesMut(), 0);
-
-                // Run GDN core to obtain Group 2 activations (`gdn_out [t_cal, val_dim]`)
-                {
-                    var cmd = try device.beginCommandBuffer();
-                    defer cmd.deinit();
-                    var enc = try cmd.beginComputeEncoder();
-                    errdefer enc.end();
-                    try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &in_qkv, BufferSlice.whole(&qkv_buf), t_cal, conv_dim, d);
-                    try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &in_z, BufferSlice.whole(&z_buf), t_cal, val_dim, d);
-                    try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &in_a, BufferSlice.whole(&a_buf), t_cal, hv, d);
-                    try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &in_b, BufferSlice.whole(&b_buf), t_cal, hv, d);
-                    enc.memoryBarrier();
-                    try qwen38_kernels.encodeGdnConv1dSilu(&enc, BufferSlice.whole(&qkv_buf), BufferSlice.whole(&conv1d), BufferSlice.whole(&gdn_conv_state), BufferSlice.whole(&qkv_conv_buf), t_cal, conv_dim, ck);
-                    enc.memoryBarrier();
-                    try qwen38_kernels.encodeGdnStepOrPrefill(&enc, BufferSlice.whole(&qkv_conv_buf), BufferSlice.whole(&z_buf), BufferSlice.whole(&a_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&a_log), BufferSlice.whole(&dt_bias), BufferSlice.whole(&norm_w), BufferSlice.whole(&gdn_ssm_state), BufferSlice.whole(&gdn_out), t_cal, hk, hv, d_k, d_v, cfg.rms_norm_eps, true);
-                    enc.end();
-                    _ = try cmd.commitAndWait(null, "qwen38_gptq_gdn_core");
-                }
-
-                const h_val = hessian_scratch[0 .. (val_dim / B) * B * B];
-                try accumulateRotatedHessians(allocator, try gdn_out.asSliceConst(f32), t_cal, val_dim, h_val);
-                var out_proj = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.out_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, h_val, d, val_dim, damp_ratio, true)).?;
-                defer out_proj.deinit();
-
-                try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, conv1d_h);
-                try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, a_log_h);
-                try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, dt_bias_h);
-                try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, norm_w_h);
-
-                const cur_gpu = device.accounting.totalAllocatedBytes();
-                if (cur_gpu > out_peak_gpu.*) out_peak_gpu.* = cur_gpu;
-
-                // Residual + post_norm -> Group 3 activations (`normed [t_cal, d]`)
-                {
-                    var cmd = try device.beginCommandBuffer();
-                    defer cmd.deinit();
-                    var enc = try cmd.beginComputeEncoder();
-                    errdefer enc.end();
-                    try gdn_metal.encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&gdn_out), null, &out_proj, BufferSlice.whole(&hidden_a), BufferSlice.whole(&sub_out), BufferSlice.whole(&hidden_b), t_cal, d, val_dim);
-                    enc.memoryBarrier();
-                    try photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&hidden_b), BufferSlice.whole(&post_norm), BufferSlice.whole(&normed), t_cal, d, cfg.rms_norm_eps);
-                    enc.end();
-                    _ = try cmd.commitAndWait(null, "qwen38_gptq_gdn_post");
-                }
-            },
-            .full_attention => {
-                var q_proj = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, &plan_in, q_proj_out, d, true)).?;
-                defer q_proj.deinit();
-                var k_proj = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, &plan_in, kv_dim, d, true)).?;
-                defer k_proj.deinit();
-                var v_proj = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.v_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, &plan_in, kv_dim, d, true)).?;
-                defer v_proj.deinit();
-
-                const q_norm_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_norm.weight", .{ prefix, li }) catch return error.InvalidConfig, hd, true);
-                defer allocator.free(q_norm_h);
-                var q_norm = try gdn_metal.uploadF32Buffer(device, q_norm_h, .private);
-                defer q_norm.deinit();
-                const k_norm_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_norm.weight", .{ prefix, li }) catch return error.InvalidConfig, hd, true);
-                defer allocator.free(k_norm_h);
-                var k_norm = try gdn_metal.uploadF32Buffer(device, k_norm_h, .private);
-                defer k_norm.deinit();
-
-                // Run full attention core to obtain Group 2 activations (`attn_out [t_cal, q_dim]`)
-                {
-                    var cmd = try device.beginCommandBuffer();
-                    defer cmd.deinit();
-                    var enc = try cmd.beginComputeEncoder();
-                    errdefer enc.end();
-                    if (cfg.attn_output_gate) {
-                        try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &q_proj, BufferSlice.whole(&q_gate_buf), t_cal, q_proj_out, d);
-                    } else {
-                        try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &q_proj, BufferSlice.whole(&q_buf), t_cal, q_dim, d);
-                    }
-                    try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &k_proj, BufferSlice.whole(&k_buf), t_cal, kv_dim, d);
-                    try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &v_proj, BufferSlice.whole(&v_buf), t_cal, kv_dim, d);
-                    enc.memoryBarrier();
-                    if (cfg.attn_output_gate) {
-                        try qwen38_kernels.encodeSplitQGate(&enc, BufferSlice.whole(&q_gate_buf), BufferSlice.whole(&q_buf), BufferSlice.whole(&gate_buf), t_cal, n_heads, hd);
-                        enc.memoryBarrier();
-                    }
-                    try photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&q_buf), BufferSlice.whole(&q_norm), BufferSlice.whole(&q_buf), t_cal * n_heads, hd, cfg.rms_norm_eps);
-                    try photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&k_buf), BufferSlice.whole(&k_norm), BufferSlice.whole(&k_buf), t_cal * n_kv, hd, cfg.rms_norm_eps);
-                    enc.memoryBarrier();
-                    try qwen38_kernels.encodePartialRopeInPlace(&enc, BufferSlice.whole(&q_buf), t_cal, n_heads, hd, rdim, 0, cfg.rope_theta);
-                    try qwen38_kernels.encodePartialRopeInPlace(&enc, BufferSlice.whole(&k_buf), t_cal, n_kv, hd, rdim, 0, cfg.rope_theta);
-                    enc.memoryBarrier();
-                    try photon_kernels.encodeCausalSdpa(&enc, BufferSlice.whole(&q_buf), BufferSlice.whole(&k_buf), BufferSlice.whole(&v_buf), BufferSlice.whole(&attn_out), t_cal, t_cal, n_heads, n_kv, hd, 0);
-                    enc.memoryBarrier();
-                    if (cfg.attn_output_gate) {
-                        try qwen38_kernels.encodeApplySigmoidGate(&enc, BufferSlice.whole(&attn_out), BufferSlice.whole(&gate_buf), t_cal * q_dim);
-                    }
-                    enc.end();
-                    _ = try cmd.commitAndWait(null, "qwen38_gptq_attn_core");
-                }
-
-                const h_q = hessian_scratch[0 .. (q_dim / B) * B * B];
-                try accumulateRotatedHessians(allocator, try attn_out.asSliceConst(f32), t_cal, q_dim, h_q);
-                var o_proj = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.o_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, h_q, d, q_dim, damp_ratio, true)).?;
-                defer o_proj.deinit();
-
-                try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, q_norm_h);
-                try writer.writeF32Tensor(std.fmt.bufPrint(&dnb, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, k_norm_h);
-
-                const cur_gpu = device.accounting.totalAllocatedBytes();
-                if (cur_gpu > out_peak_gpu.*) out_peak_gpu.* = cur_gpu;
-
-                // Residual + post_norm -> Group 3 activations (`normed [t_cal, d]`)
-                {
-                    var cmd = try device.beginCommandBuffer();
-                    defer cmd.deinit();
-                    var enc = try cmd.beginComputeEncoder();
-                    errdefer enc.end();
-                    try gdn_metal.encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&attn_out), null, &o_proj, BufferSlice.whole(&hidden_a), BufferSlice.whole(&sub_out), BufferSlice.whole(&hidden_b), t_cal, d, q_dim);
-                    enc.memoryBarrier();
-                    try photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&hidden_b), BufferSlice.whole(&post_norm), BufferSlice.whole(&normed), t_cal, d, cfg.rms_norm_eps);
-                    enc.end();
-                    _ = try cmd.commitAndWait(null, "qwen38_gptq_attn_post");
-                }
-            },
-        }
-
-        // Group 3: MLP gate & up projections
-        try accumulateRotatedHessians(allocator, try normed.asSliceConst(f32), t_cal, d, h_d);
-        var plan_mlp = try core.quant.Hint8GptqPlan.init(allocator, h_d, d, damp_ratio);
-        defer plan_mlp.deinit(allocator);
-        var mlp_gate = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.gate_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, &plan_mlp, ff, d, true)).?;
-        defer mlp_gate.deinit();
-        var mlp_up = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.up_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, &plan_mlp, ff, d, true)).?;
-        defer mlp_up.deinit();
-
-        // Compute Group 4 activations (`ffn_gate = SiLU(gate) * up [t_cal, ff]`)
-        {
-            var cmd = try device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
-            try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &mlp_gate, BufferSlice.whole(&ffn_gate), t_cal, ff, d);
-            try gdn_metal.encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&normed), null, &mlp_up, BufferSlice.whole(&ffn_up), t_cal, ff, d);
-            enc.memoryBarrier();
-            try photon_kernels.encodeSiluMul(&enc, BufferSlice.whole(&ffn_gate), BufferSlice.whole(&ffn_up), BufferSlice.whole(&ffn_gate), t_cal * ff);
-            enc.end();
-            _ = try cmd.commitAndWait(null, "qwen38_gptq_mlp_swiglu");
-        }
-
-        const h_ff = hessian_scratch[0 .. (ff / B) * B * B];
-        try accumulateRotatedHessians(allocator, try ffn_gate.asSliceConst(f32), t_cal, ff, h_ff);
-        var mlp_down_opt = try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.down_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, h_ff, d, ff, damp_ratio, !is_last_layer);
-        defer if (mlp_down_opt) |*md| md.deinit();
-
-        if (mlp_down_opt) |*mlp_down| {
-            var cmd = try device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
-            try gdn_metal.encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, &enc, BufferSlice.whole(&ffn_gate), null, mlp_down, BufferSlice.whole(&hidden_b), BufferSlice.whole(&sub_out), BufferSlice.whole(&hidden_a), t_cal, d, ff);
-            enc.end();
-            _ = try cmd.commitAndWait(null, "qwen38_gptq_mlp_down");
-        }
     }
 }
 
@@ -1892,7 +1476,6 @@ pub fn convertQwen38Streaming(
     // 3. Streaming 1-layer-at-a-time quantization & direct canonical RFRT v1 disk write
     const use_hint8 = opts.use_hint8 orelse q38p_io.canUseHint8Backbone(&cfg);
     if (use_hint8 and !q38p_io.canUseHint8Backbone(&cfg)) return error.InvalidConfig;
-    const effective_gptq = opts.use_gptq and use_hint8 and cal_tokens.len > 0;
 
     var flags: u32 = q38p_io.FLAG_Q38P_HAS_HYBRID_COARSE;
     if (opts.embed_f16) flags |= q38p_io.FLAG_Q38P_EMBED_F16;
@@ -1946,56 +1529,38 @@ pub fn convertQwen38Streaming(
     try streamF32Tensor(allocator, &st, final_norm_name, &writer, "final_norm", d, true);
     try streamQuantizedLmHead(allocator, &st, lm_head_name_owned, &writer, cfg.vocab_size, d);
 
-    // 3b. Stream all N backbone layers 1 layer at a time (HINT8 RTN or Hessian-guided GPTQ!)
+    // 3b. Stream all N backbone layers 1 layer at a time (HINT8 RTN)
     var snb: [256]u8 = undefined;
     var dnb: [80]u8 = undefined;
-    if (effective_gptq) {
-        try streamBackboneWithGptq(
-            allocator,
-            device,
-            photon_kernels,
-            qwen38_kernels,
-            int8_kernels,
-            &st,
-            &cfg,
-            prefix,
-            embed_name,
-            cal_tokens,
-            opts.gptq_damp_ratio,
-            &writer,
-            &peak_gpu,
-        );
-    } else {
-        for (0..cfg.num_hidden_layers) |li| {
-            try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.input_layernorm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, d, true);
-            try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.post_attention_layernorm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, d, true);
+    for (0..cfg.num_hidden_layers) |li| {
+        try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.input_layernorm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, d, true);
+        try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.post_attention_layernorm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, d, true);
 
-            switch (cfg.layer_types[li]) {
-                .linear_attention => {
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_qkv.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, conv_dim, d, use_hint8);
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_z.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, val_dim, d, use_hint8);
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_a.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, hv, d, use_hint8);
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_b.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, hv, d, use_hint8);
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.out_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, use_hint8);
-                    try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.conv1d.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, conv_dim * ck, false);
-                    try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.A_log", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, hv, false);
-                    try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.dt_bias", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, hv, false);
-                    // Plain `w`, NOT `1 + w`!
-                    try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.norm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, dv, false);
-                },
-                .full_attention => {
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, q_proj_out, d, use_hint8);
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, use_hint8);
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.v_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, use_hint8);
-                    try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.o_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, use_hint8);
-                    try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_norm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, hd, true);
-                    try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_norm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, hd, true);
-                },
-            }
-            try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.gate_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d, use_hint8);
-            try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.up_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d, use_hint8);
-            try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.down_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, use_hint8);
+        switch (cfg.layer_types[li]) {
+            .linear_attention => {
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_qkv.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, conv_dim, d, use_hint8);
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_z.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, val_dim, d, use_hint8);
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_a.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, hv, d, use_hint8);
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_b.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, hv, d, use_hint8);
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.out_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, use_hint8);
+                try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.conv1d.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, conv_dim * ck, false);
+                try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.A_log", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, hv, false);
+                try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.dt_bias", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, hv, false);
+                // Plain `w`, NOT `1 + w`!
+                try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.norm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, dv, false);
+            },
+            .full_attention => {
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, q_proj_out, d, use_hint8);
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, use_hint8);
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.v_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, use_hint8);
+                try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.o_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, use_hint8);
+                try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_norm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, hd, true);
+                try streamF32Tensor(allocator, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_norm.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, hd, true);
+            },
         }
+        try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.gate_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d, use_hint8);
+        try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.up_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d, use_hint8);
+        try streamBackboneLinear(allocator, device, int8_kernels, &st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.down_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, &writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, use_hint8);
     }
 
     // 3c. Stream calibrated Hybrid PHOTON coarse tower + converter + Lightning Indexer
@@ -2070,7 +1635,6 @@ pub fn convertQwen38Streaming(
         .has_mtp = has_mtp,
         .embed_f16 = opts.embed_f16,
         .use_hint8 = use_hint8,
-        .use_gptq = effective_gptq,
         .embedded_vision = embed_vision,
         .vision_tensors = vision_tensors,
         .vision_bytes = vision_bytes,

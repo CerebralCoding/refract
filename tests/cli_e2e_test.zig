@@ -246,6 +246,60 @@ test "G7-E2E-2: CLI argument parser and invalid option rejection" {
     try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "generate", "--model", "a.rfrt", "--prompt", "hi", "--top-p", "1.5" }));
     try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "parity", "--model", "a.rfrt", "--prompt", "hi", "--mode", "hiergen", "--release-lower-encoders" }));
     try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "parity", "--model", "a.rfrt", "--prompt", "hi", "--unknown" }));
+
+    // Converter & eval-ppl CLI flags
+    const conv38 = try cli.parseArgs(&.{
+        "convert-qwen38",
+        "--teacher-dir",
+        "src_q38",
+        "--out",
+        "out_q38.rfrt",
+        "--calib-file",
+        "wiki.json",
+    });
+    try testing.expectEqualStrings("wiki.json", conv38.convert_qwen38.calib_file.?);
+
+    const conv4 = try cli.parseArgs(&.{ "convert-qwen4", "--source", "src_q4", "--output", "out_q4.rfrt" });
+    try testing.expectEqualStrings("src_q4", conv4.convert_qwen4.source_dir);
+    try testing.expectEqualStrings("out_q4.rfrt", conv4.convert_qwen4.out_path);
+    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "convert-qwen4", "--source", "a", "--output", "b", "--unknown" }));
+
+    const ppl = try cli.parseArgs(&.{
+        "eval-ppl",
+        "--model",
+        "m.rfrt",
+        "--tokenizer",
+        "tok.json",
+        "--text-file",
+        "val.json",
+        "--max-tokens",
+        "256",
+        "--kv-quant",
+        "f32",
+    });
+    try testing.expectEqualStrings("m.rfrt", ppl.eval_ppl.model_path);
+    try testing.expectEqualStrings("tok.json", ppl.eval_ppl.tokenizer_path);
+    try testing.expectEqualStrings("val.json", ppl.eval_ppl.text_file);
+    try testing.expectEqual(@as(usize, 256), ppl.eval_ppl.max_tokens);
+    try testing.expectEqual(metal.KvPrecision.f32, ppl.eval_ppl.kv_quant);
+    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "eval-ppl", "--model", "m", "--tokenizer", "t", "--text-file", "x", "--max-tokens", "1" }));
+
+    // HuggingFace dataset-server JSON extraction via `readCalibrationCorpusText`
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const tmp_path = "zig-out/test_calib_corpus_extract.json";
+    std.Io.Dir.cwd().createDirPath(io, "zig-out") catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{"rows":[{"row":{"text":"Hello Refract"}},{"row":{"text":""}},{"row":{"text":"Pure 8-bit HINT8-PC."}}]}
+        );
+    }
+    const extracted = try refract.qwen38.convert.readCalibrationCorpusText(allocator, io, tmp_path);
+    defer allocator.free(extracted);
+    try testing.expectEqualStrings("Hello Refract\nPure 8-bit HINT8-PC.\n", extracted);
 }
 
 test "G7-E2E-3: CLI inspect, generate (Metal & CPU), and malformed checkpoint rejection" {
