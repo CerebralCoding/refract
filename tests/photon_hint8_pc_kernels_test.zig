@@ -637,6 +637,9 @@ test "HINT8-PC inline GEMV, NAX W8A8 inline matmul, and scratch-backed dispatch 
         .{ .m = 1, .n = 77, .k = 512, .with_bias = false },
         .{ .m = 1, .n = 128, .k = 1024, .with_bias = true },
         .{ .m = 5, .n = 77, .k = 512, .with_bias = true },
+        .{ .m = 3, .n = 65, .k = 8448, .with_bias = false },
+        .{ .m = 9, .n = 77, .k = 512, .with_bias = false },
+        .{ .m = 16, .n = 97, .k = 768, .with_bias = false },
         .{ .m = 19, .n = 128, .k = 512, .with_bias = false },
         .{ .m = 64, .n = 135, .k = 512, .with_bias = true },
     }) |shape| {
@@ -693,6 +696,8 @@ test "HINT8-PC inline GEMV, NAX W8A8 inline matmul, and scratch-backed dispatch 
 
         const got = try allocator.alloc(f32, ref_deq.len);
         defer allocator.free(got);
+        const inline_pc = try allocator.alloc(f32, ref_deq.len);
+        defer allocator.free(inline_pc);
 
         // A. Zero-scratch inline GEMV (`encodeGemvHint8PcInline`): W8A32 exact match to dequantized weights!
         {
@@ -718,6 +723,7 @@ test "HINT8-PC inline GEMV, NAX W8A8 inline matmul, and scratch-backed dispatch 
                 _ = try cmd.commitAndWait(null, "test_hint8_pc_matmul_inline_nax");
             }
             try b_out.readSlice(f32, got);
+            @memcpy(inline_pc, got);
             try testing.expect(relRmsError(ref_fp32, got) < 0.02);
             try testing.expect(relRmsError(ref_deq, got) < 0.015);
 
@@ -752,6 +758,33 @@ test "HINT8-PC inline GEMV, NAX W8A8 inline matmul, and scratch-backed dispatch 
         try b_out.readSlice(f32, got);
         try testing.expect(relRmsError(ref_fp32, got) < 0.02);
 
+        if (lib.hasFp16PcNax() and (shape.m == 9 or shape.m == 16)) {
+            const bs = BufferSlice.whole;
+            var rot = try device.allocShared(x.len * @sizeOf(f32));
+            defer rot.deinit();
+            var half = try device.allocShared(x.len * @sizeOf(f16));
+            defer half.deinit();
+            var residual = try device.allocShared(ref_deq.len * @sizeOf(f32));
+            defer residual.deinit();
+            try residual.writeSlice(f32, ref_deq);
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            try lib.encodeRotateHint8B256(&enc, bs(&b_x), bs(&rot), shape.m, shape.k, seed);
+            enc.memoryBarrier();
+            try lib.encodeCastF32ToF16(&enc, bs(&rot), bs(&half), x.len);
+            enc.memoryBarrier();
+            try lib.encodeMatmulI8Fp16Pc(&enc, bs(&half), mw.weightsSlice(), mw.scalesSlice(), bs(&b_out), shape.m, shape.n, shape.k);
+            try lib.encodeMatmulI8Fp16PcAddResidual(&enc, bs(&half), mw.weightsSlice(), mw.scalesSlice(), bs(&residual), bs(&residual), shape.m, shape.n, shape.k);
+            enc.end();
+            _ = try cmd.commitAndWait(null, "test_hint8_pc_fp16_nax");
+            try b_out.readSlice(f32, got);
+            try testing.expect(relRmsError(ref_deq, got) < 0.0005);
+            try residual.readSlice(f32, got);
+            for (got) |*y| y.* *= 0.5;
+            try testing.expect(relRmsError(ref_deq, got) < 0.0005);
+        }
+
         if (lib.hasW8A8PcNax()) {
             const padded_m = std.mem.alignForward(usize, shape.m, 16);
             var b_rot = try device.allocShared(shape.m * shape.k * @sizeOf(f32));
@@ -769,6 +802,9 @@ test "HINT8-PC inline GEMV, NAX W8A8 inline matmul, and scratch-backed dispatch 
             _ = try cmd.commitAndWait(null, "test_hint8_pc_with_scratch");
 
             try b_out.readSlice(f32, got);
+            if (shape.m > 1 and lib.hasHint8PcInlineNax()) {
+                try testing.expect(relRmsError(inline_pc, got) < 1e-6);
+            }
             try testing.expect(relRmsError(ref_fp32, got) < 0.02);
         }
     }

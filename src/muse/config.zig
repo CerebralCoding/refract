@@ -507,6 +507,17 @@ pub const Hint8HostMatrix = struct {
         cols: usize,
         seed: u32,
     ) !Hint8HostMatrix {
+        return packRows(allocator, src, rows, cols, seed, .weights);
+    }
+
+    fn packRows(
+        allocator: std.mem.Allocator,
+        src: []const f32,
+        rows: usize,
+        cols: usize,
+        seed: u32,
+        comptime source: enum { weights, seeded_fixture },
+    ) !Hint8HostMatrix {
         std.debug.assert(src.len == rows * cols);
         std.debug.assert((cols % HINT8_BLOCK_SIZE) == 0);
         const weight = try allocator.alloc(i8, rows * cols);
@@ -539,12 +550,13 @@ pub const Hint8HostMatrix = struct {
             const inv_scale: f32 = core.quant.safeInvScaleI8(row_max);
             scales[r] = scale;
             const row_dst = weight[r * cols .. (r + 1) * cols];
-            for (0..cols) |c| {
-                const scaled = rot_row[c] * inv_scale;
-                row_dst[c] = if (std.math.isFinite(scaled))
-                    @intFromFloat(@round(std.math.clamp(scaled, -127.0, 127.0)))
-                else
-                    0;
+            for (row_dst, rot_row) |*q, value| {
+                const scaled = value * inv_scale;
+                // Keep the synthetic PRNG's seed-to-matrix mapping stable.
+                q.* = switch (source) {
+                    .weights => core.quant.roundToNearestEvenI8(scaled),
+                    .seeded_fixture => @intFromFloat(@round(std.math.clamp(scaled, -127.0, 127.0))),
+                };
             }
         }
 
@@ -985,7 +997,7 @@ fn allocRandNormF32(allocator: std.mem.Allocator, rand: std.Random, n: usize) ![
 fn randHint8(allocator: std.mem.Allocator, rand: std.Random, rows: usize, cols: usize, scale: f32) !Hint8HostMatrix {
     const tmp = try allocRandF32(allocator, rand, rows * cols, scale);
     defer allocator.free(tmp);
-    return Hint8HostMatrix.quantizeFromF32(allocator, tmp, rows, cols, HINT8_SEED);
+    return Hint8HostMatrix.packRows(allocator, tmp, rows, cols, HINT8_SEED, .seeded_fixture);
 }
 
 fn jsonUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {

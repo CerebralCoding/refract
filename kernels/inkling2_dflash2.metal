@@ -2520,7 +2520,7 @@ struct DFlash2DynConvPrepHint8Params {
     uint block_stride; // e.g. 8 (t_local = row % block_stride)
     uint num_blocks;   // hidden / 256
     uint seed;
-    uint out_mode;     // 0 = Dual-FP16 (m<=8), 1 = FP16 (m<=16)
+    uint out_mode;     // 0 = Dual-FP16 (m<=8), 1 = FP16
 };
 
 // Grid: (hidden / 256, ceil(m / sg_per_tg), 1), TG: (sg_per_tg * 32, 1, 1)
@@ -2574,7 +2574,7 @@ struct DFlash2SwiGluHint8Params {
     uint k;
     uint num_blocks; // k / 256
     uint seed;
-    uint out_mode;   // 0 = Dual-FP16 (m<=8), 1 = FP16 (m<=16)
+    uint out_mode;   // 0 = Dual-FP16 (m<=8), 1 = FP16
     uint _pad0;
     uint _pad1;
     uint _pad2;

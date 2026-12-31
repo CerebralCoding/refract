@@ -234,30 +234,16 @@ fn monotonicNs() u64 {
     return sec * 1_000_000_000 + nsec;
 }
 
-const INKLING_SPECIAL_START: u32 = 199_998;
-const INKLING_SPECIAL_END: u32 = 200_058;
-const SUPPRESSED_LOGIT_VAL: f32 = -1.0e4;
+const INKLING_SPECIAL_START = config_mod.OutputTokenMask.first;
+const INKLING_SPECIAL_END = config_mod.OutputTokenMask.end;
+const SUPPRESSED_LOGIT_VAL = config_mod.OutputTokenMask.suppressed_logit;
 
 /// Returns `true` for Inkling-2 special tokens that must never be emitted by the assistant
 /// (all `<|unused*|>`, `<|endoftext|>`, `<|begin_of_text|>`, user/system/tool headers, image/xml
 /// markers). Keeps the 8 valid assistant response tokens (`<|message_model|>`, `<|content_text|>`,
 /// `<|content_model_end_sampling|>`, `<|content_thinking|>`, `<|end_message|>`,
 /// `<|content_tool_error|>`, `<|content_invoke_tool_json|>`, `<|content_invoke_tool_text|>`).
-pub fn isForbiddenOutputSpecial(tok: u32) bool {
-    if (tok < INKLING_SPECIAL_START or tok >= INKLING_SPECIAL_END) return false;
-    return switch (tok) {
-        200_001, // <|message_model|>
-        200_004, // <|content_text|>
-        200_006, // <|content_model_end_sampling|>
-        200_008, // <|content_thinking|>
-        200_010, // <|end_message|>
-        200_022, // <|content_tool_error|>
-        200_049, // <|content_invoke_tool_json|>
-        200_057, // <|content_invoke_tool_text|>
-        => false,
-        else => true,
-    };
-}
+pub const isForbiddenOutputSpecial = config_mod.OutputTokenMask.isForbidden;
 
 /// Masks forbidden Inkling-2 special tokens in a single target logit row using finite `-1e4`
 /// (`exp(-1e4) == 0.0` in IEEE-754 f64, avoiding `NonFiniteLogits` in downstream samplers).
@@ -300,6 +286,7 @@ pub fn suppressForbiddenTopkSumExpRows(
         while (id < end) : (id += 1) {
             if (!isForbiddenOutputSpecial(id)) continue;
             const lv = row[id];
+            if (lv == SUPPRESSED_LOGIT_VAL) continue;
             if (valid_stats and std.math.isFinite(lv)) {
                 removed_exp += @exp((@as(f64, @floatCast(lv)) - @as(f64, @floatCast(max_v))) * inv_t);
             }
@@ -474,6 +461,7 @@ const InPassCkptPlan = struct {
 const ScratchLayout = struct {
     total_bytes: usize,
     bf16_arena: bool = false,
+    hint8_f32: bool,
 
     // Persistent across visits
     x_a: u64, // [M, H] F32 (ping-pong A)
@@ -511,7 +499,7 @@ const ScratchLayout = struct {
     o_proj: u64, // [M, H] F32
     sdpa_partial_ml: u64, // [MAX_VERIFY_TOKENS, H_heads, MAX_SPLIT_K, 2] F32
     sdpa_partial_acc: u64, // [MAX_VERIFY_TOKENS, H_heads, MAX_SPLIT_K, HD] F32
-    // HINT8 pre-rotated / Dual-FP16 / W8A8 activation scratch (fits inside ap << mp -> 0 extra VRAM!)
+    // HINT8 pre-rotated / Dual-FP16 / W8A8 activation scratch
     hint8_act_0: u64,
     hint8_act_1: u64,
     hint8_act_2: u64,
@@ -544,7 +532,11 @@ const ScratchLayout = struct {
     hint8_unembed_act: u64,
     hint8_unembed_scales: u64,
 
-    fn plan(cfg: Inkling2Config, max_chunk: usize, bf16_arena: bool) ScratchLayout {
+    fn resized(self: ScratchLayout, cfg: Inkling2Config, max_chunk: usize) ScratchLayout {
+        return plan(cfg, max_chunk, self.bf16_arena, self.hint8_f32);
+    }
+
+    fn plan(cfg: Inkling2Config, max_chunk: usize, bf16_arena: bool, hint8_f32: bool) ScratchLayout {
         const M = max_chunk;
         const H = cfg.hidden_size;
         const Q = cfg.qDim();
@@ -599,9 +591,11 @@ const ScratchLayout = struct {
         const h8_k_max = @max(H, Q);
         const h8_blocks_max = @max(h8_k_max / hint8_mod.HINT8_BLOCK_SIZE, 1);
         const hint8_scale_stride: u64 = @intCast(alignUp(h8_blocks_max * M * 4, 256));
-        const hint8_act_0 = ap.alloc(alignUp(@max(M * h8_k_max, 16 * h8_k_max * 2), 256));
-        const hint8_act_1 = ap.alloc(alignUp(@max(M * H, 16 * H * 2), 256));
-        const hint8_act_2 = ap.alloc(alignUp(@max(M * H, 16 * H * 2), 256));
+        // Non-NAX GEMV rotates all M rows to FP32, including concurrent Q/K/V.
+        const act_bytes_per_col = hint8_mod.activationBytesPerColumn(M, !hint8_f32);
+        const hint8_act_0 = ap.alloc(alignUp(act_bytes_per_col * h8_k_max, 256));
+        const hint8_act_1 = ap.alloc(alignUp(act_bytes_per_col * H, 256));
+        const hint8_act_2 = ap.alloc(alignUp(act_bytes_per_col * H, 256));
         const hint8_act_scales = ap.alloc(@intCast(3 * hint8_scale_stride));
 
         // MLP phase (aliases Attention phase)
@@ -635,6 +629,7 @@ const ScratchLayout = struct {
         return .{
             .total_bytes = @max(@max(ap.offset, mp.offset), up.offset),
             .bf16_arena = bf16_arena,
+            .hint8_f32 = hint8_f32,
             .x_a = x_a,
             .x_b = x_b,
             .residual = residual,
@@ -888,7 +883,8 @@ pub const Inkling2Session = struct {
         errdefer sconv_snap_buf.deinit();
 
         const bf16_arena = canUseBf16ArenaFor(cfg, kernels, weights);
-        const scratch = ScratchLayout.plan(cfg, M, bf16_arena);
+        const hint8_f32 = weights.hint8 != null and !(kernels.hint8 orelse return error.InvalidConfig).supports_nax;
+        const scratch = ScratchLayout.plan(cfg, M, bf16_arena, hint8_f32);
         var scratch_buf = try Buffer.initWithTier(device, @max(scratch.total_bytes, 64), .private, .transient);
         errdefer scratch_buf.deinit();
 
@@ -1291,7 +1287,7 @@ pub const Inkling2Session = struct {
         // Flush any deferred drafter tap ingests before temporarily swapping `taps_buf`.
         try self.flushAllPendingDsparkIngestsStandalone();
 
-        const new_scratch = ScratchLayout.plan(self.cfg, new_cap, self.scratch.bf16_arena);
+        const new_scratch = self.scratch.resized(self.cfg, new_cap);
         var new_scratch_buf = try Buffer.initWithTier(self.device, @max(new_scratch.total_bytes, 64), .private, .transient);
         errdefer new_scratch_buf.deinit();
 
@@ -1366,7 +1362,7 @@ pub const Inkling2Session = struct {
         // Flush any deferred DSpark tap ingests across all slots before freeing old `taps_buf`.
         try self.flushAllPendingDsparkIngestsStandalone();
 
-        const new_scratch = ScratchLayout.plan(self.cfg, new_cap, self.scratch.bf16_arena);
+        const new_scratch = self.scratch.resized(self.cfg, new_cap);
         var new_scratch_buf = try Buffer.initWithTier(self.device, @max(new_scratch.total_bytes, 64), .private, .transient);
         errdefer new_scratch_buf.deinit();
 
@@ -1411,7 +1407,7 @@ pub const Inkling2Session = struct {
 
         if (shrink_scratch) {
             try self.flushAllPendingDsparkIngestsStandalone();
-            const new_scratch = ScratchLayout.plan(self.cfg, M, self.scratch.bf16_arena);
+            const new_scratch = self.scratch.resized(self.cfg, M);
             var new_scratch_buf = try Buffer.initWithTier(self.device, @max(new_scratch.total_bytes, 64), .private, .transient);
             errdefer new_scratch_buf.deinit();
 
@@ -1541,7 +1537,7 @@ pub const Inkling2Session = struct {
         m: usize,
     ) bool {
         if (!canUseBf16GraphCommonFor(cfg, k, weights)) return false;
-        if (m == 0 or (m > 16 and m < 64)) return false;
+        if (m == 0) return false;
         const H = cfg.hidden_size;
         const KV = cfg.kvDim();
         const E = cfg.n_routed_experts;
@@ -1566,12 +1562,16 @@ pub const Inkling2Session = struct {
                 k.mxfp8_moe_gate_up_swiglu_bf16in != null and
                 k.mxfp8_moe_down_combine_bf16out != null;
         }
+        const use_verify = m >= 4 and m <= 16 and k.inkling2_sdpa_verify_gqa_splitk_bf16_io != null;
+        if (m >= 16 and !use_verify) {
+            if (k.inkling2_sdpa_prefill_flash_bf16_io == null or k.inkling2_sdpa_prefill_flash_gqa_bf16_io == null) return false;
+        } else {
+            if (!use_verify and k.inkling2_sdpa_decode_gqa_splitk_bf16_io == null) return false;
+            if (k.inkling2_sdpa_splitk_combine_bf16_io == null) return false;
+        }
+        if (m >= 32 and (k.kv_short_conv_prep_append_prefill_bf16in == null or k.short_conv_seq_prefill_bf16_io == null)) return false;
         if (m >= 64) {
-            return k.inkling2_sdpa_prefill_flash_bf16_io != null and
-                k.inkling2_sdpa_prefill_flash_gqa_bf16_io != null and
-                k.kv_short_conv_prep_append_prefill_bf16in != null and
-                k.short_conv_seq_prefill_bf16_io != null and
-                k.moe_group_tokens_prefill != null and
+            return k.moe_group_tokens_prefill != null and
                 k.moe_gather_bf16_to_half != null and
                 k.moe_gather_bf16_to_bf16 != null and
                 k.nvfp4_moe_grouped_w13_dirx != null and
@@ -1579,13 +1579,7 @@ pub const Inkling2Session = struct {
                 k.mxfp8_moe_grouped_w13_dirx != null and
                 k.mxfp8_moe_grouped_w2_dirx_bf16out != null;
         }
-        const has_sdpa = if (m >= 4)
-            (k.inkling2_sdpa_verify_gqa_splitk_bf16_io != null or k.inkling2_sdpa_decode_gqa_splitk_bf16_io != null)
-        else
-            (k.inkling2_sdpa_decode_gqa_splitk_bf16_io != null);
-        return has_sdpa and
-            k.inkling2_sdpa_splitk_combine_bf16_io != null and
-            k.moe_group_tokens_v8 != null and
+        return k.moe_group_tokens_v8 != null and
             k.nvfp4_moe_grouped_w13_v8_bf16in != null and
             k.nvfp4_moe_grouped_w2_v8_bf16out != null and
             k.mxfp8_moe_grouped_w13_v8_bf16in != null and
@@ -5103,28 +5097,29 @@ pub const Inkling2Session = struct {
         };
 
         const can_group = ((L.w13.format == .nvfp4 or L.w13.format == .mxfp8) and E <= 256 and (H % 4 == 0));
-        const has_v8_split_nvfp4 = (mlp_norm_is_bf16 and bf16_out and m >= 2 and m <= 16 and L.w13.format == .nvfp4 and
+        const use_v8 = m >= 2 and (m <= 16 or (m < 64 and bf16_out));
+        const has_v8_split_nvfp4 = (mlp_norm_is_bf16 and bf16_out and use_v8 and L.w13.format == .nvfp4 and
             self.kernels.moe_group_tokens_v8_split != null and
             self.kernels.nvfp4_moe_grouped_w13_v8_lo_bf16in != null and
             self.kernels.nvfp4_moe_grouped_w13_v8_hi_bf16in != null and
             self.kernels.nvfp4_moe_grouped_w2_v8_lo_bf16out != null and
             self.kernels.nvfp4_moe_grouped_w2_v8_hi_bf16out != null and
             self.kernels.moe_weighted_reduce_bf16_io != null);
-        const has_v8_split_mxfp8 = (mlp_norm_is_bf16 and bf16_out and m >= 2 and m <= 16 and L.w13.format == .mxfp8 and
+        const has_v8_split_mxfp8 = (mlp_norm_is_bf16 and bf16_out and use_v8 and L.w13.format == .mxfp8 and
             self.kernels.moe_group_tokens_v8_split != null and
             self.kernels.mxfp8_moe_grouped_w13_v8_lo_bf16in != null and
             self.kernels.mxfp8_moe_grouped_w13_v8_hi_bf16in != null and
             self.kernels.mxfp8_moe_grouped_w2_v8_lo_bf16out != null and
             self.kernels.mxfp8_moe_grouped_w2_v8_hi_bf16out != null and
             self.kernels.moe_weighted_reduce_bf16_io != null);
-        const has_v8_nvfp4 = (m >= 2 and m <= 16 and L.w13.format == .nvfp4 and
+        const has_v8_nvfp4 = (use_v8 and L.w13.format == .nvfp4 and
             self.kernels.moe_group_tokens_v8 != null and
             (if (mlp_norm_is_bf16) self.kernels.nvfp4_moe_grouped_w13_v8_bf16in != null else self.kernels.nvfp4_moe_grouped_w13_v8 != null) and
-            self.kernels.nvfp4_moe_grouped_w2_v8 != null);
-        const has_v8_mxfp8 = (m >= 2 and m <= 16 and L.w13.format == .mxfp8 and
+            (if (bf16_out) self.kernels.nvfp4_moe_grouped_w2_v8_bf16out != null else self.kernels.nvfp4_moe_grouped_w2_v8 != null));
+        const has_v8_mxfp8 = (use_v8 and L.w13.format == .mxfp8 and
             self.kernels.moe_group_tokens_v8 != null and
             (if (mlp_norm_is_bf16) self.kernels.mxfp8_moe_grouped_w13_v8_bf16in != null else self.kernels.mxfp8_moe_grouped_w13_v8 != null) and
-            self.kernels.mxfp8_moe_grouped_w2_v8 != null);
+            (if (bf16_out) self.kernels.mxfp8_moe_grouped_w2_v8_bf16out != null else self.kernels.mxfp8_moe_grouped_w2_v8 != null));
         const has_split_nvfp4 = (!mlp_norm_is_bf16 and m <= 5 and L.w13.format == .nvfp4 and
             self.kernels.moe_group_tokens_split != null and
             self.kernels.nvfp4_moe_grouped_w13_lo != null and
@@ -5148,12 +5143,12 @@ pub const Inkling2Session = struct {
                 self.kernels.moe_group_tokens_prefill != null and
                 (if (mlp_norm_is_bf16) self.kernels.moe_gather_bf16_to_half != null else self.kernels.moe_gather_x_half != null) and
                 self.kernels.nvfp4_moe_grouped_w13_dirx != null and
-                self.kernels.nvfp4_moe_grouped_w2_dirx != null);
+                (if (bf16_out) self.kernels.nvfp4_moe_grouped_w2_dirx_bf16out != null else self.kernels.nvfp4_moe_grouped_w2_dirx != null));
             const use_dirx_mxfp8 = (m >= 64 and L.w13.format == .mxfp8 and
                 self.kernels.moe_group_tokens_prefill != null and
                 (if (mlp_norm_is_bf16) self.kernels.moe_gather_bf16_to_bf16 != null else self.kernels.moe_gather_x_bf16 != null) and
                 self.kernels.mxfp8_moe_grouped_w13_dirx != null and
-                self.kernels.mxfp8_moe_grouped_w2_dirx != null);
+                (if (bf16_out) self.kernels.mxfp8_moe_grouped_w2_dirx_bf16out != null else self.kernels.mxfp8_moe_grouped_w2_dirx != null));
 
             if (use_dirx_nvfp4 or use_dirx_mxfp8) {
                 const use_parallel_group = (m >= 256 and
@@ -5326,8 +5321,7 @@ pub const Inkling2Session = struct {
                     );
                 }
             } else if (has_v8_split_nvfp4 or has_v8_split_mxfp8) {
-                // Wave 11 split concurrent v8 grouped MoE (`2 <= m <= 16`, BF16-IO):
-                // hi (`cnt=4..16`, pure NAX, +16) + lo (`cnt=1..3`, 0B TG mem, +0) run concurrently with ZERO barrier!
+                // The split chunker emits multiple 16-row chunks for hot experts.
                 enc.dispatchThreadgroupsFast(
                     &self.kernels.moe_group_tokens_v8_split.?,
                     .{ 1, 1, 1 },
@@ -5475,7 +5469,7 @@ pub const Inkling2Session = struct {
                     );
                 }
             } else if (has_v8_nvfp4 or has_v8_mxfp8) {
-                // Wave 7/8 single-dispatch register-blocked MoE (`2 <= m <= 16`, native BF16-in on Wave 8!)
+                // Single-dispatch register-blocked MoE.
                 enc.dispatchThreadgroupsFast(
                     &self.kernels.moe_group_tokens_v8.?,
                     .{ 1, 1, 1 },
@@ -11202,10 +11196,10 @@ test "session: nextPrefillChunkLen scales to 4096/8192 and tail-checkpoints <=12
 
 test "session: ScratchLayout allocates MAX_VERIFY_TOKENS unembed partials and halves 8192 BF16 arena" {
     const cfg = Inkling2Config{};
-    const s256 = ScratchLayout.plan(cfg, INITIAL_BATCH_CHUNK, false);
-    const s4096 = ScratchLayout.plan(cfg, LARGE_BATCH_CHUNK, false);
-    const s8192 = ScratchLayout.plan(cfg, MAX_BATCH_CHUNK, false);
-    const s8192_bf16 = ScratchLayout.plan(cfg, MAX_BATCH_CHUNK, true);
+    const s256 = ScratchLayout.plan(cfg, INITIAL_BATCH_CHUNK, false, false);
+    const s4096 = ScratchLayout.plan(cfg, LARGE_BATCH_CHUNK, false, false);
+    const s8192 = ScratchLayout.plan(cfg, MAX_BATCH_CHUNK, false, false);
+    const s8192_bf16 = ScratchLayout.plan(cfg, MAX_BATCH_CHUNK, true, false);
     const unembed_tgs = (cfg.unpadded_vocab_size + 63) / 64;
     try std.testing.expect(s256.unembed_partial_ids - s256.unembed_partial_vals >= MAX_VERIFY_TOKENS * unembed_tgs * 4);
     try std.testing.expect(s256.unembed_partial_flags - s256.unembed_partial_ids >= MAX_VERIFY_TOKENS * unembed_tgs * 4);
@@ -11216,6 +11210,19 @@ test "session: ScratchLayout allocates MAX_VERIFY_TOKENS unembed partials and ha
     try std.testing.expect(s8192.total_bytes > s4096.total_bytes);
     try std.testing.expect(s8192_bf16.bf16_arena);
     try std.testing.expect(s8192_bf16.total_bytes * 100 < s8192.total_bytes * 55);
+}
+
+test "Inkling HINT8 non-NAX QKV scratch keeps full FP32 rows disjoint across resizes" {
+    const cfg = Inkling2Config{};
+    const h = cfg.hidden_size;
+    var scratch = ScratchLayout.plan(cfg, INITIAL_BATCH_CHUNK, false, true);
+    for ([_]usize{ INITIAL_BATCH_CHUNK, LARGE_BATCH_CHUNK, MAX_BATCH_CHUNK, 17 }) |m| {
+        scratch = scratch.resized(cfg, m);
+        try std.testing.expect(scratch.hint8_act_1 - scratch.hint8_act_0 >= m * @max(h, cfg.qDim()) * 4);
+        try std.testing.expect(scratch.hint8_act_2 - scratch.hint8_act_1 >= m * h * 4);
+        try std.testing.expect(scratch.hint8_act_scales - scratch.hint8_act_2 >= m * h * 4);
+        try std.testing.expect(scratch.total_bytes >= scratch.hint8_act_scales + 3 * scratch.hint8_scale_stride);
+    }
 }
 
 test "session: Wave 7/8 batched spec constants and adaptive budget clamping fit single-pass NAX verify" {
@@ -11358,17 +11365,18 @@ test "session: Wave 10 in-pass ShortConv checkpoints eliminate tail-splitting wh
     }
 }
 
-test "session: Wave 11 m=1 BF16 graph guard requires optional MoE BF16 PSOs and ScratchLayout fits split v8" {
+test "session: BF16 graph guards for decode and short prefill require the matching attention, conv and MoE kernels" {
     const cfg = Inkling2Config{};
-    const s256 = ScratchLayout.plan(cfg, INITIAL_BATCH_CHUNK, true);
-    // Split v8 hi bucket (`cnt >= 4`) holds at most `floor(16 * K / 4) = 32` chunks; verify ample headroom.
-    try std.testing.expect(s256.moe_indirect_w13 - s256.moe_chunk_meta_hi >= 32 * @sizeOf(kernels_mod.MoeChunkMeta));
-    try std.testing.expect(s256.moe_chunk_meta_hi - s256.moe_chunk_meta >= 16 * cfg.num_experts_per_tok * @sizeOf(kernels_mod.MoeChunkMeta));
+    const s256 = ScratchLayout.plan(cfg, INITIAL_BATCH_CHUNK, true, false);
+    const max_pairs = 63 * cfg.num_experts_per_tok;
+    try std.testing.expect(s256.moe_indirect_w13 - s256.moe_chunk_meta_hi >= max_pairs / 9 * @sizeOf(kernels_mod.MoeChunkMeta));
+    try std.testing.expect(s256.moe_chunk_meta_hi - s256.moe_chunk_meta >= max_pairs * @sizeOf(kernels_mod.MoeChunkMeta));
 
     var layers = [_]weights_mod.LayerOffsets{undefined};
     layers[0].w13.format = .nvfp4;
     var weights: Inkling2MetalWeights = undefined;
     weights.layers = &layers;
+    weights.embed_is_a8g64 = false;
 
     var klib: Inkling2KernelLib = undefined;
     const dummy_pipe: metal.Pipeline = std.mem.zeroes(metal.Pipeline);
@@ -11406,4 +11414,31 @@ test "session: Wave 11 m=1 BF16 graph guard requires optional MoE BF16 PSOs and 
     try std.testing.expect(!Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 1));
     klib.mxfp8_moe_down_combine_bf16out = dummy_pipe;
     try std.testing.expect(Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 1));
+
+    klib.bf16_gemm_fused4_bf16_io = dummy_pipe;
+    klib.bf16_gemm_bf16_io = dummy_pipe;
+    klib.bf16_gemm_bf16_in = dummy_pipe;
+    klib.inkling2_sdpa_verify_gqa_splitk_bf16_io = dummy_pipe;
+    klib.inkling2_sdpa_prefill_flash_bf16_io = null;
+    klib.inkling2_sdpa_prefill_flash_gqa_bf16_io = dummy_pipe;
+    klib.kv_short_conv_prep_append_prefill_bf16in = dummy_pipe;
+    klib.short_conv_seq_prefill_bf16_io = null;
+    klib.moe_group_tokens_v8 = dummy_pipe;
+    klib.nvfp4_moe_grouped_w13_v8_bf16in = dummy_pipe;
+    klib.nvfp4_moe_grouped_w2_v8_bf16out = dummy_pipe;
+    klib.mxfp8_moe_grouped_w13_v8_bf16in = dummy_pipe;
+    klib.mxfp8_moe_grouped_w2_v8_bf16out = dummy_pipe;
+    try std.testing.expect(Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 16));
+    klib.inkling2_sdpa_verify_gqa_splitk_bf16_io = null;
+    try std.testing.expect(!Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 16));
+    try std.testing.expect(!Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 17));
+    klib.inkling2_sdpa_prefill_flash_bf16_io = dummy_pipe;
+    try std.testing.expect(Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 17));
+    try std.testing.expect(Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 31));
+    try std.testing.expect(!Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 32));
+    klib.short_conv_seq_prefill_bf16_io = dummy_pipe;
+    try std.testing.expect(Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 32));
+    try std.testing.expect(Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 63));
+    klib.nvfp4_moe_grouped_w2_v8_bf16out = null;
+    try std.testing.expect(!Inkling2Session.canUseBf16GraphForwardFor(cfg, &klib, &weights, 17));
 }

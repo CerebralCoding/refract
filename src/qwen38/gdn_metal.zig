@@ -4152,6 +4152,12 @@ pub fn encodeLinearDispatch(
         },
         .i8 => |*qw| {
             const ik = int8_kernels orelse return error.Metal4Unavailable;
+            if (qw.isHint8Pc()) {
+                if (x_f16 != null and ik.device_supports_nax and ik.matmul_i8_hint8_pc_inline_f16in_f32 != null) {
+                    return ik.encodeMatmulHint8PcInlineF16In(enc, x_f16.?, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k, qw.hint8_seed);
+                }
+                return ik.encodeLinearHint8Pc(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k, qw.hint8_seed);
+            }
             if (qw.is_hint8) {
                 if (m == 1) {
                     if (x_f16) |xf16| {
@@ -4212,9 +4218,12 @@ pub fn encodeLinearAny(
     n: usize,
     k: usize,
 ) MetalError!void {
-    if (w.* == .i8 and w.i8.is_hint8) {
+    // Fused RMSNorm may write only x_f16. Scratch-backed rotation reads x_f32.
+    if (x_f16 == null and w.* == .i8 and w.i8.is_hint8) {
         const ik = int8_kernels orelse return error.Metal4Unavailable;
-        return ik.encodeLinearAny(enc, x, x_rot_scratch, x_i8_scratch, x_scales_scratch, &w.i8, null, out, m);
+        const can_rotate = ik.rotate_hint8_b256_f32 != null and
+            (if (w.i8.isHint8Pc()) ik.gemv_hint8_pc_prerotated_f32 != null else ik.gemv_hint8_prerotated_f32 != null);
+        return ik.encodeLinearAny(enc, x, if (can_rotate) x_rot_scratch else null, x_i8_scratch, x_scales_scratch, &w.i8, null, out, m);
     }
     return encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, x, x_f16, w, out, m, n, k);
 }
@@ -4271,6 +4280,71 @@ pub fn encodeGateUpSwiGluStacked(
     m: usize,
 ) MetalError!void {
     try bank.encodePreRotatedSwiGlu(int8_kernels, enc, x_rot, out_dst, m);
+}
+
+pub fn canUseStackedW8A8(ik: *const Int8KernelLib, bank: *const StackedHint8Bank) bool {
+    return if (bank.is_per_channel) ik.hasW8A8PcStacked() else ik.hasW8A8Stacked();
+}
+
+pub fn canUseW8A8(ik: *const Int8KernelLib, pc: bool) bool {
+    if (!pc) return ik.hasW8A8Nax();
+    return ik.hasW8A8PcNax() and ik.rmsnorm_fwht_quantize_i8_pc_f32 != null and
+        ik.residual_add_rmsnorm_fwht_i8_pc_f32 != null and ik.silu_mul_fwht_i8_pc_f32 != null;
+}
+
+pub fn canUseDualFp16(ik: *const Int8KernelLib) bool {
+    return ik.hasDualFp16Nax() and ik.hasDualFp16NaxAddResidual() and ik.hasDualFp16NaxStacked4() and
+        ik.rmsnorm_rotate_hint8_dualfp16_f32 != null and ik.silu_mul_rotate_hint8_dualfp16_f32 != null;
+}
+
+pub fn canUsePrerotatedHint8(ik: *const Int8KernelLib, pc: bool, m: usize) bool {
+    if (ik.rotate_hint8_b256_f32 == null or ik.rmsnorm_rotate_hint8_b256_f32 == null) return false;
+    if (!pc) return if (m == 1)
+        ik.hasHint8Decode() and ik.gemv_hint8_prerotated_add_residual_f32 != null and ik.gemv_hint8_prerotated_swiglu_f32 != null
+    else
+        ik.hasHint8SmallM();
+    return (ik.gemv_hint8_pc_prerotated_stacked_f32 != null or (m >= 2 and ik.gemv_hint8_pc_prerotated_stacked_small_m_f32 != null)) and
+        (ik.gemv_hint8_pc_prerotated_add_residual_f32 != null or (m >= 2 and ik.gemv_hint8_pc_prerotated_add_residual_small_m_f32 != null)) and
+        (ik.gemv_hint8_pc_prerotated_swiglu_f32 != null or (m >= 2 and ik.gemv_hint8_pc_prerotated_swiglu_small_m_f32 != null));
+}
+
+test "Qwen3.8 HINT8-PC fallback checks the matching stacked, residual and FP16 pipelines" {
+    const pipe = std.mem.zeroes(Pipeline);
+    var ik: Int8KernelLib = undefined;
+    ik.device_supports_nax = true;
+    ik.fwht_quantize_i8_pc_f32 = pipe;
+    ik.matmul_i8_w8a8_nax_pc_layouts_f32 = pipe;
+    ik.matmul_i8_w8a8_nax_pc_narrow_16x32_f32 = pipe;
+    ik.matmul_i8_w8a8_nax_pc_narrow_stacked4_f32 = pipe;
+    ik.matmul_i8_w8a8_nax_pc_layouts_stacked4_f32 = null;
+    var banks = [_]Hint8LayerBanks{.{ .linear_attention = undefined }};
+    const bank = &banks[0].linear_attention.in_proj_bank;
+    bank.is_per_channel = true;
+    try std.testing.expect(ik.hasW8A8PcNax());
+    try std.testing.expect(!canUseStackedW8A8(&ik, bank));
+    ik.matmul_i8_w8a8_nax_pc_layouts_stacked4_f32 = pipe;
+    try std.testing.expect(canUseStackedW8A8(&ik, bank));
+
+    ik.rotate_hint8_b256_f32 = pipe;
+    ik.rmsnorm_rotate_hint8_b256_f32 = pipe;
+    ik.gemv_hint8_pc_prerotated_stacked_f32 = pipe;
+    ik.gemv_hint8_pc_prerotated_swiglu_f32 = pipe;
+    ik.gemv_hint8_pc_prerotated_add_residual_f32 = null;
+    ik.gemv_hint8_pc_prerotated_add_residual_small_m_f32 = pipe;
+    try std.testing.expect(!canUsePrerotatedHint8(&ik, true, 1));
+    try std.testing.expect(canUsePrerotatedHint8(&ik, true, 2));
+    ik.gemv_hint8_pc_prerotated_add_residual_small_m_f32 = null;
+    try std.testing.expect(!canUsePrerotatedHint8(&ik, true, 2));
+
+    var weights: Qwen38MetalWeights = undefined;
+    weights.precision = .i8;
+    weights.w8a8_prefill = .{ .allocator = std.testing.allocator, .banks = &banks, .layers = &.{} };
+    ik.matmul_i8_nax_f16_f32 = pipe;
+    ik.cast_f32_to_f16 = pipe;
+    ik.matmul_i8_hint8_pc_inline_f16in_f32 = null;
+    try std.testing.expect(!weights.canUseNaxF16(&ik));
+    ik.matmul_i8_hint8_pc_inline_f16in_f32 = pipe;
+    try std.testing.expect(weights.canUseNaxF16(&ik));
 }
 
 /// Single-dispatch stacked W8A8 NAX GEMM for GDN input projections (`[in_proj_qkv; z; a; b]`).
@@ -4441,7 +4515,7 @@ pub fn encodeLinearAddResidualDispatch(
     n: usize,
     k: usize,
 ) MetalError!void {
-    if (m == 1 and w.* == .i8) {
+    if (m == 1 and w.* == .i8 and !w.i8.isHint8Pc()) {
         const ik = int8_kernels orelse return error.Metal4Unavailable;
         const qw = &w.i8;
         if (qw.is_hint8) {
@@ -4476,7 +4550,11 @@ pub fn encodeSwiGluMlp(
     d: usize,
     ff: usize,
 ) MetalError!void {
-    if (m == 1 and w_gate.* == .i8 and w_up.* == .i8) {
+    if (m == 1 and w_gate.* == .i8 and w_up.* == .i8 and
+        !w_gate.i8.isHint8Pc() and !w_up.i8.isHint8Pc() and
+        w_gate.i8.is_hint8 == w_up.i8.is_hint8 and
+        (!w_gate.i8.is_hint8 or w_gate.i8.hint8_seed == w_up.i8.hint8_seed))
+    {
         const ik = int8_kernels orelse return error.Metal4Unavailable;
         if (w_gate.i8.is_hint8 and w_up.i8.is_hint8) {
             try ik.encodeGemvHint8InlineSwiGlu(
@@ -4515,7 +4593,9 @@ pub fn encodeSwiGluMlp(
     try encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, normed, normed_f16, w_up, ffn_up, m, ff, d);
     enc.memoryBarrier();
 
-    if (m >= Int8KernelLib.nax_f16_min_m and w_down.* == .i8 and int8_kernels != null and int8_kernels.?.hasNaxF16() and ffn_f16 != null) {
+    if (m >= Int8KernelLib.nax_f16_min_m and w_down.* == .i8 and int8_kernels != null and int8_kernels.?.hasNaxF16() and
+        (!w_down.i8.isHint8Pc() or int8_kernels.?.matmul_i8_hint8_pc_inline_f16in_f32 != null) and ffn_f16 != null)
+    {
         try photon_kernels.encodeSiluMulToF16(enc, ffn_gate, ffn_up, ffn_f16.?, m * ff);
         enc.memoryBarrier();
         try encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, ffn_gate, ffn_f16, w_down, residual, sub_out, out, m, d, ff);
@@ -4958,6 +5038,16 @@ pub const Qwen38MetalWeights = struct {
     /// Returns true if backbone layers are resident in unified HINT8 (`hint8_b256`) stacked banks.
     pub fn hasHint8Weights(self: *const Qwen38MetalWeights) bool {
         return self.w8a8_prefill != null;
+    }
+
+    pub fn canUseNaxF16(self: *const Qwen38MetalWeights, kernels: ?*const Int8KernelLib) bool {
+        const ik = kernels orelse return false;
+        if (self.precision != .i8 or !ik.hasNaxF16()) return false;
+        // Fused norm and SwiGLU write only the FP16 scratch on this path.
+        if (self.w8a8_prefill) |*w| {
+            if (w.isPerChannel()) return ik.matmul_i8_hint8_pc_inline_f16in_f32 != null;
+        }
+        return true;
     }
 
     /// Converts all layers' per-row INT8 linear weights on GPU into a SINGLE unified HINT8
@@ -7031,27 +7121,19 @@ pub const Qwen38MetalSession = struct {
         const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.kvDim();
         const has_unified_hint8 = (self.weights.w8a8_prefill != null and self.int8_kernels != null);
-        const has_w8a8_nax = (has_unified_hint8 and self.w8a8_x_i8 != null and self.int8_kernels.?.hasW8A8Nax());
-        const has_pc_hint8 = if (self.weights.w8a8_prefill) |*w8p|
-            (w8p.banks.len > 0 and switch (w8p.banks[0]) {
-                .linear_attention => |*b| b.in_proj_bank.is_per_channel,
-                .full_attention => |*b| b.qkv_bank.is_per_channel,
-            })
-        else
-            false;
+        const has_pc_hint8 = if (self.weights.w8a8_prefill) |*w8p| w8p.isPerChannel() else false;
+        const has_w8a8_nax = has_unified_hint8 and self.w8a8_x_i8 != null and self.w8a8_x_scales != null and
+            canUseW8A8(self.int8_kernels.?, has_pc_hint8);
         const use_dual_fp16 = has_unified_hint8 and has_pc_hint8 and
             seq_len >= 3 and seq_len <= Int8KernelLib.dual_fp16_max_m and
-            self.int8_kernels.?.hasDualFp16Nax() and
-            self.int8_kernels.?.hasDualFp16NaxAddResidual() and
-            self.int8_kernels.?.hasDualFp16NaxStacked4() and
+            canUseDualFp16(self.int8_kernels.?) and
             (d % 256) == 0 and (val_dim % 256) == 0 and (q_dim % 256) == 0 and (ff % 256) == 0;
         const hint8_small_m_limit: usize = if (has_w8a8_nax) Int8KernelLib.hint8_small_m_route_max else Int8KernelLib.hint8_small_m_max;
-        const use_hint8_decode = (!use_dual_fp16 and has_unified_hint8 and self.hint8_x_rot != null and
-            ((seq_len == 1 and self.int8_kernels.?.hasHint8Decode()) or
-                (seq_len >= 2 and seq_len <= hint8_small_m_limit and self.int8_kernels.?.hasHint8SmallM())));
+        const use_hint8_decode = !use_dual_fp16 and has_unified_hint8 and self.hint8_x_rot != null and
+            seq_len <= hint8_small_m_limit and canUsePrerotatedHint8(self.int8_kernels.?, has_pc_hint8, seq_len);
         const use_w8a8 = (!use_dual_fp16 and !use_hint8_decode and seq_len >= 2 and has_w8a8_nax);
         const auto_nax_verify = all_logits and ((self.options.use_nax_verify and seq_len >= Int8KernelLib.nax_f16_min_m) or (seq_len >= 5 and d >= 512));
-        const use_nax_f16 = !use_dual_fp16 and !use_w8a8 and !use_hint8_decode and (self.weights.precision == .i8 and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16()) and
+        const use_nax_f16 = !use_dual_fp16 and !use_w8a8 and !use_hint8_decode and self.weights.canUseNaxF16(self.int8_kernels) and
             ((!all_logits and seq_len >= Int8KernelLib.nax_f16_min_m) or auto_nax_verify);
         const use_wy = (seq_len >= 5 and self.options.use_wy_prefill);
         const w8_seed = metal.int8_kernels.default_hadamard_seed;
@@ -7145,7 +7227,7 @@ pub const Qwen38MetalSession = struct {
                             try ik.encodeRmsNormFwhtQuantizeI8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        if (ik.hasW8A8Stacked()) {
+                        if (canUseStackedW8A8(ik, &bank.in_proj_bank)) {
                             try encodeGdnInW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.in_proj_bank, qkv_dst, BufferSlice.whole(&self.z_buf), a_dst, b_dst, seq_len);
                         } else if (bank.in_proj_bank.is_per_channel) {
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.in_proj_qkv.weightsSlice(), w8.in_proj_qkv.scalesSlice(), null, qkv_dst, seq_len, conv_dim, d);
@@ -7291,7 +7373,7 @@ pub const Qwen38MetalSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        if (ik.hasW8A8Stacked()) {
+                        if (canUseStackedW8A8(ik, &bank.mlp_gate_up_bank)) {
                             try encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), seq_len);
                         } else if (bank.mlp_gate_up_bank.is_per_channel) {
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
@@ -7416,7 +7498,7 @@ pub const Qwen38MetalSession = struct {
                         }
                         enc.memoryBarrier();
                         const q_dst = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
-                        if (ik.hasW8A8Stacked()) {
+                        if (canUseStackedW8A8(ik, &bank.qkv_bank)) {
                             try encodeQkvW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), seq_len);
                         } else if (bank.qkv_bank.is_per_channel) {
                             const q_out_dim = if (cfg.attn_output_gate) q_proj_out else q_dim;
@@ -7737,7 +7819,7 @@ pub const Qwen38MetalSession = struct {
                             try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         }
                         enc.memoryBarrier();
-                        if (ik.hasW8A8Stacked()) {
+                        if (canUseStackedW8A8(ik, &bank.mlp_gate_up_bank)) {
                             try encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), seq_len);
                         } else if (bank.mlp_gate_up_bank.is_per_channel) {
                             try ik.encodeMatmulI8W8A8Pc(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);

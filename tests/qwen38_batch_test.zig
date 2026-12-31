@@ -836,6 +836,63 @@ test "Q38-BATCH-5: Self-contained Full-Attn KV prefix checkpoints restore into b
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }
 
+test "Q38 HINT8-PC non-NAX fallback shares each row scale across FWHT blocks" {
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var ph = try metal.PhotonKernelLib.init(&device);
+    defer ph.deinit();
+    var ik = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer ik.deinit();
+    ik.device_supports_nax = false;
+
+    const m = 9;
+    const n = 8;
+    const k = 512;
+    const seed = 0xD0A1_F016;
+    const b = metal.BufferSlice.whole;
+    var x = try device.allocShared(m * k * @sizeOf(f32));
+    defer x.deinit();
+    const xv = try x.asSliceMut(f32);
+    @memset(xv, 0);
+    for (0..m) |i| {
+        xv[i * k] = 16 * metal.int8_kernels.hadamardSignF32(0, seed);
+        xv[i * k + 256] = 32 * metal.int8_kernels.hadamardSignF32(256, seed);
+    }
+
+    // Pad the scales so an incorrect blockwise lookup yields a sentinel, never an out-of-bounds read.
+    const q: [n * k]i8 = @splat(1);
+    var scales: [n * 2]f32 = @splat(12345);
+    for (0..n) |r| scales[r] = @as(f32, @floatFromInt(r + 1)) / 256;
+    var weight = try qwen38.gdn_metal.MetalLinearWeight.uploadRawI8(&device, &q, &scales, n, k, .shared);
+    defer weight.deinit();
+    weight.i8.is_hint8 = true;
+    weight.i8.hint8_seed = seed;
+    var out = try device.allocShared(m * n * @sizeOf(f32));
+    defer out.deinit();
+    var residual = try device.allocShared(n * @sizeOf(f32));
+    defer residual.deinit();
+    @memset(try residual.asSliceMut(f32), 0.25);
+    var tmp = try device.allocShared(n * @sizeOf(f32));
+    defer tmp.deinit();
+    var resout = try device.allocShared(n * @sizeOf(f32));
+    defer resout.deinit();
+
+    var cmd = try device.beginCommandBuffer();
+    defer cmd.deinit();
+    var enc = try cmd.beginComputeEncoder();
+    try qwen38.gdn_metal.encodeLinearDispatch(&ph, null, &ik, &enc, b(&x), null, &weight, b(&out), m, n, k);
+    try qwen38.gdn_metal.encodeLinearAddResidualDispatch(&ph, null, &ik, &enc, b(&x), null, &weight, b(&residual), b(&tmp), b(&resout), 1, n, k);
+    enc.end();
+    _ = try cmd.commitAndWait(null, "q38_hint8_pc_fallback");
+    const got = try out.asSliceConst(f32);
+    const got_res = try resout.asSliceConst(f32);
+    for (0..n) |r| {
+        const expected = @as(f32, @floatFromInt(3 * (r + 1)));
+        for (0..m) |i| try testing.expectEqual(expected, got[i * n + r]);
+        try testing.expectEqual(expected + 0.25, got_res[r]);
+    }
+}
+
 test "Q38-BATCH-DUAL-FP16: HINT8-PC Dual-FP16 M=3,5,8 verify & batch-slot parity vs M=1 (zero leaks)" {
     const allocator = testing.allocator;
     const io = testing.io;
@@ -988,6 +1045,19 @@ test "Q38-BATCH-DUAL-FP16: HINT8-PC Dual-FP16 M=3,5,8 verify & batch-slot parity
             try testing.expect(maxAbsDiff(ref_logits[0 .. 5 * vocab], batch_lg[3 * vocab .. 8 * vocab]) < 5e-4);
             for (0..3) |r| try testing.expectEqual(ref_toks[r], argmaxF32(batch_lg[r * vocab ..][0..vocab]));
             for (0..5) |r| try testing.expectEqual(ref_toks[r], argmaxF32(batch_lg[(3 + r) * vocab ..][0..vocab]));
+
+            if (hyb.fast_kernels.hasGemvHint8PcF16InNax()) {
+                for ([_]usize{ 1, 8 }) |other| {
+                    try hyb.resetBatchSlot(0);
+                    try hyb.resetBatchSlot(1);
+                    _ = try hyb.prefillBatchSlots(&slots, &p_slices, &p_cl);
+                    const mixed = [_][]const u32{ &verify_toks, verify_toks[0..other] };
+                    const got = try hyb.verifyBatchSlots(&slots, &mixed);
+                    try testing.expectEqual((8 + other) * vocab, got.len);
+                    try testing.expect(cosineSim(ref_logits, got[0 .. 8 * vocab]) > 0.99999);
+                    try testing.expect(cosineSim(ref_logits[0 .. other * vocab], got[8 * vocab ..]) > 0.99999);
+                }
+            }
         }
 
         // 2. Vanilla Qwen38MetalSession: sequential M=1 reference vs Dual-FP16 M=3, 5, 8

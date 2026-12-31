@@ -1596,6 +1596,45 @@ pub const MuseMetalSession = struct {
         );
     }
 
+    fn useF16Verify(self: *const MuseMetalSession, m: usize, logits_rows: usize) bool {
+        return m == logits_rows and m > Int8KernelLib.dual_fp16_max_m and m <= 16 and
+            self.int8_k.cast_f32_to_f16 != null and self.int8_k.hasFp16PcNax() and
+            self.int8_k.silu_mul_rotate_hint8_dualfp16_f32 != null;
+    }
+
+    fn castRotatedF16(self: *const MuseMetalSession, enc: *ComputeEncoder, elems: usize) MetalError!BufferSlice {
+        // Verification needs at most 16 half rows. The unused W8A8 scratch holds at least 128 byte rows.
+        const x_f16 = BufferSlice.whole(&self.x_i8_buf);
+        std.debug.assert(elems * @sizeOf(f16) <= self.x_i8_buf.logical_bytes);
+        try self.int8_k.encodeCastF32ToF16(enc, BufferSlice.whole(&self.x_rot_buf), x_f16, elems);
+        enc.memoryBarrier();
+        return x_f16;
+    }
+
+    fn encodeVerifyQkvg(self: *const MuseMetalSession, enc: *ComputeEncoder, bank: *const metal_weights.StackedHint8Bank, m: usize) MetalError!void {
+        const x = try self.castRotatedF16(enc, m * bank.cols);
+        try self.int8_k.encodeMatmulI8Fp16PcStacked4(enc, x, bank.weightsSlice(), bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), m, bank.cols, 4, bank.slice_rows, bank.scale_elem_offsets);
+    }
+
+    fn encodeVerifyLinear(self: *const MuseMetalSession, enc: *ComputeEncoder, w: *const metal_weights.MetalHint8Weight, out: *const Buffer, m: usize) MetalError!void {
+        const x = try self.castRotatedF16(enc, m * w.cols);
+        try self.int8_k.encodeMatmulI8Fp16Pc(enc, x, w.weightsSlice(), w.scalesSlice(), BufferSlice.whole(out), m, w.rows, w.cols);
+    }
+
+    fn encodeVerifyMlp(self: *const MuseMetalSession, enc: *ComputeEncoder, lw: *const metal_weights.MuseLayerMetalWeights, m: usize) MetalError!void {
+        const bank = &lw.mlp_gate_up_bank;
+        const ff = lw.mlp_down_proj.cols;
+        const x = try self.castRotatedF16(enc, m * bank.cols);
+        const gate = BufferSlice.whole(&self.mlp_gate_buf);
+        const up = BufferSlice.whole(&self.mlp_up_buf);
+        try self.int8_k.encodeMatmulI8Fp16PcStacked4(enc, x, bank.weightsSlice(), bank.scalesSlice(), gate, up, null, null, m, bank.cols, 2, bank.slice_rows, bank.scale_elem_offsets);
+        enc.memoryBarrier();
+        try self.int8_k.encodeSiluMulRotateHint8Half(enc, gate, up, x, m, ff, HINT8_SEED, .single);
+        enc.memoryBarrier();
+        const down = &lw.mlp_down_proj;
+        try self.int8_k.encodeMatmulI8Fp16Pc(enc, x, down.weightsSlice(), down.scalesSlice(), BufferSlice.whole(&self.proj_buf), m, down.rows, ff);
+    }
+
     fn runChunkForKvImpl(
         self: *MuseMetalSession,
         kv_slice: []LayerKvState,
@@ -1663,7 +1702,8 @@ pub const MuseMetalSession = struct {
             (q_dim % 64) == 0 and
             self.int8_k.hasDualFp16Nax() and
             self.int8_k.hasDualFp16NaxStacked4());
-        const use_nax = (!use_dualfp16 and m > small_m_limit and self.int8_k.hasW8A8PcNax());
+        const use_f16in = self.useF16Verify(m, compute_logits_rows);
+        const use_nax = (!use_dualfp16 and !use_f16in and m > small_m_limit and self.int8_k.hasW8A8PcNax());
         const use_i8 = use_nax;
         const can_fuse_ppn = if (use_dualfp16)
             self.muse_k.canFusePostPreNormDualFp16(d)
@@ -1711,7 +1751,7 @@ pub const MuseMetalSession = struct {
                 self.muse_k.hasLmHeadTopKStatsDualFp16()
             else
                 (compute_logits_rows >= 2)));
-        const logits_use_nax = (!logits_use_dualfp16 and
+        const logits_use_nax = (!logits_use_dualfp16 and !use_f16in and
             ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax or want_fused_lm_topk_stats) and
             self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
@@ -1784,6 +1824,8 @@ pub const MuseMetalSession = struct {
             }
             if (use_dualfp16) {
                 try self.int8_k.encodeMatmulI8DualFp16PcStacked4(&enc, BufferSlice.whole(&self.x_rot_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets, false);
+            } else if (use_f16in) {
+                try self.encodeVerifyQkvg(&enc, &lw.qkvg_bank, m);
             } else if (use_nax) {
                 try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets);
             } else {
@@ -2290,6 +2332,8 @@ pub const MuseMetalSession = struct {
             }
             if (use_dualfp16) {
                 try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), m, d, q_dim);
+            } else if (use_f16in) {
+                try self.encodeVerifyLinear(&enc, &lw.o_proj, &self.proj_buf, m);
             } else if (use_nax) {
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), m, d, q_dim);
             } else {
@@ -2326,6 +2370,8 @@ pub const MuseMetalSession = struct {
                 try self.int8_k.encodeSiluMulRotateHint8DualFp16(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_rot_buf), m, ff, HINT8_SEED);
                 enc.memoryBarrier();
                 try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), m, d, ff);
+            } else if (use_f16in) {
+                try self.encodeVerifyMlp(&enc, lw, m);
             } else if (use_nax) {
                 if (can_fused_swiglu_f16) {
                     try self.muse_k.encodeMatmulI8W8A8PcSwiglu64x128F16Out(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), m, ff, d, lw.mlp_gate_up_bank.scale_elem_offsets[0], lw.mlp_gate_up_bank.scale_elem_offsets[1]);
@@ -2499,6 +2545,8 @@ pub const MuseMetalSession = struct {
             } else {
                 if (logits_use_dualfp16) {
                     try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                } else if (use_f16in) {
+                    try self.encodeVerifyLinear(&enc, &self.weights.lm_head, &self.logits_buf, compute_logits_rows);
                 } else if (logits_use_nax) {
                     try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
                 } else {
@@ -2784,7 +2832,8 @@ pub const MuseMetalSession = struct {
             (q_dim % 64) == 0 and
             self.int8_k.hasDualFp16Nax() and
             self.int8_k.hasDualFp16NaxStacked4());
-        const use_nax = (!use_dualfp16 and total_m > small_m_limit and self.int8_k.hasW8A8PcNax());
+        const use_f16in = self.useF16Verify(total_m, compute_logits_rows);
+        const use_nax = (!use_dualfp16 and !use_f16in and total_m > small_m_limit and self.int8_k.hasW8A8PcNax());
         const use_i8 = use_nax;
         const can_fuse_ppn = if (use_dualfp16)
             self.muse_k.canFusePostPreNormDualFp16(d)
@@ -2832,7 +2881,7 @@ pub const MuseMetalSession = struct {
                 self.muse_k.hasLmHeadTopKStatsDualFp16()
             else
                 (compute_logits_rows >= 2)));
-        const logits_use_nax = (!logits_use_dualfp16 and
+        const logits_use_nax = (!logits_use_dualfp16 and !use_f16in and
             ((compute_logits_rows > small_m_limit) or want_fused_lm_argmax or want_fused_lm_topk_stats) and
             self.int8_k.hasW8A8PcNax());
         const logits_use_i8 = logits_use_nax;
@@ -2908,6 +2957,8 @@ pub const MuseMetalSession = struct {
             }
             if (use_dualfp16) {
                 try self.int8_k.encodeMatmulI8DualFp16PcStacked4(&enc, BufferSlice.whole(&self.x_rot_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), total_m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets, false);
+            } else if (use_f16in) {
+                try self.encodeVerifyQkvg(&enc, &lw.qkvg_bank, total_m);
             } else if (use_nax) {
                 try self.encodeLinearW8A8PcStacked4(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.qkvg_bank.weightsSlice(), lw.qkvg_bank.scalesSlice(), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.gate_buf), total_m, d, 4, lw.qkvg_bank.slice_rows, lw.qkvg_bank.scale_elem_offsets);
             } else {
@@ -3576,6 +3627,8 @@ pub const MuseMetalSession = struct {
             }
             if (use_dualfp16) {
                 try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), total_m, d, q_dim);
+            } else if (use_f16in) {
+                try self.encodeVerifyLinear(&enc, &lw.o_proj, &self.proj_buf, total_m);
             } else if (use_nax) {
                 try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.o_proj.weightsSlice(), lw.o_proj.scalesSlice(), BufferSlice.whole(&self.proj_buf), total_m, d, q_dim);
             } else {
@@ -3612,6 +3665,8 @@ pub const MuseMetalSession = struct {
                 try self.int8_k.encodeSiluMulRotateHint8DualFp16(&enc, BufferSlice.whole(&self.mlp_gate_buf), BufferSlice.whole(&self.mlp_up_buf), BufferSlice.whole(&self.x_rot_buf), total_m, ff, HINT8_SEED);
                 enc.memoryBarrier();
                 try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), lw.mlp_down_proj.weightsSlice(), lw.mlp_down_proj.scalesSlice(), null, BufferSlice.whole(&self.proj_buf), total_m, d, ff);
+            } else if (use_f16in) {
+                try self.encodeVerifyMlp(&enc, lw, total_m);
             } else if (use_nax) {
                 if (can_fused_swiglu_f16) {
                     try self.muse_k.encodeMatmulI8W8A8PcSwiglu64x128F16Out(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), lw.mlp_gate_up_bank.weightsSlice(), lw.mlp_gate_up_bank.scalesSlice(), BufferSlice.whole(&self.mlp_gate_buf), total_m, ff, d, lw.mlp_gate_up_bank.scale_elem_offsets[0], lw.mlp_gate_up_bank.scale_elem_offsets[1]);
@@ -3796,6 +3851,8 @@ pub const MuseMetalSession = struct {
             } else {
                 if (logits_use_dualfp16) {
                     try self.int8_k.encodeMatmulI8DualFp16Pc(&enc, BufferSlice.whole(&self.x_rot_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), null, BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
+                } else if (use_f16in) {
+                    try self.encodeVerifyLinear(&enc, &self.weights.lm_head, &self.logits_buf, compute_logits_rows);
                 } else if (logits_use_nax) {
                     try self.encodeLinearW8A8Pc(&enc, BufferSlice.whole(&self.x_i8_buf), BufferSlice.whole(&self.x_sc_buf), self.weights.lm_head.weightsSlice(), self.weights.lm_head.scalesSlice(), BufferSlice.whole(&self.logits_buf), compute_logits_rows, mc.vocab_size, d);
                 } else {

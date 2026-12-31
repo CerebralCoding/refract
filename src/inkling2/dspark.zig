@@ -1,6 +1,7 @@
 const std = @import("std");
 const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
+const hint8_mod = @import("hint8.zig");
 const weights_mod = @import("weights.zig");
 const kernels_mod = @import("metal_kernels.zig");
 
@@ -1494,8 +1495,9 @@ pub const DSparkSession = struct {
         }
         if (use_h8_blk or use_h8_unembed) {
             const max_blk_k = @max(@max(I, Q), H);
-            const blk_act_bytes: u64 = alignUp64(@max(@as(u64, 16) * max_blk_k * 2, @as(u64, max_blk_k) * 4));
-            hint8_ctx_act_stride = alignUp64(@max(@as(u64, cap_in) * H, @as(u64, 16) * H * 2));
+            const supports_nax = kernels.hint8.?.supports_nax;
+            const blk_act_bytes = alignUp64(hint8_mod.activationBytesPerColumn(B, supports_nax) * max_blk_k);
+            hint8_ctx_act_stride = alignUp64(hint8_mod.activationBytesPerColumn(cap_in, supports_nax) * H);
             hint8_ctx_scale_stride = alignUp64(@max(@as(u64, cap_in) * 4, 256));
             const total_act_bytes: u64 = blk_act_bytes + @as(u64, NL) * hint8_ctx_act_stride;
             const total_scale_bytes: u64 = @as(u64, NL + 1) * hint8_ctx_scale_stride;
@@ -2221,7 +2223,7 @@ pub const DSparkSession = struct {
                 const h8 = &self.dw.hint8.?;
                 const hk = &self.kernels.hint8.?;
                 const max_blk_k = @max(@max(dc.intermediate_size, dc.qDim()), H);
-                const blk_act_bytes: u64 = alignUp64(@max(@as(u64, 16) * max_blk_k * 2, @as(u64, max_blk_k) * 4));
+                const blk_act_bytes = alignUp64(hint8_mod.activationBytesPerColumn(dc.block_size, hk.supports_nax) * max_blk_k);
                 for (0..NL) |li| {
                     const m_off = li * mixed_layer_bytes;
                     const act_off = blk_act_bytes + @as(u64, li) * self.hint8_ctx_act_stride;

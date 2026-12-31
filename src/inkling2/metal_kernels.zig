@@ -2,6 +2,7 @@ const std = @import("std");
 const metal = @import("../metal/mod.zig");
 const core = @import("../core/mod.zig");
 const hint8_mod = @import("hint8.zig");
+const OutputTokenMask = @import("config.zig").OutputTokenMask;
 
 const Device = metal.Device;
 const Buffer = metal.Buffer;
@@ -38,6 +39,7 @@ pub const UnembedArgmaxParams = extern struct {
     k: u32,
     num_tgs_per_row: u32,
     out_tok_offset: u32 = 0,
+    mask: OutputTokenMask = .{},
 };
 
 pub const QuantQ4Params = extern struct {
@@ -328,7 +330,7 @@ pub const ArgmaxRowsParams = extern struct {
     m: u32,
     vocab_size: u32,
     out_offset: u32 = 0,
-    _pad: u32 = 0,
+    mask: OutputTokenMask = .{},
 };
 
 pub const TopkSumexpParams = extern struct {
@@ -336,6 +338,8 @@ pub const TopkSumexpParams = extern struct {
     vocab_size: u32,
     top_k: u32,
     inv_temp: f32,
+    mask: OutputTokenMask = .{},
+    suppressed_logit: f32 = OutputTokenMask.suppressed_logit,
 };
 
 pub const ElemParams = extern struct {

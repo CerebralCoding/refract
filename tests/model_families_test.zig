@@ -1016,6 +1016,12 @@ test "model_families: freeze-backbone bf16-nax JEPA EMA lower-encoder parity (fr
         var eng_fb = try metal_distill.MetalDistillEngine.initWithPrecisionAndMask(allocator, &device, &train_kernels, &kernels, null, cfg, .bf16_nax, &freeze_backbone_mask);
         defer eng_fb.deinit();
         try eng_fb.uploadWeights(&w);
+        var full_rows: [win0.len * 32]f32 = undefined;
+        var frozen_rows: [win0.len * 32]f32 = undefined;
+        try eng_full.params.embedLookupDec(&win0, &full_rows);
+        try eng_fb.params.embedLookupDec(&win0, &frozen_rows);
+        try testing.expectEqualSlices(f32, &full_rows, &frozen_rows);
+        try testing.expectEqualSlices(f32, try w.dec_embed.asSliceConst(f32), eng_full.params.w.dec_embed.data);
         try eng_fb.initEmaLowerEncoder();
         eng_fb.params.zeroAllGrads();
         const res_fb = try eng_fb.forwardBackwardBatchDistillEx(&batch, &freeze_backbone_mask, .none, jepa_cfg, 1.0, true, .{ .use_ema_target = true });

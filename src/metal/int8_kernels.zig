@@ -626,6 +626,9 @@ pub const Int8KernelLib = struct {
     residual_add_rmsnorm_rotate_hint8_dualfp16_f32: ?Pipeline,
     silu_mul_rotate_hint8_dualfp16_f32: ?Pipeline,
     sigmoid_gate_rotate_hint8_dualfp16_f32: ?Pipeline,
+    matmul_i8_f16in_nax_pc_16x32_sg8_f32: ?Pipeline,
+    matmul_i8_f16in_nax_pc_16x32_add_residual_sg8_f32: ?Pipeline,
+    matmul_i8_f16in_nax_pc_stacked4_16x32_sg8_f32: ?Pipeline,
     matmul_i8_dualfp16_nax_pc_16x32_sg8_f32: ?Pipeline,
     matmul_i8_dualfp16_nax_pc_16x32_sg4_f32: ?Pipeline,
     matmul_i8_dualfp16_nax_pc_16x128_f32: ?Pipeline,
@@ -727,6 +730,9 @@ pub const Int8KernelLib = struct {
             .{ .fn_name = "residual_add_rmsnorm_rotate_hint8_dualfp16_f32", .dst_opt = &self.residual_add_rmsnorm_rotate_hint8_dualfp16_f32 },
             .{ .fn_name = "silu_mul_rotate_hint8_dualfp16_f32", .dst_opt = &self.silu_mul_rotate_hint8_dualfp16_f32 },
             .{ .fn_name = "sigmoid_gate_rotate_hint8_dualfp16_f32", .dst_opt = &self.sigmoid_gate_rotate_hint8_dualfp16_f32 },
+            .{ .fn_name = "matmul_i8_f16in_nax_pc_16x32_sg8_f32", .dst_opt = &self.matmul_i8_f16in_nax_pc_16x32_sg8_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_f16in_nax_pc_16x32_add_residual_sg8_f32", .dst_opt = &self.matmul_i8_f16in_nax_pc_16x32_add_residual_sg8_f32, .enabled = hw_nax },
+            .{ .fn_name = "matmul_i8_f16in_nax_pc_stacked4_16x32_sg8_f32", .dst_opt = &self.matmul_i8_f16in_nax_pc_stacked4_16x32_sg8_f32, .enabled = hw_nax },
             .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x32_sg8_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32, .enabled = hw_nax },
             .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x32_sg4_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32, .enabled = hw_nax },
             .{ .fn_name = "matmul_i8_dualfp16_nax_pc_16x128_f32", .dst_opt = &self.matmul_i8_dualfp16_nax_pc_16x128_f32, .enabled = hw_nax },
@@ -746,6 +752,9 @@ pub const Int8KernelLib = struct {
         if (self.matmul_i8_dualfp16_nax_pc_16x32_add_residual_sg8_f32) |*p| p.deinit();
         if (self.matmul_i8_dualfp16_nax_pc_16x128_f32) |*p| p.deinit();
         if (self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32) |*p| p.deinit();
+        if (self.matmul_i8_f16in_nax_pc_16x32_sg8_f32) |*p| p.deinit();
+        if (self.matmul_i8_f16in_nax_pc_16x32_add_residual_sg8_f32) |*p| p.deinit();
+        if (self.matmul_i8_f16in_nax_pc_stacked4_16x32_sg8_f32) |*p| p.deinit();
         if (self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32) |*p| p.deinit();
         if (self.sigmoid_gate_rotate_hint8_dualfp16_f32) |*p| p.deinit();
         if (self.silu_mul_rotate_hint8_dualfp16_f32) |*p| p.deinit();
@@ -908,6 +917,12 @@ pub const Int8KernelLib = struct {
             self.fwht_quantize_i8_pc_f32 != null and
             self.matmul_i8_w8a8_nax_pc_layouts_f32 != null and
             self.matmul_i8_w8a8_nax_pc_narrow_16x32_f32 != null;
+    }
+
+    pub fn hasW8A8PcStacked(self: *const Int8KernelLib) bool {
+        return self.hasW8A8PcNax() and
+            self.matmul_i8_w8a8_nax_pc_narrow_stacked4_f32 != null and
+            self.matmul_i8_w8a8_nax_pc_layouts_stacked4_f32 != null;
     }
 
     pub fn hasFwhtQuantizeI8PcF16(self: *const Int8KernelLib) bool {
@@ -3669,19 +3684,26 @@ pub const Int8KernelLib = struct {
         if (m == 0 or n == 0) return;
         if (m == 1) {
             if (x_rot_scratch) |xrot| {
+                if (xrot.buffer.logical_bytes -| xrot.offset < k * @sizeOf(f32))
+                    return self.encodeGemvHint8PcInline(enc, x_f32, w_i8, scales_pc, bias, out_f32, 1, n, k, seed);
                 try self.encodeRotateHint8B256(enc, x_f32, xrot, 1, k, seed);
                 enc.memoryBarrier();
                 return self.encodeGemvHint8PcPreRotated(enc, xrot, w_i8, scales_pc, bias, out_f32, 1, n, k);
             }
             return self.encodeGemvHint8PcInline(enc, x_f32, w_i8, scales_pc, bias, out_f32, 1, n, k, seed);
         }
-        if (x_i8_scratch != null and x_scales_scratch != null and self.hasW8A8PcNax()) {
+        if (x_i8_scratch != null and x_scales_scratch != null and self.hasW8A8PcNax() and
+            x_i8_scratch.?.buffer.logical_bytes -| x_i8_scratch.?.offset >= m * k and
+            x_scales_scratch.?.buffer.logical_bytes -| x_scales_scratch.?.offset >= m * @sizeOf(f32))
+        {
             try self.encodeFwhtQuantizeI8Pc(enc, x_f32, x_i8_scratch.?, x_scales_scratch.?, m, k, seed);
             enc.memoryBarrier();
             return self.encodeMatmulI8W8A8Pc(enc, x_i8_scratch.?, x_scales_scratch.?, w_i8, scales_pc, bias, out_f32, m, n, k);
         }
         if (x_rot_scratch) |xrot| {
-            if (m <= hint8_small_m_max and self.gemv_hint8_pc_prerotated_small_m_f32 != null) {
+            if (m <= hint8_small_m_max and self.gemv_hint8_pc_prerotated_small_m_f32 != null and
+                xrot.buffer.logical_bytes -| xrot.offset >= m * k * @sizeOf(f32))
+            {
                 try self.encodeRotateHint8B256(enc, x_f32, xrot, m, k, seed);
                 enc.memoryBarrier();
                 return self.encodeGemvHint8PcPreRotated(enc, xrot, w_i8, scales_pc, bias, out_f32, m, n, k);
@@ -3741,42 +3763,32 @@ pub const Int8KernelLib = struct {
         m: usize,
     ) MetalError!void {
         if (m == 0 or w.rows == 0) return;
+        if (w.is_per_channel) {
+            return self.encodeLinearHint8PcWithScratch(
+                enc,
+                x_f32,
+                x_rot_scratch,
+                x_i8_scratch,
+                x_scales_scratch,
+                w.weightsSlice(),
+                w.scalesSlice(),
+                bias,
+                out_f32,
+                m,
+                w.rows,
+                w.cols,
+                w.seed,
+            );
+        }
         if (m == 1) {
             if (x_rot_scratch) |xrot| {
                 try self.encodeRotateHint8B256(enc, x_f32, xrot, 1, w.cols, w.seed);
                 enc.memoryBarrier();
-                if (w.is_per_channel) {
-                    try self.encodeGemvHint8PcPreRotated(enc, xrot, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols);
-                } else {
-                    try self.encodeGemvHint8PreRotated(enc, xrot, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols);
-                }
-                return;
+                return self.encodeGemvHint8PreRotated(enc, xrot, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols);
             }
-            if (w.is_per_channel) {
-                try self.encodeGemvHint8PcInline(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols, w.seed);
-            } else {
-                try self.encodeGemvHint8Inline(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols, w.seed);
-            }
-            return;
+            return self.encodeGemvHint8Inline(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols, w.seed);
         }
         if (x_i8_scratch != null and x_scales_scratch != null and self.hasW8A8Nax()) {
-            if (w.is_per_channel) {
-                try self.encodeFwhtQuantizeI8Pc(enc, x_f32, x_i8_scratch.?, x_scales_scratch.?, m, w.cols, w.seed);
-                enc.memoryBarrier();
-                try self.encodeMatmulI8W8A8Pc(
-                    enc,
-                    x_i8_scratch.?,
-                    x_scales_scratch.?,
-                    w.weightsSlice(),
-                    w.scalesSlice(),
-                    bias,
-                    out_f32,
-                    m,
-                    w.rows,
-                    w.cols,
-                );
-                return;
-            }
             try self.encodeFwhtQuantizeI8B256(enc, x_f32, x_i8_scratch.?, x_scales_scratch.?, m, w.cols, w.seed);
             enc.memoryBarrier();
             try self.encodeMatmulI8W8A8HadamardB256(
@@ -3791,10 +3803,6 @@ pub const Int8KernelLib = struct {
                 w.rows,
                 w.cols,
             );
-            return;
-        }
-        if (w.is_per_channel) {
-            try self.encodeLinearHint8Pc(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, m, w.rows, w.cols, w.seed);
             return;
         }
         if (self.hasHint8InlineNax()) {
@@ -4009,8 +4017,23 @@ pub const Int8KernelLib = struct {
         k: usize,
         seed: u32,
     ) MetalError!void {
+        if (m > dual_fp16_max_m) return error.InvalidThreadgroupSize;
+        return self.encodeSiluMulRotateHint8Half(enc, gate_f32, up_f32, out_dual_f16, m, k, seed, .dual);
+    }
+
+    pub fn encodeSiluMulRotateHint8Half(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        gate_f32: BufferSlice,
+        up_f32: BufferSlice,
+        out_dual_f16: BufferSlice,
+        m: usize,
+        k: usize,
+        seed: u32,
+        packing: enum { single, dual },
+    ) MetalError!void {
         if (m == 0) return;
-        if (m > dual_fp16_max_m or k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (m > (if (packing == .dual) dual_fp16_max_m else @as(usize, 16)) or k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         const pipe = &(self.silu_mul_rotate_hint8_dualfp16_f32 orelse return error.Metal4Unavailable);
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w != 32) return error.InvalidThreadgroupSize;
@@ -4021,7 +4044,7 @@ pub const Int8KernelLib = struct {
             .n = 0,
             .k = try checkedU32(k),
             .num_blocks = try checkedU32(num_blocks),
-            .has_bias = 0,
+            .has_bias = @intFromBool(packing == .single),
             .seed = seed,
         };
         const simd_groups: u64 = @min(@as(u64, @intCast(m)), 4);
@@ -4086,7 +4109,7 @@ pub const Int8KernelLib = struct {
         k: usize,
     ) MetalError!void {
         if (m == 0 or n == 0) return;
-        if (m > dual_fp16_max_m or k == 0) return error.InvalidThreadgroupSize;
+        if (m > 16 or k == 0) return error.InvalidThreadgroupSize;
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w != 32) return error.InvalidThreadgroupSize;
 
@@ -4153,7 +4176,7 @@ pub const Int8KernelLib = struct {
         contiguous_out: bool,
     ) MetalError!void {
         if (m == 0 or num_slices == 0 or num_slices > 4) return;
-        if (m > dual_fp16_max_m or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
+        if (m > 16 or k == 0 or (k % 64) != 0) return error.InvalidThreadgroupSize;
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w != 32) return error.InvalidThreadgroupSize;
 
@@ -4198,6 +4221,62 @@ pub const Int8KernelLib = struct {
         );
     }
 
+    pub fn hasFp16PcNax(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and self.matmul_i8_f16in_nax_pc_16x32_sg8_f32 != null and
+            self.matmul_i8_f16in_nax_pc_stacked4_16x32_sg8_f32 != null;
+    }
+
+    pub fn encodeMatmulI8Fp16Pc(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        scales: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        const pipe = &(self.matmul_i8_f16in_nax_pc_16x32_sg8_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxGrid(pipe, 32, 8, enc, x, w, scales, null, null, out, m, n, k);
+    }
+
+    pub fn encodeMatmulI8Fp16PcAddResidual(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        scales: BufferSlice,
+        residual: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        const pipe = &(self.matmul_i8_f16in_nax_pc_16x32_add_residual_sg8_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxGrid(pipe, 32, 8, enc, x, w, scales, null, residual, out, m, n, k);
+    }
+
+    pub fn encodeMatmulI8Fp16PcStacked4(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        scales: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_offsets: [4]usize,
+    ) MetalError!void {
+        const pipe = &(self.matmul_i8_f16in_nax_pc_stacked4_16x32_sg8_f32 orelse return error.Metal4Unavailable);
+        return encodeDualFp16NaxStacked4Grid(pipe, 32, 8, enc, x, w, scales, out0, out1, out2, out3, m, k, num_slices, slice_rows, scale_offsets, false);
+    }
+
     /// Explicit Dual-FP16 `16x32` 8-SG Split-K (`BLOCK_K=64`) NAX matmul (`1 <= m <= 8`).
     pub fn encodeMatmulI8DualFp16PcSplitKSg8(
         self: *const Int8KernelLib,
@@ -4211,6 +4290,7 @@ pub const Int8KernelLib = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
+        if (m > dual_fp16_max_m) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x32_sg8_f32 orelse return error.Metal4Unavailable);
         return encodeDualFp16NaxGrid(pipe, 32, 8, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
@@ -4229,6 +4309,7 @@ pub const Int8KernelLib = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
+        if (m > dual_fp16_max_m) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x32_sg4_f32 orelse return error.Metal4Unavailable);
         return encodeDualFp16NaxGrid(pipe, 32, 4, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);
@@ -4247,6 +4328,7 @@ pub const Int8KernelLib = struct {
         n: usize,
         k: usize,
     ) MetalError!void {
+        if (m > dual_fp16_max_m) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         const pipe = &(self.matmul_i8_dualfp16_nax_pc_16x128_f32 orelse return error.Metal4Unavailable);
         return encodeDualFp16NaxGrid(pipe, 128, 4, enc, x_dual_f16, w_i8, w_scales, bias, null, out_f32, m, n, k);

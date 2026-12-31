@@ -2185,6 +2185,10 @@ const MetalParamArena = struct {
         const d_0_dec = self.config.d0Dec();
         if (self.w.dec_embed.data.len == vocab_size * d_0_dec) {
             try photon.ops.embedLookup(tokens, self.w.dec_embed.data, vocab_size, d_0_dec, out);
+            // BF16 forward precision must be independent of whether the FP32 master is trainable.
+            if (self.w_bf16 != null) {
+                for (out) |*v| v.* = bf16ToF32Local(f32ToBf16Local(v.*));
+            }
             return;
         }
         const bf_tbl = self.w_bf16.?.dec_embed.?.data;

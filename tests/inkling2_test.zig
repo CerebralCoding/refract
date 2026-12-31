@@ -546,6 +546,77 @@ test "inkling2: Metal 4 BlockAttentionResidual, ShortConv, DynamicShortConv, and
     }
 }
 
+test "inkling2: MoE grouping preserves input order across mixed-precision expert chunks" {
+    const Params = inkling2.metal_kernels.MoeGroupParams;
+    const Meta = inkling2.metal_kernels.MoeChunkMeta;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try inkling2.Inkling2KernelLib.init(&device);
+    defer kernels.deinit();
+    const experts = 128;
+    const k = 8;
+    const max_pairs = 63 * k;
+    var ids = try device.allocShared(max_pairs * @sizeOf(u32));
+    defer ids.deinit();
+    var sorted = try device.allocShared(max_pairs * @sizeOf(u32));
+    defer sorted.deinit();
+    var lo = try device.allocShared(max_pairs * @sizeOf(Meta));
+    defer lo.deinit();
+    var hi = try device.allocShared(max_pairs * @sizeOf(Meta));
+    defer hi.deinit();
+    var w13 = try device.allocShared(32);
+    defer w13.deinit();
+    var w2 = try device.allocShared(32);
+    defer w2.deinit();
+
+    // Expert 127 sees every token. Expert 0 always splits into four rows plus a singleton.
+    const routes = try ids.asSliceMut(u32);
+    for (0..max_pairs) |i| {
+        routes[i] = switch (i % k) {
+            0 => 127,
+            1 => if (i / k < 5) 0 else 1,
+            else => @intCast(2 + ((i / k) * 5 + i % k) % 125),
+        };
+    }
+    for ([_]usize{ 5, 32, 63 }) |m| {
+        const params = Params{ .m = @intCast(m), .num_experts = experts, .top_k = k, .w13_n_tiles = 288, .w2_n_tiles = 576 };
+        var expected: [max_pairs]u32 = undefined;
+        var count: usize = 0;
+        for (0..experts) |expert| {
+            for (routes[0 .. m * k], 0..) |e, mt| {
+                if (e == expert) {
+                    expected[count] = @intCast(mt);
+                    count += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(m * k, count);
+        const pipes = [_]?metal.Pipeline{ kernels.moe_group_tokens, kernels.moe_group_tokens_split, kernels.moe_group_tokens_v8, kernels.moe_group_tokens_v8_split };
+        for (pipes, 0..) |maybe_pipe, index| {
+            const pipe = maybe_pipe orelse continue;
+            const off: u32 = @intCast(index % 2);
+            for (0..3) |_| {
+                @memset(try sorted.asSliceMut(u32), std.math.maxInt(u32));
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                const bindings = [_]metal.BufferBinding{
+                    .{ .buffer = &ids, .index = 0 },
+                    .{ .buffer = &sorted, .index = 1 },
+                    .{ .buffer = &lo, .index = 2 },
+                    .{ .buffer = &w13, .index = 3 + off },
+                    .{ .buffer = &w2, .index = 4 + off },
+                    .{ .buffer = &hi, .index = 3 },
+                };
+                try enc.dispatchThreadgroups(&pipe, .{ 1, 1, 1 }, .{ 256, 1, 1 }, bindings[0 .. 5 + off], &.{metal.BytesBinding.fromValue(Params, &params, 5 + off)});
+                enc.end();
+                _ = try cmd.commitAndWait(null, "inkling stable expert chunks");
+                try std.testing.expectEqualSlices(u32, expected[0..count], (try sorted.asSliceConst(u32))[0..count]);
+            }
+        }
+    }
+}
+
 test "inkling2: native chat formatter and output parser" {
     const allocator = std.testing.allocator;
     const msgs = [_]refract.serve.template.ChatMessage{
@@ -564,7 +635,141 @@ test "inkling2: native chat formatter and output parser" {
     try std.testing.expectEqual(@as(usize, 0), parsed.tool_calls.len);
 }
 
-test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=1,4,8,12,64,256 and lm_head" {
+test "inkling2: HINT8 unembed masks forbidden specials before argmax and top-k reductions" {
+    const hint8 = inkling2.hint8;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try inkling2.Inkling2KernelLib.init(&device);
+    defer kernels.deinit();
+    const hk = &kernels.hint8.?;
+    const n = 200_058;
+    const k = 256;
+    const m_max = 17;
+    var x = try device.allocShared(m_max * k * 4);
+    defer x.deinit();
+    var w = try device.allocShared(n * k);
+    defer w.deinit();
+    var scales = try device.allocShared(n * 4);
+    defer scales.deinit();
+    const xs = try x.asSliceMut(f32);
+    @memset(xs, 0);
+    for (0..m_max) |i| xs[i * k] = 16 * hint8.hadamardSignF32(0, hint8.HINT8_SEED);
+    const ws = try w.asSliceMut(i8);
+    @memset(ws, 0);
+    const scale_values = try scales.asSliceMut(f32);
+    @memset(scale_values, 1);
+    scale_values[199_999] = std.math.nan(f32);
+    scale_values[200_055] = std.math.inf(f32);
+    // Both winners are in the last tile. Give top-2 a second nonzero tile maximum
+    // so the thousands of zero tiles do not trigger the dense tie fallback.
+    ws[42 * k] = 6;
+    ws[199_998 * k] = 10;
+    ws[199_999 * k] = 1;
+    ws[200_055 * k] = 1;
+    ws[200_056 * k] = 9;
+    ws[200_057 * k] = 8;
+    ws[200_004 * k] = 7;
+    const mat = hint8.Hint8MatrixView{ .weights = &w, .scales = &scales, .rows = n, .cols = k, .is_per_channel = true, .seed = hint8.HINT8_SEED };
+    var act = try device.allocShared(m_max * k * 4);
+    defer act.deinit();
+    const partial_bytes = std.mem.alignForward(usize, m_max * ((n + 63) / 64) * 4, 256);
+    var partial = try device.allocShared(3 * partial_bytes);
+    defer partial.deinit();
+    var ids = try device.allocShared(m_max * 2 * 4);
+    defer ids.deinit();
+    var vals = try device.allocShared(m_max * 2 * 4);
+    defer vals.deinit();
+    var flags = try device.allocShared(m_max * 4);
+    defer flags.deinit();
+    var logits = try device.allocShared(m_max * n * 4);
+    defer logits.deinit();
+    const rows = try logits.asSliceMut(f32);
+    @memset(rows, 0);
+    for (0..m_max) |i| {
+        rows[i * n + 42] = 6;
+        rows[i * n + 199_998] = 10;
+        rows[i * n + 199_999] = std.math.nan(f32);
+        rows[i * n + 200_055] = std.math.inf(f32);
+        rows[i * n + 200_056] = 9;
+        rows[i * n + 200_057] = 8;
+        rows[i * n + 200_004] = 7;
+    }
+    for ([_]u32{ 17, 1, 4, 12 }) |m| {
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        if (m <= 16) {
+            hk.encodeHint8LmHeadArgmax(&enc, &x, 0, &act, 0, mat, &partial, 0, &partial, partial_bytes, &partial, 2 * partial_bytes, &ids, 0, &vals, 0, &flags, 0, m, 0, 0);
+        } else {
+            kernels.encodeArgmaxRows(&enc, &logits, 0, &ids, 0, &vals, 0, &flags, 0, m, n, 0);
+        }
+        enc.end();
+        _ = try cmd.commitAndWait(null, "inkling greedy output mask");
+        for (0..m) |i| {
+            try std.testing.expectEqual(@as(u32, 0), (try flags.asSliceConst(u32))[i]);
+            try std.testing.expectEqual(@as(u32, 200_057), (try ids.asSliceConst(u32))[i]);
+            try std.testing.expectEqual(@as(f32, 8), (try vals.asSliceConst(f32))[i]);
+        }
+        if (m > 1 and m <= 16 and !hk.supports_nax) continue;
+        var top_cmd = try device.beginCommandBuffer();
+        defer top_cmd.deinit();
+        var top_enc = try top_cmd.beginComputeEncoder();
+        if (m <= 16) {
+            try std.testing.expect(hk.encodeHint8LmHeadTopkSumexp(
+                &top_enc,
+                &x,
+                0,
+                &act,
+                0,
+                mat,
+                &logits,
+                0,
+                &partial,
+                0,
+                &partial,
+                partial_bytes,
+                &ids,
+                0,
+                &vals,
+                0,
+                &flags,
+                0,
+                &partial,
+                2 * partial_bytes,
+                m,
+                2,
+                1,
+                0,
+            ));
+        } else {
+            kernels.encodeTopkSumexpRows(&top_enc, &logits, 0, &ids, 0, &vals, 0, &flags, 0, &partial, 2 * partial_bytes, m, n, 2, 1);
+        }
+        top_enc.end();
+        _ = try top_cmd.commitAndWait(null, "inkling top-k output mask");
+        const sum_exp = (try partial.asSliceConst(f32))[2 * partial_bytes / 4 ..];
+        const expected = 1.0 + @exp(@as(f32, -1)) + @exp(@as(f32, -2)) + (n - 52 - 3) * @exp(@as(f32, -8));
+        for (0..m) |i| {
+            try std.testing.expectEqual(@as(u32, 0), (try flags.asSliceConst(u32))[i]);
+            try std.testing.expectEqualSlices(u32, &.{ 200_057, 200_004 }, (try ids.asSliceConst(u32))[2 * i ..][0..2]);
+            try std.testing.expectEqualSlices(f32, &.{ 8, 7 }, (try vals.asSliceConst(f32))[2 * i ..][0..2]);
+            try std.testing.expectApproxEqAbs(expected, sum_exp[i], 4e-3);
+        }
+    }
+
+    // The same nonfinite values on eligible tokens must still raise the error flag.
+    scale_values[200_004] = std.math.nan(f32);
+    rows[200_057] = std.math.inf(f32);
+    var control_cmd = try device.beginCommandBuffer();
+    defer control_cmd.deinit();
+    var control = try control_cmd.beginComputeEncoder();
+    hk.encodeHint8LmHeadArgmax(&control, &x, 0, &act, 0, mat, &partial, 0, &partial, partial_bytes, &partial, 2 * partial_bytes, &ids, 0, &vals, 0, &flags, 0, 1, 0, 0);
+    kernels.encodeArgmaxRows(&control, &logits, 0, &ids, 0, &vals, 0, &flags, 0, 1, n, 1);
+    control.end();
+    _ = try control_cmd.commitAndWait(null, "inkling unmasked nonfinite logits");
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1 }, (try flags.asSliceConst(u32))[0..2]);
+}
+
+test "inkling2: Metal 4 HINT8-PC & HINT8-B256 projections and lm_head match CPU oracle at dispatch boundaries" {
     const allocator = std.testing.allocator;
     const hint8 = inkling2.hint8;
 
@@ -650,7 +855,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
         try std.testing.expectApproxEqRel(cs, gs, 1e-5);
     }
 
-    // 2. Test single-matrix HINT8-PC & HINT8-B256 across m = 1, 4, 8, 12, 64, 256
+    // 2. Single-matrix HINT8-PC & HINT8-B256
     const x_all = try allocator.alloc(f32, MAX_M * K);
     defer allocator.free(x_all);
     const x_all_bf16 = try allocator.alloc(u16, MAX_M * K);
@@ -699,7 +904,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
         .seed = hint8.HINT8_SEED,
     };
 
-    const test_ms = [_]usize{ 1, 4, 8, 12, 64, 256 };
+    const test_ms = [_]usize{ 1, 4, 8, 12, 16, 17, 32, 33, 64, 256 };
     for (test_ms) |m| {
         try hint8.matmulHint8CpuOracle(allocator, x_all[0 .. m * K], gpu_pc_w, gpu_pc_s, ref_out[0 .. m * N], m, N, K, true, hint8.HINT8_SEED, 0.0);
 
@@ -714,7 +919,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
             _ = try cmd.commitAndWait(null, "test_hint8_pc_f32");
         }
         const gpu_out = (try out_f32_buf.asSliceConst(f32))[0 .. m * N];
-        const tol: f32 = if (m <= 8) 5e-4 else if (m <= 16) 5e-2 else 0.35;
+        const tol: f32 = if (m <= 8) 5e-4 else if (m <= 32) 5e-2 else 0.35;
         var sum_sq_err: f64 = 0.0;
         var sum_sq_ref: f64 = 0.0;
         for (ref_out[0 .. m * N], gpu_out) |rv, gv| {
@@ -724,7 +929,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
             sum_sq_ref += @as(f64, rv) * @as(f64, rv);
         }
         const rel_rms = @sqrt(sum_sq_err / @max(sum_sq_ref, 1e-12));
-        const max_rel_rms: f64 = if (m <= 8) 1e-4 else if (m <= 16) 2e-3 else 0.015;
+        const max_rel_rms: f64 = if (m <= 8) 1e-4 else if (m <= 32) 2e-3 else 0.015;
         try std.testing.expect(rel_rms < max_rel_rms);
 
         {
@@ -809,7 +1014,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
         var o3 = try device.allocShared(MAX_M * s_rows[3] * 4);
         defer o3.deinit();
 
-        const stacked_ms = [_]usize{ 1, 4, 12, 128 };
+        const stacked_ms = [_]usize{ 1, 4, 12, 17, 32, 128 };
         for (stacked_ms) |m| {
             try hint8.matmulHint8CpuOracle(allocator, x_all[0 .. m * K], gpu_pc_w[0 .. 248 * K], gpu_pc_s[0..248], ref_out[0 .. m * 248], m, 248, K, true, hint8.HINT8_SEED, 0.0);
 
@@ -833,7 +1038,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
                 },
                 false,
                 @intCast(m),
-                true,
+                m != 17,
                 false,
             );
             enc.end();
@@ -860,7 +1065,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
                 }
                 col_off += sr;
             }
-            const max_r: f64 = if (m <= 8) 1e-4 else if (m <= 16) 2e-3 else 0.015;
+            const max_r: f64 = if (m <= 8) 1e-4 else if (m <= 32) 2e-3 else 0.015;
             try std.testing.expect(@sqrt(sq_e / @max(sq_r, 1e-12)) < max_r);
         }
 
@@ -980,7 +1185,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
         var out_flags = try device.allocShared(16 * 4);
         defer out_flags.deinit();
 
-        const lm_ms = [_]usize{ 1, 4, 12 };
+        const lm_ms = [_]usize{ 1, 4, 12, 17, 32 };
         for (lm_ms) |m| {
             try hint8.matmulHint8CpuOracle(allocator, x_all[0 .. m * K], gpu_pc_w, gpu_pc_s, ref_out[0 .. m * N], m, N, K, true, hint8.HINT8_SEED, softcap);
 
@@ -997,6 +1202,7 @@ test "inkling2: Metal 4 HINT8-PC & HINT8-B256 kernels match CPU oracle across m=
                 const tol: f32 = if (m <= 8) 5e-4 else 5e-2;
                 try std.testing.expectApproxEqAbs(rv, gv, tol);
             }
+            if (m > 16) continue;
 
             {
                 var cmd = try device.beginCommandBuffer();

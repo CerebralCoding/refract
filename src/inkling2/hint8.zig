@@ -21,6 +21,12 @@ pub const HINT8_SEED: u32 = 0x5245_4652;
 pub const HINT8_BLOCK_SIZE: usize = 256;
 pub const HINT8_SLICE_ALIGN: usize = 256;
 
+pub fn activationBytesPerColumn(max_m: usize, supports_nax: bool) usize {
+    if (!supports_nax) return max_m * @sizeOf(f32);
+    const padded_rows: usize = if (max_m <= 16) 16 else 32;
+    return @max(max_m, padded_rows * @sizeOf(f16));
+}
+
 /// Dense weight quantization mode for Inkling-2 (`--quant`).
 pub const DenseQuantMode = enum(u8) {
     bf16 = 0,
@@ -80,9 +86,9 @@ pub const StackedHint8Params = extern struct {
     num_slices: u32,
     slice_rows: [4]u32,
     scale_offsets: [4]u32,
-    flags: u32 = 0, // bit 0: contiguous_out, bit 1: x_padded_m16
+    flags: u32 = 0, // bit 0: contiguous_out, bit 1: padded input, bit 2: BF16 output
     seed: u32 = HINT8_SEED,
-    _pad0: u32 = 0,
+    softcap: f32 = 0,
     _pad1: u32 = 0,
 };
 
@@ -95,6 +101,7 @@ pub const LmHeadArgmaxHint8Params = extern struct {
     flags: u32 = 0,
     out_tok_offset: u32 = 0,
     softcap: f32 = 0.0,
+    mask: config_mod.OutputTokenMask = .{},
 };
 
 pub const LmHeadTopkStatsHint8Params = extern struct {
@@ -105,7 +112,8 @@ pub const LmHeadTopkStatsHint8Params = extern struct {
     flags: u32 = 0,
     inv_temp: f32 = 1.0,
     softcap: f32 = 0.0,
-    _pad0: u32 = 0,
+    mask: config_mod.OutputTokenMask = .{},
+    suppressed_logit: f32 = config_mod.OutputTokenMask.suppressed_logit,
 };
 
 pub const LmHeadTopkFromTilesStatsHint8Params = extern struct {
@@ -172,8 +180,8 @@ comptime {
     std.debug.assert(@sizeOf(ConvertHint8Params) == 16);
     std.debug.assert(@sizeOf(LinearHint8Params) == 32);
     std.debug.assert(@sizeOf(StackedHint8Params) == 64);
-    std.debug.assert(@sizeOf(LmHeadArgmaxHint8Params) == 32);
-    std.debug.assert(@sizeOf(LmHeadTopkStatsHint8Params) == 32);
+    std.debug.assert(@sizeOf(LmHeadArgmaxHint8Params) == 44);
+    std.debug.assert(@sizeOf(LmHeadTopkStatsHint8Params) == 44);
     std.debug.assert(@sizeOf(LmHeadTopkFromTilesStatsHint8Params) == 32);
     std.debug.assert(@sizeOf(VisionLnFwhtParams) == 32);
     std.debug.assert(@sizeOf(VisionQkvRopeParams) == 32);
@@ -743,7 +751,8 @@ pub const Hint8KernelLib = struct {
     matmul_i8_dualfp16_nax_b256_stacked4_16x32_sg4_f32: ?Pipeline = null,
     matmul_i8_dualfp16_nax_b256_stacked4_16x32_sg4_bf16out: ?Pipeline = null,
 
-    // m = 9..16 FP16-in NAX
+    // m = 9..32 FP16-in NAX
+    matmul_i8_hint8_pc_f16in_32x32_sg4: ?Pipeline = null,
     matmul_i8_hint8_pc_f16in_16x32_sg8_f32: ?Pipeline = null,
     matmul_i8_hint8_pc_f16in_16x32_sg8_bf16out: ?Pipeline = null,
     matmul_i8_hint8_pc_f16in_16x32_sg4_f32: ?Pipeline = null,
@@ -757,7 +766,7 @@ pub const Hint8KernelLib = struct {
     matmul_i8_hint8_b256_f16in_stacked4_16x32_sg4_f32: ?Pipeline = null,
     matmul_i8_hint8_b256_f16in_stacked4_16x32_sg4_bf16out: ?Pipeline = null,
 
-    // m >= 17 Prefill W8A8 NAX
+    // Prefill W8A8 NAX (B256 above 16 rows, per-channel above 32).
     matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_f32: ?Pipeline = null,
     matmul_i8_w8a8_nax_pc_prefill_128x128_sg8_bf16out: ?Pipeline = null,
     matmul_i8_w8a8_nax_pc_layouts_64x128_sg4_f32: ?Pipeline = null,
@@ -861,6 +870,7 @@ pub const Hint8KernelLib = struct {
             .{ .fn_name = "matmul_i8_dualfp16_nax_b256_stacked4_16x32_sg4_bf16out", .dst_opt = &self.matmul_i8_dualfp16_nax_b256_stacked4_16x32_sg4_bf16out, .enabled = hw_nax, .options = opt_128 },
             .{ .fn_name = "matmul_i8_hint8_pc_f16in_16x32_sg8_f32", .dst_opt = &self.matmul_i8_hint8_pc_f16in_16x32_sg8_f32, .enabled = hw_nax, .options = opt_256 },
             .{ .fn_name = "matmul_i8_hint8_pc_f16in_16x32_sg8_bf16out", .dst_opt = &self.matmul_i8_hint8_pc_f16in_16x32_sg8_bf16out, .enabled = hw_nax, .options = opt_256 },
+            .{ .fn_name = "matmul_i8_hint8_pc_f16in_32x32_sg4", .dst_opt = &self.matmul_i8_hint8_pc_f16in_32x32_sg4, .enabled = hw_nax, .options = opt_128 },
             .{ .fn_name = "matmul_i8_hint8_pc_f16in_16x32_sg4_f32", .dst_opt = &self.matmul_i8_hint8_pc_f16in_16x32_sg4_f32, .enabled = hw_nax, .options = opt_128 },
             .{ .fn_name = "matmul_i8_hint8_pc_f16in_16x32_sg4_bf16out", .dst_opt = &self.matmul_i8_hint8_pc_f16in_16x32_sg4_bf16out, .enabled = hw_nax, .options = opt_128 },
             .{ .fn_name = "matmul_i8_hint8_b256_f16in_16x32_sg4_f32", .dst_opt = &self.matmul_i8_hint8_b256_f16in_16x32_sg4_f32, .enabled = hw_nax, .options = opt_128 },
@@ -948,6 +958,7 @@ pub const Hint8KernelLib = struct {
         if (self.matmul_i8_dualfp16_nax_b256_stacked4_16x32_sg4_bf16out) |*p| p.deinit();
         if (self.matmul_i8_hint8_pc_f16in_16x32_sg8_f32) |*p| p.deinit();
         if (self.matmul_i8_hint8_pc_f16in_16x32_sg8_bf16out) |*p| p.deinit();
+        if (self.matmul_i8_hint8_pc_f16in_32x32_sg4) |*p| p.deinit();
         if (self.matmul_i8_hint8_pc_f16in_16x32_sg4_f32) |*p| p.deinit();
         if (self.matmul_i8_hint8_pc_f16in_16x32_sg4_bf16out) |*p| p.deinit();
         if (self.matmul_i8_hint8_b256_f16in_16x32_sg4_f32) |*p| p.deinit();
@@ -1179,11 +1190,11 @@ pub const Hint8KernelLib = struct {
         }
     }
 
-    /// 3-regime auto activation prep matching `encodeHint8Linear` / `encodeHint8Stacked`:
+    /// Auto activation prep matching `encodeHint8Linear` / `encodeHint8Stacked`:
     /// - `m == 1` (or non-NAX): rotate -> F32 `[m, k]`
     /// - `m == 2..8` (NAX): rotate + Dual-FP16 -> `half [2*m, k]`
-    /// - `m == 9..16` (NAX): rotate -> `half [m, k]`
-    /// - `m >= 17` (NAX): rotate + INT8 quant -> `int8 [m, k]` + `f32` scales
+    /// - `m == 9..32` PC or `9..16` B256 (NAX): rotate -> `half [m, k]`
+    /// - Larger chunks (NAX): rotate + INT8 quant -> `int8 [m, k]` + `f32` scales
     pub fn encodePrepActAuto(
         self: *const Hint8KernelLib,
         enc: *ComputeEncoder,
@@ -1203,11 +1214,16 @@ pub const Hint8KernelLib = struct {
             self.encodeRotateToF32(enc, src_buf, src_off, src_is_bf16, dst_act_buf, dst_act_off, m, k, seed);
         } else if (m <= 8) {
             self.encodeRotateToDualFp16(enc, src_buf, src_off, src_is_bf16, dst_act_buf, dst_act_off, m, k, seed);
-        } else if (m <= 16) {
+        } else if (m <= 16 or self.useF16M32(m, is_per_channel)) {
             self.encodeRotateToF16(enc, src_buf, src_off, src_is_bf16, dst_act_buf, dst_act_off, m, k, seed);
         } else {
             self.encodeFwhtQuantizeI8(enc, src_buf, src_off, src_is_bf16, dst_act_buf, dst_act_off, dst_scales_buf, dst_scales_off, m, k, is_per_channel, seed);
         }
+    }
+
+    pub fn useF16M32(self: *const Hint8KernelLib, m: u32, per_channel: bool) bool {
+        return per_channel and m > 16 and m <= 32 and self.supports_nax and
+            self.matmul_i8_hint8_pc_f16in_32x32_sg4 != null;
     }
 
     // ---- High-M Vision / Prefill HINT8-PC W8A8 NAX Encoder with Fused BF16 Bias + Exact GELU ----
@@ -1737,7 +1753,47 @@ pub const Hint8KernelLib = struct {
         );
     }
 
-    // ---- 3-Regime Auto Linear & Stacked Encoders (using prepped activation from `encodePrepActAuto`) ----
+    fn encodeF16M32(
+        self: *const Hint8KernelLib,
+        enc: *ComputeEncoder,
+        act_buf: *const Buffer,
+        act_off: u64,
+        bank: Hint8BankView,
+        outs: [4]BufSlice,
+        out_is_bf16: bool,
+        m: u32,
+        padded: bool,
+        contiguous_out: bool,
+        softcap: f32,
+    ) void {
+        const padded_m32 = padded and act_off + 32 * bank.cols * @sizeOf(f16) <= act_buf.logical_bytes;
+        var p = StackedHint8Params{
+            .m = m,
+            .k = @intCast(bank.cols),
+            .num_blocks = @intCast(bank.numBlocks()),
+            .num_slices = @intCast(bank.num_slices),
+            .slice_rows = @splat(0),
+            .scale_offsets = bank.scale_elem_offsets,
+            .flags = @as(u32, @intFromBool(contiguous_out)) | (@as(u32, @intFromBool(padded_m32)) << 1) | (@as(u32, @intFromBool(out_is_bf16)) << 2),
+            .softcap = softcap,
+        };
+        for (0..bank.num_slices) |i| p.slice_rows[i] = @intCast(bank.slice_rows[i]);
+        enc.dispatchThreadgroupsFast(
+            &self.matmul_i8_hint8_pc_f16in_32x32_sg4.?,
+            .{ (bank.totalRows() + 31) / 32, 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                .{ .buffer = act_buf, .offset = act_off, .index = 0 },
+                .{ .buffer = bank.weights, .offset = bank.weights_off, .index = 1 },
+                .{ .buffer = bank.scales, .offset = bank.scales_off, .index = 2 },
+                .{ .buffer = outs[0].buf, .offset = outs[0].offset, .index = 3 },
+                .{ .buffer = outs[1].buf, .offset = outs[1].offset, .index = 4 },
+                .{ .buffer = outs[2].buf, .offset = outs[2].offset, .index = 5 },
+                .{ .buffer = outs[3].buf, .offset = outs[3].offset, .index = 6 },
+            },
+            &.{BytesBinding.fromValue(StackedHint8Params, &p, 7)},
+        );
+    }
 
     pub fn encodeHint8Linear(
         self: *const Hint8KernelLib,
@@ -1817,7 +1873,21 @@ pub const Hint8KernelLib = struct {
             return;
         }
 
-        // m >= 17: Prefill W8A8 NAX
+        if (self.useF16M32(m, mat.is_per_channel)) {
+            const out = BufSlice{ .buf = out_buf, .offset = out_off };
+            self.encodeF16M32(enc, act_buf, act_off, .{
+                .weights = mat.weights,
+                .weights_off = mat.weights_off,
+                .scales = mat.scales,
+                .scales_off = mat.scales_off,
+                .num_slices = 1,
+                .cols = mat.cols,
+                .slice_rows = .{ mat.rows, 0, 0, 0 },
+            }, @splat(out), out_is_bf16, m, x_padded_m16, true, softcap);
+            return;
+        }
+
+        // Prefill W8A8 NAX
         const p = LinearHint8Params{ .m = m, .n = n, .k = k, .num_blocks = nb, .seed = mat.seed, .softcap = softcap };
         const bufs = [_]BufferBinding{
             .{ .buffer = act_buf, .offset = act_off, .index = 0 },
@@ -1945,7 +2015,12 @@ pub const Hint8KernelLib = struct {
             return;
         }
 
-        // m >= 17: Prefill W8A8 NAX Stacked4
+        if (self.useF16M32(m, bank.is_per_channel)) {
+            self.encodeF16M32(enc, act_buf, act_off, bank, outs, out_is_bf16, m, x_padded_m16, contiguous_out, 0);
+            return;
+        }
+
+        // Prefill W8A8 NAX Stacked4
         const p = StackedHint8Params{
             .m = m,
             .k = k,

@@ -1135,6 +1135,143 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
 
+test "Qwen4 HINT8 converters include wide tails in row scales and round half ties to even" {
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    var kernels = try qwen4.Qwen4KernelLib.init(&device);
+    defer kernels.deinit();
+    const bs = metal.BufferSlice.whole;
+    const rows = 3;
+    const cols = 33 * 256;
+    const elems = cols * rows;
+    var bf16 = try device.allocShared(elems * 2);
+    defer bf16.deinit();
+    var weights = try device.allocShared(elems);
+    defer weights.deinit();
+    var scales = try device.allocShared(elems / 64 * 2);
+    defer scales.deinit();
+    var biases = try device.allocShared(elems / 64 * 2);
+    defer biases.deinit();
+    var out = try device.allocShared(elems);
+    defer out.deinit();
+    var out_scales = try device.allocShared(rows * 4);
+    defer out_scales.deinit();
+
+    const raw = try testing.allocator.alloc(f32, elems);
+    defer testing.allocator.free(raw);
+    const bytes = try weights.asSliceMut(u8);
+    @memset(bytes, 0);
+    bytes[0] = 1;
+    bytes[cols] = 3;
+    bytes[cols - 1] = 254;
+    bytes[2 * cols - 1] = 254;
+    @memset(try scales.asSliceMut(u16), qwen4.config.f32ToBf16(1));
+    @memset(try biases.asSliceMut(u16), 0);
+    for (bytes, raw, try bf16.asSliceMut(u16)) |byte, *v, *b| {
+        v.* = @floatFromInt(byte);
+        b.* = qwen4.config.f32ToBf16(v.*);
+    }
+    var expected = try qwen4.Hint8HostMatrix.quantizeFromF32(testing.allocator, raw, 1, rows, cols);
+    defer expected.deinit(testing.allocator);
+    try testing.expectEqual(@as(i8, 0), expected.weight[0]);
+    try testing.expectEqual(@as(u8, 2), @abs(expected.weight[cols]));
+    try testing.expectEqual(@as(u8, 127), @abs(expected.weight[cols - 1]));
+    for ([_]bool{ true, false }) |affine| {
+        @memset(try out.asSliceMut(i8), -128);
+        @memset(try out_scales.asSliceMut(f32), -1);
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoder();
+            defer enc.end();
+            if (affine) {
+                try kernels.encodeConvertA8G64ToHint8(&enc, bs(&weights), bs(&scales), bs(&biases), bs(&out), bs(&out_scales), 1, rows, cols);
+            } else {
+                try kernels.encodeConvertBf16ToHint8(&enc, bs(&bf16), bs(&out), bs(&out_scales), 1, rows, cols);
+            }
+        }
+        _ = try cmd.commitAndWait(null, "qwen4_hint8_wide_row");
+        try testing.expectEqualSlices(i8, expected.weight, try out.asSliceConst(i8));
+        try testing.expectEqualSlices(f32, expected.scales, try out_scales.asSliceConst(f32));
+    }
+
+    var x = try device.allocShared(elems * 4);
+    defer x.deinit();
+    var gate = try device.allocShared(elems * 4);
+    defer gate.deinit();
+    var norm = try device.allocShared(128 * 4);
+    defer norm.deinit();
+    @memset(try gate.asSliceMut(f32), 0);
+    @memset(try norm.asSliceMut(f32), 1);
+    const values = try x.asSliceMut(f32);
+    @memset(values, 0);
+    for (elems - 256..elems) |i| {
+        values[i] = metal.int8_kernels.hadamardSignF32(@intCast(i % cols), qwen4.config.HINT8_SEED);
+    }
+    for ([_]bool{ true, false }) |gdn| {
+        @memset(try out.asSliceMut(i8), -128);
+        @memset(try out_scales.asSliceMut(f32), -1);
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoder();
+            defer enc.end();
+            if (gdn) {
+                try kernels.encodeGdnNormGateFwhtI8Pc(&enc, bs(&x), bs(&gate), bs(&norm), bs(&out), bs(&out_scales), rows, cols, 1, 1e-6);
+            } else {
+                try kernels.encodeAttnSigmoidGateFwhtI8(&enc, bs(&x), bs(&gate), bs(&out), bs(&out_scales), rows, cols);
+            }
+        }
+        _ = try cmd.commitAndWait(null, "qwen4_hint8_wide_activation");
+        for (try out.asSliceConst(i8), 0..) |v, i| try testing.expectEqual(@as(i8, if (i == elems - 256) 127 else 0), v);
+        try testing.expectApproxEqAbs(@as(f32, 8.0 / 127.0), (try out_scales.asSliceConst(f32))[rows - 1], 1e-6);
+    }
+}
+
+test "Qwen4 HINT8 Dual-FP16 preserves signed coherent FWHT peaks in the shared down projection" {
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    var kernels = try qwen4.Qwen4KernelLib.init(&device);
+    defer kernels.deinit();
+    if (!kernels.has_nax) return error.SkipZigTest;
+    const bs = metal.BufferSlice.whole;
+    const k = 512;
+    const d = 32;
+    const seed = qwen4.config.HINT8_SEED;
+    const amplitudes = [_]f32{ 4096, -4096, 65504, -65504, 10000.25, 1.125, -0.5, 60000.25 };
+    const m = amplitudes.len;
+    var x = try device.allocShared(m * k * 4);
+    defer x.deinit();
+    var dual = try device.allocShared(16 * k * 2);
+    defer dual.deinit();
+    var gate = try device.allocShared(m * 4);
+    defer gate.deinit();
+    var w = try device.allocShared(d * k);
+    defer w.deinit();
+    var s = try device.allocShared(d * 4);
+    defer s.deinit();
+    var out = try device.allocShared(m * d * 4);
+    defer out.deinit();
+    for (try x.asSliceMut(f32), 0..) |*v, i| {
+        v.* = amplitudes[i / k] * metal.int8_kernels.hadamardSignF32(@intCast(i % k), seed);
+    }
+    @memset(try gate.asSliceMut(f32), 1);
+    @memset(try w.asSliceMut(i8), 1);
+    @memset(try s.asSliceMut(f32), 0.5);
+    var cmd = try device.beginCommandBuffer();
+    defer cmd.deinit();
+    {
+        var enc = try cmd.beginComputeEncoder();
+        defer enc.end();
+        try kernels.encodeRotateHint8B256DualFp16(&enc, bs(&x), bs(&dual), m, k, seed);
+        enc.memoryBarrier();
+        try kernels.encodeSharedDownDualFp16Nax(&enc, bs(&dual), bs(&gate), bs(&w), bs(&s), bs(&out), m, d, k);
+    }
+    _ = try cmd.commitAndWait(null, "qwen4_hint8_dual_range");
+    for (try dual.asSliceConst(f16)) |part| try testing.expect(std.math.isFinite(part));
+    for (try out.asSliceConst(f32), 0..) |v, i| try testing.expectEqual(amplitudes[i / d] * 16, v);
+}
+
 test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HINT4L rejection, M=1/2/4/8 dedup, & M=128 W8A8 NAX (0 leaks)" {
     const allocator = testing.allocator;
     const io = testing.io;
@@ -2501,7 +2638,7 @@ test "QWEN4-11: Prefill Acceleration Parity (BQ=4 QSA Block-Union NAX, Group-64 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
 
-test "QWEN4-12: Part B M=1,2,3,4,5,8 Verify Cliff Fix Parity & Ping-Pong Rollback (hd128 GDN + 32-lane Parallel Dedup + Small-M SwiGLU, 0 leaks)" {
+test "QWEN4-12: HINT8 verification, greedy selection and rollback across M=1..16" {
     const allocator = testing.allocator;
 
     var device = metal.Device.initDefault() catch return error.SkipZigTest;
@@ -2575,15 +2712,14 @@ test "QWEN4-12: Part B M=1,2,3,4,5,8 Verify Cliff Fix Parity & Ping-Pong Rollbac
         var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
             .max_seq = 256,
             .max_prefill_chunk = 32,
-            .max_verify_tokens = 8,
+            .max_verify_tokens = 16,
             .kv_precision = .f32,
             .use_wy64_prefill = false,
         });
         defer gpu.deinit();
 
-        // Dedicated per-M exact parity vs CPU oracle for M = 1, 2, 3, 4, 5, 8 (fresh warmup per M so zero drift!)
-        const all_toks = [_]u32{ 7, 14, 21, 28, 35, 42, 49, 56 };
-        for ([_]usize{ 1, 2, 3, 4, 5, 8 }) |m| {
+        const all_toks = [_]u32{ 7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112 };
+        for ([_]usize{ 1, 2, 3, 4, 5, 8, 9, 16 }) |m| {
             cpu.reset();
             try gpu.reset();
             for ([_]u32{ 4, 9, 15, 22 }) |t| {
@@ -2595,10 +2731,22 @@ test "QWEN4-12: Part B M=1,2,3,4,5,8 Verify Cliff Fix Parity & Ping-Pong Rollbac
             const min_cos: f64 = if (m <= small_m_limit) 0.9999 else 0.995;
 
             try gpu.snapshotState();
+            var greedy: [16]u32 = undefined;
+            @memcpy(greedy[0..m], try gpu.verifyDraftTokensGreedy(batch));
+            if (m == 2) {
+                // The two-step path commits the first token into the active state.
+                try gpu.restoreStateTo(1);
+                try gpu.reset();
+                for ([_]u32{ 4, 9, 15, 22 }) |t| _ = try gpu.decodeStep(t);
+            } else {
+                try gpu.restoreStateTo(0);
+            }
+            try gpu.snapshotState();
             const vl = try gpu.verifyDraftTokens(batch);
             for (batch, 0..) |bt, ri| {
                 const cr = try cpu.decodeStep(bt);
                 const gr = vl[ri * cfg.vocab_size ..][0..cfg.vocab_size];
+                try testing.expectEqual(argmaxF32(gr), greedy[ri]);
                 const cos = cosineSimilarity(cr, gr);
                 if (cos < min_cos) {
                     std.debug.print("\n[QWEN4-12 DEBUG] M={d} row={d} cos={d:.6} diff={d:.6}\n", .{ m, ri, cos, maxAbsDiff(cr, gr) });
@@ -3888,6 +4036,27 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             const dn_dir = try b_dn_dir.asSliceConst(u16);
             const dn_ind = try b_dn_ind.asSliceConst(u16);
             try testing.expectEqualSlices(u16, dn_dir, dn_ind);
+
+            // Repeat the first 16 input rows in a partial second tile of the same expert.
+            const sxi = try b_sxi.asSliceMut(i8);
+            const sxs = try b_sxs.asSliceMut(f32);
+            @memcpy(sxi[32 * d .. 48 * d], sxi[0 .. 16 * d]);
+            @memcpy(sxs[32..48], sxs[0..16]);
+            @memcpy((try b_off_dir.asSliceMut(u32))[0..3], &[_]u32{ 0, 48, 2 });
+            @memcpy((try b_wl_dir.asSliceMut(u32))[0..4], &[_]u32{ 0, 0, 0, 32 });
+            var repeat = try device.beginCommandBuffer();
+            defer repeat.deinit();
+            {
+                var enc = try repeat.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeMoeGroupedGateUpSiluFwhtI8W8A8Nax(&enc, bs(&b_sxi), bs(&b_sxs), bs(&b_off_dir), bs(&b_wl_dir), bs(&b_gw), bs(&b_gs), bs(&b_uw), bs(&b_us), bs(&b_ai_dir), bs(&b_as_dir), 48, d, moe_ff, 1, 1);
+                enc.memoryBarrier();
+                try q4_k.encodeMoeGroupedDownW8A8Nax(&enc, bs(&b_ai_dir), bs(&b_as_dir), bs(&b_off_dir), bs(&b_wl_dir), bs(&b_dw), bs(&b_ds), bs(&b_dn_dir), 48, d, moe_ff, 1, 1);
+            }
+            _ = try repeat.commitAndWait(null, "qwen4_hybrid_moe_parity");
+            try testing.expectEqualSlices(i8, ai_dir[0 .. 16 * moe_ff], ai_dir[32 * moe_ff .. 48 * moe_ff]);
+            try testing.expectEqualSlices(f32, as_dir[0..16], as_dir[32..48]);
+            try testing.expectEqualSlices(u16, dn_dir[0 .. 16 * d], dn_dir[32 * d .. 48 * d]);
         }
 
         // 2. In-Place `encodeGdnCommitReplay` (`curSsm -> curSsm`, halves replay SLC footprint 120 -> 60 MB)

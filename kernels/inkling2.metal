@@ -3104,12 +3104,34 @@ kernel void bf16_gemm_gelu_f32(
 // Wave-2 Fused BF16 Unembed + GPU Argmax (2-Stage, Zero Logits Store, Skips Softcap)
 // ============================================================================
 
+struct OutputTokenMask {
+    uint start;
+    uint blocked[2];
+};
+
+static inline bool output_allowed(uint tok, constant OutputTokenMask& mask) {
+    const uint i = tok - mask.start;
+    return i >= 64u || ((mask.blocked[i >> 5] >> (i & 31u)) & 1u) == 0u;
+}
+
+static inline void consider_output(float value, uint tok, constant OutputTokenMask& mask,
+                                   thread float& best_v, thread uint& best_id, thread uint& nf) {
+    if (!output_allowed(tok, mask)) return;
+    if (is_nonfinite_bits(value)) {
+        nf = 1u;
+    } else if (value > best_v || (value == best_v && tok < best_id)) {
+        best_v = value;
+        best_id = tok;
+    }
+}
+
 struct UnembedArgmaxParams {
     uint m;
     uint vocab_size;
     uint k;
     uint num_tgs_per_row;
     uint out_tok_offset; // write stage2 token ID into out_ids[out_tok_offset + tok]
+    OutputTokenMask mask;
 };
 
 // Stage 1: Each TG covers `ROWS_PER_TG = 64` vocab rows and emits 1 partial (val, id, flag) per token.
@@ -3181,16 +3203,8 @@ kernel void bf16_unembed_argmax_stage1(
             uint nf = 0u;
             uint c0 = lane;
             uint c1 = lane + 32u;
-            if (c0 < n_valid) {
-                float v0 = xs[t * 64u + c0];
-                if (is_nonfinite_bits(v0)) { nf = 1u; }
-                else { bv = v0; bi = uint(n0) + c0; }
-            }
-            if (c1 < n_valid) {
-                float v1 = xs[t * 64u + c1];
-                if (is_nonfinite_bits(v1)) { nf = 1u; }
-                else if (v1 > bv || (v1 == bv && (uint(n0) + c1) < bi)) { bv = v1; bi = uint(n0) + c1; }
-            }
+            if (c0 < n_valid) consider_output(xs[t * 64u + c0], uint(n0) + c0, p.mask, bv, bi, nf);
+            if (c1 < n_valid) consider_output(xs[t * 64u + c1], uint(n0) + c1, p.mask, bv, bi, nf);
             float smax = simd_max(bv);
             uint sid = simd_min((bv == smax) ? bi : 0xFFFFFFFFu);
             uint snf = simd_or(nf);
@@ -3248,10 +3262,8 @@ kernel void bf16_unembed_argmax_stage1(
             float sum0 = simd_sum((sa.x + sa.y) + (sa.z + sa.w));
             float sum1 = simd_sum((sb.x + sb.y) + (sb.z + sb.w));
             if (lane == 0u) {
-                if (is_nonfinite_bits(sum0)) { nf = 1u; }
-                else if (sum0 > best_v || (sum0 == best_v && r0 < best_id)) { best_v = sum0; best_id = r0; }
-                if (is_nonfinite_bits(sum1)) { nf = 1u; }
-                else if (sum1 > best_v || (sum1 == best_v && r1 < best_id)) { best_v = sum1; best_id = r1; }
+                consider_output(sum0, r0, p.mask, best_v, best_id, nf);
+                consider_output(sum1, r1, p.mask, best_v, best_id, nf);
             }
         }
     } else {
@@ -3279,14 +3291,7 @@ kernel void bf16_unembed_argmax_stage1(
                 }
             }
             float sum = simd_sum(acc);
-            if (lane == 0u) {
-                if (is_nonfinite_bits(sum)) {
-                    nf = 1u;
-                } else if (sum > best_v || (sum == best_v && row < best_id)) {
-                    best_v = sum;
-                    best_id = row;
-                }
-            }
+            if (lane == 0u) consider_output(sum, row, p.mask, best_v, best_id, nf);
         }
     }
 
@@ -3411,10 +3416,7 @@ kernel void bf16_unembed_argmax_stage1_bf16(
         uint  bi0=0xFFFFFFFFu,bi1=0xFFFFFFFFu,bi2=0xFFFFFFFFu,bi3=0xFFFFFFFFu,bi4=0xFFFFFFFFu,bi5=0xFFFFFFFFu,bi6=0xFFFFFFFFu,bi7=0xFFFFFFFFu;
         uint  nf0=0u,nf1=0u,nf2=0u,nf3=0u,nf4=0u,nf5=0u,nf6=0u,nf7=0u;
 
-        #define U_UPD(SUM, ROW, BV, BI, NF) { \
-            if (is_nonfinite_bits(SUM)) { NF = 1u; } \
-            else if ((SUM) > (BV) || ((SUM) == (BV) && (ROW) < (BI))) { BV = (SUM); BI = (ROW); } \
-        }
+        #define U_UPD(SUM, ROW, BV, BI, NF) consider_output(SUM, ROW, p.mask, BV, BI, NF)
         #define U_STEP(T, A, B, J, W0A, W0B, W1A, W1B) { \
             uint4 xr = *reinterpret_cast<device const uint4*>(x_bf16 + ulong(T) * p.k + (J)); \
             float4 xa = float4(as_type<bfloat4>(xr.xy)), xb = float4(as_type<bfloat4>(xr.zw)); \
@@ -3563,10 +3565,7 @@ kernel void bf16_unembed_argmax_stage1_bf16(
             uint4 xr = *reinterpret_cast<device const uint4*>(x_bf16 + ulong(T) * p.k + (J)); \
             A += dot(float4(as_type<bfloat4>(xr.xy)), WA) + dot(float4(as_type<bfloat4>(xr.zw)), WB); \
         }
-        #define U1_UPD(T, SUM, ROW) { \
-            if (is_nonfinite_bits(SUM)) { nf[T] = 1u; } \
-            else if ((SUM) > bv[T] || ((SUM) == bv[T] && (ROW) < bi[T])) { bv[T] = (SUM); bi[T] = (ROW); } \
-        }
+        #define U1_UPD(T, SUM, ROW) consider_output(SUM, ROW, p.mask, bv[T], bi[T], nf[T])
 
         uint t9 = min(9u, m - 1u), t10 = min(10u, m - 1u), t11 = min(11u, m - 1u);
         uint t12 = min(12u, m - 1u), t13 = min(13u, m - 1u), t14 = min(14u, m - 1u), t15 = min(15u, m - 1u);
@@ -3661,16 +3660,8 @@ kernel void bf16_unembed_argmax_stage1_bf16(
         uint nf = 0u;
         uint c0 = lane;
         uint c1 = lane + 32u;
-        if (c0 < n_valid) {
-            float v0 = xs[t * 64u + c0];
-            if (is_nonfinite_bits(v0)) { nf = 1u; }
-            else { bv = v0; bi = n0 + c0; }
-        }
-        if (c1 < n_valid) {
-            float v1 = xs[t * 64u + c1];
-            if (is_nonfinite_bits(v1)) { nf = 1u; }
-            else if (v1 > bv || (v1 == bv && (n0 + c1) < bi)) { bv = v1; bi = n0 + c1; }
-        }
+        if (c0 < n_valid) consider_output(xs[t * 64u + c0], n0 + c0, p.mask, bv, bi, nf);
+        if (c1 < n_valid) consider_output(xs[t * 64u + c1], n0 + c1, p.mask, bv, bi, nf);
         float smax = simd_max(bv);
         uint sid = simd_min((bv == smax) ? bi : 0xFFFFFFFFu);
         uint snf = simd_or(nf);
@@ -3853,14 +3844,10 @@ kernel void q4_0_unembed_argmax_stage1(
             float sum2 = simd_sum(acc2);
             float sum3 = simd_sum(acc3);
             if (lane == 0u) {
-                if (is_nonfinite_bits(sum0)) { nf = 1u; }
-                else if (sum0 > best_v || (sum0 == best_v && r0 < best_id)) { best_v = sum0; best_id = r0; }
-                if (is_nonfinite_bits(sum1)) { nf = 1u; }
-                else if (sum1 > best_v || (sum1 == best_v && r1 < best_id)) { best_v = sum1; best_id = r1; }
-                if (is_nonfinite_bits(sum2)) { nf = 1u; }
-                else if (sum2 > best_v || (sum2 == best_v && r2 < best_id)) { best_v = sum2; best_id = r2; }
-                if (is_nonfinite_bits(sum3)) { nf = 1u; }
-                else if (sum3 > best_v || (sum3 == best_v && r3 < best_id)) { best_v = sum3; best_id = r3; }
+                consider_output(sum0, r0, p.mask, best_v, best_id, nf);
+                consider_output(sum1, r1, p.mask, best_v, best_id, nf);
+                consider_output(sum2, r2, p.mask, best_v, best_id, nf);
+                consider_output(sum3, r3, p.mask, best_v, best_id, nf);
             }
         }
         #undef Q4_SWAR_DOT
@@ -3895,10 +3882,7 @@ kernel void q4_0_unembed_argmax_stage1(
                 acc0 = fma(d0 + xb, float(s0[g]), acc0);
             }
             float sum0 = simd_sum(acc0);
-            if (lane == 0u) {
-                if (is_nonfinite_bits(sum0)) { nf = 1u; }
-                else if (sum0 > best_v || (sum0 == best_v && row < best_id)) { best_v = sum0; best_id = row; }
-            }
+            if (lane == 0u) consider_output(sum0, row, p.mask, best_v, best_id, nf);
         }
     }
 
@@ -5067,7 +5051,43 @@ struct MoeChunkMeta {
     uint _pad;
 };
 
-// Groups `m * top_k` token-expert pairs by `expert_id` into load-balanced chunks of <= 8 tokens,
+// Different chunk sizes use different dot precisions. Emit pairs in input order so the same
+// token always lands in the same chunk, independent of SIMD-group scheduling.
+static inline void moe_scatter_ordered(
+    device const uint* expert_ids,
+    device uint* sorted_mt,
+    threadgroup atomic_uint* masks,
+    uint total_pairs,
+    uint num_experts,
+    uint tid,
+    uint dst
+) {
+    for (uint base = 0u; base < total_pairs; base += 256u) {
+        const uint count = min(256u, total_pairs - base);
+        const uint words = (count + 31u) >> 5;
+        if (tid < num_experts) {
+            for (uint w = 0u; w < words; ++w) atomic_store_explicit(&masks[w * 256u + tid], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < count) {
+            const uint e = expert_ids[base + tid];
+            if (e < num_experts) atomic_fetch_or_explicit(&masks[(tid >> 5) * 256u + e], 1u << (tid & 31u), memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < num_experts) {
+            for (uint w = 0u; w < words; ++w) {
+                uint bits = atomic_load_explicit(&masks[w * 256u + tid], memory_order_relaxed);
+                while (bits != 0u) {
+                    sorted_mt[dst++] = base + w * 32u + ctz(bits);
+                    bits &= bits - 1u;
+                }
+            }
+        }
+        if (base + count < total_pairs) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Groups `m * top_k` token-expert pairs by `expert_id` into load-balanced chunks of <= 32 tokens,
 // writing Metal indirect dispatch arguments `{n_tiles, num_chunks, 1}` for w13 and w2.
 // Grid: tg_grid = (1, 1, 1), tg = (256, 1, 1). Supports num_experts <= 256.
 kernel void moe_group_tokens(
@@ -5083,6 +5103,7 @@ kernel void moe_group_tokens(
     threadgroup uint tg_offsets[256];
     threadgroup uint tg_chunk_offsets[256];
     threadgroup uint tg_total_chunks;
+    threadgroup atomic_uint masks[8 * 256];
 
     uint total_pairs = p.m * p.top_k;
     if (tid < 256u) {
@@ -5109,7 +5130,6 @@ kernel void moe_group_tokens(
             tg_chunk_offsets[e] = coff;
             off += c;
             coff += (c + 31u) >> 5;
-            atomic_store_explicit(&tg_counts[e], 0u, memory_order_relaxed);
         }
         tg_total_chunks = coff;
         indirect_w13[0] = (p.w13_n_tiles + 7u) >> 3;  // ceil(inter / 32) NAX tiles (64 w13 rows/TG)
@@ -5121,15 +5141,8 @@ kernel void moe_group_tokens(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Scatter sorted_mt by expert
-    for (uint mt = tid; mt < total_pairs; mt += 256u) {
-        uint e = expert_ids[mt];
-        if (e < p.num_experts) {
-            uint pos = tg_offsets[e] + atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
-            sorted_mt[pos] = mt;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    moe_scatter_ordered(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid,
+                        tid < p.num_experts ? tg_offsets[tid] : 0u);
 
     // Emit chunk metadata (each expert e emits ceil(count/32) chunks of up to 32 tokens)
     if (tid < p.num_experts) {
@@ -5169,6 +5182,7 @@ kernel void moe_group_tokens_split(
     threadgroup uint tg_offsets[256];
     threadgroup uint tg_lo_offsets[256];
     threadgroup uint tg_hi_offsets[256];
+    threadgroup atomic_uint masks[8 * 256];
 
     uint total_pairs = p.m * p.top_k;
     if (tid < 256u) atomic_store_explicit(&tg_counts[tid], 0u, memory_order_relaxed);
@@ -5195,7 +5209,6 @@ kernel void moe_group_tokens_split(
             } else if (c >= 4u) {
                 hi_off += (c + 31u) >> 5;
             }
-            atomic_store_explicit(&tg_counts[e], 0u, memory_order_relaxed);
         }
         // LO indirect grids (+0 bytes): 4-row/TG high-occupancy
         indirect_w13[0] = p.w13_n_tiles;
@@ -5218,14 +5231,8 @@ kernel void moe_group_tokens_split(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint mt = tid; mt < total_pairs; mt += 256u) {
-        uint e = expert_ids[mt];
-        if (e < p.num_experts) {
-            uint pos = tg_offsets[e] + atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
-            sorted_mt[pos] = mt;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    moe_scatter_ordered(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid,
+                        tid < p.num_experts ? tg_offsets[tid] : 0u);
 
     if (tid < p.num_experts) {
         uint c = atomic_load_explicit(&tg_counts[tid], memory_order_relaxed);
@@ -6018,7 +6025,7 @@ kernel void moe_group_tokens_v8(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup atomic_uint tg_counts[256];
-    threadgroup uint tg_offsets[256];
+    threadgroup atomic_uint masks[8 * 256];
     threadgroup uint tg_b_off[4][256];
 
     uint total_pairs = p.m * p.top_k;
@@ -6063,18 +6070,18 @@ kernel void moe_group_tokens_v8(
         tot0 += sg_b[0][s]; tot1 += sg_b[1][s]; tot2 += sg_b[2][s]; tot3 += sg_b[3][s];
     }
 
+    uint base = 0u;
     if (tid < p.num_experts) {
         uint base_off = 0u, bo0 = 0u, bo1 = 0u, bo2 = 0u, bo3 = 0u;
         for (uint s = 0u; s < sg; ++s) {
             base_off += sg_off[s];
             bo0 += sg_b[0][s]; bo1 += sg_b[1][s]; bo2 += sg_b[2][s]; bo3 += sg_b[3][s];
         }
-        tg_offsets[tid] = base_off + p_off;
+        base = base_off + p_off;
         tg_b_off[0][tid] = bo0 + pb0;
         tg_b_off[1][tid] = tot0 + bo1 + pb1;
         tg_b_off[2][tid] = tot0 + tot1 + bo2 + pb2;
         tg_b_off[3][tid] = tot0 + tot1 + tot2 + bo3 + pb3;
-        atomic_store_explicit(&tg_counts[tid], 0u, memory_order_relaxed);
     }
     if (tid == 0u) {
         uint total_ch = tot0 + tot1 + tot2 + tot3;
@@ -6085,19 +6092,9 @@ kernel void moe_group_tokens_v8(
         indirect_w2[1] = total_ch;
         indirect_w2[2] = 1u;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint mt = tid; mt < total_pairs; mt += 256u) {
-        uint e = expert_ids[mt];
-        if (e < p.num_experts) {
-            uint pos = tg_offsets[e] + atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
-            sorted_mt[pos] = mt;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    moe_scatter_ordered(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid, base);
 
     if (tid < p.num_experts && c > 0u) {
-        uint base = tg_offsets[tid];
         uint n_chunks = (c + 15u) >> 4;
         uint cur0 = tg_b_off[0][tid];
         for (uint ci = 0u; ci < n_chunks; ++ci) {
@@ -8613,7 +8610,7 @@ kernel void moe_group_tokens_v8_split(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup atomic_uint tg_counts[256];
-    threadgroup uint tg_offsets[256];
+    threadgroup atomic_uint masks[8 * 256];
     threadgroup uint tg_h0_off[256];
     threadgroup uint tg_l0_off[256];
     threadgroup uint tg_l1_off[256];
@@ -8669,6 +8666,7 @@ kernel void moe_group_tokens_v8_split(
         tot_l0 += sg_b[1][s]; tot_l1 += sg_b[2][s]; tot_l2 += sg_b[3][s]; tot_l3 += sg_b[4][s];
     }
 
+    uint base = 0u;
     if (tid < p.num_experts) {
         uint base_off = 0u, bh0 = 0u, bl0 = 0u, bl1 = 0u, bl2 = 0u, bl3 = 0u;
         for (uint s = 0u; s < sg; ++s) {
@@ -8676,13 +8674,12 @@ kernel void moe_group_tokens_v8_split(
             bh0 += sg_b[0][s];
             bl0 += sg_b[1][s]; bl1 += sg_b[2][s]; bl2 += sg_b[3][s]; bl3 += sg_b[4][s];
         }
-        tg_offsets[tid] = base_off + p_off;
+        base = base_off + p_off;
         tg_h0_off[tid] = bh0 + ph0;
         tg_l0_off[tid] = bl0 + pl0;
         tg_l1_off[tid] = tot_l0 + bl1 + pl1;
         tg_l2_off[tid] = tot_l0 + tot_l1 + bl2 + pl2;
         tg_l3_off[tid] = tot_l0 + tot_l1 + tot_l2 + bl3 + pl3;
-        atomic_store_explicit(&tg_counts[tid], 0u, memory_order_relaxed);
     }
     if (tid == 0u) {
         uint tot_lo = tot_l0 + tot_l1 + tot_l2 + tot_l3;
@@ -8705,19 +8702,9 @@ kernel void moe_group_tokens_v8_split(
         indirect_w2[6] = 1u;
         indirect_w2[7] = 0u;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint mt = tid; mt < total_pairs; mt += 256u) {
-        uint e = expert_ids[mt];
-        if (e < p.num_experts) {
-            uint pos = tg_offsets[e] + atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
-            sorted_mt[pos] = mt;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    moe_scatter_ordered(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid, base);
 
     if (tid < p.num_experts && c > 0u) {
-        uint base = tg_offsets[tid];
         uint n_chunks = (c + 15u) >> 4;
         uint cur_h0 = tg_h0_off[tid];
         for (uint ci = 0u; ci < n_chunks; ++ci) {
@@ -24653,7 +24640,7 @@ struct ArgmaxRowsParams {
     uint m;
     uint vocab_size;
     uint out_offset; // write into out_ids[out_offset + tok], etc.
-    uint _pad;
+    OutputTokenMask mask;
 };
 
 // Grid: tg_grid = (m, 1, 1), tg = (256, 1, 1).
@@ -24679,26 +24666,14 @@ kernel void argmax_rows_f32(
 
     uint v4 = p.vocab_size & ~3u;
     for (uint i = tid * 4u; i < v4; i += 1024u) {
-        float4 v = *reinterpret_cast<device const float4*>(row + i);
+        float4 v = float4(*reinterpret_cast<device const packed_float4*>(row + i));
         float arr[4] = { v.x, v.y, v.z, v.w };
         for (uint j = 0u; j < 4u; ++j) {
-            float x = arr[j];
-            if (is_nonfinite_bits(x)) {
-                nf = 1u;
-            } else if (x > best_v || (x == best_v && (i + j) < best_id)) {
-                best_v = x;
-                best_id = i + j;
-            }
+            consider_output(arr[j], i + j, p.mask, best_v, best_id, nf);
         }
     }
     for (uint i = v4 + tid; i < p.vocab_size; i += 256u) {
-        float x = row[i];
-        if (is_nonfinite_bits(x)) {
-            nf = 1u;
-        } else if (x > best_v || (x == best_v && i < best_id)) {
-            best_v = x;
-            best_id = i;
-        }
+        consider_output(row[i], i, p.mask, best_v, best_id, nf);
     }
 
     float sg_max = simd_max(best_v);
@@ -24739,6 +24714,8 @@ struct TopkSumexpParams {
     uint vocab_size;
     uint top_k;      // 1..64
     float inv_temp;  // 1.0f / temperature
+    OutputTokenMask mask;
+    float suppressed_logit;
 };
 
 inline uint f32_to_ordered_u32(float x) {
@@ -24823,7 +24800,7 @@ inline void ink2_bitonic_sort_1024(threadgroup float* v, threadgroup uint* id, u
 // exact 2-stage radix selection only on pathological >1024-way ties).
 // Grid: tg_grid = (m, 1, 1), tg = (256, 1, 1).
 kernel void topk_sumexp_rows_f32(
-    device const float* logits [[buffer(0)]],
+    device float* logits [[buffer(0)]],
     device uint* topk_ids [[buffer(1)]],
     device float* topk_vals [[buffer(2)]],
     device uint* topk_flags [[buffer(3)]],
@@ -24838,9 +24815,15 @@ kernel void topk_sumexp_rows_f32(
     uint sg = tid >> 5;
     uint lane = tid & 31u;
     uint K = min(p.top_k, min(64u, p.vocab_size));
-    device const float* row = logits + ulong(tok) * p.vocab_size;
+    device float* row = logits + ulong(tok) * p.vocab_size;
     ulong out_base = ulong(tok) * p.top_k;
     if (K == 0u) return;
+
+    if (p.vocab_size > p.mask.start) {
+        const uint col = p.mask.start + tid;
+        if (tid < 64u && col < p.vocab_size && !output_allowed(col, p.mask)) row[col] = p.suppressed_logit;
+        threadgroup_barrier(mem_flags::mem_device);
+    }
 
     threadgroup float cand_vals[1024];
     threadgroup uint cand_ids[1024];

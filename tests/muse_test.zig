@@ -234,6 +234,60 @@ test "muse: RFRT v1 write/read/checksum roundtrip with Vision Tower" {
     try testing.expectError(error.ChecksumMismatch, muse.MuseRfrtFile.open(alloc, tmp.dir, io, "tiny_muse.rfrt", true));
 }
 
+test "muse: HINT8-PC M=9 and M=16 verification tracks sequential logits in single and packed slots" {
+    const alloc = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var muse_k = try muse.MuseKernelLib.init(&device);
+    defer muse_k.deinit();
+    var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_k.deinit();
+    if (!int8_k.hasFp16PcNax() or int8_k.cast_f32_to_f16 == null) return;
+
+    var cfg = try makeTinyMuseConfig(alloc, false);
+    defer cfg.deinit();
+    var host = try muse.MuseHostWeights.initSynthetic(alloc, cfg, 0x15_2026);
+    defer host.deinit();
+    var gpu_w = try muse.MuseMetalWeights.uploadFromHost(alloc, &device, &host);
+    defer gpu_w.deinit();
+    var sess = try muse.MuseMetalSession.init(alloc, &device, &muse_k, &int8_k, &gpu_w, .{
+        .max_seq = 64,
+        .max_prefill_chunk = 32,
+        .max_verify_tokens = 16,
+        .kv_format = .f32,
+    });
+    defer sess.deinit();
+
+    const seq = [_]u32{ 3, 17, 42, 99, 5, 61, 12, 88, 24, 73, 9, 51, 111, 2, 7, 37 };
+    const v = cfg.vocab_size;
+    const reference = try alloc.alloc(f32, v * seq.len);
+    defer alloc.free(reference);
+    for (seq, 0..) |tok, i| @memcpy(reference[i * v ..][0..v], try sess.step(tok));
+    for ([_]usize{ 9, 16 }) |m| {
+        sess.reset();
+        const got = try sess.verifyTokens(seq[0..m]);
+        try testing.expect(cosineSimilarity(reference[0 .. m * v], got) > 0.99999);
+        var ids: [seq.len]u32 = undefined;
+        for (0..m) |i| {
+            const row = got[i * v ..][0..v];
+            var best: usize = 0;
+            for (1..v) |j| {
+                if (row[j] > row[best]) best = j;
+            }
+            ids[i] = @intCast(best);
+        }
+        sess.reset();
+        try testing.expectEqualSlices(u32, ids[0..m], try sess.verifyTokensGreedy(seq[0..m]));
+
+        try sess.resetBatchSlot(0);
+        try sess.resetBatchSlot(1);
+        const twin = seq[0..8].* ++ seq[0..8].*;
+        const batch = try sess.verifyBatchSlots(&.{ 0, 1 }, twin[0..m], &.{ 8, m - 8 });
+        try testing.expect(cosineSimilarity(reference[0 .. 8 * v], batch[0 .. 8 * v]) > 0.99999);
+        try testing.expect(cosineSimilarity(reference[0 .. (m - 8) * v], batch[8 * v ..]) > 0.99999);
+    }
+}
+
 test "muse: Metal 4 GPU vs FP64 CPU Oracle text parity (SWA wrap, NoPE, NAX prefill, verify+rollback, prefix snapshot)" {
     const alloc = testing.allocator;
 
@@ -855,6 +909,15 @@ test "muse: GPU BF16 -> HINT8-PC converter kernel matches host quantizeFromF32" 
         f32_src[i] = b.toF32();
     }
 
+    // Two single-coefficient FWHT blocks give exactly 127 and ±2.5 after scaling.
+    for ([_]f32{ 2.5, -2.5 }, 0..) |tie, row| {
+        const values = f32_src[row * cols ..][0..cols];
+        @memset(values, 0);
+        values[0] = 127;
+        values[256] = tie * metal.int8_kernels.hadamardSignF32(256, core.quant.HINT8_DEFAULT_SEED);
+        for (values, 0..) |v, j| bf16_src[row * cols + j] = core.Bf16.fromF32(v).bits;
+    }
+
     var cpu_h8 = try muse.Hint8HostMatrix.quantizeFromF32(alloc, f32_src, rows, cols, core.quant.HINT8_DEFAULT_SEED);
     defer cpu_h8.deinit(alloc);
 
@@ -885,6 +948,9 @@ test "muse: GPU BF16 -> HINT8-PC converter kernel matches host quantizeFromF32" 
     const gpu_q = try q_buf.asSliceConst(i8);
     const gpu_s = try s_buf.asSliceConst(f32);
 
+    try testing.expectEqual(@as(i8, 2), cpu_h8.weight[256]);
+    try testing.expectEqual(@as(i8, -2), cpu_h8.weight[cols + 256]);
+    try testing.expectEqualSlices(i8, cpu_h8.weight[0 .. 2 * cols], gpu_q[0 .. 2 * cols]);
     try testing.expect(maxAbsDiff(cpu_h8.scales, gpu_s) < 1e-5);
     var max_q_diff: i32 = 0;
     for (cpu_h8.weight, gpu_q) |cq, gq| {

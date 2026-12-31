@@ -788,6 +788,17 @@ pub const Hint8HostMatrix = struct {
         rows_per_expert: usize,
         cols: usize,
     ) !Hint8HostMatrix {
+        return packRows(allocator, src, num_experts, rows_per_expert, cols, .weights);
+    }
+
+    fn packRows(
+        allocator: std.mem.Allocator,
+        src: []const f32,
+        num_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        comptime source: enum { weights, seeded_fixture },
+    ) !Hint8HostMatrix {
         std.debug.assert(num_experts > 0 and rows_per_expert > 0 and cols > 0);
         std.debug.assert(cols % HINT8_BLOCK_SIZE == 0);
         const total_rows = num_experts * rows_per_expert;
@@ -825,10 +836,11 @@ pub const Hint8HostMatrix = struct {
 
                 for (0..cols) |j| {
                     const scaled = row_rot[j] * inv_scale;
-                    weight[row_base + j] = if (std.math.isFinite(scaled))
-                        @intFromFloat(@round(std.math.clamp(scaled, -127.0, 127.0)))
-                    else
-                        0;
+                    // Keep the synthetic PRNG's seed-to-matrix mapping stable.
+                    weight[row_base + j] = switch (source) {
+                        .weights => core.quant.roundToNearestEvenI8(scaled),
+                        .seeded_fixture => @intFromFloat(@round(std.math.clamp(scaled, -127.0, 127.0))),
+                    };
                 }
             }
         }
@@ -1328,7 +1340,7 @@ fn randHint8(allocator: std.mem.Allocator, rand: std.Random, num_experts: usize,
     const tmp = try allocator.alloc(f32, num_experts * rows_per_expert * cols);
     defer allocator.free(tmp);
     for (tmp) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * scale;
-    return Hint8HostMatrix.quantizeFromF32(allocator, tmp, num_experts, rows_per_expert, cols);
+    return Hint8HostMatrix.packRows(allocator, tmp, num_experts, rows_per_expert, cols, .seeded_fixture);
 }
 
 fn reqUsize(obj: std.json.ObjectMap, key: []const u8) Qwen4Error!usize {

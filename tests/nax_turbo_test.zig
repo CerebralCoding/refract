@@ -824,17 +824,16 @@ fn runBench(
 
     var samples: [32]f64 = undefined;
     const n_samples: usize = @min(iters, samples.len);
+    var profiler = metal.Profiler.init(true);
     for (0..n_samples) |i| {
         var cmd = try device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoder();
         for (0..batch) |_| try encodeFn(&enc, ctx);
         enc.end();
-        const s = try cmd.commitAndWait(null, "bench");
-        const ns: u64 = if (s.gpu_timestamps_valid and s.gpu_duration_ns > 0)
-            s.gpu_duration_ns
-        else
-            s.host_submit_to_complete_ns;
+        const s = try cmd.commitAndWait(&profiler, "bench");
+        if (!s.gpu_timestamps_valid or s.gpu_duration_ns == 0) return error.MissingGpuTimestamp;
+        const ns = s.gpu_duration_ns;
         samples[i] = @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(batch));
     }
     const med_ns = computeMedian(samples[0..n_samples]);
@@ -2290,6 +2289,8 @@ test "DUAL-FP16-1: Dual-FP16 (hi+lo) exact small-M NAX prep, matmul, residual, s
         var nw_buf = try allocAndUploadF32(&device, norm_w);
         defer nw_buf.deinit();
 
+        var cast = try device.allocShared(m * k * @sizeOf(f16));
+        defer cast.deinit();
         var dual_pack = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
         defer dual_pack.deinit();
         var dual_rot = try device.allocShared(int8.Int8KernelLib.dualFp16ScratchBytes(k));
@@ -2319,6 +2320,7 @@ test "DUAL-FP16-1: Dual-FP16 (hi+lo) exact small-M NAX prep, matmul, residual, s
         var cmd = try device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoder();
+        try lib.encodeCastF32ToF16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&cast), m * k);
         try lib.encodePackDualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&dual_pack), m, k);
         try lib.encodeRotateHint8DualFp16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&dual_rot), m, k, seed);
         try lib.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&ref_rot), m, k, seed);
@@ -2338,6 +2340,10 @@ test "DUAL-FP16-1: Dual-FP16 (hi+lo) exact small-M NAX prep, matmul, residual, s
         defer allocator.free(h_rec);
         const h_ref = try allocator.alloc(f32, m * k);
         defer allocator.free(h_ref);
+
+        try cast.readSlice(f16, h_dual[0 .. m * k]);
+        try testing.expectEqual(@as(f16, 65504.0), h_dual[2 * k + 5]);
+        try testing.expectEqual(@as(f16, -65504.0), h_dual[2 * k + 4]);
 
         // 1. pack_dualfp16_f32 (verify clamped reconstruction + zero NaN/Inf)
         try dual_pack.readSlice(f16, h_dual);

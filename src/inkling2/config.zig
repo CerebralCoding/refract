@@ -6,6 +6,37 @@ pub const MAX_LOGICAL_VISITS: usize = 128;
 pub const MAX_DSPARK_LAYERS: usize = 8;
 pub const MAX_DSPARK_TAPS: usize = 8;
 
+pub const OutputTokenMask = extern struct {
+    pub const first: u32 = 199_998;
+    pub const end: u32 = 200_058;
+    pub const suppressed_logit: f32 = -1.0e4;
+
+    start: u32 = first,
+    blocked: [2]u32 = blk: {
+        var bits = [_]u32{ 0, 0 };
+        for (0..end - first) |i| {
+            if (isForbidden(@intCast(first + i))) bits[i / 32] |= @as(u32, 1) << @intCast(i % 32);
+        }
+        break :blk bits;
+    },
+
+    pub fn isForbidden(tok: u32) bool {
+        if (tok < first or tok >= end) return false;
+        return switch (tok) {
+            200_001, // <|message_model|>
+            200_004, // <|content_text|>
+            200_006, // <|content_model_end_sampling|>
+            200_008, // <|content_thinking|>
+            200_010, // <|end_message|>
+            200_022, // <|content_tool_error|>
+            200_049, // <|content_invoke_tool_json|>
+            200_057, // <|content_invoke_tool_text|>
+            => false,
+            else => true,
+        };
+    }
+};
+
 pub const Inkling2Error = error{
     InvalidConfig,
     InvalidJson,

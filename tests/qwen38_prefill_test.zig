@@ -2807,9 +2807,9 @@ test "QWEN38-WAVE2: Single-Read M=17..64 NAX, Fused 64x256 Prefill MLP, & Batche
     var prng = std.Random.DefaultPrng.init(0x5741_5645_0002);
     const rand = prng.random();
 
-    // 1. Single-Read M=17..64 W8A8-PC NAX (single + residual + stacked4 w/ non-32-aligned 48-row slice)
+    // 1. Single-Read M=17..96 W8A8-PC NAX (single + residual + stacked4 w/ non-32-aligned 48-row slice)
     if (fast_kernels.hasW8A8PcSingleRead() and int8_kernels.hasW8A8Stacked()) {
-        const max_m: usize = 64;
+        const max_m: usize = 128;
         const k_dim: usize = 512;
         const n_single: usize = 192;
         const s_rows = [4]usize{ 96, 64, 48, 48 }; // matches GDN non-32-aligned a/b=48!
@@ -2860,7 +2860,7 @@ test "QWEN38-WAVE2: Single-Read M=17..64 NAX, Fused 64x256 Prefill MLP, & Batche
         for (try w_stk.asSliceMut(i8)) |*v| v.* = @intCast(rand.intRangeAtMost(i32, -80, 80));
         for (try s_stk.asSliceMut(f32)) |*v| v.* = 0.01 + rand.float(f32) * 0.02;
 
-        for ([_]usize{ 23, 47 }) |m_dim| {
+        for ([_]usize{ 23, 47, 64, 65, 96 }) |m_dim| {
             var cmd = try device.beginCommandBuffer();
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoderConcurrent();

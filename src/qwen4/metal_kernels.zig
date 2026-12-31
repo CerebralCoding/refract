@@ -419,7 +419,7 @@ const MoeExpertParams = extern struct {
     sh_ff_blocks: u32,
     hc_count: u32 = 0,
     seed: u32 = config_mod.HINT8_SEED,
-    _pad_e: u32 = 0,
+    dual_input: u32 = 0,
 };
 
 const QsaPrepParams = extern struct {
@@ -1457,6 +1457,7 @@ pub const Qwen4KernelLib = struct {
         rows_per_expert: usize,
         cols: usize,
     ) MetalError!void {
+        if (cols == 0 or cols % config_mod.HINT8_BLOCK_SIZE != 0) return error.InvalidThreadgroupSize;
         const total_rows = num_experts * rows_per_expert;
         const num_blocks = cols / config_mod.HINT8_BLOCK_SIZE;
         const params = ConvertHint8Params{
@@ -1487,6 +1488,7 @@ pub const Qwen4KernelLib = struct {
         rows_per_expert: usize,
         cols: usize,
     ) MetalError!void {
+        if (cols == 0 or cols % config_mod.HINT8_BLOCK_SIZE != 0) return error.InvalidThreadgroupSize;
         const total_rows = num_experts * rows_per_expert;
         const num_blocks = cols / config_mod.HINT8_BLOCK_SIZE;
         const params = ConvertHint8Params{
@@ -10243,6 +10245,7 @@ pub const Qwen4KernelLib = struct {
             .d_blocks = @intCast(d / config_mod.HINT8_BLOCK_SIZE),
             .ff_blocks = @intCast(moe_ff / config_mod.HINT8_BLOCK_SIZE),
             .sh_ff_blocks = 0,
+            .dual_input = 1,
         };
         try enc.dispatchThreadgroupsIndirect(
             &self.moe_gate_up_silu_single_h8_f16in,

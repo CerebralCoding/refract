@@ -43,11 +43,36 @@ struct StackedHint8Params {
     uint num_slices;
     uint slice_rows[4];
     uint scale_offsets[4]; // float element offsets into stacked scales buffer
-    uint flags;            // bit 0: contiguous_out, bit 1: x_padded_m16
+    uint flags;            // bit 0: contiguous_out, bit 1: padded input, bit 2: BF16 output
     uint seed;
-    uint _pad0;
+    float softcap;
     uint _pad1;
 };
+
+struct OutputTokenMask {
+    uint start;
+    uint blocked[2];
+};
+
+static inline bool output_allowed(uint tok, constant OutputTokenMask& mask) {
+    const uint i = tok - mask.start;
+    return i >= 64u || ((mask.blocked[i >> 5] >> (i & 31u)) & 1u) == 0u;
+}
+
+static inline bool is_nonfinite_bits(float x) {
+    return (as_type<uint>(x) & 0x7F800000u) == 0x7F800000u;
+}
+
+static inline void consider_output(float value, uint tok, constant OutputTokenMask& mask,
+                                   thread float& best_v, thread uint& best_id, thread uint& nf) {
+    if (!output_allowed(tok, mask)) return;
+    if (is_nonfinite_bits(value)) {
+        nf = 1u;
+    } else if (value > best_v || (value == best_v && tok < best_id)) {
+        best_v = value;
+        best_id = tok;
+    }
+}
 
 struct LmHeadArgmaxHint8Params {
     uint m;
@@ -58,6 +83,7 @@ struct LmHeadArgmaxHint8Params {
     uint flags;          // bit 1: x_padded_m16
     uint out_tok_offset;
     float softcap;       // > 0 -> softcap * tanh(v / softcap)
+    OutputTokenMask mask;
 };
 
 struct LmHeadTopkStatsHint8Params {
@@ -68,7 +94,8 @@ struct LmHeadTopkStatsHint8Params {
     uint flags;          // bit 1: x_padded_m16
     float inv_temp;
     float softcap;
-    uint _pad0;
+    OutputTokenMask mask;
+    float suppressed_logit;
 };
 
 struct LmHeadTopkFromTilesStatsHint8Params {
@@ -485,8 +512,8 @@ kernel void convert_hint8_b256_to_q4_0(
 // 2. Activation Rotation & Prep Kernels (F32 & BF16 inputs)
 //    - m = 1 decode: rotate -> F32 [M, K]
 //    - m = 1..8 verify/lm_head: rotate + Dual-FP16 split -> half [2*M, K]
-//    - m = 9..16 verify: rotate -> half [M, K]
-//    - m >= 17 prefill: rotate + per-row INT8 quant -> int8 [M, K] + f32 [M] (or B256)
+//    - m = 9..32 PC (9..16 B256): rotate -> half [M, K]
+//    - Larger prefill: rotate + per-row INT8 quant -> int8 [M, K] + f32 [M] (or B256)
 // ---------------------------------------------------------------------------
 
 template <typename InT>
@@ -1384,11 +1411,11 @@ static inline device OutT* stacked_out_ptr(
 //    Zero SRAM weight dequant: native Apple10 `half x int8_t -> float` NAX!
 // ---------------------------------------------------------------------------
 
-// Static BLOCK_K=64 Strided Split-K NAX 16x32 helper for PER_CHANNEL.
+// Static BLOCK_K=64 Strided Split-K NAX helper for PER_CHANNEL.
 // When DUAL_MODE == true, combines (y_hi + y_lo * 2^-11) IN REGISTERS (using fixed stride-8 x_dual)
 // and stores only 8x32 = 1 KB/SG to `sg_dst`, halving TG SRAM & epilogue bandwidth!
-template <uint NUM_SGS, bool DUAL_MODE = false>
-static inline void hint8_nax_16x32_sg_kslice(
+template <uint NUM_SGS, bool DUAL_MODE = false, int TILE_M = 16>
+static inline void hint8_nax_sg_kslice(
     device const half* x_in,
     device const int8_t* w_i8,
     threadgroup float* sg_dst,
@@ -1400,10 +1427,9 @@ static inline void hint8_nax_16x32_sg_kslice(
     uint simd_lane,
     uint simd_id
 ) {
-    constexpr int TILE_M = 16;
     constexpr int TILE_N = 32;
     constexpr int BLOCK_K = 64;
-    constexpr uint TILE_ELEMS = DUAL_MODE ? (8u * 32u) : (16u * 32u);
+    constexpr uint TILE_ELEMS = DUAL_MODE ? (8u * 32u) : (TILE_M * 32u);
 
     const uint num_k_tiles = static_cast<uint>(K) >> 6;
     if (simd_id >= num_k_tiles) {
@@ -1525,10 +1551,51 @@ static inline void hint8_nax_16x32_sg_kslice(
                     auto idx = cT.get_multidimensional_index(i);
                     const uint r = static_cast<uint>(idx[1]);
                     const uint c = static_cast<uint>(idx[0]);
-                    if (r < 16u && c < 32u) sg_dst[r * 32u + c] = cT[i];
+                    if (r < TILE_M && c < 32u) sg_dst[r * 32u + c] = cT[i];
                 }
             }
         }
+    }
+}
+
+// M=17..32: reuse each weight once across all rows, with four disjoint K slices.
+kernel void matmul_i8_hint8_pc_f16in_32x32_sg4(
+    device const half* x [[buffer(0)]],
+    device const int8_t* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device uchar* out0 [[buffer(3)]],
+    device uchar* out1 [[buffer(4)]],
+    device uchar* out2 [[buffer(5)]],
+    device uchar* out3 [[buffer(6)]],
+    constant StackedHint8Params& p [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const uint n0 = p.slice_rows[0];
+    const uint n1 = n0 + p.slice_rows[1];
+    const uint n2 = n1 + p.slice_rows[2];
+    const uint n = n2 + p.slice_rows[3];
+    const uint col = tg_id.x * 32u + lane;
+    threadgroup float parts[4 * 32 * 32];
+    const int padded_m = (p.flags & 2u) ? 32 : int(p.m);
+    hint8_nax_sg_kslice<4, false, 32>(x, w, parts + sg * 1024u, p.k, n, p.m, padded_m, tg_id.x * 32u, lane, sg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (col >= n) return;
+
+    const uint slice = col < n0 ? 0u : (col < n1 ? 1u : (col < n2 ? 2u : 3u));
+    const uint local_col = col - (slice == 0u ? 0u : (slice == 1u ? n0 : (slice == 2u ? n1 : n2)));
+    const float scale = scales[p.scale_offsets[slice] + local_col];
+    const bool contiguous = (p.flags & 1u) != 0u;
+    device uchar* out = contiguous || slice == 0u ? out0 : (slice == 1u ? out1 : (slice == 2u ? out2 : out3));
+    const uint stride = contiguous ? n : p.slice_rows[slice];
+    for (uint r = sg; r < p.m; r += 4u) {
+        const uint i = r * 32u + lane;
+        const float acc = (parts[i] + parts[1024u+i]) + (parts[2048u+i] + parts[3072u+i]);
+        const float value = hint8_apply_softcap(acc * scale, p.softcap);
+        const size_t dst = size_t(r) * stride + (contiguous ? col : local_col);
+        if (p.flags & 4u) reinterpret_cast<device bfloat*>(out)[dst] = bfloat(value);
+        else reinterpret_cast<device float*>(out)[dst] = value;
     }
 }
 
@@ -1565,7 +1632,7 @@ static inline void matmul_i8_f16_nax_16x32_impl(
     threadgroup float* sg_dst = tg_partials + simd_id * TILE_ELEMS;
 
     if (PER_CHANNEL) {
-        hint8_nax_16x32_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
+        hint8_nax_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
     } else {
         // B256: per-block scale applied per 256-block `g` inside each SG's private SRAM slice
         #pragma clang loop unroll(full)
@@ -1896,7 +1963,7 @@ static inline void matmul_i8_f16_nax_stacked4_16x32_impl(
     threadgroup float* sg_dst = tg_partials + simd_id * TILE_ELEMS;
 
     if (PER_CHANNEL) {
-        hint8_nax_16x32_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_stacked, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
+        hint8_nax_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_stacked, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
     } else {
         #pragma clang loop unroll(full)
         for (uint i = simd_lane; i < TILE_ELEMS; i += 32u) sg_dst[i] = 0.0f;
@@ -2998,7 +3065,7 @@ static inline void lm_head_argmax_f16_nax_64_impl(
         if (block_n >= N) break;
 
         if (PER_CHANNEL) {
-            hint8_nax_16x32_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
+            hint8_nax_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
         } else {
             #pragma clang loop unroll(full)
             for (uint i = simd_lane; i < TILE_ELEMS; i += 32u) sg_dst[i] = 0.0f;
@@ -3048,7 +3115,7 @@ static inline void lm_head_argmax_f16_nax_64_impl(
 
         const uint col = simd_lane;
         const uint gn = static_cast<uint>(block_n) + col;
-        const bool valid_col = (gn < p.vocab_size);
+        const bool valid_col = gn < p.vocab_size && output_allowed(gn, p.mask);
         const float ws = (PER_CHANNEL && valid_col) ? w_scales[gn] : 1.0f;
 
         #pragma clang loop unroll(full)
@@ -3063,7 +3130,7 @@ static inline void lm_head_argmax_f16_nax_64_impl(
                            (tg_partials[6u * TILE_ELEMS + off] + tg_partials[7u * TILE_ELEMS + off]);
                 }
                 const float scaled = valid_col ? (val * ws) : -FLT_MAX;
-                const uint nf = (valid_col && !isfinite(scaled)) ? 1u : 0u;
+                const uint nf = (valid_col && is_nonfinite_bits(scaled)) ? 1u : 0u;
                 any_nf[it] |= simd_or(nf);
                 const float gm_v = simd_max(scaled);
                 const uint gi = simd_min((scaled == gm_v && valid_col) ? gn : 0xFFFFFFFFu);
@@ -3156,6 +3223,10 @@ kernel void lm_head_argmax_hint8_b256_f16in(
 
 // Fused Dual-FP16 / F16-in LM Head + Softcap + Tile-Max + Tile-SumExp (64 cols/TG, 2 x 32-col NAX passes).
 // Grid = (ceil(vocab_size / 64), 1, 1), tg = (256, 1, 1) (8 SGs).
+static inline float topk_logit(float raw, uint col, constant LmHeadTopkStatsHint8Params& p) {
+    return output_allowed(col, p.mask) ? hint8_apply_softcap(raw, p.softcap) : p.suppressed_logit;
+}
+
 template <bool DUAL_MODE>
 static inline void lm_head_topk_stats_f16_nax_64_impl(
     device const half* x_in,
@@ -3203,7 +3274,7 @@ static inline void lm_head_topk_stats_f16_nax_64_impl(
         const int block_n = static_cast<int>(tile_x * 64u + sub * 32u);
         if (block_n >= N) break;
 
-        hint8_nax_16x32_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
+        hint8_nax_sg_kslice<NUM_SGS, DUAL_MODE>(x_in, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3223,11 +3294,11 @@ static inline void lm_head_topk_stats_f16_nax_64_impl(
                     (tg_partials[4u * TILE_ELEMS + off] + tg_partials[5u * TILE_ELEMS + off]) +
                     (tg_partials[6u * TILE_ELEMS + off] + tg_partials[7u * TILE_ELEMS + off]);
                 const float raw = y_acc * ws;
-                const float val = valid_col ? hint8_apply_softcap(raw, p.softcap) : -INFINITY;
+                const float val = valid_col ? topk_logit(raw, gn, p) : -INFINITY;
                 if (valid_col) {
                     logits_out[ulong(r) * ulong(p.vocab_size) + ulong(gn)] = val;
                 }
-                const uint nf = (valid_col && !isfinite(val)) ? 1u : 0u;
+                const uint nf = (valid_col && is_nonfinite_bits(val)) ? 1u : 0u;
                 nf_acc[it] |= simd_or(nf);
                 const float sm = simd_max(val);
                 const float sse = simd_sum(valid_col ? exp2((val - sm) * inv_temp_log2e) : 0.0f);
@@ -3348,10 +3419,7 @@ static inline void lm_head_argmax_m1_impl(
                     const float vs[4] = { v0, v1, v2, v3 };
                     #pragma clang loop unroll(full)
                     for (uint j = 0u; j < 4u; ++j) {
-                        const float vj = vs[j];
-                        const uint nj = n0 + j;
-                        if (!isfinite(vj)) nf = 1u;
-                        else if (vj > best_v || (vj == best_v && nj < best_id)) { best_v = vj; best_id = nj; }
+                        consider_output(vs[j], n0 + j, p.mask, best_v, best_id, nf);
                     }
                 }
             } else {
@@ -3359,10 +3427,7 @@ static inline void lm_head_argmax_m1_impl(
                     const uint nj = n0 + j;
                     const float a0 = dot_hint8_pc_prerotated_1row(x_row, w_i8 + ulong(nj) * ku, p.num_blocks, simd_lane);
                     const float v0 = hint8_simd_sum_xor(a0) * w_scales[nj];
-                    if (simd_lane == 0u) {
-                        if (!isfinite(v0)) nf = 1u;
-                        else if (v0 > best_v || (v0 == best_v && nj < best_id)) { best_v = v0; best_id = nj; }
-                    }
+                    if (simd_lane == 0u) consider_output(v0, nj, p.mask, best_v, best_id, nf);
                 }
             }
         }
@@ -3382,24 +3447,10 @@ static inline void lm_head_argmax_m1_impl(
                 has_n1, p.num_blocks, simd_lane, acc0, acc1);
 
             const float v0 = hint8_simd_sum_xor(acc0);
-            if (simd_lane == 0u) {
-                if (!isfinite(v0)) {
-                    nf = 1u;
-                } else if (v0 > best_v || (v0 == best_v && n0 < best_id)) {
-                    best_v = v0;
-                    best_id = n0;
-                }
-            }
+            if (simd_lane == 0u) consider_output(v0, n0, p.mask, best_v, best_id, nf);
             if (has_n1) {
                 const float v1 = hint8_simd_sum_xor(acc1);
-                if (simd_lane == 0u) {
-                    if (!isfinite(v1)) {
-                        nf = 1u;
-                    } else if (v1 > best_v || (v1 == best_v && n1 < best_id)) {
-                        best_v = v1;
-                        best_id = n1;
-                    }
-                }
+                if (simd_lane == 0u) consider_output(v1, n1, p.mask, best_v, best_id, nf);
             }
         }
     }
@@ -3505,14 +3556,14 @@ kernel void lm_head_topk_stats_m1_hint8_pc(
                 w_i8 + ulong(n0 + 2u) * ku,
                 w_i8 + ulong(n0 + 3u) * ku,
                 num_blocks, simd_lane, a0, a1, a2, a3);
-            const float v0 = hint8_apply_softcap(hint8_simd_sum_xor(a0) * w_scales[n0 + 0u], p.softcap);
-            const float v1 = hint8_apply_softcap(hint8_simd_sum_xor(a1) * w_scales[n0 + 1u], p.softcap);
-            const float v2 = hint8_apply_softcap(hint8_simd_sum_xor(a2) * w_scales[n0 + 2u], p.softcap);
-            const float v3 = hint8_apply_softcap(hint8_simd_sum_xor(a3) * w_scales[n0 + 3u], p.softcap);
+            const float v0 = topk_logit(hint8_simd_sum_xor(a0) * w_scales[n0 + 0u], n0 + 0u, p);
+            const float v1 = topk_logit(hint8_simd_sum_xor(a1) * w_scales[n0 + 1u], n0 + 1u, p);
+            const float v2 = topk_logit(hint8_simd_sum_xor(a2) * w_scales[n0 + 2u], n0 + 2u, p);
+            const float v3 = topk_logit(hint8_simd_sum_xor(a3) * w_scales[n0 + 3u], n0 + 3u, p);
             if (simd_lane == 0u) {
                 dst_row[n0 + 0u] = v0; dst_row[n0 + 1u] = v1; dst_row[n0 + 2u] = v2; dst_row[n0 + 3u] = v3;
                 vals[count + 0u] = v0; vals[count + 1u] = v1; vals[count + 2u] = v2; vals[count + 3u] = v3;
-                if (!isfinite(v0) || !isfinite(v1) || !isfinite(v2) || !isfinite(v3)) sg_nf = 1u;
+                if (is_nonfinite_bits(v0) || is_nonfinite_bits(v1) || is_nonfinite_bits(v2) || is_nonfinite_bits(v3)) sg_nf = 1u;
                 sg_max = max(sg_max, max(max(v0, v1), max(v2, v3)));
                 count += 4u;
             }
@@ -3520,11 +3571,11 @@ kernel void lm_head_topk_stats_m1_hint8_pc(
             for (uint j = 0u; j < 4u && (n0 + j) < p.vocab_size; ++j) {
                 const uint nj = n0 + j;
                 const float a0 = dot_hint8_pc_prerotated_1row(x_row, w_i8 + ulong(nj) * ku, num_blocks, simd_lane);
-                const float vj = hint8_apply_softcap(hint8_simd_sum_xor(a0) * w_scales[nj], p.softcap);
+                const float vj = topk_logit(hint8_simd_sum_xor(a0) * w_scales[nj], nj, p);
                 if (simd_lane == 0u) {
                     dst_row[nj] = vj;
                     vals[count++] = vj;
-                    if (!isfinite(vj)) sg_nf = 1u;
+                    if (is_nonfinite_bits(vj)) sg_nf = 1u;
                     else sg_max = max(sg_max, vj);
                 }
             }
@@ -3668,7 +3719,7 @@ kernel void lm_head_topk_from_tiles_stats_hint8(
     uint local_nf = 0u;
     for (uint t = tid; t < p.num_tiles_n; t += 256u) {
         const float tm = tmax_row[t];
-        if (!isfinite(tm)) local_nf = 1u;
+        if (is_nonfinite_bits(tm)) local_nf = 1u;
         else if (tm > t_best_v) t_best_v = tm;
     }
 
@@ -4090,14 +4141,7 @@ kernel void lm_head_argmax_hint8_pc_inline_m1(
             if (has_r[i]) {
                 const uint ni = n0 + i;
                 const float v = hint8_simd_sum_xor(accs[i]) * w_scales[ni];
-                if (simd_lane == 0u) {
-                    if (!isfinite(v)) {
-                        nf = 1u;
-                    } else if (v > best_v || (v == best_v && ni < best_id)) {
-                        best_v = v;
-                        best_id = ni;
-                    }
-                }
+                if (simd_lane == 0u) consider_output(v, ni, p.mask, best_v, best_id, nf);
             }
         }
     }
@@ -4312,8 +4356,7 @@ kernel void lm_head_argmax_hint8_pc_dualfp16_16x128(
                 const uint arr_i[8] = { g0, g0 + 1u, g0 + 2u, g0 + 3u, g1, g1 + 1u, g1 + 2u, g1 + 3u };
                 #pragma clang loop unroll(full)
                 for (uint j = 0u; j < 8u; ++j) {
-                    if (!isfinite(arr_v[j])) nf = 1u;
-                    else if (arr_v[j] > bv || (arr_v[j] == bv && arr_i[j] < bi)) { bv = arr_v[j]; bi = arr_i[j]; }
+                    consider_output(arr_v[j], arr_i[j], p.mask, bv, bi, nf);
                 }
                 // Reduce across the 4 lanes sharing r0 (masks 1 and 8)
                 const float bv1 = simd_shuffle_xor(bv, 1u);
@@ -4337,7 +4380,7 @@ kernel void lm_head_argmax_hint8_pc_dualfp16_16x128(
         if (!fast_done) {
             // Tail N fallback: direct dot over <=32 cols (only last vocab TG out of 1563!)
             const uint gn = static_cast<uint>(block_n) + simd_lane;
-            const bool valid_col = (gn < p.vocab_size);
+            const bool valid_col = gn < p.vocab_size && output_allowed(gn, p.mask);
             const float ws = valid_col ? w_scales[gn] : 0.0f;
             for (uint r = 0u; r < m_u; ++r) {
                 float acc_hi = 0.0f, acc_lo = 0.0f;
@@ -4352,7 +4395,7 @@ kernel void lm_head_argmax_hint8_pc_dualfp16_16x128(
                     }
                 }
                 const float val = valid_col ? (fma(acc_lo, HINT8_DUAL_FP16_LO_INV_SCALE, acc_hi) * ws) : -FLT_MAX;
-                const uint nf = simd_or((valid_col && !isfinite(val)) ? 1u : 0u);
+                const uint nf = simd_or((valid_col && is_nonfinite_bits(val)) ? 1u : 0u);
                 const float gm_v = simd_max(val);
                 const uint gi = simd_min((val == gm_v && valid_col) ? gn : 0xFFFFFFFFu);
                 if (simd_lane == 0u) {
@@ -4515,7 +4558,7 @@ kernel void lm_head_topk_hint8_pc_dualfp16(
         const int block_n = static_cast<int>(u_bn);
 
         if (u_bn < p.vocab_size) {
-            hint8_nax_16x32_sg_kslice<NUM_SGS, true>(x_dual, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
+            hint8_nax_sg_kslice<NUM_SGS, true>(x_dual, w_i8, sg_dst, K, N, M_act, M_eff, block_n, simd_lane, simd_id);
         } else {
             #pragma clang loop unroll(full)
             for (uint i = simd_lane; i < TILE_ELEMS; i += 32u) sg_dst[i] = 0.0f;

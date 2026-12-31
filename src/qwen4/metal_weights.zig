@@ -958,6 +958,56 @@ pub const MetalCoarse2LmHead = struct {
     }
 };
 
+// The session can move during initialization. Workers only retain the stable layer allocation.
+const ExpertPrefetch = struct {
+    layers: []const MetalLayerWeights,
+    next: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    threads: [4]?std.Thread = @splat(null),
+
+    fn start(allocator: std.mem.Allocator, layers: []const MetalLayerWeights) ?*ExpertPrefetch {
+        if (layers.len == 0 or layers[0].moe.experts_gate.weight_bytes < 16 * 1024 * 1024) return null;
+        const self = allocator.create(ExpertPrefetch) catch return null;
+        self.* = .{ .layers = layers };
+        for (&self.threads) |*thread| thread.* = std.Thread.spawn(.{}, run, .{self}) catch break;
+        return self;
+    }
+
+    fn run(self: *ExpertPrefetch) void {
+        const page = std.heap.pageSize();
+        const chunk = 16 * 1024 * 1024;
+        while (!self.stop.load(.acquire)) {
+            const i = self.next.fetchAdd(1, .monotonic);
+            if (i >= self.layers.len * 3) break;
+            const moe = &self.layers[i / 3].moe;
+            const expert = switch (i % 3) {
+                0 => &moe.experts_gate,
+                1 => &moe.experts_up,
+                else => &moe.experts_down,
+            };
+            if (expert.ownership != .shared_weight_buf) continue;
+            const data = expert.weight.asBytesConst() catch continue;
+            var off: usize = 0;
+            while (off < data.len) : (off += chunk) {
+                if (self.stop.load(.acquire)) return;
+                const end = @min(off + chunk, data.len);
+                _ = std.c.madvise(@ptrCast(@alignCast(@constCast(data.ptr + off))), end - off, std.c.MADV.WILLNEED);
+                var p = off;
+                while (p < end) : (p += page) {
+                    const byte: *const volatile u8 = &data[p];
+                    _ = byte.*;
+                }
+            }
+        }
+    }
+
+    fn deinit(self: *ExpertPrefetch, allocator: std.mem.Allocator) void {
+        self.stop.store(true, .release);
+        for (self.threads) |thread| if (thread) |t| t.join();
+        allocator.destroy(self);
+    }
+};
+
 pub const Qwen4MetalWeights = struct {
     allocator: std.mem.Allocator,
     config: Qwen4Config,
@@ -974,6 +1024,7 @@ pub const Qwen4MetalWeights = struct {
     // Individual weight tensors hold page-aligned `allocSharedNoCopy` sub-buffers pointing into `zone0_mmap`.
     zone0_mmap: ?[]align(std.heap.page_size_min) u8 = null,
     zone0_warm_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    expert_prefetch: ?*ExpertPrefetch = null,
 
     // Engram lookup source: either zero-copy GPU buffer + mmap of `.rfrt` Zone 1 OR host pointer for synthetic tests.
     engram_gpu_buf: ?Buffer = null,
@@ -984,6 +1035,7 @@ pub const Qwen4MetalWeights = struct {
 
     pub fn deinit(self: *Qwen4MetalWeights) void {
         self.zone0_warm_stop.store(true, .release);
+        if (self.expert_prefetch) |prefetch| prefetch.deinit(self.allocator);
         // Release no-copy GPU buffers BEFORE `munmap` in `engram_mmap.deinit()` / `zone0_mmap`!
         if (self.engram_gpu_buf) |*b| b.deinit();
         if (self.engram_mmap) |*m| m.deinit();
@@ -1884,6 +1936,12 @@ pub const Qwen4MetalWeights = struct {
         errdefer if (engram_mmap) |*m| m.deinit();
         var engram_gpu_buf: ?Buffer = null;
         errdefer if (engram_gpu_buf) |*b| b.deinit();
+        const wired_lim = device.wiredLimitBytes();
+        const effective_cap = if (wired_lim > 0)
+            @min(device.info.recommended_max_working_set_size, wired_lim)
+        else
+            device.info.recommended_max_working_set_size;
+        const headroom_bytes: u64 = 24 * 1024 * 1024 * 1024;
         if (cfg.has_ple) {
             engram_mmap = try Qwen4EngramMmap.init(&rfrt);
             const mm = &engram_mmap.?;
@@ -1894,19 +1952,22 @@ pub const Qwen4MetalWeights = struct {
             if (mtp) |*m| base_gpu_bytes += m.gpuBytes();
             if (vis) |*v| base_gpu_bytes += v.totalWeightBytes();
             const engram_bytes: u64 = @intCast(mm.mapping.len);
-            const headroom_bytes: u64 = 24 * 1024 * 1024 * 1024;
-            const wired_lim = device.wiredLimitBytes();
-            const effective_cap: u64 = if (wired_lim > 0)
-                @min(device.info.recommended_max_working_set_size, wired_lim)
-            else
-                device.info.recommended_max_working_set_size;
             if (engram_bytes <= device.info.max_buffer_length and
                 effective_cap >= base_gpu_bytes +| engram_bytes +| headroom_bytes)
             {
                 engram_gpu_buf = device.allocSharedNoCopy(@constCast(mm.mapping.ptr), mm.mapping.len) catch null;
+                if (engram_gpu_buf != null) {
+                    // Metal wires the entire mapping, unlike sparse CPU lookups.
+                    _ = std.c.madvise(@constCast(mm.mapping.ptr), mm.mapping.len, std.c.MADV.NORMAL);
+                }
             }
         }
 
+        // Avoid competing with the synchronous copy jobs for disk bandwidth.
+        const prefetch = if (zone0_mmap != null and effective_cap >= zone0_mmap.?.len +| headroom_bytes)
+            ExpertPrefetch.start(allocator, layers)
+        else
+            null;
         return .{
             .allocator = allocator,
             .config = cfg,
@@ -1918,6 +1979,7 @@ pub const Qwen4MetalWeights = struct {
             .mtp = mtp,
             .vision = vis,
             .zone0_mmap = zone0_mmap,
+            .expert_prefetch = prefetch,
             .engram_gpu_buf = engram_gpu_buf,
             .engram_mmap = engram_mmap,
             .engram_rfrt = if (cfg.has_ple) rfrt else blk: {

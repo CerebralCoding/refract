@@ -1245,7 +1245,7 @@ pub const DynConvPrepHint8Params = extern struct {
     block_stride: u32,
     num_blocks: u32,
     seed: u32,
-    out_mode: u32, // 0 = Dual-FP16 (m<=8), 1 = FP16 (m<=16)
+    out_mode: u32, // 0 = Dual-FP16 (m<=8), 1 = FP16
 };
 
 pub const SwiGluHint8Params = extern struct {
@@ -1253,7 +1253,7 @@ pub const SwiGluHint8Params = extern struct {
     k: u32,
     num_blocks: u32,
     seed: u32,
-    out_mode: u32, // 0 = Dual-FP16 (m<=8), 1 = FP16 (m<=16)
+    out_mode: u32, // 0 = Dual-FP16 (m<=8), 1 = FP16
     _pad0: u32 = 0,
     _pad1: u32 = 0,
     _pad2: u32 = 0,
@@ -1750,7 +1750,7 @@ pub const DFlash2Session = struct {
             bs.packed_draft_rows = try Buffer.initWithTier(device, MAX_DFLASH2_BATCH_DRAFT_ROWS * H * 4, .private, .transient);
             errdefer bs.packed_draft_rows.deinit();
 
-            const main_act_bytes = alignUp(@max(@max(M_max * max_blk_k, 16 * max_blk_k * 2), MAX_DFLASH2_BATCH_DRAFT_ROWS * H * 4), 256);
+            const main_act_bytes = alignUp(@max(hint8_mod.activationBytesPerColumn(M_max, true) * max_blk_k, MAX_DFLASH2_BATCH_DRAFT_ROWS * H * 4), 256);
             const f16_act_bytes = alignUp(MAX_DFLASH2_BATCH_DRAFT_ROWS * H * 2, 256);
             bs.hint8_f16_off = @intCast(main_act_bytes);
             bs.hint8_act_buf = try Buffer.initWithTier(device, main_act_bytes + f16_act_bytes, .private, .transient);
@@ -2073,9 +2073,10 @@ pub const DFlash2Session = struct {
         }
         if (use_hint8_blk or use_hint8_unembed) {
             const max_blk_k = @max(@max(I, Q), H);
-            const blk_act_bytes = alignUp(@max(16 * max_blk_k * 2, max_blk_k * 4), 256);
+            const supports_nax = kernels.hint8.?.supports_nax;
+            const blk_act_bytes = alignUp(hint8_mod.activationBytesPerColumn(B, supports_nax) * max_blk_k, 256);
             const ing_k_dim = @max(T * H, H);
-            const ing_act_bytes = alignUp(@max(@max(cap_in * ing_k_dim, 16 * ing_k_dim * 2), ing_k_dim * 4), 256);
+            const ing_act_bytes = alignUp(hint8_mod.activationBytesPerColumn(cap_in, supports_nax) * ing_k_dim, 256);
             hint8_ingest_act_off = @intCast(blk_act_bytes);
             hint8_ingest_scale_off = 256;
             hint8_act_buf = try Buffer.initWithTier(device, blk_act_bytes + ing_act_bytes, .private, .transient);
@@ -5058,7 +5059,7 @@ pub const DFlash2Session = struct {
 
         var cur_h: *const Buffer = &bs.blk_h;
         var alt_h: *const Buffer = &bs.blk_o;
-        const use_fused_f16_prep = (M_blk >= 9 and M_blk <= 16); // B = 2 -> M_blk = 16!
+        const use_fused_f16_prep = (M_blk >= 9 and M_blk <= 16) or hk.useF16M32(@intCast(M_blk), true);
 
         // 2. Five batched DFlash2 transformer layers (reads all 379 MB weights ONCE across all B slots!)
         for (0..NL) |li| {
@@ -5081,7 +5082,7 @@ pub const DFlash2Session = struct {
                     .block_stride = @intCast(B_blk),
                     .num_blocks = nb_h,
                     .seed = h8.seed,
-                    .out_mode = 1, // FP16 for 9..16
+                    .out_mode = 1,
                 };
                 enc.dispatchThreadgroupsFast(
                     &self.df_kernels.grouped_dyn_conv_prep_hint8,
@@ -7039,7 +7040,7 @@ test "dflash2: fused HINT8 prep, concat_taps_dyn, and Q2-G64 M16 kernels match r
 
     const seed: u32 = hint8_mod.HINT8_SEED;
 
-    // 1. Test dflash2_grouped_dyn_conv_prep_hint8 (Dual-FP16 M=8 & FP16 M=16 batched)
+    // 1. Test dflash2_grouped_dyn_conv_prep_hint8 (Dual-FP16 M=8 & FP16 M=32 batched)
     {
         const H: usize = 2560;
         const G_SZ: usize = 256;
@@ -7047,7 +7048,7 @@ test "dflash2: fused HINT8 prep, concat_taps_dyn, and Q2-G64 M16 kernels match r
         const NG: usize = H / G_SZ;
         const CPROJ: usize = 2 * KS * NG;
         const B_BLK: usize = 8;
-        const M: usize = 16;
+        const M: usize = 32;
 
         var x_buf = try Buffer.init(&device, M * H * 4, .shared);
         defer x_buf.deinit();
@@ -7107,7 +7108,7 @@ test "dflash2: fused HINT8 prep, concat_taps_dyn, and Q2-G64 M16 kernels match r
         }, &.{BytesBinding.fromValue(DynConvPrepHint8Params, &cp_f8, 4)});
         enc.memoryBarrier();
 
-        // M=16 batched FP16 reference vs fused
+        // Batched FP16 reference vs fused
         const cp_ref16 = DynConvBatchedParams{ .m = M, .hidden = H, .group_size = G_SZ, .kernel_size = KS, .side = 0, .add_residual = 0, .block_size = B_BLK };
         enc.dispatchThreadsFast(&df_kernels.grouped_dyn_conv_batched, .{ H, M, 1 }, .{ 256, 1, 1 }, &.{
             .{ .buffer = &x_buf, .index = 0 },
@@ -7129,7 +7130,7 @@ test "dflash2: fused HINT8 prep, concat_taps_dyn, and Q2-G64 M16 kernels match r
             .seed = seed,
             .out_mode = 1,
         };
-        enc.dispatchThreadgroupsFast(&df_kernels.grouped_dyn_conv_prep_hint8, .{ H / 256, 4, 1 }, .{ 128, 1, 1 }, &.{
+        enc.dispatchThreadgroupsFast(&df_kernels.grouped_dyn_conv_prep_hint8, .{ H / 256, M / 4, 1 }, .{ 128, 1, 1 }, &.{
             .{ .buffer = &x_buf, .index = 0 },
             .{ .buffer = &delta_buf, .index = 1 },
             .{ .buffer = &base_buf, .index = 2 },

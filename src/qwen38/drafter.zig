@@ -4435,7 +4435,7 @@ pub const Qwen38TargetSession = union(enum) {
     pub fn maxPrefillChunk(self: Qwen38TargetSession) usize {
         return switch (self) {
             .vanilla => |s| s.options.max_prefill_chunk,
-            .hybrid => |s| s.max_batch_chunk,
+            .hybrid => |s| s.prefill_chunk_cap,
         };
     }
 
