@@ -1135,6 +1135,47 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
 
+test "Qwen4 paired HINT8 output projection preserves each token's FP32 hyperconnections" {
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    var kernels = try qwen4.Qwen4KernelLib.init(&device);
+    defer kernels.deinit();
+    const bs = metal.BufferSlice.whole;
+    const at = metal.BufferSlice.at;
+    const n = 34;
+    const k = 3 * 256;
+    const hc = 4;
+    var x = try device.allocShared(8 * k * 4);
+    defer x.deinit();
+    var w = try device.allocShared(n * k);
+    defer w.deinit();
+    var scales = try device.allocShared(n * 4);
+    defer scales.deinit();
+    var inject = try device.allocShared(8 * hc * 4);
+    defer inject.deinit();
+    var serial = try device.allocShared(8 * hc * n * 4);
+    defer serial.deinit();
+    var batch = try device.allocShared(8 * hc * n * 4);
+    defer batch.deinit();
+    for (try w.asSliceMut(i8), 0..) |*v, i| v.* = @bitCast(@as(u8, @truncate(i * 37 + i / k)));
+    for ([_]*metal.Buffer{ &x, &scales, &inject, &serial }) |buffer| {
+        for (try buffer.asSliceMut(f32), 0..) |*v, i| v.* = @as(f32, @floatFromInt(i * 13 % 97)) * 0.021 - 1.0;
+    }
+    @memcpy(try batch.asSliceMut(f32), try serial.asSliceConst(f32));
+    for (5..9) |m| {
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        for (0..m) |i| {
+            try kernels.encodeH8MvHcInject(&enc, at(&x, i * k * 4), bs(&w), bs(&scales), at(&inject, i * hc * 4), at(&serial, i * hc * n * 4), n, k, hc);
+        }
+        try kernels.encodeH8SmallMHcInject(&enc, bs(&x), bs(&w), bs(&scales), bs(&inject), bs(&batch), m, n, k, hc);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "qwen4_paired_hc_inject");
+        try testing.expectEqualSlices(u32, try serial.asSliceConst(u32), try batch.asSliceConst(u32));
+    }
+}
+
 test "Qwen4 HINT8 converters include wide tails in row scales and round half ties to even" {
     var device = metal.Device.initDefault() catch return error.SkipZigTest;
     defer device.deinit();

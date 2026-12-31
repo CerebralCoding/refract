@@ -6011,6 +6011,66 @@ inline void load_mxfp8_w_tile_32x64_128t(
     unpack_mxfp8_w_tile_32x64_128t(W_tile, wr, wq, w4, sc);
 }
 
+// Up to 8 tokens x 8 routes, retain both words of the stable scatter in registers
+// across the prefix scan. Larger groups reuse the histogram scratch after the scan barrier.
+static inline uint moe_count_v8(
+    device const uint* expert_ids,
+    threadgroup atomic_uint* masks,
+    uint total_pairs,
+    uint num_experts,
+    uint tid,
+    thread uint2& bits
+) {
+    if (tid < num_experts) {
+        atomic_store_explicit(&masks[tid], 0u, memory_order_relaxed);
+        if (total_pairs <= 64u) atomic_store_explicit(&masks[256u + tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (total_pairs <= 64u) {
+        if (tid < total_pairs) {
+            uint e = expert_ids[tid];
+            if (e < num_experts) atomic_fetch_or_explicit(&masks[(tid >> 5) * 256u + e], 1u << (tid & 31u), memory_order_relaxed);
+        }
+    } else {
+        for (uint mt = tid; mt < total_pairs; mt += 256u) {
+            uint e = expert_ids[mt];
+            if (e < num_experts) atomic_fetch_add_explicit(&masks[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid >= num_experts) return 0u;
+    uint lo = atomic_load_explicit(&masks[tid], memory_order_relaxed);
+    if (total_pairs > 64u) return lo;
+    bits = uint2(lo, atomic_load_explicit(&masks[256u + tid], memory_order_relaxed));
+    return popcount(bits.x) + popcount(bits.y);
+}
+
+static inline void moe_scatter_v8(
+    device const uint* expert_ids,
+    device uint* sorted_mt,
+    threadgroup atomic_uint* masks,
+    uint total_pairs,
+    uint num_experts,
+    uint tid,
+    uint dst,
+    uint2 bits
+) {
+    if (total_pairs > 64u) {
+        moe_scatter_ordered(expert_ids, sorted_mt, masks, total_pairs, num_experts, tid, dst);
+        return;
+    }
+    while (bits.x != 0u) {
+        sorted_mt[dst++] = ctz(bits.x);
+        bits.x &= bits.x - 1u;
+    }
+    while (bits.y != 0u) {
+        sorted_mt[dst++] = 32u + ctz(bits.y);
+        bits.y &= bits.y - 1u;
+    }
+}
+
 // Single-dispatch v8 chunker: CHUNK_SIZE = 16, N_TILE = 32 (72 TGs/expert on BOTH w13 & w2).
 // Wave-10: descending-count bucket sort (cnt>=4 NAX chunks first, then 3, 2, 1) eliminates tail-wave stragglers!
 // Exact same MoeGroupParams & bindings 0..4 + bytes(5) as `moe_group_tokens`.
@@ -6024,23 +6084,13 @@ kernel void moe_group_tokens_v8(
     constant MoeGroupParams& p [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup atomic_uint tg_counts[256];
     threadgroup atomic_uint masks[8 * 256];
-    threadgroup uint tg_b_off[4][256];
 
     uint total_pairs = p.m * p.top_k;
-    if (tid < 256u) atomic_store_explicit(&tg_counts[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint mt = tid; mt < total_pairs; mt += 256u) {
-        uint e = expert_ids[mt];
-        if (e < p.num_experts) atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    uint2 bits = uint2(0u);
+    uint c = moe_count_v8(expert_ids, masks, total_pairs, p.num_experts, tid, bits);
     uint sg = tid >> 5;
     uint lane = tid & 31u;
-    uint c = (tid < p.num_experts) ? atomic_load_explicit(&tg_counts[tid], memory_order_relaxed) : 0u;
     uint rem = c & 15u;
     uint b0 = (c >> 4) + ((rem >= 4u) ? 1u : 0u);
     uint b1 = (rem == 3u) ? 1u : 0u;
@@ -6071,17 +6121,25 @@ kernel void moe_group_tokens_v8(
     }
 
     uint base = 0u;
-    if (tid < p.num_experts) {
+    if (c > 0u) {
         uint base_off = 0u, bo0 = 0u, bo1 = 0u, bo2 = 0u, bo3 = 0u;
         for (uint s = 0u; s < sg; ++s) {
             base_off += sg_off[s];
             bo0 += sg_b[0][s]; bo1 += sg_b[1][s]; bo2 += sg_b[2][s]; bo3 += sg_b[3][s];
         }
         base = base_off + p_off;
-        tg_b_off[0][tid] = bo0 + pb0;
-        tg_b_off[1][tid] = tot0 + bo1 + pb1;
-        tg_b_off[2][tid] = tot0 + tot1 + bo2 + pb2;
-        tg_b_off[3][tid] = tot0 + tot1 + tot2 + bo3 + pb3;
+        uint n_chunks = (c + 15u) >> 4;
+        uint cur0 = bo0 + pb0;
+        for (uint ci = 0u; ci < n_chunks; ++ci) {
+            uint st = ci * 16u;
+            uint len = min(16u, c - st);
+            uint dst_idx;
+            if (len >= 4u) dst_idx = cur0++;
+            else if (len == 3u) dst_idx = tot0 + bo1 + pb1;
+            else if (len == 2u) dst_idx = tot0 + tot1 + bo2 + pb2;
+            else dst_idx = tot0 + tot1 + tot2 + bo3 + pb3;
+            chunk_meta[dst_idx] = MoeChunkMeta{ tid, base + st, len, 0u };
+        }
     }
     if (tid == 0u) {
         uint total_ch = tot0 + tot1 + tot2 + tot3;
@@ -6092,22 +6150,7 @@ kernel void moe_group_tokens_v8(
         indirect_w2[1] = total_ch;
         indirect_w2[2] = 1u;
     }
-    moe_scatter_ordered(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid, base);
-
-    if (tid < p.num_experts && c > 0u) {
-        uint n_chunks = (c + 15u) >> 4;
-        uint cur0 = tg_b_off[0][tid];
-        for (uint ci = 0u; ci < n_chunks; ++ci) {
-            uint st = ci * 16u;
-            uint len = min(16u, c - st);
-            uint dst_idx;
-            if (len >= 4u) dst_idx = cur0++;
-            else if (len == 3u) dst_idx = tg_b_off[1][tid];
-            else if (len == 2u) dst_idx = tg_b_off[2][tid];
-            else dst_idx = tg_b_off[3][tid];
-            chunk_meta[dst_idx] = MoeChunkMeta{ tid, base + st, len, 0u };
-        }
-    }
+    moe_scatter_v8(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid, base, bits);
 }
 
 // Wave-7 10KB-3TG/Core NVFP4 w13 + SoftcappedSwiGLU (16 pairs / 32 rows per TG = 72 TGs/expert!).
@@ -8595,8 +8638,8 @@ kernel void mxfp8_moe_grouped_w2_v8_bf16out(
 // ============================================================================
 
 // Split-bucket v8 chunker:
-// - HI (`cnt >= 5`, 16-token chunks, sorted 9..16 then 5..8) -> `chunk_meta_hi`, indirect `+16` bytes
-// - LO (`cnt = 1..4`, sorted 4, 3, 2, 1) -> `chunk_meta_lo`, indirect `+0` bytes
+// - HI (`cnt = 9..16`) -> `chunk_meta_hi`, indirect `+16` bytes
+// - LO (`cnt = 1..8`, split after 4) -> `chunk_meta_lo`, indirect `+0` bytes
 // Exact same bindings & MoeGroupParams as `moe_group_tokens_split`.
 // Grid: tg_grid = (1, 1, 1), tg = (256, 1, 1). Supports num_experts <= 256.
 kernel void moe_group_tokens_v8_split(
@@ -8609,30 +8652,17 @@ kernel void moe_group_tokens_v8_split(
     constant MoeGroupParams& p [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup atomic_uint tg_counts[256];
     threadgroup atomic_uint masks[8 * 256];
-    threadgroup uint tg_h0_off[256];
-    threadgroup uint tg_l0_off[256];
-    threadgroup uint tg_l1_off[256];
-    threadgroup uint tg_l2_off[256];
-    threadgroup uint tg_l3_off[256];
 
     uint total_pairs = p.m * p.top_k;
-    if (tid < 256u) atomic_store_explicit(&tg_counts[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint mt = tid; mt < total_pairs; mt += 256u) {
-        uint e = expert_ids[mt];
-        if (e < p.num_experts) atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 bits = uint2(0u);
+    uint c = moe_count_v8(expert_ids, masks, total_pairs, p.num_experts, tid, bits);
 
     // Split cnt in 5..8 into 2 adjacent L2-hot LO chunks (4 + (cnt-4)) -> ZERO v8_hi PSO switch for ALL M <= 8,
     // ZERO register bloat in v8_lo (only cnt=1..4!), and 2nd chunk hits 100% hot L2/SLC weight cache!
     // Route cnt in 9..16 -> HI (double-buffered 16x32x64 NAX).
     uint sg = tid >> 5;
     uint lane = tid & 31u;
-    uint c = (tid < p.num_experts) ? atomic_load_explicit(&tg_counts[tid], memory_order_relaxed) : 0u;
     uint rem = c & 15u;
     uint h0 = (c >> 4) + ((rem >= 9u) ? 1u : 0u);
     uint l0 = (rem >= 5u && rem <= 8u) ? 2u : ((rem == 4u) ? 1u : 0u);
@@ -8667,7 +8697,7 @@ kernel void moe_group_tokens_v8_split(
     }
 
     uint base = 0u;
-    if (tid < p.num_experts) {
+    if (c > 0u) {
         uint base_off = 0u, bh0 = 0u, bl0 = 0u, bl1 = 0u, bl2 = 0u, bl3 = 0u;
         for (uint s = 0u; s < sg; ++s) {
             base_off += sg_off[s];
@@ -8675,11 +8705,25 @@ kernel void moe_group_tokens_v8_split(
             bl0 += sg_b[1][s]; bl1 += sg_b[2][s]; bl2 += sg_b[3][s]; bl3 += sg_b[4][s];
         }
         base = base_off + p_off;
-        tg_h0_off[tid] = bh0 + ph0;
-        tg_l0_off[tid] = bl0 + pl0;
-        tg_l1_off[tid] = tot_l0 + bl1 + pl1;
-        tg_l2_off[tid] = tot_l0 + tot_l1 + bl2 + pl2;
-        tg_l3_off[tid] = tot_l0 + tot_l1 + tot_l2 + bl3 + pl3;
+        uint n_chunks = (c + 15u) >> 4;
+        uint cur_h0 = bh0 + ph0;
+        for (uint ci = 0u; ci < n_chunks; ++ci) {
+            uint st = ci * 16u;
+            uint len = min(16u, c - st);
+            if (len >= 9u) {
+                chunk_meta_hi[cur_h0++] = MoeChunkMeta{ tid, base + st, len, 0u };
+            } else if (len >= 5u) {
+                uint lo_idx = bl0 + pl0;
+                chunk_meta_lo[lo_idx]      = MoeChunkMeta{ tid, base + st, 4u, 0u };
+                chunk_meta_lo[lo_idx + 1u] = MoeChunkMeta{ tid, base + st + 4u, len - 4u, 0u };
+            } else {
+                uint lo_idx = len == 4u ? bl0 + pl0 :
+                              len == 3u ? tot_l0 + bl1 + pl1 :
+                              len == 2u ? tot_l0 + tot_l1 + bl2 + pl2 :
+                                          tot_l0 + tot_l1 + tot_l2 + bl3 + pl3;
+                chunk_meta_lo[lo_idx] = MoeChunkMeta{ tid, base + st, len, 0u };
+            }
+        }
     }
     if (tid == 0u) {
         uint tot_lo = tot_l0 + tot_l1 + tot_l2 + tot_l3;
@@ -8702,31 +8746,7 @@ kernel void moe_group_tokens_v8_split(
         indirect_w2[6] = 1u;
         indirect_w2[7] = 0u;
     }
-    moe_scatter_ordered(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid, base);
-
-    if (tid < p.num_experts && c > 0u) {
-        uint n_chunks = (c + 15u) >> 4;
-        uint cur_h0 = tg_h0_off[tid];
-        for (uint ci = 0u; ci < n_chunks; ++ci) {
-            uint st = ci * 16u;
-            uint len = min(16u, c - st);
-            if (len >= 9u) {
-                chunk_meta_hi[cur_h0++] = MoeChunkMeta{ tid, base + st, len, 0u };
-            } else if (len >= 5u) {
-                uint lo_idx = tg_l0_off[tid];
-                chunk_meta_lo[lo_idx]      = MoeChunkMeta{ tid, base + st, 4u, 0u };
-                chunk_meta_lo[lo_idx + 1u] = MoeChunkMeta{ tid, base + st + 4u, len - 4u, 0u };
-            } else if (len == 4u) {
-                chunk_meta_lo[tg_l0_off[tid]] = MoeChunkMeta{ tid, base + st, 4u, 0u };
-            } else if (len == 3u) {
-                chunk_meta_lo[tg_l1_off[tid]] = MoeChunkMeta{ tid, base + st, 3u, 0u };
-            } else if (len == 2u) {
-                chunk_meta_lo[tg_l2_off[tid]] = MoeChunkMeta{ tid, base + st, 2u, 0u };
-            } else {
-                chunk_meta_lo[tg_l3_off[tid]] = MoeChunkMeta{ tid, base + st, 1u, 0u };
-            }
-        }
-    }
+    moe_scatter_v8(expert_ids, sorted_mt, masks, total_pairs, p.num_experts, tid, base, bits);
 }
 
 // ZERO-TG-MEM 16-Lane Sub-Warp (8 Pairs/TG, 128B exact cache-line loads, 0% idle lanes on H=2304!)
@@ -13114,6 +13134,24 @@ kernel void moe_weighted_reduce_bf16(
     *reinterpret_cast<device float4*>(out + ulong(tok) * p.hidden + ulong(q) * 4ul) = acc;
 }
 
+static inline float4 moe_weighted_reduce8_bf16(
+    device const ushort* dp,
+    device const float* weights,
+    uint hidden
+) {
+    float4 ew0 = *reinterpret_cast<device const float4*>(weights);
+    float4 ew1 = *reinterpret_cast<device const float4*>(weights + 4ul);
+    float4 acc = float4(0.0f);
+    acc = fma(float4(ew0.x), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 0ul * hidden)), acc);
+    acc = fma(float4(ew0.y), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 1ul * hidden)), acc);
+    acc = fma(float4(ew0.z), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 2ul * hidden)), acc);
+    acc = fma(float4(ew0.w), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 3ul * hidden)), acc);
+    acc = fma(float4(ew1.x), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 4ul * hidden)), acc);
+    acc = fma(float4(ew1.y), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 5ul * hidden)), acc);
+    acc = fma(float4(ew1.z), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 6ul * hidden)), acc);
+    return fma(float4(ew1.w), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 7ul * hidden)), acc);
+}
+
 // Wave-9 BF16-I/O top_k weighted reduction (reads BF16 down_out, writes BF16 out!).
 // Grid: threads = (hidden / 4, m, 1), tg = (min(256, hidden / 4), 1, 1). Requires hidden % 4 == 0.
 kernel void moe_weighted_reduce_bf16_io(
@@ -13132,17 +13170,7 @@ kernel void moe_weighted_reduce_bf16_io(
     ulong base_mt = ulong(tok) * p.top_k;
     ulong col_off = ulong(q) * 4ul;
     if (p.top_k == 8u) {
-        float4 ew0 = *reinterpret_cast<device const float4*>(expert_weights + base_mt);
-        float4 ew1 = *reinterpret_cast<device const float4*>(expert_weights + base_mt + 4ul);
-        device const ushort* dp = down_out_bf16 + base_mt * p.hidden + col_off;
-        acc = fma(float4(ew0.x), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 0ul * p.hidden)), acc);
-        acc = fma(float4(ew0.y), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 1ul * p.hidden)), acc);
-        acc = fma(float4(ew0.z), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 2ul * p.hidden)), acc);
-        acc = fma(float4(ew0.w), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 3ul * p.hidden)), acc);
-        acc = fma(float4(ew1.x), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 4ul * p.hidden)), acc);
-        acc = fma(float4(ew1.y), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 5ul * p.hidden)), acc);
-        acc = fma(float4(ew1.z), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 6ul * p.hidden)), acc);
-        acc = fma(float4(ew1.w), bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(dp + 7ul * p.hidden)), acc);
+        acc = moe_weighted_reduce8_bf16(down_out_bf16 + base_mt * p.hidden + col_off, expert_weights + base_mt, p.hidden);
     } else {
         for (uint s = 0u; s < p.top_k; ++s) {
             float rw = expert_weights[base_mt + s];
@@ -16962,6 +16990,44 @@ kernel void short_conv_seq_fused_batched_bf16_io(
     st[0ul * p.channels + c] = s1;
     st[1ul * p.channels + c] = s2;
     st[2ul * p.channels + c] = x3;
+}
+
+kernel void moe_reduce8_short_conv_batched_bf16_io(
+    device const ushort* down_out [[buffer(0)]],
+    device float* state [[buffer(1)]],
+    device const ushort* weight [[buffer(2)]],
+    device const ushort* residual [[buffer(3)]],
+    device ushort* out [[buffer(4)]],
+    device const uint* slot_ids [[buffer(5)]],
+    constant ShortConvBatchedParams& p [[buffer(6)]],
+    device const float* expert_weights [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x * 4u;
+    const uint tok = gid.y;
+    if (c >= p.channels || tok >= p.m) return;
+
+    const ulong base_mt = ulong(tok) * 8ul;
+    const float4 acc = moe_weighted_reduce8_bf16(down_out + base_mt * p.channels + c, expert_weights + base_mt, p.channels);
+    // Preserve the intermediate BF16 rounding in both the convolution and its persistent state.
+    const float4 x3 = bf16x4_to_f32x4(f32x4_to_bf16x4(acc));
+    device float* st = state + ulong(slot_ids[tok]) * p.sconv_slot_stride_elems + c;
+    const float4 s0 = *reinterpret_cast<device float4*>(st);
+    const float4 s1 = *reinterpret_cast<device float4*>(st + p.channels);
+    const float4 s2 = *reinterpret_cast<device float4*>(st + 2ul * p.channels);
+    const ulong idx = ulong(tok) * p.channels + c;
+    constexpr float inv_sqrt_5 = 0.4472135954999579f;
+    float4 val;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 w = bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(weight + ulong(c + i) * 4ul));
+        val[i] = (fma(s0[i], w.x, fma(s1[i], w.y, fma(s2[i], w.z, x3[i] * w.w))) + x3[i]) * inv_sqrt_5;
+    }
+    if (p.add_residual != 0u) val += bf16x4_to_f32x4(*reinterpret_cast<device const ushort4*>(residual + idx));
+    *reinterpret_cast<device ushort4*>(out + idx) = f32x4_to_bf16x4(val);
+    *reinterpret_cast<device float4*>(st) = s1;
+    *reinterpret_cast<device float4*>(st + p.channels) = s2;
+    *reinterpret_cast<device float4*>(st + 2ul * p.channels) = x3;
 }
 
 // ============================================================================
@@ -24407,7 +24473,65 @@ struct RouterParams {
     float route_scale;
 };
 
-// Drop-in upgraded 32-lane parallel SIMD Top-K router: zero TG arrays, zero barriers!
+static inline float moe_router_score(float logit) {
+    return is_nonfinite_bits(logit) ? logit : sigmoid_f32(logit);
+}
+
+static inline void moe_select_topk(
+    thread float* sc, thread const float* bi, uint n_local,
+    uint top_k, float route_scale, uint lane, uint tok,
+    device uint* out_ids, device float* out_weights
+) {
+    // Float order with two reserved ranks below every finite score, including -FLT_MAX.
+    // Rank 0 is taken, rank 1 fills exhausted rows with distinct zero-weight experts.
+    uint rank[8];
+    for (uint i = 0u; i < n_local; ++i) {
+        const uint bits = bi[i] == 0.0f ? 0u : as_type<uint>(bi[i]);
+        rank[i] = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+        if (is_nonfinite_bits(bi[i])) {
+            rank[i] = 1u;
+            sc[i] = 0.0f;
+        }
+    }
+
+    uint selected = 0u;
+    float weight = 0.0f;
+    float sum_w = 0.0f;
+
+    for (uint k = 0u; k < top_k; ++k) {
+        uint best_v = 0u;
+        uint best_e = 0xFFFFFFFFu;
+        for (uint i = 0u; i < n_local; ++i) {
+            if (rank[i] > best_v) {
+                best_v = rank[i];
+                best_e = lane + i * 32u;
+            }
+        }
+        uint g_max = simd_max(best_v);
+        uint cand_e = (best_v == g_max) ? best_e : 0xFFFFFFFFu;
+        uint win_e = simd_min(cand_e);
+        uint win_lane = win_e & 31u;
+        uint win_slot = win_e >> 5;
+        float my_w = (lane == win_lane) ? sc[win_slot] : 0.0f;
+        float win_w = simd_broadcast(my_w, win_lane);
+        if (lane == win_lane) {
+            rank[win_slot] = 0u;
+        }
+        if (lane == k) {
+            selected = win_e;
+            weight = win_w;
+        }
+        sum_w += win_w;
+    }
+
+    if (lane < top_k) {
+        float inv = route_scale / (sum_w + 1e-20f);
+        ulong dst = ulong(tok) * top_k + lane;
+        out_ids[dst] = selected;
+        out_weights[dst] = weight * inv;
+    }
+}
+
 // Grid: tg_grid = (m, 1, 1), tg = (32, 1, 1). Supports num_experts <= 256.
 kernel void moe_router_topk(
     device const float* logits [[buffer(0)]],
@@ -24426,49 +24550,11 @@ kernel void moe_router_topk(
     float bi[8];
     uint n_local = 0u;
     for (uint e = lane; e < p.num_experts; e += 32u, ++n_local) {
-        float s = sigmoid_f32(row[e]);
+        float s = moe_router_score(row[e]);
         sc[n_local] = s;
         bi[n_local] = s + bias[e];
     }
-
-    uint sel_ids[16];
-    float sel_w[16];
-    float sum_w = 0.0f;
-
-    for (uint k = 0u; k < p.top_k; ++k) {
-        float best_v = -FLT_MAX;
-        uint best_e = 0xFFFFFFFFu;
-        for (uint i = 0u; i < n_local; ++i) {
-            if (bi[i] > best_v) {
-                best_v = bi[i];
-                best_e = lane + i * 32u;
-            }
-        }
-        float g_max = simd_max(best_v);
-        uint cand_e = (best_v == g_max) ? best_e : 0xFFFFFFFFu;
-        uint win_e = simd_min(cand_e);
-        uint win_lane = win_e & 31u;
-        uint win_slot = win_e >> 5;
-        float my_w = (lane == win_lane) ? sc[win_slot] : 0.0f;
-        float win_w = simd_broadcast(my_w, win_lane);
-        if (lane == win_lane) {
-            bi[win_slot] = -FLT_MAX;
-        }
-        if (lane == 0u) {
-            sel_ids[k] = win_e;
-            sel_w[k] = win_w;
-            sum_w += win_w;
-        }
-    }
-
-    if (lane == 0u) {
-        float inv = p.route_scale / (sum_w + 1e-20f);
-        ulong base = ulong(tok) * p.top_k;
-        for (uint k = 0u; k < p.top_k; ++k) {
-            out_ids[base + k] = sel_ids[k];
-            out_weights[base + k] = sel_w[k] * inv;
-        }
-    }
+    moe_select_topk(sc, bi, n_local, p.top_k, p.route_scale, lane, tok, out_ids, out_weights);
 }
 
 // Wave-3 Fused Router BF16 Linear + Sigmoid + Bias + Exact 32-Lane SIMD Top-K.
@@ -24537,8 +24623,8 @@ kernel void moe_router_linear_topk(
             float l0 = simd_sum((a0.x + a0.y) + (a0.z + a0.w));
             float l1 = simd_sum((a1.x + a1.y) + (a1.z + a1.w));
             if (lane == 0u) {
-                float s0 = sigmoid_f32(l0);
-                float s1 = sigmoid_f32(l1);
+                float s0 = moe_router_score(l0);
+                float s1 = moe_router_score(l1);
                 tg_sc[e_pair + 0u] = s0;
                 tg_bi[e_pair + 0u] = s0 + router_bias[e_pair + 0u];
                 tg_sc[e_pair + 1u] = s1;
@@ -24557,7 +24643,7 @@ kernel void moe_router_linear_topk(
             }
             float l0 = simd_sum((a0.x + a0.y) + (a0.z + a0.w));
             if (lane == 0u) {
-                float s0 = sigmoid_f32(l0);
+                float s0 = moe_router_score(l0);
                 tg_sc[e_pair] = s0;
                 tg_bi[e_pair] = s0 + router_bias[e_pair];
             }
@@ -24571,7 +24657,7 @@ kernel void moe_router_linear_topk(
             }
             float l = simd_sum(acc);
             if (lane == 0u) {
-                float s = sigmoid_f32(l);
+                float s = moe_router_score(l);
                 tg_sc[e] = s;
                 tg_bi[e] = s + router_bias[e];
             }
@@ -24590,44 +24676,7 @@ kernel void moe_router_linear_topk(
             bi[n_local] = tg_bi[e];
         }
 
-        uint sel_ids[16];
-        float sel_w[16];
-        float sum_w = 0.0f;
-
-        for (uint k = 0u; k < p.top_k; ++k) {
-            float best_v = -FLT_MAX;
-            uint best_e = 0xFFFFFFFFu;
-            for (uint i = 0u; i < n_local; ++i) {
-                if (bi[i] > best_v) {
-                    best_v = bi[i];
-                    best_e = lane + i * 32u;
-                }
-            }
-            float g_max = simd_max(best_v);
-            uint cand_e = (best_v == g_max) ? best_e : 0xFFFFFFFFu;
-            uint win_e = simd_min(cand_e);
-            uint win_lane = win_e & 31u;
-            uint win_slot = win_e >> 5;
-            float my_w = (lane == win_lane) ? sc[win_slot] : 0.0f;
-            float win_w = simd_broadcast(my_w, win_lane);
-            if (lane == win_lane) {
-                bi[win_slot] = -FLT_MAX;
-            }
-            if (lane == 0u) {
-                sel_ids[k] = win_e;
-                sel_w[k] = win_w;
-                sum_w += win_w;
-            }
-        }
-
-        if (lane == 0u) {
-            float inv = p.route_scale / (sum_w + 1e-20f);
-            ulong base = ulong(tok) * p.top_k;
-            for (uint k = 0u; k < p.top_k; ++k) {
-                out_ids[base + k] = sel_ids[k];
-                out_weights[base + k] = sel_w[k] * inv;
-            }
-        }
+        moe_select_topk(sc, bi, n_local, p.top_k, p.route_scale, lane, tok, out_ids, out_weights);
     }
 }
 
@@ -27105,8 +27154,8 @@ kernel void moe_router_linear_topk_bf16in(
             float l0 = simd_sum(a0);
             float l1 = simd_sum(a1);
             if (lane == 0u) {
-                float s0 = sigmoid_f32(l0);
-                float s1 = sigmoid_f32(l1);
+                float s0 = moe_router_score(l0);
+                float s1 = moe_router_score(l1);
                 tg_sc[e_pair + 0u] = s0;
                 tg_bi[e_pair + 0u] = s0 + router_bias[e_pair + 0u];
                 tg_sc[e_pair + 1u] = s1;
@@ -27124,7 +27173,7 @@ kernel void moe_router_linear_topk_bf16in(
             }
             float l0 = simd_sum(a0);
             if (lane == 0u) {
-                float s0 = sigmoid_f32(l0);
+                float s0 = moe_router_score(l0);
                 tg_sc[e_pair] = s0;
                 tg_bi[e_pair] = s0 + router_bias[e_pair];
             }
@@ -27138,7 +27187,7 @@ kernel void moe_router_linear_topk_bf16in(
             }
             float l = simd_sum(acc);
             if (lane == 0u) {
-                float s = sigmoid_f32(l);
+                float s = moe_router_score(l);
                 tg_sc[e] = s;
                 tg_bi[e] = s + router_bias[e];
             }
@@ -27156,44 +27205,7 @@ kernel void moe_router_linear_topk_bf16in(
             bi[n_local] = tg_bi[e];
         }
 
-        uint sel_ids[16];
-        float sel_w[16];
-        float sum_w = 0.0f;
-
-        for (uint k = 0u; k < p.top_k; ++k) {
-            float best_v = -FLT_MAX;
-            uint best_e = 0xFFFFFFFFu;
-            for (uint i = 0u; i < n_local; ++i) {
-                if (bi[i] > best_v) {
-                    best_v = bi[i];
-                    best_e = lane + i * 32u;
-                }
-            }
-            float g_max = simd_max(best_v);
-            uint cand_e = (best_v == g_max) ? best_e : 0xFFFFFFFFu;
-            uint win_e = simd_min(cand_e);
-            uint win_lane = win_e & 31u;
-            uint win_slot = win_e >> 5;
-            float my_w = (lane == win_lane) ? sc[win_slot] : 0.0f;
-            float win_w = simd_broadcast(my_w, win_lane);
-            if (lane == win_lane) {
-                bi[win_slot] = -FLT_MAX;
-            }
-            if (lane == 0u) {
-                sel_ids[k] = win_e;
-                sel_w[k] = win_w;
-                sum_w += win_w;
-            }
-        }
-
-        if (lane == 0u) {
-            float inv = p.route_scale / (sum_w + 1e-20f);
-            ulong base = ulong(tok) * p.top_k;
-            for (uint k = 0u; k < p.top_k; ++k) {
-                out_ids[base + k] = sel_ids[k];
-                out_weights[base + k] = sel_w[k] * inv;
-            }
-        }
+        moe_select_topk(sc, bi, n_local, p.top_k, p.route_scale, lane, tok, out_ids, out_weights);
     }
 }
 

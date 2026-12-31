@@ -29,7 +29,7 @@ pub const MAX_DFLASH2_TAPS: usize = 8;
 pub const MAX_DFLASH2_DRAFT_TOKENS: usize = 15;
 pub const MAX_SELECTOR_TOP_K: usize = 16;
 pub const MAX_DFLASH2_SDPA_SPLITS: usize = 8;
-pub const MAX_DFLASH2_SLOTS: usize = 6;
+pub const MAX_DFLASH2_SLOTS: usize = 8;
 pub const MAX_DFLASH2_BATCH_DRAFT_ROWS: usize = 16;
 const MAX_DFLASH2_DRAFT_CBS: usize = 16;
 
@@ -2239,7 +2239,7 @@ pub const DFlash2Session = struct {
             (I % 256 == 0);
     }
 
-    /// Lazily upgrades DFlash2 KV caches to support `slot` (`1 -> 2 -> 4 -> MAX_DFLASH2_SLOTS`)
+    /// Lazily upgrades DFlash2 KV caches to support `slot` in pairs
     /// and allocates shared-weight batched draft scratch (0 extra bytes for `B = 1`).
     pub fn ensureSlot(self: *DFlash2Session, slot: usize) !void {
         if (slot >= MAX_DFLASH2_SLOTS) return error.InvalidConfig;
@@ -2249,6 +2249,8 @@ pub const DFlash2Session = struct {
             2
         else if (slot < 4)
             4
+        else if (slot < 6)
+            6
         else
             MAX_DFLASH2_SLOTS;
 

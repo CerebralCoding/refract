@@ -5019,6 +5019,48 @@ kernel void qwen4_h8_m2_hc_inject_f32(
     }
 }
 
+// Reuse each FP32 activation load across two output rows. Each lane writes one
+// token/channel pair after the same ordered reduction as the single-row path.
+kernel void qwen4_h8_pair_hc_inject_f32(
+    device const float4* x         [[buffer(0)]],
+    device const uint4* w          [[buffer(1)]],
+    device const float* scales     [[buffer(2)]],
+    device const float* hc_inject  [[buffer(3)]],
+    device float2* hyper           [[buffer(4)]],
+    constant MvHcInjectParams& p   [[buffer(5)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]])
+{
+    const uint pair = tg_id * 4u + sg;
+    if (pair >= p.n / 2u) return;
+    const uint stride = p.k / 16u;
+    const ulong base = ulong(pair) * 2ul * stride;
+    float2 sums[8] = {};
+    for (uint i = lane; i < stride; i += 32u) {
+        const uint4 w0 = w[base + i];
+        const uint4 w1 = w[base + stride + i];
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 8u; ++t) {
+            if (t >= p.m) continue;
+            device const float4* v = x + (t * stride + i) * 4u;
+            sums[t] += float2(dot_f32x16_u4(v[0], v[1], v[2], v[3], w0),
+                              dot_f32x16_u4(v[0], v[1], v[2], v[3], w1));
+        }
+    }
+
+    float2 value = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 8u; ++t) {
+        const float2 sum = float2(simd_reduce_sum_xor(sums[t].x), simd_reduce_sum_xor(sums[t].y));
+        if (lane / 4u == t) value = sum;
+    }
+    if (lane / 4u < p.m) {
+        const float2 scaled = value * float2(scales[pair * 2u], scales[pair * 2u + 1u]);
+        hyper[lane * (p.n / 2u) + pair] += hc_inject[lane] * scaled;
+    }
+}
+
 // Fused Small-M (M = 2..8) HINT8-PC pre-rotated `out_proj` / `o_proj` + HyperConnection inject!
 kernel void qwen4_h8_smallm_hc_inject_f32(
     device const float* x_rot     [[buffer(0)]],

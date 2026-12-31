@@ -32,7 +32,7 @@ pub const MAX_VERIFY_TOKENS: usize = 32;
 pub const MAX_SUFFIX_DRAFT_TOKENS: usize = 15;
 pub const MAX_TOPK: usize = 64;
 pub const MAX_BATCH_SLOTS: usize = 8;
-pub const MAX_SPEC_BATCH_SLOTS: usize = 6;
+pub const MAX_SPEC_BATCH_SLOTS: usize = MAX_BATCH_SLOTS;
 pub const MAX_SPEC_BATCH_TOTAL_TOKENS: usize = 16;
 pub const MAX_SPEC_BATCH_SLOT_K: usize = 7;
 pub const BatchSlotId = u8;
@@ -809,6 +809,7 @@ pub const Inkling2Session = struct {
         max_seq: usize,
     ) !Inkling2Session {
         const cfg = weights.config;
+        try cfg.validate();
         const H = cfg.hidden_size;
         const KV = cfg.kvDim();
         const M = INITIAL_BATCH_CHUNK;
@@ -888,7 +889,8 @@ pub const Inkling2Session = struct {
         var scratch_buf = try Buffer.initWithTier(device, @max(scratch.total_bytes, 64), .private, .transient);
         errdefer scratch_buf.deinit();
 
-        var tok_ids_buf = try Buffer.initWithTier(device, @max(max_seq, max_chunk_cap) * 4, .shared, .transient);
+        const token_capacity = @max(max_seq, max_chunk_cap, MAX_SPEC_BATCH_TOTAL_TOKENS, session_module.MAX_BATCH_SLOTS);
+        var tok_ids_buf = try Buffer.initWithTier(device, token_capacity * 4, .shared, .transient);
         errdefer tok_ids_buf.deinit();
         var pos_buf = try Buffer.initWithTier(device, MAX_PREFILL_POS_SLOTS * 4, .shared, .transient);
         errdefer pos_buf.deinit();
@@ -1209,7 +1211,7 @@ pub const Inkling2Session = struct {
         metal.c_abi.refract_metal_device_flush_residency(self.device.handle);
     }
 
-    /// Lazily allocates/grows `sconv_snap_buf` (`0 -> 1 -> 2 -> 4 -> 6` slots, capped at `MAX_SPEC_BATCH_SLOTS`)
+    /// Lazily allocates/grows `sconv_snap_buf` (`0 -> 1 -> 2 -> 4 -> 6 -> 8` slots)
     /// only when speculative verification runs.
     fn ensureSconvSnapBuf(self: *Inkling2Session, min_slots: usize) !void {
         const clamped = @min(min_slots, MAX_SPEC_BATCH_SLOTS);
@@ -1220,6 +1222,8 @@ pub const Inkling2Session = struct {
             2
         else if (clamped <= 4)
             4
+        else if (clamped <= 6)
+            6
         else
             MAX_SPEC_BATCH_SLOTS;
 
@@ -1444,13 +1448,13 @@ pub const Inkling2Session = struct {
         _ = self;
     }
 
-    /// Lazily upgrades KV + ShortConv arenas in steps (`1 -> 2 -> 4 -> 8`), preserving all live
+    /// Lazily upgrades KV + ShortConv arenas in steps (`1 -> 2 -> 6 -> 8`), preserving all live
     /// slots via a 1-shot GPU copy.
     fn ensureBatchPool(self: *Inkling2Session, min_slots: usize) !void {
         const target_slots: usize = if (min_slots <= 2)
             2
-        else if (min_slots <= MAX_SPEC_BATCH_SLOTS)
-            MAX_SPEC_BATCH_SLOTS
+        else if (min_slots <= 6)
+            6
         else
             session_module.MAX_BATCH_SLOTS;
         if (target_slots <= self.batch_slots_cap) return;
@@ -4150,7 +4154,7 @@ pub const Inkling2Session = struct {
             // ---- Stage L: Router (Wave 10 fused BF16-in TopK for m<=16 / BF16-in linear + TopK) + MoE ----
             try self.encodeRouter(enc, L, m, use_bf16_mlp_act);
 
-            self.encodeMoeBlock(enc, L, m, use_bf16_mlp_act, use_bf16_graph);
+            _ = self.encodeMoeBlock(enc, L, m, use_bf16_mlp_act, use_bf16_graph, false);
             enc.memoryBarrier();
 
             // ---- Fused mlp_sconv + Residual Add -> x_cur (eliminates vec_add_f32!) ----
@@ -5071,6 +5075,7 @@ pub const Inkling2Session = struct {
     /// - `6 <= m < 64`: Single-dispatch grouped MoE (`moe_group_tokens` + `*_moe_grouped_*`)
     /// - `2 <= m <= 5`: Wave 6 split-bucket grouped MoE (`cnt=1..3` 4-row/TG `*_lo` + `cnt>=4` NAX concurrently!)
     /// - `m == 1` (or BF16 / fallback): ungrouped `*_moe_gate_up_swiglu` + `*_moe_down_combine`
+    /// Returns true if the grouped reduction is deferred to the batched MLP ShortConv.
     fn encodeMoeBlock(
         self: *const Inkling2Session,
         enc: *metal.ComputeEncoder,
@@ -5078,7 +5083,8 @@ pub const Inkling2Session = struct {
         m: usize,
         mlp_norm_is_bf16: bool,
         bf16_out: bool,
-    ) void {
+        batched_decode: bool,
+    ) bool {
         const cfg = self.cfg;
         const H = cfg.hidden_size;
         const E = cfg.n_routed_experts;
@@ -5339,8 +5345,9 @@ pub const Inkling2Session = struct {
                 enc.memoryBarrier();
                 used_bf16_down_out = true;
 
+                // Top-k contains each expert at most once per token. HI chunks start at nine rows.
                 if (has_v8_split_nvfp4) {
-                    enc.dispatchThreadgroupsIndirectFast(
+                    if (m > 8) enc.dispatchThreadgroupsIndirectFast(
                         &self.kernels.nvfp4_moe_grouped_w13_v8_hi_bf16in.?,
                         sb,
                         S.moe_indirect_w13 + 16,
@@ -5373,7 +5380,7 @@ pub const Inkling2Session = struct {
                         &.{BytesBinding.fromValue(kernels_mod.MoeParams, &moe_p, 7)},
                     );
                     enc.memoryBarrier();
-                    enc.dispatchThreadgroupsIndirectFast(
+                    if (m > 8) enc.dispatchThreadgroupsIndirectFast(
                         &self.kernels.nvfp4_moe_grouped_w2_v8_hi_bf16out.?,
                         sb,
                         S.moe_indirect_w2 + 16,
@@ -5406,7 +5413,7 @@ pub const Inkling2Session = struct {
                         &.{BytesBinding.fromValue(kernels_mod.MoeParams, &moe_p, 7)},
                     );
                 } else {
-                    enc.dispatchThreadgroupsIndirectFast(
+                    if (m > 8) enc.dispatchThreadgroupsIndirectFast(
                         &self.kernels.mxfp8_moe_grouped_w13_v8_hi_bf16in.?,
                         sb,
                         S.moe_indirect_w13 + 16,
@@ -5437,7 +5444,7 @@ pub const Inkling2Session = struct {
                         &.{BytesBinding.fromValue(kernels_mod.MoeParams, &moe_p, 6)},
                     );
                     enc.memoryBarrier();
-                    enc.dispatchThreadgroupsIndirectFast(
+                    if (m > 8) enc.dispatchThreadgroupsIndirectFast(
                         &self.kernels.mxfp8_moe_grouped_w2_v8_hi_bf16out.?,
                         sb,
                         S.moe_indirect_w2 + 16,
@@ -5810,6 +5817,8 @@ pub const Inkling2Session = struct {
                     .bf16 => unreachable,
                 }
             }
+            if (batched_decode and bf16_out and used_bf16_down_out and K == 8 and
+                self.kernels.moe_reduce8_short_conv_batched_bf16_io != null) return true;
             enc.memoryBarrier();
 
             const h4 = H / 4;
@@ -5940,6 +5949,7 @@ pub const Inkling2Session = struct {
                 },
             }
         }
+        return false;
     }
 
     fn encodeMessageGateTripleBf16WithNorm(
@@ -8824,7 +8834,7 @@ pub const Inkling2Session = struct {
             // Router (Wave 10 fused BF16-in TopK for m<=16 / BF16-in linear + TopK) + MoE
             try self.encodeRouter(enc, L, m, use_bf16_mlp_act);
 
-            self.encodeMoeBlock(enc, L, m, use_bf16_mlp_act, use_bf16_graph);
+            const fuse_reduce = self.encodeMoeBlock(enc, L, m, use_bf16_mlp_act, use_bf16_graph, true);
             enc.memoryBarrier();
 
             // Slotted mlp_sconv + Residual Add -> x_cur
@@ -8834,18 +8844,21 @@ pub const Inkling2Session = struct {
                 .channels = @intCast(H),
                 .add_residual = 1,
             };
+            const mlp_sc_bufs = [_]metal.BufferBinding{
+                .{ .buffer = sb, .offset = if (fuse_reduce) S.moe_down_out else S.moe_out, .index = 0 },
+                .{ .buffer = &self.sconv_buf, .offset = vc.mlp_sconv_off, .index = 1 },
+                .{ .buffer = self.wBuf(L.mlp_sconv_w), .offset = L.mlp_sconv_w.off, .index = 2 },
+                .{ .buffer = sb, .offset = S.residual, .index = 3 },
+                .{ .buffer = sb, .offset = x_cur, .index = 4 },
+                .{ .buffer = &self.slot_ids_buf, .index = 5 },
+                .{ .buffer = sb, .offset = S.expert_weights, .index = 7 },
+            };
+            const threads = if (fuse_reduce) H / 4 else H;
             enc.dispatchThreadsFast(
-                sc_batched,
-                .{ H, m, 1 },
-                .{ @min(@as(u64, 64), H), 1, 1 },
-                &.{
-                    .{ .buffer = sb, .offset = S.moe_out, .index = 0 },
-                    .{ .buffer = &self.sconv_buf, .offset = vc.mlp_sconv_off, .index = 1 },
-                    .{ .buffer = self.wBuf(L.mlp_sconv_w), .offset = L.mlp_sconv_w.off, .index = 2 },
-                    .{ .buffer = sb, .offset = S.residual, .index = 3 },
-                    .{ .buffer = sb, .offset = x_cur, .index = 4 },
-                    .{ .buffer = &self.slot_ids_buf, .index = 5 },
-                },
+                if (fuse_reduce) &self.kernels.moe_reduce8_short_conv_batched_bf16_io.? else sc_batched,
+                .{ threads, m, 1 },
+                .{ @min(@as(u64, 64), threads), 1, 1 },
+                if (fuse_reduce) &mlp_sc_bufs else mlp_sc_bufs[0..6],
                 &.{BytesBinding.fromValue(kernels_mod.ShortConvBatchedParams, &mlp_sc_bp, 6)},
             );
             enc.memoryBarrier();
@@ -9554,7 +9567,7 @@ pub const Inkling2Session = struct {
             // Router (Wave 10 fused BF16-in TopK for m<=16 / BF16-in linear + TopK) + Wave 7/8/9 `*_v8` MoE
             try self.encodeRouter(enc, L, m_total, use_bf16_mlp_act);
 
-            self.encodeMoeBlock(enc, L, m_total, use_bf16_mlp_act, use_bf16_graph);
+            _ = self.encodeMoeBlock(enc, L, m_total, use_bf16_mlp_act, use_bf16_graph, false);
             enc.memoryBarrier();
 
             // Multi-token-per-slot mlp_sconv + Residual Add -> x_cur
@@ -9800,10 +9813,8 @@ pub const Inkling2Session = struct {
         _ = try self.cached_batch_spec_cbs[victim_idx].cb.?.replayAndWait(null, "inkling2_batch_spec_replay");
     }
 
-    /// Wave 8/9 `B = 2..4` batched speculative decode: per-slot `AdaptiveSuffixDrafter` (0-ms PLD hits!)
-    /// + Slot 0 DFlash2 (greedy or stochastic sparse dist!) + Slots 1..3 adaptive DSpark
-    /// + 1-CB multi-slot verify with reusable Metal 4 tape (both greedy AND uniform-temperature stochastic!).
-    /// Returns `true` if handled speculatively, `false` to fall back to plain `stepBatch`.
+    /// Verify a batch of suffix or neural drafts together. Seven and eight streams
+    /// need batched DFlash2 to amortize verification within the 16-row budget.
     fn tryStepBatchSpeculative(
         self: *Inkling2Session,
         active_slots: []const session_module.BatchSlotId,
@@ -9811,6 +9822,7 @@ pub const Inkling2Session = struct {
     ) !bool {
         const B = active_slots.len;
         if (B < 2 or B > MAX_SPEC_BATCH_SLOTS) return false;
+        if (B > 6 and (self.dflash2 == null or !self.dflash2.?.supportsBatchedSlots())) return false;
         if (self.kernels.prepare_qr_heads_batched == null or
             self.kernels.kv_short_conv_prep_append_batched_spec == null or
             self.kernels.short_conv_seq_fused_batched_spec == null or
@@ -9853,9 +9865,7 @@ pub const Inkling2Session = struct {
         }
         if (!all_greedy and !all_stoch) return false;
 
-        // Base per-slot neural draft cap by batch size (keeps m_total <= 16 inside single-pass 16x64 NAX):
-        // B=2 -> K up to 7 (m=12..16), B=3 -> K up to 4 (m=12..15), B=4 -> K up to 3 (m=12..16),
-        // B=5..6 -> K up to 2 (m=14..16 via shared-weight batched DFlash2!).
+        // The shared budget trims these per-slot caps to at most 16 rows including anchors.
         const default_dspark_cap: usize = switch (B) {
             2 => 7,
             3 => 4,
@@ -10313,7 +10323,7 @@ pub const Inkling2Session = struct {
     }
 
     /// Executes 1 batched GPU decode step across `active_slots` (`1 <= B <= MAX_BATCH_SLOTS`),
-    /// using Wave 7 `B=2..4` batched speculative decode when eligible and falling back to
+    /// using batched speculative decode when eligible and falling back to
     /// 1-token/slot reusable Metal 4 CB tape otherwise.
     pub fn stepBatch(
         self: *Inkling2Session,
@@ -10584,7 +10594,6 @@ pub const Inkling2Session = struct {
             return .{ .count = 0, .finished_length = true };
         }
         if (slot != 0) {
-            // Slots 1..5 keep full per-slot Suffix cascade + adaptive DFlash2/DSpark (greedy & stochastic!) even after slot 0 finishes!
             const slot_fast_greedy = (st.opts.sampling.mode == .greedy and !st.opts.sampling.hasPenalties());
             const slot_can_stoch = (st.opts.sampling.mode == .stochastic and !st.opts.sampling.hasPenalties() and
                 st.sampler != null and (st.opts.sampling.top_k == null or st.opts.sampling.top_k.? <= MAX_TOPK));
@@ -11226,7 +11235,9 @@ test "Inkling HINT8 non-NAX QKV scratch keeps full FP32 rows disjoint across res
 }
 
 test "session: Wave 7/8 batched spec constants and adaptive budget clamping fit single-pass NAX verify" {
-    try std.testing.expectEqual(@as(usize, 6), MAX_SPEC_BATCH_SLOTS);
+    try std.testing.expectEqual(@as(usize, 8), MAX_SPEC_BATCH_SLOTS);
+    try std.testing.expectEqual(MAX_SPEC_BATCH_SLOTS, dflash2_mod.MAX_DFLASH2_SLOTS);
+    try std.testing.expect(MAX_SPEC_BATCH_TOTAL_TOKENS <= dflash2_mod.MAX_DFLASH2_BATCH_DRAFT_ROWS);
     try std.testing.expectEqual(@as(usize, 16), MAX_SPEC_BATCH_TOTAL_TOKENS);
     try std.testing.expectEqual(@as(usize, 7), MAX_SPEC_BATCH_SLOT_K);
     try std.testing.expect(MAX_SPEC_BATCH_SLOTS <= MAX_BATCH_SLOTS);
@@ -11252,6 +11263,13 @@ test "session: Wave 7/8 batched spec constants and adaptive budget clamping fit 
     var b6 = [_]usize{ 2, 2, 2, 2, 2, 2 };
     Inkling2Session.clampBatchSpecDraftBudget(&b6);
     try std.testing.expectEqual(@as(usize, 10), b6[0] + b6[1] + b6[2] + b6[3] + b6[4] + b6[5]);
+
+    var b7: [7]usize = @splat(2);
+    Inkling2Session.clampBatchSpecDraftBudget(&b7);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 1, 2, 2 }, &b7);
+    var b8: [8]usize = @splat(2);
+    Inkling2Session.clampBatchSpecDraftBudget(&b8);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 1, 1, 1, 1 }, &b8);
 }
 
 test "session: sliding_cap ring buffer chunk clamp preserves 8192 chunk-0 and zero wrap collision" {

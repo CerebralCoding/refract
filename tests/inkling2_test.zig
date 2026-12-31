@@ -32,6 +32,16 @@ test "inkling2: native E2M1 / FP8_E4M3 / UE8M0 / BF16 exact bit decode" {
     try std.testing.expectApproxEqAbs(@as(f32, 3.140625), bf.toF32(), 1e-6);
 }
 
+test "inkling2: reject router shapes beyond the GPU expert and reduction limits" {
+    var cfg = inkling2.Inkling2Config{ .n_routed_experts = 256, .num_experts_per_tok = 16 };
+    try cfg.validate();
+    cfg.n_routed_experts = 257;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+    cfg.n_routed_experts = 128;
+    cfg.num_experts_per_tok = 17;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
 test "inkling2: Inkling2Config loop schedule and visitInfo invariants" {
     const cfg = inkling2.Inkling2Config{};
     try cfg.validate();
@@ -365,6 +375,84 @@ test "inkling2: Metal 4 NVFP4 & MXFP8 MoE kernels match FP64 CPU oracle" {
     }
 }
 
+test "inkling2: fused MoE reduction and batched ShortConv preserve BF16 output and per-slot state" {
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try inkling2.Inkling2KernelLib.init(&device);
+    defer kernels.deinit();
+    const mk = inkling2.metal_kernels;
+    const H = 2304;
+    const K = 8;
+    const slots = [_]u32{ 7, 0, 4, 6, 2, 1, 5, 3 };
+    const stride = 3 * H + 64;
+
+    var down = try device.allocShared(slots.len * K * H * 2);
+    defer down.deinit();
+    var expert = try device.allocShared(slots.len * K * 4);
+    defer expert.deinit();
+    var weight = try device.allocShared(H * 4 * 2);
+    defer weight.deinit();
+    var residual = try device.allocShared(slots.len * H * 2);
+    defer residual.deinit();
+    var ids = try device.allocShared(slots.len * 4);
+    defer ids.deinit();
+    var reduced = try device.allocShared(slots.len * H * 2);
+    defer reduced.deinit();
+    var ref_state = try device.allocShared(slots.len * stride * 4);
+    defer ref_state.deinit();
+    var fused_state = try device.allocShared(slots.len * stride * 4);
+    defer fused_state.deinit();
+    var ref_out = try device.allocShared(slots.len * H * 2);
+    defer ref_out.deinit();
+    var fused_out = try device.allocShared(slots.len * H * 2);
+    defer fused_out.deinit();
+
+    try ids.writeSlice(u32, &slots);
+    for ([_]*metal.Buffer{ &down, &weight, &residual }) |buf| {
+        for (try buf.asSliceMut(u16), 0..) |*v, i| {
+            v.* = core.Bf16.fromF32(@as(f32, @floatFromInt((i * 43) % 127)) * 0.031 - 1.8).bits;
+        }
+    }
+    for (try expert.asSliceMut(f32), 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 23 + 1)) * 0.079;
+    for (try ref_state.asSliceMut(f32), 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 89)) * 0.013 - 0.5;
+    @memcpy(try fused_state.asSliceMut(f32), try ref_state.asSliceConst(f32));
+
+    for ([_]usize{ slots.len, 3 }) |m| {
+        const moe = mk.MoeParams{ .m = @intCast(m), .hidden = H, .inter = 1152, .top_k = K, .gate_cap = 4, .up_cap = 25 };
+        const sc = mk.ShortConvBatchedParams{ .m = @intCast(m), .channels = H, .sconv_slot_stride_elems = stride, .add_residual = 1 };
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try enc.dispatchThreads(&kernels.moe_weighted_reduce_bf16_io.?, .{ H / 4, m, 1 }, .{ 256, 1, 1 }, &.{
+            .{ .buffer = &down, .index = 0 },
+            .{ .buffer = &expert, .index = 1 },
+            .{ .buffer = &reduced, .index = 2 },
+        }, &.{metal.BytesBinding.fromValue(mk.MoeParams, &moe, 3)});
+        enc.memoryBarrier();
+        try enc.dispatchThreads(&kernels.short_conv_seq_fused_batched_bf16_io.?, .{ H, m, 1 }, .{ 64, 1, 1 }, &.{
+            .{ .buffer = &reduced, .index = 0 },
+            .{ .buffer = &ref_state, .index = 1 },
+            .{ .buffer = &weight, .index = 2 },
+            .{ .buffer = &residual, .index = 3 },
+            .{ .buffer = &ref_out, .index = 4 },
+            .{ .buffer = &ids, .index = 5 },
+        }, &.{metal.BytesBinding.fromValue(mk.ShortConvBatchedParams, &sc, 6)});
+        try enc.dispatchThreads(&kernels.moe_reduce8_short_conv_batched_bf16_io.?, .{ H / 4, m, 1 }, .{ 64, 1, 1 }, &.{
+            .{ .buffer = &down, .index = 0 },
+            .{ .buffer = &fused_state, .index = 1 },
+            .{ .buffer = &weight, .index = 2 },
+            .{ .buffer = &residual, .index = 3 },
+            .{ .buffer = &fused_out, .index = 4 },
+            .{ .buffer = &ids, .index = 5 },
+            .{ .buffer = &expert, .index = 7 },
+        }, &.{metal.BytesBinding.fromValue(mk.ShortConvBatchedParams, &sc, 6)});
+        enc.end();
+        _ = try cmd.commitAndWait(null, "inkling2_moe_short_conv_parity");
+        try std.testing.expectEqualSlices(u16, try ref_out.asSliceConst(u16), try fused_out.asSliceConst(u16));
+        try std.testing.expectEqualSlices(u32, try ref_state.asSliceConst(u32), try fused_state.asSliceConst(u32));
+    }
+}
+
 test "inkling2: Metal 4 BlockAttentionResidual, ShortConv, DynamicShortConv, and Router match CPU oracle" {
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -497,36 +585,45 @@ test "inkling2: Metal 4 BlockAttentionResidual, ShortConv, DynamicShortConv, and
 
     // 3. MoE Router Top-K parity
     {
-        const E: usize = 32;
+        const E: usize = 128;
         const K: usize = 4;
-        var logits: [E]f32 = undefined;
+        const M = 3;
+        var logits: [M * E]f32 = @splat(std.math.nan(f32));
         var bias: [E]f32 = undefined;
         for (0..E) |i| {
             logits[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11) % 31)) - 15)) * 0.15;
             bias[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 13)) - 6)) * 0.03;
         }
-        var ref_ids: [K]u32 = undefined;
-        var ref_w: [K]f32 = undefined;
-        inkling2.cpu_oracle.routeTopKRef(&logits, &bias, K, 8.0, &ref_ids, &ref_w);
+        logits[E + 96] = 0;
+        logits[E + 64] = 0;
+        bias[64] = -std.math.floatMax(f32);
+        bias[96] = -std.math.floatMax(f32);
+        var ref_ids: [M * K]u32 = undefined;
+        var ref_w: [M * K]f32 = undefined;
+        for (0..M) |i| {
+            inkling2.cpu_oracle.routeTopKRef(logits[i * E ..][0..E], &bias, K, 8.0, ref_ids[i * K ..][0..K], ref_w[i * K ..][0..K]);
+        }
+        try std.testing.expectEqualSlices(u32, &.{ 64, 96, 0, 1, 0, 1, 2, 3 }, ref_ids[K..]);
+        try std.testing.expectEqualSlices(f32, &.{ 4, 4, 0, 0, 0, 0, 0, 0 }, ref_w[K..]);
 
-        var l_buf = try device.allocShared(E * 4);
+        var l_buf = try device.allocShared(M * E * 4);
         defer l_buf.deinit();
         try l_buf.writeSlice(f32, &logits);
         var b_buf = try device.allocShared(E * 4);
         defer b_buf.deinit();
         try b_buf.writeSlice(f32, &bias);
-        var ids_buf = try device.allocShared(K * 4);
+        var ids_buf = try device.allocShared(M * K * 4);
         defer ids_buf.deinit();
-        var w_buf = try device.allocShared(K * 4);
+        var w_buf = try device.allocShared(M * K * 4);
         defer w_buf.deinit();
 
-        const rp = inkling2.metal_kernels.RouterParams{ .m = 1, .num_experts = E, .top_k = K, .route_scale = 8.0 };
+        const rp = inkling2.metal_kernels.RouterParams{ .m = M, .num_experts = E, .top_k = K, .route_scale = 8.0 };
         var cmd = try device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoder();
         try enc.dispatchThreadgroups(
             &kernels.moe_router_topk,
-            .{ 1, 1, 1 },
+            .{ M, 1, 1 },
             .{ 32, 1, 1 },
             &.{
                 .{ .buffer = &l_buf, .index = 0 },
@@ -578,7 +675,7 @@ test "inkling2: MoE grouping preserves input order across mixed-precision expert
             else => @intCast(2 + ((i / k) * 5 + i % k) % 125),
         };
     }
-    for ([_]usize{ 5, 32, 63 }) |m| {
+    for ([_]usize{ 5, 8, 9, 32, 63 }) |m| {
         const params = Params{ .m = @intCast(m), .num_experts = experts, .top_k = k, .w13_n_tiles = 288, .w2_n_tiles = 576 };
         var expected: [max_pairs]u32 = undefined;
         var count: usize = 0;

@@ -688,6 +688,7 @@ pub const Qwen4KernelLib = struct {
     h8_mv_hc_inject: Pipeline,
     h8_m2_hc_inject: Pipeline,
     h8_smallm_hc_inject: Pipeline,
+    h8_pair_hc_inject: Pipeline,
     ple_engram_gather_a8g64: Pipeline,
     ple_gate: Pipeline,
     ple_norm_key_gate_norm_conv_bf16: Pipeline,
@@ -945,6 +946,7 @@ pub const Qwen4KernelLib = struct {
             .{ .fn_name = "qwen4_h8_mv_hc_inject_f32", .dst_req = &lib.h8_mv_hc_inject },
             .{ .fn_name = "qwen4_h8_m2_hc_inject_f32", .dst_req = &lib.h8_m2_hc_inject },
             .{ .fn_name = "qwen4_h8_smallm_hc_inject_f32", .dst_req = &lib.h8_smallm_hc_inject },
+            .{ .fn_name = "qwen4_h8_pair_hc_inject_f32", .dst_req = &lib.h8_pair_hc_inject },
             .{ .fn_name = "qwen4_ple_engram_gather_a8g64", .dst_req = &lib.ple_engram_gather_a8g64 },
             .{ .fn_name = "qwen4_ple_gate", .dst_req = &lib.ple_gate },
             .{ .fn_name = "qwen4_ple_norm_key_gate_norm_conv_bf16", .dst_req = &lib.ple_norm_key_gate_norm_conv_bf16 },
@@ -1376,6 +1378,7 @@ pub const Qwen4KernelLib = struct {
         self.ple_gate.deinit();
         self.ple_engram_gather_a8g64.deinit();
         self.h8_smallm_hc_inject.deinit();
+        self.h8_pair_hc_inject.deinit();
         self.h8_m2_hc_inject.deinit();
         self.h8_mv_hc_inject.deinit();
         self.h8_m2_hc_inject_inline.deinit();
@@ -2615,9 +2618,10 @@ pub const Qwen4KernelLib = struct {
                 &.{BytesBinding.fromValue(MvHcInjectParams, &params, 5)},
             );
         } else {
+            const paired = m >= 5 and m <= 8 and n % 2 == 0 and hc_count == 4 and hyper.offset % 8 == 0;
             try enc.dispatchThreadgroups(
-                &self.h8_smallm_hc_inject,
-                .{ @intCast((n + 3) / 4), 1, 1 },
+                if (paired) &self.h8_pair_hc_inject else &self.h8_smallm_hc_inject,
+                .{ @intCast(if (paired) (n + 7) / 8 else (n + 3) / 4), 1, 1 },
                 .{ 128, 1, 1 },
                 &.{ x_rot.binding(0), w.binding(1), scales.binding(2), hc_inject.binding(3), hyper.binding(4) },
                 &.{BytesBinding.fromValue(MvHcInjectParams, &params, 5)},

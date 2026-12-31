@@ -242,16 +242,18 @@ pub fn routeTopKRef(
 
     for (0..n) |i| {
         const s: f32 = @floatCast(1.0 / (1.0 + @exp(-@as(f64, logits[i]))));
-        scores[i] = s;
         biased[i] = s + bias[i];
+        const valid = std.math.isFinite(logits[i]) and std.math.isFinite(biased[i]);
+        scores[i] = if (valid) s else 0;
+        if (!valid) biased[i] = -std.math.inf(f32);
     }
 
     var sum_w: f64 = 0.0;
     for (0..top_k) |k| {
-        var best_idx: usize = 0;
+        var best_idx: usize = n;
         var best_val: f32 = -std.math.inf(f32);
         for (0..n) |i| {
-            if (!used[i] and biased[i] > best_val) {
+            if (!used[i] and (best_idx == n or biased[i] > best_val)) {
                 best_val = biased[i];
                 best_idx = i;
             }

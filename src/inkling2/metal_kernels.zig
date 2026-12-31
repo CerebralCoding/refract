@@ -628,6 +628,7 @@ pub const Inkling2KernelLib = struct {
     short_conv_seq_prefill_bf16_io: ?Pipeline = null,
     short_conv_seq_fused_bf16_io: ?Pipeline = null,
     short_conv_seq_fused_batched_bf16_io: ?Pipeline = null,
+    moe_reduce8_short_conv_batched_bf16_io: ?Pipeline = null,
     short_conv_seq_fused_batched_spec_bf16_io: ?Pipeline = null,
     inkling2_sdpa_prefill_flash_bf16_io: ?Pipeline = null,
     inkling2_sdpa_prefill_flash_gqa_bf16out: ?Pipeline = null,
@@ -859,6 +860,7 @@ pub const Inkling2KernelLib = struct {
             .{ .fn_name = "short_conv_seq_prefill_bf16_io", .dst_opt = &self.short_conv_seq_prefill_bf16_io, .options = opt_tg256 },
             .{ .fn_name = "short_conv_seq_fused_bf16_io", .dst_opt = &self.short_conv_seq_fused_bf16_io, .options = opt_tg256 },
             .{ .fn_name = "short_conv_seq_fused_batched_bf16_io", .dst_opt = &self.short_conv_seq_fused_batched_bf16_io, .options = opt_tg256 },
+            .{ .fn_name = "moe_reduce8_short_conv_batched_bf16_io", .dst_opt = &self.moe_reduce8_short_conv_batched_bf16_io, .options = opt_tg256 },
             .{ .fn_name = "short_conv_seq_fused_batched_spec_bf16_io", .dst_opt = &self.short_conv_seq_fused_batched_spec_bf16_io, .options = opt_tg256 },
             .{ .fn_name = "inkling2_sdpa_prefill_flash_bf16_io", .dst_opt = &self.inkling2_sdpa_prefill_flash_bf16_io, .options = opt_tg128_simd },
             .{ .fn_name = "inkling2_sdpa_prefill_flash_gqa_bf16out", .dst_opt = &self.inkling2_sdpa_prefill_flash_gqa_bf16out, .options = opt_tg128_simd },
@@ -1062,6 +1064,7 @@ pub const Inkling2KernelLib = struct {
         if (self.short_conv_seq_prefill_bf16_io) |*p| p.deinit();
         if (self.short_conv_seq_fused_bf16_io) |*p| p.deinit();
         if (self.short_conv_seq_fused_batched_bf16_io) |*p| p.deinit();
+        if (self.moe_reduce8_short_conv_batched_bf16_io) |*p| p.deinit();
         if (self.short_conv_seq_fused_batched_spec_bf16_io) |*p| p.deinit();
         if (self.inkling2_sdpa_prefill_flash_bf16_io) |*p| p.deinit();
         if (self.inkling2_sdpa_prefill_flash_gqa_bf16out) |*p| p.deinit();

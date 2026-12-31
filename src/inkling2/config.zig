@@ -291,7 +291,8 @@ pub const Inkling2Config = struct {
         if (self.d_rel == 0 or self.rel_extent == 0 or self.sliding_window_size == 0) return error.InvalidConfig;
         if (self.sconv_kernel_size < 2 or self.sconv_kernel_size > 16) return error.InvalidConfig;
         if (self.n_layers_per_attn_res_block == 0) return error.InvalidConfig;
-        if (self.n_routed_experts == 0 or self.num_experts_per_tok == 0 or self.num_experts_per_tok > self.n_routed_experts) return error.InvalidConfig;
+        if (self.n_routed_experts == 0 or self.n_routed_experts > 256 or
+            self.num_experts_per_tok == 0 or self.num_experts_per_tok > @min(16, self.n_routed_experts)) return error.InvalidConfig;
         if (self.moe_intermediate_size == 0) return error.InvalidConfig;
         if (self.num_passes == 0) return error.InvalidConfig;
         if (self.num_passes > 1) {

@@ -3129,29 +3129,33 @@ static inline void lm_head_argmax_f16_nax_64_impl(
                     val += (tg_partials[4u * TILE_ELEMS + off] + tg_partials[5u * TILE_ELEMS + off]) +
                            (tg_partials[6u * TILE_ELEMS + off] + tg_partials[7u * TILE_ELEMS + off]);
                 }
-                const float scaled = valid_col ? (val * ws) : -FLT_MAX;
-                const uint nf = (valid_col && is_nonfinite_bits(scaled)) ? 1u : 0u;
-                any_nf[it] |= simd_or(nf);
-                const float gm_v = simd_max(scaled);
-                const uint gi = simd_min((scaled == gm_v && valid_col) ? gn : 0xFFFFFFFFu);
-                if (gm_v > best_v[it] || (gm_v == best_v[it] && gi < best_id[it])) {
-                    best_v[it] = gm_v;
-                    best_id[it] = gi;
+                if (valid_col) {
+                    const float scaled = val * ws;
+                    if (is_nonfinite_bits(scaled)) {
+                        any_nf[it] = 1u;
+                    } else if (scaled > best_v[it] || (scaled == best_v[it] && gn < best_id[it])) {
+                        best_v[it] = scaled;
+                        best_id[it] = gn;
+                    }
                 }
             }
         }
         if (sub == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (simd_lane == 0u) {
-        #pragma clang loop unroll(full)
-        for (uint it = 0u; it < ROW_ITERS; ++it) {
-            const uint r = simd_id + it * NUM_SGS;
-            if (r < m_u) {
+    // Each lane owns the same row in both 32-column halves.
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < ROW_ITERS; ++it) {
+        const uint r = simd_id + it * NUM_SGS;
+        if (r < m_u) {
+            const float vmax = simd_max(best_v[it]);
+            const uint id = simd_min(best_v[it] == vmax ? best_id[it] : 0xFFFFFFFFu);
+            const uint nf = simd_or(any_nf[it]);
+            if (simd_lane == 0u) {
                 const ulong tidx = ulong(r) * ulong(p.num_tgs_per_row) + ulong(tile_x);
-                partial_vals[tidx] = best_v[it];
-                partial_ids[tidx] = best_id[it];
-                partial_flags[tidx] = any_nf[it];
+                partial_vals[tidx] = vmax;
+                partial_ids[tidx] = id;
+                partial_flags[tidx] = nf;
             }
         }
     }
