@@ -5046,8 +5046,8 @@ test "QWEN4-20: Hyper-Connection Fused hc.down NAX + Act + Inject + FWHT-256 i8 
         //    and `encodeHcDownActFwhtI8W8A8NaxM32` (BM=32, dynamic_extent K) vs unfused
         //    `encodeMatmulI8W8A8Pc` + `encodeHcDownActFwhtI8B256` across varied M, hc_dim, hc_count, combine!
         const cases = [_]struct { m: usize, d: usize, hc: usize, combine: bool }{
-            .{ .m = 3, .d = 256, .hc = 2, .combine = true },   // hc_dim=512 (2 blocks < 4 Split-K!)
-            .{ .m = 8, .d = 512, .hc = 4, .combine = true },   // hc_dim=2048 (8 blocks)
+            .{ .m = 3, .d = 256, .hc = 2, .combine = true }, // hc_dim=512 (2 blocks < 4 Split-K!)
+            .{ .m = 8, .d = 512, .hc = 4, .combine = true }, // hc_dim=2048 (8 blocks)
             .{ .m = 19, .d = 2048, .hc = 4, .combine = true }, // hc_dim=8192 (32 blocks, non-mult of 16)
             .{ .m = 33, .d = 2048, .hc = 4, .combine = false }, // use_combine=false (down_stride=256!)
             .{ .m = 64, .d = 2048, .hc = 4, .combine = true },

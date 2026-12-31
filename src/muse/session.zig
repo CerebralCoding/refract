@@ -3198,266 +3198,281 @@ pub const MuseMetalSession = struct {
                     }
                 }
             } else {
-            // Per-slot Split-K selection so 1 short slot never crushes `splitk64x64` for long slots!
-            var slot_splits: [MuseMetalSession.MAX_BATCH_SLOTS]usize = @splat(1);
-            var slot_use_split64x64: [MuseMetalSession.MAX_BATCH_SLOTS]bool = @splat(false);
-            var slot_po_off: [MuseMetalSession.MAX_BATCH_SLOTS]u64 = @splat(0);
-            var slot_ml_off: [MuseMetalSession.MAX_BATCH_SLOTS]u64 = @splat(0);
-            var any_slot_splitk = false;
-            var all_same_splits = true;
-            var common_splits: usize = 1;
-            if (can_nax_sdpa) {
-                const target_per_slot = @max(@as(usize, 20), (160 + b_len - 1) / b_len);
-                var sum_partial_rows: usize = 0;
-                for (0..b_len) |bi| {
-                    const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
-                    const u64x64 = (can_splitk64x64 and lens[bi] >= 2 and slot_eff_kv >= 128);
-                    slot_use_split64x64[bi] = u64x64;
-                    const sp = self.chooseNaxSdpaSplits(lens[bi], lens[bi] * b_len, slot_eff_kv, target_per_slot, u64x64);
-                    slot_splits[bi] = sp;
-                    sum_partial_rows += lens[bi] * sp;
-                }
-                while (sum_partial_rows > self.sdpa_partial_budget) {
-                    var max_bi: usize = 0;
-                    var max_sp: usize = 1;
+                // Per-slot Split-K selection so 1 short slot never crushes `splitk64x64` for long slots!
+                var slot_splits: [MuseMetalSession.MAX_BATCH_SLOTS]usize = @splat(1);
+                var slot_use_split64x64: [MuseMetalSession.MAX_BATCH_SLOTS]bool = @splat(false);
+                var slot_po_off: [MuseMetalSession.MAX_BATCH_SLOTS]u64 = @splat(0);
+                var slot_ml_off: [MuseMetalSession.MAX_BATCH_SLOTS]u64 = @splat(0);
+                var any_slot_splitk = false;
+                var all_same_splits = true;
+                var common_splits: usize = 1;
+                if (can_nax_sdpa) {
+                    const target_per_slot = @max(@as(usize, 20), (160 + b_len - 1) / b_len);
+                    var sum_partial_rows: usize = 0;
                     for (0..b_len) |bi| {
-                        if (slot_splits[bi] > max_sp) {
-                            max_sp = slot_splits[bi];
-                            max_bi = bi;
+                        const slot_eff_kv = if (is_sliding) @min(slot_pos[bi] + lens[bi], mc.sliding_window) else (slot_pos[bi] + lens[bi]);
+                        const u64x64 = (can_splitk64x64 and lens[bi] >= 2 and slot_eff_kv >= 128);
+                        slot_use_split64x64[bi] = u64x64;
+                        const sp = self.chooseNaxSdpaSplits(lens[bi], lens[bi] * b_len, slot_eff_kv, target_per_slot, u64x64);
+                        slot_splits[bi] = sp;
+                        sum_partial_rows += lens[bi] * sp;
+                    }
+                    while (sum_partial_rows > self.sdpa_partial_budget) {
+                        var max_bi: usize = 0;
+                        var max_sp: usize = 1;
+                        for (0..b_len) |bi| {
+                            if (slot_splits[bi] > max_sp) {
+                                max_sp = slot_splits[bi];
+                                max_bi = bi;
+                            }
+                        }
+                        if (max_sp <= 1) break;
+                        const new_sp = @max(@as(usize, 1), max_sp / 2);
+                        sum_partial_rows -= lens[max_bi] * (max_sp - new_sp);
+                        slot_splits[max_bi] = new_sp;
+                    }
+                    var cur_partial_rows: u64 = 0;
+                    const head_po_bytes: u64 = @intCast(mc.num_attention_heads * mc.head_dim * @sizeOf(f32));
+                    const head_ml_bytes: u64 = @intCast(mc.num_attention_heads * @sizeOf(f32));
+                    common_splits = slot_splits[0];
+                    for (0..b_len) |bi| {
+                        if (slot_splits[bi] > 1) any_slot_splitk = true;
+                        if (slot_splits[bi] != common_splits) all_same_splits = false;
+                        slot_po_off[bi] = cur_partial_rows * head_po_bytes;
+                        slot_ml_off[bi] = cur_partial_rows * head_ml_bytes;
+                        if (slot_splits[bi] > 1) {
+                            cur_partial_rows += @intCast(lens[bi] * slot_splits[bi]);
                         }
                     }
-                    if (max_sp <= 1) break;
-                    const new_sp = @max(@as(usize, 1), max_sp / 2);
-                    sum_partial_rows -= lens[max_bi] * (max_sp - new_sp);
-                    slot_splits[max_bi] = new_sp;
                 }
-                var cur_partial_rows: u64 = 0;
-                const head_po_bytes: u64 = @intCast(mc.num_attention_heads * mc.head_dim * @sizeOf(f32));
-                const head_ml_bytes: u64 = @intCast(mc.num_attention_heads * @sizeOf(f32));
-                common_splits = slot_splits[0];
-                for (0..b_len) |bi| {
-                    if (slot_splits[bi] > 1) any_slot_splitk = true;
-                    if (slot_splits[bi] != common_splits) all_same_splits = false;
-                    slot_po_off[bi] = cur_partial_rows * head_po_bytes;
-                    slot_ml_off[bi] = cur_partial_rows * head_ml_bytes;
-                    if (slot_splits[bi] > 1) {
-                        cur_partial_rows += @intCast(lens[bi] * slot_splits[bi]);
-                    }
-                }
-            }
 
-            // 2b. Per-slot QK-RMSNorm + RoPE + KV write (disjoint buffers -> execute concurrently!)
-            for (slot_indices, 0..) |si, bi| {
-                const lk = &self.batch_slots[si].?.kv[li];
-                const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                const kv_off: u64 = @intCast(row_off[bi] * kv_dim * @sizeOf(f32));
-                const slot_use_64x64 = slot_use_split64x64[bi] or (can_prefill64x64 and slot_splits[bi] == 1 and lens[bi] >= 64);
-                if (slot_use_64x64) {
-                    const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
-                    try self.muse_k.encodeQkNormRopeKvWriteQ16(
-                        &enc,
-                        BufferSlice.at(&self.q_buf, q_off),
-                        BufferSlice.at(&self.k_buf, kv_off),
-                        BufferSlice.at(&self.v_buf, kv_off),
-                        BufferSlice.at(&self.q_half_gqa_buf, q16_off),
-                        BufferSlice.whole(&lk.k_cache),
-                        BufferSlice.whole(&lk.v_cache),
-                        ks_slice,
-                        vs_slice,
-                        rope_slice,
-                        lens[bi],
-                        slot_pos[bi],
-                        mc.num_attention_heads,
-                        mc.num_key_value_heads,
-                        lk.cap,
-                        is_sliding,
-                        self.kv_format,
-                        mc.rms_norm_eps,
-                        mc.qk_scale_factor,
-                        theta,
-                    );
-                } else {
-                    try self.muse_k.encodeQkNormRopeKvWrite(
-                        &enc,
-                        BufferSlice.at(&self.q_buf, q_off),
-                        BufferSlice.at(&self.k_buf, kv_off),
-                        BufferSlice.at(&self.v_buf, kv_off),
-                        BufferSlice.whole(&lk.k_cache),
-                        BufferSlice.whole(&lk.v_cache),
-                        ks_slice,
-                        vs_slice,
-                        rope_slice,
-                        lens[bi],
-                        slot_pos[bi],
-                        mc.num_attention_heads,
-                        mc.num_key_value_heads,
-                        mc.head_dim,
-                        lk.cap,
-                        is_sliding,
-                        self.kv_format,
-                        mc.rms_norm_eps,
-                        mc.qk_scale_factor,
-                        theta,
-                    );
-                }
-            }
-            enc.memoryBarrier();
-
-            // 2c. Per-slot Causal GQA SDPA (all B slots execute concurrently with independent per-slot splits!)
-            if (can_nax_sdpa) {
+                // 2b. Per-slot QK-RMSNorm + RoPE + KV write (disjoint buffers -> execute concurrently!)
                 for (slot_indices, 0..) |si, bi| {
                     const lk = &self.batch_slots[si].?.kv[li];
                     const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
                     const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                    const sp = slot_splits[bi];
-                    if (sp > 1) {
-                        if (slot_use_split64x64[bi]) {
-                            const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
-                            try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
-                                &enc,
-                                BufferSlice.at(&self.q_half_gqa_buf, q16_off),
-                                BufferSlice.whole(&lk.k_cache),
-                                BufferSlice.whole(&lk.v_cache),
-                                ks_slice,
-                                vs_slice,
-                                BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
-                                BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
-                                BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
-                                lens[bi],
-                                slot_pos[bi],
-                                mc.num_attention_heads,
-                                mc.num_key_value_heads,
-                                lk.cap,
-                                if (is_sliding) mc.sliding_window else 0,
-                                self.kv_format,
-                                sp,
-                            );
-                        } else {
-                            const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                            try self.muse_k.encodeSdpaNaxHd128SplitK(
-                                &enc,
-                                BufferSlice.at(&self.q_buf, q_off),
-                                BufferSlice.whole(&lk.k_cache),
-                                BufferSlice.whole(&lk.v_cache),
-                                ks_slice,
-                                vs_slice,
-                                BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
-                                BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
-                                BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
-                                lens[bi],
-                                slot_pos[bi],
-                                mc.num_attention_heads,
-                                mc.num_key_value_heads,
-                                lk.cap,
-                                if (is_sliding) mc.sliding_window else 0,
-                                self.kv_format,
-                                sp,
-                            );
-                        }
+                    const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                    const kv_off: u64 = @intCast(row_off[bi] * kv_dim * @sizeOf(f32));
+                    const slot_use_64x64 = slot_use_split64x64[bi] or (can_prefill64x64 and slot_splits[bi] == 1 and lens[bi] >= 64);
+                    if (slot_use_64x64) {
+                        const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
+                        try self.muse_k.encodeQkNormRopeKvWriteQ16(
+                            &enc,
+                            BufferSlice.at(&self.q_buf, q_off),
+                            BufferSlice.at(&self.k_buf, kv_off),
+                            BufferSlice.at(&self.v_buf, kv_off),
+                            BufferSlice.at(&self.q_half_gqa_buf, q16_off),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            rope_slice,
+                            lens[bi],
+                            slot_pos[bi],
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            lk.cap,
+                            is_sliding,
+                            self.kv_format,
+                            mc.rms_norm_eps,
+                            mc.qk_scale_factor,
+                            theta,
+                        );
                     } else {
-                        const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                        if (slot_use_split64x64[bi] or (lens[bi] >= 64 and can_prefill64x64)) {
-                            const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
-                            try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
-                                &enc,
-                                BufferSlice.at(&self.q_half_gqa_buf, q16_off),
-                                BufferSlice.whole(&lk.k_cache),
-                                BufferSlice.whole(&lk.v_cache),
-                                ks_slice,
-                                vs_slice,
-                                BufferSlice.at(&self.attn_out_buf, q_off),
-                                lens[bi],
-                                slot_pos[bi],
-                                mc.num_attention_heads,
-                                mc.num_key_value_heads,
-                                lk.cap,
-                                if (is_sliding) mc.sliding_window else 0,
-                                self.kv_format,
-                            );
-                        } else if (lens[bi] >= 64 and can_prefill64) {
-                            try self.muse_k.encodeSdpaNaxHd128Prefill64(
-                                &enc,
-                                BufferSlice.at(&self.q_buf, q_off),
-                                BufferSlice.whole(&lk.k_cache),
-                                BufferSlice.whole(&lk.v_cache),
-                                ks_slice,
-                                vs_slice,
-                                BufferSlice.at(&self.attn_out_buf, q_off),
-                                lens[bi],
-                                slot_pos[bi],
-                                mc.num_attention_heads,
-                                mc.num_key_value_heads,
-                                lk.cap,
-                                if (is_sliding) mc.sliding_window else 0,
-                                self.kv_format,
-                            );
-                        } else {
-                            try self.muse_k.encodeSdpaNaxHd128(
-                                &enc,
-                                BufferSlice.at(&self.q_buf, q_off),
-                                BufferSlice.whole(&lk.k_cache),
-                                BufferSlice.whole(&lk.v_cache),
-                                ks_slice,
-                                vs_slice,
-                                BufferSlice.at(&self.attn_out_buf, q_off),
-                                lens[bi],
-                                slot_pos[bi],
-                                mc.num_attention_heads,
-                                mc.num_key_value_heads,
-                                lk.cap,
-                                if (is_sliding) mc.sliding_window else 0,
-                                self.kv_format,
-                            );
-                        }
+                        try self.muse_k.encodeQkNormRopeKvWrite(
+                            &enc,
+                            BufferSlice.at(&self.q_buf, q_off),
+                            BufferSlice.at(&self.k_buf, kv_off),
+                            BufferSlice.at(&self.v_buf, kv_off),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            rope_slice,
+                            lens[bi],
+                            slot_pos[bi],
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            mc.head_dim,
+                            lk.cap,
+                            is_sliding,
+                            self.kv_format,
+                            mc.rms_norm_eps,
+                            mc.qk_scale_factor,
+                            theta,
+                        );
                     }
                 }
-                if (any_slot_splitk) {
-                    enc.memoryBarrier();
-                    if (all_same_splits and common_splits > 1) {
-                        if (can_fuse_rgf) {
-                            if (use_dualfp16) {
-                                try self.muse_k.encodeSdpaReduceGateFwhtDualFp16(
+                enc.memoryBarrier();
+
+                // 2c. Per-slot Causal GQA SDPA (all B slots execute concurrently with independent per-slot splits!)
+                if (can_nax_sdpa) {
+                    for (slot_indices, 0..) |si, bi| {
+                        const lk = &self.batch_slots[si].?.kv[li];
+                        const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                        const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                        const sp = slot_splits[bi];
+                        if (sp > 1) {
+                            if (slot_use_split64x64[bi]) {
+                                const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
+                                try self.muse_k.encodeSdpaNaxHd128SplitK64x64(
                                     &enc,
-                                    BufferSlice.whole(&self.sdpa_partial_out),
-                                    BufferSlice.whole(&self.sdpa_partial_m),
-                                    BufferSlice.whole(&self.sdpa_partial_l),
-                                    BufferSlice.whole(&self.gate_buf),
-                                    BufferSlice.whole(&self.x_rot_buf),
-                                    total_m,
+                                    BufferSlice.at(&self.q_half_gqa_buf, q16_off),
+                                    BufferSlice.whole(&lk.k_cache),
+                                    BufferSlice.whole(&lk.v_cache),
+                                    ks_slice,
+                                    vs_slice,
+                                    BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                    BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                    BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                    lens[bi],
+                                    slot_pos[bi],
                                     mc.num_attention_heads,
-                                    mc.head_dim,
-                                    common_splits,
-                                    HINT8_SEED,
+                                    mc.num_key_value_heads,
+                                    lk.cap,
+                                    if (is_sliding) mc.sliding_window else 0,
+                                    self.kv_format,
+                                    sp,
                                 );
-                            } else if (use_i8) {
-                                if (total_m < 40 and common_splits >= 4) {
-                                    try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
+                            } else {
+                                const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                                try self.muse_k.encodeSdpaNaxHd128SplitK(
+                                    &enc,
+                                    BufferSlice.at(&self.q_buf, q_off),
+                                    BufferSlice.whole(&lk.k_cache),
+                                    BufferSlice.whole(&lk.v_cache),
+                                    ks_slice,
+                                    vs_slice,
+                                    BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                    BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                    BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                    lens[bi],
+                                    slot_pos[bi],
+                                    mc.num_attention_heads,
+                                    mc.num_key_value_heads,
+                                    lk.cap,
+                                    if (is_sliding) mc.sliding_window else 0,
+                                    self.kv_format,
+                                    sp,
+                                );
+                            }
+                        } else {
+                            const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                            if (slot_use_split64x64[bi] or (lens[bi] >= 64 and can_prefill64x64)) {
+                                const q16_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f16));
+                                try self.muse_k.encodeSdpaNaxHd128Prefill64x64(
+                                    &enc,
+                                    BufferSlice.at(&self.q_half_gqa_buf, q16_off),
+                                    BufferSlice.whole(&lk.k_cache),
+                                    BufferSlice.whole(&lk.v_cache),
+                                    ks_slice,
+                                    vs_slice,
+                                    BufferSlice.at(&self.attn_out_buf, q_off),
+                                    lens[bi],
+                                    slot_pos[bi],
+                                    mc.num_attention_heads,
+                                    mc.num_key_value_heads,
+                                    lk.cap,
+                                    if (is_sliding) mc.sliding_window else 0,
+                                    self.kv_format,
+                                );
+                            } else if (lens[bi] >= 64 and can_prefill64) {
+                                try self.muse_k.encodeSdpaNaxHd128Prefill64(
+                                    &enc,
+                                    BufferSlice.at(&self.q_buf, q_off),
+                                    BufferSlice.whole(&lk.k_cache),
+                                    BufferSlice.whole(&lk.v_cache),
+                                    ks_slice,
+                                    vs_slice,
+                                    BufferSlice.at(&self.attn_out_buf, q_off),
+                                    lens[bi],
+                                    slot_pos[bi],
+                                    mc.num_attention_heads,
+                                    mc.num_key_value_heads,
+                                    lk.cap,
+                                    if (is_sliding) mc.sliding_window else 0,
+                                    self.kv_format,
+                                );
+                            } else {
+                                try self.muse_k.encodeSdpaNaxHd128(
+                                    &enc,
+                                    BufferSlice.at(&self.q_buf, q_off),
+                                    BufferSlice.whole(&lk.k_cache),
+                                    BufferSlice.whole(&lk.v_cache),
+                                    ks_slice,
+                                    vs_slice,
+                                    BufferSlice.at(&self.attn_out_buf, q_off),
+                                    lens[bi],
+                                    slot_pos[bi],
+                                    mc.num_attention_heads,
+                                    mc.num_key_value_heads,
+                                    lk.cap,
+                                    if (is_sliding) mc.sliding_window else 0,
+                                    self.kv_format,
+                                );
+                            }
+                        }
+                    }
+                    if (any_slot_splitk) {
+                        enc.memoryBarrier();
+                        if (all_same_splits and common_splits > 1) {
+                            if (can_fuse_rgf) {
+                                if (use_dualfp16) {
+                                    try self.muse_k.encodeSdpaReduceGateFwhtDualFp16(
                                         &enc,
                                         BufferSlice.whole(&self.sdpa_partial_out),
                                         BufferSlice.whole(&self.sdpa_partial_m),
                                         BufferSlice.whole(&self.sdpa_partial_l),
                                         BufferSlice.whole(&self.gate_buf),
                                         BufferSlice.whole(&self.x_rot_buf),
-                                        BufferSlice.whole(&self.part_amax_buf),
-                                        BufferSlice.whole(&self.x_i8_buf),
-                                        BufferSlice.whole(&self.x_sc_buf),
                                         total_m,
                                         mc.num_attention_heads,
                                         mc.head_dim,
                                         common_splits,
                                         HINT8_SEED,
                                     );
+                                } else if (use_i8) {
+                                    if (total_m < 40 and common_splits >= 4) {
+                                        try self.muse_k.encodeSdpaReduceGateFwhtI8PcParallel(
+                                            &enc,
+                                            BufferSlice.whole(&self.sdpa_partial_out),
+                                            BufferSlice.whole(&self.sdpa_partial_m),
+                                            BufferSlice.whole(&self.sdpa_partial_l),
+                                            BufferSlice.whole(&self.gate_buf),
+                                            BufferSlice.whole(&self.x_rot_buf),
+                                            BufferSlice.whole(&self.part_amax_buf),
+                                            BufferSlice.whole(&self.x_i8_buf),
+                                            BufferSlice.whole(&self.x_sc_buf),
+                                            total_m,
+                                            mc.num_attention_heads,
+                                            mc.head_dim,
+                                            common_splits,
+                                            HINT8_SEED,
+                                        );
+                                    } else {
+                                        try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                            &enc,
+                                            BufferSlice.whole(&self.sdpa_partial_out),
+                                            BufferSlice.whole(&self.sdpa_partial_m),
+                                            BufferSlice.whole(&self.sdpa_partial_l),
+                                            BufferSlice.whole(&self.gate_buf),
+                                            BufferSlice.whole(&self.x_i8_buf),
+                                            BufferSlice.whole(&self.x_sc_buf),
+                                            total_m,
+                                            mc.num_attention_heads,
+                                            mc.head_dim,
+                                            common_splits,
+                                            HINT8_SEED,
+                                        );
+                                    }
                                 } else {
-                                    try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                    try self.muse_k.encodeSdpaReduceGateFwhtF32(
                                         &enc,
                                         BufferSlice.whole(&self.sdpa_partial_out),
                                         BufferSlice.whole(&self.sdpa_partial_m),
                                         BufferSlice.whole(&self.sdpa_partial_l),
                                         BufferSlice.whole(&self.gate_buf),
-                                        BufferSlice.whole(&self.x_i8_buf),
-                                        BufferSlice.whole(&self.x_sc_buf),
+                                        BufferSlice.whole(&self.x_rot_buf),
                                         total_m,
                                         mc.num_attention_heads,
                                         mc.head_dim,
@@ -3465,152 +3480,137 @@ pub const MuseMetalSession = struct {
                                         HINT8_SEED,
                                     );
                                 }
+                                did_fused_gate = true;
                             } else {
-                                try self.muse_k.encodeSdpaReduceGateFwhtF32(
+                                try self.muse_k.encodeSdpaReduce(
                                     &enc,
                                     BufferSlice.whole(&self.sdpa_partial_out),
                                     BufferSlice.whole(&self.sdpa_partial_m),
                                     BufferSlice.whole(&self.sdpa_partial_l),
-                                    BufferSlice.whole(&self.gate_buf),
-                                    BufferSlice.whole(&self.x_rot_buf),
+                                    BufferSlice.whole(&self.attn_out_buf),
                                     total_m,
                                     mc.num_attention_heads,
                                     mc.head_dim,
                                     common_splits,
-                                    HINT8_SEED,
                                 );
                             }
-                            did_fused_gate = true;
                         } else {
-                            try self.muse_k.encodeSdpaReduce(
-                                &enc,
-                                BufferSlice.whole(&self.sdpa_partial_out),
-                                BufferSlice.whole(&self.sdpa_partial_m),
-                                BufferSlice.whole(&self.sdpa_partial_l),
-                                BufferSlice.whole(&self.attn_out_buf),
-                                total_m,
-                                mc.num_attention_heads,
-                                mc.head_dim,
-                                common_splits,
-                            );
-                        }
-                    } else {
-                        // Heterogeneous per-slot splits: run disjoint per-slot reduce+gate+FWHT concurrently!
-                        // (For Dual-FP16 `[2*total_m, q_dim]` layout, reduce to `attn_out_buf` then run 1 batched Dual-FP16 gate+FWHT.)
-                        if (can_fuse_rgf and !use_dualfp16) {
-                            for (0..b_len) |bi| {
-                                const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                                const q_i8_off: u64 = @intCast(row_off[bi] * q_dim);
-                                const sc_off: u64 = @intCast(row_off[bi] * @sizeOf(f32));
-                                if (slot_splits[bi] > 1) {
-                                    if (use_i8) {
-                                        try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
-                                            &enc,
-                                            BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
-                                            BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
-                                            BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
-                                            BufferSlice.at(&self.gate_buf, q_f32_off),
-                                            BufferSlice.at(&self.x_i8_buf, q_i8_off),
-                                            BufferSlice.at(&self.x_sc_buf, sc_off),
-                                            lens[bi],
-                                            mc.num_attention_heads,
-                                            mc.head_dim,
-                                            slot_splits[bi],
-                                            HINT8_SEED,
-                                        );
+                            // Heterogeneous per-slot splits: run disjoint per-slot reduce+gate+FWHT concurrently!
+                            // (For Dual-FP16 `[2*total_m, q_dim]` layout, reduce to `attn_out_buf` then run 1 batched Dual-FP16 gate+FWHT.)
+                            if (can_fuse_rgf and !use_dualfp16) {
+                                for (0..b_len) |bi| {
+                                    const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                                    const q_i8_off: u64 = @intCast(row_off[bi] * q_dim);
+                                    const sc_off: u64 = @intCast(row_off[bi] * @sizeOf(f32));
+                                    if (slot_splits[bi] > 1) {
+                                        if (use_i8) {
+                                            try self.muse_k.encodeSdpaReduceGateFwhtI8Pc(
+                                                &enc,
+                                                BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                                BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                                BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                                BufferSlice.at(&self.gate_buf, q_f32_off),
+                                                BufferSlice.at(&self.x_i8_buf, q_i8_off),
+                                                BufferSlice.at(&self.x_sc_buf, sc_off),
+                                                lens[bi],
+                                                mc.num_attention_heads,
+                                                mc.head_dim,
+                                                slot_splits[bi],
+                                                HINT8_SEED,
+                                            );
+                                        } else {
+                                            try self.muse_k.encodeSdpaReduceGateFwhtF32(
+                                                &enc,
+                                                BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                                BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                                BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                                BufferSlice.at(&self.gate_buf, q_f32_off),
+                                                BufferSlice.at(&self.x_rot_buf, q_f32_off),
+                                                lens[bi],
+                                                mc.num_attention_heads,
+                                                mc.head_dim,
+                                                slot_splits[bi],
+                                                HINT8_SEED,
+                                            );
+                                        }
                                     } else {
-                                        try self.muse_k.encodeSdpaReduceGateFwhtF32(
-                                            &enc,
-                                            BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
-                                            BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
-                                            BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
-                                            BufferSlice.at(&self.gate_buf, q_f32_off),
-                                            BufferSlice.at(&self.x_rot_buf, q_f32_off),
-                                            lens[bi],
-                                            mc.num_attention_heads,
-                                            mc.head_dim,
-                                            slot_splits[bi],
-                                            HINT8_SEED,
-                                        );
-                                    }
-                                } else {
-                                    if (use_i8) {
-                                        try self.int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(
-                                            &enc,
-                                            BufferSlice.at(&self.attn_out_buf, q_f32_off),
-                                            BufferSlice.at(&self.gate_buf, q_f32_off),
-                                            BufferSlice.at(&self.x_i8_buf, q_i8_off),
-                                            BufferSlice.at(&self.x_sc_buf, sc_off),
-                                            lens[bi],
-                                            q_dim,
-                                            HINT8_SEED,
-                                        );
-                                    } else {
-                                        try self.int8_k.encodeSigmoidGateRotateHint8B256(
-                                            &enc,
-                                            BufferSlice.at(&self.attn_out_buf, q_f32_off),
-                                            BufferSlice.at(&self.gate_buf, q_f32_off),
-                                            BufferSlice.at(&self.x_rot_buf, q_f32_off),
-                                            lens[bi],
-                                            q_dim,
-                                            HINT8_SEED,
-                                        );
+                                        if (use_i8) {
+                                            try self.int8_k.encodeSigmoidGateFwhtQuantizeI8Pc(
+                                                &enc,
+                                                BufferSlice.at(&self.attn_out_buf, q_f32_off),
+                                                BufferSlice.at(&self.gate_buf, q_f32_off),
+                                                BufferSlice.at(&self.x_i8_buf, q_i8_off),
+                                                BufferSlice.at(&self.x_sc_buf, sc_off),
+                                                lens[bi],
+                                                q_dim,
+                                                HINT8_SEED,
+                                            );
+                                        } else {
+                                            try self.int8_k.encodeSigmoidGateRotateHint8B256(
+                                                &enc,
+                                                BufferSlice.at(&self.attn_out_buf, q_f32_off),
+                                                BufferSlice.at(&self.gate_buf, q_f32_off),
+                                                BufferSlice.at(&self.x_rot_buf, q_f32_off),
+                                                lens[bi],
+                                                q_dim,
+                                                HINT8_SEED,
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            did_fused_gate = true;
-                        } else {
-                            for (0..b_len) |bi| {
-                                if (slot_splits[bi] > 1) {
-                                    const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                                    try self.muse_k.encodeSdpaReduce(
-                                        &enc,
-                                        BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
-                                        BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
-                                        BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
-                                        BufferSlice.at(&self.attn_out_buf, q_f32_off),
-                                        lens[bi],
-                                        mc.num_attention_heads,
-                                        mc.head_dim,
-                                        slot_splits[bi],
-                                    );
+                                did_fused_gate = true;
+                            } else {
+                                for (0..b_len) |bi| {
+                                    if (slot_splits[bi] > 1) {
+                                        const q_f32_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                                        try self.muse_k.encodeSdpaReduce(
+                                            &enc,
+                                            BufferSlice.at(&self.sdpa_partial_out, slot_po_off[bi]),
+                                            BufferSlice.at(&self.sdpa_partial_m, slot_ml_off[bi]),
+                                            BufferSlice.at(&self.sdpa_partial_l, slot_ml_off[bi]),
+                                            BufferSlice.at(&self.attn_out_buf, q_f32_off),
+                                            lens[bi],
+                                            mc.num_attention_heads,
+                                            mc.head_dim,
+                                            slot_splits[bi],
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+                } else {
+                    // Non-NAX fallback (`head_dim != 128`): 1 split per slot -> disjoint partial slices
+                    const po_row_bytes: u64 = @intCast(mc.num_attention_heads * mc.head_dim * @sizeOf(f32));
+                    const ml_row_bytes: u64 = @intCast(mc.num_attention_heads * @sizeOf(f32));
+                    for (slot_indices, 0..) |si, bi| {
+                        const lk = &self.batch_slots[si].?.kv[li];
+                        const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                        const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
+                        const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
+                        try self.muse_k.encodeSdpa(
+                            &enc,
+                            BufferSlice.at(&self.q_buf, q_off),
+                            BufferSlice.whole(&lk.k_cache),
+                            BufferSlice.whole(&lk.v_cache),
+                            ks_slice,
+                            vs_slice,
+                            BufferSlice.at(&self.sdpa_partial_out, @as(u64, @intCast(row_off[bi])) * po_row_bytes),
+                            BufferSlice.at(&self.sdpa_partial_m, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                            BufferSlice.at(&self.sdpa_partial_l, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
+                            BufferSlice.at(&self.attn_out_buf, q_off),
+                            lens[bi],
+                            slot_pos[bi],
+                            mc.num_attention_heads,
+                            mc.num_key_value_heads,
+                            mc.head_dim,
+                            lk.cap,
+                            if (is_sliding) mc.sliding_window else 0,
+                            self.kv_format,
+                            1,
+                        );
+                    }
                 }
-            } else {
-                // Non-NAX fallback (`head_dim != 128`): 1 split per slot -> disjoint partial slices
-                const po_row_bytes: u64 = @intCast(mc.num_attention_heads * mc.head_dim * @sizeOf(f32));
-                const ml_row_bytes: u64 = @intCast(mc.num_attention_heads * @sizeOf(f32));
-                for (slot_indices, 0..) |si, bi| {
-                    const lk = &self.batch_slots[si].?.kv[li];
-                    const ks_slice = if (lk.k_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                    const vs_slice = if (lk.v_scales) |*b| BufferSlice.whole(b) else dummy_sc;
-                    const q_off: u64 = @intCast(row_off[bi] * q_dim * @sizeOf(f32));
-                    try self.muse_k.encodeSdpa(
-                        &enc,
-                        BufferSlice.at(&self.q_buf, q_off),
-                        BufferSlice.whole(&lk.k_cache),
-                        BufferSlice.whole(&lk.v_cache),
-                        ks_slice,
-                        vs_slice,
-                        BufferSlice.at(&self.sdpa_partial_out, @as(u64, @intCast(row_off[bi])) * po_row_bytes),
-                        BufferSlice.at(&self.sdpa_partial_m, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
-                        BufferSlice.at(&self.sdpa_partial_l, @as(u64, @intCast(row_off[bi])) * ml_row_bytes),
-                        BufferSlice.at(&self.attn_out_buf, q_off),
-                        lens[bi],
-                        slot_pos[bi],
-                        mc.num_attention_heads,
-                        mc.num_key_value_heads,
-                        mc.head_dim,
-                        lk.cap,
-                        if (is_sliding) mc.sliding_window else 0,
-                        self.kv_format,
-                        1,
-                    );
-                }
-            }
             }
             enc.memoryBarrier();
 

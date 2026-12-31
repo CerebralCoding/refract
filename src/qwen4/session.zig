@@ -9344,7 +9344,6 @@ pub const Qwen4MetalSession = struct {
 
         // Prefill W8A8 NAX (or non-NAX fallback) HC path with 64-aligned `hc.down` (100% interior NAX tiles!)
         if (self.useW8A8Nax(seq_len)) {
-
             if (use_f16_hyper) {
                 try self.qwen4_kernels.encodeGroupRmsNormFwhtI8Bf16F16(
                     enc,

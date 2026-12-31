@@ -11532,8 +11532,8 @@ pub const MetalDistillEngine = struct {
         rftsWriteU32(prefix_buf[moff + 16 ..][0..4], meta.max_seq_len);
         rftsWriteU32(prefix_buf[moff + 20 ..][0..4], @bitCast(meta.rope_theta));
         rftsWriteU32(prefix_buf[moff + 24 ..][0..4], @bitCast(meta.norm_eps));
-        prefix_buf[moff + 28] = @intFromEnum(meta.start_latent_mode);
-        prefix_buf[moff + 29] = @intFromEnum(meta.dtype);
+        prefix_buf[moff + 28] = @backingInt(meta.start_latent_mode);
+        prefix_buf[moff + 29] = @backingInt(meta.dtype);
         prefix_buf[moff + 30] = 0; // non-synthetic trained export
         prefix_buf[moff + 31] = 0;
         rftsWriteU32(prefix_buf[moff + 32 ..][0..4], meta.local_swa_window);
@@ -11553,7 +11553,7 @@ pub const MetalDistillEngine = struct {
             rftsWriteU32(prefix_buf[loff + 24 ..][0..4], lm.head_dim);
             rftsWriteU32(prefix_buf[loff + 28 ..][0..4], lm.enc_layers);
             rftsWriteU32(prefix_buf[loff + 32 ..][0..4], lm.dec_layers);
-            prefix_buf[loff + 36] = @intFromEnum(lm.chunker_type);
+            prefix_buf[loff + 36] = @backingInt(lm.chunker_type);
         }
 
         if (has_nope_mask) {
@@ -11588,7 +11588,7 @@ pub const MetalDistillEngine = struct {
         for (manifest.tensors, 0..) |*exp, i| {
             const nm = exp.name();
             std.mem.writeInt(u16, prefix_buf[t_cur..][0..2], @intCast(nm.len), .little);
-            prefix_buf[t_cur + 2] = @intFromEnum(out_dtypes[i]);
+            prefix_buf[t_cur + 2] = @backingInt(out_dtypes[i]);
             prefix_buf[t_cur + 3] = exp.shape.rank;
             rftsWriteU32(prefix_buf[t_cur + 4 ..][0..4], 0);
             t_cur += 8;

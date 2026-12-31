@@ -2788,7 +2788,6 @@ test "QWEN38-WAVE1: GQA64 NAX SDPA, W8A8-PC SwiGLU, Fused LM-Head Argmax, Q4-G64
     try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
 }
 
-
 test "QWEN38-WAVE2: Single-Read M=17..64 NAX, Fused 64x256 Prefill MLP, & Batched Q4-G64 MTP-N Parity" {
     const allocator = testing.allocator;
     var device = try metal.Device.initDefault();

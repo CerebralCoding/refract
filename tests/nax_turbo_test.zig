@@ -2774,10 +2774,12 @@ test "DUAL-FP16-1: Dual-FP16 (hi+lo) exact small-M NAX prep, matmul, residual, s
                 "  W8A8-PC     : max_abs={e:.3}  rel_rms={e:.3}  cos={d:.10}  KL={e:.3}\n",
             .{
                 m,        n,        k,
-                gemv_max, gemv_rel, gemv_cos, gemv_kl,
-                dual_max, dual_rel, dual_cos, dual_kl,
-                f16_max,  f16_rel,  f16_cos,  f16_kl,
-                w8a8_max, w8a8_rel, w8a8_cos, w8a8_kl,
+                gemv_max, gemv_rel, gemv_cos,
+                gemv_kl,  dual_max, dual_rel,
+                dual_cos, dual_kl,  f16_max,
+                f16_rel,  f16_cos,  f16_kl,
+                w8a8_max, w8a8_rel, w8a8_cos,
+                w8a8_kl,
             },
         );
 
