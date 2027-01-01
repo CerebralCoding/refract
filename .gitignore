@@ -1,3 +1,8 @@
+# Quickpack (qpk)
+.quickpack/
+.qpk-history/
+.quickpack-adapted.yaml
+
 .zig-cache/
 zig-out/
 *.air

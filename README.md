@@ -98,7 +98,14 @@ Head-to-head `llmprobe` benchmark (forced 192-token decode via `ignore_eos` + `m
 brew install CerebralCoding/tap/refract
 
 # Or build standalone release binary from source (macOS 26.0+ arm64, embedded MSL 4.0 / AIR 2.8 metallibs)
+# Automatically installs Quickpack (`qpk`) if missing and syncs/verifies upstream `davidtai/turbonax` kernels
 zig build -Doptimize=ReleaseFast
+
+# Sync/verify upstream TurboNAX kernels standalone via Quickpack (`qpk`)
+zig build qpk
+
+# Optional: skip Quickpack sync for offline builds
+zig build -Doptimize=ReleaseFast -Dskip-qpk=true
 
 # Optional: select Metal Shading Language target explicitly
 zig build -Dmetal-std=metal4.0
