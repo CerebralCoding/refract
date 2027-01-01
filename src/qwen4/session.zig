@@ -2035,19 +2035,32 @@ pub const Qwen4MetalSession = struct {
         const mm = &self.weights.engram_mmap.?;
         const gpu_buf = &self.weights.engram_gpu_buf.?;
         const n_heads = mm.hash_spec.ngram_heads;
-        try self.qwen4_kernels.encodePleEngramGatherA8G64(
-            enc,
-            BufferSlice.whole(gpu_buf),
-            BufferSlice.whole(self.curPleRowIds().?),
-            BufferSlice.whole(self.curPleEmb().?),
-            mm.weight_offs[0..n_heads],
-            mm.scales_offs[0..n_heads],
-            mm.biases_offs[0..n_heads],
-            seq_len,
-            n_heads,
-            mm.head_dim,
-            mm.groups_per_row,
-        );
+        if (mm.format == .ngram_hint4) {
+            try self.qwen4_kernels.encodePleEngramGatherHint4(
+                enc,
+                BufferSlice.whole(gpu_buf),
+                BufferSlice.whole(self.curPleRowIds().?),
+                BufferSlice.whole(self.curPleEmb().?),
+                mm.weight_offs[0..n_heads],
+                seq_len,
+                n_heads,
+                mm.head_dim,
+            );
+        } else {
+            try self.qwen4_kernels.encodePleEngramGatherA8G64(
+                enc,
+                BufferSlice.whole(gpu_buf),
+                BufferSlice.whole(self.curPleRowIds().?),
+                BufferSlice.whole(self.curPleEmb().?),
+                mm.weight_offs[0..n_heads],
+                mm.scales_offs[0..n_heads],
+                mm.biases_offs[0..n_heads],
+                seq_len,
+                n_heads,
+                mm.head_dim,
+                mm.groups_per_row,
+            );
+        }
         enc.memoryBarrier();
     }
 

@@ -69,9 +69,77 @@ pub fn build(b: *std.Build) void {
         "Install Quickpack (qpk) if missing and sync/verify upstream turbonax kernels",
     );
     qpk_step.dependOn(&qpk_sync.step);
+
+    const turbonax_present = blk: {
+        if (b.root.root_dir.handle.openFile(b.graph.io, ".quickpack/kernels/turbonax/build.zig.zon", .{})) |f| {
+            f.close(b.graph.io);
+            break :blk true;
+        } else |_| {
+            break :blk false;
+        }
+    };
+    if (!turbonax_present) {
+        const missing_msg =
+            "Upstream TurboNAX kernels are not materialized at `.quickpack/kernels/turbonax` yet. " ++
+            "Run `./scripts/ensure-qpk.sh` (or `zig build qpk`) first, then re-run `zig build`.";
+        const fail_step = b.addFail(missing_msg);
+        b.getInstallStep().dependOn(&fail_step.step);
+        const test_fail_step = b.step("test", "Run core Tensor ABI and Apple Silicon Metal parity tests");
+        test_fail_step.dependOn(&fail_step.step);
+        return;
+    }
+
     if (!skip_qpk) {
         b.getInstallStep().dependOn(&qpk_sync.step);
     }
+
+    // Wire upstream `davidtai/turbonax` (fetched & verified via Quickpack) as a real Zig dependency.
+    const turbonax_dep = b.lazyDependency("turbonax", .{
+        .target = target,
+        .optimize = optimize,
+        .@"precompile-metal" = false,
+    }) orelse return;
+    const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
+    const turbonax_dense_int8_mod = turbonax_dep.module("turbonax_dense_int8");
+    const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
+    const turbonax_gdn_mod = turbonax_dep.module("turbonax_gdn");
+    const turbonax_hc_mod = turbonax_dep.module("turbonax_hc");
+    const turbonax_quant_mod = turbonax_dep.module("turbonax_quant");
+    const turbonax_pack_mod = turbonax_dep.module("turbonax_pack");
+    const turbonax_dflash2_mod = turbonax_dep.module("turbonax_dflash2");
+    const turbonax_nax_bf16_mod = turbonax_dep.module("turbonax_nax_bf16");
+    const turbonax_gemm_gather_mod = turbonax_dep.module("turbonax_gemm_gather");
+    const turbonax_attn_mod = turbonax_dep.module("turbonax_attn");
+    const quicksilver_mod = turbonax_nax_int8_mod.import_table.get("quicksilver").?;
+
+    // Compile upstream `davidtai/turbonax` KGDAG shaders verbatim into `turbonax_fused.metallib`
+    // using each bundle's exact math_mode and target MSL standard.
+    const turbonax_metallib_gen_exe = b.addExecutable(.{
+        .name = "turbonax-metallib-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_metallib_gen.zig"),
+            .target = target,
+            .optimize = .debug,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = quicksilver_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
+            },
+        }),
+    });
+    const turbonax_gen_cmd = b.addRunArtifact(turbonax_metallib_gen_exe);
+    turbonax_gen_cmd.setName("turbonax-metallib-gen");
+    const turbonax_gen_dir = turbonax_gen_cmd.addOutputDirectoryArg("turbonax_fused");
+    turbonax_gen_cmd.addArg(metal_std);
+    turbonax_gen_cmd.addArg(metal_min_flag);
+    const turbonax_fused_metallib = turbonax_gen_dir.path(b, "turbonax_fused.metallib");
+    const turbonax_manifest_mod = b.createModule(.{
+        .root_source_file = turbonax_gen_dir.path(b, "turbonax_manifest.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const install_turbonax_metallib = b.addInstallFile(turbonax_fused_metallib, "share/refract/turbonax_fused.metallib");
+    b.getInstallStep().dependOn(&install_turbonax_metallib.step);
 
     // Compile kernels/probe.metal -> probe.air -> probe.metallib via Xcode Metal toolchain.
     const compile_air = b.addSystemCommand(&.{
@@ -530,6 +598,22 @@ pub fn build(b: *std.Build) void {
     refract_mod.linkFramework("CoreGraphics", .{});
     refract_mod.linkFramework("CoreFoundation", .{});
     refract_mod.addImport("build_options", build_options_mod);
+    refract_mod.addImport("quicksilver", quicksilver_mod);
+    refract_mod.addImport("turbonax_nax_int8", turbonax_nax_int8_mod);
+    refract_mod.addImport("turbonax_dense_int8", turbonax_dense_int8_mod);
+    refract_mod.addImport("turbonax_qsa", turbonax_qsa_mod);
+    refract_mod.addImport("turbonax_gdn", turbonax_gdn_mod);
+    refract_mod.addImport("turbonax_hc", turbonax_hc_mod);
+    refract_mod.addImport("turbonax_quant", turbonax_quant_mod);
+    refract_mod.addImport("turbonax_pack", turbonax_pack_mod);
+    refract_mod.addImport("turbonax_dflash2", turbonax_dflash2_mod);
+    refract_mod.addImport("turbonax_nax_bf16", turbonax_nax_bf16_mod);
+    refract_mod.addImport("turbonax_gemm_gather", turbonax_gemm_gather_mod);
+    refract_mod.addImport("turbonax_attn", turbonax_attn_mod);
+    refract_mod.addImport("turbonax_manifest", turbonax_manifest_mod);
+    refract_mod.addAnonymousImport("turbonax_fused_metallib", .{
+        .root_source_file = turbonax_fused_metallib,
+    });
     refract_mod.addAnonymousImport("probe_metallib", .{
         .root_source_file = probe_metallib,
     });

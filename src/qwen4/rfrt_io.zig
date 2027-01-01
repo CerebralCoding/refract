@@ -3,6 +3,7 @@ const Io = std.Io;
 const model = @import("../model/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const config_mod = @import("config.zig");
+const turbonax_hint = @import("turbonax_hint.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Qwen4Config = config_mod.Qwen4Config;
@@ -34,13 +35,17 @@ const OBSOLETE_FLAG_Q4_HINT8_B256: u32 = 1 << 4;
 const OBSOLETE_FLAG_Q4_MOE_HINT4L: u32 = 1 << 5;
 pub const FLAG_Q4_HAS_DFLASH2: u32 = 1 << 6;
 pub const FLAG_Q4_HINT8_PC: u32 = 1 << 7;
+pub const FLAG_Q4_PLE_NGRAM_HINT4: u32 = 1 << 8;
+pub const FLAG_Q4_TURBONAX_HINT: u32 = 1 << 9;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_PLE |
     FLAG_Q4_HAS_MTP |
     FLAG_Q4_HAS_VISION |
     FLAG_Q4_TIED_EMBEDDINGS |
     FLAG_Q4_HAS_DFLASH2 |
-    FLAG_Q4_HINT8_PC;
+    FLAG_Q4_HINT8_PC |
+    FLAG_Q4_PLE_NGRAM_HINT4 |
+    FLAG_Q4_TURBONAX_HINT;
 
 pub const Q4IoError = error{
     InvalidMagic,
@@ -281,6 +286,12 @@ pub fn encodeHeaderAndMeta(
     std.mem.writeInt(u32, m[240..244], cfg.vision_start_token_id, .little);
     std.mem.writeInt(u32, m[244..248], cfg.vision_end_token_id, .little);
 
+    // Upstream TurboNAX HINT + NGRAM-HINT4 metadata [248..252] (all zero for legacy HINT8-PC checkpoints)
+    m[248] = @backingInt(cfg.ple_ngram_format);
+    m[249] = @backingInt(cfg.hint_pack.trunk_width);
+    m[250] = @backingInt(cfg.hint_pack.expert_width);
+    m[251] = if (cfg.hint_pack.enabled) 1 else 0;
+
     // Layer types bitmask [256..288] (up to 256 layers; bit i = 1 -> full_attention, 0 -> linear_attention)
     for (cfg.layer_types, 0..) |lt, i| {
         if (i < 256 and lt == .full_attention) {
@@ -320,7 +331,8 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
     if (kind != .qwen4_moe) return error.UnsupportedArchitecture;
 
     const flags = std.mem.readInt(u32, raw[8..12], .little);
-    if ((flags & FLAG_Q4_HINT8_PC) == 0 or (flags & OBSOLETE_FLAG_Q4_HINT8_B256) != 0 or (flags & OBSOLETE_FLAG_Q4_MOE_HINT4L) != 0) {
+    const has_supported_quant = (flags & FLAG_Q4_HINT8_PC) != 0 or (flags & FLAG_Q4_TURBONAX_HINT) != 0;
+    if (!has_supported_quant or (flags & OBSOLETE_FLAG_Q4_HINT8_B256) != 0 or (flags & OBSOLETE_FLAG_Q4_MOE_HINT4L) != 0) {
         return error.ObsoleteCheckpointRequiresReconvert;
     }
     if ((flags & ~Q4_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
@@ -349,6 +361,16 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
     var mrope_sec: [3]usize = .{ 11, 11, 10 };
     for (0..3) |i| mrope_sec[i] = std.mem.readInt(u32, m[72 + i * 4 ..][0..4], .little);
 
+    const ple_ngram_fmt = blk_ple: {
+        const parsed = turbonax_hint.PleNgramFormat.fromTag(m[248]) orelse return error.CorruptHeader;
+        const flag_set = (flags & FLAG_Q4_PLE_NGRAM_HINT4) != 0;
+        if (flag_set != (parsed == .ngram_hint4)) return error.CorruptHeader;
+        break :blk_ple parsed;
+    };
+    const trunk_w = turbonax_hint.HintWidth.fromTag(m[249]) orelse return error.CorruptHeader;
+    const expert_w = turbonax_hint.HintWidth.fromTag(m[250]) orelse return error.CorruptHeader;
+    const hint_enabled = (m[251] != 0) or ((flags & FLAG_Q4_TURBONAX_HINT) != 0);
+
     const cfg = Qwen4Config{
         .allocator = allocator,
         .vocab_size = std.mem.readInt(u32, m[0..4], .little),
@@ -370,6 +392,13 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
         .output_gate_type = if (m[69] == 0) .sigmoid else .silu,
         .quant_bits = m[70],
         .quant_group_size = m[71],
+        .hint_pack = .{
+            .enabled = hint_enabled,
+            .trunk_width = trunk_w,
+            .expert_width = expert_w,
+            .ple_ngram_format = ple_ngram_fmt,
+        },
+        .ple_ngram_format = ple_ngram_fmt,
         .mrope_section = mrope_sec,
         .indexer_n_heads = std.mem.readInt(u32, m[84..88], .little),
         .indexer_kv_heads = std.mem.readInt(u32, m[88..92], .little),
@@ -524,13 +553,15 @@ pub const Q4RfrtFile = struct {
     }
 };
 
-/// CPU-only mmap view of the 20 GB Engram N-gram table zone (0 bytes GPU VRAM, 0 ms load time!).
+/// CPU-only mmap view of the Engram N-gram table zone (Affine-U8-G64 or NGRAM-HINT4 76 B/row;
+/// 0 bytes GPU VRAM, 0 ms load time!).
 pub const Qwen4EngramMmap = struct {
     mapping: []align(std.heap.page_size_min) const u8,
     base_file_offset: u64,
     hash_spec: EngramHashSpec,
     head_dim: usize,
     groups_per_row: usize,
+    format: turbonax_hint.PleNgramFormat = .affine_u8_g64,
     weight_offs: [config_mod.MAX_NGRAM_HEADS]usize = @splat(0),
     scales_offs: [config_mod.MAX_NGRAM_HEADS]usize = @splat(0),
     biases_offs: [config_mod.MAX_NGRAM_HEADS]usize = @splat(0),
@@ -544,6 +575,8 @@ pub const Qwen4EngramMmap = struct {
         const hdim = cfg.ngramHeadDim();
         const groups = hdim / AFFINE_GROUP_SIZE;
         const hash_spec = EngramHashSpec.init(cfg, 0);
+        const is_ngram_hint4 = cfg.ple_ngram_format == .ngram_hint4 or
+            (rfrt.header.flags & FLAG_Q4_PLE_NGRAM_HINT4) != 0;
 
         var min_off: u64 = std.math.maxInt(u64);
         var max_end: u64 = 0;
@@ -553,26 +586,42 @@ pub const Qwen4EngramMmap = struct {
         var b_abs: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
 
         var name_buf: [Q4_MAX_NAME_LEN + 1]u8 = undefined;
-        for (0..n_heads) |h| {
-            const wn = std.fmt.bufPrint(&name_buf, "ple.ngram.{d}.weight", .{h}) catch unreachable;
-            const we = try rfrt.require(wn);
-            const sn = std.fmt.bufPrint(&name_buf, "ple.ngram.{d}.scales", .{h}) catch unreachable;
-            const se = try rfrt.require(sn);
-            const bn = std.fmt.bufPrint(&name_buf, "ple.ngram.{d}.biases", .{h}) catch unreachable;
-            const be = try rfrt.require(bn);
+        if (is_ngram_hint4) {
+            if (hdim != turbonax_hint.NGRAM_HINT4_HEAD_DIM) return error.TensorShapeMismatch;
+            for (0..n_heads) |h| {
+                const hn = std.fmt.bufPrint(&name_buf, "ple.ngram.{d}.hint4", .{h}) catch unreachable;
+                const he = try rfrt.require(hn);
+                if (he.dtype != .u8) return error.TensorDTypeMismatch;
+                const exp_rows: u32 = @intCast(hash_spec.head_vocab_sizes[h]);
+                if (he.dims[0] != exp_rows or he.dims[1] != turbonax_hint.NGRAM_HINT4_ROW_BYTES) {
+                    return error.TensorShapeMismatch;
+                }
+                w_abs[h] = he.data_offset;
+                min_off = @min(min_off, he.data_offset);
+                max_end = @max(max_end, he.data_offset + he.byte_len);
+            }
+        } else {
+            for (0..n_heads) |h| {
+                const wn = std.fmt.bufPrint(&name_buf, "ple.ngram.{d}.weight", .{h}) catch unreachable;
+                const we = try rfrt.require(wn);
+                const sn = std.fmt.bufPrint(&name_buf, "ple.ngram.{d}.scales", .{h}) catch unreachable;
+                const se = try rfrt.require(sn);
+                const bn = std.fmt.bufPrint(&name_buf, "ple.ngram.{d}.biases", .{h}) catch unreachable;
+                const be = try rfrt.require(bn);
 
-            if (we.dtype != .u8 or se.dtype != .bf16 or be.dtype != .bf16) return error.TensorDTypeMismatch;
-            const exp_rows: u32 = @intCast(hash_spec.head_vocab_sizes[h]);
-            if (we.dims[0] != exp_rows or we.dims[1] != hdim) return error.TensorShapeMismatch;
-            if (se.dims[0] != exp_rows or se.dims[1] != groups) return error.TensorShapeMismatch;
-            if (be.dims[0] != exp_rows or be.dims[1] != groups) return error.TensorShapeMismatch;
+                if (we.dtype != .u8 or se.dtype != .bf16 or be.dtype != .bf16) return error.TensorDTypeMismatch;
+                const exp_rows: u32 = @intCast(hash_spec.head_vocab_sizes[h]);
+                if (we.dims[0] != exp_rows or we.dims[1] != hdim) return error.TensorShapeMismatch;
+                if (se.dims[0] != exp_rows or se.dims[1] != groups) return error.TensorShapeMismatch;
+                if (be.dims[0] != exp_rows or be.dims[1] != groups) return error.TensorShapeMismatch;
 
-            w_abs[h] = we.data_offset;
-            s_abs[h] = se.data_offset;
-            b_abs[h] = be.data_offset;
+                w_abs[h] = we.data_offset;
+                s_abs[h] = se.data_offset;
+                b_abs[h] = be.data_offset;
 
-            min_off = @min(min_off, @min(we.data_offset, @min(se.data_offset, be.data_offset)));
-            max_end = @max(max_end, @max(we.data_offset + we.byte_len, @max(se.data_offset + se.byte_len, be.data_offset + be.byte_len)));
+                min_off = @min(min_off, @min(we.data_offset, @min(se.data_offset, be.data_offset)));
+                max_end = @max(max_end, @max(we.data_offset + we.byte_len, @max(se.data_offset + se.byte_len, be.data_offset + be.byte_len)));
+            }
         }
 
         const page_size: u64 = std.heap.pageSize();
@@ -591,7 +640,7 @@ pub const Qwen4EngramMmap = struct {
             @intCast(aligned_base),
         ) catch return error.MmapFailed;
 
-        // Disable OS sequential read-ahead on random-access 20 GB Engram tables (prevents APFS page-fault amplification).
+        // Disable OS sequential read-ahead on random-access Engram tables (prevents APFS page-fault amplification).
         _ = std.c.madvise(@constCast(raw_map.ptr), raw_map.len, std.c.MADV.RANDOM);
 
         var res = Qwen4EngramMmap{
@@ -600,11 +649,14 @@ pub const Qwen4EngramMmap = struct {
             .hash_spec = hash_spec,
             .head_dim = hdim,
             .groups_per_row = groups,
+            .format = if (is_ngram_hint4) .ngram_hint4 else .affine_u8_g64,
         };
         for (0..n_heads) |h| {
             res.weight_offs[h] = @intCast(w_abs[h] - aligned_base);
-            res.scales_offs[h] = @intCast(s_abs[h] - aligned_base);
-            res.biases_offs[h] = @intCast(b_abs[h] - aligned_base);
+            if (!is_ngram_hint4) {
+                res.scales_offs[h] = @intCast(s_abs[h] - aligned_base);
+                res.biases_offs[h] = @intCast(b_abs[h] - aligned_base);
+            }
         }
         return res;
     }
@@ -756,6 +808,19 @@ pub const Qwen4EngramMmap = struct {
 
     inline fn dequantizeTokenRows(self: *const Qwen4EngramMmap, rows: []const u64, dst_tok: []f32) void {
         const hdim = self.head_dim;
+        if (self.format == .ngram_hint4) {
+            for (rows, 0..) |r_u64, h| {
+                const row_idx: usize = @intCast(r_u64);
+                const raw_76: *const [turbonax_hint.NGRAM_HINT4_ROW_BYTES]u8 = @ptrCast(
+                    self.mapping[self.weight_offs[h] + row_idx * turbonax_hint.NGRAM_HINT4_ROW_BYTES ..][0..turbonax_hint.NGRAM_HINT4_ROW_BYTES],
+                );
+                const dst_h: *[turbonax_hint.NGRAM_HINT4_HEAD_DIM]f32 = @ptrCast(
+                    dst_tok[h * hdim ..][0..turbonax_hint.NGRAM_HINT4_HEAD_DIM],
+                );
+                turbonax_hint.decodeNgramHint4RowF32(raw_76, dst_h);
+            }
+            return;
+        }
         const groups = self.groups_per_row;
         const Vec8U8 = @Vector(8, u8);
         const Vec8F32 = @Vector(8, f32);

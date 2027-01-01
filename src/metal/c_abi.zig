@@ -41,14 +41,23 @@ pub const HostMemoryInfo = extern struct {
     default_wired_limit_bytes: u64,
 };
 
+pub const FnConstantU32 = extern struct {
+    index: u32,
+    value: u32,
+};
+
 pub const PipelineOptions = extern struct {
     required_tg_x: u64 = 0,
     required_tg_y: u64 = 0,
     required_tg_z: u64 = 0,
     max_total_threads_per_threadgroup: u64 = 0,
     tg_size_multiple_of_simd: bool = false,
-    _pad: [7]u8 = @splat(0),
+    specialize_fn_constants: bool = false,
+    _pad: [6]u8 = @splat(0),
     lookup_archive: ArchiveHandle = null,
+    fn_constants_u32: ?[*]const FnConstantU32 = null,
+    fn_constant_u32_count: u32 = 0,
+    _pad2: u32 = 0,
 };
 
 pub const DeviceInfo = extern struct {

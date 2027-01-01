@@ -198,6 +198,7 @@ jobs:
           set -euo pipefail
           BIN="zig-out/bin/refract"
           test -x "$BIN"
+          test -s "zig-out/share/refract/turbonax_fused.metallib"
           file "$BIN" | grep -q "arm64"
           VERSION_OUT="$("$BIN" --version)"
           echo "$VERSION_OUT"

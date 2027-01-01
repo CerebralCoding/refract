@@ -21,6 +21,8 @@ pub const Buffer = buffer.Buffer;
 
 pub const Library = pipeline.Library;
 pub const Pipeline = pipeline.Pipeline;
+pub const PipelineOptions = pipeline.PipelineOptions;
+pub const FnConstantU32 = pipeline.FnConstantU32;
 pub const CommandQueue = pipeline.CommandQueue;
 pub const CommandBuffer = pipeline.CommandBuffer;
 pub const ComputeEncoder = pipeline.ComputeEncoder;

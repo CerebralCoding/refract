@@ -690,6 +690,7 @@ pub const Qwen4KernelLib = struct {
     h8_smallm_hc_inject: Pipeline,
     h8_pair_hc_inject: Pipeline,
     ple_engram_gather_a8g64: Pipeline,
+    ple_engram_gather_hint4: Pipeline,
     ple_gate: Pipeline,
     ple_norm_key_gate_norm_conv_bf16: Pipeline,
     ple_dilated_conv1d_add: Pipeline,
@@ -948,6 +949,7 @@ pub const Qwen4KernelLib = struct {
             .{ .fn_name = "qwen4_h8_smallm_hc_inject_f32", .dst_req = &lib.h8_smallm_hc_inject },
             .{ .fn_name = "qwen4_h8_pair_hc_inject_f32", .dst_req = &lib.h8_pair_hc_inject },
             .{ .fn_name = "qwen4_ple_engram_gather_a8g64", .dst_req = &lib.ple_engram_gather_a8g64 },
+            .{ .fn_name = "qwen4_ple_engram_gather_hint4", .dst_req = &lib.ple_engram_gather_hint4 },
             .{ .fn_name = "qwen4_ple_gate", .dst_req = &lib.ple_gate },
             .{ .fn_name = "qwen4_ple_norm_key_gate_norm_conv_bf16", .dst_req = &lib.ple_norm_key_gate_norm_conv_bf16 },
             .{ .fn_name = "qwen4_ple_dilated_conv1d_add", .dst_req = &lib.ple_dilated_conv1d_add },
@@ -1376,6 +1378,7 @@ pub const Qwen4KernelLib = struct {
         self.ple_dilated_conv1d_add.deinit();
         self.ple_norm_key_gate_norm_conv_bf16.deinit();
         self.ple_gate.deinit();
+        self.ple_engram_gather_hint4.deinit();
         self.ple_engram_gather_a8g64.deinit();
         self.h8_smallm_hc_inject.deinit();
         self.h8_pair_hc_inject.deinit();
@@ -8798,6 +8801,37 @@ pub const Qwen4KernelLib = struct {
         const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), 128);
         try enc.dispatchThreadgroups(
             &self.ple_engram_gather_a8g64,
+            .{ @intCast(n_heads), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ engram_raw.binding(0), row_ids.binding(1), out_f32.binding(2) },
+            &.{BytesBinding.fromValue(PleEngramGatherParams, &params, 3)},
+        );
+    }
+
+    pub fn encodePleEngramGatherHint4(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        engram_raw: BufferSlice,
+        row_ids: BufferSlice,
+        out_f32: BufferSlice,
+        weight_offs: []const usize,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (seq_len == 0 or n_heads == 0 or n_heads > 16 or head_dim != 128) return error.InvalidThreadgroupSize;
+        var params = PleEngramGatherParams{
+            .seq_len = @intCast(seq_len),
+            .n_heads = @intCast(n_heads),
+            .head_dim = @intCast(head_dim),
+            .groups_per_row = 8,
+        };
+        for (0..n_heads) |h| {
+            params.w_off[h] = @intCast(weight_offs[h]);
+        }
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), 128);
+        try enc.dispatchThreadgroups(
+            &self.ple_engram_gather_hint4,
             .{ @intCast(n_heads), @intCast(seq_len), 1 },
             .{ tg_x, 1, 1 },
             &.{ engram_raw.binding(0), row_ids.binding(1), out_f32.binding(2) },
