@@ -146,11 +146,15 @@ pub const Archive = struct {
     }
 };
 
+pub const FnConstantU32 = c.FnConstantU32;
+
 pub const PipelineOptions = struct {
     required_threads_per_threadgroup: ?[3]u64 = null,
     max_total_threads_per_threadgroup: u64 = 0,
     tg_size_multiple_of_simd: bool = false,
+    specialize_fn_constants: bool = false,
     lookup_archive: ?*const Archive = null,
+    fn_constants_u32: []const FnConstantU32 = &.{},
 
     pub fn toC(self: PipelineOptions) c.PipelineOptions {
         const req = self.required_threads_per_threadgroup orelse [3]u64{ 0, 0, 0 };
@@ -160,7 +164,10 @@ pub const PipelineOptions = struct {
             .required_tg_z = req[2],
             .max_total_threads_per_threadgroup = self.max_total_threads_per_threadgroup,
             .tg_size_multiple_of_simd = self.tg_size_multiple_of_simd,
+            .specialize_fn_constants = self.specialize_fn_constants or self.fn_constants_u32.len > 0,
             .lookup_archive = if (self.lookup_archive) |a| a.handle else null,
+            .fn_constants_u32 = if (self.fn_constants_u32.len > 0) self.fn_constants_u32.ptr else null,
+            .fn_constant_u32_count = @intCast(self.fn_constants_u32.len),
         };
     }
 
@@ -168,7 +175,9 @@ pub const PipelineOptions = struct {
         return self.required_threads_per_threadgroup == null and
             self.max_total_threads_per_threadgroup == 0 and
             !self.tg_size_multiple_of_simd and
-            self.lookup_archive == null;
+            !self.specialize_fn_constants and
+            self.lookup_archive == null and
+            self.fn_constants_u32.len == 0;
     }
 };
 

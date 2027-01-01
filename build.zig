@@ -54,6 +54,163 @@ pub fn build(b: *std.Build) void {
     const metal_min_flag = b.fmt("-mmacosx-version-min={s}", .{metal_min_ver});
     const objc_min_flag = b.fmt("-mmacosx-version-min={s}", .{macos_min_ver});
 
+    const default_version: []const u8 = @import("build.zig.zon").version;
+    const refract_version = b.option(
+        []const u8,
+        "version",
+        "Override release version string (default: build.zig.zon version)",
+    ) orelse default_version;
+    const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this substring");
+
+    const skip_qpk = b.option(
+        bool,
+        "skip-qpk",
+        "Skip Quickpack (qpk) install and upstream turbonax kernel sync (default: false)",
+    ) orelse false;
+
+    // Ensure Quickpack (`qpk`) is installed and upstream `davidtai/turbonax` kernels are synced & verified.
+    const qpk_sync = b.addSystemCommand(&.{ "sh", "scripts/ensure-qpk.sh" });
+    qpk_sync.setCwd(b.path("."));
+    qpk_sync.has_side_effects = true;
+    const qpk_step = b.step(
+        "qpk",
+        "Install Quickpack (qpk) if missing and sync/verify upstream turbonax kernels",
+    );
+    qpk_step.dependOn(&qpk_sync.step);
+
+    const turbonax_present = blk: {
+        const has_tnx = if (b.root.root_dir.handle.openFile(b.graph.io, ".quickpack/kernels/turbonax/build.zig.zon", .{})) |f| blk_t: {
+            f.close(b.graph.io);
+            break :blk_t true;
+        } else |_| false;
+        const has_qs = if (b.root.root_dir.handle.openFile(b.graph.io, ".quickpack/libs/quicksilver/packages/groups/common/include/qs_kernel.h", .{})) |f| blk_q: {
+            f.close(b.graph.io);
+            break :blk_q true;
+        } else |_| false;
+        break :blk has_tnx and has_qs;
+    };
+    if (!turbonax_present) {
+        const missing_msg =
+            "Upstream TurboNAX kernels are not materialized at `.quickpack/kernels/turbonax` yet. " ++
+            "Run `./scripts/ensure-qpk.sh` (or `zig build qpk`) first, then re-run `zig build`.";
+        const fail_step = b.addFail(missing_msg);
+        b.getInstallStep().dependOn(&fail_step.step);
+        const test_fail_step = b.step("test", "Run core Tensor ABI and Apple Silicon Metal parity tests");
+        test_fail_step.dependOn(&fail_step.step);
+        return;
+    }
+
+    if (!skip_qpk) {
+        b.getInstallStep().dependOn(&qpk_sync.step);
+    }
+
+    // Wire upstream `davidtai/turbonax` (fetched & verified via Quickpack) as a real Zig dependency.
+    const turbonax_dep = b.lazyDependency("turbonax", .{
+        .target = target,
+        .optimize = optimize,
+        .@"precompile-metal" = false,
+    }) orelse return;
+    const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
+    const turbonax_dense_int8_mod = turbonax_dep.module("turbonax_dense_int8");
+    const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
+    const turbonax_gdn_mod = turbonax_dep.module("turbonax_gdn");
+    const turbonax_hc_mod = turbonax_dep.module("turbonax_hc");
+    const turbonax_quant_mod = turbonax_dep.module("turbonax_quant");
+    const turbonax_pack_mod = turbonax_dep.module("turbonax_pack");
+    const turbonax_dflash2_mod = turbonax_dep.module("turbonax_dflash2");
+    const turbonax_nax_bf16_mod = turbonax_dep.module("turbonax_nax_bf16");
+    const turbonax_gemm_gather_mod = turbonax_dep.module("turbonax_gemm_gather");
+    const turbonax_attn_mod = turbonax_dep.module("turbonax_attn");
+    const quicksilver_mod = turbonax_nax_int8_mod.import_table.get("quicksilver").?;
+    const quickgroup_fusion_mod = turbonax_nax_int8_mod.import_table.get("quickgroup_fusion").?;
+    const turbonax_fusion_gen_mod = turbonax_nax_int8_mod.import_table.get("turbonax_fusion_generated").?;
+
+    // Build Refract's composable PLE N-Gram gather KGDAG kernel group (`groups/refract_ple/`)
+    // via Quicksilver's `quickgroup_fusion` DAG compiler (zero hand-written `.metal` shaders).
+    const refract_ple_graphs_mod = b.createModule(.{
+        .root_source_file = b.path("groups/refract_ple/src/graphs.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = quickgroup_fusion_mod },
+        },
+    });
+    const refract_ple_fusion_gen_exe = b.addExecutable(.{
+        .name = "refract-ple-fusion-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/refract_ple_fusion_gen.zig"),
+            .target = target,
+            .optimize = .debug,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = quickgroup_fusion_mod },
+                .{ .name = "refract_ple_graphs", .module = refract_ple_graphs_mod },
+            },
+        }),
+    });
+    const ple_gen_cmd = b.addRunArtifact(refract_ple_fusion_gen_exe);
+    ple_gen_cmd.setName("refract-ple-fusion-gen");
+    const ple_gen_dir = ple_gen_cmd.addOutputDirectoryArg("refract_ple_fusion_generated");
+    ple_gen_cmd.addFileArg(b.path(".quickpack/libs/quicksilver/packages/groups/common/include/qs_kernel.h"));
+    ple_gen_cmd.addFileArg(b.path(".quickpack/libs/quicksilver/packages/qs_nonfinite/qs_nonfinite.h"));
+    ple_gen_cmd.addFileArg(b.path("groups/refract_ple/kernels/ple_engram_gather.qkh.hpp"));
+
+    const refract_ple_fusion_gen_mod = b.createModule(.{
+        .root_source_file = ple_gen_dir.path(b, "refract_ple_fusion_generated.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = quicksilver_mod },
+        },
+    });
+    const refract_ple_mod = b.createModule(.{
+        .root_source_file = b.path("groups/refract_ple/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = quicksilver_mod },
+            .{ .name = "quickgroup_fusion", .module = quickgroup_fusion_mod },
+            .{ .name = "refract_ple_fusion_generated", .module = refract_ple_fusion_gen_mod },
+        },
+    });
+
+    // Compile upstream `davidtai/turbonax` kernel groups + `refract_ple` KGDAG shaders verbatim
+    // into `turbonax_fused.metallib` using each bundle's exact math_mode and target MSL standard.
+    const turbonax_metallib_gen_exe = b.addExecutable(.{
+        .name = "turbonax-metallib-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/turbonax_metallib_gen.zig"),
+            .target = target,
+            .optimize = .debug,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = quicksilver_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
+                .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "turbonax_fusion_generated", .module = turbonax_fusion_gen_mod },
+                .{ .name = "refract_ple", .module = refract_ple_mod },
+            },
+        }),
+    });
+    const turbonax_gen_cmd = b.addRunArtifact(turbonax_metallib_gen_exe);
+    turbonax_gen_cmd.setName("turbonax-metallib-gen");
+    const turbonax_gen_dir = turbonax_gen_cmd.addOutputDirectoryArg("turbonax_fused");
+    turbonax_gen_cmd.addArg(metal_std);
+    turbonax_gen_cmd.addArg(metal_min_flag);
+    const turbonax_fused_metallib = turbonax_gen_dir.path(b, "turbonax_fused.metallib");
+    const turbonax_manifest_mod = b.createModule(.{
+        .root_source_file = turbonax_gen_dir.path(b, "turbonax_manifest.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = quicksilver_mod },
+        },
+    });
+    const install_turbonax_metallib = b.addInstallFile(turbonax_fused_metallib, "share/refract/turbonax_fused.metallib");
+    b.getInstallStep().dependOn(&install_turbonax_metallib.step);
+
     // Compile kernels/probe.metal -> probe.air -> probe.metallib via Xcode Metal toolchain.
     const compile_air = b.addSystemCommand(&.{
         "xcrun",
@@ -419,18 +576,12 @@ pub fn build(b: *std.Build) void {
     const install_inkling2_dflash2_metallib = b.addInstallFile(inkling2_dflash2_metallib, "share/refract/inkling2_dflash2.metallib");
     b.getInstallStep().dependOn(&install_inkling2_dflash2_metallib.step);
 
-    const default_version: []const u8 = @import("build.zig.zon").version;
-    const refract_version = b.option(
-        []const u8,
-        "version",
-        "Override release version string (default: build.zig.zon version)",
-    ) orelse default_version;
-
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
     build_options.addOption([]const u8, "metal_min_version", metal_min_ver);
     build_options.addOption([]const u8, "refract_version", refract_version);
+    build_options.addOption([]const u8, "turbonax_root", ".quickpack/kernels/turbonax");
     const build_options_mod = build_options.createModule();
 
     // Static library for the minimal Objective-C Metal ABI bridge.
@@ -510,6 +661,24 @@ pub fn build(b: *std.Build) void {
     refract_mod.linkFramework("CoreGraphics", .{});
     refract_mod.linkFramework("CoreFoundation", .{});
     refract_mod.addImport("build_options", build_options_mod);
+    refract_mod.addImport("quicksilver", quicksilver_mod);
+    refract_mod.addImport("quickgroup_fusion", quickgroup_fusion_mod);
+    refract_mod.addImport("refract_ple", refract_ple_mod);
+    refract_mod.addImport("turbonax_nax_int8", turbonax_nax_int8_mod);
+    refract_mod.addImport("turbonax_dense_int8", turbonax_dense_int8_mod);
+    refract_mod.addImport("turbonax_qsa", turbonax_qsa_mod);
+    refract_mod.addImport("turbonax_gdn", turbonax_gdn_mod);
+    refract_mod.addImport("turbonax_hc", turbonax_hc_mod);
+    refract_mod.addImport("turbonax_quant", turbonax_quant_mod);
+    refract_mod.addImport("turbonax_pack", turbonax_pack_mod);
+    refract_mod.addImport("turbonax_dflash2", turbonax_dflash2_mod);
+    refract_mod.addImport("turbonax_nax_bf16", turbonax_nax_bf16_mod);
+    refract_mod.addImport("turbonax_gemm_gather", turbonax_gemm_gather_mod);
+    refract_mod.addImport("turbonax_attn", turbonax_attn_mod);
+    refract_mod.addImport("turbonax_manifest", turbonax_manifest_mod);
+    refract_mod.addAnonymousImport("turbonax_fused_metallib", .{
+        .root_source_file = turbonax_fused_metallib,
+    });
     refract_mod.addAnonymousImport("probe_metallib", .{
         .root_source_file = probe_metallib,
     });
@@ -621,7 +790,6 @@ pub fn build(b: *std.Build) void {
     convert_step.dependOn(&convert_cmd.step);
 
     // `zig build test`
-    const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this substring");
     const test_filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests/all.zig"),

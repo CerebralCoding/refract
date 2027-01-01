@@ -3,6 +3,7 @@ const Io = std.Io;
 const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
+const turbonax_hint = @import("turbonax_hint.zig");
 
 pub const Qwen4VisionConfig = qwen38.vision.VisionMetadata;
 
@@ -111,6 +112,10 @@ pub const Qwen4Config = struct {
     quant_bits: u8 = 8,
     quant_group_size: usize = AFFINE_GROUP_SIZE,
 
+    // Upstream TurboNAX HINT2 / HINT3-HINT6 / HINT8 & NGRAM-HINT4 pack metadata
+    hint_pack: turbonax_hint.HintPackMetadata = .{},
+    ple_ngram_format: turbonax_hint.PleNgramFormat = .affine_u8_g64,
+
     // Optional native Qwen4 MTP speculative draft head
     has_mtp: bool = false,
     mtp_num_hidden_layers: usize = 1,
@@ -210,7 +215,9 @@ pub const Qwen4Config = struct {
     pub fn validate(self: *const Qwen4Config) Qwen4Error!void {
         if (self.vocab_size == 0 or self.hidden_size == 0 or self.num_hidden_layers == 0) return error.InvalidConfig;
         if (self.layer_types.len != self.num_hidden_layers) return error.InvalidConfig;
-        if (self.quant_bits != 8 or self.quant_group_size != AFFINE_GROUP_SIZE) return error.UnsupportedQuantization;
+        if (!self.hint_pack.enabled and (self.quant_bits != 8 or self.quant_group_size != AFFINE_GROUP_SIZE)) {
+            return error.UnsupportedQuantization;
+        }
         if (self.hidden_size % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
         if (self.hc_count == 0 or self.hc_count > MAX_HC_COUNT) return error.InvalidConfig;
         if (self.hc_lowrank == 0 or self.hc_lowrank % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
@@ -236,7 +243,11 @@ pub const Qwen4Config = struct {
             if (self.heads_per_ngram == 0 or self.ngramHeads() > MAX_NGRAM_HEADS) return error.InvalidConfig;
             if (self.ple_embed_dim == 0 or self.ple_embed_dim % self.ngramHeads() != 0) return error.InvalidConfig;
             if (self.ple_embed_dim % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
-            if (self.ngramHeadDim() % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
+            if (self.ple_ngram_format == .ngram_hint4) {
+                if (self.ngramHeadDim() != turbonax_hint.NGRAM_HINT4_HEAD_DIM) return error.InvalidConfig;
+            } else if (self.ngramHeadDim() % AFFINE_GROUP_SIZE != 0) {
+                return error.InvalidConfig;
+            }
             if (self.ple_conv_kernel_size < 2 or self.ple_conv_kernel_size > 8) return error.InvalidConfig;
         }
         if (self.has_vision) {
@@ -381,7 +392,7 @@ pub const Qwen4Config = struct {
             }
         }
 
-        // Quantization config
+        // Quantization config + optional upstream TurboNAX HINT / NGRAM-HINT4 pack metadata
         var quant_bits: u8 = 8;
         var quant_group_size: usize = AFFINE_GROUP_SIZE;
         if (root.get("quantization") orelse root.get("quantization_config")) |qv| {
@@ -390,6 +401,7 @@ pub const Qwen4Config = struct {
                 if (optUsize(qv.object, "group_size")) |g| quant_group_size = g;
             }
         }
+        const hint_pack = turbonax_hint.HintPackMetadata.parseFromJsonObject(root) catch return error.UnsupportedQuantization;
 
         // MTP
         const mtp_layers = optUsize(tc, "mtp_num_hidden_layers") orelse 0;
@@ -465,6 +477,8 @@ pub const Qwen4Config = struct {
             .ple_seed = optU64(tc, "seed") orelse 1234,
             .quant_bits = quant_bits,
             .quant_group_size = quant_group_size,
+            .hint_pack = hint_pack,
+            .ple_ngram_format = hint_pack.ple_ngram_format,
             .has_mtp = has_mtp,
             .mtp_num_hidden_layers = if (mtp_layers > 0) mtp_layers else 1,
             .has_dflash2 = false,

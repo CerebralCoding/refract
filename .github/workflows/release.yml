@@ -173,13 +173,22 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Ensure Quickpack (qpk) and sync upstream TurboNAX kernels
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/ensure-qpk.sh
+          if [[ -d "${QPK_INSTALL_DIR:-$HOME/.local/bin}" ]]; then
+            echo "${QPK_INSTALL_DIR:-$HOME/.local/bin}" >> "$GITHUB_PATH"
+          fi
+
       - name: Build standalone release binary
         shell: bash
         env:
           VERSION: ${{ needs.prepare-version.outputs.version }}
         run: |
           set -euo pipefail
-          zig build -Doptimize=ReleaseFast -Dversion="${VERSION}"
+          zig build -Doptimize=ReleaseFast -Dversion="${VERSION}" -Dskip-qpk=true
 
       - name: Verify standalone binary and dynamic dependencies
         shell: bash
@@ -189,6 +198,7 @@ jobs:
           set -euo pipefail
           BIN="zig-out/bin/refract"
           test -x "$BIN"
+          test -s "zig-out/share/refract/turbonax_fused.metallib"
           file "$BIN" | grep -q "arm64"
           VERSION_OUT="$("$BIN" --version)"
           echo "$VERSION_OUT"

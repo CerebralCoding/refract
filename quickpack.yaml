@@ -1,0 +1,24 @@
+schema: 1
+package:
+  name: refract
+  version: 0.6.1-experimental
+  license: Apache-2.0
+  language: zig
+  description: "Hardware-native Zig + Metal 4 inference engine for Apple Silicon (macOS 26.0+ arm64)"
+
+endpoints:
+  - metal
+
+bin:
+  refract: zig-out/bin/refract
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast -Dskip-qpk=true
+  test: zig build test --summary all
+
+kernels:
+  turbonax:
+    source: github
+    repo: davidtai/turbonax
+    rev: 87ee5c702e4e7fcc3c92085de284a7d69d652228
+    endpoints: [metal]

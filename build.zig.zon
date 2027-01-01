@@ -3,10 +3,22 @@
     .version = "0.6.1-experimental",
     .fingerprint = 0x394b4639886b9c41,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        // Upstream `davidtai/turbonax` materialized & verified via Quickpack (`qpk install --frozen --endpoint metal`).
+        // Marked `.lazy = true` so `zig build qpk` can bootstrap `.quickpack/kernels/turbonax` on a fresh checkout.
+        .turbonax = .{
+            .path = ".quickpack/kernels/turbonax",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "quickpack.yaml",
+        "quickpack.lock",
+        "scripts",
+        "groups",
+        "tools",
         "LICENSE",
         "NOTICE",
         "src",

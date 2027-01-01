@@ -52,14 +52,23 @@ typedef struct RefractMetalHostMemoryInfo {
     uint64_t default_wired_limit_bytes;
 } RefractMetalHostMemoryInfo;
 
+typedef struct RefractMetalFnConstantU32 {
+    uint32_t index;
+    uint32_t value;
+} RefractMetalFnConstantU32;
+
 typedef struct RefractMetalPipelineOptions {
     uint64_t required_tg_x;
     uint64_t required_tg_y;
     uint64_t required_tg_z;
     uint64_t max_total_threads_per_threadgroup;
     bool tg_size_multiple_of_simd;
-    uint8_t _pad[7];
+    bool specialize_fn_constants;
+    uint8_t _pad[6];
     RefractMetalArchive lookup_archive;
+    const RefractMetalFnConstantU32 *fn_constants_u32;
+    uint32_t fn_constant_u32_count;
+    uint32_t _pad2;
 } RefractMetalPipelineOptions;
 
 typedef struct RefractMetalDeviceInfo {

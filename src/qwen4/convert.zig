@@ -4,6 +4,7 @@ const metal = @import("../metal/mod.zig");
 const wsp = @import("../conversion/wsp.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const config_mod = @import("config.zig");
+const turbonax_hint = @import("turbonax_hint.zig");
 const rfrt_io = @import("rfrt_io.zig");
 const metal_kernels = @import("metal_kernels.zig");
 
@@ -26,6 +27,8 @@ const GPU_CHUNK_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub const ConvertOptions = struct {
     dflash2_dir: ?[]const u8 = null,
+    /// Optional external PLE table directory (e.g. shared `Qwen4-35B-A3B-NGRAM-HINT4` `L4G16M8-B128F-V2` pack).
+    ple_dir: ?[]const u8 = null,
     /// `null` includes MTP when `dflash2_dir == null` and omits the redundant 823 MiB MTP head when DFlash-2 is embedded.
     include_mtp: ?bool = null,
     log_progress: bool = false,
@@ -39,6 +42,7 @@ pub const ConvertReport = struct {
     host_mmap_bytes: u64,
     file_size: u64,
     has_ple: bool,
+    ple_ngram_format: turbonax_hint.PleNgramFormat = .affine_u8_g64,
     has_mtp: bool = false,
     mtp_norms_folded: bool = false,
     has_dflash2: bool,
@@ -62,6 +66,7 @@ const SrcDType = enum {
     f16,
     bf16,
     u8,
+    i8,
     u32,
     i32,
     i64,
@@ -72,6 +77,7 @@ const SrcDType = enum {
         if (std.mem.eql(u8, s, "F16")) return .f16;
         if (std.mem.eql(u8, s, "BF16")) return .bf16;
         if (std.mem.eql(u8, s, "U8")) return .u8;
+        if (std.mem.eql(u8, s, "I8")) return .i8;
         if (std.mem.eql(u8, s, "U32")) return .u32;
         if (std.mem.eql(u8, s, "I32")) return .i32;
         if (std.mem.eql(u8, s, "I64")) return .i64;
@@ -81,7 +87,7 @@ const SrcDType = enum {
 
     fn byteSize(self: SrcDType) usize {
         return switch (self) {
-            .u8 => 1,
+            .u8, .i8 => 1,
             .f16, .bf16 => 2,
             .f32, .u32, .i32 => 4,
             .i64, .u64 => 8,
@@ -332,7 +338,9 @@ const NormFoldFlags = struct {
     mtp_idx_norm: bool = false,
 };
 
-/// Virtual row-addressed view over HF BF16 sharded Engram tables (`ngram_embedding.shard_0..N-1.weight`).
+/// Virtual row-addressed view over sharded or single-tensor Engram tables:
+/// - HF BF16 sharded (`ngram_embedding.shard_0..N-1.weight`, `[rows, hdim] bf16`)
+/// - NGRAM-HINT4 (`L4G16M8-B128F-V2`, `76 B/row` u8, sharded `shard_0..N-1.weight` or single `ple_embedding.weight[_q]`)
 const ShardedNgramTable = struct {
     allocator: std.mem.Allocator,
     shards: []ShardTensorLoc,
@@ -341,6 +349,8 @@ const ShardedNgramTable = struct {
     head_vocab_sizes: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0),
     num_heads: usize,
     cols: usize,
+    row_bytes: usize,
+    is_ngram_hint4: bool = false,
 
     fn deinit(self: *ShardedNgramTable) void {
         self.allocator.free(self.shards);
@@ -355,11 +365,22 @@ const ShardedNgramTable = struct {
     ) !?ShardedNgramTable {
         var sb: [192]u8 = undefined;
         const first_name = std.fmt.bufPrint(&sb, "{s}.ple_embedding.ngram_embedding.shard_0.weight", .{ple_sp}) catch return error.CorruptTensorTable;
-        if (idx.get(first_name) == null) return null;
+        const first_loc = idx.get(first_name);
+        const single_loc = if (first_loc == null)
+            (idx.get(std.fmt.bufPrint(&sb, "{s}.ple_embedding.weight", .{ple_sp}) catch return error.CorruptTensorTable) orelse
+                idx.get(std.fmt.bufPrint(&sb, "{s}.ple_embedding.weight_q", .{ple_sp}) catch return error.CorruptTensorTable))
+        else
+            null;
+        if (first_loc == null and single_loc == null) return null;
 
         const n_heads = cfg.ngramHeads();
         const hdim = cfg.ngramHeadDim();
         const hash_spec = config_mod.EngramHashSpec.init(cfg, 0);
+
+        const probe_loc = first_loc orelse single_loc.?;
+        const is_ngram_hint4 = probe_loc.dtype == .u8 and probe_loc.rank == 2 and probe_loc.dims[1] == turbonax_hint.NGRAM_HINT4_ROW_BYTES;
+        if (is_ngram_hint4 and hdim != turbonax_hint.NGRAM_HINT4_HEAD_DIM) return error.TensorShapeMismatch;
+        const row_bytes: usize = if (is_ngram_hint4) turbonax_hint.NGRAM_HINT4_ROW_BYTES else hdim * 2;
 
         var shard_list: std.ArrayList(ShardTensorLoc) = .empty;
         errdefer shard_list.deinit(allocator);
@@ -368,14 +389,26 @@ const ShardedNgramTable = struct {
         try offsets_list.append(allocator, 0);
 
         var total_rows: u64 = 0;
-        var si: usize = 0;
-        while (true) : (si += 1) {
-            const sname = std.fmt.bufPrint(&sb, "{s}.ple_embedding.ngram_embedding.shard_{d}.weight", .{ ple_sp, si }) catch return error.CorruptTensorTable;
-            const loc = idx.get(sname) orelse break;
-            if (loc.dtype != .bf16 or loc.rank != 2 or loc.dims[1] != hdim) return error.TensorShapeMismatch;
-            if (loc.byte_len != @as(u64, loc.dims[0]) * @as(u64, hdim) * 2) return error.TensorShapeMismatch;
+        if (first_loc != null) {
+            var si: usize = 0;
+            while (true) : (si += 1) {
+                const sname = std.fmt.bufPrint(&sb, "{s}.ple_embedding.ngram_embedding.shard_{d}.weight", .{ ple_sp, si }) catch return error.CorruptTensorTable;
+                const loc = idx.get(sname) orelse break;
+                if (is_ngram_hint4) {
+                    if (loc.dtype != .u8 or loc.rank != 2 or loc.dims[1] != turbonax_hint.NGRAM_HINT4_ROW_BYTES) return error.TensorShapeMismatch;
+                } else {
+                    if (loc.dtype != .bf16 or loc.rank != 2 or loc.dims[1] != hdim) return error.TensorShapeMismatch;
+                }
+                if (loc.byte_len != @as(u64, loc.dims[0]) * @as(u64, row_bytes)) return error.TensorShapeMismatch;
+                try shard_list.append(allocator, loc);
+                total_rows += @as(u64, loc.dims[0]);
+                try offsets_list.append(allocator, total_rows);
+            }
+        } else if (single_loc) |loc| {
+            if (!is_ngram_hint4 and (loc.dtype != .bf16 or loc.rank != 2 or loc.dims[1] != hdim)) return error.TensorShapeMismatch;
+            if (loc.byte_len != @as(u64, loc.dims[0]) * @as(u64, row_bytes)) return error.TensorShapeMismatch;
             try shard_list.append(allocator, loc);
-            total_rows += @as(u64, loc.dims[0]);
+            total_rows = @as(u64, loc.dims[0]);
             try offsets_list.append(allocator, total_rows);
         }
 
@@ -434,6 +467,8 @@ const ShardedNgramTable = struct {
             .head_vocab_sizes = head_vocab_sizes,
             .num_heads = n_heads,
             .cols = hdim,
+            .row_bytes = row_bytes,
+            .is_ngram_hint4 = is_ngram_hint4,
         };
     }
 
@@ -451,15 +486,15 @@ const ShardedNgramTable = struct {
         return lo;
     }
 
-    fn readRowsBf16(
+    fn readRowsRaw(
         self: *const ShardedNgramTable,
         idx: *StreamingSafetensorsIndex,
         start_row: u64,
         row_count: usize,
-        dst_bf16: []u8,
+        dst_bytes: []u8,
     ) !void {
-        const row_bytes: u64 = @as(u64, self.cols) * 2;
-        std.debug.assert(dst_bf16.len == @as(usize, @intCast(@as(u64, row_count) * row_bytes)));
+        const rb: u64 = @as(u64, self.row_bytes);
+        std.debug.assert(dst_bytes.len == @as(usize, @intCast(@as(u64, row_count) * rb)));
 
         var cur_row: u64 = start_row;
         var remaining: usize = row_count;
@@ -471,13 +506,24 @@ const ShardedNgramTable = struct {
             const avail: usize = @intCast(s_end - cur_row);
             const take: usize = @min(remaining, avail);
             const rel_row = cur_row - s_start;
-            const byte_len: usize = take * self.cols * 2;
-            try idx.readSliceAt(self.shards[si], rel_row * row_bytes, dst_bf16[dst_off .. dst_off + byte_len]);
+            const byte_len: usize = take * self.row_bytes;
+            try idx.readSliceAt(self.shards[si], rel_row * rb, dst_bytes[dst_off .. dst_off + byte_len]);
             cur_row += @as(u64, take);
             remaining -= take;
             dst_off += byte_len;
             si += 1;
         }
+    }
+
+    fn readRowsBf16(
+        self: *const ShardedNgramTable,
+        idx: *StreamingSafetensorsIndex,
+        start_row: u64,
+        row_count: usize,
+        dst_bf16: []u8,
+    ) !void {
+        std.debug.assert(!self.is_ngram_hint4);
+        return self.readRowsRaw(idx, start_row, row_count, dst_bf16);
     }
 
     fn readHeadRowAsF32(
@@ -715,6 +761,33 @@ const DFlash2I8Job = struct {
     }
 };
 
+const NgramHint4CopyJob = struct {
+    head_offset: u64,
+    rows: usize,
+    use_external_ple_idx: bool,
+};
+
+fn copyShardedNgramHint4ToFile(
+    idx: *StreamingSafetensorsIndex,
+    sharded: *const ShardedNgramTable,
+    io: Io,
+    out_file: *Io.File,
+    out_offset: u64,
+    scratch: []u8,
+    job: NgramHint4CopyJob,
+) !void {
+    const rb = turbonax_hint.NGRAM_HINT4_ROW_BYTES;
+    const chunk_rows: usize = @min(job.rows, @max(@as(usize, 1), scratch.len / rb));
+    var r0: usize = 0;
+    while (r0 < job.rows) {
+        const rc: usize = @min(chunk_rows, job.rows - r0);
+        const bytes = rc * rb;
+        try sharded.readRowsRaw(idx, job.head_offset + @as(u64, r0), rc, scratch[0..bytes]);
+        try rfrt_io.writeExactAt(out_file, io, out_offset + @as(u64, r0) * @as(u64, rb), scratch[0..bytes]);
+        r0 += rc;
+    }
+}
+
 const PlanSource = union(enum) {
     direct: ShardTensorLoc,
     owned_bytes: []u8,
@@ -724,6 +797,7 @@ const PlanSource = union(enum) {
     hint8_from_bf16_transposed_experts: Hint8FromBf16TransposedExpertsJob,
     a8g64_from_bf16: A8G64FromBf16Job,
     a8g64_from_sharded_ngram: A8G64FromShardedNgramJob,
+    ngram_hint4_from_sharded: NgramHint4CopyJob,
     dflash2_f32: DFlash2F32Job,
     dflash2_i8: DFlash2I8Job,
     written_by_pair: void,
@@ -1155,11 +1229,32 @@ pub fn convertMlxDirToRfrtWithOpts(
     const has_ple_weights = cfg.has_ple and (idx.get(ple_probe) != null);
     cfg.has_ple = has_ple_weights;
 
+    var ple_ext_idx_opt: ?StreamingSafetensorsIndex = null;
+    defer if (ple_ext_idx_opt) |*pi| pi.deinit();
     var sharded_ngram_opt: ?ShardedNgramTable = null;
     defer if (sharded_ngram_opt) |*sn| sn.deinit();
+    var sharded_ngram_uses_ext = false;
     if (cfg.has_ple) {
         const ple_sp_init = std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.ple", .{ lm_pfx, cfg.ple_layer_idx }) catch unreachable;
-        sharded_ngram_opt = try ShardedNgramTable.tryInit(allocator, &idx, &cfg, ple_sp_init);
+        if (opts.ple_dir) |pdir| {
+            ple_ext_idx_opt = try StreamingSafetensorsIndex.openMlxDir(allocator, dir, io, pdir);
+            const ext_pfx: []const u8 = if (ple_ext_idx_opt.?.get(
+                std.fmt.bufPrint(&probe_buf, "model.language_model.layers.{d}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{cfg.ple_layer_idx}) catch unreachable,
+            ) != null or ple_ext_idx_opt.?.get(
+                std.fmt.bufPrint(&probe_buf, "model.language_model.layers.{d}.ple.ple_embedding.weight", .{cfg.ple_layer_idx}) catch unreachable,
+            ) != null) "model.language_model" else "model";
+            const ext_sp = std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.ple", .{ ext_pfx, cfg.ple_layer_idx }) catch unreachable;
+            sharded_ngram_opt = try ShardedNgramTable.tryInit(allocator, &ple_ext_idx_opt.?, &cfg, ext_sp);
+            sharded_ngram_uses_ext = sharded_ngram_opt != null;
+        }
+        if (sharded_ngram_opt == null) {
+            sharded_ngram_opt = try ShardedNgramTable.tryInit(allocator, &idx, &cfg, ple_sp_init);
+        }
+        if (sharded_ngram_opt) |*sn| {
+            if (sn.is_ngram_hint4) {
+                cfg.ple_ngram_format = .ngram_hint4;
+            }
+        }
     }
 
     var fold_flags = NormFoldFlags{};
@@ -1393,6 +1488,32 @@ pub fn convertMlxDirToRfrtWithOpts(
                 res,
                 &.{ rows, groups },
             );
+        }
+
+        fn addNgramHint4FromSharded(
+            self: *@This(),
+            dst_prefix: []const u8,
+            head_offset: u64,
+            rows: usize,
+            use_ext: bool,
+        ) !void {
+            const byte_len: u64 = @as(u64, rows) * @as(u64, turbonax_hint.NGRAM_HINT4_ROW_BYTES);
+            var db: [128]u8 = undefined;
+            try self.plan.append(self.alloc, .{
+                .entry = try Q4TensorEntry.init(
+                    std.fmt.bufPrint(&db, "{s}.hint4", .{dst_prefix}) catch unreachable,
+                    .u8,
+                    .host_mmap,
+                    &.{ rows, turbonax_hint.NGRAM_HINT4_ROW_BYTES },
+                    0,
+                    byte_len,
+                ),
+                .src = .{ .ngram_hint4_from_sharded = .{
+                    .head_offset = head_offset,
+                    .rows = rows,
+                    .use_external_ple_idx = use_ext,
+                } },
+            });
         }
 
         fn addAffineFromShardedNgram(
@@ -2096,7 +2217,11 @@ pub fn convertMlxDirToRfrtWithOpts(
             const rows: usize = @intCast(hash_spec.head_vocab_sizes[h]);
             const dst_name = std.fmt.bufPrint(&db, "ple.ngram.{d}", .{h}) catch unreachable;
             if (sharded_ngram_opt) |*sn| {
-                try p.addAffineFromShardedNgram(dst_name, sn.head_offsets[h], rows, hdim);
+                if (sn.is_ngram_hint4) {
+                    try p.addNgramHint4FromSharded(dst_name, sn.head_offsets[h], rows, sharded_ngram_uses_ext);
+                } else {
+                    try p.addAffineFromShardedNgram(dst_name, sn.head_offsets[h], rows, hdim);
+                }
             } else {
                 try p.addAffine(
                     dst_name,
@@ -2141,6 +2266,8 @@ pub fn convertMlxDirToRfrtWithOpts(
 
     var flags: u32 = rfrt_io.FLAG_Q4_HINT8_PC;
     if (cfg.has_ple) flags |= rfrt_io.FLAG_Q4_HAS_PLE;
+    if (cfg.has_ple and cfg.ple_ngram_format == .ngram_hint4) flags |= rfrt_io.FLAG_Q4_PLE_NGRAM_HINT4;
+    if (cfg.hint_pack.enabled) flags |= rfrt_io.FLAG_Q4_TURBONAX_HINT;
     if (cfg.has_mtp) flags |= rfrt_io.FLAG_Q4_HAS_MTP;
     if (cfg.has_dflash2) flags |= rfrt_io.FLAG_Q4_HAS_DFLASH2;
     if (cfg.has_vision) flags |= rfrt_io.FLAG_Q4_HAS_VISION;
@@ -2209,6 +2336,10 @@ pub fn convertMlxDirToRfrtWithOpts(
                 const b_off = plan.items[job.biases_entry_idx].entry.data_offset;
                 try convertShardedNgramToA8G64File(allocator, &idx, &sharded_ngram_opt.?, io, &out_file, it.entry.data_offset, s_off, b_off, job);
             },
+            .ngram_hint4_from_sharded => |job| {
+                const src_idx: *StreamingSafetensorsIndex = if (job.use_external_ple_idx) &ple_ext_idx_opt.? else &idx;
+                try copyShardedNgramHint4ToFile(src_idx, &sharded_ngram_opt.?, io, &out_file, it.entry.data_offset, scratch, job);
+            },
             .dflash2_f32 => |*job| {
                 const df_st = &df_st_opt.?;
                 const buf = try allocator.alloc(f32, job.numel);
@@ -2253,6 +2384,7 @@ pub fn convertMlxDirToRfrtWithOpts(
         .host_mmap_bytes = host_bytes,
         .file_size = file_size,
         .has_ple = cfg.has_ple,
+        .ple_ngram_format = cfg.ple_ngram_format,
         .has_mtp = cfg.has_mtp,
         .mtp_norms_folded = mtp_fold_one,
         .has_dflash2 = cfg.has_dflash2,

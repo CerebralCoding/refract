@@ -273,6 +273,7 @@ pub const ConvertQwen4Opts = struct {
     source_dir: []const u8,
     out_path: []const u8,
     dflash2_dir: ?[]const u8 = null,
+    ple_dir: ?[]const u8 = null,
     include_mtp: ?bool = null,
 };
 
@@ -1217,6 +1218,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
                 opts.dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--ple-dir")) {
+                const ple_path = try nextValue(args, &i);
+                if (ple_path.len == 0) return error.InvalidArgument;
+                opts.ple_dir = ple_path;
             } else if (std.mem.eql(u8, flag, "--no-mtp")) {
                 opts.include_mtp = false;
             } else if (std.mem.eql(u8, flag, "--include-mtp")) {
@@ -1654,7 +1659,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--calib-file <path>] [--coarse-layers 4]
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
-        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-mtp|--include-mtp]
+        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--ple-dir <dir>] [--no-mtp|--include-mtp]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|mtp|suffix|none] [--draft-k 7] [--ignore-eos]
         \\  refract convert-muse --source <hf_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-vision]
         \\  refract generate-muse --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 128] [--max-context 32768] [--kv-quant q4|i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|dflash2|suffix|none] [--draft-k 15] [--ignore-eos]
@@ -2291,14 +2296,25 @@ pub fn inspectQwen4File(
     try out.print("file_bytes                     : {d}\n", .{hdr.file_size});
     try out.print("format                         : RFRT v1 ({s})\n", .{model.ARCH_TAG_QWEN4_MOE});
     try out.print("arch_tag                       : {s}\n", .{model.ARCH_TAG_QWEN4_MOE});
-    try out.print("flags                          : 0x{x} (hint8_pc={} ple={} vision={} dflash2={} tied={})\n", .{
+    var pack_buf: [64]u8 = undefined;
+    try out.print("flags                          : 0x{x} (hint8_pc={} turbonax_hint={} ple={} ple_ngram={s} vision={} dflash2={} tied={})\n", .{
         hdr.flags,
         (hdr.flags & qwen4.rfrt_io.FLAG_Q4_HINT8_PC) != 0,
+        (hdr.flags & qwen4.rfrt_io.FLAG_Q4_TURBONAX_HINT) != 0,
         (hdr.flags & qwen4.rfrt_io.FLAG_Q4_HAS_PLE) != 0,
+        cfg.ple_ngram_format.displayName(),
         (hdr.flags & qwen4.rfrt_io.FLAG_Q4_HAS_VISION) != 0,
         hdr.hasDFlash2(),
         (hdr.flags & qwen4.rfrt_io.FLAG_Q4_TIED_EMBEDDINGS) != 0,
     });
+    if (cfg.hint_pack.enabled or cfg.ple_ngram_format == .ngram_hint4) {
+        try out.print("hint_pack                      : {s} (trunk={s}, experts={s}, ple={s})\n", .{
+            cfg.hint_pack.packLabel(&pack_buf),
+            cfg.hint_pack.trunk_width.displayName(),
+            cfg.hint_pack.expert_width.displayName(),
+            cfg.ple_ngram_format.displayName(),
+        });
+    }
     try out.print("layers                         : {d}L = {d} GDN + {d} QSA full\n", .{
         cfg.num_hidden_layers,
         num_gdn,
@@ -5462,13 +5478,15 @@ pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
 
     const report = try qwen4.convert.convertMlxDirToRfrtWithOpts(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, .{
         .dflash2_dir = opts.dflash2_dir,
+        .ple_dir = opts.ple_dir,
         .include_mtp = opts.include_mtp,
         .log_progress = true,
     });
     try out.print(
-        "Done in {d:.2} s: quant=hint8_pc, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
+        "Done in {d:.2} s: quant=hint8_pc, ple_ngram={s}, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
         .{
             report.elapsed_ms / 1000.0,
+            report.ple_ngram_format.displayName(),
             report.total_tensors,
             report.gpu_tensors,
             report.host_mmap_tensors,

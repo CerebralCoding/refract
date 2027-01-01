@@ -4,6 +4,7 @@ const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const config_mod = @import("config.zig");
+const turbonax_hint = @import("turbonax_hint.zig");
 const rfrt_io = @import("rfrt_io.zig");
 
 const Device = metal.Device;
@@ -295,6 +296,110 @@ pub const MetalHint8Weight = struct {
             .scales = s,
             .seed = mat.seed,
         };
+    }
+};
+
+/// Device-resident upstream TurboNAX packed HINT2 / HINT3–HINT6 weight matrix (`b256-plane`):
+/// - `weight` : `[num_experts * rows_per_expert, cols * bits / 8]` `u8`
+/// - `mscales`: `[num_experts * rows_per_expert, (cols / 256) * M_B]` `u8` (`M_B = 20` for HINT2, `16` for HINT3–HINT6)
+/// - `scales` : `[num_experts * rows_per_expert, cols / 256]` (3D experts) or `[cols / 256, rows_per_expert]` (2D trunk) FP32
+pub const MetalHintPackedWeight = struct {
+    width: turbonax_hint.HintWidth,
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    weight: Buffer,
+    mscales: Buffer,
+    scales: Buffer,
+
+    pub fn totalRows(self: *const MetalHintPackedWeight) usize {
+        return self.num_experts * self.rows_per_expert;
+    }
+
+    pub fn deinit(self: *MetalHintPackedWeight) void {
+        self.scales.deinit();
+        self.mscales.deinit();
+        self.weight.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalHintPackedWeight) u64 {
+        return self.weight.logical_bytes + self.mscales.logical_bytes + self.scales.logical_bytes;
+    }
+
+    pub fn weightsSlice(self: *const MetalHintPackedWeight) BufferSlice {
+        return BufferSlice.whole(&self.weight);
+    }
+
+    pub fn mscalesSlice(self: *const MetalHintPackedWeight) BufferSlice {
+        return BufferSlice.whole(&self.mscales);
+    }
+
+    pub fn scalesSlice(self: *const MetalHintPackedWeight) BufferSlice {
+        return BufferSlice.whole(&self.scales);
+    }
+
+    pub fn uploadFromHost(
+        device: *Device,
+        width: turbonax_hint.HintWidth,
+        num_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+        w_bytes: []const u8,
+        ms_bytes: []const u8,
+        scales_f32: []const f32,
+    ) MetalError!MetalHintPackedWeight {
+        if (!width.isPacked() or num_experts == 0 or rows_per_expert == 0 or cols < 256 or (cols % 256) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const total_rows = num_experts * rows_per_expert;
+        const exp_w = total_rows * @as(usize, width.weightBytesPerRow(@intCast(cols)));
+        const exp_ms = total_rows * @as(usize, width.mscalesBytesPerRow(@intCast(cols)));
+        const exp_s = total_rows * (cols / 256);
+        if (w_bytes.len != exp_w or ms_bytes.len != exp_ms or scales_f32.len != exp_s) {
+            return error.InvalidThreadgroupSize;
+        }
+        var w = try allocSharedCopy(device, w_bytes);
+        errdefer w.deinit();
+        var ms = try allocSharedCopy(device, ms_bytes);
+        errdefer ms.deinit();
+        const s = try allocSharedCopy(device, std.mem.sliceAsBytes(scales_f32));
+        return .{
+            .width = width,
+            .num_experts = num_experts,
+            .rows_per_expert = rows_per_expert,
+            .cols = cols,
+            .weight = w,
+            .mscales = ms,
+            .scales = s,
+        };
+    }
+
+    /// Unpacks this HINT2 / HINT3–HINT6 weight matrix losslessly to `[totalRows(), cols] i8`
+    /// through the upstream `turbonax_nax_int8` KGDAG kernel group (`encodeHint4v2Unpack`).
+    pub fn encodeUnpackToI8(
+        self: *const MetalHintPackedWeight,
+        enc: *metal.ComputeEncoder,
+        kgdag: *turbonax_hint.TurboNaxKgdagRuntime,
+        dst_i8: BufferSlice,
+        grid_blocks_cap: u32,
+    ) turbonax_hint.KgdagError!void {
+        const fmt = self.width.toTurboNaxFormat() orelse return error.InvalidDType;
+        const rows: i32 = @intCast(self.totalRows());
+        const k: i32 = @intCast(self.cols);
+        const w_last: i32 = @intCast(self.width.weightBytesPerRow(@intCast(self.cols)));
+        const ms_last: i32 = @intCast(self.width.mscalesBytesPerRow(@intCast(self.cols)));
+        const w_t = try turbonax_hint.tensorFromRefractSlice(self.weightsSlice(), &.{ rows, w_last }, .uint8);
+        const ms_t = try turbonax_hint.tensorFromRefractSlice(self.mscalesSlice(), &.{ rows, ms_last }, .uint8);
+        const q_t = try turbonax_hint.tensorFromRefractSlice(dst_i8, &.{ rows, k }, .int8);
+        _ = try kgdag.encodeHintUnpackIntoRefract(enc, .{
+            .format = fmt,
+            .w_pack = w_t,
+            .m_scales = ms_t,
+            .q_out = q_t,
+            .total_rows = @intCast(self.totalRows()),
+            .k_dim = @intCast(self.cols),
+            .grid_blocks = grid_blocks_cap,
+        });
     }
 };
 

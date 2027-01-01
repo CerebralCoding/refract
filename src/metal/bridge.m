@@ -1927,8 +1927,27 @@ static RefractMetalPipeline compile_pipeline_with_compiler(
     fn_desc.library = lib;
     fn_desc.name = fn_str;
 
+    MTL4FunctionDescriptor *compute_fn_desc = fn_desc;
+    if (options != NULL &&
+        (options->specialize_fn_constants ||
+         (options->fn_constant_u32_count > 0 && options->fn_constants_u32 != NULL))) {
+        MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+        if (options->fn_constants_u32 != NULL) {
+            for (uint32_t i = 0; i < options->fn_constant_u32_count; ++i) {
+                const uint32_t val = options->fn_constants_u32[i].value;
+                [fcv setConstantValue:&val
+                                 type:MTLDataTypeUInt
+                              atIndex:(NSUInteger)options->fn_constants_u32[i].index];
+            }
+        }
+        MTL4SpecializedFunctionDescriptor *spec_desc = [[MTL4SpecializedFunctionDescriptor alloc] init];
+        spec_desc.functionDescriptor = fn_desc;
+        spec_desc.constantValues = fcv;
+        compute_fn_desc = spec_desc;
+    }
+
     MTL4ComputePipelineDescriptor *pipe_desc = [[MTL4ComputePipelineDescriptor alloc] init];
-    pipe_desc.computeFunctionDescriptor = fn_desc;
+    pipe_desc.computeFunctionDescriptor = compute_fn_desc;
     pipe_desc.label = fn_str;
 
     id<MTL4Archive> explicit_archive = nil;

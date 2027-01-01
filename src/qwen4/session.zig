@@ -4,6 +4,7 @@ const generation = @import("../generation/mod.zig");
 const metal = @import("../metal/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const config_mod = @import("config.zig");
+const turbonax_kgdag = @import("turbonax_kgdag.zig");
 const metal_kernels = @import("metal_kernels.zig");
 const metal_weights = @import("metal_weights.zig");
 
@@ -1100,6 +1101,7 @@ pub const Qwen4MetalSession = struct {
     qwen38_kernels: *const Qwen38KernelLib,
     fast_kernels: Qwen38FastKernelLib,
     int8_kernels: Int8KernelLib,
+    turbonax_kgdag_rt: ?turbonax_kgdag.TurboNaxKgdagRuntime = null,
     owns_fast_kernels: bool = true,
     owns_int8_kernels: bool = true,
     weights: *const Qwen4MetalWeights,
@@ -1825,6 +1827,7 @@ pub const Qwen4MetalSession = struct {
 
     pub fn deinit(self: *Qwen4MetalSession) void {
         self.waitInFlightPrefill() catch {};
+        if (self.turbonax_kgdag_rt) |*rt| rt.deinit();
         if (self.tap_hidden_buf) |*b| b.deinit();
         for (&self.prefix_ckpts) |*slot| {
             if (slot.*) |*ck| ck.deinit(self.allocator);
@@ -2035,19 +2038,38 @@ pub const Qwen4MetalSession = struct {
         const mm = &self.weights.engram_mmap.?;
         const gpu_buf = &self.weights.engram_gpu_buf.?;
         const n_heads = mm.hash_spec.ngram_heads;
-        try self.qwen4_kernels.encodePleEngramGatherA8G64(
-            enc,
-            BufferSlice.whole(gpu_buf),
-            BufferSlice.whole(self.curPleRowIds().?),
-            BufferSlice.whole(self.curPleEmb().?),
-            mm.weight_offs[0..n_heads],
-            mm.scales_offs[0..n_heads],
-            mm.biases_offs[0..n_heads],
-            seq_len,
-            n_heads,
-            mm.head_dim,
-            mm.groups_per_row,
-        );
+        if (mm.format == .ngram_hint4) {
+            if (self.turbonax_kgdag_rt == null) {
+                self.turbonax_kgdag_rt = turbonax_kgdag.TurboNaxKgdagRuntime.init(self.allocator) catch
+                    return error.LibraryLoadFailed;
+            }
+            var w_offs_u64: [16]u64 = @splat(0);
+            for (0..n_heads) |h| w_offs_u64[h] = @intCast(mm.weight_offs[h]);
+            _ = self.turbonax_kgdag_rt.?.encodePleGatherHint4F32IntoRefract(
+                enc,
+                BufferSlice.whole(gpu_buf),
+                BufferSlice.whole(self.curPleRowIds().?),
+                BufferSlice.whole(self.curPleEmb().?),
+                w_offs_u64[0..n_heads],
+                @intCast(seq_len),
+                @intCast(n_heads),
+                @intCast(mm.head_dim),
+            ) catch return error.CommandExecutionFailed;
+        } else {
+            try self.qwen4_kernels.encodePleEngramGatherA8G64(
+                enc,
+                BufferSlice.whole(gpu_buf),
+                BufferSlice.whole(self.curPleRowIds().?),
+                BufferSlice.whole(self.curPleEmb().?),
+                mm.weight_offs[0..n_heads],
+                mm.scales_offs[0..n_heads],
+                mm.biases_offs[0..n_heads],
+                seq_len,
+                n_heads,
+                mm.head_dim,
+                mm.groups_per_row,
+            );
+        }
         enc.memoryBarrier();
     }
 
