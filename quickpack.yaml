@@ -20,5 +20,5 @@ kernels:
   turbonax:
     source: github
     repo: davidtai/turbonax
-    rev: a59c1b43bfc01e9417f89b372a65a31e0c0a890b
+    rev: 87ee5c702e4e7fcc3c92085de284a7d69d652228
     endpoints: [metal]

@@ -17,6 +17,7 @@
         "quickpack.yaml",
         "quickpack.lock",
         "scripts",
+        "groups",
         "tools",
         "LICENSE",
         "NOTICE",

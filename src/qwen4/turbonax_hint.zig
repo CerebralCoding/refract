@@ -10,34 +10,34 @@
 //!   metadata validation for HINT2, HINT3–HINT6, HINT8, and NGRAM-HINT4 (`76 B/row`).
 
 const std = @import("std");
-const core = @import("../core/mod.zig");
-const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
+pub const kgdag = @import("turbonax_kgdag.zig");
 
-pub const qs = @import("quicksilver");
-pub const nax_int8 = @import("turbonax_nax_int8");
-pub const dense_int8 = @import("turbonax_dense_int8");
-pub const qsa = @import("turbonax_qsa");
-pub const gdn = @import("turbonax_gdn");
-pub const hc = @import("turbonax_hc");
-pub const quant = @import("turbonax_quant");
-pub const pack = @import("turbonax_pack");
-pub const dflash2 = @import("turbonax_dflash2");
-pub const nax_bf16 = @import("turbonax_nax_bf16");
-pub const gemm_gather = @import("turbonax_gemm_gather");
-pub const attn = @import("turbonax_attn");
-pub const manifest = @import("turbonax_manifest");
+pub const qs = kgdag.qs;
+pub const fusion = kgdag.fusion;
+pub const nax_int8 = kgdag.nax_int8;
+pub const dense_int8 = kgdag.dense_int8;
+pub const qsa = kgdag.qsa;
+pub const gdn = kgdag.gdn;
+pub const hc = kgdag.hc;
+pub const quant = kgdag.quant;
+pub const pack = kgdag.pack;
+pub const dflash2 = kgdag.dflash2;
+pub const nax_bf16 = kgdag.nax_bf16;
+pub const gemm_gather = kgdag.gemm_gather;
+pub const attn = kgdag.attn;
+pub const refract_ple = kgdag.refract_ple;
+pub const manifest = kgdag.manifest;
 
-const Device = metal.Device;
-const Library = metal.Library;
-const Pipeline = metal.Pipeline;
-const ComputeEncoder = metal.ComputeEncoder;
-const BufferSlice = metal.BufferSlice;
-const BytesBinding = metal.BytesBinding;
-const MetalError = core.MetalError;
+pub const KgdagError = kgdag.KgdagError;
+pub const TurboNaxKgdagRuntime = kgdag.TurboNaxKgdagRuntime;
+pub const tensorFromRefractSlice = kgdag.tensorFromRefractSlice;
+pub const tensorFromRefractBuffer = kgdag.tensorFromRefractBuffer;
+pub const replayGraphIntoRefractEncoder = kgdag.replayGraphIntoRefractEncoder;
 
-/// Build-time AOT Metal 4.0 library compiled verbatim from upstream `davidtai/turbonax` KGDAG shaders.
-pub const TURBONAX_FUSED_METALLIB_BYTES: []const u8 = @embedFile("turbonax_fused_metallib");
+/// Build-time AOT Metal 4.0 library compiled verbatim from upstream `davidtai/turbonax`
+/// and `refract_ple` KGDAG shaders.
+pub const TURBONAX_FUSED_METALLIB_BYTES: []const u8 = kgdag.TURBONAX_FUSED_METALLIB_BYTES;
 
 pub const NGRAM_HINT4_FORMAT_ID: []const u8 = "L4G16M8-B128F-V2";
 pub const NGRAM_HINT4_TABLE_ID: []const u8 = "halfbits-s384-o192-ns16-nd16-b13-d18-abs";
@@ -694,238 +694,3 @@ pub fn encodeNgramHint4Row(
     std.mem.writeInt(u32, out_76[72..76], @bitCast(scale_f32), .little);
 }
 
-// ============================================================================
-// Upstream TurboNAX Fused Metal 4.0 Kernel Library & Fail-Closed Dispatchers
-// ============================================================================
-
-/// Owns the embedded `turbonax_fused.metallib` (compiled verbatim from upstream `davidtai/turbonax`
-/// KGDAG shaders) and dispatches HINT2 / HINT3–HINT6 unpack & GEMV pipelines through Refract's
-/// native Metal 4 `ComputeEncoder`.
-pub const TurboNaxKernelLib = struct {
-    device: *Device,
-    lib: Library,
-    unpack_hint2: Pipeline,
-    unpack_hint3: Pipeline,
-    unpack_hint4: Pipeline,
-    unpack_hint5: Pipeline,
-    unpack_hint6: Pipeline,
-
-    pub fn init(device: *Device) MetalError!TurboNaxKernelLib {
-        var lib = try device.loadLibraryFromData(TURBONAX_FUSED_METALLIB_BYTES);
-        errdefer lib.deinit();
-
-        const b2 = nax_int8.hint4v2UnpackBundle(.hint2v2_g8m5) catch unreachable;
-        const b3 = nax_int8.hint4v2UnpackBundle(.hint3v2_s16d16) catch unreachable;
-        const b4 = nax_int8.hint4v2UnpackBundle(.hint4v2_s16d16) catch unreachable;
-        const b5 = nax_int8.hint4v2UnpackBundle(.hint5v2_s16d16) catch unreachable;
-        const b6 = nax_int8.hint4v2UnpackBundle(.hint6v2_s16d16) catch unreachable;
-
-        var p2 = try lib.createPipeline(b2.fn_name_z);
-        errdefer p2.deinit();
-        var p3 = try lib.createPipeline(b3.fn_name_z);
-        errdefer p3.deinit();
-        var p4 = try lib.createPipeline(b4.fn_name_z);
-        errdefer p4.deinit();
-        var p5 = try lib.createPipeline(b5.fn_name_z);
-        errdefer p5.deinit();
-        const p6 = try lib.createPipeline(b6.fn_name_z);
-
-        return .{
-            .device = device,
-            .lib = lib,
-            .unpack_hint2 = p2,
-            .unpack_hint3 = p3,
-            .unpack_hint4 = p4,
-            .unpack_hint5 = p5,
-            .unpack_hint6 = p6,
-        };
-    }
-
-    pub fn deinit(self: *TurboNaxKernelLib) void {
-        self.unpack_hint6.deinit();
-        self.unpack_hint5.deinit();
-        self.unpack_hint4.deinit();
-        self.unpack_hint3.deinit();
-        self.unpack_hint2.deinit();
-        self.lib.deinit();
-    }
-
-    fn unpackPipeline(self: *const TurboNaxKernelLib, width: HintWidth) ?*const Pipeline {
-        return switch (width) {
-            .hint2 => &self.unpack_hint2,
-            .hint3 => &self.unpack_hint3,
-            .hint4 => &self.unpack_hint4,
-            .hint5 => &self.unpack_hint5,
-            .hint6 => &self.unpack_hint6,
-            .hint8 => null,
-        };
-    }
-
-    /// Dispatches verbatim upstream `Hint4v2UnpackG16Core` (`qs_fus__nax_int8_hint{2..6}v2_*_unpack_g16_i8`)
-    /// to unpack `[total_rows, k_dim * bits / 8]` packed weights + `mscales` -> `[total_rows, k_dim]` signed `i8`.
-    pub fn encodeUnpackToI8(
-        self: *const TurboNaxKernelLib,
-        enc: *ComputeEncoder,
-        width: HintWidth,
-        w_pack: BufferSlice,
-        m_scales: BufferSlice,
-        q_out: BufferSlice,
-        total_rows: u32,
-        k_dim: u32,
-        grid_blocks_cap: u32,
-    ) MetalError!void {
-        const pipe = self.unpackPipeline(width) orelse return error.InvalidThreadgroupSize;
-        if (total_rows == 0 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidThreadgroupSize;
-
-        const root = nax_int8.graphs.graph_nax_int8_hint4v2_s16d16_unpack_g16_i8.single;
-        const w_slot = comptime nax_int8.dispatch.bufSlot(root, "w_pack");
-        const ms_slot = comptime nax_int8.dispatch.bufSlot(root, "m_scales");
-        const out_slot = comptime nax_int8.dispatch.bufSlot(root, "q_out");
-        const p_slot = comptime nax_int8.dispatch.paramsSlot(root);
-
-        const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
-        const chunks_per_tg: u64 = nax_int8.hint4v2_unpack.UNPACK_CHUNKS16_PER_TG;
-        const total_blocks: u32 = @intCast((total_chunks16 + chunks_per_tg - 1) / chunks_per_tg);
-        const launch_blocks: u32 = if (grid_blocks_cap > 0) @min(grid_blocks_cap, total_blocks) else total_blocks;
-
-        const params: nax_int8.graphs.Hint4v2UnpackParams = .{
-            .total_rows = total_rows,
-            .k_dim = k_dim,
-            .grid_blocks = launch_blocks,
-        };
-
-        const bufs = [_]metal.BufferBinding{
-            .{ .buffer = w_pack.buffer, .offset = w_pack.offset, .index = w_slot },
-            .{ .buffer = m_scales.buffer, .offset = m_scales.offset, .index = ms_slot },
-            .{ .buffer = q_out.buffer, .offset = q_out.offset, .index = out_slot },
-        };
-        const bytes = [_]BytesBinding{
-            BytesBinding.fromValue(nax_int8.graphs.Hint4v2UnpackParams, &params, p_slot),
-        };
-        try enc.dispatchThreadgroups(
-            pipe,
-            .{ launch_blocks, 1, 1 },
-            .{ nax_int8.hint4v2_unpack.UNPACK_TG_THREADS, 1, 1 },
-            &bufs,
-            &bytes,
-        );
-    }
-
-    /// Creates a Metal 4 specialized PSO for an upstream 2D trunk HINT4/HINT5/HINT6 GEMV kernel
-    /// (`NaxInt8GemvCore`) with exact function-constant `(n_dim, k_dim)` specialization.
-    pub fn createHintTrunkGemvPipeline(
-        self: *const TurboNaxKernelLib,
-        width: HintWidth,
-        m_rows: u32,
-        n_dim: u32,
-        k_dim: u32,
-        out_f32: bool,
-    ) MetalError!Pipeline {
-        const fmt = width.toTurboNaxFormat() orelse return error.FunctionNotFound;
-        if (!fmt.facts().served_trunk_decode) return error.FunctionNotFound;
-        if (m_rows < nax_int8.dispatch.MIN_GEMV_M or m_rows > nax_int8.dispatch.MAX_COMPILED_BM) {
-            return error.InvalidThreadgroupSize;
-        }
-        if (k_dim < nax_int8.dispatch.MIN_GEMV_K or k_dim > nax_int8.dispatch.MAX_GEMV_K or (k_dim % 256) != 0) {
-            return error.InvalidThreadgroupSize;
-        }
-
-        const fn_name = try resolveHintTrunkGemvFnName(width, m_rows, n_dim, out_f32);
-        // Pin function-constant slots directly via upstream `buildHintGemvFnConstants` (n_dim=0, k_dim=1).
-        const qs_fc = nax_int8.buildHintGemvFnConstants(n_dim, k_dim) catch return error.InvalidThreadgroupSize;
-        var fcs: [8]metal.FnConstantU32 = undefined;
-        var fc_len: usize = 0;
-        for (qs_fc.items[0..qs_fc.len]) |entry| {
-            if (fc_len >= fcs.len) return error.InvalidThreadgroupSize;
-            fcs[fc_len] = .{ .index = entry.index, .value = entry.value };
-            fc_len += 1;
-        }
-        return self.lib.createPipelineWithOptions(fn_name, .{
-            .fn_constants_u32 = fcs[0..fc_len],
-        });
-    }
-
-    /// Dispatches a specialized upstream 2D trunk HINT4/HINT5/HINT6 `NaxInt8GemvCore` PSO
-    /// on Refract's native `ComputeEncoder`.
-    pub fn encodeHintTrunkGemvWithPso(
-        enc: *ComputeEncoder,
-        pipe: *const Pipeline,
-        x_rot_bf16: BufferSlice,
-        w_pack: BufferSlice,
-        w_ms: BufferSlice,
-        w_s: BufferSlice,
-        y_out: BufferSlice,
-        m_rows: u32,
-        n_dim: u32,
-        k_dim: u32,
-        use_fast1: bool,
-    ) MetalError!void {
-        const root = nax_int8.graphs.graph_nax_int8_gemv_hint4v2_b256f_m1_bf16.single;
-        const x_slot = comptime nax_int8.dispatch.bufSlot(root, "x_in");
-        const w_slot = comptime nax_int8.dispatch.bufSlot(root, "w_q");
-        const ms_slot = comptime nax_int8.dispatch.bufSlot(root, "w_ms");
-        const s_slot = comptime nax_int8.dispatch.bufSlot(root, "w_s");
-        const y_slot = comptime nax_int8.dispatch.bufSlot(root, "y_out");
-        const p_slot = comptime nax_int8.dispatch.paramsSlot(root);
-
-        const bn: u32 = if (use_fast1) nax_int8.dispatch.GEMV_FAST1_BN else nax_int8.dispatch.GEMV_BN;
-        const grid_x: u32 = (n_dim + bn - 1) / bn;
-        const params: nax_int8.graphs.GemvParams = .{
-            .m_dim = m_rows,
-            .n_dim = n_dim,
-            .k_dim = k_dim,
-        };
-        const bufs = [_]metal.BufferBinding{
-            .{ .buffer = x_rot_bf16.buffer, .offset = x_rot_bf16.offset, .index = x_slot },
-            .{ .buffer = w_pack.buffer, .offset = w_pack.offset, .index = w_slot },
-            .{ .buffer = w_ms.buffer, .offset = w_ms.offset, .index = ms_slot },
-            .{ .buffer = w_s.buffer, .offset = w_s.offset, .index = s_slot },
-            .{ .buffer = y_out.buffer, .offset = y_out.offset, .index = y_slot },
-        };
-        const bytes = [_]BytesBinding{
-            BytesBinding.fromValue(nax_int8.graphs.GemvParams, &params, p_slot),
-        };
-        try enc.dispatchThreadgroups(
-            pipe,
-            .{ grid_x, 1, 1 },
-            .{ nax_int8.dispatch.SIMD_WIDTH, nax_int8.dispatch.GEMV_NSG, 1 },
-            &bufs,
-            &bytes,
-        );
-    }
-};
-
-/// Resolves the exact upstream `NaxInt8GemvCore` kernel symbol name for served 2D trunk
-/// HINT4/HINT5/HINT6 GEMV widths (`M = 1..16`, BF16 or FP32, `nsg4` or `fast1`).
-pub fn resolveHintTrunkGemvFnName(
-    width: HintWidth,
-    m_rows: u32,
-    n_dim: u32,
-    out_f32: bool,
-) MetalError![:0]const u8 {
-    const fmt = width.toTurboNaxFormat() orelse return error.FunctionNotFound;
-    const tag = fmt.facts().trunk_kernel_tag orelse return error.FunctionNotFound;
-    const use_fast1 = if (out_f32)
-        (m_rows <= nax_int8.dispatch.FAST1_MAX_BM)
-    else
-        (n_dim >= nax_int8.dispatch.LARGE_N_FAST1_THRESHOLD and m_rows <= nax_int8.dispatch.FAST1_MAX_BM);
-
-    var target_buf: [96]u8 = undefined;
-    const want_name = std.fmt.bufPrint(
-        &target_buf,
-        "qs_fus__nax_int8_gemv_{s}_b256f_{s}m{d}_{s}",
-        .{
-            tag,
-            if (use_fast1) "fast1_" else "",
-            m_rows,
-            if (out_f32) "f32" else "bf16",
-        },
-    ) catch return error.FunctionNotFound;
-
-    for (nax_int8.allServedHintGemvBundles()) |bundle| {
-        if (std.mem.eql(u8, bundle.fn_name_z, want_name)) {
-            return bundle.fn_name_z;
-        }
-    }
-    return error.FunctionNotFound;
-}

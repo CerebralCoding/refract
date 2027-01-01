@@ -1,4 +1,5 @@
 pub const config = @import("config.zig");
+pub const turbonax_kgdag = @import("turbonax_kgdag.zig");
 pub const turbonax_hint = @import("turbonax_hint.zig");
 pub const cpu_oracle = @import("cpu_oracle.zig");
 pub const rfrt_io = @import("rfrt_io.zig");
@@ -18,7 +19,7 @@ pub const Qwen4HostWeights = config.Qwen4HostWeights;
 pub const HintWidth = turbonax_hint.HintWidth;
 pub const PleNgramFormat = turbonax_hint.PleNgramFormat;
 pub const HintPackMetadata = turbonax_hint.HintPackMetadata;
-pub const TurboNaxKernelLib = turbonax_hint.TurboNaxKernelLib;
+pub const TurboNaxKgdagRuntime = turbonax_kgdag.TurboNaxKgdagRuntime;
 pub const Qwen4CpuSession = cpu_oracle.Qwen4CpuSession;
 pub const Q4RfrtFile = rfrt_io.Q4RfrtFile;
 pub const Qwen4EngramMmap = rfrt_io.Qwen4EngramMmap;

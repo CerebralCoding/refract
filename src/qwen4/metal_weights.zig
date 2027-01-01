@@ -375,24 +375,31 @@ pub const MetalHintPackedWeight = struct {
     }
 
     /// Unpacks this HINT2 / HINT3–HINT6 weight matrix losslessly to `[totalRows(), cols] i8`
-    /// using verbatim upstream `davidtai/turbonax` `Hint4v2UnpackG16Core`.
+    /// through the upstream `turbonax_nax_int8` KGDAG kernel group (`encodeHint4v2Unpack`).
     pub fn encodeUnpackToI8(
         self: *const MetalHintPackedWeight,
         enc: *metal.ComputeEncoder,
-        tnx_kernels: *const turbonax_hint.TurboNaxKernelLib,
+        kgdag: *turbonax_hint.TurboNaxKgdagRuntime,
         dst_i8: BufferSlice,
         grid_blocks_cap: u32,
-    ) MetalError!void {
-        try tnx_kernels.encodeUnpackToI8(
-            enc,
-            self.width,
-            self.weightsSlice(),
-            self.mscalesSlice(),
-            dst_i8,
-            @intCast(self.totalRows()),
-            @intCast(self.cols),
-            grid_blocks_cap,
-        );
+    ) turbonax_hint.KgdagError!void {
+        const fmt = self.width.toTurboNaxFormat() orelse return error.InvalidDType;
+        const rows: i32 = @intCast(self.totalRows());
+        const k: i32 = @intCast(self.cols);
+        const w_last: i32 = @intCast(self.width.weightBytesPerRow(@intCast(self.cols)));
+        const ms_last: i32 = @intCast(self.width.mscalesBytesPerRow(@intCast(self.cols)));
+        const w_t = try turbonax_hint.tensorFromRefractSlice(self.weightsSlice(), &.{ rows, w_last }, .uint8);
+        const ms_t = try turbonax_hint.tensorFromRefractSlice(self.mscalesSlice(), &.{ rows, ms_last }, .uint8);
+        const q_t = try turbonax_hint.tensorFromRefractSlice(dst_i8, &.{ rows, k }, .int8);
+        _ = try kgdag.encodeHintUnpackIntoRefract(enc, .{
+            .format = fmt,
+            .w_pack = w_t,
+            .m_scales = ms_t,
+            .q_out = q_t,
+            .total_rows = @intCast(self.totalRows()),
+            .k_dim = @intCast(self.cols),
+            .grid_blocks = grid_blocks_cap,
+        });
     }
 };
 

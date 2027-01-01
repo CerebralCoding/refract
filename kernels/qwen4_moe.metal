@@ -5404,45 +5404,6 @@ kernel void qwen4_ple_engram_gather_a8g64(
     }
 }
 
-// Zero-copy GPU gather + NGRAM-HINT4 (L4G16M8-B128F-V2, 76 B/row) dequant from UMA Engram buffer.
-// Exact zero-LUT formula matching upstream PleDecodeHint4v2S16D16Store (0-ULP).
-// Grid: (n_heads, seq_len, 1), TG: (min(head_dim, 128), 1, 1).
-kernel void qwen4_ple_engram_gather_hint4(
-    device const uchar* engram_raw       [[buffer(0)]],
-    device const uint* row_ids           [[buffer(1)]],
-    device float* out_f32                [[buffer(2)]],
-    constant PleEngramGatherParams& p    [[buffer(3)]],
-    uint2 tg_id                          [[threadgroup_position_in_grid]],
-    uint tid                             [[thread_index_in_threadgroup]],
-    uint2 tg_size2                       [[threads_per_threadgroup]])
-{
-    const uint h = tg_id.x;
-    const uint m = tg_id.y;
-    if (h >= p.n_heads || m >= p.seq_len) return;
-
-    const ulong row = (ulong)row_ids[(ulong)m * (ulong)p.n_heads + (ulong)h];
-    const ulong hd = (ulong)p.head_dim;
-    device const uchar* row_ptr = engram_raw + p.w_off[h] + row * 76ul;
-    const uint sc_bits = (uint)row_ptr[72] | ((uint)row_ptr[73] << 8) | ((uint)row_ptr[74] << 16) | ((uint)row_ptr[75] << 24);
-    const float sc = as_type<float>(sc_bits);
-    device float* dst = out_f32 + ((ulong)m * (ulong)p.n_heads + (ulong)h) * hd;
-
-    constexpr float kScale = 0x1.0f06b0p+14f;
-    constexpr float kShift = 0x1.4a1c1ep+0f;
-    const uint tg_size = tg_size2.x;
-    for (uint j = tid; j < p.head_dim; j += tg_size) {
-        const uint g = j >> 4u;
-        const uint cb = (uint)row_ptr[j >> 1u];
-        const uint code = ((j & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4u);
-        const uint sel = (uint)row_ptr[64u + g];
-        const float s = (float)((sel & 0xFu) + 13u) * kScale;
-        const float d = fma((float)(sel >> 4u), 2.0f * kShift, -15.0f * kShift);
-        const ushort h_bits = (ushort)(((code & 7u) * 384u + 192u) | ((code & 8u) << 12u));
-        const float lv = (float)(int)rint(fma((float)as_type<half>(h_bits), s, d));
-        dst[j] = sc * lv;
-    }
-}
-
 struct PleConvParams {
     uint seq_len;
     uint hc_dim;

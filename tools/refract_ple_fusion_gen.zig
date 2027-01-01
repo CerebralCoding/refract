@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Build-time KGDAG -> Metal 4.0 device shader & Zig bundle generator for `groups/refract_ple/`.
+//!
+//! Consumes Quicksilver's `quickgroup_fusion` DAG compiler directly (zero hand-written Metal
+//! shaders) and emits `refract_ple_fusion_generated.zig` + self-contained `.metal` shaders.
+//!
+//! CLI:
+//!   refract-ple-fusion-gen <out_dir> <qs_kernel.h> <qs_nonfinite.h> <ple_engram_gather.qkh.hpp>
+
+const std = @import("std");
+const fusion = @import("quickgroup_fusion");
+const refract_ple_graphs = @import("refract_ple_graphs");
+
+const tree = fusion.tree;
+const params = fusion.params;
+const codegen = fusion.codegen;
+
+const MAX_UNIT_BYTES = 8 * 1024 * 1024;
+
+fn flattenQsKernelHeader(
+    allocator: std.mem.Allocator,
+    raw_kernel_h: []const u8,
+    nonfinite_h: []const u8,
+) ![]u8 {
+    const begin_marker = "// QS_SPLICE_NONFINITE_BEGIN";
+    const end_marker = "// QS_SPLICE_NONFINITE_END";
+    const begin_pos = std.mem.indexOf(u8, raw_kernel_h, begin_marker) orelse return allocator.dupe(u8, raw_kernel_h);
+    const end_start = std.mem.indexOfPos(u8, raw_kernel_h, begin_pos, end_marker) orelse return error.MalformedSpliceMarker;
+    const end_pos = end_start + end_marker.len;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, raw_kernel_h[0..begin_pos]);
+    try out.appendSlice(allocator, nonfinite_h);
+    try out.append(allocator, '\n');
+    try out.appendSlice(allocator, raw_kernel_h[end_pos..]);
+    return out.toOwnedSlice(allocator);
+}
+
+fn emitOneGraph(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    out_dir: []const u8,
+    zig_w: *std.Io.Writer,
+    qs_kernel_h: []const u8,
+    ple_unit_src: []const u8,
+    comptime entry: refract_ple_graphs.GraphEntry,
+) !void {
+    const root = entry.graph.single;
+    const abi = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        break :blk params.deriveRootAbiLayout(root, .metal);
+    };
+    const hdr = try codegen.emitRootHeaderBody(allocator, root, abi, .fast_lossless, .metal);
+    defer allocator.free(hdr);
+    const kbody = try codegen.emitDeviceKernelBody(allocator, root, abi, .fast_lossless, .metal);
+    defer allocator.free(kbody);
+
+    var msl: std.ArrayList(u8) = .empty;
+    defer msl.deinit(allocator);
+    try msl.appendSlice(allocator, "// SPDX-License-Identifier: Apache-2.0\n");
+    try msl.appendSlice(allocator, "// AUTO-GENERATED Refract PLE Metal 4.0 KGDAG kernel.\n");
+    try msl.appendSlice(allocator, qs_kernel_h);
+    try msl.append(allocator, '\n');
+    try msl.appendSlice(allocator, ple_unit_src);
+    try msl.append(allocator, '\n');
+    try msl.appendSlice(allocator, hdr);
+    try msl.append(allocator, '\n');
+    try msl.appendSlice(allocator, kbody);
+    try msl.append(allocator, '\n');
+
+    const rid = root.id();
+    const fname = try std.fmt.allocPrint(allocator, "{s}_metal.metal", .{rid});
+    defer allocator.free(fname);
+    const full_path = try std.fs.path.join(allocator, &.{ out_dir, fname });
+    defer allocator.free(full_path);
+    try cwd.writeFile(io, .{ .sub_path = full_path, .data = msl.items });
+
+    try zig_w.print(
+        "pub const {s}_metal_fn: [:0]const u8 = \"qs_fus__{s}\";\n" ++
+            "pub const {s}_metal_msl: []const u8 = @embedFile(\"{s}\");\n" ++
+            "pub const {s}_metal_math_mode: qs.types.MathMode = .{s};\n",
+        .{ rid, rid, rid, fname, rid, entry.math_mode },
+    );
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(allocator);
+    defer allocator.free(args);
+
+    if (args.len != 5) {
+        std.debug.print("usage: refract-ple-fusion-gen <out_dir> <qs_kernel.h> <qs_nonfinite.h> <ple_engram_gather.qkh.hpp>\n", .{});
+        return error.InvalidArguments;
+    }
+
+    const out_dir = args[1];
+    const qs_kernel_h_path = args[2];
+    const qs_nonfinite_h_path = args[3];
+    const ple_unit_path = args[4];
+
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, out_dir);
+
+    const raw_qs_kernel_h = try cwd.readFileAlloc(io, qs_kernel_h_path, allocator, .limited(MAX_UNIT_BYTES));
+    defer allocator.free(raw_qs_kernel_h);
+    const qs_nonfinite_h = try cwd.readFileAlloc(io, qs_nonfinite_h_path, allocator, .limited(MAX_UNIT_BYTES));
+    defer allocator.free(qs_nonfinite_h);
+    const qs_kernel_h = try flattenQsKernelHeader(allocator, raw_qs_kernel_h, qs_nonfinite_h);
+    defer allocator.free(qs_kernel_h);
+    const ple_unit_src = try cwd.readFileAlloc(io, ple_unit_path, allocator, .limited(MAX_UNIT_BYTES));
+    defer allocator.free(ple_unit_src);
+
+    var zig_aw: std.Io.Writer.Allocating = .init(allocator);
+    defer zig_aw.deinit();
+    const zw = &zig_aw.writer;
+    try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+    try zw.writeAll(
+        "// AUTO-GENERATED by refract-ple-fusion-gen (build-time artifact).\n" ++
+            "const qs = @import(\"quicksilver\");\n\n",
+    );
+
+    inline for (refract_ple_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, ple_unit_src, entry);
+    }
+
+    const zig_path = try std.fs.path.join(allocator, &.{ out_dir, "refract_ple_fusion_generated.zig" });
+    defer allocator.free(zig_path);
+    try cwd.writeFile(io, .{ .sub_path = zig_path, .data = zig_aw.written() });
+}
